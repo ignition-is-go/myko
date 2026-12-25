@@ -1052,8 +1052,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     done: done @ 1..,
                 }),
             ) => {
+                // NOTE(ts): what it says is of what was asked. A receipt that
+                // it gives can name more of the same chain.
+                let agreed = self.agreed(&walk.root, &by);
                 let brought = self.take_entries(walk, &entries)?;
-                self.take_facts(walk, &by, &outside, &labels)?;
+                self.take_facts(walk, &agreed, &outside, &labels)?;
                 self.go_past(walk, done);
                 self.pass_unfit(walk, &brought.unfit);
                 Ok(brought.taken)
@@ -1397,7 +1400,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     fn take_facts(
         &mut self,
         walk: &mut Walk,
-        by: &[ChainHead],
+        agreed: &BTreeMap<ChainId, Sequence>,
         outside: &[(u64, Counts)],
         labels: &[(Option<Placing>, Counts)],
     ) -> Result<(), JournalError> {
@@ -1406,12 +1409,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // NOTE(ts): a source can say the same thing any number of times. Each
         // entry is told once of each part, and once which entity it changes,
         // so the work follows what was asked and the length of the reply.
-        let mut agreed: BTreeMap<ChainId, Sequence> = BTreeMap::new();
-        for head in by.iter().filter(|head| self.agrees(&root, head)) {
-            let upto = agreed.entry(head.chain).or_insert(head.number);
-            *upto = head.number.max(*upto);
-        }
-        let asked = Asked::new(&walk.asked, &agreed);
+        let asked = Asked::new(&walk.asked, agreed);
         if believed {
             let mut changed: BTreeMap<Part, Extent> = BTreeMap::new();
             let mut told = BTreeSet::new();
@@ -1486,6 +1484,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
         }
         Ok(())
+    }
+
+    /// The last number of each chain that the source and this node agree on.
+    fn agreed(&self, root: &Root, by: &[ChainHead]) -> BTreeMap<ChainId, Sequence> {
+        let mut agreed = BTreeMap::new();
+        for head in by.iter().filter(|head| self.agrees(root, head)) {
+            let upto = agreed.entry(head.chain).or_insert(head.number);
+            *upto = head.number.max(*upto);
+        }
+        agreed
     }
 
     /// Whether what a source says by number, of a chain up to this entry,

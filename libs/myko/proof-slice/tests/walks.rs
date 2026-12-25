@@ -1784,6 +1784,34 @@ fn a_receipt_that_comes_for_a_header_is_followed_up() -> Outcome {
     Ok(())
 }
 
+/// A receipt that comes in a reply names more of a chain than the ask did.
+/// What the reply says of the chain is still taken for what was asked.
+#[test]
+fn a_receipt_does_not_undo_what_its_own_reply_says() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    want(&mut w, b, &[one("a")])?;
+    let writer = w.mesh.start("writer")?;
+    w.join(writer)?;
+    let grant = w.mesh.grant(a, w.project, writer, "z")?;
+    walk(&mut w, a, b)?;
+    let mut receipts = Vec::new();
+    for value in [b"one", b"two"] {
+        let draft = relaxed("z", "title", value)?;
+        let elsewhere = w.mesh.write_under(writer, &grant, w.project, &draft)?;
+        w.mesh.deliver(a, &elsewhere)?;
+        receipts.push(w.mesh.receipt(a, w.project)?);
+    }
+    let [first, second] = &receipts[..] else {
+        return Err("two receipts".into());
+    };
+    w.mesh.deliver(b, first)?;
+    w.mesh.deliver_header(b, second)?;
+    walk(&mut w, a, b)?;
+    assert_eq!(whole(&w, b, second)?, Some(true));
+    assert_eq!(gaps(&w, b, &one("a"))?, []);
+    Ok(())
+}
+
 /// Whoever knows the id of an entry of another root learns nothing by it.
 #[test]
 fn an_entry_of_another_root_is_answered_as_one_that_is_not_held() -> Outcome {
