@@ -107,7 +107,7 @@ fn candidates(
             }
             before = Some(candidate.first_id);
             let history = provider
-                .transaction_history_excluding(&candidate.transaction_id, &ignored)
+                .user_transaction_history(user, &candidate.transaction_id, &ignored)
                 .map_err(|e| failure(ctx, e))?;
             if history.author().map_err(|e| failure(ctx, e))? != user {
                 return Err(failure(ctx, "history returned another user's transaction"));
@@ -342,22 +342,27 @@ pub fn undo_range_matching(
             .first()
             .ok_or_else(|| failure(ctx, "select at least one transaction"))?;
         let undo = ctx.clone().for_undo(primary.clone());
-        undo.emit_replace_any_batch(upserts, deletes)?;
-        for ((_, history), count) in histories.iter().zip(counts) {
-            let receipt = TransactionUndo {
-                id: history.transaction_id.clone().into(),
-                transaction_id: history.transaction_id.clone(),
-                undo_transaction_id: ctx.req.tx.clone(),
-                user_id: Arc::from(user.as_ref()),
-                events_applied: count,
-            };
-            ctx.clone()
-                .for_undo(history.transaction_id.clone())
-                .emit_set(&receipt)?;
-        }
-        ctx.__server_ctx()
-            .flush_history_writes()
-            .map_err(|e| failure(ctx, e))?;
+        // One group, as in `reverse`.
+        crate::server::MykoServerContext::persist_whole(
+            (ctx.tx(), &user),
+            || {
+                undo.emit_replace_any_batch(upserts, deletes)?;
+                for ((_, history), count) in histories.iter().zip(counts) {
+                    let receipt = TransactionUndo {
+                        id: history.transaction_id.clone().into(),
+                        transaction_id: history.transaction_id.clone(),
+                        undo_transaction_id: ctx.req.tx.clone(),
+                        user_id: Arc::from(user.as_ref()),
+                        events_applied: count,
+                    };
+                    ctx.clone()
+                        .for_undo(history.transaction_id.clone())
+                        .emit_set(&receipt)?;
+                }
+                Ok(())
+            },
+            |error| failure(ctx, error),
+        )?;
         Ok(result)
     })
 }

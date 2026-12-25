@@ -1,8 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use myko_entry::{ChainId, Delivery, EntryId, Sequence, Starts};
 
-use crate::{Journal, JournalError, Note, Noted, Record, Shelf};
+use crate::{Journal, JournalError, Note, NoteEdit, Record, Shelf};
 
 /// A journal that lives in memory.
 ///
@@ -14,12 +17,47 @@ pub struct MemoryJournal {
     records: BTreeMap<EntryId, Record>,
     places: BTreeMap<(ChainId, Sequence), BTreeSet<EntryId>>,
     notes: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The commit that fails, after how many that work.
+    failing: Cell<Option<(u32, Failure)>>,
+}
+
+/// What a commit that returned an error left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Nothing is stored.
+    Nothing,
+    /// All of it is stored. The disk failed after that.
+    Everything,
 }
 
 impl MemoryJournal {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Makes the next commit fail, or takes that back. Answers what was set
+    /// and has not happened. A test sees by it what a node does when a disk
+    /// fails under it.
+    pub fn fail_next(&self, failure: Option<Failure>) -> Option<Failure> {
+        self.fail_after(0, failure)
+    }
+
+    /// As [`MemoryJournal::fail_next`], after `works` commits that work.
+    pub fn fail_after(&self, works: u32, failure: Option<Failure>) -> Option<Failure> {
+        self.failing
+            .replace(failure.map(|failure| (works, failure)))
+            .map(|(_, failure)| failure)
+    }
+
+    /// Whether the commit that is asked for now fails.
+    fn fails(&self) -> Option<Failure> {
+        let (works, failure) = self.failing.take()?;
+        let Some(left) = works.checked_sub(1) else {
+            return Some(failure);
+        };
+        self.failing.set(Some((left, failure)));
+        None
     }
 
     /// Every record the journal stores, in entry id order. A test reads the
@@ -39,7 +77,16 @@ impl Journal for MemoryJournal {
         Ok(Starts(self.starts))
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
+        let failure = self.fails();
+        let failed = || Err(JournalError("the disk failed".to_owned()));
+        if failure == Some(Failure::Nothing) {
+            return failed();
+        }
         for record in batch {
             let header = record.header();
             self.places
@@ -59,24 +106,26 @@ impl Journal for MemoryJournal {
             };
             self.records.insert(id, record);
         }
-        Ok(())
-    }
-
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        for (key, value) in notes {
-            match value {
-                Some(value) => self.notes.insert(key, value),
-                None => self.notes.remove(&key),
+        for edit in notes {
+            match edit {
+                NoteEdit::Keep(Note { name, value }) => self.notes.insert(name, value),
+                NoteEdit::Remove(name) => self.notes.remove(&name),
             };
+        }
+        if failure == Some(Failure::Everything) {
+            return failed();
         }
         Ok(())
     }
 
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
         Ok(self
             .notes
             .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .map(|(name, value)| Note {
+                name: name.clone(),
+                value: value.clone(),
+            })
             .collect())
     }
 

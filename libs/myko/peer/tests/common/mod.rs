@@ -15,7 +15,7 @@ use myko_entry::{
     ChainId, Delivery, EntityRef, EntryId, FoundPrincipal, Keypair, Member, Millis, NodeId,
     NodeList, Part, PublicKey, Reply, Root, Sequence, Signer as _, Starts, Unverified, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
 use myko_node::{Build, Clock, Entropy, Env, Identity, Node};
 use myko_peer::{
     About, Channel, Closing, Each, Event, Frame, Held, Hub, LinkId, Options, Origin, Out, Released,
@@ -86,13 +86,16 @@ impl Journal for Disk {
     fn start(&mut self) -> Result<Starts, JournalError> {
         self.0.borrow_mut().journal.start()
     }
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.0.borrow_mut().write(|journal| journal.commit(batch))
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
+        self.0
+            .borrow_mut()
+            .write(|journal| journal.commit_noted(batch, notes))
     }
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.0.borrow_mut().write(|journal| journal.note(notes))
-    }
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.0.borrow().journal.notes()
     }
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {

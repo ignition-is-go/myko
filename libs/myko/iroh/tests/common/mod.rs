@@ -21,7 +21,7 @@ use myko_entry::{
     Root, Sequence, Signer as _, Starts, WallTime,
 };
 use myko_iroh::{ALPN, Options, Peering};
-use myko_journal::{Journal, JournalError, Note, Noted, Record};
+use myko_journal::{Journal, JournalError, Note, NoteEdit, Record};
 use myko_journal_redb::RedbJournal;
 use myko_node::{Build, Clock, Entropy, Env, Identity, Node};
 use myko_peer::{Channel, Held, Hub, Limit, kind};
@@ -110,16 +110,16 @@ impl Journal for Disk {
         self.0.start()
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         std::thread::sleep(self.1);
-        self.0.commit(batch)
+        self.0.commit_noted(batch, notes)
     }
 
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.0.note(notes)
-    }
-
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.0.notes()
     }
 
@@ -322,7 +322,7 @@ pub fn answers(
         let shown = node.shown(root, ty, subject, "title").value;
         hasher.update(format!("{subject:?} {shown:?}\n").as_bytes());
     }
-    hasher.update(&node.newest(&root)?);
+    hasher.update(&node.newest_digest(&root)?);
     Ok((
         listed.len(),
         node.gaps(&root, &Part::All)?.len(),

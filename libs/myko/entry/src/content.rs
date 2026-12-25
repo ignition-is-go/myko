@@ -12,6 +12,7 @@ use crate::{
     header::{ChainHead, ContentHash, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId, Root},
     key::PublicKey,
+    reads::{SignedReads, read_ready, write_ready},
     statement::Statement,
     strict::{Ballot, Decision, ListChange, ListVersion, NodeList, RecordVersion},
     subject::{Payload, Subject, TypeName},
@@ -19,9 +20,10 @@ use crate::{
 
 const FOUND_PRINCIPAL: &str = "myko/found-principal/1";
 const FOUND_THING: &str = "myko/found-thing/1";
-const CHANGE: &str = "myko/change/2";
+const CHANGE: &str = "myko/change/5";
 const RECEIPT: &str = "myko/receipt/1";
 const CHANGE_NODES: &str = "myko/change-nodes/1";
+const FINISHED: &str = "myko/finished/1";
 
 /// A random value hashed with the content, so a holder of the header cannot
 /// confirm a guess at the content. It also keeps two foundings with equal
@@ -88,6 +90,7 @@ impl Sealed {
             CHANGE => Content::Change(Box::new(Change::read(&mut reader)?)),
             RECEIPT => Content::Receipt(Receipt::read(&mut reader)?),
             CHANGE_NODES => Content::ChangeNodes(ListChange::read(&mut reader)?),
+            FINISHED => Content::FinishedTransactions(FinishedTransactions::read(&mut reader)?),
             other => match Statement::read(other, &mut reader)? {
                 Some(statement) => Content::Statement(Box::new(statement)),
                 None => return Ok(Opened::UnknownKind(other.to_owned())),
@@ -121,6 +124,7 @@ pub enum Content {
     Change(Box<Change>),
     Receipt(Receipt),
     ChangeNodes(ListChange),
+    FinishedTransactions(FinishedTransactions),
     Statement(Box<Statement>),
 }
 
@@ -155,6 +159,11 @@ impl Content {
             Self::ChangeNodes(change) => {
                 let mut writer = Writer::new(CHANGE_NODES);
                 change.write(&mut writer);
+                writer.finish()
+            }
+            Self::FinishedTransactions(finished) => {
+                let mut writer = Writer::new(FINISHED);
+                finished.write(&mut writer);
                 writer.finish()
             }
             Self::Statement(statement) => statement.encode(),
@@ -367,7 +376,7 @@ impl Edit {
         self
     }
 
-    fn write(&self, writer: &mut Writer) {
+    pub(crate) fn write(&self, writer: &mut Writer) {
         match self {
             Self::Fields(fields) => {
                 writer.tag(1).list(&fields.0, |writer, edit| {
@@ -386,7 +395,7 @@ impl Edit {
         }
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         match reader.tag("the edit")? {
             1 => {
                 let edits = reader.list("the fields", |reader| {
@@ -429,8 +438,6 @@ impl Edit {
         record: RecordVersion,
         list: ListVersion,
     ) -> Ballot {
-        let mut writer = Writer::new("myko/edit/1");
-        self.write(&mut writer);
         Ballot {
             owner,
             root,
@@ -438,8 +445,18 @@ impl Edit {
             subject: subject.clone(),
             record,
             list,
-            change: Digest::of("myko/edit-hash/1", &writer.finish()),
+            change: self.hash(ty, subject),
         }
+    }
+
+    /// The hash of this edit of `subject`. It covers the type and the subject
+    /// as well: a promise shows the hash alone, and it must name one change.
+    pub(crate) fn hash(&self, ty: &TypeName, subject: &Subject) -> Digest {
+        let mut writer = Writer::new("myko/motion/1");
+        ty.write(&mut writer);
+        subject.write(&mut writer);
+        self.write(&mut writer);
+        Digest::of("myko/motion-hash/1", &writer.finish())
     }
 }
 
@@ -448,11 +465,194 @@ impl Edit {
 pub enum Authority {
     Relaxed,
     Strict(Decision),
+    /// A decision of a root's level, with what the voters said they read. The
+    /// votes cover the change and not the statements, which prove themselves.
+    Level {
+        decision: Decision,
+        ready: Vec<SignedReads>,
+    },
+}
+
+impl Authority {
+    /// What the voters decided. `None` for a relaxed change.
+    #[must_use]
+    pub const fn decision(&self) -> Option<&Decision> {
+        match self {
+            Self::Relaxed => None,
+            Self::Strict(decision) | Self::Level { decision, .. } => Some(decision),
+        }
+    }
+
+    /// What the voters said they read.
+    #[must_use]
+    pub fn ready(&self) -> &[SignedReads] {
+        match self {
+            Self::Relaxed | Self::Strict(_) => &[],
+            Self::Level { ready, .. } => ready,
+        }
+    }
 }
 
 /// A person's proof, made for one change, as the provider issued it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshProof(pub Arc<[u8]>);
+
+/// Where a change came from, as the node that wrote it says.
+///
+/// The node signs for all of it. Nothing here proves that the person asked
+/// for the change: a reader trusts it as far as it trusts the node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The transaction the change is part of. Its changes may be in several
+    /// entries, and it is the same transaction in every chain that names it.
+    pub transaction: Arc<str>,
+    /// `None` for a change that no command made.
+    pub operation: Option<Operation>,
+}
+
+/// The command that made a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Operation {
+    pub command: Arc<str>,
+    /// The user the node had signed in.
+    pub user: Option<Arc<str>>,
+    /// The transaction this change reverses a part of.
+    pub undoes: Option<Arc<str>>,
+    /// The connection the command came in on. It names no person.
+    pub client: Option<Arc<str>>,
+    /// The commands that led to this one, the first of them first.
+    pub lineage: Vec<Arc<str>>,
+}
+
+impl Origin {
+    fn write(&self, writer: &mut Writer) {
+        writer.text(&self.transaction);
+        let Some(operation) = &self.operation else {
+            writer.tag(0);
+            return;
+        };
+        writer.tag(1).text(&operation.command);
+        for text in [&operation.user, &operation.undoes, &operation.client] {
+            write_text_if(writer, text.as_ref());
+        }
+        writer.list(&operation.lineage, |writer, command| {
+            writer.text(command);
+        });
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
+            transaction: reader.text("the transaction")?.into(),
+            operation: match reader.tag("the operation")? {
+                0 => None,
+                1 => Some(Operation {
+                    command: reader.text("the command")?.into(),
+                    user: read_text_if(reader, "the user")?,
+                    undoes: read_text_if(reader, "the transaction undone")?,
+                    client: read_text_if(reader, "the connection")?,
+                    lineage: reader.list("the lineage", |reader| {
+                        Ok(reader.text("a command of the lineage")?.into())
+                    })?,
+                }),
+                tag => {
+                    return Err(Malformed::UnknownTag {
+                        what: "operation",
+                        tag,
+                    });
+                }
+            },
+        })
+    }
+}
+
+fn write_text_if(writer: &mut Writer, text: Option<&Arc<str>>) {
+    match text {
+        Some(text) => writer.tag(1).text(text),
+        None => writer.tag(0),
+    };
+}
+
+fn read_text_if(
+    reader: &mut Reader<'_>,
+    what: &'static str,
+) -> Result<Option<Arc<str>>, Malformed> {
+    match reader.tag(what)? {
+        0 => Ok(None),
+        1 => Ok(Some(reader.text(what)?.into())),
+        tag => Err(Malformed::UnknownTag { what, tag }),
+    }
+}
+
+/// A node's statement that transactions it carried out are at their end.
+///
+/// It covers every entry of each transaction that is before it in its own
+/// chain, and it is final there. A later entry with the same id and user is no
+/// part of the transaction, and a later statement about it says nothing. It
+/// says nothing of entries in other chains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedTransactions {
+    pub writer: NodeId,
+    transactions: Vec<Finish>,
+}
+
+/// One transaction that is at its end, and the user it was for.
+///
+/// Clients choose the ids, so two users can choose the same one. A transaction
+/// is known by both together.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Finish {
+    pub transaction: Arc<str>,
+    pub user: Arc<str>,
+}
+
+impl FinishedTransactions {
+    /// `None` when no transaction is named, or one is named twice.
+    #[must_use]
+    pub fn new(writer: NodeId, mut transactions: Vec<Finish>) -> Option<Self> {
+        transactions.sort();
+        strictly_ascending(&transactions, Clone::clone, "once").ok()?;
+        (!transactions.is_empty()).then_some(Self {
+            writer,
+            transactions,
+        })
+    }
+
+    #[must_use]
+    pub fn transactions(&self) -> &[Finish] {
+        &self.transactions
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        writer.text(&self.writer.to_string());
+        writer.list(&self.transactions, |writer, finish| {
+            writer.text(&finish.transaction).text(&finish.user);
+        });
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let writer = NodeId::parse(reader.text("the writer")?)?;
+        let transactions = reader.list("the transactions", |reader| {
+            Ok(Finish {
+                transaction: reader.text("a transaction")?.into(),
+                user: reader.text("its user")?.into(),
+            })
+        })?;
+        strictly_ascending(
+            &transactions,
+            Clone::clone,
+            "finished transactions are ordered",
+        )?;
+        if transactions.is_empty() {
+            return Err(Malformed::Invalid(
+                "a statement names at least one finished transaction",
+            ));
+        }
+        Ok(Self {
+            writer,
+            transactions,
+        })
+    }
+}
 
 /// One change to one entity or edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -461,6 +661,8 @@ pub struct Change {
     pub made_for: PrincipalId,
     pub by: ActsBy,
     pub group: Group,
+    /// `None` for a change the node made by itself, as a migration does.
+    pub origin: Option<Origin>,
     pub ty: TypeName,
     pub subject: Subject,
     pub edit: Edit,
@@ -470,6 +672,12 @@ pub struct Change {
 }
 
 impl Change {
+    /// The hash a vote for this change covers.
+    #[must_use]
+    pub fn motion_hash(&self) -> Digest {
+        self.edit.hash(&self.ty, &self.subject)
+    }
+
     /// What a voter signs to agree to this change as `record` of its subject.
     #[must_use]
     pub fn ballot(
@@ -493,6 +701,12 @@ impl Change {
             ActsBy::Grant { grant, list } => writer.tag(3).text(&grant.to_string()).u64(list.get()),
         };
         writer.bytes(&self.group.0);
+        match &self.origin {
+            Some(origin) => origin.write(writer.tag(1)),
+            None => {
+                writer.tag(0);
+            }
+        }
         self.ty.write(writer);
         self.subject.write(writer);
         self.edit.write(writer);
@@ -503,6 +717,11 @@ impl Change {
             Authority::Strict(decision) => {
                 writer.tag(1);
                 decision.write(writer);
+            }
+            Authority::Level { decision, ready } => {
+                writer.tag(2);
+                decision.write(writer);
+                write_ready(writer, ready);
             }
         }
         match &self.fresh_proof {
@@ -535,12 +754,26 @@ impl Change {
                 .try_into()
                 .map(Group)
                 .map_err(|_| Malformed::Invalid("a group is 16 bytes"))?,
+            origin: match reader.tag("the origin")? {
+                0 => None,
+                1 => Some(Origin::read(reader)?),
+                tag => {
+                    return Err(Malformed::UnknownTag {
+                        what: "origin",
+                        tag,
+                    });
+                }
+            },
             ty: TypeName::read(reader)?,
             subject: Subject::read(reader)?,
             edit: Edit::read(reader)?,
             authority: match reader.tag("the authority")? {
                 0 => Authority::Relaxed,
                 1 => Authority::Strict(Decision::read(reader)?),
+                2 => Authority::Level {
+                    decision: Decision::read(reader)?,
+                    ready: read_ready(reader)?,
+                },
                 tag => {
                     return Err(Malformed::UnknownTag {
                         what: "authority",

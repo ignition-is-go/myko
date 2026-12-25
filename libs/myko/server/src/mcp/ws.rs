@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     GatewayAccess,
-    router::{HttpRequestHead, write_status},
+    router::{AdmittedRequest, refuse, write_status},
 };
 
 const MCP_SUBPROTOCOL: &str = "mcp";
@@ -39,7 +39,7 @@ pub async fn handle_mcp_ws_upgrade(
     stream: TcpStream,
     ctx: Arc<MykoServerContext>,
     server_info: Arc<ServerInfo>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     handle_mcp_ws_upgrade_with_auth(stream, ctx, server_info, head, None).await
 }
@@ -48,14 +48,17 @@ pub async fn handle_mcp_ws_upgrade(
 /// # Errors
 /// Returns an error when the transport fails or the session expires.
 pub async fn handle_mcp_ws_upgrade_with_auth(
-    stream: TcpStream,
+    mut stream: TcpStream,
     ctx: Arc<MykoServerContext>,
     server_info: Arc<ServerInfo>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
     auth: Option<AuthSession>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(session) = &auth {
         session.check()?;
+    }
+    if !head.serves(auth.as_ref()) {
+        return Ok(refuse(&mut stream).await?);
     }
     let filter = ClientFilters::from_strings(
         head.header(VISIBILITY_ALLOW_HEADER),
@@ -91,7 +94,7 @@ pub async fn handle_myko_ws_upgrade(
     stream: TcpStream,
     addr: SocketAddr,
     ctx: Arc<MykoServerContext>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     handle_myko_ws_upgrade_with_access(stream, addr, ctx, head, GatewayAccess::Full).await
 }
@@ -103,7 +106,7 @@ pub async fn handle_myko_ws_upgrade_with_access(
     stream: TcpStream,
     addr: SocketAddr,
     ctx: Arc<MykoServerContext>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
     access: GatewayAccess,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     handle_myko_ws_upgrade_with_access_and_auth(stream, addr, ctx, head, access, None).await
@@ -113,15 +116,18 @@ pub async fn handle_myko_ws_upgrade_with_access(
 /// # Errors
 /// Returns an error when the handshake or gateway fails.
 pub async fn handle_myko_ws_upgrade_with_access_and_auth(
-    stream: TcpStream,
+    mut stream: TcpStream,
     addr: SocketAddr,
     ctx: Arc<MykoServerContext>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
     access: GatewayAccess,
     auth: Option<AuthSession>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(session) = &auth {
         session.check()?;
+    }
+    if !head.serves(auth.as_ref()) {
+        return Ok(refuse(&mut stream).await?);
     }
     let ws_stream = match perform_handshake(stream, &head, false).await {
         Ok(s) => s,
@@ -131,14 +137,14 @@ pub async fn handle_myko_ws_upgrade_with_access_and_auth(
         }
     };
     crate::ws_handler::WsHandler::handle_upgraded_with_access_and_auth(
-        ws_stream, addr, ctx, access, auth,
+        ws_stream, &head, addr, ctx, access, auth,
     )
     .await
 }
 
 async fn perform_handshake(
     mut stream: TcpStream,
-    head: &HttpRequestHead,
+    head: &AdmittedRequest,
     echo_mcp_subprotocol: bool,
 ) -> Result<WebSocketStream<TcpStream>, Box<dyn std::error::Error + Send + Sync>> {
     let version = head.header("Sec-WebSocket-Version").unwrap_or("");

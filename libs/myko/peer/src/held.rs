@@ -1,21 +1,80 @@
 //! A journal that tells the hub what was stored, holds writes back until the
 //! hub flushes them together, and refuses everything after a failure.
 
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
-use myko_entry::{ChainId, Delivery, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, Note, Noted, Record};
+use myko_entry::{ChainId, Delivery, EntryId, Root, Sequence, Starts};
+use myko_journal::{Journal, JournalError, Note, NoteEdit, Record};
+use myko_node::Learned;
 
-enum Write {
-    Commit(Vec<Record>),
-    Note(Vec<Note>),
+/// What waits for the next flush. All of it goes to the disk in one commit,
+/// so a note never is there without an entry that it speaks of.
+#[derive(Default)]
+struct Waiting {
+    batch: Vec<Record>,
+    /// The place of each entry in `batch`. There is one record of each, the
+    /// newest.
+    places: BTreeMap<EntryId, usize>,
+    /// The last edit of each note.
+    notes: BTreeMap<Vec<u8>, NoteEdit>,
+}
+
+impl Waiting {
+    fn take_in(&mut self, batch: Vec<Record>, notes: Vec<NoteEdit>) {
+        for record in batch {
+            let id = record.header().id();
+            let older = self.places.get(&id).copied();
+            if let Some(older) = older.and_then(|place| self.batch.get_mut(place)) {
+                *older = after(older, record);
+            } else {
+                self.places.insert(id, self.batch.len());
+                self.batch.push(record);
+            }
+        }
+        for edit in notes {
+            self.notes.insert(name_of(&edit).to_vec(), edit);
+        }
+    }
+
+    fn entry(&self, id: &EntryId) -> Option<&Record> {
+        self.batch.get(*self.places.get(id)?)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.batch.is_empty() && self.notes.is_empty()
+    }
+}
+
+fn name_of(edit: &NoteEdit) -> &[u8] {
+    match edit {
+        NoteEdit::Keep(Note { name, .. }) | NoteEdit::Remove(name) => name,
+    }
 }
 
 /// What was stored since the hub last looked.
 #[derive(Debug, Default)]
 pub struct Stored {
     pub records: Vec<Record>,
-    pub notes: bool,
+    /// The roots of which this node wants something else now.
+    pub wants: BTreeSet<Root>,
+    /// The roots that it knows more of, though no entry need have come.
+    pub knows: BTreeSet<Root>,
+}
+
+impl Stored {
+    fn note(&mut self, notes: &[NoteEdit]) {
+        for edit in notes {
+            match Learned::of_note(name_of(edit)) {
+                Some(Learned::Wants(root)) => self.wants.insert(root),
+                Some(Learned::Knows(root)) => self.knows.insert(root),
+                None => false,
+            };
+        }
+    }
 }
 
 struct Core<J> {
@@ -25,9 +84,7 @@ struct Core<J> {
     holding: bool,
     /// Counts the writes that were held back.
     held: u64,
-    waiting: Vec<Write>,
-    /// The newest form of each entry in `waiting`.
-    over: BTreeMap<EntryId, Record>,
+    waiting: Waiting,
     stored: Stored,
 }
 
@@ -51,70 +108,24 @@ impl<J: Journal> Core<J> {
         result
     }
 
-    fn write(&mut self, write: Write) -> Result<(), JournalError> {
+    fn write(&mut self, batch: Vec<Record>, notes: Vec<NoteEdit>) -> Result<(), JournalError> {
         self.running()?;
-        match &write {
-            Write::Commit(batch) => {
-                self.stored.records.extend(batch.iter().cloned());
-            }
-            Write::Note(_) => self.stored.notes = true,
-        }
+        self.stored.records.extend(batch.iter().cloned());
+        self.stored.note(&notes);
         if !self.holding {
-            return self.store(write);
+            return self.guard(|journal| journal.commit_noted(batch, notes));
         }
         self.held = self.held.wrapping_add(1);
-        match write {
-            Write::Commit(batch) => {
-                let batch: Vec<_> = batch
-                    .into_iter()
-                    .map(|record| match self.over.get(&record.header().id()) {
-                        Some(older) => after(older, record),
-                        None => record,
-                    })
-                    .collect();
-                self.cover(&batch);
-                if let Some(Write::Commit(last)) = self.waiting.last_mut() {
-                    last.extend(batch);
-                } else {
-                    self.waiting.push(Write::Commit(batch));
-                }
-            }
-            Write::Note(notes) => {
-                if let Some(Write::Note(last)) = self.waiting.last_mut() {
-                    last.extend(notes);
-                } else {
-                    self.waiting.push(Write::Note(notes));
-                }
-            }
-        }
+        self.waiting.take_in(batch, notes);
         Ok(())
     }
 
-    fn cover(&mut self, batch: &[Record]) {
-        self.over.extend(
-            batch
-                .iter()
-                .map(|record| (record.header().id(), record.clone())),
-        );
-    }
-
-    fn store(&mut self, write: Write) -> Result<(), JournalError> {
-        self.guard(|journal| match write {
-            // NOTE(ts): one record for an entry in one commit, the newest.
-            Write::Commit(batch) => journal.commit(newest(batch)),
-            Write::Note(notes) => {
-                let notes: BTreeMap<_, _> = notes.into_iter().collect();
-                journal.note(notes.into_iter().collect())
-            }
-        })
-    }
-
-    /// Stores what waits, in the order it was written. What a node that
-    /// stops in between has stored is what it had at some moment.
+    /// Stores what waits.
     fn flush(&mut self) -> Result<(), JournalError> {
-        self.over.clear();
-        for write in std::mem::take(&mut self.waiting) {
-            self.store(write)?;
+        let waiting = std::mem::take(&mut self.waiting);
+        if !waiting.is_empty() {
+            let notes = waiting.notes.into_values().collect();
+            self.guard(|journal| journal.commit_noted(waiting.batch, notes))?;
         }
         self.running()
     }
@@ -132,21 +143,6 @@ fn after(older: &Record, record: Record) -> Record {
     }
 }
 
-fn newest(batch: Vec<Record>) -> Vec<Record> {
-    let mut places: BTreeMap<EntryId, usize> = BTreeMap::new();
-    let mut kept: Vec<Record> = Vec::new();
-    for record in batch {
-        let id = record.header().id();
-        if let Some(older) = places.get(&id).and_then(|place| kept.get_mut(*place)) {
-            *older = after(older, record);
-        } else {
-            places.insert(id, kept.len());
-            kept.push(record);
-        }
-    }
-    kept
-}
-
 /// The journal a [`crate::Hub`] opens its node on.
 pub struct Held<J>(Rc<RefCell<Core<J>>>);
 
@@ -158,8 +154,7 @@ impl<J: Journal> Held<J> {
             failed: None,
             holding: false,
             held: 0,
-            waiting: Vec::new(),
-            over: BTreeMap::new(),
+            waiting: Waiting::default(),
             stored: Stored::default(),
         }));
         (Self(Rc::clone(&core)), Self(core))
@@ -207,22 +202,22 @@ impl<J: Journal> Journal for Held<J> {
         self.0.borrow_mut().guard(Journal::start)
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.0.borrow_mut().write(Write::Commit(batch))
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
+        self.0.borrow_mut().write(batch, notes)
     }
 
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.0.borrow_mut().write(Write::Note(notes))
-    }
-
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.read(Journal::notes)
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
         let mut core = self.0.borrow_mut();
         core.running()?;
-        if let Some(record) = core.over.get(id) {
+        if let Some(record) = core.waiting.entry(id) {
             return Ok(Some(record.clone()));
         }
         core.guard(|journal| journal.entry(id))

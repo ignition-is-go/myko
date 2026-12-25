@@ -1,5 +1,6 @@
-//! A note can say what the node holds. Under group commit the entries it
-//! speaks of may still wait in memory, so they reach the disk first.
+//! A voter's answer rests on its note, and a note may speak of entries that
+//! wait in memory. So under group commit a note is stored at once, in one
+//! commit with every entry that waits.
 #![allow(clippy::unwrap_used, clippy::panic_in_result_fn)]
 
 mod common;
@@ -7,18 +8,19 @@ mod common;
 use std::{cell::RefCell, rc::Rc};
 
 use myko_entry::{ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node_store::{Grouped, NodeStore};
 
-/// What reached the disk, in order, and whether the next commit fails.
+/// What reached the disk, and whether the next commit fails.
 #[derive(Default)]
 struct Seen {
-    calls: Vec<&'static str>,
+    /// How many entries and notes each commit held.
+    commits: Vec<(usize, usize)>,
     fails: bool,
 }
 
-/// A disk that says in which order it was written.
+/// A disk that says what each commit held.
 struct Watched {
     disk: MemoryJournal,
     seen: Rc<RefCell<Seen>>,
@@ -28,18 +30,19 @@ impl Journal for Watched {
     fn start(&mut self) -> Result<Starts, JournalError> {
         self.disk.start()
     }
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        if self.seen.borrow().fails {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
+        let mut seen = self.seen.borrow_mut();
+        if seen.fails {
             return Err(JournalError("the disk failed".to_owned()));
         }
-        self.seen.borrow_mut().calls.push("entries");
-        self.disk.commit(batch)
+        seen.commits.push((batch.len(), notes.len()));
+        self.disk.commit_noted(batch, notes)
     }
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.seen.borrow_mut().calls.push("note");
-        self.disk.note(notes)
-    }
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.disk.notes()
     }
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -74,7 +77,7 @@ fn a_journal_that_groups_commits_keeps_the_journal_contract() -> Result<(), Stri
 }
 
 #[test]
-fn a_note_reaches_the_disk_after_every_entry_that_waits() {
+fn a_note_is_stored_at_once_with_every_entry_that_waits() {
     let folder = common::folder("note-order");
     let store = NodeStore::open(&folder).unwrap();
     store.close().unwrap();
@@ -88,15 +91,26 @@ fn a_note_reaches_the_disk_after_every_entry_that_waits() {
         disk: MemoryJournal::default(),
         seen: Rc::clone(&seen),
     });
-    let note: Note = (b"key".to_vec(), Some(b"value".to_vec()));
+    let note = Note {
+        name: b"key".to_vec(),
+        value: b"value".to_vec(),
+    };
     journal.commit(vec![record]).unwrap();
+    assert!(seen.borrow().commits.is_empty(), "an entry alone waits");
     seen.borrow_mut().fails = true;
-    assert!(journal.note(vec![note.clone()]).is_err());
-    assert_eq!(journal.notes(), Ok(Vec::new()), "a note without its entry");
-    assert_eq!(journal.waiting(), 1);
+    assert!(
+        journal
+            .commit_noted(Vec::new(), vec![note.clone().into()])
+            .is_err()
+    );
+    assert_eq!(journal.notes(), Ok(Vec::new()));
+    assert_eq!(journal.waiting(), 1, "the entry still waits");
     seen.borrow_mut().fails = false;
-    journal.note(vec![note]).unwrap();
-    assert_eq!(seen.borrow().calls, ["entries", "note"]);
+    journal
+        .commit_noted(Vec::new(), vec![note.clone().into()])
+        .unwrap();
+    assert_eq!(seen.borrow().commits, [(1, 1)]);
+    assert_eq!(journal.notes(), Ok(vec![note]));
     assert_eq!(journal.waiting(), 0);
     std::fs::remove_dir_all(&folder).unwrap();
 }

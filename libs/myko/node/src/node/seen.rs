@@ -3,32 +3,29 @@
 use std::collections::BTreeMap;
 
 use myko_entry::{PublicKey, Root, Signer, WallTime};
-use myko_journal::{Journal, JournalError, Note, Noted};
+use myko_journal::{Journal, JournalError, Note};
 
-use super::Node;
+use super::{Node, walk::keep};
 
 /// What starts the key of such a note. Every note of a walk starts with a
-/// root, and no root reads like this.
+/// root, and those of a voter with a zero. No root reads like this.
 const SEEN: &[u8] = b"seen\0";
 
 type Seen = BTreeMap<PublicKey, WallTime>;
 
-/// Takes the notes of this kind out of `notes`.
-pub(super) fn split(notes: Vec<Noted>) -> Result<(Seen, Vec<Noted>), JournalError> {
+/// Takes what this file noted out of the notes of a journal, and leaves the
+/// others.
+pub(super) fn take_from(notes: &mut Vec<Note>) -> Result<Seen, JournalError> {
     let damaged = || JournalError("the note of a peer is damaged".into());
     let mut seen = Seen::new();
-    let mut others = Vec::new();
-    for (key, value) in notes {
-        let Some(peer) = key.strip_prefix(SEEN) else {
-            others.push((key, value));
-            continue;
-        };
+    for note in notes.extract_if(.., |note| note.name.starts_with(SEEN)) {
+        let peer = note.name.strip_prefix(SEEN).ok_or_else(damaged)?;
         let peer = std::str::from_utf8(peer).map_err(|_| damaged())?;
         let peer = PublicKey::parse(peer).map_err(|_| damaged())?;
-        let at = <[u8; 8]>::try_from(value).map_err(|_| damaged())?;
+        let at = <[u8; 8]>::try_from(note.value).map_err(|_| damaged())?;
         seen.insert(peer, WallTime(u64::from_be_bytes(at)));
     }
-    Ok((seen, others))
+    Ok(seen)
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -44,12 +41,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if peers.is_empty() {
             return Ok(());
         }
-        let notes: Vec<Note> = peers
+        let notes = peers
             .iter()
             .map(|(peer, at)| {
                 let mut key = SEEN.to_vec();
                 key.extend(peer.to_string().into_bytes());
-                (key, Some(at.0.to_be_bytes().to_vec()))
+                keep(key, at.0.to_be_bytes().to_vec())
             })
             .collect();
         self.note(notes, |node| node.seen.extend(peers))

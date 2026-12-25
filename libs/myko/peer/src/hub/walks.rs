@@ -352,7 +352,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return Ok(*front);
         }
         let front = Front {
-            hash: self.node.newest(&root)?,
+            hash: self.node.newest_digest(&root)?,
             // NOTE(ts): a node that wants a part may hold every newest entry
             // and still not know what is in the part.
             whole: self.node.wants(&root)?.all(|part| *part == Part::All)
@@ -668,12 +668,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         };
         let brought = self.journal.take_stored();
-        running.got |= brought.notes || !brought.records.is_empty();
-        if brought.notes {
-            self.noted.insert(root);
-        }
-        self.heed(stored.records);
-        self.heed(brought.records);
+        // NOTE(ts): where the walk goes on is noted too, and that is nothing
+        // it brought.
+        running.got |= !brought.knows.is_empty() || !brought.records.is_empty();
+        self.heed(stored);
+        self.heed(brought);
         if !taken.is_empty() {
             self.events.push(Event::Took {
                 peer: *peer,

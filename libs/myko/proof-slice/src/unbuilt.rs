@@ -6,9 +6,8 @@
 //! and give them bodies in `mesh.rs`.
 
 use myko_entry::{
-    Ballot, ChainHead, Entry, EntryId, FreshProof, KeylessId, Keypair, ListChange, ListProposal,
-    ListVersion, NodeId, Outgoing, PrincipalId, PublicKey, RecordVersion, Roles, Root, TypeName,
-    Vote,
+    ChainHead, Entry, EntryId, FreshProof, KeylessId, Keypair, ListChange, ListProposal,
+    ListVersion, NodeId, Outgoing, PrincipalId, PublicKey, Roles, Root, TypeName, Vote,
 };
 use myko_journal::MemoryJournal;
 pub use myko_node::Shown;
@@ -139,13 +138,6 @@ macro_rules! unbuilt {
 // like any receiver. A verb signed by a key that is no node's (`recover`,
 // `void`) stores it nowhere. Every case body follows this rule.
 unbuilt! {
-    /// `proposer` gathers votes from the nodes it can reach and writes the
-    /// strict entry if a majority agreed. Each voter keeps its promise
-    /// durably.
-    StrictCommit: fn commit_strict(proposer: Who, root: Root, draft: &Draft, record: RecordVersion, reachable: &[Who]) -> Commit;
-    /// `voter` votes, or declines because of an earlier promise or because
-    /// the ballot names a list it has signed away from.
-    StrictCommit: fn vote(voter: Who, ballot: &Ballot) -> Option<Vote>;
 
     /// The entry `by` signs for `change`, without `by`'s own checks.
     ListChange: fn change_nodes(by: Who, change: &ListChange) -> Entry;

@@ -1764,7 +1764,7 @@ fn the_chains_of_strangers_do_not_lengthen_an_ask() -> Outcome {
         let mut walk = node.walk(w.project, source)?;
         Ok((
             node.ask(&mut walk, ROOM)?.ok_or("no ask")?,
-            node.newest(&w.project)?,
+            node.newest_digest(&w.project)?,
         ))
     };
     let before = first_ask(&w)?;
@@ -1909,7 +1909,8 @@ fn two_nodes_with_the_same_newest_entries_give_the_same_hash() -> Outcome {
     }
     walk_servers(&mut w, a, b)?;
     walk_servers(&mut w, b, a)?;
-    let of = |w: &World, who: Who| -> Outcome<[u8; 32]> { Ok(w.mesh.node(who)?.newest(&root)?) };
+    let of =
+        |w: &World, who: Who| -> Outcome<[u8; 32]> { Ok(w.mesh.node(who)?.newest_digest(&root)?) };
     let same = of(&w, a)?;
     assert_eq!(same, of(&w, b)?);
     let entry = w.mesh.write(a, root, "a", "title", b"one")?;

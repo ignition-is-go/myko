@@ -15,6 +15,14 @@
 //! hides a change of it. A node was given no content that the statements at
 //! the source did not let it read.
 //!
+//! The owner's nodes are its voters too. While all of that goes on they decide
+//! versions of the notes and the links. A message between them is lost,
+//! repeated or late, a voter loses a commit or is stopped in the middle, and
+//! what it learns of a decision comes to it by a message, by a walk or by
+//! both. No version is ever decided two ways, no voter signs for a version
+//! that it knows to be finished, and none writes again what an entry it holds
+//! carries. A node that is no voter keeps no note of votes.
+//!
 //! At the end every node walks the owner's nodes. What it then holds and
 //! answers is compared with a plain reading of its scope: the changes of the
 //! whole set that its parts cover, and nothing else for a node that started
@@ -31,12 +39,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     Access, ActsBy, ActsFor, Ask, Authority, ChainHead, ChainId, Change, Content, Delivery, Edit,
-    Entry, EntryId, FieldEdit, FieldEdits, Grant, Holder, Lending, LendingAccepted, NodeId, Opened,
-    Part, Payload, Placing, PrincipalId, Removal, Removed, Reply, Roles, Root, Scope, Seen,
-    Sequence, Statement, Subject, TypeName, WallTime,
+    Entry, EntryId, FieldEdit, FieldEdits, Finished, Grant, Holder, Lending, LendingAccepted,
+    Message, Motion, NodeId, Opened, Part, Payload, Placing, PrincipalId, RecordId, RecordVersion,
+    Removal, Removed, Reply, Roles, Root, Scope, Seen, Sequence, Statement, Subject, TypeName,
+    WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
-use myko_node::{Draft, Gap, Shown, Walk, WriteError};
+use myko_node::{Draft, Gap, Outcome as Learned, Shown, Step, Verdict, Walk, WriteError};
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, note};
 
 const DEFAULT_HISTORIES: u64 = 300;
@@ -137,6 +146,15 @@ struct Tally {
     lent: u64,
     crossed: u64,
     unknown: u64,
+    messages: u64,
+    decided: u64,
+    /// Versions that a node which cannot write had another one carry.
+    carried: u64,
+    /// Tries that a walk ended, since it brought what they were for.
+    overtaken: u64,
+    /// Versions finished by late votes after an entry brought them.
+    late: u64,
+    failed_votes: u64,
 }
 
 impl Tally {
@@ -162,6 +180,12 @@ impl Tally {
             (&mut self.lent, other.lent),
             (&mut self.crossed, other.crossed),
             (&mut self.unknown, other.unknown),
+            (&mut self.messages, other.messages),
+            (&mut self.decided, other.decided),
+            (&mut self.carried, other.carried),
+            (&mut self.overtaken, other.overtaken),
+            (&mut self.late, other.late),
+            (&mut self.failed_votes, other.failed_votes),
         ] {
             *mine = mine.saturating_add(theirs);
         }
@@ -195,6 +219,10 @@ struct History {
     strays: BTreeSet<EntryId>,
     /// Every entry any node made, whole, with the root it sits under.
     made: BTreeMap<EntryId, Entry>,
+    /// The messages between voters that are on their way.
+    mail: Vec<(Who, Who, Message)>,
+    /// Every version that some node knew to be finished.
+    finished: BTreeMap<(RecordId, RecordVersion), Finished>,
     trace: Vec<String>,
 }
 
@@ -324,6 +352,8 @@ impl History {
             newcomer,
             newcomer_founding: newcomer_founding.clone(),
             flights: Vec::new(),
+            mail: Vec::new(),
+            finished: BTreeMap::new(),
             trace: Vec::new(),
             w,
         };
@@ -587,7 +617,8 @@ impl History {
     }
 
     fn made_as(&self, id: &EntryId) -> Outcome<&Entry> {
-        Ok(self.made.get(id).ok_or("an entry nobody made")?)
+        let made = self.made.get(id);
+        Ok(made.ok_or_else(|| format!("nobody made {id}"))?)
     }
 
     /// One reply to `to`, changed on its way. A node of the owner is believed
@@ -1155,7 +1186,7 @@ impl History {
             })
             .collect();
         for given in full.difference(had) {
-            let entry = self.made.get(given).ok_or("an entry nobody made")?;
+            let entry = self.made_as(given)?;
             let allowed = match content_of(entry) {
                 Some(Content::Change(change)) => {
                     if self.strays.contains(given) {
@@ -1187,6 +1218,280 @@ impl History {
                     content_of(entry)
                 )
                 .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Every record that a version was decided of.
+    fn records(&self) -> BTreeSet<RecordId> {
+        self.finished
+            .keys()
+            .map(|(record, _)| record.clone())
+            .collect()
+    }
+
+    /// Notes a finished version. Fails when it was finished as another
+    /// change before.
+    fn is_finished(&mut self, finished: &Finished) -> Outcome {
+        let record = finished.motion.record(self.w.project);
+        let key = (record, finished.version());
+        let known = self.finished.entry(key).or_insert_with(|| finished.clone());
+        if known.motion.hash() != finished.motion.hash() {
+            return Err(format!("decided two ways: {known:?} and {finished:?}").into());
+        }
+        Ok(())
+    }
+
+    /// The highest version of `record` that an entry which `who` holds whole
+    /// and takes as accepted carries, read plainly.
+    fn carried_at(&self, who: Who, record: &RecordId) -> Outcome<RecordVersion> {
+        let node = self.w.mesh.node(who)?;
+        Ok(full(&self.w, who)?
+            .iter()
+            .filter(|id| {
+                node.standing_of(id)
+                    .is_some_and(|now| now.verdict == Verdict::Accepted)
+            })
+            .filter_map(|id| change_of(self.made.get(id)?))
+            .filter(|change| Motion::of(change).record(self.w.project) == *record)
+            .filter_map(|change| Some(change.authority.decision()?.record))
+            .max()
+            .unwrap_or(RecordVersion(0)))
+    }
+
+    /// Checks what `who` answers of the records that were decided. It knows
+    /// every version that an entry it holds carries, waits for none of them,
+    /// and keeps notes of votes only as a voter.
+    fn check_decisions(&mut self, who: Who) -> Outcome {
+        let is_voter = self.servers.contains(&who);
+        for record in self.records() {
+            let carried = self.carried_at(who, &record)?;
+            let newest = self.w.mesh.node(who)?.newest(&record)?;
+            let version = newest.as_ref().map_or(RecordVersion(0), Finished::version);
+            if version < carried {
+                return Err(format!("{who:?} holds {carried:?} and says {version:?}").into());
+            }
+            if let Some(finished) = &newest {
+                self.is_finished(finished)?;
+            }
+            let waits = self.w.mesh.node(who)?.waiting()?;
+            if waits
+                .iter()
+                .any(|one| one.record == record && one.version <= version)
+            {
+                return Err(format!("{who:?} waits for a version it knows: {waits:?}").into());
+            }
+        }
+        // The name of a note of a walk starts with a root.
+        let notes = self.w.mesh.node(who)?.journal().notes()?;
+        if !is_voter && notes.iter().any(|note| note.name.first() == Some(&0)) {
+            return Err(format!("{who:?} is no voter and keeps what one does").into());
+        }
+        Ok(())
+    }
+
+    /// Takes the entries into the history that `who` stored and did not
+    /// answer with, as after a commit that said it failed.
+    fn adopt(&mut self, who: Who) -> Outcome {
+        for record in self.w.mesh.node(who)?.journal().records() {
+            if let Delivery::Full(entry) = record.delivery() {
+                let id = entry.header().id();
+                self.made.entry(id).or_insert_with(|| entry.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks one step of a voter and puts what it sends on its way. `knew`
+    /// is what it knew before of the record, and `held` the version that an
+    /// entry it held then carried.
+    fn post(
+        &mut self,
+        by: Who,
+        step: Step,
+        knew: RecordVersion,
+        held: RecordVersion,
+        tally: &mut Tally,
+    ) -> Outcome {
+        for (to, message) in step.send {
+            let signs_for = match &message {
+                Message::Propose(proposal) => Some(proposal.record),
+                Message::Voted { term, .. } => self
+                    .w
+                    .mesh
+                    .node(by)?
+                    .waiting()?
+                    .iter()
+                    .find(|one| one.record == term.record)
+                    .map_or(Some(RecordVersion(0)), |one| Some(one.version)),
+                _ => None,
+            };
+            if signs_for.is_some_and(|version| version <= knew) {
+                return Err(format!("{by:?} signs for {signs_for:?} and knew {knew:?}").into());
+            }
+            let everyone = self.servers;
+            for who in everyone {
+                if self.w.mesh.node(who)?.id() == to {
+                    self.mail.push((by, who, message.clone()));
+                }
+            }
+        }
+        match step.outcome {
+            Some(Learned::Decided { finished, entry }) => {
+                self.note(format!("{by:?} has {:?} decided", finished.version()));
+                self.is_finished(&finished)?;
+                let is_known = held >= finished.version();
+                if is_known && entry.is_some() {
+                    return Err(format!("{by:?} carries {finished:?} again").into());
+                }
+                tally.late = tally.late.saturating_add(u64::from(is_known));
+                tally.decided = tally.decided.saturating_add(1);
+                if let Some(entry) = entry {
+                    self.keep(by, Ok(*entry))?;
+                }
+            }
+            Some(Learned::NotNext(Some(finished))) => self.is_finished(&finished)?,
+            Some(Learned::Forgotten(mark)) => {
+                return Err(format!("{by:?} lost no vote and hears of {mark:?}").into());
+            }
+            Some(Learned::Refused(refused)) => {
+                return Err(format!("an honest proposal is refused: {refused}").into());
+            }
+            _ => {}
+        }
+        self.check_decisions(by)
+    }
+
+    /// Has `by` do something as a voter, and now and then lose a commit.
+    fn vote(
+        &mut self,
+        by: Who,
+        record: &RecordId,
+        tally: &mut Tally,
+        act: impl FnOnce(&mut myko_proof_slice::TestNode) -> Result<Step, WriteError>,
+    ) -> Outcome {
+        let newest = self.w.mesh.node(by)?.newest(record)?;
+        let knew = newest.map_or(RecordVersion(0), |one| one.version());
+        let held = self.carried_at(by, record)?;
+        self.arm(by)?;
+        let failed = tally.failed;
+        let (step, outcome) = match act(self.w.mesh.node_mut(by)?) {
+            Ok(step) => (Some(step), Ok(())),
+            Err(WriteError::NotAccepted(_) | WriteError::Level(_) | WriteError::NotAVoter) => {
+                (None, Ok(()))
+            }
+            Err(error) => (None, Err(error.into())),
+        };
+        if self.w.mesh.node(by)?.failure().is_some() {
+            self.reopened(by, outcome, tally)?;
+            self.adopt(by)?;
+            let more = tally.failed.saturating_sub(failed);
+            tally.failed_votes = tally.failed_votes.saturating_add(more);
+            return self.check_decisions(by);
+        }
+        self.reopened(by, outcome, tally)?;
+        self.w.mesh.audited(by)?;
+        step.map_or(Ok(()), |step| self.post(by, step, knew, held, tally))
+    }
+
+    /// Has one of the owner's nodes ask for the next version of a record.
+    fn decide(&mut self, by: Who, tally: &mut Tally) -> Outcome {
+        let project = self.w.project;
+        let mut draft = self.draft()?;
+        let known: Vec<_> = self.finished.values().cloned().collect();
+        if !known.is_empty() && self.dice.chance(60) {
+            let motion = self.dice.pick(&known)?.motion;
+            (draft.ty, draft.subject) = (motion.ty, motion.subject);
+        }
+        if let myko_node::LevelReading::At(level) = self.w.mesh.level(by, project, &draft.ty)? {
+            draft.ty.major = level;
+            // The voters sign for no change that names a package at two majors.
+            if let Subject::Edge { from, to } = &mut draft.subject {
+                from.ty.major = level;
+                to.ty.major = level;
+            }
+        }
+        let motion = Motion::from(&draft);
+        let record = motion.record(project);
+        let newest = self.w.mesh.node(by)?.newest(&record)?;
+        let next = newest
+            .map_or(RecordVersion(0), |one| one.version())
+            .next()
+            .ok_or("no version is left")?;
+        self.note(format!("{by:?} asks for {next:?} of {record:?}"));
+        let finishes = self.dice.chance(15);
+        let id = record.clone();
+        self.vote(by, &record, tally, |node| {
+            if finishes {
+                node.finish(id)
+            } else {
+                node.decide(project, motion, next)
+            }
+        })
+    }
+
+    /// Hands one voter a message that is on its way.
+    fn hear(&mut self, tally: &mut Tally) -> Outcome {
+        if self.mail.is_empty() {
+            return Ok(());
+        }
+        let length = self.mail.len();
+        let next = if self.dice.chance(70) {
+            length
+                .saturating_sub(1)
+                .saturating_sub(self.dice.below(length.min(4)))
+        } else {
+            self.dice.below(length)
+        };
+        let (from, to, message) = if self.dice.chance(10) {
+            self.mail.get(next).ok_or("no message")?.clone()
+        } else {
+            self.mail.swap_remove(next)
+        };
+        if self.dice.chance(8) {
+            return Ok(());
+        }
+        tally.messages = tally.messages.saturating_add(1);
+        let record = message.term().record.clone();
+        let sender = self.w.mesh.node(from)?.id();
+        let message = Message::decode(&message.encode())?;
+        self.note(format!("{to:?} hears {from:?}: {message:?}"));
+        self.vote(to, &record, tally, |node| node.answer(sender, message))
+    }
+
+    /// Has the voters decide something, with walks and all else in between
+    /// left out.
+    fn decide_now(&mut self, tally: &mut Tally) -> Outcome {
+        self.decide(self.servers[0], tally)?;
+        for _ in 0..40 {
+            self.hear(tally)?;
+        }
+        Ok(())
+    }
+
+    /// Has another node carry each finished version that no entry does.
+    fn carry(&mut self, tally: &mut Tally) -> Outcome {
+        let carried: BTreeSet<_> = self
+            .whole_somewhere()?
+            .iter()
+            .filter_map(|id| change_of(self.made.get(id)?))
+            .filter_map(|change| {
+                let record = Motion::of(&change).record(self.w.project);
+                Some((record, change.authority.decision()?.record))
+            })
+            .collect();
+        let project = self.w.project;
+        for (key, finished) in self.finished.clone() {
+            if carried.contains(&key) {
+                continue;
+            }
+            for by in self.servers {
+                let made = self.w.mesh.node_mut(by)?.carry(project, &finished);
+                if self.keep(by, made)?.is_some() {
+                    tally.carried = tally.carried.saturating_add(1);
+                    break;
+                }
             }
         }
         Ok(())
@@ -1268,6 +1573,7 @@ impl History {
             self.reopened(to, outcome, tally)?;
             self.check_given(from, to, &had, &may)?;
             self.check_claims(to)?;
+            self.check_decisions(to)?;
             tally.crossed = tally.crossed.saturating_add(1);
         } else {
             let Some(ask) = self.w.mesh.node(to)?.ask(&mut flight.walk, room)? else {
@@ -1292,6 +1598,7 @@ impl History {
         } = *trip;
         for _ in 0..most {
             let had = full(&self.w, to)?;
+            let waited = self.w.mesh.node(to)?.waiting()?.len();
             // Read first: a walk moves no statement at the source.
             let may = self.may_read(from, to)?;
             let taken = if lies {
@@ -1304,11 +1611,15 @@ impl History {
                 return Ok(());
             };
             tally.replies = tally.replies.saturating_add(1);
+            let waits = self.w.mesh.node(to)?.waiting()?.len();
+            let ended = u64::try_from(waited.saturating_sub(waits))?;
+            tally.overtaken = tally.overtaken.saturating_add(ended);
             if may.is_empty() && taken > 0 {
                 return Err(format!("{from:?} answered {to:?}, which may read nothing").into());
             }
             self.check_given(from, to, &had, &may)?;
             self.check_claims(to)?;
+            self.check_decisions(to)?;
         }
         Ok(())
     }
@@ -1330,6 +1641,13 @@ impl History {
 
     fn act(&mut self, tally: &mut Tally) -> Outcome {
         self.w.mesh.advance(10);
+        if self.dice.chance(12) {
+            let by = self.dice.pick(&self.servers.clone())?;
+            self.decide(by, tally)?;
+        }
+        for _ in 0..self.dice.below(7) {
+            self.hear(tally)?;
+        }
         let everyone = self.everyone();
         let (one, other) = (self.dice.pick(&everyone)?, self.dice.pick(&everyone)?);
         match self.dice.below(100) {
@@ -1362,6 +1680,8 @@ impl History {
                 if let Ok(entry) = self.w.mesh.raise(server, project, &[(&*package, 2)]) {
                     self.keep(server, Ok(entry))?;
                 }
+                // It may have finished first what another one began.
+                self.adopt(server)?;
             }
             62..=65 => self.sweep(tally)?,
             66..=69 => self.hand(tally)?,
@@ -1605,7 +1925,7 @@ impl History {
         }
         if fresh {
             for id in mine.difference(&expected) {
-                let entry = self.made.get(id).ok_or("an entry nobody made")?;
+                let entry = self.made_as(id)?;
                 if let Some(change) = change_of(entry)
                     && &*change.ty.package != myko_entry::CONTROL
                 {
@@ -1623,11 +1943,27 @@ impl History {
 
     fn finish(&mut self, tally: &mut Tally) -> Outcome {
         self.flights.clear();
+        self.mail.clear();
+        self.carry(tally)?;
         if self.dice.chance(50) {
             let to = self.dice.pick(&self.servers.clone())?;
             self.introduce(to)?;
         }
         self.settle(tally)?;
+        // From one view of every record they go on to decide.
+        if self.dice.chance(40) {
+            self.decide_now(tally)?;
+            self.carry(tally)?;
+            self.settle(tally)?;
+        }
+        for (record, version) in self.finished.clone().into_keys() {
+            for server in self.servers {
+                let newest = self.w.mesh.node(server)?.newest(&record)?;
+                if newest.is_none_or(|newest| newest.version() < version) {
+                    return Err(format!("{server:?} lacks {version:?} of {record:?}").into());
+                }
+            }
+        }
         if !self.knows_newcomer(self.servers[0])? {
             tally.unknown = tally.unknown.saturating_add(1);
         }

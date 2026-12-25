@@ -95,7 +95,7 @@ impl CommandHandler for UndoTransaction {
                 .map_err(|error| failure(&ctx, error))?;
             let provider = fresh_history(&ctx)?;
             let history = provider
-                .transaction_history(&self.transaction_id)
+                .user_transaction_history(&user, &self.transaction_id, &[])
                 .map_err(|error| failure(&ctx, error))?;
             reverse(ctx, &user, history)
         })
@@ -151,7 +151,7 @@ pub fn undo_latest_matching(
                 }
                 before = Some(candidate.first_id);
                 let history = provider
-                    .transaction_history(&candidate.transaction_id)
+                    .user_transaction_history(&user, &candidate.transaction_id, &[])
                     .map_err(|error| failure(&ctx, error))?;
                 // Validate ownership even for entries a domain policy would skip.
                 if history.author().map_err(|error| failure(&ctx, error))? != &user {
@@ -230,10 +230,13 @@ fn reverse(
         ));
     }
     let undo = ctx.for_undo(target);
-    undo.emit_replace_any_batch(upserts, deletes)?;
-    undo.__server_ctx()
-        .flush_history_writes()
-        .map_err(|error| failure(&undo, error))?;
+    // The reversal, its receipt and its end are stored as one, so a crash
+    // cannot leave a part that nobody could undo or finish.
+    crate::server::MykoServerContext::persist_whole(
+        (undo.tx(), user),
+        || undo.emit_replace_any_batch(upserts, deletes),
+        |error| failure(&undo, error),
+    )?;
     Ok(result)
 }
 
@@ -405,7 +408,7 @@ pub(crate) fn own_history(
         .__server_ctx()
         .history_replay()
         .ok_or("durable transaction history is unavailable")?;
-    let history = provider.transaction_history(tx)?;
+    let history = provider.user_transaction_history(user, tx, &[])?;
     if history.author()? != user {
         return Err("cannot inspect another user's transaction".into());
     }

@@ -15,7 +15,7 @@
 //! | `forks` | chain id, number | nothing; a place with two or more ids |
 //! | `set_aside` | entry id | nothing; a record off the accepted shelf |
 //! | `chains` | chain id | nothing; a chain with a stored entry |
-//! | `notes` | a key of the node's | what the node noted under it |
+//! | `notes` | name | the note |
 //!
 //! Ids are stored in their text form. Its prefix is fixed and its hash is
 //! lowercase hexadecimal, so text order is id order.
@@ -35,7 +35,7 @@ use std::{
 
 use header::{FLAGS_AT, Header};
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, Starts, stored};
-use myko_journal::{Journal, JournalError, Note, Noted, Record, Shelf};
+use myko_journal::{Journal, JournalError, Note, NoteEdit, Record, Shelf};
 use probe::{Probe, Shared};
 pub use redb::StorageBackend;
 use redb::{
@@ -57,10 +57,14 @@ const STARTS_KEY: &str = "starts";
 
 /// The name written into every journal this crate makes.
 pub const FORMAT: &str = "myko-journal-redb";
-/// The table layout this build reads and writes. Layout 1 kept each chain's
-/// key in its own table and is not read. Layout 2 had no
-/// notes and is not read either.
-pub const LAYOUT: u32 = 3;
+/// The table layout this build reads and writes.
+///
+/// Layout 1 kept each chain's key in its own table, and layout 2 had no
+/// notes. Layouts 3 and 4 were given to forms that were built apart, and a
+/// node that opened one could miss what a voter or a walk kept there. Layout 5
+/// was given to notes that nothing removes, and to changes that do not name
+/// their transaction. None of them is read.
+pub const LAYOUT: u32 = 6;
 
 /// The environment variable that sets the bytes of page cache of a journal
 /// opened without [`Options::cache_size`].
@@ -683,15 +687,15 @@ impl Journal for RedbJournal {
         self.writing(|| self.start_unguarded())
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.writing(|| self.commit_unguarded(&batch))
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
+        self.writing(|| self.commit_unguarded(&batch, &notes))
     }
 
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.writing(|| self.note_unguarded(&notes))
-    }
-
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.guarded(|| self.notes_unguarded())
     }
 
@@ -745,37 +749,7 @@ impl RedbJournal {
         Ok(Starts(starts))
     }
 
-    fn note_unguarded(&self, notes: &[Note]) -> Result<(), JournalError> {
-        let txn = self.write().map_err(storage)?;
-        {
-            let mut table = txn.open_table(NOTES).map_err(storage)?;
-            for (key, value) in notes {
-                match value {
-                    Some(value) => table.insert(key.as_slice(), value.as_slice()),
-                    None => table.remove(key.as_slice()),
-                }
-                .map_err(storage)?;
-            }
-        }
-        txn.commit().map_err(commit_failed)
-    }
-
-    fn notes_unguarded(&self) -> Result<Vec<Noted>, JournalError> {
-        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
-        let table = read.open_table(NOTES).map_err(storage)?;
-        table
-            .iter()
-            .map_err(storage)?
-            .map(|item| {
-                let (key, value) = item.map_err(storage)?;
-                Ok((key.value().to_vec(), value.value().to_vec()))
-            })
-            .collect()
-    }
-
-    /// Stores `batch`. A header alone leaves the content of an entry stored
-    /// whole where it is, and changes only its shelf.
-    fn commit_unguarded(&self, batch: &[Record]) -> Result<(), JournalError> {
+    fn commit_unguarded(&self, batch: &[Record], notes: &[NoteEdit]) -> Result<(), JournalError> {
         let txn = self.write().map_err(storage)?;
         {
             let mut records = txn.open_table(RECORDS).map_err(storage)?;
@@ -788,6 +762,8 @@ impl RedbJournal {
                 let id = header.id().to_string();
                 let chain = header.chain().to_string();
                 let place = (chain.as_str(), record.number().get());
+                // A header alone never replaces the whole entry: the content
+                // stays, and only the shelf changes.
                 let kept = match record.delivery() {
                     Delivery::Withheld(_) => records
                         .get(id.as_str())
@@ -815,9 +791,35 @@ impl RedbJournal {
                     set_aside.insert(id.as_str(), ()).map_err(storage)?;
                 }
             }
+            let mut kept = txn.open_table(NOTES).map_err(storage)?;
+            for edit in notes {
+                match edit {
+                    NoteEdit::Keep(Note { name, value }) => {
+                        kept.insert(name.as_slice(), value.as_slice())
+                    }
+                    NoteEdit::Remove(name) => kept.remove(name.as_slice()),
+                }
+                .map_err(storage)?;
+            }
         }
         // Returning early above drops the transaction, which aborts it.
         txn.commit().map_err(commit_failed)
+    }
+
+    fn notes_unguarded(&self) -> Result<Vec<Note>, JournalError> {
+        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
+        let notes = read.open_table(NOTES).map_err(storage)?;
+        notes
+            .iter()
+            .map_err(storage)?
+            .map(|item| {
+                let (name, value) = item.map_err(storage)?;
+                Ok(Note {
+                    name: name.value().to_vec(),
+                    value: value.value().to_vec(),
+                })
+            })
+            .collect()
     }
 
     fn entry_unguarded(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {

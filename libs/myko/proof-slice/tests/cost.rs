@@ -10,7 +10,7 @@ use myko_entry::{
     ActsBy, ChainHead, ChainId, Content, Delivery, Entry, EntryId, Link, Place, Sequence,
     Signer as _, Starts,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record, Shelf};
 use myko_node::{Build, Clock, Comparison, Entropy, Env, HeadReading, Identity, Node, Verdict};
 use myko_proof_slice::{Outcome, Who, World, head_of, relaxed};
 
@@ -39,8 +39,16 @@ impl Journal for Counting {
         self.inner.start()
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.inner.commit(batch)
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
+        self.inner.commit_noted(batch, notes)
+    }
+
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        self.inner.notes()
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -66,14 +74,6 @@ impl Journal for Counting {
     fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
         self.read()?;
         self.inner.forks()
-    }
-
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.inner.note(notes)
-    }
-
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
-        self.inner.notes()
     }
 
     fn set_aside(&self) -> Result<Vec<Record>, JournalError> {

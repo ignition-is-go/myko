@@ -50,7 +50,7 @@ fn answers(w: &World, who: Who) -> Outcome<Answers> {
             .iter()
             .map(|part| Ok(node.list(w.project, part)?.value))
             .collect::<Outcome<_>>()?,
-        node.newest(&w.project)?,
+        node.newest_digest(&w.project)?,
     ))
 }
 

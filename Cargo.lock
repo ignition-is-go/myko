@@ -5715,10 +5715,14 @@ dependencies = [
 name = "myko-node-store"
 version = "8.1.0"
 dependencies = [
+ "anyhow",
  "blake3",
+ "chrono",
+ "dashmap",
  "flume 0.11.1",
  "getrandom 0.3.4",
  "myko",
+ "myko-auth",
  "myko-entry",
  "myko-journal",
  "myko-journal-redb",
@@ -5786,7 +5790,9 @@ dependencies = [
  "blake3",
  "myko-entry",
  "myko-journal",
+ "myko-journal-redb",
  "myko-node",
+ "tempfile",
  "thiserror 2.0.20",
 ]
 
@@ -5827,6 +5833,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "tungstenite",
  "url",
  "uuid",

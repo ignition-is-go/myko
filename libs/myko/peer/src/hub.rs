@@ -19,7 +19,7 @@ use myko_node::{Build, Env, Identity, Node, Taken};
 use crate::{
     channel::Channel,
     frame::{Binding, End, Frame, Front, OVERHEAD, Outcome, Proved, Terms},
-    held::Held,
+    held::{Held, Stored},
     options::{Limit, Options},
     turns::Class,
 };
@@ -441,13 +441,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let removals = self.removals_in(&after.records);
         // NOTE(ts): a walk that is under way took what was wanted before, so
         // its next reply would be read against the wrong wants.
-        if after.notes {
+        if !after.wants.is_empty() {
             self.wants = self.wants.wrapping_add(1);
-            self.noted.extend(self.node.roots());
             self.walk_everything();
         }
-        self.heed(before.records);
-        self.heed(after.records);
+        self.heed(before);
+        self.heed(after);
         self.pass_on(&removals);
         given
     }
@@ -524,10 +523,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         Ok(())
     }
 
-    /// Notes that these were stored.
-    fn heed(&mut self, records: Vec<Record>) {
+    /// Notes what was stored.
+    fn heed(&mut self, stored: Stored) {
+        self.noted.extend(stored.wants);
+        self.noted.extend(stored.knows);
         let mut roots: BTreeMap<Root, Vec<Record>> = BTreeMap::new();
-        for record in records {
+        for record in stored.records {
             if let Some(root) = self.node.root_of(&record.header().chain()) {
                 roots.entry(root).or_default().push(record);
             }
@@ -618,7 +619,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.flush();
         if self.stopped.is_none() {
             let stored = self.journal.take_stored();
-            self.heed(stored.records);
+            self.heed(stored);
             self.pump();
         }
         // NOTE(ts): asking reads the node and may read the journal.
