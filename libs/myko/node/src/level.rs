@@ -14,8 +14,8 @@ use std::{
 };
 
 use myko_entry::{
-    Content, Control, Delivery, Entry, EntryId, Majors, MigrationId, NodeId, Opened, RecordVersion,
-    Root, TypeName,
+    Content, Control, Delivery, Edit, EntityRef, Entry, EntryId, Majors, MigrationId, NodeId,
+    Opened, RecordVersion, Root, TypeName,
 };
 use myko_journal::Record;
 
@@ -34,6 +34,49 @@ pub type Upgrade = Arc<dyn Fn(&TypeName, &str, &[u8]) -> Option<Vec<u8>> + Send 
 pub type Lift =
     Arc<dyn Fn(&TypeName, &str, &[u8]) -> Result<Option<Vec<u8>>, LevelRefused> + Send + Sync>;
 
+/// Reads which entity one entity of a type is contained in, from its id and
+/// from the value of one field, or `None` when the field has none.
+///
+/// It must be pure, and every node that follows the containment must answer
+/// alike. An entity it gives `None` for is contained in nothing.
+pub type ReadContainer = Arc<dyn Fn(&str, Option<&[u8]>) -> Option<EntityRef> + Send + Sync>;
+
+/// How a build tells what an entity of one type is contained in.
+///
+/// It is one field and never two together, so one change says by itself where
+/// it places its entity, whatever else a node holds.
+#[derive(Clone)]
+pub struct Container {
+    field: Option<Arc<str>>,
+    read: ReadContainer,
+}
+
+impl Container {
+    pub(crate) fn field(&self) -> Option<&str> {
+        self.field.as_deref()
+    }
+
+    /// What the entity is contained in when the field has this value.
+    pub(crate) fn of(&self, id: &str, value: Option<&[u8]>) -> Option<EntityRef> {
+        (self.read)(id, value).map(|container| container.plain())
+    }
+
+    /// What `edit` places the entity in. A change that takes the value away
+    /// places it where its id alone does.
+    pub(crate) fn set_by(&self, id: &str, edit: &Edit) -> Option<EntityRef> {
+        let Edit::Fields(fields) = edit else {
+            return None;
+        };
+        let value = fields
+            .edits()
+            .iter()
+            .find(|edit| Some(&*edit.field) == self.field())?
+            .value
+            .as_ref()?;
+        self.of(id, Some(value.as_bytes()))
+    }
+}
+
 /// A type by its package and its name, whatever its major.
 type TypeKey = (Arc<str>, Arc<str>);
 
@@ -50,6 +93,7 @@ pub struct Build {
     fields: BTreeMap<TypeKey, BTreeSet<Arc<str>>>,
     controls: BTreeSet<Arc<str>>,
     requires: BTreeMap<(Arc<str>, u32), BTreeMap<Arc<str>, u32>>,
+    containers: BTreeMap<TypeKey, Container>,
 }
 
 impl fmt::Debug for Build {
@@ -73,6 +117,7 @@ impl Build {
             fields: BTreeMap::new(),
             controls: BTreeSet::new(),
             requires: BTreeMap::new(),
+            containers: BTreeMap::new(),
         }
     }
 
@@ -90,6 +135,7 @@ impl Build {
             fields: BTreeMap::new(),
             controls: BTreeSet::new(),
             requires: BTreeMap::new(),
+            containers: BTreeMap::new(),
         }
     }
 
@@ -153,6 +199,30 @@ impl Build {
             .or_default()
             .insert(other.into(), at_least);
         self
+    }
+
+    /// This build with the function that says what an entity of `ty` is
+    /// contained in, from its id and from the value of `field` if it goes by
+    /// one. It goes to a copy with the entity it is contained in, and is
+    /// removed when that entity is.
+    #[must_use]
+    pub fn contained(mut self, ty: &TypeName, field: Option<&str>, read: ReadContainer) -> Self {
+        let container = Container {
+            field: field.map(Into::into),
+            read,
+        };
+        self.containers
+            .insert((Arc::clone(&ty.package), Arc::clone(&ty.name)), container);
+        self
+    }
+
+    pub(crate) fn container(&self, ty: &TypeName) -> Option<&Container> {
+        self.containers
+            .get(&(Arc::clone(&ty.package), Arc::clone(&ty.name)))
+    }
+
+    pub(crate) fn has_containers(&self) -> bool {
+        !self.containers.is_empty()
     }
 
     pub(crate) const fn packages(&self) -> &BTreeMap<Arc<str>, u32> {
@@ -348,10 +418,10 @@ pub struct Migration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Readiness {
     pub level: u32,
-    /// The greatest major every designated node said it reads, when that is
+    /// The greatest major every holder said it reads, when that is
     /// above the level.
     pub to: Option<u32>,
-    /// The designated nodes that keep the level from the newest major any of
+    /// The holders that keep the level from the newest major any of
     /// them reads, with what each last said it reads. `None` for one that has
     /// said nothing.
     pub blocking: BTreeMap<NodeId, Option<u32>>,

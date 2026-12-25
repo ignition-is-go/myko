@@ -131,7 +131,7 @@ fn every_signature_counts_one_and_every_start_has_a_name() -> Outcome {
         w.mesh.restart(b)?;
         // The disk still counts what the starts before signed.
         assert_eq!(counted(&w, b, last)?, Some(last.count.get()));
-        assert_eq!(w.mesh.node(b)?.forgotten(), None);
+        assert_eq!(w.mesh.node(b)?.forgotten()?, None);
     }
     Ok(())
 }
@@ -195,7 +195,7 @@ fn a_restored_voter_is_told_by_its_own_signature() -> Outcome {
         // The voter that was not put back knows all of it.
         let step = answer(&mut w, b, a, &shown)?;
         assert!(!matches!(step.outcome, Some(Learned::Forgotten(_))));
-        assert_eq!(w.mesh.node(b)?.forgotten(), None);
+        assert_eq!(w.mesh.node(b)?.forgotten()?, None);
 
         let now = w.mesh.snapshot(b)?;
         w.mesh.roll_back(b, backup.clone())?;
@@ -204,16 +204,16 @@ fn a_restored_voter_is_told_by_its_own_signature() -> Outcome {
             return Err(format!("{shown:?} is taken: {step:?}").into());
         };
         assert!(step.send.is_empty() && marks.contains(&mark));
-        assert_eq!(w.mesh.node(b)?.forgotten(), Some(mark));
+        assert_eq!(w.mesh.node(b)?.forgotten()?, Some(mark));
         w.mesh.roll_back(b, now)?;
     }
 
     // An entry stands on this node as on every other, and tells it as well.
     w.mesh.roll_back(b, backup)?;
     assert_eq!(w.mesh.deliver(c, &entry)?, Verdict::Accepted);
-    assert_eq!(w.mesh.node(c)?.forgotten(), None);
+    assert_eq!(w.mesh.node(c)?.forgotten()?, None);
     assert_eq!(w.mesh.deliver(b, &entry)?, Verdict::Accepted);
-    let told = w.mesh.node(b)?.forgotten().ok_or("the entry shows it")?;
+    let told = w.mesh.node(b)?.forgotten()?.ok_or("the entry shows it")?;
     assert!(marks.contains(&told));
 
     // A mark alone tells nothing. Anybody can write one.
@@ -239,7 +239,7 @@ fn a_restored_voter_is_told_by_its_own_signature() -> Outcome {
     };
     let step = answer(&mut w, b, a, &lie)?;
     assert!(step.outcome.is_none() && step.send.is_empty());
-    assert_eq!(w.mesh.node(b)?.forgotten(), None);
+    assert_eq!(w.mesh.node(b)?.forgotten()?, None);
     Ok(())
 }
 
@@ -265,10 +265,10 @@ fn a_restored_sole_voter_is_told_by_its_entry() -> Outcome {
     assert_eq!(counted(&w, a, &mark)?, Some(1));
     w.mesh.restart(a)?;
     w.mesh.deliver(a, &entry)?;
-    assert_eq!(w.mesh.node(a)?.forgotten(), None);
+    assert_eq!(w.mesh.node(a)?.forgotten()?, None);
     w.mesh.roll_back(a, backup)?;
     w.mesh.deliver(a, &entry)?;
-    assert_eq!(w.mesh.node(a)?.forgotten(), Some(mark));
+    assert_eq!(w.mesh.node(a)?.forgotten()?, Some(mark));
     Ok(())
 }
 
@@ -308,7 +308,7 @@ fn a_signature_that_never_left_is_no_rollback() -> Outcome {
                 Err(_) => decided(&mut w, [a, b], level(2)?, 1)?,
             };
             w.mesh.deliver(b, &entry)?;
-            assert_eq!(w.mesh.node(b)?.forgotten(), None, "{failure:?} {fails_at}");
+            assert_eq!(w.mesh.node(b)?.forgotten()?, None, "{failure:?} {fails_at}");
         }
     }
     Ok(())

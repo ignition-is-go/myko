@@ -156,7 +156,7 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
         let ty = TypeName::new("fixture-notes", "Ranked", 3);
         let subject = myko_entry::Subject::Entity("a".into());
         let shown = node.shown(root, &ty, &subject, "note");
-        assert_eq!(shown, Shown::Absent);
+        assert_eq!(shown.value, Shown::Absent);
     }
     // The crate that `Mark` left is not linked any more, and a build that
     // knows it there says so all the same.
@@ -335,7 +335,7 @@ fn a_node_serves_on_rows_of_a_type_that_its_build_does_not_know() {
             3 => Shown::Value(value),
             _ => Shown::Older { value, major: 3 },
         };
-        assert_eq!(shown, expected);
+        assert_eq!(shown.value, expected);
     }
     for folder in [source, relay] {
         std::fs::remove_dir_all(&folder).unwrap();

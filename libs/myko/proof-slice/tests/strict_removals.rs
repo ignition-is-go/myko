@@ -37,7 +37,7 @@ fn value(text: &[u8]) -> Shown {
 fn verdict(w: &World, at: Who, entry: &Entry) -> Outcome<Verdict> {
     Ok(w.mesh
         .node(at)?
-        .standing_of(&entry.header().id())
+        .standing_of(&entry.header().id())?
         .ok_or("the entry is kept")?
         .verdict)
 }
@@ -241,7 +241,7 @@ fn a_version_stands_through_any_copy_of_it() -> Outcome {
     let settled = w
         .mesh
         .node(c)?
-        .standing_of(&high.header().id())
+        .standing_of(&high.header().id())?
         .ok_or("the copy is kept")?;
     assert!(settled.is_settled(), "{settled:?}");
     assert_eq!(shown(&w, c)?, value(b"one"));

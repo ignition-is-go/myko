@@ -262,6 +262,19 @@ impl Durable {
     pub const fn number(&self) -> Sequence {
         self.number
     }
+
+    /// The delivery with its content left out.
+    #[must_use]
+    pub fn withhold(self) -> Self {
+        let header = match self.delivery {
+            Delivery::Full(entry) => entry.header().clone(),
+            Delivery::Withheld(header) => header,
+        };
+        Self {
+            delivery: Delivery::Withheld(header),
+            number: self.number,
+        }
+    }
 }
 
 impl Durable {
@@ -384,6 +397,12 @@ impl Unverified {
 
     /// The header as claimed. Use it to find the chain's key, and for nothing
     /// that trusts the entry.
+    /// Whether it carries the content, and not the header alone.
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        matches!(self.0, Delivery::Full(_))
+    }
+
     #[must_use]
     pub const fn header(&self) -> &SignedHeader {
         self.0.header()

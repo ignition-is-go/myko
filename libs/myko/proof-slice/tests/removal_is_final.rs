@@ -64,7 +64,7 @@ fn knowing(content: &Content, removals: &[&Entry]) -> Outcome<Content> {
 fn stands(w: &World, at: Who, entry: &Entry) -> Outcome<Standing> {
     Ok(w.mesh
         .node(at)?
-        .standing_of(&entry.header().id())
+        .standing_of(&entry.header().id())?
         .ok_or("the node does not keep it")?)
 }
 

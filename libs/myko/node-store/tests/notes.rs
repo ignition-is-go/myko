@@ -8,7 +8,7 @@ mod common;
 use std::{cell::RefCell, rc::Rc};
 
 use myko_entry::{ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node_store::{Grouped, NodeStore};
 
@@ -30,7 +30,11 @@ impl Journal for Watched {
     fn start(&mut self) -> Result<Starts, JournalError> {
         self.disk.start()
     }
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         let mut seen = self.seen.borrow_mut();
         if seen.fails {
             return Err(JournalError("the disk failed".to_owned()));
@@ -96,14 +100,14 @@ fn a_note_is_stored_at_once_with_every_entry_that_waits() {
     seen.borrow_mut().fails = true;
     assert!(
         journal
-            .commit_noted(Vec::new(), vec![note.clone()])
+            .commit_noted(Vec::new(), vec![note.clone().into()])
             .is_err()
     );
     assert_eq!(journal.notes(), Ok(Vec::new()));
     assert_eq!(journal.waiting(), 1, "the entry still waits");
     seen.borrow_mut().fails = false;
     journal
-        .commit_noted(Vec::new(), vec![note.clone()])
+        .commit_noted(Vec::new(), vec![note.clone().into()])
         .unwrap();
     assert_eq!(seen.borrow().commits, [(1, 1)]);
     assert_eq!(journal.notes(), Ok(vec![note]));

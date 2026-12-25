@@ -37,7 +37,7 @@ use std::{
 pub use checked::Checked;
 use header::{FLAGS_AT, Header};
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, Starts, stored};
-use myko_journal::{Journal, JournalError, Note, Record, Shelf};
+use myko_journal::{Journal, JournalError, Note, NoteEdit, Record, Shelf};
 use probe::{Probe, Shared};
 pub use redb::StorageBackend;
 use redb::{
@@ -61,11 +61,13 @@ const STARTS_KEY: &str = "starts";
 pub const FORMAT: &str = "myko-journal-redb";
 /// The table layout this build reads and writes.
 ///
-/// Layout 1 kept each chain's key in its own table, and layout 2 had no notes. Layout 3 was
-/// given to two different tables of notes while they were built apart. Layout 4 holds changes
-/// that do not name their transaction, and layout 5 holds receipts that name no removal. None of
-/// them is read.
-pub const LAYOUT: u32 = 6;
+/// Layout 1 kept each chain's key in its own table, and layout 2 had no
+/// notes. Layouts 3 and 4 were given to forms that were built apart, and a
+/// node that opened one could miss what a voter or a walk kept there. Layout 5
+/// was given to notes that nothing removes, and to changes that do not name
+/// their transaction. Layout 6 was given to receipts that name removals and to
+/// the notes of walks apart from each other. None of them is read.
+pub const LAYOUT: u32 = 7;
 
 /// The environment variable that sets the bytes of page cache of a journal
 /// opened without [`Options::cache_size`].
@@ -732,7 +734,11 @@ impl Journal for RedbJournal {
         self.writing(|| self.start_unguarded())
     }
 
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         self.writing(|| self.commit_unguarded(&batch, &notes))
     }
 
@@ -790,7 +796,7 @@ impl RedbJournal {
         Ok(Starts(starts))
     }
 
-    fn commit_unguarded(&self, batch: &[Record], notes: &[Note]) -> Result<(), JournalError> {
+    fn commit_unguarded(&self, batch: &[Record], notes: &[NoteEdit]) -> Result<(), JournalError> {
         let txn = self.write().map_err(storage)?;
         {
             let mut records = txn.open_table(RECORDS).map_err(storage)?;
@@ -833,9 +839,14 @@ impl RedbJournal {
                 }
             }
             let mut kept = txn.open_table(NOTES).map_err(storage)?;
-            for Note { name, value } in notes {
-                kept.insert(name.as_slice(), value.as_slice())
-                    .map_err(storage)?;
+            for edit in notes {
+                match edit {
+                    NoteEdit::Keep(Note { name, value }) => {
+                        kept.insert(name.as_slice(), value.as_slice())
+                    }
+                    NoteEdit::Remove(name) => kept.remove(name.as_slice()),
+                }
+                .map_err(storage)?;
             }
         }
         // Returning early above drops the transaction, which aborts it.

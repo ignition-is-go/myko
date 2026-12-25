@@ -220,7 +220,7 @@ fn forked_chain() -> Outcome {
     assert_eq!(w.mesh.deliver(right_node, &left)?, Verdict::Forked(fork));
     for node in [left_node, right_node] {
         let node = w.mesh.node(node)?;
-        assert!(node.is_frozen(&fork.key));
+        assert!(node.is_frozen(&fork.key)?);
         assert_eq!(node.head(&fork.chain)?, HeadReading::Forked(fork));
         assert_eq!(node.journal().at(&fork.chain, fork.number)?.len(), 2);
     }
@@ -329,7 +329,7 @@ fn restore_then_write() -> Outcome {
         w.mesh.handover(peer, &caught_up)?,
         Some(replacement.handover)
     );
-    assert!(!w.mesh.node(peer)?.is_frozen(&old_key));
+    assert!(!w.mesh.node(peer)?.is_frozen(&old_key)?);
     // A node that learns of the handover first still takes the old key's
     // entry from before it.
     let late = w.mesh.start("late")?;
@@ -382,7 +382,7 @@ fn restore_then_write() -> Outcome {
         w.mesh.deliver(peer, &unaware)?,
         Verdict::Forked(_)
     ));
-    assert!(w.mesh.node(peer)?.is_frozen(&w.mesh.node(node)?.key()));
+    assert!(w.mesh.node(peer)?.is_frozen(&w.mesh.node(node)?.key())?);
     for branch in [&lost, &unaware] {
         assert_eq!(w.mesh.shelf(peer, branch)?, Some(Shelf::Held));
     }
@@ -422,7 +422,7 @@ fn cloned_machine() -> Outcome {
     let Verdict::Forked(fork) = w.mesh.deliver(peer, &second)? else {
         return Err("the second copy's entry did not fork the chain".into());
     };
-    assert!(w.mesh.node(peer)?.is_frozen(&key));
+    assert!(w.mesh.node(peer)?.is_frozen(&key)?);
     for work in [&first, &past_first, &second] {
         assert_eq!(w.mesh.shelf(peer, work)?, Some(Shelf::Held));
     }
@@ -481,7 +481,7 @@ fn cloned_machine() -> Outcome {
     let theirs_first = w.mesh.write(copy, w.project, "note", "title", b"theirs")?;
     assert_eq!(w.mesh.deliver(peer, &ours_first)?, Verdict::Accepted);
     assert_eq!(w.mesh.deliver(peer, &theirs_first)?, Verdict::Held);
-    assert!(w.mesh.node(peer)?.is_frozen(&key));
+    assert!(w.mesh.node(peer)?.is_frozen(&key)?);
     assert_ne!(w.mesh.shelf(peer, &theirs_first)?, Some(Shelf::Accepted));
     Ok(())
 }

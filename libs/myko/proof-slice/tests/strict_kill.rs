@@ -40,7 +40,7 @@ use myko_entry::{
     Millis, Motion, NodeId, NodeList, Proposal, RecordId, RecordVersion, Root, Round, Sequence,
     Starts, Term, ThingId, WallTime,
 };
-use myko_journal::{Journal, JournalError, Note, Record};
+use myko_journal::{Journal, JournalError, Note, NoteEdit, Record};
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node::{Build, Clock, Entropy, Env, Identity, Node, Outcome as Learned, Step};
 use myko_proof_slice::{EVERY_ROLE, Outcome, note, relaxed};
@@ -112,7 +112,11 @@ impl Journal for Stopping {
         self.inner.start()
     }
 
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         self.commits.set(self.commits.get().map(|count| count + 1));
         self.reach("before");
         self.inner.commit_noted(batch, notes)?;
@@ -210,6 +214,8 @@ impl Voters {
         })?;
         let (thing, second) = self.nodes[0].found_thing(owner, note())?;
         for node in self.nodes.iter_mut().skip(1) {
+            node.want(Root::Principal(owner), [])?;
+            node.want(Root::Thing(thing), [])?;
             for entry in [&first, &second] {
                 node.receive(&Delivery::Full(entry.clone()).encode())?;
             }

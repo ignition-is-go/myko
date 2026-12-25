@@ -144,7 +144,7 @@ impl Timed {
             .w
             .mesh
             .node(self.receiver)?
-            .standing_of(&self.write.header().id())
+            .standing_of(&self.write.header().id())?
             .map(|standing| (standing.verdict, standing.provisional)))
     }
 
@@ -351,7 +351,11 @@ fn a_statement_without_a_start_or_an_end_is_never_a_matter_of_time() -> Outcome 
     for entry in [&grant, &write] {
         assert_eq!(w.mesh.deliver(receiver, entry)?, Verdict::Accepted);
     }
-    assert!(!w.mesh.node(receiver)?.is_provisional(&write.header().id()));
+    assert!(
+        !w.mesh
+            .node(receiver)?
+            .is_provisional(&write.header().id())?
+    );
     Ok(())
 }
 
@@ -395,7 +399,7 @@ fn stands_in_each_order(
         let standing = w
             .mesh
             .node(reader)?
-            .standing_of(&write)
+            .standing_of(&write)?
             .ok_or("the write is kept")?;
         assert_eq!(&standing.verdict, verdict, "{case}, order {turn}");
         assert_eq!(standing.lacks, None);

@@ -10,7 +10,7 @@ use myko_entry::{
     ActsBy, ChainHead, ChainId, Content, Delivery, Entry, EntryId, Link, Place, Sequence,
     Signer as _, Starts,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record, Shelf};
 use myko_node::{Build, Clock, Comparison, Entropy, Env, HeadReading, Identity, Node, Verdict};
 use myko_proof_slice::{Outcome, Who, World, head_of, relaxed};
 
@@ -39,7 +39,11 @@ impl Journal for Counting {
         self.inner.start()
     }
 
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         self.inner.commit_noted(batch, notes)
     }
 

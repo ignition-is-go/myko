@@ -36,7 +36,7 @@ fn removal_of(statement: &Entry, last: &[&Entry]) -> Outcome<Content> {
 fn stands(w: &World, at: Who, entry: &Entry) -> Outcome<Standing> {
     Ok(w.mesh
         .node(at)?
-        .standing_of(&entry.header().id())
+        .standing_of(&entry.header().id())?
         .ok_or("the node does not keep it")?)
 }
 
@@ -679,7 +679,7 @@ fn an_ordinary_history_is_covered_as_it_arrives() -> Outcome {
                 if *at <= round
                     && w.mesh
                         .node(*to)?
-                        .standing_of(&entry.header().id())
+                        .standing_of(&entry.header().id())?
                         .is_none()
                 {
                     w.mesh.deliver(*to, entry)?;
@@ -692,7 +692,7 @@ fn an_ordinary_history_is_covered_as_it_arrives() -> Outcome {
                         continue;
                     }
                     // A receipt could name it as soon as its chain is linked.
-                    let linked = w.mesh.node(voter)?.standing_of(&write.header().id());
+                    let linked = w.mesh.node(voter)?.standing_of(&write.header().id())?;
                     if held.is_none()
                         && linked.is_some_and(|stands| {
                             !matches!(

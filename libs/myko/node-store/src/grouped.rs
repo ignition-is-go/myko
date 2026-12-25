@@ -8,7 +8,7 @@ use std::{
 };
 
 use myko_entry::{ChainHead, ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
 
 /// A journal over `J` whose commits wait for [`Grouped::flush`].
 ///
@@ -135,6 +135,9 @@ impl<J: Journal> Grouped<J> {
     ///
     /// A node that wrote them has them in its state, so its owner opens
     /// another one.
+    ///
+    /// NOTE(ts): no reply of a walk may be taken in between the count and this.
+    /// It writes notes, and those take all that waits to the disk with them.
     pub(crate) fn take_back(&self, count: usize) -> Result<(), JournalError> {
         let mut batch = std::mem::take(&mut *self.waiting.borrow_mut()).batch;
         batch.truncate(count);
@@ -175,7 +178,7 @@ impl<J: Journal> Grouped<J> {
         Ok(std::mem::take(&mut *self.untold.borrow_mut()))
     }
 
-    fn flush_noted(&self, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn flush_noted(&self, notes: Vec<NoteEdit>) -> Result<(), JournalError> {
         let batch = self.waiting.borrow().batch.clone();
         if batch.is_empty() && notes.is_empty() {
             return Ok(());
@@ -204,7 +207,7 @@ impl<J: Journal> Grouped<J> {
     ///
     /// A note that failed does not wait. The node that wrote it is stopped and
     /// its answer never left.
-    fn take_in(&self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn take_in(&self, batch: Vec<Record>, notes: Vec<NoteEdit>) -> Result<(), JournalError> {
         let mut waiting = self.waiting.borrow_mut();
         waiting.index.commit(batch.clone())?;
         waiting.batch.extend(batch);
@@ -249,7 +252,11 @@ impl<J: Journal> Journal for Shared<J> {
         self.0.count_start()
     }
 
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         self.0.take_in(batch, notes)
     }
 
@@ -287,7 +294,11 @@ impl<J: Journal> Journal for Grouped<J> {
         self.count_start()
     }
 
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         self.take_in(batch, notes)
     }
 
@@ -364,7 +375,7 @@ impl<J: Journal> Journal for Grouped<J> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use myko_journal::{Journal as _, MemoryJournal, Note};
+    use myko_journal::{Journal as _, MemoryJournal, Note, NoteEdit};
     use myko_journal_redb::{Options, RedbJournal};
 
     use super::Grouped;
@@ -389,7 +400,9 @@ mod tests {
             name: b"key".to_vec(),
             value: b"value".to_vec(),
         };
-        journal.commit_noted(Vec::new(), vec![note]).unwrap();
+        journal
+            .commit_noted(Vec::new(), vec![NoteEdit::Keep(note)])
+            .unwrap();
         assert_eq!(journal.waiting(), 0);
         assert_eq!(journal.flush_records().unwrap(), [record]);
         assert_eq!(journal.flush_records().unwrap(), []);
