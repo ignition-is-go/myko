@@ -445,7 +445,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(is_new)
     }
 
-    /// Forgets that `chain` is left out, once all that was seen of it is held.
+    /// Forgets that the chain of `id` is left out, once this node holds an entry
+    /// as far on as was seen. Whatever is missing before that one is a gap by
+    /// itself.
     pub(in crate::node) fn end_left_out(
         &mut self,
         root: Root,
@@ -457,7 +459,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let (chain, number) = (kept.chain, kept.number);
         let noted = self.walks.left_out.get(&root);
         let noted = noted.and_then(|noted| noted.get(&chain));
-        if noted.is_none_or(|left| left.head.number > number) || !self.engine.is_linked(id) {
+        if noted.is_none_or(|left| left.head.number > number) {
             return Ok(());
         }
         self.note(vec![NoteEdit::Remove(left_key(&root, chain))], |node| {
@@ -543,7 +545,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         walk.apart = apart;
         if walk.pass == Pass::Rest {
             walk.begin_again(Pass::Again);
-        } else if (walk.unfit > 0 || is_late) && walk.pass != Pass::Last {
+        } else if is_late && walk.pass != Pass::Last {
             walk.begin_again(Pass::Last);
         } else {
             walk.stage = Stage::Done(if walk.unfit > 0 {
@@ -914,7 +916,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 headers.add(chain, self.engine.fork_point(&chain), number, id);
             }
         }
-        headers.past.extend(self.engine.unheld_removals(root));
         for head in self.engine.reported(root) {
             if let Some(from) = self.unheld(head)
                 && !self.engine.is_linked(&head.entry)
@@ -1058,7 +1059,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 let brought = self.take_entries(walk, &entries)?;
                 self.take_facts(walk, &agreed, &outside, &labels)?;
                 self.go_past(walk, done);
-                self.pass_unfit(walk, &brought.unfit);
                 Ok(brought.taken)
             }
             _ => {
@@ -1138,7 +1138,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             // owns the root. It would ask for them for ever.
             if !brought.is_new
                 && !brought.given.is_empty()
-                && !self.engine.foundings(&walk.root).is_empty()
                 && self.engine.owner(&walk.root).is_err()
             {
                 walk.stage = Stage::Done(End::BrokenOff);
@@ -1150,11 +1149,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             // It may be that this node takes none of what the source gave.
             // It goes on with the chains after that.
             let last = brought.given.iter().map(|(chain, _)| *chain).max();
-            let is_next = last > walk.after
-                && walk
-                    .until
-                    .is_none_or(|until| last.is_some_and(|last| last <= until));
-            if is_next {
+            if last > walk.after {
                 walk.skipped = true;
                 walk.after = last;
                 walk.count_walked(walked);
@@ -1177,8 +1172,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         };
         // NOTE(ts): it stays before a chain that it has to ask of again: the
         // one that the page ends in, one with an entry that this node did not
-        // take, and one that the source knows another branch of. For one that
-        // there was no room for, or that is left out, it would ask in vain.
+        // take, and one that the source knows another branch of. One that is
+        // left out it goes past, or a source would pay for each of them.
         let refused = brought
             .given
             .iter()
@@ -1190,7 +1185,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .map(|head| head.chain);
         let stop = refused
             .chain([*open])
-            .filter(|chain| !brought.unfit.contains(chain) && !brought.left.contains_key(chain))
+            .filter(|chain| !brought.left.contains_key(chain))
             .chain(apart)
             .min();
         let past = walk
@@ -1610,7 +1605,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         for end in &*ends {
             self.pass_back(passed, end, new.number);
         }
-        if ends.contains(id) || passed.all.contains(id) {
+        if passed.all.contains(id) {
             return;
         }
         let least = ends
@@ -1662,23 +1657,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             _ => false,
         };
         if past > 0 || is_held {
-            walk.tally.passed = walk.tally.passed.saturating_add(1);
-        }
-    }
-
-    /// Asks nothing more of the chains that there was no room for. The rest of
-    /// each would not fit either.
-    fn pass_unfit(&self, walk: &mut Walk, unfit: &BTreeSet<ChainId>) {
-        let was = walk.queue.len();
-        walk.queue.retain(|item| match item {
-            Item::Run(chain, ..) => !unfit.contains(chain),
-            Item::Lacks(id) => self
-                .engine
-                .kept(id)
-                .is_none_or(|kept| !unfit.contains(&kept.chain)),
-            Item::Rests(_) => true,
-        });
-        if walk.queue.len() < was {
             walk.tally.passed = walk.tally.passed.saturating_add(1);
         }
     }
@@ -1887,7 +1865,7 @@ impl Walk {
         // NOTE(ts): what this node did not take of a chain can be of any part.
         let walked: BTreeSet<Part> = walked
             .iter()
-            .filter(|_| !self.skipped && self.unfit == 0)
+            .filter(|_| !self.skipped)
             .filter_map(|place| self.parts.get(usize::try_from(*place).ok()?))
             .cloned()
             .collect();

@@ -697,17 +697,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Whether nothing that `kept` says can change what this node shows,
     /// since its signer has no right to write there.
     ///
-    /// Of a signer that nothing names it is said only of what the owner's
-    /// nodes did not give. They answer for the rest, and this node may not be
-    /// shown what names it.
+    /// Where that is open it is said only of what the owner's nodes did not
+    /// give. They answer for the rest, and this node may not be shown what
+    /// names its signer.
     fn says_nothing(&self, kept: &Kept) -> bool {
         match self.engine.right(kept) {
             Right::Yes => false,
             Right::No => true,
-            Right::Open => {
-                self.engine.is_under(&kept.root, &kept.chain)
-                    || self.is_charged(&kept.root, &kept.id)
-            }
+            Right::Open => self.is_charged(&kept.root, &kept.id),
         }
     }
 

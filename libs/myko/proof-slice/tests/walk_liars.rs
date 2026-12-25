@@ -6,6 +6,8 @@
 
 mod writers;
 
+use std::collections::BTreeSet;
+
 use myko_entry::{
     ActsBy, Ask, Bookmark, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId,
     Keypair, Link, ListVersion, Opens, Part, Place, Placing, Receipt, Reply, Scope, Sequence,
@@ -972,16 +974,77 @@ fn what_a_reply_says_again_costs_little() -> Outcome {
     let reply = Reply::Named {
         entries: Vec::new(),
         by: vec![last],
-        outside: vec![(0, all.clone()); 20_000],
-        labels: vec![(None, all); 20_000],
+        outside: vec![(0, all.clone()); 200_000],
+        labels: vec![(None, all); 200_000],
         done: 1,
     }
     .encode();
     let began = std::time::Instant::now();
     node.take_reply(&mut walk, &reply)?;
     let took = began.elapsed();
-    println!("40000 statements took {took:?}");
+    println!("400000 statements took {took:?}");
     assert!(took.as_secs() < 2, "{took:?}");
+    Ok(())
+}
+
+/// While a walk asks about headers, a receipt comes that names more. The asker
+/// asks about what is new alone. Else each receipt would let a source have all
+/// of the other questions put to it again.
+#[test]
+fn a_receipt_has_no_question_asked_twice() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let writer = Writer::new(&mut w, a, 5)?;
+    let other = Writer::new(&mut w, a, 6)?;
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    // One chain has two branches, so what is past its fork is asked by id.
+    let line = changes_of(&w, a, &writer.key, 4, None)?;
+    let first = head_of(line.first().ok_or("a first one")?)?;
+    let place = Place::Next(Link::after(&first).ok_or("the chain is full")?);
+    let change = w.mesh.change(a, w.owner, relaxed("b", "title", b"twin")?)?;
+    let content = Content::Change(Box::new(change));
+    let twin = w.mesh.forge_with_key(&writer.key, a, place, &content)?;
+    let straight = changes_of(&w, a, &other.key, 4, None)?;
+    for entry in line.iter().chain([&twin]).chain(&straight) {
+        w.mesh.deliver_header(b, entry)?;
+    }
+    let mut late = Writer::new(&mut w, a, 7)?;
+    w.mesh.relay(a, b, &signer, None)?;
+    late.write(&mut w, &[a], "late")?;
+    let receipt = w.mesh.receipt(a, w.project)?;
+    let mut give = vec![Delivery::Full(receipt).encode()];
+    let source = w.mesh.node(liar)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source)?;
+    let _ask = node.ask(&mut walk, ROOM)?.ok_or("nothing to ask")?;
+    node.take_reply(&mut walk, &page(Vec::new(), Vec::new(), false).encode())?;
+    let (mut numbers, mut ids, mut asks) = (BTreeSet::new(), BTreeSet::new(), 0);
+    while let Some(ask) = node.ask(&mut walk, ROOM)? {
+        let Ask::Named { runs, lacks, .. } = Ask::decode(&ask)? else {
+            break;
+        };
+        asks += 1;
+        for (chain, runs) in runs {
+            for (from, to) in runs {
+                for number in from.get()..=to.get() {
+                    assert!(numbers.insert((chain, number)), "{chain} {number} again");
+                }
+            }
+        }
+        for id in lacks {
+            assert!(ids.insert(id), "{id} again");
+        }
+        let reply = Reply::Named {
+            entries: std::mem::take(&mut give),
+            by: Vec::new(),
+            outside: Vec::new(),
+            labels: Vec::new(),
+            done: u64::MAX,
+        };
+        node.take_reply(&mut walk, &reply.encode())?;
+    }
+    assert!(asks > 1, "the receipt named nothing new");
+    assert!(!numbers.is_empty() && !ids.is_empty());
     Ok(())
 }
 

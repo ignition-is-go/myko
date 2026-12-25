@@ -37,8 +37,8 @@ use myko_journal::Shelf;
 
 use super::{
     Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Refusal, Rests, Standing,
-    Verdict, View, admit, answer, is_judged, is_past_fork, judge, judge_force, link, obstacle,
-    owner, rests_on, speaks_for, uncut, under, votes,
+    Verdict, View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner, rests_on,
+    speaks_for, uncut, under, votes,
 };
 use crate::verdict::{ChainStop, Fork, StoppedBy};
 
@@ -1785,25 +1785,12 @@ impl Engine {
     /// The same, by one statement that lets the signer write.
     fn right_by(&self, kept: &Kept, id: &EntryId) -> Right {
         let force = under(&self.facts, kept, id, self.now, &mut Reads::default());
-        if force.lapse.is_some() {
-            return if force.is_cut_for_good() {
-                Right::No
-            } else {
-                Right::Open
-            };
-        }
-        // NOTE(ts): a removal names the last entry that it leaves, and that
-        // one may not be here. Then only the first entry with each number may
-        // come before it. Else its signer could write there without end.
-        let is_removed = || {
-            let halves = self.facts.acceptances_of(id);
-            let mut parts = std::iter::once(id).chain(&halves);
-            parts.any(|part| !self.facts.removals_of(part).is_empty())
-        };
-        if force.provisional && is_past_fork(&self.facts, kept) && is_removed() {
-            Right::Open
-        } else {
+        if force.lapse.is_none() {
             Right::Yes
+        } else if force.is_cut_for_good() {
+            Right::No
+        } else {
+            Right::Open
         }
     }
 

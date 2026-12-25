@@ -9,9 +9,9 @@ mod writers;
 use std::collections::BTreeSet;
 
 use myko_entry::{
-    Access, ActsBy, ChainHead, Content, Delivery, Entry, EntryId, Grant, Holder, Link, ListVersion,
-    Opens, Part, Place, Receipt, Removal, Removed, Reply, Roles, Root, Scope, Signer as _, Signs,
-    Statement, WallTime,
+    Access, ActsBy, Ask, ChainHead, Content, Delivery, Entry, EntryId, Grant, Holder, Link,
+    ListVersion, Opens, Part, Place, Receipt, Removal, Removed, Reply, Roles, Root, Scope,
+    Signer as _, Signs, Statement, Unverified, WallTime,
 };
 use myko_journal::Journal as _;
 use myko_node::{End, Gap, Limits, Verdict};
@@ -129,6 +129,170 @@ fn a_chain_that_was_left_out_is_asked_for_once_its_signer_may_write() -> Outcome
     let waits = |gap: &Gap| matches!(gap, Gap::Unjudged(_));
     assert!(gaps(&w, b)?.iter().all(waits));
     assert_eq!(notes_of(&w, b, b'o')?, 0);
+    Ok(())
+}
+
+/// The right to write can come in the walk that left the chain out before. The
+/// same walk asks for the chain again then.
+#[test]
+fn a_right_that_comes_in_a_walk_has_it_ask_again() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let reader = guest(&mut w, a, "reader")?;
+    // One that is not believed, or nothing would be left out.
+    let from = guest(&mut w, a, "source")?;
+    w.mesh
+        .node_mut(from)?
+        .want(w.project, [Part::Of(Scope::Root)])?;
+    w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+    w.mesh.walk(a, b, w.project)?;
+    let all = signed(&w, reader, EntryId::LEAST, 5)?;
+    let grant = w.mesh.grant(a, w.project, reader, "a")?;
+    for entry in &all {
+        w.mesh.deliver(a, entry)?;
+    }
+    w.mesh.walk(a, from, w.project)?;
+    // The headers come before the grant does.
+    let headers = all
+        .iter()
+        .map(|entry| Delivery::Withheld(entry.header().clone()).encode());
+    let entries = headers.chain([Delivery::Full(grant).encode()]).collect();
+    let source = w.mesh.node(from)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source)?;
+    let _ask = node.ask(&mut walk, ROOM)?.ok_or("nothing to ask")?;
+    let reply = Reply::Entries {
+        entries,
+        walked: Vec::new(),
+        heads: Vec::new(),
+        more: false,
+    };
+    node.take_reply(&mut walk, &reply.encode())?;
+    while w.mesh.step(&mut walk, from, b, ROOM, |_| ())?.is_some() {}
+    assert_eq!(walk.end(), Some(End::Through));
+    for entry in &all {
+        assert!(w.mesh.node(b)?.verdict_of(&entry.header().id())?.is_some());
+    }
+    Ok(())
+}
+
+/// A second right that comes in the pass after the first one is not asked for
+/// in the same walk any more. So that walk is not through.
+#[test]
+fn a_right_that_comes_in_the_last_pass_leaves_the_walk_broken_off() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let readers = [guest(&mut w, a, "one")?, guest(&mut w, a, "two")?];
+    w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+    w.mesh.walk(a, b, w.project)?;
+    let mut first = Vec::new();
+    for reader in readers {
+        for entry in signed(&w, reader, EntryId::LEAST, 1)? {
+            first.push(Delivery::Withheld(entry.header().clone()).encode());
+        }
+    }
+    let mut grants = Vec::new();
+    for reader in readers {
+        let grant = w.mesh.grant(a, w.project, reader, "a")?;
+        grants.push(Delivery::Full(grant).encode());
+    }
+    let second = grants.split_off(1);
+    first.extend(grants);
+    let mut pages = [first, second].into_iter();
+    let source = w.mesh.node(readers[0])?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source)?;
+    while let Some(ask) = node.ask(&mut walk, ROOM)? {
+        let reply = if matches!(Ask::decode(&ask)?, Ask::Entries { .. }) {
+            Reply::Entries {
+                entries: pages.next().ok_or("a third pass")?,
+                walked: Vec::new(),
+                heads: Vec::new(),
+                more: false,
+            }
+        } else {
+            Reply::Named {
+                entries: Vec::new(),
+                by: Vec::new(),
+                outside: Vec::new(),
+                labels: Vec::new(),
+                done: u64::MAX,
+            }
+        };
+        node.take_reply(&mut walk, &reply.encode())?;
+    }
+    assert_eq!(pages.len(), 0);
+    assert_eq!(walk.end(), Some(End::BrokenOff));
+    Ok(())
+}
+
+/// An honest source can hold many chains that this node leaves out. To pass
+/// them gets the walk further, so the source is not at fault.
+#[test]
+fn many_chains_that_are_left_out_are_no_fault_of_the_source() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+    let mut chains = BTreeSet::new();
+    let mut all = Vec::new();
+    for number in 0..40 {
+        let reader = guest(&mut w, a, &format!("reader {number}"))?;
+        for entry in signed(&w, reader, EntryId::LEAST, 3)? {
+            all.push(entry.clone());
+            chains.insert(entry.header().chain());
+        }
+    }
+    let from = guest(&mut w, a, "source")?;
+    w.mesh
+        .node_mut(from)?
+        .want(w.project, [Part::Of(Scope::Root)])?;
+    w.mesh.walk(a, b, w.project)?;
+    for entry in &all {
+        w.mesh.deliver(a, entry)?;
+    }
+    w.mesh.walk(a, from, w.project)?;
+    let few = Limits {
+        idle: 2,
+        ..Limits::default()
+    };
+    let source = w.mesh.node(from)?.key();
+    for _ in 0..3 {
+        let mut walk = w.mesh.node(b)?.walk_within(w.project, source, few)?;
+        while w.mesh.step(&mut walk, from, b, 1_500, |_| ())?.is_some() {}
+        assert_eq!(walk.end(), Some(End::Through));
+        let answer = w.mesh.node(b)?.list(w.project, &Part::All)?;
+        assert_eq!(answer.left_out.len(), chains.len());
+        assert!(answer.is_complete(), "{:?}", answer.gaps);
+    }
+    Ok(())
+}
+
+/// The node can stop after it stored the last entry of a chain that was left
+/// out, and before it drops the note. No walk brings that entry again, so the
+/// note must say nothing by itself.
+#[test]
+fn a_note_that_outlives_what_it_is_of_is_no_gap() -> Outcome {
+    let mut has_stopped_between = false;
+    for works in 0..6 {
+        let (mut w, [a, b]) = World::pair()?;
+        let reader = guest(&mut w, a, "reader")?;
+        w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+        w.mesh.walk(a, b, w.project)?;
+        let grant = w.mesh.grant(a, w.project, reader, "a")?;
+        let all = signed(&w, reader, grant.header().id(), 1)?;
+        let entry = all.first().ok_or("an entry")?;
+        give_headers(&mut w, reader, b, &all)?;
+        w.mesh.deliver(b, &grant)?;
+        assert_eq!(notes_of(&w, b, b'o')?, 1);
+        w.mesh.fail_after(b, Some(works), false)?;
+        let result = w.mesh.deliver(b, entry);
+        w.mesh.fail_after(b, None, false)?;
+        w.mesh.restart(b)?;
+        let is_held = w.mesh.node(b)?.verdict_of(&entry.header().id())?.is_some();
+        assert!(is_held || result.is_err());
+        if is_held {
+            has_stopped_between |= result.is_err() && notes_of(&w, b, b'o')? == 1;
+            assert_eq!(gaps(&w, b)?, BTreeSet::new());
+        }
+    }
+    assert!(has_stopped_between);
     Ok(())
 }
 
@@ -425,5 +589,121 @@ fn the_foundings_need_no_room() -> Outcome {
         .is_some()
     {}
     assert!(w.mesh.node(asker)?.serves(&w.project)?);
+    Ok(())
+}
+
+/// Two walks bring one long chain at once. All that the slower one is given is
+/// here already, but it is asked for more each time. So it is not at fault.
+#[test]
+fn a_source_that_is_always_second_is_not_at_fault() -> Outcome {
+    let (mut w, [a, c, b]) = World::trio()?;
+    let mut writer = Writer::new(&mut w, a, 1)?;
+    for _ in 0..200 {
+        writer.write(&mut w, &[a], "a")?;
+    }
+    w.mesh.node_mut(c)?.want(w.project, [Part::All])?;
+    w.mesh.walk(a, c, w.project)?;
+    w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+    let few = Limits {
+        idle: 2,
+        ..Limits::default()
+    };
+    let key = w.mesh.node(b)?.key();
+    let mut walks = Vec::new();
+    for from in [a, c] {
+        let source = w.mesh.node(from)?.key();
+        walks.push((from, w.mesh.node(b)?.walk_within(w.project, source, few)?));
+    }
+    loop {
+        let mut replies = Vec::new();
+        for (from, walk) in &mut walks {
+            let ask = w.mesh.node(b)?.ask(walk, 2_000)?;
+            replies.push(match ask {
+                Some(ask) => Some(w.mesh.node_mut(*from)?.serve(&key, &ask, 2_000)?),
+                None => None,
+            });
+        }
+        if replies.iter().all(Option::is_none) {
+            break;
+        }
+        for ((_, walk), reply) in walks.iter_mut().zip(replies) {
+            if let Some(reply) = reply {
+                w.mesh.node_mut(b)?.take_reply(walk, &reply)?;
+            }
+        }
+    }
+    for (_, walk) in &walks {
+        assert_eq!(walk.end(), Some(End::Through));
+    }
+    Ok(())
+}
+
+/// The foundings came, and this node cannot read from them who owns the root.
+/// It stops there and names no fault, since a later build may have written
+/// them.
+#[test]
+fn foundings_that_cannot_be_read_are_no_fault_of_the_source() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let blank = w.mesh.blank_twin(b)?;
+    w.mesh.node_mut(blank)?.want(w.project, [Part::All])?;
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(blank)?.walk(w.project, source)?;
+    let hide = |_: &Ask, reply: &mut Reply| {
+        if let Reply::Entries { entries, .. } = reply {
+            for bytes in entries {
+                if let Ok(entry) = Unverified::decode(bytes)
+                    && matches!(entry.header().founds(), Some(Root::Principal(_)))
+                {
+                    *bytes = Delivery::Withheld(entry.header().clone()).encode();
+                }
+            }
+        }
+    };
+    let mesh = &mut w.mesh;
+    while mesh
+        .step_changed(&mut walk, a, blank, 200, |_| (), hide)?
+        .is_some()
+    {}
+    assert_eq!(walk.end(), Some(End::BrokenOff));
+    Ok(())
+}
+
+/// Many writers forked their chains, and the source holds the other branch of
+/// each. To look back in a chain is a question of this node, so it costs the
+/// source nothing.
+#[test]
+fn a_source_with_other_branches_is_not_at_fault() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+    let source = guest(&mut w, a, "source")?;
+    w.mesh
+        .node_mut(source)?
+        .want(w.project, [Part::Of(Scope::Root)])?;
+    let mut writers = Vec::new();
+    for number in 0..12 {
+        writers.push(Writer::new(&mut w, a, number)?);
+    }
+    w.mesh.walk(a, b, w.project)?;
+    let mut others = Vec::new();
+    for writer in &mut writers {
+        writer.write(&mut w, &[a, b], "a")?;
+        let first = writer.last.clone();
+        writer.write(&mut w, &[b], "mine")?;
+        writer.last = first;
+        writer.write(&mut w, &[a], "other")?;
+        others.extend(writer.last.clone());
+    }
+    w.mesh.walk(a, source, w.project)?;
+    let few = Limits {
+        idle: 2,
+        ..Limits::default()
+    };
+    let key = w.mesh.node(source)?.key();
+    let mut walk = w.mesh.node(b)?.walk_within(w.project, key, few)?;
+    while w.mesh.step(&mut walk, source, b, 700, |_| ())?.is_some() {}
+    assert_eq!(walk.end(), Some(End::Through));
+    for entry in &others {
+        assert!(w.mesh.node(b)?.verdict_of(&entry.header().id())?.is_some());
+    }
     Ok(())
 }
