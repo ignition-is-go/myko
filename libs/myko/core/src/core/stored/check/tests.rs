@@ -378,6 +378,35 @@ fn releases(all: Vec<(Vec<StoredItem>, &'static [Gone])>) -> Result<File, Vec<St
     Ok(file)
 }
 
+/// The builds of one crate do not all have the same features.
+#[test]
+fn a_type_that_only_some_builds_define_is_kept_in_the_file() -> Checked {
+    let with = |items: Vec<StoredItem>| Code {
+        optional: &["Label"],
+        ..code("1.0.0", items, &[])
+    };
+    let note = || item::<One>("Note", &[], &[]);
+    let label = || item::<Tag>("Label", &[], &[]);
+    let file = written(&with(vec![note(), label()]), &File::default())?;
+    let few = with(vec![note()]);
+    assert_eq!(few.problems(&file), Vec::<String>::new());
+    assert_eq!(written(&few, &file)?, file);
+    assert!(!code("1.0.0", vec![note()], &[]).problems(&file).is_empty());
+
+    // Its change is seen, its reader is asked for where it is defined, and no
+    // build without it writes it away.
+    const FIRST: &[Reads] = &[reads(1)];
+    let changed = |reads| with(vec![note(), item::<SomeRank>("Label", reads, &[])]);
+    let file = written(&changed(FIRST), &file)?;
+    assert_eq!(file.major(), Some(2));
+    assert!(!changed(&[]).problems(&file).is_empty());
+    assert_eq!(few.problems(&file), Vec::<String>::new());
+    assert_eq!(written(&few, &file)?, file);
+    let wrong = written(&with(vec![item::<Two>("Note", FIRST, &[])]), &file).unwrap_err();
+    assert!(wrong.concat().contains("Label changed since"), "{wrong:?}");
+    Ok(())
+}
+
 const GONE_NOTE: &[Gone] = &[Gone {
     name: "Note",
     reads: &[],

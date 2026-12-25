@@ -51,6 +51,8 @@ If the test says that a released major was changed, a release was made while you
 - **Move to another crate.** The old crate says `myko::stored_types!(gone("Note"))`, and its file is written. The new one says `was("old-crate/Note", until = 5, reads(1..=3 = first, 4 = second))`, where 5 is the old crate's major without the type. Every major before it needs a reader.
 - **Removal.** Say `gone("Note")`. The rows stay in the journal and no server gets them.
 
+When only some builds have a type, as with a feature, say `myko::stored_types!(optional("Note"))`, and write the file in a build that has it.
+
 A name is never given to another type. The same type can have its name again, with `was`.
 
 ## What an operator sees

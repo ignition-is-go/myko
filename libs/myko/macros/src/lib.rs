@@ -202,14 +202,16 @@ pub fn derive_stored(input: TokenStream) -> TokenStream {
 
 /// Puts the crate's `stored-types.txt` in the program. Call it once, at the
 /// crate root. `gone("Name")` names a type the crate defined and does not
-/// define any more, with `reads(...)` for the shapes it had.
+/// define any more, with `reads(...)` for the shapes it had. `optional("Name")`
+/// names one that only some builds define, as with a feature. Write the file
+/// in a build that has all of them.
 ///
 /// A published crate whose newest major no release closed does not build. See
 /// `myko::stored`.
 #[proc_macro]
 pub fn stored_types(input: TokenStream) -> TokenStream {
-    let gone = parse_macro_input!(input as stored::AllGone);
-    stored::types(&gone, &myko_path())
+    let undefined = parse_macro_input!(input as stored::Undefined);
+    stored::types(&undefined, &myko_path())
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

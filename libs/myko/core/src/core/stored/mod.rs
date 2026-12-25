@@ -81,6 +81,8 @@
 //! | the serde of a type of another crate that this one has a form for | silent, the tests of `kinds.rs` pin those of today |
 //! | the file and its release are both taken back | silent |
 //! | rows of a build of an open major, whose types change again | silent, the store warns at its start |
+//! | a type that only some builds define, as with a feature | refused, until `optional("...")` says so |
+//! | a field that only some builds have | refused, the builds without it hold the crate |
 //! | the crate has another name | its rows are of no type that is known, which the store counts and logs |
 //! | the order of two flattened types that have a field in common | silent |
 
@@ -173,6 +175,8 @@ pub struct StoredTypes {
     pub version: &'static str,
     pub text: &'static str,
     pub gone: &'static [Gone],
+    /// The types that only some builds of the crate define.
+    pub optional: &'static [&'static str],
 }
 inventory::collect!(StoredTypes);
 

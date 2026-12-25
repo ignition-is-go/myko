@@ -85,6 +85,9 @@ pub(super) fn unread(file: &File, code: &Code) -> Vec<String> {
                 }
             }
             let last = file.latest(name);
+            if code.is_left_out(last) {
+                continue;
+            }
             let is_known = readers
                 .get(name)
                 .is_some_and(|reads| reads.iter().any(|one| one.from == before.major));

@@ -153,21 +153,30 @@ impl Parse for Was {
     }
 }
 
-/// `gone("Name", reads(1 = reader)), gone("Other")`.
-pub struct AllGone(Vec<(LitStr, Vec<Reads>)>);
+/// `gone("Name", reads(1 = reader)), gone("Other"), optional("Third")`.
+pub struct Undefined {
+    gone: Vec<(LitStr, Vec<Reads>)>,
+    /// The types that only some builds define.
+    optional: Vec<LitStr>,
+}
 
-impl Parse for AllGone {
+impl Parse for Undefined {
     fn parse(input: ParseStream) -> Result<Self> {
-        let mut all = Vec::new();
+        let mut gone = Vec::new();
+        let mut optional = Vec::new();
         while !input.is_empty() {
             let word: Ident = input.parse()?;
-            if word != "gone" {
-                return Err(syn::Error::new(word.span(), "expected `gone(\"Name\")`"));
+            if word != "gone" && word != "optional" {
+                return Err(syn::Error::new(
+                    word.span(),
+                    "expected `gone(\"Name\")` or `optional(\"Name\")`",
+                ));
             }
             let content;
             parenthesized!(content in input);
             let name = content.parse()?;
-            let has_reads = content.parse::<Option<Token![,]>>()?.is_some() && !content.is_empty();
+            let has_more = content.parse::<Option<Token![,]>>()?.is_some() && !content.is_empty();
+            let has_reads = has_more && word == "gone";
             let reads = if has_reads {
                 let word: Ident = content.parse()?;
                 if word != "reads" {
@@ -177,12 +186,16 @@ impl Parse for AllGone {
             } else {
                 Vec::new()
             };
-            all.push((name, reads));
+            if word == "gone" {
+                gone.push((name, reads));
+            } else {
+                optional.push(name);
+            }
             if !input.is_empty() {
                 input.parse::<Token![,]>()?;
             }
         }
-        Ok(Self(all))
+        Ok(Self { gone, optional })
     }
 }
 
@@ -218,7 +231,7 @@ pub fn item(name: &Ident, reads: &[Reads], was: &[Was], krate: &syn::Path) -> To
 }
 
 /// The crate's file in the program, and the check of its version.
-pub fn types(gone: &AllGone, krate: &syn::Path) -> Result<TokenStream> {
+pub fn types(undefined: &Undefined, krate: &syn::Path) -> Result<TokenStream> {
     let fail = |why: String| syn::Error::new(Span::call_site(), why);
     let folder = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let path = std::path::Path::new(&folder).join("stored-types.txt");
@@ -236,7 +249,8 @@ pub fn types(gone: &AllGone, krate: &syn::Path) -> Result<TokenStream> {
     if is_published {
         is_released(&text).map_err(fail)?;
     }
-    let gone = gone.0.iter().map(|(name, reads)| {
+    let optional = &undefined.optional;
+    let gone = undefined.gone.iter().map(|(name, reads)| {
         let reads = reads_tokens(reads, krate);
         quote!(#krate::stored::Gone { name: #name, reads: #reads })
     });
@@ -248,6 +262,7 @@ pub fn types(gone: &AllGone, krate: &syn::Path) -> Result<TokenStream> {
                 version: env!("CARGO_PKG_VERSION"),
                 text: include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/stored-types.txt")),
                 gone: &[#(#gone),*],
+                optional: &[#(#optional),*],
             }
         }
     })

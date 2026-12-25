@@ -27,6 +27,8 @@ pub(super) struct Code {
     pub version: String,
     pub items: Vec<&'static StoredItem>,
     pub gone: &'static [Gone],
+    /// The types that only some builds define, such as with a feature.
+    pub optional: &'static [&'static str],
     stored: BTreeMap<String, Entry>,
     types: Defs,
 }
@@ -38,7 +40,15 @@ impl Code {
             .into_iter()
             .filter(|item| item.package == file.package)
             .collect();
-        Self::new(file.version, items, file.gone)
+        Self {
+            optional: file.optional,
+            ..Self::new(file.version, items, file.gone)
+        }
+    }
+
+    /// Whether some builds define `name` and this one does not.
+    pub fn is_left_out(&self, name: &str) -> bool {
+        self.optional.contains(&name) && !self.stored.contains_key(name)
     }
 
     pub fn new(version: &str, items: Vec<&'static StoredItem>, gone: &'static [Gone]) -> Self {
@@ -80,6 +90,7 @@ impl Code {
             version: version.to_owned(),
             items,
             gone,
+            optional: &[],
             stored,
             types,
         }
@@ -221,7 +232,8 @@ impl Code {
         let now_named: BTreeSet<&str> = section.renamed().map(|(old, _)| old).collect();
         let mut gone = BTreeSet::new();
         for name in newest.keys() {
-            if self.stored.contains_key(*name) || now_named.contains(name) {
+            if self.stored.contains_key(*name) || now_named.contains(name) || self.is_left_out(name)
+            {
                 continue;
             }
             if self.gone.iter().any(|gone| gone.name == *name) {
@@ -230,7 +242,8 @@ impl Code {
                 wrong.push(format!(
                     "{name} is not defined any more. If it has another name now, say \
                      `was(\"{name}\")` in the `#[myko_item]` of that type. If it is gone, or \
-                     another crate defines it, say `gone(\"{name}\")` in `stored_types!`"
+                     another crate defines it, say `gone(\"{name}\")` in `stored_types!`. If only \
+                     some builds define it, say `optional(\"{name}\")` there"
                 ));
             }
         }
@@ -299,6 +312,20 @@ impl Code {
         };
         let mut base = file.clone();
         let is_open = file.open_since().is_some();
+        let left_out = file
+            .sections
+            .get(&newest)
+            .filter(|_| is_open)
+            .and_then(|open| open.stored.keys().find(|name| self.is_left_out(name)));
+        if let Some(name) = left_out {
+            if self.since(file)?.is_empty() {
+                return Ok(base);
+            }
+            return Err(vec![format!(
+                "{name} changed since the last release, and this build does not define it. Write \
+                 the file in a build that does"
+            )]);
+        }
         if is_open {
             base.sections.remove(&newest);
         }

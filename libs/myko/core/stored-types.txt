@@ -5,12 +5,22 @@
 major 8
 
 at 8
-released before this file, sealed dd195d25-fb73-539e-9376-2a64674b5230
+released before this file, sealed 1097ab1d-0190-534b-af11-0a94970caf83
 stored Client
   address: string?
   id: string
   serverId: string
   windback: string?
+stored DemoStatus
+  color: string
+  emoji: string
+  id: string
+  name: string
+stored DemoTask
+  completed: bool
+  id: string
+  statusId: string
+  title: string
 stored Server
   address: string
   id: string

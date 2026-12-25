@@ -411,7 +411,8 @@ macro_rules! submit_message_event {
 }
 
 // The shapes of the rows this crate stores.
-stored_types!();
+// Only a build with the feature `demo` has the demo types.
+stored_types!(optional("DemoStatus"), optional("DemoTask"));
 
 #[cfg(test)]
 pub(crate) mod test_util {
