@@ -728,7 +728,7 @@ impl NodeStore {
         let (ending, ended) = flume::bounded(0);
         let worker_health = Arc::clone(&health);
         let path = folder.path().to_owned();
-        let worker = std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("myko-node-store".to_owned())
             .spawn(move || {
                 let _ending = ending;
@@ -792,6 +792,7 @@ impl NodeStore {
             folder = %folder.path().display(),
             "node store open"
         );
+        let thread = Thread { handle, ended };
         let persister = Arc::new(NodePersister {
             requests,
             history: report.history.identity(),
@@ -810,10 +811,7 @@ impl NodeStore {
             held: Mutex::new(Some(held)),
             left: Mutex::default(),
             history: Arc::new(Provider::new(report.history, report.live)),
-            life: Mutex::new(Life::Running(Thread {
-                handle: worker,
-                ended,
-            })),
+            life: Mutex::new(Life::Running(thread)),
             folder,
         })
     }
@@ -939,6 +937,7 @@ impl NodeStore {
                 answered = Ok(last);
             }
         }
+        let limit = self.persister.options.flush_limit;
         let last = match answered {
             // NOTE(ts): the thread is left to the disk it hangs in. Its
             // commit can still land, and nothing waits for it.
@@ -947,24 +946,20 @@ impl NodeStore {
                 Err(not_stored(lost, &why))
             }
             Ok(answer) => {
-                let ended = worker.join(self.persister.options.flush_limit);
-                answer.and(ended.map_err(|why| {
-                    format!("every accepted write is on the disk, but the close did not end: {why}")
-                }))
+                let ended = worker.join(limit);
+                let ended =
+                    ended.map_err(|why| format!("every accepted write is on the disk, but {why}"));
+                answer.and(ended)
             }
-            Err(Unanswered::Stopped) => {
-                worker
-                    .join(self.persister.options.flush_limit)
-                    .and_then(|()| {
-                        let lost = self.persister.gate.lock().pending;
-                        let why = self.persister.gate.why_stopped();
-                        Err(if lost > 0 {
-                            not_stored(lost, &why)
-                        } else {
-                            why
-                        })
-                    })
-            }
+            Err(Unanswered::Stopped) => worker.join(limit).and_then(|()| {
+                let lost = self.persister.gate.lock().pending;
+                let why = self.persister.gate.why_stopped();
+                Err(if lost > 0 {
+                    not_stored(lost, &why)
+                } else {
+                    why
+                })
+            }),
         };
         *life = Life::Closed(last.clone());
         drop(life);
