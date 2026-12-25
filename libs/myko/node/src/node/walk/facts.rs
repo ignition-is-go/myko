@@ -45,6 +45,11 @@ impl Labels {
         }
     }
 
+    /// Whether something was said of all of these entries, below a fork.
+    pub fn has_run(&self, chain: &ChainId, from: Sequence, to: Sequence) -> bool {
+        self.known.run_end(chain, from) >= Some(to)
+    }
+
     /// What the header does. `None` when nobody said.
     pub fn label(&self, kept: &Kept, fork: Option<Sequence>) -> Option<Label<&Placing>> {
         if !self.knows(kept, fork) {

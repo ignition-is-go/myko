@@ -1557,6 +1557,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Of these entries, those that nothing was said of before. For what
     /// changes an entity that is the headers alone, each by itself.
+    ///
+    /// NOTE(ts): a run that was said to change nothing is not new when it is said
+    /// again. Else a source that says it with each reply would never be left.
     fn unlabeled(&self, walk: &Walk, believed: bool, is_exact: bool, items: Vec<Item>) -> Spots {
         let labels = if believed {
             self.walks.labels.get(&walk.root)
@@ -1580,7 +1583,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
                         }
                     }
                 }
-                Item::Run(chain, from, to) => found.add_run(chain, from, to, |_, _| false),
+                Item::Run(chain, from, to) => {
+                    if labels.is_none_or(|labels| !labels.has_run(&chain, from, to)) {
+                        found.add_run(chain, from, to, |_, _| false);
+                    }
+                }
                 Item::Lacks(id) => {
                     if self
                         .engine

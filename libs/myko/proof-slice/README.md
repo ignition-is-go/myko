@@ -1418,6 +1418,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 683 | myko-node | A source gets through no more than it was asked, whatever it says | `a_source_gets_through_no_more_than_it_was_asked` (`tests/walk_liars.rs`) | yes |
 | 684 | myko-node | A refused entry takes room, though its signer has a right to write | `what_a_writer_may_not_write_takes_room` (`tests/walk_rights.rs`) | yes |
 | 685 | myko-node | The note of what an entry took goes once the entry counts | `a_charge_goes_once_the_entry_counts` (`tests/walk_rights.rs`) | yes |
+| 686 | myko-node | What a node of the owner says again of a header is nothing new, so it is left too | `whatever_a_source_says_a_walk_ends_and_keeps_a_bounded_amount` (`tests/walk_liar_histories.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 

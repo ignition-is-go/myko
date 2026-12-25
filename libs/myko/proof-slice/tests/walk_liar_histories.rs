@@ -30,7 +30,9 @@ const DEFAULT_HISTORIES: u64 = 400;
 ///
 /// In these, entries came out of their place before anything named their
 /// signer, and the honest walk that then named it did not ask for the rest.
-const ONCE_FAILED: [u64; 1] = [131_561];
+/// That was the first. In the others a node of the owner said the same of one
+/// header with each reply, and each time that counted as new.
+const ONCE_FAILED: [u64; 3] = [131_561, 1_495, 16_657];
 
 /// What a source does instead of an honest answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
