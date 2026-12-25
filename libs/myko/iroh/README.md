@@ -19,15 +19,17 @@ The program makes the endpoint. So it decides which relays, lookups and local ad
 
 ## How it runs
 
-One thread owns the node, since a journal write blocks. Everything else hands it work. In each round it does the program's work first, then takes one frame of each connection in turn for `round_ms`, stores all of it in one flush, and sends. A connection's next frame is read only after its last one was taken. So a peer that sends much waits for itself, and one that reads nothing holds up nobody else.
+One thread owns the node, since a journal write blocks. Everything else hands it work. In each round the program's own work goes first for `work_ms`. Then the connections take turns for `round_ms`, by the shares of `myko-peer`. Letting one in, checking its proof, a frame and its end each cost it a turn. Then all that was written is stored in one flush, which is charged to those who had it written, and what rests on it is sent. A connection's next frame is read only after its last one was taken. So a peer that sends much waits for itself, and one that reads nothing holds up nobody else.
 
-A peer that was given to `dial` is dialed whenever it is not connected. The wait doubles after each failure and is cut short when this node's own addresses change, when `dial` names another address and by `nudge`.
+While the thread is kept by one piece of work, it hears nobody. Of such a time only two ticks count against a peer that owes an answer.
+
+A peer that was given to `dial` is dialed whenever it is not connected. After a connection was lost the wait is `dial_first_ms`. It doubles while the dials fail. It is as at first when a dial got through, when the peer called, when this node's own addresses change, when `dial` names another address and by `nudge`.
 
 A connection that falls silent without an end is given up after 30 seconds, which is the endpoint's idle time. The program can set another in the endpoint's transport configuration.
 
 ## Strangers
 
-`dial` tells the hub which endpoint a peer has, so that peer has a place of its own when it is the one that dials. For a peer that only dials this node, use `expect`. The first frame of a connection is checked in the task that read it, and the node's thread takes known endpoints and open connections first. The program hears of strangers in one `Event::TurnedAway` for each cause and tick, and the same goes to `tracing`.
+`dial` tells the hub which endpoint a peer has, so that peer has a place of its own when it is the one that dials. For a peer that only dials this node, use `expect`. The first frame of a connection is checked in the task that read it, and the node's thread gives them the share of their class. Those whose first turn did not come have the same places as in the hub. Events of guests have room of their own, so they push out no other. The program hears of strangers in one `Event::TurnedAway` for each cause and tick, and the same goes to `tracing`.
 
 What someone with many keys and addresses can still do:
 
@@ -39,18 +41,21 @@ What someone with many keys and addresses can still do:
 
 ## Options
 
+0 is no limit in all of them.
+
 | Option | Default | |
 | --- | --- | --- |
 | `peer` | | The options of `myko-peer` |
 | `dial_first_ms`, `dial_most_ms` | 200 ms, 30 s | The first and the longest wait before a dial |
-| `dial_ms` | 10 s | One dial. 0 leaves it to the endpoint |
-| `frame_ms` | 30 s | The rest of a frame after its length. 0 is no limit |
+| `dial_try_ms`, `dial_ms` | 1 s, 10 s | How long the first dial and a later one may take. The endpoint has a limit of its own |
+| `frame_ms` | 30 s | The rest of a frame after its length |
 | `window_bytes` | 1 MiB | Bytes on their way from one peer |
 | `stranger_window_bytes` | 16 KiB | The same before its proof, with `transport()` |
 | `tick_ms` | 250 ms | How often the hub looks at the clock |
+| `work_ms` | 20 ms | How long the program's work goes first in a round |
 | `round_ms` | 5 ms | How long peers are heard before a flush |
-| `events` | 1024 | Events kept for a slow reader |
+| `events` | 1024 | Events kept for a slow reader, and as many of guests |
 
 ## Tests
 
-`tests/connect.rs` runs nodes in one process, with peers that send garbage, too much, too little or nothing, and one that passes a proof on. `tests/strangers.rs` sends crowds, and `examples/storm.rs` measures larger ones. `tests/soak.rs` runs processes that write while they are killed, stopped and cut from each other. `MYKO_SOAK_SECONDS` and `MYKO_SOAK_NODES` make it long. `examples/measure.rs` prints how soon a write shows and what peers cost.
+`tests/connect.rs` runs nodes in one process, with peers that send garbage, too much, too little or nothing, and one that passes a proof on. `tests/strangers.rs` sends crowds, and `examples/storm.rs` measures larger ones. `tests/fair.rs` has guests send without end. `tests/soak.rs` runs processes that write while they are killed, stopped and cut from each other. `MYKO_SOAK_SECONDS` and `MYKO_SOAK_NODES` make it long. `examples/measure.rs` prints how soon a write shows and what peers cost.

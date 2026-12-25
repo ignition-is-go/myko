@@ -1,12 +1,13 @@
 //! What strangers cost a node, and how long a peer that is named waits while
 //! they come.
 //!
-//! `storm` runs a node on a disk journal with one peer, and starts itself
+//! `storm` runs a node on a disk journal with two peers, and starts itself
 //! again as a crowd of strangers: endpoints with a key each, whose tasks
 //! connect, do nothing or worse, and connect again when they are cut off.
-//! Meanwhile named nodes that were never here dial it, one after another.
+//! Meanwhile named nodes that were never here dial it, one after another. In
+//! the end the node is started again while the crowd goes on.
 //!
-//! `storm [folder] [keys] [tasks of each] [silent|guest|forged] [seconds] [places of strangers]`
+//! `storm folder [name=number]...`, where the names are those of [`Plan`].
 
 #![allow(clippy::print_stdout)]
 
@@ -24,12 +25,66 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Outcome, Stranger, Way, at, station};
+use common::{Lag, Outcome, Station, Stranger, Way, at, hear_only, station, until};
+use myko_entry::Root;
 use myko_iroh::Options;
 use myko_peer::About;
 
 /// The longest a named node is waited for.
 const MOST: Duration = Duration::from_secs(120);
+
+/// What strangers do, and who dials meanwhile.
+#[derive(Debug, Clone, Copy)]
+struct Plan {
+    /// Endpoints of strangers, and how many tasks each has.
+    keys: u32,
+    tasks: u32,
+    /// 0 is silent, 1 proves a key, 2 sends a proof that is none, and 3
+    /// proves a key and asks without end.
+    way: u8,
+    /// How long the node's thread is kept by one such ask.
+    millis: u8,
+    /// How late every datagram of a named node is, each way.
+    lag: u64,
+    /// How many named nodes dial, one after another.
+    named: u8,
+    /// Places of strangers.
+    places: usize,
+}
+
+impl Plan {
+    fn parse(words: &[&str]) -> Outcome<Self> {
+        let mut plan = Self {
+            keys: 1,
+            tasks: 1,
+            way: 0,
+            millis: 8,
+            lag: 0,
+            named: 20,
+            places: Options::default().peer.strangers,
+        };
+        for word in words {
+            let (name, number) = word.split_once('=').ok_or("name=number")?;
+            match name {
+                "keys" => plan.keys = number.parse()?,
+                "tasks" => plan.tasks = number.parse()?,
+                "way" => plan.way = number.parse()?,
+                "millis" => plan.millis = number.parse()?,
+                "lag" => plan.lag = number.parse()?,
+                "named" => plan.named = number.parse()?,
+                "places" => plan.places = number.parse()?,
+                _ => return Err(format!("no such name: {name}").into()),
+            }
+        }
+        Ok(plan)
+    }
+
+    fn options(&self) -> Options {
+        let mut options = Options::default();
+        options.peer.strangers = self.places;
+        options
+    }
+}
 
 fn status(name: &str) -> Outcome<u64> {
     let status = std::fs::read_to_string("/proc/self/status")?;
@@ -38,20 +93,44 @@ fn status(name: &str) -> Outcome<u64> {
     Ok(number.ok_or("no such line")?.parse()?)
 }
 
-/// The strangers. Says how often one of them got through a handshake.
-async fn crowd(keys: u32, tasks: u32, way: Way, port: u16, seconds: u64) -> Outcome {
+/// How many datagrams the kernel dropped since the socket of a port had no
+/// room for them.
+fn dropped(port: u16) -> Outcome<u64> {
+    let sockets = std::fs::read_to_string("/proc/net/udp")?;
+    let end = format!(":{port:04X}");
+    let of_port = |line: &&str| {
+        let local = line.split_whitespace().nth(1);
+        local.is_some_and(|local| local.ends_with(&end))
+    };
+    let line = sockets.lines().find(of_port).ok_or("no such socket")?;
+    Ok(line.split_whitespace().last().ok_or("no count")?.parse()?)
+}
+
+/// The strangers. Says each second how often one of them was cut off or
+/// answered.
+async fn crowd(plan: Plan, port: u16) -> Outcome {
     let count = Arc::new(AtomicU64::new(0));
     let mut strangers = Vec::new();
-    for number in 0..keys {
+    for number in 0..plan.keys {
         strangers.push(Stranger::new(number).await?);
     }
     println!("ready");
     for stranger in &strangers {
-        for _ in 0..tasks {
+        for _ in 0..plan.tasks {
             let (stranger, count) = (stranger.clone(), Arc::clone(&count));
             tokio::spawn(async move {
                 loop {
-                    if stranger.come(at(0, port), way).await.is_ok() {
+                    let to = at(0, port);
+                    let way = match plan.way {
+                        0 => Way::Silent,
+                        1 => Way::Guest,
+                        2 => Way::Forged,
+                        _ => {
+                            stranger.pester(to, plan.millis, &count).await.ok();
+                            continue;
+                        }
+                    };
+                    if stranger.come(to, way).await.is_ok() {
                         count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -59,9 +138,10 @@ async fn crowd(keys: u32, tasks: u32, way: Way, port: u16, seconds: u64) -> Outc
         }
     }
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(seconds) {
+    // It ends when nobody reads it, and after this long whatever happens.
+    while started.elapsed() < Duration::from_mins(15) {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        println!("{}", count.load(Ordering::Relaxed));
+        println!("{} {}", count.load(Ordering::Relaxed), status("Threads:")?);
     }
     Ok(())
 }
@@ -75,27 +155,54 @@ impl Drop for Crowd {
     }
 }
 
-async fn storm(folder: &Path, words: [&str; 4], places: Option<&str>) -> Outcome {
-    let mut options = Options::default();
-    if let Some(places) = places {
-        options.peer.strangers = places.parse()?;
+/// Where a node dials the one under attack, over a line with lag or not.
+async fn way_to(named: &Station, port: u16, lag: u64) -> Outcome<(u16, Option<Lag>)> {
+    if lag == 0 {
+        return Ok((port, None));
     }
-    let one = station(folder, 0, 0, options).await?;
+    let lag = Lag::new(port, Duration::from_millis(lag)).await?;
+    hear_only(named.router.endpoint(), &[lag.port])?;
+    Ok((lag.port, Some(lag)))
+}
+
+async fn is_in(one: &Station, peer: &Station) -> Outcome<bool> {
+    let peers = one.handle.peers().await?;
+    let mut here = peers.iter().filter(|here| here.key == peer.key());
+    Ok(here.any(|peer| peer.link.is_some()))
+}
+
+fn spread(all: &mut [Duration]) -> String {
+    let in_turn: Vec<_> = all.iter().map(Duration::as_millis).collect();
+    all.sort_unstable();
+    let middle = all.len().checked_div(2).and_then(|middle| all.get(middle));
+    format!(
+        "median {middle:?}, worst {:?}, in ms {in_turn:?}",
+        all.last()
+    )
+}
+
+async fn storm(folder: &Path, plan: Plan, words: &[&str]) -> Outcome {
+    let one = station(folder, 0, 0, plan.options()).await?;
     let (owner, project) = one.found(100).await?;
     let port = one.address()?.ip_addrs().next().ok_or("no address")?.port();
-    let friend = station(folder, 1, 0, Options::default()).await?;
-    friend.want(&[owner, project]).await?;
-    one.handle.name(friend.key(), About::Everything).await?;
-    friend
-        .handle
-        .dial(one.key(), one.address()?, About::Everything)
-        .await?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut friends = Vec::new();
+    for number in [1, 2] {
+        let friend = station(folder, number, 0, Options::default()).await?;
+        friend.want(&[owner, project]).await?;
+        one.handle.name(friend.key(), About::Everything).await?;
+        let (port, lag) = way_to(&friend, port, plan.lag).await?;
+        friend
+            .handle
+            .dial(one.key(), at(0, port), About::Everything)
+            .await?;
+        until("a friend is in", MOST, || is_in(&one, &friend)).await?;
+        friends.push((friend, lag));
+    }
     let (quiet, handles) = (status("VmRSS:")?, status("Threads:")?);
     let mut child = Command::new(std::env::current_exe()?)
         .arg("crowd")
-        .args(words)
         .arg(port.to_string())
+        .args(words)
         .stdout(Stdio::piped())
         .spawn()?;
     let output = child.stdout.take().ok_or("no output")?;
@@ -103,19 +210,21 @@ async fn storm(folder: &Path, words: [&str; 4], places: Option<&str>) -> Outcome
     let mut lines = BufReader::new(output).lines();
     lines.next().ok_or("no crowd")??;
     let seen = Arc::new(AtomicU64::new(0));
-    let counter = Arc::clone(&seen);
+    let threads = Arc::new(AtomicU64::new(0));
+    let (counter, theirs) = (Arc::clone(&seen), Arc::clone(&threads));
     std::thread::spawn(move || {
         for line in lines.map_while(Result::ok) {
-            counter.store(line.parse().unwrap_or(0), Ordering::Relaxed);
+            let mut words = line.split(' ').map(|word| word.parse().unwrap_or(0));
+            counter.store(words.next().unwrap_or(0), Ordering::Relaxed);
+            theirs.fetch_max(words.next().unwrap_or(0), Ordering::Relaxed);
         }
     });
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
     let started = Instant::now();
     let before = seen.load(Ordering::Relaxed);
-    let most = Duration::from_secs(words[3].parse::<u64>()?.saturating_sub(10));
-    let mut number = 10_u8;
+    let (mut known, mut unknown, mut writes) = (Vec::new(), Vec::new(), Vec::new());
     let mut peak = 0;
-    while started.elapsed() < most && number < 250 {
+    for number in (10..).take(plan.named.into()) {
         let named = station(folder, number, 0, Options::default()).await?;
         one.handle.name(named.key(), About::Everything).await?;
         // Of every second one the node knows where it will come from.
@@ -125,52 +234,102 @@ async fn storm(folder: &Path, words: [&str; 4], places: Option<&str>) -> Outcome
             one.handle.expect(named.key(), endpoint).await?;
         }
         named.want(&[owner, project]).await?;
+        let (port, _lag) = way_to(&named, port, plan.lag).await?;
         let dialed = Instant::now();
         named
             .handle
-            .dial(one.key(), one.address()?, About::Everything)
+            .dial(one.key(), at(0, port), About::Everything)
             .await?;
-        let mut worst = Duration::ZERO;
-        let mut got_in = false;
-        while !got_in && dialed.elapsed() < MOST && started.elapsed() < most {
-            let asked = Instant::now();
-            let peers = one.handle.peers().await?;
-            worst = worst.max(asked.elapsed());
-            got_in = peers
-                .iter()
-                .any(|peer| peer.key == named.key() && peer.link.is_some());
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        until("a named node is in", MOST, || is_in(&one, &named)).await?;
         let took = dialed.elapsed();
+        if is_expected {
+            known.push(took);
+        } else {
+            unknown.push(took);
+        }
         let written = Instant::now();
         one.write(project, "clock", &[number]).await?;
-        let stored = written.elapsed();
+        writes.push(written.elapsed());
         peak = peak.max(status("VmRSS:")?);
-        println!(
-            "named node {number}, expected {is_expected}: got in {got_in} after {took:?}, a question took {worst:?} at \
-             the most, a write {stored:?}"
-        );
-        number = number.saturating_add(1);
         named.stop().await?;
     }
     let came = seen.load(Ordering::Relaxed).saturating_sub(before);
+    println!("{plan:?}");
+    println!("  known endpoint: {}", spread(&mut known));
+    println!("  unknown endpoint: {}", spread(&mut unknown));
+    println!("  a write here: {}", spread(&mut writes));
     println!(
-        "{came} handshakes of strangers in {:?}; {quiet} kB and {handles} threads before, \
-         {peak} kB at the most, {} kB ever",
-        started.elapsed(),
-        status("VmHWM:")?
+        "  strangers cut off or answered: {came} in {:?}",
+        started.elapsed()
     );
-    let peers = one.handle.peers().await?;
-    let friend_is_here = peers
-        .iter()
-        .any(|peer| peer.key == friend.key() && peer.link.is_some());
     println!(
-        "the longest steps of the node's thread: {:?}",
+        "  {quiet} kB and {handles} threads before, {peak} kB at the most; {} threads of the crowd",
+        threads.load(Ordering::Relaxed)
+    );
+    println!("  longest steps: {:?}", one.handle.load());
+    println!(
+        "  dropped by the kernel before the endpoint: {}",
+        dropped(port)?
+    );
+    let mut are_here = Vec::new();
+    for (friend, _) in &friends {
+        are_here.push(is_in(&one, friend).await?);
+    }
+    println!("  the friends are still connected: {are_here:?}");
+    let one = again(folder, one, plan, &friends, project).await?;
+    for (friend, _) in friends {
+        friend.stop().await?;
+    }
+    one.stop().await
+}
+
+/// Starts the node again, and says how long its peers were gone.
+async fn again(
+    folder: &Path,
+    one: Station,
+    plan: Plan,
+    friends: &[(Station, Option<Lag>)],
+    project: Root,
+) -> Outcome<Station> {
+    let port = one.address()?.ip_addrs().next().ok_or("no address")?.port();
+    let count = one.answers(project).await?.0;
+    one.stop().await?;
+    let stopped = Instant::now();
+    let one = loop {
+        match station(folder, 0, port, plan.options()).await {
+            Ok(one) => break one,
+            Err(error) if stopped.elapsed() > MOST => return Err(error),
+            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    };
+    let up = Instant::now();
+    for (number, (friend, _)) in friends.iter().enumerate() {
+        one.handle.name(friend.key(), About::Everything).await?;
+        // The node knows where the first of them comes from.
+        if number == 0 {
+            let endpoint = friend.address()?.id;
+            one.handle.expect(friend.key(), endpoint).await?;
+        }
+    }
+    let mut took = Vec::new();
+    while took.len() < friends.len() && up.elapsed() < MOST {
+        for (number, (friend, _)) in friends.iter().enumerate() {
+            let is_new = !took.iter().any(|(other, _)| *other == number);
+            if is_new && is_in(&one, friend).await? {
+                took.push((number, up.elapsed()));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    println!(
+        "  started again in {:?}, the friends (the first from a known endpoint) were back after {took:?}, longest \
+         steps {:?}",
+        up.duration_since(stopped),
         one.handle.load()
     );
-    println!("the friend is still connected: {friend_is_here}");
-    friend.stop().await?;
-    one.stop().await
+    println!("  dropped by the kernel since: {}", dropped(port)?);
+    assert_eq!(one.answers(project).await?.0, count);
+    Ok(one)
 }
 
 fn main() -> Outcome {
@@ -181,18 +340,11 @@ fn main() -> Outcome {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
-        ["crowd", keys, tasks, way, seconds, port] => runtime.block_on(crowd(
-            keys.parse()?,
-            tasks.parse()?,
-            Way::parse(way)?,
-            port.parse()?,
-            seconds.parse()?,
-        )),
-        [folder, keys, tasks, way, seconds, places @ ..] => {
+        ["crowd", port, words @ ..] => runtime.block_on(crowd(Plan::parse(words)?, port.parse()?)),
+        [folder, words @ ..] => {
             let folder = tempfile::tempdir_in(folder)?;
-            let words = [*keys, *tasks, *way, *seconds];
-            runtime.block_on(storm(folder.path(), words, places.first().copied()))
+            runtime.block_on(storm(folder.path(), Plan::parse(words)?, words))
         }
-        _ => Err("storm folder keys tasks silent|guest|forged seconds [places]".into()),
+        [] => Err("storm folder [name=number]...".into()),
     }
 }

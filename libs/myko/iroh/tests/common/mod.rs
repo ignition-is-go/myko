@@ -288,17 +288,6 @@ pub enum Way {
     Forged,
 }
 
-impl Way {
-    pub fn parse(text: &str) -> Outcome<Self> {
-        match text {
-            "silent" => Ok(Self::Silent),
-            "guest" => Ok(Self::Guest),
-            "forged" => Ok(Self::Forged),
-            _ => Err("no such way".into()),
-        }
-    }
-}
-
 /// An endpoint with a key of its own that a test plays by hand.
 #[derive(Clone)]
 pub struct Stranger {

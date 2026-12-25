@@ -13,9 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Lag, Outcome, Station, Stranger, at, hear_only, scratch, station, until};
+use common::{Lag, Outcome, Station, Stranger, at, hear_only, same, scratch, station, until};
+use myko_entry::Root;
 use myko_iroh::Options;
-use myko_peer::About;
+use myko_peer::{About, Event, Outcome as Given};
 
 const MOST: Duration = Duration::from_secs(60);
 const LAG: Duration = Duration::from_millis(50);
@@ -76,6 +77,86 @@ async fn wait_of(folder: &Path, one: &Station, number: u8, is_known: bool) -> Ou
     let took = started.elapsed();
     named.stop().await?;
     Ok(took)
+}
+
+/// Two nodes of one owner of which the second dials the first.
+async fn pair(folder: &Path, options: Options) -> Outcome<(Station, Station, Root)> {
+    let one = station(folder, 0, 0, options.clone()).await?;
+    let two = station(folder, 1, 0, options).await?;
+    let (owner, project) = one.found(2).await?;
+    two.want(&[owner, project]).await?;
+    one.handle.name(two.key(), About::Everything).await?;
+    two.handle
+        .dial(one.key(), one.address()?, About::Everything)
+        .await?;
+    until("both hold the project", MOST, || {
+        same([&one, &two], project, 0)
+    })
+    .await?;
+    Ok((one, two, project))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_programs_own_work_keeps_no_peer_waiting_for_all_of_it() -> Outcome {
+    let folder = scratch()?;
+    let (one, two, _) = pair(folder.path(), Options::default()).await?;
+    let mut works = tokio::task::JoinSet::new();
+    // Two seconds of work wait at any time.
+    for _ in 0..100 {
+        let handle = one.handle.clone();
+        works.spawn(async move {
+            while handle
+                .with(|_| std::thread::sleep(Duration::from_millis(20)))
+                .await
+                .is_ok()
+            {}
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..5 {
+        let asked = Instant::now();
+        let answer = two.handle.ask(one.key(), "test/echo/1", vec![1]).await?;
+        assert_eq!(answer, Some(Given::Body(vec![1])));
+        let took = asked.elapsed();
+        assert!(took < Duration::from_millis(500), "{took:?}");
+    }
+    works.shutdown().await;
+    two.stop().await?;
+    one.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_no_limit_in_each_option_of_the_driver() -> Outcome {
+    let changes: [fn(&mut Options); 10] = [
+        |options| options.dial_first_ms = 0,
+        |options| options.dial_most_ms = 0,
+        |options| options.dial_try_ms = 0,
+        |options| options.dial_ms = 0,
+        |options| options.frame_ms = 0,
+        |options| options.window_bytes = 0,
+        |options| options.stranger_window_bytes = 0,
+        |options| options.tick_ms = 0,
+        |options| (options.work_ms, options.round_ms) = (0, 0),
+        |options| options.events = 0,
+    ];
+    for (number, change) in changes.into_iter().enumerate() {
+        let folder = scratch()?;
+        let mut options = Options::default();
+        change(&mut options);
+        let (one, two, project) = pair(folder.path(), options).await?;
+        let mut events = one.handle.events();
+        for write in 0..20 {
+            one.write(project, &format!("{write}"), &vec![7; 100_000])
+                .await?;
+        }
+        until("all is copied", MOST, || same([&one, &two], project, 20))
+            .await
+            .map_err(|error| format!("change {number}: {error}"))?;
+        assert!(matches!(events.recv().await, Ok(Event::Changed(_))));
+        two.stop().await?;
+        one.stop().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

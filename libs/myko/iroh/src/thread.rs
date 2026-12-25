@@ -190,7 +190,8 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             for class in &writers {
                 let part = u128::try_from(writers.len()).unwrap_or(1);
                 let cost = load.flush.as_nanos().checked_div(part).unwrap_or(0);
-                self.turns.took(*class, u64::try_from(cost).unwrap_or(u64::MAX));
+                self.turns
+                    .took(*class, u64::try_from(cost).unwrap_or(u64::MAX));
             }
             let released = Instant::now();
             self.release();
@@ -430,5 +431,29 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             } => self.guests.remove(link) && !self.hub.is_named(peer),
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::Clock;
+
+    #[test]
+    fn the_time_that_the_thread_was_kept_counts_against_nobody() {
+        let minute = Duration::from_mins(1);
+        let mut clock = Clock {
+            now: Duration::ZERO,
+            looked: Instant::now()
+                .checked_sub(minute)
+                .unwrap_or_else(Instant::now),
+            most: Duration::from_millis(500),
+        };
+        assert_eq!(clock.now(), 500);
+        let next = clock.now();
+        assert!(next < 600, "{next}");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(clock.now() >= next.saturating_add(29));
     }
 }

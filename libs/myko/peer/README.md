@@ -14,6 +14,7 @@ tick(now)                            time passed
 local(work)                          the program's own work on the node
 release(now) -> out, events          store what was written, then give out what may leave
 longest(link)                        how long the next frame may be
+class(link), class_of(origin)        whose turn on the thread it is, for `Turns`
 ```
 
 A first frame can be checked anywhere with `Proved::read` and be given to `proved(link, proof, now)` instead of `received`. So the thread that owns the node checks no signature of a stranger.
@@ -70,13 +71,31 @@ A node that copies all of a root and lacks nothing says so with a hash. News tha
 
 The hub gives the node a journal that holds writes back. `release` stores all of them in one flush and only then gives out the frames. When a flush fails, every frame that waited is dropped, every connection is closed without the cause, and every later call is refused until the node is opened again. The program's own writes go to the journal at once and are not held back.
 
+## Who may make whom wait
+
+There are three classes. *Named* are peers that are named or may read something, and connections from where one is known to come from. *Proving* are all other connections without a proof. *Guests* proved a key, are not named and may read nothing.
+
+| | Named | Proving | Guests |
+| --- | --- | --- | --- |
+| Time of the thread | 8 shares | 4 shares | 1 share |
+| Places | Not limited, and nobody takes them | `strangers`. The newest stay, one for each endpoint | `guests`. The first stay |
+| Window | `asks` of each kind, and the kinds take turns | One frame | As named, and all unknown kinds together are one |
+| Memory | `whole_bytes` in parts, `tell_bytes`, `ahead_bytes` at the driver | `hello_bytes` | `guest_bytes` in parts, no list of roots |
+| Disk | Its flush is charged to its class | Nothing is written | No note of it is kept. What a handler writes is charged |
+
+`Turns` shares the time. The class that had the least for its share goes next, so no class waits until another is empty. A class without work gives its share away and saves none up. In a class the connections take turns, one frame each.
+
+Whoever asks decides how soon it asks again. After `later`, a refusal, or too many walks that brought nothing, it waits `again_first_ms`, and twice as long each time in a row. The peer can make that longer and never shorter. A walk that was told `later` goes on where it was. One that began anew would never end when it needs more asks than the peer allows in one time.
+
+An ask, answer or message that is longer than a frame, or than `ahead_bytes`, goes in parts, one message at a time. A short message of another kind goes in between.
+
 ## Room for other messages
 
 An ask, its answer and a message without an answer each name a kind. `Hub::on` adds a kind, with a `Limit` of how many one peer may send in a time. `Options::limits` sets another for any kind, walks and news among them. Over the limit an ask is answered with `later` and how long to wait, and a message is dropped. The count is kept for the peer, so a new connection does not begin anew. Each side says which kinds it knows, so it is not asked for others. One that is asked all the same answers that it does not know the kind, and the connection lives. A frame of an unknown kind is passed over. `kind` keeps names for votes, sessions and live values. None of them is built.
 
 ## Limits
 
-All are fields of `Options`. Times are in milliseconds and 0 turns a time off.
+All are fields of `Options`. Times are in milliseconds. 0 is no limit in every one of them.
 
 | Option | Default | What it bounds |
 | --- | --- | --- |
@@ -84,20 +103,25 @@ All are fields of `Options`. Times are in milliseconds and 0 turns a time off.
 | `hello_bytes`, `hello_ms` | 1 KiB, 10 s | The first frame, and the wait for it |
 | `strangers` | 1024 | Connections without a proof. The oldest makes room |
 | `limits` | none | How many asks and messages of a kind one peer may send |
-| `rights` | 1000 | Pairs of a peer and a root that are looked at again at each tick, since time ends rights. 0 is all |
+| `rights` | 1000 | Pairs of a peer and a root that are looked at again at each tick, since time ends rights. Guests have as many besides |
 | `guests` | 64 | Peers that are not named and may read nothing |
-| `guest_bytes` | 64 KiB | A frame of a guest |
+| `guest_bytes` | 64 KiB | A frame of a guest, and a message of it in parts |
 | `frame_bytes` | 8 MiB | A frame of any other peer |
+| `whole_bytes` | 64 MiB | A message in parts of any other peer |
+| `ahead_bytes` | 256 KiB | What the driver has for one peer at a time |
 | `reply_bytes` | 256 KiB | The entries of one reply. A longer entry goes alone |
-| `asks` | 8 | Open asks each way. One more closes the connection |
+| `asks` | 8 | Open asks of each kind each way. One more closes the connection |
 | `tell_bytes` | 1 MiB | Waiting messages that want no answer |
 | `answer_ms` | 30 s | The wait for an answer |
 | `refresh_ms` | 60 s | A walk without news |
 | `seen_ms` | 60 s | How often the time of a connected peer is noted |
-| `lull_after`, `lull_ms` | 8, 1 s | Walks after so many that brought nothing, whatever the peer answered |
+| `again_first_ms`, `again_most_ms` | 10 ms, 1 s | The least wait of the asker. A first wait of 0 leaves it to the peer |
+| `later_ms` | 60 s | The longest wait that a peer can bring about |
+| `lull_after` | 8 | Walks in a row that may bring nothing before the same waits begin |
+| `shares` | 8, 4, 1 | The time of each class. A class with 0 goes before all others |
 
-An entry longer than `frame_bytes` of the asker cannot be copied to it. The program is told with `Event::Stuck`.
+An entry longer than `whole_bytes` of the asker cannot be copied to it. The program is told with `Event::Stuck`.
 
 ## Tests
 
-`tests/rules.rs` and `tests/strangers_and_rights.rs` take one rule at a time with a peer played by hand. `tests/hub_histories.rs` runs random histories of seven hubs with cuts, kills, failing disks, and news that is lost, doubled and moved. `MYKO_HISTORIES` sets how many.
+`tests/fairness.rs` takes the table above. `tests/rules.rs` and `tests/strangers_and_rights.rs` take one rule at a time with a peer played by hand. `tests/hub_histories.rs` runs random histories of seven hubs with cuts, kills, failing disks, and news that is lost, doubled and moved. `MYKO_HISTORIES` sets how many.

@@ -576,6 +576,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         journal.into_inner()
     }
 
+    /// How far this node is with a root, as it last worked that out to tell
+    /// a peer. `None` when something changed since, or nobody was told.
+    #[must_use]
+    pub fn known_front(&self, root: &Root) -> Option<Front> {
+        self.fronts.get(root).copied()
+    }
+
     /// Counts the writes that wait for the next flush, and never back. A
     /// driver that shares its time out can see by it whose work brought the
     /// flush about.

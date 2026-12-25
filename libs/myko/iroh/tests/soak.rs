@@ -3,9 +3,14 @@
 //!
 //! Every datagram between two nodes passes a proxy of the parent, which
 //! drops all or some of them. Each node dials each other one, so both ends
-//! find each other again. From time to time everything is let run, and then
-//! every node must give the same answers, know of no gap and hold every
-//! write that any node said was stored.
+//! find each other again. The kernel gives a node only what comes from the
+//! proxies, since two endpoints tell each other their addresses.
+//!
+//! It goes in rounds with one kind of trouble each. When the trouble is over
+//! nobody writes, and it is measured how long it takes until all nodes are
+//! equally far. A node looks up how far it is and works nothing out for the
+//! test. Then every node must give the same answers, know of no gap and hold
+//! every write that any node said was stored.
 //!
 //! `MYKO_SOAK_SECONDS`, `MYKO_SOAK_NODES` and `MYKO_SOAK_SEED` set how long,
 //! with how many nodes and from which seed. Children end when their input
@@ -22,14 +27,14 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use common::{Outcome, Station, at, keys, station};
+use common::{Outcome, Station, at, hear_only, keys, station};
 use myko_entry::{Part, Root, Signer as _, Subject};
 use myko_iroh::Options;
 use myko_peer::About;
@@ -37,9 +42,33 @@ use myko_peer::About;
 const FOLDER: &str = "MYKO_SOAK_FOLDER";
 const NUMBER: &str = "MYKO_SOAK_NUMBER";
 const PORT: &str = "MYKO_SOAK_PORT";
+/// The ports of the proxies that a node hears.
+const HEARS: &str = "MYKO_SOAK_HEARS";
 const LIMIT: &str = "MYKO_SOAK_LIMIT";
 /// What starts a line the parent reads, among those of the test harness.
 const MARK: &str = "=> ";
+/// What starts a line that says how far a node is, and since when.
+const FAR: &str = "far ";
+
+fn nanos() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    u64::try_from(since.map_or(0, |since| since.as_nanos())).unwrap_or(0)
+}
+
+/// Says each time how far the node is with a root, soon after that changed.
+async fn say_how_far(node: common::Handle, root: Root) {
+    let mut last = None;
+    while let Ok(front) = node.known_front(root).await {
+        if front.is_some() && front != last {
+            last = front;
+            if let Some(front) = front {
+                let hash = blake3::Hash::from(front.hash);
+                println!("{MARK}{FAR}{} {} {hash}", nanos(), front.whole);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
 
 fn setting(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -66,11 +95,15 @@ fn one_node() -> Outcome {
         .build()?;
     let number = u8::try_from(setting(NUMBER, 0))?;
     let port = u16::try_from(setting(PORT, 0))?;
-    let options = Options {
-        dial_most_ms: 2000,
-        ..Options::default()
-    };
-    let one = runtime.block_on(station(Path::new(&folder), number, port, options))?;
+    let hears: Vec<u16> = std::env::var(HEARS)?
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
+    let one = runtime.block_on(async {
+        let one = station(Path::new(&folder), number, port, Options::default()).await?;
+        hear_only(one.router.endpoint(), &hears)?;
+        Outcome::Ok(one)
+    })?;
     println!("{MARK}up");
     for line in std::io::stdin().lines() {
         let line = line?;
@@ -92,6 +125,7 @@ async fn obey(one: &Station, line: &str) -> Outcome<String> {
         "want" => {
             let roots = [Root::parse(word()?)?, Root::parse(word()?)?];
             one.want(&roots).await?;
+            tokio::spawn(say_how_far(one.handle.clone(), roots[1]));
             Ok("wanted".into())
         }
         "dial" => {
@@ -144,6 +178,8 @@ async fn obey(one: &Station, line: &str) -> Outcome<String> {
 /// Passes datagrams between one dialer and the node it dials.
 struct Proxy {
     port: u16,
+    /// Where the node that is dialed sees it.
+    back: u16,
     cut: Arc<AtomicBool>,
     loss: Arc<AtomicU8>,
     passed: Arc<AtomicU64>,
@@ -157,12 +193,13 @@ impl Proxy {
         back.connect(("127.0.0.1", target))?;
         let proxy = Self {
             port: front.local_addr()?.port(),
+            back: back.local_addr()?.port(),
             cut: Arc::default(),
             loss: Arc::default(),
             passed: Arc::default(),
             over: Arc::default(),
         };
-        let client: Arc<std::sync::Mutex<Option<SocketAddr>>> = Arc::default();
+        let client: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
         for is_forth in [true, false] {
             let (front, back) = (front.try_clone()?, back.try_clone()?);
             let client = Arc::clone(&client);
@@ -239,6 +276,26 @@ const fn roll(from: u64) -> u64 {
 struct Running {
     child: Child,
     lines: mpsc::Receiver<String>,
+    far: Arc<Mutex<Option<Far>>>,
+}
+
+/// How far a node is, and since when.
+#[derive(Clone, PartialEq, Eq)]
+struct Far {
+    since: u64,
+    is_whole: bool,
+    hash: String,
+}
+
+impl Far {
+    fn parse(line: &str) -> Option<Self> {
+        let mut words = line.split(' ');
+        Some(Self {
+            since: words.next()?.parse().ok()?,
+            is_whole: words.next()? == "true",
+            hash: words.next()?.to_owned(),
+        })
+    }
 }
 
 impl Drop for Running {
@@ -249,13 +306,14 @@ impl Drop for Running {
 }
 
 impl Running {
-    fn new(folder: &Path, number: usize, port: u16, limit: u64) -> Outcome<Self> {
+    fn new(folder: &Path, number: usize, (port, hears): (u16, &str), limit: u64) -> Outcome<Self> {
         let errors = std::fs::File::create(folder.join(format!("node-{number}.errors")))?;
         let mut child = Command::new(std::env::current_exe()?)
             .args(["--exact", "one_node", "--ignored", "--nocapture"])
             .env(FOLDER, folder)
             .env(NUMBER, number.to_string())
             .env(PORT, port.to_string())
+            .env(HEARS, hears)
             .env(LIMIT, limit.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -263,15 +321,23 @@ impl Running {
             .spawn()?;
         let output = child.stdout.take().ok_or("no output")?;
         let (send, lines) = mpsc::channel();
+        let far = Arc::new(Mutex::new(None));
+        let newest = Arc::clone(&far);
         std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
-                let marked = line.split_once(MARK).map(|(_, text)| text.to_owned());
-                if marked.is_some_and(|text| send.send(text).is_err()) {
+                let Some((_, text)) = line.split_once(MARK) else {
+                    continue;
+                };
+                if let Some(text) = text.strip_prefix(FAR) {
+                    if let Ok(mut newest) = newest.lock() {
+                        *newest = Far::parse(text);
+                    }
+                } else if send.send(text.to_owned()).is_err() {
                     break;
                 }
             }
         });
-        let running = Self { child, lines };
+        let running = Self { child, lines, far };
         running.hear()?;
         Ok(running)
     }
@@ -350,6 +416,7 @@ impl Soak {
         let roots = soak.say(0, &format!("found {count}"))?;
         let (owner, project) = roots.split_once(' ').ok_or("two roots")?;
         soak.roots = Some((Root::parse(owner)?, Root::parse(project)?));
+        soak.say(0, &format!("want {owner} {project}"))?;
         for number in 1..count {
             soak.start(number)?;
         }
@@ -371,7 +438,18 @@ impl Soak {
 
     fn start(&mut self, number: usize) -> Outcome {
         let port = *self.ports.get(number).ok_or("no such node")?;
-        let running = Running::new(&self.folder, number, port, self.limit)?;
+        let hears: Vec<_> = self
+            .proxies
+            .iter()
+            .filter_map(|(from, to, proxy)| {
+                if *from == number {
+                    Some(proxy.port.to_string())
+                } else {
+                    (*to == number).then(|| proxy.back.to_string())
+                }
+            })
+            .collect();
+        let running = Running::new(&self.folder, number, (port, &hears.join(",")), self.limit)?;
         *self.nodes.get_mut(number).ok_or("no such node")? = Some(running);
         if let Some((owner, project)) = self.roots {
             self.say(number, &format!("want {owner} {project}"))?;
@@ -425,62 +503,78 @@ impl Soak {
         Ok(())
     }
 
+    /// Begins a trouble that lasts until a moment.
+    fn trouble(&mut self, until: Instant, trouble: Trouble) -> Outcome {
+        let what = match trouble {
+            Trouble::Down(number) => {
+                if let Some(node) = self.nodes.get_mut(number) {
+                    // Dropping it sends SIGKILL.
+                    *node = None;
+                }
+                1
+            }
+            Trouble::Stopped(number) => {
+                if let Some(Some(node)) = self.nodes.get(number) {
+                    node.signal("-STOP")?;
+                }
+                2
+            }
+            Trouble::Cut(at) => {
+                if let Some((_, _, proxy)) = self.proxies.get(at) {
+                    proxy.cut.store(true, Ordering::Relaxed);
+                }
+                3
+            }
+            Trouble::Loss(at) => {
+                if let Some((_, _, proxy)) = self.proxies.get(at) {
+                    proxy.loss.store(20, Ordering::Relaxed);
+                }
+                4
+            }
+        };
+        self.count(what);
+        self.troubles.push((until, trouble));
+        Ok(())
+    }
+
+    /// Has some node that runs write something.
+    fn write(&mut self) -> Outcome {
+        let number = self.below(self.nodes.len());
+        if !self.is_up(number) {
+            return Ok(());
+        }
+        let (_, project) = self.roots.ok_or("no roots")?;
+        let id = format!("{number}/{}", self.written.len());
+        let size = 10_usize.saturating_pow(u32::try_from(self.below(4))?.saturating_add(1));
+        self.say(number, &format!("write {project} {id} {size}"))?;
+        self.written.push(id);
+        self.count(0);
+        Ok(())
+    }
+
     fn act(&mut self) -> Outcome {
-        let count = self.nodes.len();
-        let number = self.below(count);
+        let number = self.below(self.nodes.len());
         let millis = u64::try_from(self.below(8000))?;
         let until = Instant::now()
             .checked_add(Duration::from_millis(millis))
             .ok_or("no such time")?;
         match self.below(1000) {
-            0..=9 if self.is_up(number) => {
-                if let Some(node) = self.nodes.get_mut(number) {
-                    // Dropping it sends SIGKILL.
-                    *node = None;
-                }
-                self.troubles.push((until, Trouble::Down(number)));
-                self.count(1);
-            }
-            10..=13 if self.is_up(number) => {
-                if let Some(Some(node)) = self.nodes.get(number) {
-                    node.signal("-STOP")?;
-                }
-                // Longer than a silent connection lives, at times.
-                let more = Duration::from_secs(u64::try_from(self.below(20))?);
-                let until = until.checked_add(more).ok_or("no such time")?;
-                self.troubles.push((until, Trouble::Stopped(number)));
-                self.count(2);
-            }
+            0..=9 if self.is_up(number) => self.trouble(until, Trouble::Down(number)),
+            10..=13 if self.is_up(number) => self.trouble(until, Trouble::Stopped(number)),
             14..=33 => {
                 let at = self.below(self.proxies.len());
                 let twin = self.twin(at);
                 for at in [Some(at), twin].into_iter().flatten() {
-                    if let Some((_, _, proxy)) = self.proxies.get(at) {
-                        proxy.cut.store(true, Ordering::Relaxed);
-                        self.troubles.push((until, Trouble::Cut(at)));
-                    }
+                    self.trouble(until, Trouble::Cut(at))?;
                 }
-                self.count(3);
+                Ok(())
             }
             34..=43 => {
                 let at = self.below(self.proxies.len());
-                if let Some((_, _, proxy)) = self.proxies.get(at) {
-                    proxy.loss.store(20, Ordering::Relaxed);
-                    self.troubles.push((until, Trouble::Loss(at)));
-                }
-                self.count(4);
+                self.trouble(until, Trouble::Loss(at))
             }
-            _ if self.is_up(number) => {
-                let (_, project) = self.roots.ok_or("no roots")?;
-                let id = format!("{number}/{}", self.written.len());
-                let size = 10_usize.saturating_pow(u32::try_from(self.below(4))?.saturating_add(1));
-                self.say(number, &format!("write {project} {id} {size}"))?;
-                self.written.push(id);
-                self.count(0);
-            }
-            _ => {}
+            _ => self.write(),
         }
-        Ok(())
     }
 
     fn count(&mut self, what: usize) {
@@ -497,37 +591,105 @@ impl Soak {
             .position(|(other_from, other_to, _)| other_from == to && other_to == from)
     }
 
-    /// Lets everything run, and waits until all nodes agree.
+    /// How far all nodes are, when they are equally far, and since when.
+    fn far(&self) -> Option<(String, u64)> {
+        let mut all = Vec::new();
+        for node in &self.nodes {
+            all.push(node.as_ref()?.far.lock().ok()?.clone()?);
+        }
+        let since = all.iter().map(|far| far.since).max()?;
+        let first = all.first()?;
+        let are_equal = all.iter().all(|far| far.is_whole && far.hash == first.hash);
+        are_equal.then(|| (first.hash.clone(), since))
+    }
+
+    /// Ends every trouble, and answers how long it takes from then on until
+    /// all nodes are equally far. Fails when one lacks a write then.
     fn agree(&mut self) -> Outcome<Duration> {
+        let started = (Instant::now(), nanos());
         self.mend(true)?;
-        let started = Instant::now();
+        let since = loop {
+            if let Some((hash, since)) = self.far() {
+                // Whatever was on its way to this process is here by then.
+                std::thread::sleep(Duration::from_millis(100));
+                if self.far() == Some((hash, since)) {
+                    break since;
+                }
+            }
+            if started.0.elapsed() > Duration::from_secs(120) {
+                return Err("the nodes do not get equally far".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        self.check()?;
+        Ok(Duration::from_nanos(since.saturating_sub(started.1)))
+    }
+
+    /// Whether all nodes give the same answers and hold every write.
+    fn check(&mut self) -> Outcome {
         let (_, project) = self.roots.ok_or("no roots")?;
+        let all = (0..self.nodes.len())
+            .map(|number| self.say(number, &format!("answers {project}")))
+            .collect::<Outcome<Vec<_>>>()?;
+        let first = all.first().ok_or("no nodes")?;
+        let is_whole = first.split(' ').nth(1) == Some("0");
+        if !is_whole || all.iter().any(|one| one != first) {
+            return Err(format!("equally far, and other answers: {all:?}").into());
+        }
         let list = self.folder.join("written");
         std::fs::write(&list, self.written.join("\n"))?;
-        loop {
-            let all = (0..self.nodes.len())
-                .map(|number| self.say(number, &format!("answers {project}")))
-                .collect::<Outcome<Vec<_>>>()?;
-            let first = all.first().ok_or("no nodes")?;
-            let is_whole = first.split(' ').nth(1) == Some("0");
-            if is_whole && all.iter().all(|one| one == first) {
-                let took = started.elapsed();
-                for number in 0..self.nodes.len() {
-                    let missing =
-                        self.say(number, &format!("missing {project} {}", list.display()))?;
-                    if missing != "0" {
-                        return Err(format!("node {number} lacks {missing} writes").into());
-                    }
-                }
-                return Ok(took);
+        for number in 0..self.nodes.len() {
+            let missing = self.say(number, &format!("missing {project} {}", list.display()))?;
+            if missing != "0" {
+                return Err(format!("node {number} lacks {missing} writes").into());
             }
-            if started.elapsed() > Duration::from_secs(120) {
-                return Err(format!("the nodes do not agree: {all:?}").into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
         }
+        Ok(())
+    }
+
+    /// One round with one kind of trouble. All of `act` in the last one.
+    fn round(&mut self, kind: usize, longest: usize) -> Outcome<(Duration, Duration)> {
+        let number = self.below(self.nodes.len());
+        // Most are short, and some outlive a silent connection.
+        let most = if self.below(3) == 0 { 40_000 } else { 8000 }.min(longest);
+        let lasts = Duration::from_millis(u64::try_from(self.below(most))?);
+        let until = Instant::now().checked_add(lasts).ok_or("no such time")?;
+        let around = |soak: &Self| -> Vec<usize> {
+            let proxies = soak.proxies.iter().enumerate();
+            proxies
+                .filter(|(_, (from, to, _))| [*from, *to].contains(&number))
+                .map(|(at, _)| at)
+                .collect()
+        };
+        match kind {
+            0 => self.trouble(until, Trouble::Down(number))?,
+            1 => {
+                for at in around(self) {
+                    self.trouble(until, Trouble::Cut(at))?;
+                }
+            }
+            2 => self.trouble(until, Trouble::Stopped(number))?,
+            3 => {
+                for at in around(self) {
+                    self.trouble(until, Trouble::Loss(at))?;
+                }
+            }
+            _ => {}
+        }
+        while Instant::now() < until {
+            if kind < 4 {
+                self.write()?;
+            } else {
+                self.mend(false)?;
+                self.act()?;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok((lasts, self.agree()?))
     }
 }
+
+const KINDS: [&str; 5] = ["kill", "cut", "freeze", "loss", "all at once"];
 
 #[test]
 fn nodes_agree_after_kills_and_cuts() -> Outcome {
@@ -541,40 +703,41 @@ fn nodes_agree_after_kills_and_cuts() -> Outcome {
         setting("MYKO_SOAK_SEED", 1),
         limit,
     )?;
+    // A short run has a round of each kind too.
+    let longest = usize::try_from(seconds.saturating_mul(200))?;
     // A node writes only under a root whose foundings it holds.
     soak.agree()?;
     let started = Instant::now();
-    let mut checked = Instant::now();
-    let mut waits = Vec::new();
-    while started.elapsed() < Duration::from_secs(seconds) {
-        soak.mend(false)?;
-        soak.act()?;
-        std::thread::sleep(Duration::from_millis(10));
-        if checked.elapsed() > Duration::from_secs(45) {
-            waits.push(soak.agree()?);
-            checked = Instant::now();
-            let [writes, kills, stops, cuts, losses] = soak.counts;
-            println!(
-                "{:?}: {writes} writes, {kills} kills, {stops} stops, {cuts} cuts, \
-                 {losses} losses, agreed after {:?}",
-                started.elapsed(),
-                waits.last()
-            );
+    let mut waits: [Vec<(Duration, Duration)>; 5] = Default::default();
+    for kind in (0..KINDS.len()).cycle() {
+        if started.elapsed() > Duration::from_secs(seconds) {
+            break;
         }
+        let (lasted, took) = soak.round(kind, longest)?;
+        let name = KINDS.get(kind).ok_or("no such kind")?;
+        println!("{name} of {lasted:?}: agreed after {took:?}");
+        let waits = waits.get_mut(kind).ok_or("no such kind")?;
+        waits.push((took, lasted));
     }
-    waits.push(soak.agree()?);
-    waits.sort_unstable();
-    let passed: u64 = soak
-        .proxies
-        .iter()
+    for (kind, waits) in KINDS.iter().zip(&mut waits) {
+        waits.sort_unstable();
+        let middle = waits.len().checked_div(2).and_then(|at| waits.get(at));
+        println!(
+            "{kind}, {} rounds: agreed after {:?} (median), {:?} (worst, after a trouble of {:?})",
+            waits.len(),
+            middle.map(|(took, _)| took),
+            waits.last().map(|(took, _)| took),
+            waits.last().map(|(_, lasted)| lasted)
+        );
+    }
+    let proxies = soak.proxies.iter();
+    let passed: u64 = proxies
         .map(|(_, _, proxy)| proxy.passed.load(Ordering::Relaxed))
         .sum();
     println!(
-        "{:?} with {nodes} nodes: [writes, kills, stops, cuts, losses] {:?}, {passed} datagrams \
-         through the proxies, agreed {} times after {waits:?}",
+        "{:?} with {nodes} nodes: [writes, kills, stops, cuts, losses] {:?}, {passed} datagrams",
         started.elapsed(),
-        soak.counts,
-        waits.len()
+        soak.counts
     );
     Ok(())
 }

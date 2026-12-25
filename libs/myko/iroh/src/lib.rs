@@ -20,10 +20,10 @@ use iroh::{
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
 };
-use myko_entry::{PublicKey, Signer};
+use myko_entry::{PublicKey, Root, Signer};
 use myko_journal::{Journal, JournalError};
 use myko_node::Node;
-use myko_peer::{About, Held, Hub, Origin, Outcome, Peer};
+use myko_peer::{About, Front, Held, Hub, Origin, Outcome, Peer};
 use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
@@ -391,6 +391,16 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
     /// Returns an error if the node is closed.
     pub async fn peers(&self) -> Result<Vec<Peer>, Error> {
         self.hub(|hub| hub.peers()).await
+    }
+
+    /// How far the node is with a root, as [`Hub::known_front`] tells it. It
+    /// is looked up and not worked out, so it costs next to nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is closed.
+    pub async fn known_front(&self, root: Root) -> Result<Option<Front>, Error> {
+        self.hub(move |hub| hub.known_front(&root)).await
     }
 
     /// What happens from now on. A reader that falls behind by more than
