@@ -17,7 +17,9 @@ use common::{
     user::command,
 };
 use myko::{
-    command::{CommandContext, CommandHandler as _},
+    command::{
+        CommandContext, CommandExecutorAdapter, CommandHandler as _, DynCommandExecutor as _,
+    },
     entities::undo::{UndoTransaction, begin_undo_history, undo_latest_matching},
     prelude::*,
     server::{HistoryEntityKey, MykoServerContext, Operation},
@@ -25,6 +27,7 @@ use myko::{
 };
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::{DurableStore as _, MykoServer};
+use named::SetSlowly;
 
 /// How long a test waits to be sure something did not happen.
 const QUIET: Duration = Duration::from_millis(300);
@@ -32,6 +35,28 @@ const QUIET: Duration = Duration::from_millis(300);
 fn set(context: &CommandContext, id: &str, value: i64) {
     let id = id.into();
     context.emit_set(&EditedRow { value, id }).unwrap();
+}
+
+mod named {
+    use myko::{
+        command::{CommandContext, CommandError, CommandHandler},
+        prelude::*,
+    };
+
+    /// Writes one row, and runs for some time after that.
+    #[myko_command]
+    pub struct SetSlowly {
+        pub id: String,
+        pub millis: u64,
+    }
+
+    impl CommandHandler for SetSlowly {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            super::set(&ctx, &self.id, 2);
+            std::thread::sleep(std::time::Duration::from_millis(self.millis));
+            Ok(())
+        }
+    }
 }
 
 struct Life {
@@ -48,6 +73,10 @@ impl Life {
             flush_limit: None,
             ..StoreOptions::default()
         };
+        Self::open_with(name, options)
+    }
+
+    fn open_with(name: &str, options: StoreOptions) -> Self {
         let (store, control, path) = open(name, options);
         let server = MykoServer::builder().with_store(store.clone()).build();
         server.load_store().unwrap();
@@ -192,7 +221,13 @@ fn a_transaction_that_ends_while_an_undo_reads_is_the_latest() {
     let undone = undo_latest_matching(command(&life.server, "ann", "u1"), |_, history| {
         seen.push(history.transaction_id.to_string());
         if seen.len() == 1 {
-            life.edit("ann", "t2", "r2", 1);
+            // On a thread of its own, as another command of that user is.
+            let context = command(&life.server, "ann", "t2");
+            let wrote = spawn(move || {
+                drop(Operation::run(|| set(&context, "r2", 1)));
+                drop(context);
+            });
+            wrote.recv_timeout(LIMIT).expect("a write went on");
         }
         Ok(true)
     });
@@ -202,18 +237,44 @@ fn a_transaction_that_ends_while_an_undo_reads_is_the_latest() {
     life.close();
 }
 
+/// The end of a transaction is stored after its writes. Until then the history
+/// does not show that it is the latest one.
+#[test]
+fn an_undo_waits_for_the_end_of_a_transaction_whose_writes_are_stored() {
+    let life = Life::open("hangs-undo-end");
+    life.edit("ann", "t1", "r1", 1);
+    let context = command(&life.server, "ann", "t2");
+    let ((), unstored) = Operation::run(|| set(&context, "r2", 1));
+    unstored.wait().unwrap();
+    life.store.flush().unwrap();
+    let release = Release(Arc::clone(&life.control));
+    life.control.set(|disk| disk.hold = true);
+    drop(context);
+    life.control.until_holds(1);
+    let context = command(&life.server, "ann", "u1");
+    let undone = spawn(move || undo_latest_matching(context, |_, _| Ok(true)));
+    assert!(undone.recv_timeout(QUIET).is_err(), "it did not wait");
+    drop(release);
+    let undone = undone.recv_timeout(LIMIT).unwrap().unwrap().unwrap();
+    assert_eq!(&*undone.transaction_id, "t2");
+    life.close();
+}
+
 /// A kill at any moment leaves all of the command that runs, or none of it.
+/// An undo waits for it when it changed a row of what is undone, and else goes
+/// first.
 #[test]
 fn an_undo_does_not_store_half_of_a_command_that_still_runs() {
     let life = Life::open("hangs-undo-half");
     life.edit("ann", "t1", "r1", 1);
+    life.edit("ann", "t4", "r2", 1);
     life.store.flush().unwrap();
     let context = command(&life.server, "bob", "t2");
     let (wrote, half) = flume::bounded(1);
     let (go_on, goes_on) = flume::bounded::<()>(1);
     let runs = spawn(move || {
         let ((), unstored) = Operation::run(|| {
-            set(&context, "r2", 1);
+            set(&context, "r2", 2);
             wrote.send(()).unwrap();
             goes_on.recv_timeout(LIMIT).unwrap();
             set(&context, "r3", 1);
@@ -221,10 +282,15 @@ fn an_undo_does_not_store_half_of_a_command_that_still_runs() {
         unstored.wait()
     });
     half.recv_timeout(LIMIT).unwrap();
-    let undone = life.undo("ann", "t1", "u1");
-    assert!(undone.recv_timeout(QUIET).is_err(), "it went first");
-    let holds = |id: &str| life.control.ids().iter().any(|held| held == id);
-    assert!(!holds("r2"), "half of a command is on the disk");
+    let count = |id: &str| {
+        let ids = life.control.ids();
+        ids.iter().filter(|held| *held == id).count()
+    };
+    let other = life.undo("ann", "t1", "u1");
+    other.recv_timeout(LIMIT).expect("it went first").unwrap();
+    assert_eq!((life.value("r1"), count("r1")), (None, 2));
+    let undone = life.undo("ann", "t4", "u4");
+    assert!(undone.recv_timeout(QUIET).is_err(), "it did not wait");
     // Whoever does not undo has their answer.
     let context = command(&life.server, "cid", "t3");
     let ((), other) = Operation::run(|| set(&context, "r4", 1));
@@ -232,13 +298,49 @@ fn an_undo_does_not_store_half_of_a_command_that_still_runs() {
         .recv_timeout(LIMIT)
         .expect("a write went on")
         .unwrap();
-    assert!(!holds("r2"), "half of a command is on the disk");
-    life.control.forget_largest();
+    assert_eq!(count("r2"), 1, "half of a command is on the disk");
     go_on.send(()).unwrap();
     runs.recv_timeout(LIMIT).unwrap().unwrap();
-    undone.recv_timeout(LIMIT).unwrap().unwrap();
-    assert!(holds("r2") && holds("r3"));
-    assert_eq!(life.value("r1"), None);
+    // The command changed the row, so it is in the way.
+    let error = undone.recv_timeout(LIMIT).unwrap().unwrap_err();
+    assert!(error.contains("conflicts"), "{error}");
+    assert_eq!((count("r2"), count("r3")), (2, 1));
+    assert_eq!(life.value("r2"), Some(2));
+    life.close();
+}
+
+/// It says which command it waits for, once the time is over.
+#[test]
+fn an_undo_waits_for_a_command_that_runs_on_no_longer_than_the_limit() {
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_millis(500)),
+        ..StoreOptions::default()
+    };
+    let life = Life::open_with("hangs-undo-limit", options);
+    life.edit("ann", "t1", "r1", 1);
+    life.store.flush().unwrap();
+    let context = command(&life.server, "bob", "t2");
+    // As a client calls it, so it has a name.
+    let runs = spawn(move || {
+        let slow = SetSlowly {
+            id: "r1".into(),
+            millis: 2_000,
+        };
+        let call = CommandExecutorAdapter::<SetSlowly>::new();
+        call.execute_from_value(serde_json::to_value(slow).unwrap(), context)
+    });
+    while life.value("r1") != Some(2) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let undone = life.undo("ann", "t1", "u1").recv_timeout(LIMIT).unwrap();
+    let error = undone.unwrap_err();
+    // The name that the context of the test has.
+    assert!(error.contains("500ms: Edit ("), "{error}");
+    assert!(runs.try_recv().is_err(), "it waited for the command");
+    runs.recv_timeout(LIMIT).unwrap().unwrap();
+    // Now it has an answer.
+    let undone = life.undo("ann", "t1", "u2").recv_timeout(LIMIT).unwrap();
+    assert!(undone.unwrap_err().contains("conflicts"));
     life.close();
 }
 

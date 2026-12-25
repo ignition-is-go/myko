@@ -116,6 +116,13 @@ impl Hosted {
         };
         bootstrap(&seed, admin, "test", "first administrator").unwrap();
         assert!(permissions.import_from(&seed).unwrap());
+        // The policy is a cell. When another test of this process has its wave
+        // running, that one brings the cell up to date, a moment later.
+        let deadline = std::time::Instant::now() + LIMIT;
+        while permissions.snapshot().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "no policy");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         Self {
             store,
             control,

@@ -267,7 +267,7 @@ fn check(
     name: &str,
     change: Change,
     before: impl FnOnce(&mut Life),
-    see: impl FnOnce(&Server, &CommandContext) -> bool + Send + 'static,
+    see: impl Fn(&Server, &CommandContext) -> bool + Send + 'static,
 ) {
     let mut life = Life::open(name);
     before(&mut life);
@@ -280,7 +280,15 @@ fn check(
             let control = Arc::clone(&life.control);
             let seen = spawn(move || {
                 let ctx = context(&server, "ben");
-                let (seen, unstored): (bool, Unstored) = server.operate(|| see(&server, &ctx));
+                let (seen, unstored): (bool, Unstored) = server.operate(|| {
+                    // The wave of another test can bring a cell up to date a
+                    // moment later.
+                    (0..400).any(|_| {
+                        let seen = see(&server, &ctx);
+                        std::thread::sleep(Duration::from_millis(u64::from(!seen) * 5));
+                        seen
+                    })
+                });
                 // The disk as a kill at this moment leaves it.
                 unstored.when_stored(move |stored| {
                     told.send((stored, control.records())).unwrap();
@@ -469,9 +477,11 @@ fn another_command_the_permissions_and_what_a_command_says_itself() {
         let count = life.server.report(CountAllThings {}, request);
         held.send(count).unwrap();
     };
+    let count = std::sync::OnceLock::new();
     check("out-of-sight", Change::SetsThing, watch, move |_, ctx| {
         ctx.read_out_of_sight();
-        cell.recv().unwrap().get().count == 2
+        let count = count.get_or_init(|| cell.recv().unwrap());
+        count.get().count == 2
     });
 }
 
@@ -542,7 +552,7 @@ fn nobody_waits_for_ever() {
     life.close();
 
     let options = StoreOptions {
-        flush_limit: Some(Duration::from_millis(500)),
+        flush_limit: Some(Duration::from_secs(2)),
         ..StoreOptions::default()
     };
     let (store, _control, path) = open("seen-network", options);

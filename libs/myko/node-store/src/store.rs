@@ -1180,12 +1180,20 @@ impl Operations {
         if self.gate.closing.load(Ordering::Acquire) {
             self.gate.moved.notify_all();
         }
-        if !waiting.wrote && state.is_settled() {
+        // The end of a transaction is no write and is not counted. Who reads
+        // the history needs it there, so the node's thread answers that.
+        if !waiting.wrote && ending.asks.is_none() && state.is_settled() {
             drop(state);
             waiting.tell(Ok(()));
             return;
         }
-        let later = ending.asks.is_some() || state.keeps_one_of(&ending.rests_on);
+        let later = if ending.asks.is_some() {
+            // A flush, a load and an undo have the disk tried now.
+            self.gate.go_on_with_latest(&mut state, None);
+            false
+        } else {
+            state.keeps_one_of(&ending.rests_on)
+        };
         let request = Request::End(Box::new(ending));
         let sent = if later {
             self.gate.hand_over_after_latest(&mut state, request)
