@@ -393,7 +393,7 @@ impl Shapes {
     }
 }
 
-const fn is_of_name(letter: char) -> bool {
+pub(super) const fn is_of_name(letter: char) -> bool {
     letter.is_ascii_alphanumeric() || matches!(letter, '_' | ':')
 }
 

@@ -268,7 +268,8 @@ fn checked_file(folder: &std::path::Path) -> std::result::Result<(), String> {
     })?;
     // Cargo writes this file into a package that it publishes.
     if folder.join(".cargo_vcs_info.json").exists() {
-        is_released(&text)?;
+        let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+        is_released(&text, &version)?;
     }
     Ok(())
 }
@@ -277,15 +278,19 @@ fn checked_file(folder: &std::path::Path) -> std::result::Result<(), String> {
 /// would be put into it, and the two builds would misread each other's rows.
 ///
 /// The release checks this before it makes a tag. This is for a repository
-/// whose release does not.
-fn is_released(text: &str) -> std::result::Result<(), String> {
-    let is_open = text
-        .lines()
-        .any(|line| line.starts_with("not released, since "));
-    if is_open {
+/// whose release does not. A canary closes nothing, and a store does not take
+/// its open major.
+fn is_released(text: &str, version: &str) -> std::result::Result<(), String> {
+    let is_open = text.lines().any(|line| line == "not released");
+    let is_canary = version
+        .split('+')
+        .next()
+        .is_some_and(|version| version.contains('-'));
+    if is_open && !is_canary {
         return Err(
-            "the newest major of stored-types.txt is not closed. Before a release makes its tag, \
-             it runs: MYKO_STORED_TYPES=release cargo test --workspace --test stored_types"
+            "the newest major of stored-types.txt is not closed. A release runs this before it \
+             stamps the version: MYKO_STORED_TYPES=release MYKO_STORED_TYPES_VERSION=1.2.3 cargo \
+             test --workspace --test stored_types"
                 .to_owned(),
         );
     }
@@ -790,7 +795,7 @@ fn variant(variant: &ast::Variant<'_>, krate: &syn::Path) -> Result<TokenStream>
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadsThere, checked_file, names_each};
+    use super::{ReadsThere, checked_file, is_released, names_each};
 
     #[test]
     #[allow(clippy::panic_in_result_fn, reason = "a test")]
@@ -799,7 +804,7 @@ mod tests {
         std::fs::create_dir_all(&folder)?;
         let file = folder.join("stored-types.txt");
         assert!(checked_file(&folder).is_err());
-        let open = "major 2\n\nat 2\nnot released, since 6.2.0\n";
+        let open = "major 2\n\nat 2\nnot released\n";
         std::fs::write(&file, open)?;
         assert!(checked_file(&folder).is_ok());
 
@@ -809,6 +814,8 @@ mod tests {
             std::fs::write(&file, text)?;
             assert!(checked_file(&folder).is_ok());
         }
+        assert!(is_released(open, "7.0.0-canary.1").is_ok());
+        assert!(is_released(open, "7.0.0+build-1").is_err());
         std::fs::remove_dir_all(&folder)
     }
 

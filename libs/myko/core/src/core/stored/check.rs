@@ -7,17 +7,19 @@ use std::{
 
 use super::{
     Gone, Shapes, StoredItem, StoredTypes,
-    file::{Entry, FIRST, File, Section, State, moved},
+    file::{At, Entry, FIRST, File, Section, State, moved},
+    fit::{misread, unnamed},
     lineage::{linked, unread},
+    release::{self, Last},
     shape::{Defs, Shape, unknown_in},
 };
 
 /// What the check does besides checking.
 ///
-/// `write` records what changed: in the newest major while no release has it,
-/// and else in a new one. `release` closes the newest major, and refuses what
-/// must not be released. A release runs it on the version it is about to have,
-/// before it makes a tag.
+/// `write` records what changed since the last release. `release` compares the
+/// file with that release and closes what is open, and refuses what must not
+/// be released. A release runs it before it stamps a version. See
+/// [`release`](super::release) for what else it is told.
 const ENV: &str = "MYKO_STORED_TYPES";
 
 const COMMAND: &str = "Run: MYKO_STORED_TYPES=write cargo test --test stored_types";
@@ -294,124 +296,160 @@ impl Code {
         }
     }
 
-    /// `file` with what changed.
-    pub fn record(&self, file: &File) -> Result<File, Vec<String>> {
+    /// Everything that is wrong with `file`, also what only a test can see: a
+    /// reader whose values the type does not take.
+    fn wrong(&self, package: &str, file: &File) -> Vec<String> {
+        let mut wrong = self.problems(file);
+        if wrong.is_empty() {
+            let decode = |name: &str, row: &serde_json::Map<String, serde_json::Value>| {
+                // Another version of a crate that had the type can be linked.
+                let mut all = inventory::iter::<crate::item::ItemRegistration>.into_iter();
+                let one = all.find(|one| {
+                    let of = one.crate_name.split("::").next();
+                    one.entity_type == name && of == Some(&*package.replace('-', "_"))
+                })?;
+                let read = (one.parse)(serde_json::Value::Object(row.clone()));
+                Some(read.map(drop).map_err(|error| error.to_string()))
+            };
+            wrong = misread(package, file, self, &others(package), &decode);
+        }
+        wrong
+    }
+
+    /// `file` with what changed since `last`, or since what it says was
+    /// released when it goes on from there.
+    pub fn record(&self, file: &File, last: Option<&File>) -> Result<File, Vec<String>> {
         let version = Version::parse(&self.version);
-        let Some(newest) = file.major() else {
+        let mut base = file.closed();
+        if let Some(last) = last.filter(|last| !base.goes_on_from(last)) {
+            base = last.clone();
+        }
+        let Some(newest) = base.sections.keys().next_back().copied() else {
             // Builds from before the file may have written rows of these
             // shapes, so the first major is never open.
             let first = Section {
                 state: State::Released(FIRST.to_owned()),
-                ..self.since(file)?
+                ..self.since(&base)?
             };
             let major = file.starts_at.unwrap_or_else(|| version.major.max(1));
             return Ok(File {
                 starts_at: None,
                 takes_zero: file.starts_at.is_none() && version.major == 0,
-                sections: BTreeMap::from([(major, first)]),
+                sections: BTreeMap::from([(At::major(major), first)]),
             });
         };
-        let mut base = file.clone();
-        let is_open = file.open_since().is_some();
         let left_out = file
-            .sections
-            .get(&newest)
-            .filter(|_| is_open)
-            .and_then(|open| open.stored.keys().find(|name| self.is_left_out(name)));
+            .open()
+            .and_then(|(_, open)| open.stored.keys().find(|name| self.is_left_out(name)));
         if let Some(name) = left_out {
-            if self.since(file)?.is_empty() {
-                return Ok(base);
+            if file.goes_on_from(&base) && self.since(file)?.is_empty() {
+                return Ok(file.clone());
             }
             return Err(vec![format!(
                 "{name} changed since the last release, and this build does not define it. Write \
                  the file in a build that does"
             )]);
         }
-        if is_open {
-            base.sections.remove(&newest);
-        }
         let section = self.since(&base)?;
         if !section.is_empty() {
-            let major = if is_open {
-                newest
+            let at = if section.only_adds_to(&base) {
+                At {
+                    added: newest.added.saturating_add(1),
+                    ..newest
+                }
             } else {
-                version.major_after(newest)
+                At::major(version.major_after(newest.major))
             };
-            let state = State::Open {
-                since: self.version.clone(),
-            };
-            base.sections.insert(major, Section { state, ..section });
+            let state = State::Open;
+            base.sections.insert(at, Section { state, ..section });
         }
         Ok(base)
     }
 
-    /// `file` as the release of this version has it: with the newest major
-    /// closed.
+    /// `file` as the release `version` has it. What is open is closed, unless
+    /// the release is a canary. `last` is the release before it, and `None`
+    /// when there is none.
+    ///
+    /// Every release goes through here, wherever its commit ends up. So it
+    /// asks what the last release has, and never whether this file knows of
+    /// that release.
     ///
     /// # Errors
     ///
     /// Says what must be put right before there is a release.
-    pub fn release(&self, file: &File) -> Result<File, Vec<String>> {
+    pub fn release(
+        &self,
+        file: &File,
+        last: Option<&Last>,
+        version: &str,
+    ) -> Result<File, Vec<String>> {
         let wrong = self.problems(file);
         if !wrong.is_empty() {
             return Err(wrong);
         }
         let mut released = file.clone();
-        let Some(mut newest) = released.sections.last_entry() else {
-            return Ok(released);
-        };
-        if let State::Open { since } = &newest.get().state {
-            if !Version::parse(since).may_break_as(&self.version) {
+        if let Some(last) = last {
+            if let Some(then) = &last.file {
+                if !file.goes_on_from(then) {
+                    return Err(vec![format!(
+                        "stored-types.txt does not go on from that of {tag}, so a type that is \
+                         released changed, or is recorded otherwise. Run: MYKO_STORED_TYPES=write \
+                         {last}={tag} cargo test --test stored_types. It records what changed \
+                         since, and names the readers that are missing",
+                        tag = last.tag,
+                        last = release::LAST,
+                    )]);
+                }
+                // The same types, and the seals that the release gave them.
+                released.sections.extend(then.sections.clone());
+            }
+            let known = last.file.as_ref().map_or(1, |then| then.sections.len());
+            let mut new = released.sections.keys().skip(known).peekable();
+            if last.is_behind && new.peek().is_some() {
                 return Err(vec![format!(
-                    "a stored type changed since {since}, and {} is no breaking release. A build \
-                     of {since} holds the rows of this one. Release it as a breaking change, with \
-                     `!` in the header of a commit",
-                    self.version
+                    "a stored type changed or is new since {}, and a later release than {version} \
+                     is out, which does not know of it. Make the change in a release after that one",
+                    last.tag
                 )]);
             }
-            newest.get_mut().state = State::Released(format!("in {}", self.version));
+            let is_change = new.any(|at| at.is_major());
+            if is_change && !Version::parse(&last.version).breaks_as(version) {
+                return Err(vec![format!(
+                    "a stored type changed since {}, and {version} is no breaking release. A \
+                     build of {} holds the rows of this one. Release it as a breaking change, \
+                     with `!` in the header of a commit",
+                    last.tag, last.tag
+                )]);
+            }
+        }
+        // The types of a canary can still change, so it closes nothing.
+        if !release::is_canary(version)
+            && let Some(mut newest) = released.sections.last_entry()
+            && newest.get().state == State::Open
+        {
+            newest.get_mut().state = State::Released(format!("in {version}"));
         }
         Ok(released)
-    }
-
-    /// Whether the version that the newest major was last changed on is still
-    /// this one. A release compares its version with that.
-    fn is_behind(&self, file: &File) -> Option<String> {
-        let since = file.open_since().filter(|since| *since != self.version)?;
-        Some(format!(
-            "the newest major of stored-types.txt is of a change since {since}, and the crate is \
-             at {} now. {COMMAND}",
-            self.version
-        ))
     }
 }
 
 /// What a crate's version says of the releases around it.
-struct Version<'a> {
-    text: &'a str,
+struct Version {
     major: u32,
     minor: u32,
-    patch: u32,
     is_early: bool,
 }
 
-impl<'a> Version<'a> {
-    fn parse(text: &'a str) -> Self {
+impl Version {
+    fn parse(text: &str) -> Self {
         let plain = text.split(['-', '+']).next().unwrap_or(text);
         let mut numbers = plain.split('.').map(|part| part.parse().unwrap_or(0));
         let mut next = || numbers.next().unwrap_or(0);
         Self {
-            text,
             major: next(),
             minor: next(),
-            patch: next(),
-            is_early: text.contains('-'),
+            is_early: release::is_canary(text),
         }
-    }
-
-    /// A crate that no release stamps stays at 0.0.0.
-    const fn is_unset(&self) -> bool {
-        self.major == 0 && self.minor == 0 && self.patch == 0
     }
 
     /// The major a change made on this version takes, above `newest`.
@@ -424,17 +462,10 @@ impl<'a> Version<'a> {
         next.max(newest.saturating_add(1))
     }
 
-    /// Whether a release as `now` tells who takes it that a change since this
-    /// version is a breaking one. A crate that no release stamps tells nothing
-    /// by its version.
-    fn may_break_as(&self, now: &str) -> bool {
-        let now = Version::parse(now);
-        if self.is_unset() || now.is_unset() {
-            return true;
-        }
-        if self.is_early {
-            return self.text != now.text;
-        }
+    /// Whether the release `now` tells who has this one that it is a breaking
+    /// one.
+    fn breaks_as(&self, now: &str) -> bool {
+        let now = Self::parse(now);
         if self.major > 0 {
             now.major > self.major
         } else {
@@ -445,7 +476,10 @@ impl<'a> Version<'a> {
 
 /// Checks the file in `directory` against the types of `package`. With
 /// `MYKO_STORED_TYPES=write` it records what changed first, and with `release`
-/// it closes the newest major.
+/// it compares the file with the last release and closes the newest major.
+///
+/// It also reads rows of every shape that the file has, so it finds a reader
+/// whose values the type does not take.
 ///
 /// # Errors
 ///
@@ -464,34 +498,44 @@ pub fn check_crate(package: &str, directory: &str) -> Result<(), String> {
     let text = std::fs::read_to_string(&path).map_err(failed)?;
     let mut file = File::parse(&text)?;
     let code = Code::of(linked);
+    let strange = unnamed(&code, &file, &others(package));
     let told = |wrong: Vec<String>| listed(package, &wrong);
-    match std::env::var(ENV).as_deref().unwrap_or_default() {
-        "" => {
-            if let Some(why) = code.is_behind(&file) {
-                return Err(told(vec![why]));
-            }
-        }
-        asked => {
-            file = match asked {
-                "write" => code.record(&file),
-                "release" => code.release(&file),
-                _ => Err(vec![format!(
-                    "{ENV} is {asked}, and it can be `write` or `release`"
-                )]),
-            }
-            .map_err(told)?;
-            let now = file.to_string();
-            if now != text {
-                std::fs::write(&path, now).map_err(failed)?;
-            }
+    let asked = std::env::var(ENV).unwrap_or_default();
+    let made = match asked.as_str() {
+        "write" if !strange.is_empty() => Err(strange),
+        "" => Ok(None),
+        "write" => release::before_this(package, directory)
+            .and_then(|last| code.record(&file, last.and_then(|last| last.file).as_ref()))
+            .map(Some),
+        "release" => release::asked(package, directory)
+            .and_then(|(version, last)| code.release(&file, last.as_ref(), &version))
+            .map(Some),
+        _ => Err(vec![format!(
+            "{ENV} is {asked}, and it can be `write` or `release`"
+        )]),
+    };
+    if let Some(made) = made.map_err(told)? {
+        file = made;
+        let now = file.to_string();
+        if now != text {
+            std::fs::write(&path, now).map_err(failed)?;
         }
     }
-    let wrong = code.problems(&file);
+    let wrong = code.wrong(package, &file);
     if wrong.is_empty() {
         Ok(())
     } else {
-        Err(listed(package, &wrong))
+        Err(told(wrong))
     }
+}
+
+/// The files of the other crates that this program links.
+fn others(package: &str) -> BTreeMap<&'static str, File> {
+    inventory::iter::<StoredTypes>
+        .into_iter()
+        .filter(|other| other.package != package)
+        .filter_map(|other| Some((other.package, File::parse(other.text).ok()?)))
+        .collect()
 }
 
 fn listed(package: &str, wrong: &[String]) -> String {

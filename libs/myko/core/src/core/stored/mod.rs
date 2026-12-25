@@ -88,8 +88,10 @@
 
 mod check;
 mod file;
+mod fit;
 mod kinds;
 mod lineage;
+mod release;
 mod shape;
 
 pub use check::{check_crate, problems, without_file};
@@ -184,12 +186,17 @@ inventory::collect!(StoredTypes);
 ///
 /// It goes in an integration test, which links the crate as others do, so
 /// types defined for the crate's own unit tests are not taken for stored ones.
+///
+/// When types moved here from a crate that this one does not use, name that
+/// crate too, as in `check_stored_types!(new_crate, old_crate)`. The check then
+/// sees the shapes that the types had there.
 #[macro_export]
 macro_rules! check_stored_types {
-    ($crate_name:ident) => {
+    ($crate_name:ident $(, $other:ident)* $(,)?) => {
         #[test]
         fn stored_types() -> Result<(), String> {
             use $crate_name as _;
+            $(use $other as _;)*
             $crate::stored::check_crate(env!("CARGO_PKG_NAME"), env!("CARGO_MANIFEST_DIR"))
         }
     };

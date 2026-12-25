@@ -171,6 +171,17 @@ pub struct Source {
 }
 
 impl Source {
+    /// The rows of `now` that are under `name` in its own crate.
+    pub(super) fn here(package: &str, name: &str, now: &'static str) -> Self {
+        Self {
+            package: package.to_owned(),
+            name: name.to_owned(),
+            now,
+            until: None,
+            was: None,
+        }
+    }
+
     /// The other crate that defined the type.
     #[must_use]
     pub fn moved_from(&self) -> Option<&'static str> {
@@ -225,7 +236,24 @@ impl Linked {
     /// change, and rows of a build like this one would be read wrong after.
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.file.open_since().is_some()
+        self.file.open().is_some_and(|(at, _)| at.is_major())
+    }
+
+    /// The types that were added to a released major and that no release has.
+    /// They can still change, as those of an open major can.
+    pub fn open_types(&self) -> impl Iterator<Item = &str> {
+        self.file
+            .open()
+            .filter(|(at, _)| !at.is_major())
+            .into_iter()
+            .flat_map(|(_, section)| section.stored.keys().map(String::as_str))
+    }
+
+    /// Whether any major records a type of this name. One that none does is of
+    /// a newer build.
+    #[must_use]
+    pub fn knows(&self, name: &str) -> bool {
+        !self.file.history(name).is_empty()
     }
 
     /// Why the file does not say how each row is read. A store writes no row
@@ -333,7 +361,7 @@ impl Linked {
             .sections
             .iter()
             .filter(|(_, section)| section.renamed().any(|(_, new)| new == name))
-            .map(|(major, _)| *major);
+            .map(|(at, _)| at.major);
         renamed.chain(self.file.moved_to(name).into_values()).max()
     }
 
@@ -388,13 +416,7 @@ impl Linked {
                 earlier
                     .into_iter()
                     .filter(|name| *name != item.entity_type)
-                    .map(|name| Source {
-                        package: package.to_owned(),
-                        name: name.to_owned(),
-                        now: item.entity_type,
-                        until: None,
-                        was: None,
-                    }),
+                    .map(|name| Source::here(package, name, item.entity_type)),
             );
             found.extend(item.was.iter().filter_map(|was| {
                 let from = was.moved?;
@@ -630,10 +652,23 @@ pub(super) fn at_odds(linked: &BTreeMap<&'static str, Linked>) -> Vec<(&'static 
     wrong
 }
 
-/// Why the readers that `moved` names do not fit what the crate that had the
-/// type recorded.
-fn unlike(moved: &MovedFrom, name: &str, there: &File) -> Option<String> {
+/// Why what `moved` says is not what the crate that had the type recorded.
+pub(super) fn unlike(moved: &MovedFrom, name: &str, there: &File) -> Option<String> {
     let history = there.history(name);
+    if history.is_empty() {
+        return Some(format!("{} records no type {name}", moved.package));
+    }
+    let ended = there
+        .sections
+        .iter()
+        .find(|(_, section)| section.ended().any(|ended| ended == name))
+        .map(|(at, _)| at.major);
+    if let Some(ended) = ended.filter(|ended| *ended != moved.until) {
+        return Some(format!(
+            "{} has no {name} from major {ended} on, and `until` says {}",
+            moved.package, moved.until
+        ));
+    }
     let mixed = moved.reads.iter().find_map(|reads| {
         let ReadsThere { from, to, .. } = reads;
         let before = there.record_at(name, *from)?;

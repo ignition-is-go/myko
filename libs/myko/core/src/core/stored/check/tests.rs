@@ -94,13 +94,23 @@ const fn reads(from: u32) -> Reads {
 
 /// `file` as the release `version` of the crate leaves it.
 fn released(version: &str, items: Vec<StoredItem>, file: &File) -> Result<File, Vec<String>> {
-    let file = code(version, items, &[]).release(file)?;
+    let file = code(version, items, &[]).release(file, None, version)?;
     assert_eq!(File::parse(&file.to_string()).as_ref(), Ok(&file));
     Ok(file)
 }
 
+/// The release `version`, with `file` in it.
+fn last(version: &str, file: Option<File>) -> Last {
+    Last {
+        tag: format!("v{version}"),
+        version: version.to_owned(),
+        is_behind: false,
+        file,
+    }
+}
+
 fn written(code: &Code, file: &File) -> Result<File, Vec<String>> {
-    let file = code.record(file)?;
+    let file = code.record(file, None)?;
     // What the file says is what was meant.
     assert_eq!(File::parse(&file.to_string()).as_ref(), Ok(&file));
     Ok(file)
@@ -173,15 +183,10 @@ fn a_major_is_above_the_newest_whatever_the_version_scheme() -> Checked {
     const FIRST: &[Reads] = &[reads(1), reads(4)];
     for (made, changed, closed, expected) in [
         ("0.9.0", "0.9.0", "0.10.0", [1, 2, 3]),
-        (
-            "4.0.0-canary.1",
-            "4.0.0-canary.1",
-            "4.0.0-canary.2",
-            [4, 5, 6],
-        ),
+        ("4.0.0-canary.1", "4.0.0-canary.1", "4.0.0", [4, 5, 6]),
         ("4.2.0", "4.2.0", "5.0.0", [4, 5, 6]),
-        ("0.0.0", "0.0.0", "0.0.0", [1, 2, 3]),
-        ("0.0.0-dev", "0.0.0-dev", "0.0.0-dev", [1, 2, 3]),
+        ("0.0.0", "0.0.0", "1.0.0", [1, 2, 3]),
+        ("0.0.0-dev", "0.0.0-dev", "1.0.0", [1, 2, 3]),
         ("4.2.0", "8.0.0", "9.0.0", [4, 9, 10]),
     ] {
         let first = written(
@@ -191,14 +196,14 @@ fn a_major_is_above_the_newest_whatever_the_version_scheme() -> Checked {
         let reads = &FIRST[usize::from(expected[0] == 4)..][..1];
         let two = || vec![item::<Two>("Note", reads, &[])];
         let second = written(&code(changed, two(), &[]), &first)?;
-        assert!(second.open_since().is_some());
+        assert!(second.open().is_some());
         let second = released(closed, two(), &second)?;
-        assert!(second.open_since().is_none());
+        assert!(second.open().is_none());
         let third = written(
             &code(closed, vec![item::<Three>("Note", &[], &[])], &[]),
             &second,
         )?;
-        let majors: Vec<u32> = third.sections.into_keys().collect();
+        let majors: Vec<u32> = third.sections.into_keys().map(|at| at.major).collect();
         assert_eq!(majors, expected, "{made} {changed} {closed}");
     }
     Ok(())
@@ -221,8 +226,8 @@ fn a_crate_without_versions_follows_the_file() -> Checked {
     let three = || vec![item::<Three>("Note", FIRST, &[])];
     file = written(&code(version, three(), &[]), &file)?;
     assert_eq!(file.major(), Some(2), "both are of the release to come");
-    let file = released(version, three(), &file)?;
-    assert_eq!(released(version, three(), &file)?, file);
+    let file = released("5.0.0", three(), &file)?;
+    assert_eq!(released("5.0.1", three(), &file)?, file);
     let later = written(
         &code(version, vec![item::<Two>("Note", &[], &[])], &[]),
         &file,
@@ -233,37 +238,33 @@ fn a_crate_without_versions_follows_the_file() -> Checked {
 
 #[test]
 fn a_release_of_a_change_says_that_it_breaks() -> Checked {
-    const FIRST: &[Reads] = &[reads(1), reads(4)];
-    for (made, now, may) in [
+    const FIRST: &[Reads] = &[reads(1)];
+    let one = || vec![item::<One>("Note", &[], &[])];
+    let two = || vec![item::<Two>("Note", FIRST, &[])];
+    let first = written(&code("1.0.0", one(), &[]), &File::default())?;
+    let file = written(&code("1.0.0", two(), &[]), &first)?;
+    for (then, now, may) in [
         ("4.2.0", "5.0.0", true),
         ("4.2.0", "4.3.0", false),
-        ("4.2.0", "4.2.0", false),
+        ("4.2.0", "4.2.1", false),
         ("0.9.0", "0.10.0", true),
         ("0.9.0", "0.9.1", false),
         ("0.9.0", "1.0.0", true),
-        ("4.0.0-canary.1", "4.0.0-canary.2", true),
-        ("4.0.0-canary.1", "4.0.0-canary.1", false),
-        ("4.0.0-canary.1", "4.0.0", true),
-        ("0.0.0-dev", "0.0.0-dev", true),
-        ("0.0.0", "1.0.0", true),
+        ("4.2.0", "5.0.0-canary.3", true),
+        ("4.2.0", "4.3.0-canary.3", false),
     ] {
-        let first = written(
-            &code(made, vec![item::<One>("Note", &[], &[])], &[]),
-            &File::default(),
-        )?;
-        let reads = &FIRST[usize::from(made.starts_with('4'))..][..1];
-        let two = || vec![item::<Two>("Note", reads, &[])];
-        let file = written(&code(made, two(), &[]), &first)?;
-        assert_eq!(released(now, two(), &file).is_ok(), may, "{made} {now}");
-        // What did not change goes out in any release.
-        assert_eq!(
-            released(now, vec![item::<One>("Note", &[], &[])], &first)?,
-            first
-        );
-        // Nor does one go out whose file is not up to date.
-        let old = vec![item::<One>("Note", &[], &[])];
-        assert!(released("9.0.0", old, &file).is_err());
+        // The version of the crate itself plays no part.
+        for before in [Some(first.clone()), None] {
+            let after = last(then, before);
+            let change = code("0.0.0", two(), &[]).release(&file, Some(&after), now);
+            assert_eq!(change.is_ok(), may, "{then} {now}: {change:?}");
+            // What did not change goes out in any release.
+            let same = code("0.0.0", one(), &[]).release(&first, Some(&after), now)?;
+            assert_eq!(same, first);
+        }
     }
+    // Nor does one go out whose file is not up to date.
+    assert!(released("9.0.0", one(), &file).is_err());
     Ok(())
 }
 
@@ -285,7 +286,7 @@ fn a_change_of_a_released_major_is_refused() -> Checked {
     )?
     .to_string();
     let released_line = out.lines().find(|line| line.starts_with("released in"));
-    let merged = branch.replace("not released, since 1.0.0", released_line.unwrap_or("none"));
+    let merged = branch.replace("not released", released_line.unwrap_or("none"));
     assert_ne!(merged, branch);
     let wrong = File::parse(&merged).unwrap_err();
     assert!(wrong.contains("changed at major 2"), "{wrong}");
@@ -334,22 +335,6 @@ fn rows_from_before_the_first_major_are_read_only_at_zero() -> Checked {
         linked.read("Note", 3, "rank", b"3"),
         Ok(Some(b"3".to_vec()))
     );
-    Ok(())
-}
-
-/// A release commits the file, so the version it was written on tells whether
-/// a release was made since without closing it.
-#[test]
-fn an_open_major_from_before_a_release_is_written_again() -> Checked {
-    const FIRST: &[Reads] = &[reads(1)];
-    let one = code("1.0.0", vec![item::<One>("Note", &[], &[])], &[]);
-    let at = |version| code(version, vec![item::<Two>("Note", FIRST, &[])], &[]);
-    let open = written(&at("1.0.0"), &written(&one, &File::default())?)?;
-    assert_eq!(at("1.0.0").is_behind(&open), None);
-    let why = at("2.0.0").is_behind(&open).unwrap_or_default();
-    assert!(why.contains("since 1.0.0"), "{why}");
-    let out = released("2.0.0", vec![item::<Two>("Note", FIRST, &[])], &open)?;
-    assert_eq!(at("2.1.0").is_behind(&out), None);
     Ok(())
 }
 
@@ -434,7 +419,7 @@ fn releases(all: Vec<(Vec<StoredItem>, &'static [Gone])>) -> Result<File, Vec<St
     for (items, gone) in all {
         let code = code("0.0.0-dev", items, gone);
         file = written(&code, &file)?;
-        file = code.release(&file)?;
+        file = code.release(&file, None, "1.0.0")?;
     }
     Ok(file)
 }
@@ -697,7 +682,7 @@ fn what_changes_a_row_changes_the_shape() -> Checked {
     ] {
         assert_eq!(is_change(old, new)?, is, "{what}");
     }
-    let refused = |item| code("1.0.0", vec![item], &[]).record(&File::default());
+    let refused = |item| code("1.0.0", vec![item], &[]).record(&File::default(), None);
     let wrong = refused(item::<LeftOutBare>("Note", &[], &[])).unwrap_err();
     assert!(wrong.concat().contains("Give it a default"), "{wrong:?}");
     let wrong = refused(item::<Newer>("Note", &[], &[])).unwrap_err();
@@ -839,7 +824,10 @@ fn a_file_that_is_not_understood_is_refused() {
         "major 1\n\nat 1\nkept Note\n",
         "major 1\n\nat 1\nstored Note\n",
         "major 1\n\nat 1\nreleased in 1.0.0\nstored Note\n",
-        "major 2\n\nat 2\nnot released, since 1.0.0\n\nat 1\nnot released, since 1.0.0\n",
+        "major 2\n\nat 2\nnot released\n\nat 1\nnot released\n",
+        "major 1\n\nat 1, added 1\nnot released\nstored Note\n",
+        "major 1\n\nat 1, added 0\nnot released\nstored Note\n",
+        "major 1\n\nat 1\nnot released, since 1.0.0\nstored Note\n",
         "<<<<<<< HEAD\nmajor 1\n",
     ] {
         assert!(File::parse(text).is_err(), "{text}");
@@ -1029,4 +1017,375 @@ fn a_type_keeps_saying_which_crate_it_was_of() -> Checked {
     let wrong = without.problems(&file).concat();
     assert!(wrong.contains("Keep it in `was(...)`"), "{wrong}");
     Ok(())
+}
+
+shapes! {
+    TextRank { id: String, rank: Option<String> }
+}
+
+/// The release is on a commit that never comes back, so the branch does not
+/// say that its major is out.
+#[test]
+fn a_released_type_is_closed_wherever_its_seal_is() -> Checked {
+    const FIRST: &[Reads] = &[reads(1)];
+    let version = "0.0.0-dev";
+    let branch = written(
+        &code(version, vec![item::<One>("Note", &[], &[])], &[]),
+        &File::default(),
+    )?;
+    let some = || vec![item::<SomeRank>("Note", FIRST, &[])];
+    let branch = written(&code(version, some(), &[]), &branch)?;
+    let out = last("5.0.0", Some(released("5.0.0", some(), &branch)?));
+    let then = out.file.as_ref().unwrap();
+    assert_eq!((branch.major(), then.major()), (Some(2), Some(2)));
+    assert!(then.open().is_none());
+
+    // Nothing changed since, so the next one takes the seals of the last.
+    let same = code(version, some(), &[]).release(&branch, Some(&out), "5.1.0")?;
+    assert_eq!(&same, then);
+
+    let text = |reads| code(version, vec![item::<TextRank>("Note", reads, &[])], &[]);
+    let branch = written(&text(FIRST), &branch)?;
+    for now in ["5.1.0", "6.0.0", "6.0.0-canary.1"] {
+        let wrong = text(FIRST).release(&branch, Some(&out), now).unwrap_err();
+        assert!(
+            wrong
+                .concat()
+                .contains("does not go on from that of v5.0.0")
+        );
+    }
+    // Written again from there, it is a major of its own and asks for a reader.
+    let branch = text(FIRST).record(&branch, Some(then))?;
+    assert_eq!(branch.major(), Some(3));
+    let wrong = text(FIRST)
+        .release(&branch, Some(&out), "6.0.0")
+        .unwrap_err();
+    assert!(wrong.concat().contains("reads(2 = ...)"), "{wrong:?}");
+    const BOTH: &[Reads] = &[reads(1), reads(2)];
+    let wrong = text(BOTH)
+        .release(&branch, Some(&out), "5.1.0")
+        .unwrap_err();
+    assert!(wrong.concat().contains("no breaking release"), "{wrong:?}");
+    let next = text(BOTH).release(&branch, Some(&out), "6.0.0")?;
+    assert!(next.open().is_none());
+    // Writing what goes on from the last release already keeps it.
+    assert_eq!(text(BOTH).record(&next, Some(then))?, next);
+    Ok(())
+}
+
+/// The branch was cut at 4.2.0, and 5.0.0 came out before it was merged.
+#[test]
+fn a_change_from_before_a_breaking_release_is_not_in_a_minor_one() -> Checked {
+    const FIRST: &[Reads] = &[reads(4)];
+    let one = || vec![item::<One>("Note", &[], &[])];
+    let base = written(&code("4.2.0", one(), &[]), &File::default())?;
+    let two = code("4.2.0", vec![item::<Two>("Note", FIRST, &[])], &[]);
+    let branch = written(&two, &base)?;
+    let out = last("5.0.0", Some(base));
+    let wrong = two.release(&branch, Some(&out), "5.1.0").unwrap_err();
+    assert!(wrong.concat().contains("no breaking release"), "{wrong:?}");
+    assert!(two.release(&branch, Some(&out), "6.0.0").is_ok());
+    Ok(())
+}
+
+/// A build that does not know a type leaves its rows as they are, so it needs
+/// no major.
+#[test]
+fn a_new_type_is_added_to_the_major_that_is_out() -> Checked {
+    const FIRST: &[Reads] = &[reads(1)];
+    let note = || item::<One>("Note", &[], &[]);
+    let with = |more: Vec<StoredItem>| {
+        let items = std::iter::once(note()).chain(more).collect();
+        code("1.0.0", items, &[])
+    };
+    let base = written(&with(vec![]), &File::default())?;
+    let label = || item::<SomeRank>("Label", &[], &[]);
+    let added = written(&with(vec![label()]), &base)?;
+    assert_eq!(added.major(), Some(1));
+    assert!(
+        added
+            .to_string()
+            .contains("\nat 1, added 1\nnot released\nstored Label")
+    );
+    assert_eq!(with(vec![label()]).problems(&added), Vec::<String>::new());
+    // It is still part of what the next release closes.
+    let changed = written(&with(vec![item::<Tag>("Label", &[], &[])]), &added)?;
+    assert_eq!((changed.major(), changed.sections.len()), (Some(1), 2));
+
+    let first = last("1.0.0", Some(base.clone()));
+    let canary = with(vec![label()]).release(&added, Some(&first), "1.1.0-canary.1")?;
+    assert_eq!(canary, added, "a canary closes nothing");
+    let out = with(vec![label()]).release(&added, Some(&first), "1.1.0")?;
+    assert!(out.open().is_none());
+    assert_eq!(out.major(), Some(1));
+    let behind = Last {
+        is_behind: true,
+        ..first
+    };
+    let wrong = with(vec![label()])
+        .release(&added, Some(&behind), "1.0.1")
+        .unwrap_err();
+    assert!(wrong.concat().contains("a later release"), "{wrong:?}");
+    assert!(with(vec![]).release(&base, Some(&behind), "1.0.1").is_ok());
+
+    // A second one is a second addition, and a change of the first is a major.
+    let more = || vec![label(), item::<Tag>("More", &[], &[])];
+    let twice = written(&with(more()), &out)?;
+    assert!(
+        twice
+            .to_string()
+            .contains("at 1, added 2\nnot released\nstored More")
+    );
+    let other = |reads| item::<Tag>("Label", reads, &[]);
+    let file = written(&with(vec![other(&[])]), &out)?;
+    assert_eq!(file.major(), Some(2));
+    let wrong = with(vec![other(&[])]).problems(&file).concat();
+    assert!(wrong.contains("Label changed from major 1 to 2"), "{wrong}");
+    assert_eq!(
+        with(vec![other(FIRST)]).problems(&file),
+        Vec::<String>::new()
+    );
+    let linked = Linked::new(file, &with(vec![other(FIRST)]), Vec::new());
+    assert_eq!(linked.read("Label", 1, "rank", b"3"), Ok(None));
+    assert!(linked.is_open() && linked.open_types().next().is_none());
+    let linked = Linked::new(twice, &with(more()), Vec::new());
+    assert!(!linked.is_open() && linked.open_types().eq(["More"]));
+    assert!(linked.knows("Label") && !linked.knows("Other"));
+
+    // One that comes with a change is part of its major, and so is one that
+    // takes rows from elsewhere.
+    let both = vec![item::<Two>("Note", FIRST, &[]), label()];
+    assert_eq!(written(&code("1.0.0", both, &[]), &base)?.major(), Some(2));
+    const MOVED: &[Was] = &[Was {
+        name: "Label",
+        moved: Some(MovedFrom {
+            package: "before",
+            until: 2,
+            reads: &[ReadsThere {
+                from: 1,
+                to: 1,
+                read: as_is,
+            }],
+        }),
+    }];
+    let moved = with(vec![item::<Tag>("Label", &[], MOVED)]);
+    assert_eq!(written(&moved, &base)?.major(), Some(2));
+    Ok(())
+}
+
+/// Nothing says what the rows of the name are then.
+#[test]
+fn a_type_that_is_defined_is_not_gone() -> Checked {
+    let note = || vec![item::<One>("Note", &[], &[])];
+    let base = written(&code("1.0.0", note(), &[]), &File::default())?;
+    let wrong = code("1.0.0", note(), GONE_NOTE).problems(&base).concat();
+    assert!(
+        wrong.contains("said to be gone and is still defined"),
+        "{wrong}"
+    );
+    Ok(())
+}
+
+/// What `T` says of a row.
+fn takes<T: serde::de::DeserializeOwned>(
+    name: &str,
+    row: &serde_json::Map<String, Value>,
+) -> Option<Result<(), String>> {
+    assert_eq!(name, "Note");
+    let read: Result<T, _> = serde_json::from_value(Value::Object(row.clone()));
+    Some(read.map(drop).map_err(|error| error.to_string()))
+}
+
+fn as_text(field: &str, value: Value) -> Option<Value> {
+    match field {
+        "rank" => Some(value.as_i64()?.to_string().into()),
+        _ => Some(value),
+    }
+}
+
+/// Takes `rank` only when it is a number that fits.
+fn if_small(field: &str, value: Value) -> Option<Value> {
+    match field {
+        "rank" => Some(u32::try_from(value.as_i64()?).ok()?.into()),
+        _ => Some(value),
+    }
+}
+
+#[test]
+fn a_reader_whose_values_the_type_does_not_take_is_refused() -> Checked {
+    const NOTE: &[Was] = &[was("Note")];
+    const AS_IS: &[Reads] = &[reads(1)];
+    const TEXT: &[Reads] = &[Reads {
+        from: 1,
+        read: as_text,
+    }];
+    const SMALL: &[Reads] = &[Reads {
+        from: 1,
+        read: if_small,
+    }];
+    let check = |old, new, decode: &dyn Fn(&str, &_) -> _| {
+        let base = written(&code("1.0.0", vec![old], &[]), &File::default())?;
+        let now = code("1.0.0", vec![new], &[]);
+        let file = written(&now, &base)?;
+        assert_eq!(now.problems(&file), Vec::<String>::new());
+        Ok::<_, Vec<String>>(misread("notes", &file, &now, &BTreeMap::new(), decode).concat())
+    };
+    let one = || item::<One>("Note", &[], &[]);
+    let some = || item::<SomeRank>("Note", &[], &[]);
+    let text = |reads| item::<TextRank>("Note", reads, &[]);
+    assert_eq!(check(one(), text(TEXT), &takes::<TextRank>)?, "");
+    let wrong = check(one(), text(AS_IS), &takes::<TextRank>)?;
+    assert!(wrong.contains("notes/Note at major 1") && wrong.contains("expected a string"));
+    // The value that an optional field mostly has is null, which any reads.
+    let wrong = check(some(), text(AS_IS), &takes::<TextRank>)?;
+    assert!(wrong.contains("expected a string"), "{wrong}");
+    // Some of the numbers do not fit, and the reader says so or does not.
+    let two = |reads| item::<Two>("Note", reads, &[]);
+    assert_eq!(check(one(), two(SMALL), &takes::<Two>)?, "");
+    assert!(check(one(), two(AS_IS), &takes::<Two>)?.contains("u32"));
+    // A type that reads no row that is made here says nothing of its readers.
+    let never = |_: &str, _: &_| Some(Err("no".to_owned()));
+    assert_eq!(check(one(), text(AS_IS), &never)?, "");
+
+    // Under the name it had before, too.
+    let base = written(&code("1.0.0", vec![one()], &[]), &File::default())?;
+    let page = code("1.0.0", vec![item::<TextRank>("Page", AS_IS, NOTE)], &[]);
+    let file = written(&page, &base)?;
+    let decode = |_: &str, row: &_| takes::<TextRank>("Note", row);
+    let wrong = misread("notes", &file, &page, &BTreeMap::new(), &decode).concat();
+    assert!(wrong.contains("notes/Note at major 1"), "{wrong}");
+    Ok(())
+}
+
+/// Its rows would stay under the name they have, and nothing would say so.
+#[test]
+fn a_type_names_one_that_the_other_crate_had() -> Checked {
+    const FIRST: &[Reads] = &[reads(1)];
+    const fn from(name: &'static str, until: u32) -> Was {
+        Was {
+            name,
+            moved: Some(MovedFrom {
+                package: "before",
+                until,
+                reads: &[ReadsThere {
+                    from: 1,
+                    to: 1,
+                    read: as_is,
+                }],
+            }),
+        }
+    }
+    const RIGHT: &[Was] = &[from("Note", 2)];
+    const WRONG_NAME: &[Was] = &[from("Nte", 2)];
+    const WRONG_MAJOR: &[Was] = &[from("Note", 3)];
+    let label = || vec![item::<Tag>("Label", &[], &[])];
+    let there = releases(vec![
+        (vec![item::<One>("Note", &[], &[])], &[]),
+        (label(), GONE_NOTE),
+    ])?;
+    let others = BTreeMap::from([("before", there)]);
+    let now = |was| code("1.0.0", vec![item::<One>("Page", &[], was)], &[]);
+    let asked = |was, others: &_| unnamed(&now(was), &File::default(), others).concat();
+    assert_eq!(asked(RIGHT, &others), "");
+    assert!(asked(WRONG_NAME, &others).contains("before records no type Nte"));
+    assert!(asked(WRONG_MAJOR, &others).contains("no Note from major 2 on"));
+    let wrong = asked(RIGHT, &BTreeMap::new());
+    assert!(wrong.contains("does not link before"), "{wrong}");
+    // The file has it, so it was asked before.
+    let file = written(&now(RIGHT), &File::default())?;
+    assert_eq!(
+        unnamed(&now(RIGHT), &file, &BTreeMap::new()),
+        Vec::<String>::new()
+    );
+
+    // The readers of rows from there are looked at with the shapes there.
+    let text = code("1.0.0", vec![item::<TextRank>("Page", FIRST, RIGHT)], &[]);
+    let file = code("1.0.0", vec![item::<TextRank>("Page", &[], RIGHT)], &[])
+        .record(&File::default(), None)?;
+    let decode = |_: &str, row: &_| takes::<TextRank>("Note", row);
+    let wrong = misread("notes", &file, &text, &others, &decode).concat();
+    assert!(wrong.contains("before/Note at major 1"), "{wrong}");
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, Stored)]
+#[serde(tag = "kind", content = "is")]
+enum Beside {
+    None,
+    Pair(u8, String),
+    Named {
+        a: i64,
+        #[serde(alias = "c", default)]
+        b: Option<bool>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Stored)]
+#[serde(untagged)]
+enum Untagged {
+    Number(i64),
+    Named {
+        a: i64,
+    },
+    #[serde(skip)]
+    Never(String),
+}
+
+#[derive(Serialize, Deserialize, Stored)]
+struct Pair(u32, #[serde(default)] String);
+
+#[derive(Serialize, Deserialize, Stored)]
+struct Only(Option<u32>);
+
+#[derive(Serialize, Deserialize, Stored)]
+struct Part {
+    #[serde(rename = "a, b: c")]
+    odd: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pairs: Vec<Pair>,
+    under: Vec<Self>,
+}
+
+#[derive(Serialize, Deserialize, Stored)]
+struct Everything {
+    beside: Beside,
+    untagged: Untagged,
+    pair: Pair,
+    only: Only,
+    #[stored_as("a number or a word", sample = 7, sample = -7)]
+    stated: i64,
+    lists: BTreeMap<u32, [Option<Kind>; 2]>,
+    tuple: (bool, BTreeSet<char>),
+    #[serde(flatten)]
+    part: Part,
+    #[serde(skip_serializing, default)]
+    old: u32,
+    any: Value,
+}
+
+/// A row that is made here and that the type does not take would blame a
+/// reader for it.
+#[test]
+fn the_rows_that_are_made_of_a_shape_are_of_its_type() -> Checked {
+    fn all<T: Stored + serde::de::DeserializeOwned>(least: usize) -> Checked {
+        let file = written(
+            &code("1.0.0", vec![item::<T>("Note", &[], &[])], &[]),
+            &File::default(),
+        )?;
+        let rows = fit::rows(&file.newest()["Note"]);
+        assert!(rows.len() >= least, "{} of {file}", rows.len());
+        for row in rows {
+            let read = takes::<T>("Note", &row);
+            assert_eq!(read, Some(Ok(())), "{row:?} of {file}");
+        }
+        Ok(())
+    }
+    all::<One>(4)?;
+    all::<Wrapped>(5)?;
+    all::<HoldsPlain>(4)?;
+    all::<HoldsTagged>(4)?;
+    all::<Marked>(4)?;
+    all::<Both>(5)?;
+    all::<NoneLeftOut>(5)?;
+    all::<Everything>(20)
 }

@@ -211,12 +211,31 @@ mod tests {
             Some(text),
             "{form}"
         );
+        let made = crate::stored::fit::values_of(form, &std::collections::BTreeMap::new());
+        assert!(!made.is_empty(), "{form}");
+        for value in made {
+            let read = serde_json::from_value::<T>(value.clone());
+            assert!(read.is_ok(), "{form} does not read {value}");
+        }
     }
 
     /// Another crate decides what is stored for these. When one of them stores
     /// something else, its form here needs another text.
     #[test]
     fn the_types_of_other_crates_are_stored_as_their_form_says() {
+        is::<i8>("i8", &json!(-1));
+        is::<i16>("i16", &json!(-1));
+        is::<i32>("i32", &json!(-1));
+        is::<i64>("i64", &json!(-1));
+        is::<i128>("i128", &json!(-1));
+        is::<u8>("u8", &json!(1));
+        is::<u16>("u16", &json!(1));
+        is::<u32>("u32", &json!(1));
+        is::<u64>("u64", &json!(1));
+        is::<u128>("u128", &json!(1));
+        is::<f32>("f32", &json!(0.5));
+        is::<String>("string", &json!("a"));
+        is::<Value>("any", &json!({}));
         is::<Duration>("duration", &json!({ "secs": 1, "nanos": 5 }));
         is::<std::time::SystemTime>(
             "system time",

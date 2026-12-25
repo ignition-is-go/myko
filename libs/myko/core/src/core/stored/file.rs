@@ -4,10 +4,13 @@
 //! A type that a major does not name is as the major before had it. So the
 //! file grows only with the changes.
 //!
-//! The newest major is open until a release has it. A change is then part of
-//! it. A release closes it with a seal over its text and that of every major
-//! before it. So a change that reaches the text of a released major, as a merge
-//! or a hand can make it, is refused.
+//! What changed since the last release is open until the next one has it. A
+//! release closes it with a seal over its text and all before it. So a change
+//! that reaches the text of a release, as a merge or a hand can make it, is
+//! refused.
+//!
+//! A type that is new changes no row that an older build reads. So it needs no
+//! major of its own. The file has it as an addition to the newest one.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -45,11 +48,50 @@ pub(super) struct Entry {
     pub def: Def,
 }
 
-/// Whether a release has a major.
+/// The place of a section: a major, and which addition to it. The major itself
+/// is the addition 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct At {
+    pub major: u32,
+    pub added: u32,
+}
+
+impl At {
+    pub const fn major(major: u32) -> Self {
+        Self { major, added: 0 }
+    }
+
+    pub const fn is_major(self) -> bool {
+        self.added == 0
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let (major, added) = match text.split_once(", added ") {
+            Some((major, added)) => (major, added.parse().ok().filter(|added| *added > 0)?),
+            None => (text, 0),
+        };
+        let major = major.parse().ok().filter(|major| *major > 0)?;
+        Some(Self { major, added })
+    }
+}
+
+impl fmt::Display for At {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { major, added } = self;
+        write!(formatter, "{major}")?;
+        if self.is_major() {
+            Ok(())
+        } else {
+            write!(formatter, ", added {added}")
+        }
+    }
+}
+
+/// Whether a release has a section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum State {
-    /// None has. It holds the version of the crate at the last change of it.
-    Open { since: String },
+    /// None has.
+    Open,
     /// One has: `in` and its version, or [`FIRST`].
     Released(String),
 }
@@ -58,7 +100,7 @@ pub(super) enum State {
 /// it.
 pub(super) const FIRST: &str = "before this file";
 
-/// What changed at one major.
+/// What changed at one major, or was added to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Section {
     pub state: State,
@@ -102,6 +144,20 @@ impl Section {
         self.stored.is_empty() && self.gone.is_empty()
     }
 
+    /// Whether this only has types that no build before `base` or at it knows.
+    pub fn only_adds_to(&self, base: &File) -> bool {
+        self.gone.is_empty()
+            && self
+                .stored
+                .iter()
+                .all(|(name, entry)| entry.was.is_empty() && base.history(name).is_empty())
+    }
+
+    /// Whether both say the same of the types, whichever release has them.
+    fn says_as(&self, other: &Self) -> bool {
+        (&self.stored, &self.gone, &self.types) == (&other.stored, &other.gone, &other.types)
+    }
+
     fn recorded(&self, major: u32, name: &str) -> Option<Recorded<'_>> {
         Some(Recorded {
             major,
@@ -136,37 +192,37 @@ pub(super) struct File {
     /// Whether rows at major 0 are read as rows of the first major. Builds
     /// wrote them before the crate had this file.
     pub takes_zero: bool,
-    pub sections: BTreeMap<u32, Section>,
+    pub sections: BTreeMap<At, Section>,
 }
 
 impl File {
     /// The major that rows are written at. `None` while nothing is recorded.
     pub fn major(&self) -> Option<u32> {
-        self.sections.keys().next_back().copied()
+        self.sections.keys().next_back().map(|at| at.major)
     }
 
     pub fn first(&self) -> Option<u32> {
-        self.sections.keys().next().copied()
+        self.sections.keys().next().map(|at| at.major)
     }
 
     /// Every shape recorded for `name`, the oldest first.
     pub fn history(&self, name: &str) -> Vec<Recorded<'_>> {
         self.sections
             .iter()
-            .filter_map(|(major, section)| section.recorded(*major, name))
+            .filter_map(|(at, section)| section.recorded(at.major, name))
             .collect()
     }
 
     /// The types the newest major has, each as it was last recorded.
     pub fn newest(&self) -> BTreeMap<&str, Recorded<'_>> {
         let mut newest = BTreeMap::new();
-        for (major, section) in &self.sections {
+        for (at, section) in &self.sections {
             for name in section.ended() {
                 newest.remove(name);
             }
             for (name, entry) in &section.stored {
                 let recorded = Recorded {
-                    major: *major,
+                    major: at.major,
                     entry,
                     types: &section.types,
                 };
@@ -176,45 +232,72 @@ impl File {
         newest
     }
 
-    /// The version on which the newest major was last changed, while no
-    /// release has it.
-    pub fn open_since(&self) -> Option<&str> {
-        match &self.sections.values().next_back()?.state {
-            State::Open { since } => Some(since),
-            State::Released(_) => None,
-        }
+    /// What changed since the last release that this file knows of.
+    pub fn open(&self) -> Option<(At, &Section)> {
+        let (at, section) = self.sections.last_key_value()?;
+        (section.state == State::Open).then_some((*at, section))
+    }
+
+    /// This file without what no release has.
+    pub fn closed(&self) -> Self {
+        let mut closed = self.clone();
+        closed
+            .sections
+            .retain(|_, section| section.state != State::Open);
+        closed
+    }
+
+    /// Whether this says all that `older` says, and maybe more after it.
+    pub fn goes_on_from(&self, older: &Self) -> bool {
+        let mut here = self.sections.iter();
+        self.takes_zero == older.takes_zero
+            && older.sections.iter().all(|(at, then)| {
+                here.next()
+                    .is_some_and(|(here, now)| here == at && now.says_as(then))
+            })
     }
 
     /// The record that says how rows of `name` at `major` are.
     pub fn record_at(&self, name: &str, major: u32) -> Option<Recorded<'_>> {
-        let (major, section) = self
-            .sections
-            .range(..=major)
+        let (at, section) = self
+            .until(major)
             .rfind(|(_, section)| section.stored.contains_key(name))?;
-        section.recorded(*major, name)
+        section.recorded(at.major, name)
+    }
+
+    /// Every section up to `major`, with the additions to it.
+    fn until(&self, major: u32) -> std::collections::btree_map::Range<'_, At, Section> {
+        self.sections.range(
+            ..=At {
+                major,
+                added: u32::MAX,
+            },
+        )
     }
 
     /// The next record of the type that `name` was at `major`, and the name
     /// it has there.
     fn next(&self, name: &str, major: u32) -> Option<(&str, Recorded<'_>)> {
         let above = major.checked_add(1)?;
-        self.sections.range(above..).find_map(|(major, section)| {
-            let taken = section.renamed().find(|(old, _)| *old == name);
-            let (new, _) = match taken {
-                Some((_, new)) => section.stored.get_key_value(new)?,
-                None => section.stored.get_key_value(name)?,
-            };
-            Some((new.as_str(), section.recorded(*major, new)?))
-        })
+        self.sections
+            .range(At::major(above)..)
+            .find_map(|(at, section)| {
+                let taken = section.renamed().find(|(old, _)| *old == name);
+                let (new, _) = match taken {
+                    Some((_, new)) => section.stored.get_key_value(new)?,
+                    None => section.stored.get_key_value(name)?,
+                };
+                Some((new.as_str(), section.recorded(at.major, new)?))
+            })
     }
 
     /// Every record of the type that `name` was at `major`, from the one its
     /// rows were of there to the newest, each with the name it has there.
     pub fn line(&self, name: &str, major: u32) -> Vec<(&str, Recorded<'_>)> {
         let mut line = Vec::new();
-        let first = self.sections.range(..=major).rev().find_map(|(at, all)| {
+        let first = self.until(major).rev().find_map(|(at, all)| {
             let (name, _) = all.stored.get_key_value(name)?;
-            Some((name.as_str(), all.recorded(*at, name)?))
+            Some((name.as_str(), all.recorded(at.major, name)?))
         });
         let mut next = first;
         while let Some((name, record)) = next {
@@ -256,11 +339,11 @@ impl File {
     pub fn moved_to(&self, name: &str) -> BTreeMap<&str, u32> {
         let names = self.names_of(name);
         let mut found = BTreeMap::new();
-        for (major, section) in &self.sections {
+        for (at, section) in &self.sections {
             for (name, entry) in &section.stored {
                 if names.contains(&name.as_str()) {
                     for was in entry.was.iter().filter(|was| was.contains('/')) {
-                        found.entry(was.as_str()).or_insert(*major);
+                        found.entry(was.as_str()).or_insert(at.major);
                     }
                 }
             }
@@ -276,10 +359,12 @@ impl File {
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut file = Self::default();
         let mut newest = None;
-        let mut seals: BTreeMap<u32, String> = BTreeMap::new();
-        let mut current = 0;
+        let mut seals: BTreeMap<At, String> = BTreeMap::new();
+        let mut current = At::major(0);
         let mut section: Option<&mut Section> = None;
         let mut part: Option<Part> = None;
+        // Whether the section says if a release has it.
+        let mut is_said = true;
         for (at, line) in text.lines().enumerate() {
             let bad = |why: &str| {
                 format!(
@@ -311,37 +396,32 @@ impl File {
                 }
                 ("0", None) if rest == "is the first major" => file.takes_zero = true,
                 ("at", _) => {
-                    let major = number()?;
-                    if newest.is_none_or(|newest| major > newest) || major == 0 {
-                        return Err(bad("above the major of the file, or 0"));
+                    let at = At::parse(rest).ok_or_else(|| bad("not a major from 1 up"))?;
+                    if newest.is_none_or(|newest| at.major > newest) {
+                        return Err(bad("above the major of the file"));
                     }
-                    if file.sections.contains_key(&major) {
+                    if file.sections.contains_key(&at) {
                         return Err(bad("a major is here twice"));
                     }
                     part = None;
-                    current = major;
-                    section = Some(file.sections.entry(major).or_insert_with(|| Section {
-                        // Replaced by the line that has to follow.
-                        state: State::Open {
-                            since: String::new(),
-                        },
-                        ..Section::default()
-                    }));
+                    current = at;
+                    is_said = false;
+                    section = Some(file.sections.entry(at).or_default());
                 }
-                ("not", Some(section)) => {
-                    let since = rest
-                        .strip_prefix("released, since ")
-                        .ok_or_else(|| bad("not understood"))?;
-                    section.state = State::Open {
-                        since: since.to_owned(),
-                    };
+                ("not", Some(section)) if rest == "released" => {
+                    section.state = State::Open;
+                    is_said = true;
                 }
                 ("released", Some(section)) => {
                     let (by, seal) = rest
                         .split_once(", sealed ")
                         .ok_or_else(|| bad("a released major has a seal"))?;
                     section.state = State::Released(by.to_owned());
+                    is_said = true;
                     seals.insert(current, seal.to_owned());
+                }
+                (_, Some(_)) if !is_said => {
+                    return Err(bad("nothing says whether a release has this major"));
                 }
                 ("stored" | "type", Some(section)) if !name.is_empty() => {
                     let def = Def {
@@ -370,6 +450,11 @@ impl File {
                 _ => return Err(bad("not understood")),
             }
         }
+        if !is_said {
+            return Err(format!(
+                "stored-types.txt does not say whether a release has major {current}"
+            ));
+        }
         file.check_head(newest)?;
         file.check_seals(&seals)?;
         Ok(file)
@@ -397,43 +482,45 @@ impl File {
     }
 
     /// Checks that nothing changed in a major since a release has it.
-    fn check_seals(&self, seals: &BTreeMap<u32, String>) -> Result<(), String> {
-        for ((major, section), (_, made)) in self.sections.iter().zip(self.seals()) {
+    fn check_seals(&self, seals: &BTreeMap<At, String>) -> Result<(), String> {
+        let last = self.sections.keys().next_back();
+        for ((at, section), (_, made)) in self.sections.iter().zip(self.seals()) {
+            if !at.is_major() && !self.sections.contains_key(&At::major(at.major)) {
+                return Err(format!(
+                    "stored-types.txt has an addition to major {}, and not that major",
+                    at.major
+                ));
+            }
             match &section.state {
-                State::Open { since } if since.is_empty() => {
+                State::Open if Some(at) != last => {
                     return Err(format!(
-                        "stored-types.txt does not say whether a release has major {major}"
+                        "stored-types.txt says that major {at} is not released, and a later one \
+                         is there"
                     ));
                 }
-                State::Open { .. } if Some(*major) != self.major() => {
+                State::Released(by) if seals.get(at) != Some(&made) => {
                     return Err(format!(
-                        "stored-types.txt says that major {major} is not released, and a later \
-                         one is there"
-                    ));
-                }
-                State::Released(by) if seals.get(major) != Some(&made) => {
-                    return Err(format!(
-                        "stored-types.txt was changed at major {major} or before, and that was \
+                        "stored-types.txt was changed at major {at} or before, and that was \
                          released {by}. A store may have its rows. Take the file as the release \
                          has it, such as with `git checkout origin/main -- stored-types.txt`, and \
                          then run: MYKO_STORED_TYPES=write cargo test --test stored_types"
                     ));
                 }
-                State::Open { .. } | State::Released(_) => {}
+                State::Open | State::Released(_) => {}
             }
         }
         Ok(())
     }
 
     /// The seal of each major: a hash of its text and of all before it.
-    fn seals(&self) -> impl Iterator<Item = (u32, String)> + '_ {
+    fn seals(&self) -> impl Iterator<Item = (At, String)> + '_ {
         let mut text = String::new();
         if self.takes_zero {
             text.push_str("0 is the first major\n");
         }
-        self.sections.iter().map(move |(major, section)| {
-            text = format!("{text}at {major}\n{section}");
-            (*major, Uuid::new_v5(&SEALS, text.as_bytes()).to_string())
+        self.sections.iter().map(move |(at, section)| {
+            text = format!("{text}at {at}\n{section}");
+            (*at, Uuid::new_v5(&SEALS, text.as_bytes()).to_string())
         })
     }
 }
@@ -475,10 +562,10 @@ impl fmt::Display for File {
             writeln!(formatter, "0 is the first major")?;
         }
         let seals: Vec<_> = self.seals().collect();
-        for ((major, section), (_, seal)) in self.sections.iter().zip(seals).rev() {
-            writeln!(formatter, "\nat {major}")?;
+        for ((at, section), (_, seal)) in self.sections.iter().zip(seals).rev() {
+            writeln!(formatter, "\nat {at}")?;
             match &section.state {
-                State::Open { since } => writeln!(formatter, "not released, since {since}")?,
+                State::Open => writeln!(formatter, "not released")?,
                 State::Released(by) => writeln!(formatter, "released {by}, sealed {seal}")?,
             }
             write!(formatter, "{section}")?;
