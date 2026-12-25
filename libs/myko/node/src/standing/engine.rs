@@ -1352,6 +1352,7 @@ impl Engine {
                         founds: None,
                         body: Body::Withheld,
                         decision: std::cell::OnceCell::new(),
+                        proven: std::cell::OnceCell::new(),
                     };
                     let force = under(&self.facts, &next, id, self.now, &mut Reads::default());
                     let allows = force.lapse.is_none();

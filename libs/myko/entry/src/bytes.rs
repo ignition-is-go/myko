@@ -5,8 +5,6 @@
 //! and a list carries its count. Nothing is optional by omission, so a value
 //! has exactly one encoding and a reader refuses any other.
 
-use std::fmt::Write as _;
-
 /// Why bytes were not read as the value they claim to be.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Malformed {
@@ -265,10 +263,20 @@ pub fn read_option<'a, T>(
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        let _infallible = write!(text, "{byte:02x}");
-        text
-    })
+    const fn digit(nibble: u8) -> char {
+        match nibble {
+            0..=9 => b'0'.wrapping_add(nibble) as char,
+            _ => b'a'.wrapping_add(nibble.wrapping_sub(10)) as char,
+        }
+    }
+    // NOTE(ts): most of what is signed or hashed names something by its hash,
+    // so this runs often. The formatter takes many times as long.
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        text.push(digit(byte >> 4));
+        text.push(digit(byte & 0xf));
+    }
+    text
 }
 
 /// Reads lowercase hexadecimal only, because an id is compared byte for byte.

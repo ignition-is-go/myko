@@ -9,8 +9,8 @@
 use std::collections::VecDeque;
 
 use myko_entry::{
-    Act, ActsBy, Authority, Change, Content, Decided, Decision, DecisionId, Delivery, Entry,
-    Finished, Leaf, Link, ListChange, Message, NodeId, NodeList, Opened, Place, PrincipalId,
+    Act, ActsBy, Authority, Change, Content, Control, Majors, Decided, Decision, DecisionId, Delivery, Entry,
+    Finished, Leaf, Link, ListChange, Message, Motion, NodeId, NodeList, Opened, Place, PrincipalId,
     RecordVersion, Root, Salt, Strict,
 };
 use myko_journal::Journal as _;
@@ -694,4 +694,72 @@ fn refused_alone(w: &mut World, who: Who, owner: PrincipalId, root: Root) -> Out
         "{refused:?}"
     );
     Ok(())
+}
+
+/// A sole voter was told of a removal with a change of the list, and lacks the
+/// entry that carries the part for the project. It decides all the same, and
+/// writes the entries later.
+#[test]
+fn a_sole_voter_does_not_wait_for_an_entry_that_it_can_write() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let (owner, project) = (w.owner, w.project);
+    let row = w.mesh.write(a, project, "note", "title", b"kept")?;
+    for who in [b, c] {
+        w.mesh.deliver(who, &row)?;
+    }
+    let nodes = NodeList::new(vec![w.mesh.member(b, EVERY_ROLE)?])?;
+    let removal = [(
+        project,
+        w.mesh.node(a)?.key(),
+        Removing::Here(vec![head_of(&row)?]),
+    )];
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .change_list_removing(owner, nodes, removal)?;
+    let (learned, ..) = talk(&mut w, a, step, &[a, b, c])?;
+    let removed = learned
+        .into_iter()
+        .find_map(|one| match one {
+            Learned::Decided { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .ok_or("not decided")?;
+    let of_the_owner: Vec<&Entry> = removed
+        .iter()
+        .filter(|entry| is_of_the_owner(&w, entry))
+        .collect();
+    for entry in of_the_owner {
+        assert_eq!(w.mesh.deliver(b, entry)?, Verdict::Accepted);
+    }
+    assert!(matches!(
+        verdict(&w, b, &row)?,
+        Verdict::Pending(Awaiting::Decisions(_))
+    ));
+
+    let (ty, subject) = Control::levels();
+    let edit = Majors::new([("proof-slice-notes".into(), 1)].into())
+        .and_then(|majors| majors.edit())
+        .ok_or("a level")?;
+    let motion = Motion {
+        ty,
+        subject,
+        edit,
+        ready: Vec::new(),
+    };
+    let step = w
+        .mesh
+        .node_mut(b)?
+        .decide(project, motion, RecordVersion(1))?;
+    assert!(matches!(
+        step.outcomes.first(),
+        Some(Learned::Decided { entries, .. }) if entries.is_empty()
+    ), "{:?}", step.outcomes);
+    let waiting = w.mesh.node_mut(b)?.uncarried()?;
+    assert_eq!(waiting.len(), 2);
+    for decision in &waiting {
+        assert!(!w.mesh.node_mut(b)?.carry(decision)?.is_empty());
+    }
+    assert_eq!(verdict(&w, b, &row)?, Verdict::Accepted);
+    w.mesh.audited(b)
 }

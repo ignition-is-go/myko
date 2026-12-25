@@ -675,7 +675,13 @@ impl<J: Disk> History<J> {
             self.paper[at].round = Some((list, self.round(&finished.proof.round)?));
         }
         let states = |leaf: &Leaf| matches!(leaf.act, Act::List(_) | Act::Removal(_));
-        if finished.decision.leaves().iter().any(states) {
+        let below = finished.decision.below();
+        // Or it stated them for a removal that it could not judge, and decided
+        // something else in the same step.
+        let name = Keeps::Statement.name(self.owner);
+        let on_disk = self.disk(at)?.note(&name)?;
+        let was_for_nothing = on_disk.is_some_and(|note| note == below.encode());
+        if finished.decision.leaves().iter().any(states) || was_for_nothing {
             // It stated its receipts to itself, in the same step.
             self.paper[at].stated = Some(named(finished.decision.below()));
         }
@@ -1111,7 +1117,8 @@ impl<J: Disk> History<J> {
                 Err(
                     WriteError::NotAdmitted
                     | WriteError::NotAccepted(
-                        Verdict::Refused(_) | Verdict::Pending(Awaiting::List(_)),
+                        Verdict::Refused(_)
+                        | Verdict::Pending(Awaiting::List(_) | Awaiting::Decisions(_)),
                     ),
                 ),
                 _,

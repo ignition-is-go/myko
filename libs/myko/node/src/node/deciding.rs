@@ -29,7 +29,7 @@ use crate::{
     line::{DecisionRefused, LastChange, Line, NotTaken},
     standing::engine::{Engine, Moves},
     strict::{Attempt, Choice, ProposalRefused, Seat, Unsigned, Voter},
-    verdict::Verdict,
+    verdict::{Awaiting, Verdict},
 };
 
 /// What came of one call: the messages to send, and what the caller learned.
@@ -2020,13 +2020,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .newest_list(&owner)
             .is_some_and(|(named, _)| named == list);
         let (entries, refused) = self.carry_leaves(&finished)?;
-        // NOTE(ts): the entry of a new list may come after the decision. The
-        // voter decides all the same, and `carry` writes the entry later.
+        // NOTE(ts): the entry of a new list may come after the decision, and so
+        // may that of a removal which this one waits for. The voter decides all
+        // the same, and `carry` writes the entries later.
+        let is_on_the_line = |on: &DecisionId| {
+            let voter = self.deciding.voters.get(&owner);
+            voter.is_some_and(|voter| voter.line.place_of(on).is_some())
+        };
+        let can_wait = |error: &WriteError| match error {
+            WriteError::NotAccepted(Verdict::Held) => true,
+            WriteError::NotAccepted(Verdict::Pending(Awaiting::Decisions(on))) => {
+                is_on_the_line(on)
+            }
+            _ => false,
+        };
         if was_alone
             && has_its_list
             && entries.is_empty()
-            && let Some(error) =
-                refused.filter(|error| *error != WriteError::NotAccepted(Verdict::Held))
+            && let Some(error) = refused.filter(|error| !can_wait(error))
         {
             // NOTE(ts): nobody else holds what a sole voter signed, so it
             // decided nothing yet. A fork of its own chain does not stop it.

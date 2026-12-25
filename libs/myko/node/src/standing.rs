@@ -65,7 +65,7 @@ pub mod reference;
 use std::{cell::OnceCell, collections::BTreeMap};
 
 use myko_entry::{
-    Access, Act, ActsBy, Backing, Beside, ChainHead, ChainId, Change, Content, Control, Decided,
+    Access, Act, ActsBy, Backing, Beside, ChainHead, ChainId, Change, Content, Control, Decided, Leaf,
     DecisionId, Delivery, Durable, EntryId, Following, Grant, Holder, KeyRemoval, Malformed,
     Member, Motion, NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordId,
     RecordVersion, Removal, Removed, Roles, Root, RuleSet, Sequence, Span, Statement, Strict,
@@ -176,6 +176,9 @@ pub struct Kept {
     /// The decision that it carries, once that was asked. It is a hash that is
     /// not cheap.
     decision: OnceCell<DecisionId>,
+    /// Set once the votes of its proof were found to hold. The proof names its
+    /// list by hash, so that stays so.
+    proven: OnceCell<()>,
 }
 
 impl Kept {
@@ -204,6 +207,7 @@ impl Kept {
             founds: header.founds(),
             body,
             decision: OnceCell::new(),
+            proven: OnceCell::new(),
         }
     }
 
@@ -492,11 +496,9 @@ fn agreed(kept: &Kept, change: &Change, owner: &Owner<'_>) -> Result<(), Verdict
         last: strict.last,
     };
     let ready = motion.verify_ready(&following, nodes);
-    let decision = strict
-        .backing
-        .verify(owner.id, &strict.leaf(*root, motion), nodes)
-        .map_err(|refused| Verdict::Refused(Refusal::NoMajority(refused)))?;
-    kept.decision.get_or_init(|| decision);
+    prove(kept, &strict.backing, nodes, || {
+        (owner.id, strict.leaf(*root, motion))
+    })?;
     ready.map_err(|refused| Verdict::Refused(Refusal::NotReady(refused)))
 }
 
@@ -518,17 +520,30 @@ fn permit_decided(kept: &Kept, decided: &Decided, owner: &Owner<'_>) -> Result<(
             unknown.kind().to_owned(),
         )));
     }
-    decided
-        .backing
-        .verify(
-            decided.owner,
-            &decided.leaf,
-            owner.list(&decided.backing.proof.list)?,
-        )
-        .map(|decision| {
-            kept.decision.get_or_init(|| decision);
-        })
-        .map_err(|refused| Verdict::Refused(Refusal::NoMajority(refused)))
+    let nodes = owner.list(&decided.backing.proof.list)?;
+    prove(kept, &decided.backing, nodes, || {
+        (decided.owner, decided.leaf.clone())
+    })
+}
+
+/// Checks the votes that `kept` carries, once. `nodes` is the list that they
+/// name, and `says` the owner with what was decided.
+fn prove(
+    kept: &Kept,
+    backing: &Backing,
+    nodes: &NodeList,
+    says: impl FnOnce() -> (PrincipalId, Leaf),
+) -> Result<(), Verdict> {
+    if kept.proven.get().is_some() {
+        return Ok(());
+    }
+    let (owner, leaf) = says();
+    let decision = backing
+        .verify(owner, &leaf, nodes)
+        .map_err(|refused| Verdict::Refused(Refusal::NoMajority(refused)))?;
+    kept.decision.get_or_init(|| decision);
+    kept.proven.get_or_init(|| ());
+    Ok(())
 }
 
 /// Whether `kept` links to the start of its chain, given what else does. It
