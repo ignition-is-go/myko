@@ -94,7 +94,10 @@ fn take(w: &mut World, to: Who, entries: &[&Entry]) -> Outcome {
 }
 
 fn shows(w: &World, who: Who, ty: &TypeName, id: &str, field: &str) -> Outcome<Shown> {
-    Ok(w.mesh.node(who)?.shown(w.project, ty, &entity(id), field))
+    Ok(w.mesh
+        .node(who)?
+        .shown(w.project, ty, &entity(id), field)
+        .value)
 }
 
 fn title(w: &World, who: Who, id: &str) -> Outcome<Shown> {
@@ -501,7 +504,10 @@ fn a_subject_is_the_same_at_every_level() -> Outcome {
     )?;
     for major in [1, 2] {
         assert_eq!(
-            w.mesh.node(a)?.shown(project, &link, &edge(major), "why"),
+            w.mesh
+                .node(a)?
+                .shown(project, &link, &edge(major), "why")
+                .value,
             value(b"NEW")
         );
     }
@@ -530,7 +536,7 @@ fn a_migrated_edge_is_the_same_edge_in_one_shape() -> Outcome {
     sync(&mut w, a, b)?;
     for node in [a, b] {
         assert_eq!(
-            w.mesh.node(node)?.shown(project, &link, &edge, "why"),
+            w.mesh.node(node)?.shown(project, &link, &edge, "why").value,
             value(b"OLD")
         );
     }
@@ -678,7 +684,7 @@ fn a_node_that_cannot_read_a_control_type_stops_serving() -> Outcome {
     take(&mut w, old, &[&required])?;
     for _ in 0..2 {
         assert!(!w.mesh.serving(old, project)?);
-        assert_eq!(w.mesh.node(old)?.unread(&project), ["retention-policy@1"]);
+        assert_eq!(w.mesh.node(old)?.unread(&project)?, ["retention-policy@1"]);
         w.mesh.restart(old)?;
     }
     let further = w.mesh.start("further")?;
@@ -746,7 +752,7 @@ fn a_node_names_the_fields_it_does_not_know() -> Outcome {
     assert_eq!(
         w.mesh
             .node(old)?
-            .unknown_fields(project, &note(), &entity("n")),
+            .unknown_fields(project, &note(), &entity("n"))?,
         ["added"]
     );
     Ok(())
@@ -864,7 +870,7 @@ fn a_level_rises_to_the_least_that_every_designated_node_reads() -> Outcome {
         silent.insert(w.mesh.node(who)?.id(), None);
     }
     assert_eq!(
-        w.mesh.node(a)?.ready(&project)?.remove(&notes()),
+        w.mesh.node(a)?.ready(&project)?.value.remove(&notes()),
         Some(Readiness {
             level: 1,
             to: None,
@@ -882,6 +888,7 @@ fn a_level_rises_to_the_least_that_every_designated_node_reads() -> Outcome {
         Ok(w.mesh
             .node(a)?
             .ready(&project)?
+            .value
             .remove(&notes())
             .ok_or("notes have a level")?)
     };
@@ -1075,7 +1082,7 @@ fn a_migration_stopped_at_any_point_ends_the_same() -> Outcome {
             let by = if other { b } else { a };
             assert_eq!(plain(&w, by)?, before, "no reader sees a mixed state");
             assert_eq!(
-                w.mesh.node(by)?.unpublished(project),
+                w.mesh.node(by)?.unpublished(project)?,
                 if done == 0 {
                     Vec::new()
                 } else {
@@ -1313,7 +1320,7 @@ fn a_node_that_said_two_things_reads_the_least() -> Outcome {
             },
         )?;
     }
-    let ready = w.mesh.node(a)?.ready(&project)?;
+    let ready = w.mesh.node(a)?.ready(&project)?.value;
     assert_eq!(ready.get(&notes()).and_then(|ready| ready.to), Some(2));
     Ok(())
 }
@@ -1468,7 +1475,7 @@ fn a_migration_replaces_an_earlier_one_never_published() -> Outcome {
                 assert_eq!(plain(&w, who)?, at_three(), "{run}");
                 w.mesh.restart(who)?;
                 assert_eq!(plain(&w, who)?, at_three(), "{run}");
-                assert_eq!(w.mesh.node(who)?.unpublished(project), []);
+                assert_eq!(w.mesh.node(who)?.unpublished(project)?, []);
             }
         }
     }
@@ -1755,12 +1762,12 @@ fn a_published_migration_is_not_listed_as_unpublished() -> Outcome {
         set(&at(&note(), 2), &entity("m"), "title", Some(b"HAND"), &[])?,
     )?;
     take(&mut w, a, &[&by_hand])?;
-    assert_eq!(w.mesh.node(a)?.unpublished(project), []);
+    assert_eq!(w.mesh.node(a)?.unpublished(project)?, []);
     let two = migrate(&mut w, a, 2)?;
     assert_eq!(two.values.len(), 1);
-    assert_eq!(w.mesh.node(a)?.unpublished(project), [(notes(), 2)]);
+    assert_eq!(w.mesh.node(a)?.unpublished(project)?, [(notes(), 2)]);
     w.mesh.publish_level(a, &two)?;
-    assert_eq!(w.mesh.node(a)?.unpublished(project), []);
+    assert_eq!(w.mesh.node(a)?.unpublished(project)?, []);
     Ok(())
 }
 

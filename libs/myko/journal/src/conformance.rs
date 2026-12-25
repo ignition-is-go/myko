@@ -7,7 +7,7 @@ use myko_entry::{
     Unverified, WallTime,
 };
 
-use crate::{Journal, Note, Record, Shelf};
+use crate::{Journal, Note, NoteEdit, Record, Shelf};
 
 fn entry(key: &Keypair, place: Place, content: &Content, salt: u8) -> Entry {
     Unsigned::new(
@@ -111,17 +111,36 @@ fn note(name: &[u8], value: &[u8]) -> Note {
 fn write_notes(journal: &mut impl Journal) -> Result<(), String> {
     for (name, value) in [("b", "first"), ("a", "one"), ("b", "second")] {
         journal
-            .commit_noted(Vec::new(), vec![note(name.as_bytes(), value.as_bytes())])
+            .commit_noted(
+                Vec::new(),
+                vec![note(name.as_bytes(), value.as_bytes()).into()],
+            )
             .map_err(|error| error.to_string())?;
     }
-    Ok(())
+    // One commit takes the edits in their order.
+    journal
+        .commit_noted(
+            Vec::new(),
+            vec![
+                note(b"c", b"gone").into(),
+                NoteEdit::Remove(b"c".to_vec()),
+                NoteEdit::Remove(b"never".to_vec()),
+                NoteEdit::Remove(b"d".to_vec()),
+                note(b"d", b"back").into(),
+            ],
+        )
+        .map_err(|error| error.to_string())
 }
 
 fn expect_notes(journal: &impl Journal) -> Result<(), String> {
     expect(
         journal.notes().map_err(|error| error.to_string())?
-            == [note(b"a", b"one"), note(b"b", b"second")],
-        "a note did not survive a reopen, or did not replace the one with its name",
+            == [
+                note(b"a", b"one"),
+                note(b"b", b"second"),
+                note(b"d", b"back"),
+            ],
+        "a note did not survive a reopen, or an edit did not replace or remove one",
     )
 }
 

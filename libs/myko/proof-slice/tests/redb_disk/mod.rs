@@ -7,7 +7,7 @@ use std::{
 };
 
 use myko_entry::{ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Failure, Journal, JournalError, Note, Record};
+use myko_journal::{Failure, Journal, JournalError, Note, NoteEdit, Record};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
 use myko_proof_slice::{Disk, Outcome};
 
@@ -169,7 +169,11 @@ impl Journal for RedbDisk {
         self.journal.start()
     }
 
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         let failure = self.failing.take();
         if failure == Some(Failure::Nothing) {
             // The storage refuses the first write, and all after it.

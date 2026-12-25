@@ -19,10 +19,10 @@ mod unbuilt;
 
 pub use forged::{Rewrite, edited, garble, renew, tamper};
 pub use mesh::{
-    Disk, EVERY_ROLE, Mesh, Outcome, TestNode, UNSEEN, Who, World, draft, head_of, named, note,
-    relaxed, removal,
+    Cursor, Disk, EVERY_ROLE, Mesh, Outcome, TestNode, UNSEEN, Who, World, draft, head_of, named,
+    note, relaxed, removal,
 };
 pub use unbuilt::{
-    Claim, Client, Commit, Cursor, EdgeAttempt, EffectRun, Handover, Job, JobResult, LevelReading,
+    Claim, Client, Commit, EdgeAttempt, EffectRun, Handover, Job, JobResult, LevelReading,
     Migration, Replacement, Session, Shown, StartCheck,
 };

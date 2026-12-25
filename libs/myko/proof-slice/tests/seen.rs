@@ -155,7 +155,7 @@ impl Loan {
             .w
             .mesh
             .node(self.reader)?
-            .standing_of(&entry.header().id())
+            .standing_of(&entry.header().id())?
             .ok_or("the reader does not keep it")?)
     }
 }
@@ -330,7 +330,7 @@ fn a_write_cut_past_a_fork_stays_cut_when_the_receipts_turn() -> Outcome {
         w.mesh.deliver(reader, entry)?;
     }
     let stands = |w: &World| -> Outcome<Option<Standing>> {
-        Ok(w.mesh.node(reader)?.standing_of(&write.header().id()))
+        Ok(w.mesh.node(reader)?.standing_of(&write.header().id())?)
     };
     let cut = removed(&grant, &removal);
     assert_eq!(stands(&w)?, Some(standing(cut.clone(), false, None)));
@@ -351,7 +351,7 @@ fn a_write_cut_past_a_fork_stays_cut_when_the_receipts_turn() -> Outcome {
     assert_eq!(
         w.mesh
             .node(reader)?
-            .standing_of(&removal.header().id())
+            .standing_of(&removal.header().id())?
             .map(|removal| removal.verdict),
         Some(Verdict::Accepted)
     );
@@ -706,7 +706,7 @@ fn an_entry_with_a_broken_link_is_not_kept() -> Outcome {
     }
     assert_eq!(w.mesh.deliver(one, &crossed)?, broken);
     let id = crossed.header().id();
-    assert_eq!(w.mesh.node(one)?.standing_of(&id), None);
+    assert_eq!(w.mesh.node(one)?.standing_of(&id)?, None);
     assert_eq!(w.mesh.node(one)?.journal().entry(&id)?, None);
     // Here it comes first, and the entry it names has none before it.
     w.mesh.deliver(other, &own)?;
@@ -718,7 +718,7 @@ fn an_entry_with_a_broken_link_is_not_kept() -> Outcome {
     assert_eq!(
         w.mesh
             .node(other)?
-            .standing_of(&id)
+            .standing_of(&id)?
             .map(|standing| standing.verdict),
         Some(broken)
     );

@@ -36,9 +36,9 @@ use myko_entry::{
 use myko_journal::Shelf;
 
 use super::{
-    Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Rests, Standing, Verdict,
-    View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner, rests_on,
-    speaks_for, uncut, under,
+    Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Refusal, Rests, Standing,
+    Verdict, View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner, rests_on,
+    speaks_for, uncut, under, votes,
 };
 use crate::verdict::{ChainStop, Fork, StoppedBy};
 
@@ -55,6 +55,19 @@ enum Asked {
     /// Whether a statement under a root names a node itself.
     Node(Root, NodeId),
     Acceptances(EntryId),
+}
+
+/// Whether the signer of an entry may write under its root, so that the entry
+/// can change what a node shows or serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Right {
+    /// The signer is named under the root, and nothing lets it write there. Or
+    /// what did was removed before this entry, for good.
+    No,
+    /// Nothing names the signer, or only an entry that is not here says
+    /// whether it could still write at this point.
+    Open,
+    Yes,
 }
 
 /// What a newly linked entry does to the shape of its chain.
@@ -102,9 +115,21 @@ struct Facts {
     /// The grants a principal holds under a root.
     grants: BTreeMap<(Root, PrincipalId), BTreeSet<EntryId>>,
     acceptances: BTreeMap<EntryId, BTreeSet<EntryId>>,
+    /// The accepted lendings of each lender under a root.
+    lent: BTreeMap<(Root, PrincipalId), BTreeSet<EntryId>>,
     removals: BTreeMap<EntryId, BTreeSet<EntryId>>,
     /// The receipts that name a head for a chain, by the head's number.
     receipts: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
+    /// The chains under each root with a linked entry, named or not.
+    rooted: BTreeMap<Root, BTreeSet<ChainId>>,
+    /// The withheld entries of each chain, linked.
+    withheld: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
+    /// The statements under a root that let a node act or read there.
+    speaking: BTreeMap<(Root, NodeId), BTreeSet<EntryId>>,
+    /// The principals whose founding lists a key.
+    listed: BTreeMap<PublicKey, BTreeSet<PrincipalId>>,
+    /// The highest head that a receipt under a root names for each chain.
+    reported: BTreeMap<Root, BTreeMap<ChainId, ChainHead>>,
     /// The receipts in a signer's chain that name a further head for a chain
     /// than every earlier one: the number of the receipt, and the head. Both
     /// numbers rise along the list.
@@ -166,6 +191,13 @@ impl Facts {
             .entry(kept.number)
             .or_default();
         at.insert(id);
+        self.rooted.entry(kept.root).or_default().insert(kept.chain);
+        if !kept.is_full() {
+            self.withheld
+                .entry(kept.chain)
+                .or_default()
+                .insert((kept.number, id));
+        }
         let was = self.forks.get(&kept.chain).copied();
         if at.len() != 2 {
             // Alone, or one more branch of a fork that is known.
@@ -334,6 +366,14 @@ impl Facts {
         match content {
             Content::FoundPrincipal(FoundPrincipal { .. }) => {
                 if let Some(Root::Principal(principal)) = founds {
+                    let keys: Vec<_> = super::principal(self, &principal)
+                        .into_iter()
+                        .flat_map(|founding| founding.nodes.members())
+                        .map(|member| member.key)
+                        .collect();
+                    for key in keys {
+                        self.listed.entry(key).or_default().insert(principal);
+                    }
                     let mut under = self.granting.get(&principal).cloned().unwrap_or_default();
                     under.insert(root);
                     for root in under {
@@ -347,6 +387,16 @@ impl Facts {
             }
             Content::Receipt(receipt) => {
                 for head in receipt.heads() {
+                    self.reported
+                        .entry(root)
+                        .or_default()
+                        .entry(head.chain)
+                        .and_modify(|known| {
+                            if known.number < head.number {
+                                *known = *head;
+                            }
+                        })
+                        .or_insert(*head);
                     self.receipts
                         .entry(head.chain)
                         .or_default()
@@ -397,14 +447,23 @@ impl Facts {
     ) {
         match statement {
             Statement::Grant(Grant { holder, .. }) => match holder {
-                Holder::Node(node) => self.name_node(root, *node, changed),
+                Holder::Node(node) => {
+                    self.speaking.entry((root, *node)).or_default().insert(id);
+                    self.name_node(root, *node, changed);
+                }
                 Holder::Principal(holder) => {
                     self.grants.entry((root, *holder)).or_default().insert(id);
                     self.granting.entry(*holder).or_default().insert(root);
                     self.name_list(root, holder, false, changed);
                 }
             },
-            Statement::ActsFor(acts) => self.name_node(root, acts.node, changed),
+            Statement::ActsFor(acts) => {
+                self.speaking
+                    .entry((root, acts.node))
+                    .or_default()
+                    .insert(id);
+                self.name_node(root, acts.node, changed);
+            }
             Statement::LendingAccepted(accepted) => {
                 self.acceptances
                     .entry(accepted.lending)
@@ -415,6 +474,14 @@ impl Facts {
                     self.kept.get(&accepted.lending).and_then(Kept::statement)
                 {
                     let (node, lender) = (lending.node, lending.lender);
+                    self.speaking
+                        .entry((root, node))
+                        .or_default()
+                        .insert(accepted.lending);
+                    self.lent
+                        .entry((root, lender))
+                        .or_default()
+                        .insert(accepted.lending);
                     self.name_node(root, node, changed);
                     self.name_list(root, &lender, true, changed);
                 }
@@ -572,6 +639,9 @@ pub struct Engine {
     /// The entries that are not permitted, by a question they asked.
     waits: BTreeMap<Asked, BTreeSet<EntryId>>,
     waiting: BTreeMap<EntryId, Vec<Asked>>,
+    /// The entries of each chain that this node cannot judge yet, for want
+    /// of another entry or of a build that reads them.
+    unjudged: BTreeMap<ChainId, BTreeSet<EntryId>>,
     dependents: Dependents,
     /// Since when this node holds each entry whose right it cannot judge, and
     /// since when it knows the fork of each forked chain, as of its start.
@@ -610,6 +680,7 @@ impl Engine {
             now,
             waits: BTreeMap::new(),
             waiting: BTreeMap::new(),
+            unjudged: BTreeMap::new(),
             dependents: Dependents::default(),
             since: BTreeMap::new(),
             forked: BTreeMap::new(),
@@ -693,6 +764,29 @@ impl Engine {
     /// have an entry. A lender's offer alone does not list its chain.
     pub(crate) fn chains_under(&self, root: &Root) -> Vec<ChainId> {
         Facts::listed(self.facts.named_chains.get(root))
+    }
+
+    /// The same from the first one after `after` on.
+    pub(crate) fn chains_after(
+        &self,
+        root: &Root,
+        after: Option<ChainId>,
+    ) -> impl Iterator<Item = ChainId> + '_ {
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        self.facts
+            .named_chains
+            .get(root)
+            .into_iter()
+            .flat_map(move |chains| chains.range((from, Bound::Unbounded)))
+            .copied()
+    }
+
+    /// Whether `chain` is one of [`Engine::chains_under`] `root`.
+    pub(crate) fn is_under(&self, root: &Root, chain: &ChainId) -> bool {
+        self.facts
+            .named_chains
+            .get(root)
+            .is_some_and(|chains| chains.contains(chain))
     }
 
     /// The furthest head of `chain` that `signer` named below the fork of its
@@ -934,11 +1028,7 @@ impl Engine {
     /// The lowest number of `chain` at which an entry is linked and held as a
     /// header alone.
     pub(crate) fn first_withheld(&self, chain: &ChainId) -> Option<Sequence> {
-        let line = self.facts.lines.get(chain)?;
-        let withheld = |id| self.facts.kept.get(id).is_some_and(|kept| !kept.is_full());
-        line.iter()
-            .find(|(_, at)| at.iter().any(withheld))
-            .map(|(number, _)| *number)
+        self.withheld(chain, None).next().map(|(number, _)| number)
     }
 
     /// Takes one entry into the kept set, or its content when the node held
@@ -949,6 +1039,11 @@ impl Engine {
             .entry(kept.chain)
             .or_insert((kept.key, kept.root));
         self.facts.uncover(&id);
+        if kept.is_full()
+            && let Some(withheld) = self.facts.withheld.get_mut(&kept.chain)
+        {
+            withheld.remove(&(kept.number, id));
+        }
         // The entry is placed again, now with what it says.
         self.facts.in_chain.remove(&id);
         self.facts.kept.insert(id, kept);
@@ -1444,6 +1539,329 @@ impl Engine {
         } else if let Some(undecided) = self.dependents.undecided.get_mut(&chain) {
             undecided.remove(&place);
         }
+        if matches!(
+            judged.standing.verdict,
+            Verdict::Pending(_) | Verdict::Unjudged(_) | Verdict::Refused(Refusal::NoAcceptance)
+        ) {
+            self.unjudged.entry(chain).or_default().insert(id);
+        } else if let Some(unjudged) = self.unjudged.get_mut(&chain) {
+            unjudged.remove(&id);
+            if unjudged.is_empty() {
+                self.unjudged.remove(&chain);
+            }
+        }
         self.judged.insert(id, judged);
+    }
+
+    /// The root's permitted founding, and the founding of its owner.
+    pub(crate) fn foundings(&self, root: &Root) -> Vec<EntryId> {
+        let owner = self.owner(root).map(|owner| Root::Principal(owner.id));
+        [Some(*root), owner.ok().filter(|owner| owner != root)]
+            .into_iter()
+            .flatten()
+            .filter_map(|root| self.facts.roots.get(&root).copied())
+            .collect()
+    }
+
+    /// Every chain under `root` with a linked entry.
+    pub(crate) fn rooted(&self, root: &Root) -> impl Iterator<Item = &ChainId> {
+        self.facts.rooted.get(root).into_iter().flatten()
+    }
+
+    pub(crate) fn is_in_chain(&self, id: &EntryId) -> bool {
+        self.facts.in_chain.contains(id)
+    }
+
+    pub(crate) fn is_linked(&self, id: &EntryId) -> bool {
+        self.facts.linked.contains(id)
+    }
+
+    /// The linked entries of `chain` past `after`, by number.
+    pub(crate) fn line(
+        &self,
+        chain: &ChainId,
+        after: Option<Sequence>,
+    ) -> impl Iterator<Item = (Sequence, EntryId)> + '_ {
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        self.facts
+            .lines
+            .get(chain)
+            .into_iter()
+            .flat_map(move |line| line.range((from, Bound::Unbounded)))
+            .flat_map(|(number, at)| at.iter().map(|id| (*number, *id)))
+    }
+
+    /// The linked entries of `chain` with this number.
+    pub(crate) fn at(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
+        Facts::listed(
+            self.facts
+                .lines
+                .get(chain)
+                .and_then(|line| line.get(&number)),
+        )
+    }
+
+    /// The entries held as headers alone in `chain` past `after`, by number.
+    pub(crate) fn withheld<'a>(
+        &'a self,
+        chain: &ChainId,
+        after: Option<Sequence>,
+    ) -> impl Iterator<Item = (Sequence, EntryId)> + use<'a> {
+        // NOTE(ts): every id with the number after the last one comes after
+        // this, since no id is less than the least.
+        let from = after.map_or(Some(Sequence::FIRST), Sequence::next);
+        self.facts
+            .withheld
+            .get(chain)
+            .into_iter()
+            .filter_map(move |withheld| from.map(|from| withheld.range((from, EntryId::LEAST)..)))
+            .flatten()
+            .copied()
+    }
+
+    /// The newest entry of each branch of `chain`.
+    pub(crate) fn tips(&self, chain: &ChainId) -> Vec<EntryId> {
+        let Some(fork) = self.facts.fork_point(chain) else {
+            return self
+                .last(chain)
+                .map(|head| head.entry)
+                .into_iter()
+                .collect();
+        };
+        let past: Vec<_> = self
+            .line(chain, fork.previous())
+            .map(|(_, id)| id)
+            .collect();
+        let before: BTreeSet<_> = past
+            .iter()
+            .filter_map(|id| self.facts.kept.get(id)?.before)
+            .collect();
+        past.into_iter().filter(|id| !before.contains(id)).collect()
+    }
+
+    /// The highest head that receipts under `root` name for each chain.
+    pub(crate) fn reported(&self, root: &Root) -> impl Iterator<Item = &ChainHead> {
+        self.facts
+            .reported
+            .get(root)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+    }
+
+    /// The one of these for `chain`.
+    pub(crate) fn reported_of(&self, root: &Root, chain: &ChainId) -> Option<&ChainHead> {
+        self.facts.reported.get(root)?.get(chain)
+    }
+
+    pub(crate) fn unjudged(&self, chain: &ChainId) -> impl Iterator<Item = &EntryId> {
+        self.unjudged.get(chain).into_iter().flatten()
+    }
+
+    /// Whether this node takes the founding of `root` for what it holds: the
+    /// founding of a thing that `root` owns waits for it, or an offer that was
+    /// taken, or a permitted grant names the principal it founds.
+    ///
+    /// Any key can sign an entry that names a principal, so nothing else that
+    /// waits brings a founding in.
+    pub(crate) fn awaits_founding(&self, root: &Root) -> bool {
+        let is_granted = |id| self.facts.granting.contains_key(id);
+        matches!(root, Root::Principal(id) if is_granted(id))
+            || self
+                .waits
+                .get(&Asked::Founding(*root))
+                .into_iter()
+                .flatten()
+                .filter_map(|id| self.facts.kept.get(id))
+                .any(|kept| {
+                    kept.founds.is_some() || matches!(kept.statement(), Some(Statement::Lending(_)))
+                })
+    }
+
+    /// Whether the statement `id` lets its holder act now, by this node's
+    /// clock and by the removals it holds.
+    fn speaks_now(&self, id: &EntryId) -> bool {
+        // NOTE(ts): asked of an entry past every number, which nothing
+        // finished before and no removal names.
+        let Some(next) = self.facts.kept.get(id).map(|stated| Kept {
+            number: Sequence::LAST,
+            body: Body::Withheld,
+            ..stated.clone()
+        }) else {
+            return false;
+        };
+        let mut reads = Reads::default();
+        under(&self.facts, &next, id, self.now, &mut reads)
+            .lapse
+            .is_none()
+    }
+
+    pub(crate) fn statement(&self, id: &EntryId) -> Option<&Statement> {
+        self.facts.kept.get(id)?.statement()
+    }
+
+    /// The statements under `root` that let `node` act or read there now.
+    pub(crate) fn speaking(&self, root: &Root, node: &NodeId) -> Vec<EntryId> {
+        Facts::listed(self.facts.speaking.get(&(*root, *node)))
+            .into_iter()
+            .filter(|id| self.speaks_now(id))
+            .collect()
+    }
+
+    /// The grants under `root` that a principal that lists `key` holds now,
+    /// each with that principal.
+    pub(crate) fn granted_through(
+        &self,
+        root: &Root,
+        key: &PublicKey,
+    ) -> Vec<(EntryId, PrincipalId)> {
+        Facts::listed(self.facts.listed.get(key))
+            .into_iter()
+            .flat_map(|principal| {
+                Facts::listed(self.facts.grants.get(&(*root, principal)))
+                    .into_iter()
+                    .map(move |id| (id, principal))
+            })
+            .filter(|(id, _)| self.speaks_now(id))
+            .collect()
+    }
+
+    /// Whether the list of the root's owner has a node with `key`.
+    pub(crate) fn lists(&self, root: &Root, key: &PublicKey) -> bool {
+        self.owner(root).is_ok_and(|owner| {
+            owner
+                .nodes
+                .members()
+                .iter()
+                .any(|member| member.key == *key)
+        })
+    }
+
+    /// Whether the signer of `kept` may write at that point. `kept` need not be
+    /// held.
+    pub(crate) fn right(&self, kept: &Kept) -> Right {
+        let (root, key) = (kept.root, kept.key);
+        if self.owner(&root).is_err() {
+            return Right::Open;
+        }
+        if self.lists(&root, &key) {
+            return Right::Yes;
+        }
+        let lets_write = |id: &EntryId| match self.statement(id) {
+            Some(Statement::Grant(grant)) => grant.access.allows(Access::Write),
+            Some(Statement::ActsFor(_) | Statement::Lending(_)) => true,
+            _ => false,
+        };
+        let node = self.facts.speaking.get(&(root, NodeId::of_first_key(&key)));
+        let through = self
+            .facts
+            .listed
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .flat_map(|principal| {
+                // NOTE(ts): a voter of a lender signs the removal of what it
+                // lent.
+                let lent = self
+                    .principal(principal)
+                    .is_some_and(|lender| votes(&lender.nodes, &key));
+                let lent = lent.then(|| self.facts.lent.get(&(root, *principal)));
+                let grants = self.facts.grants.get(&(root, *principal));
+                grants.into_iter().chain(lent.flatten()).flatten()
+            });
+        let best = node
+            .into_iter()
+            .flatten()
+            .chain(through)
+            .filter(|id| lets_write(id))
+            .map(|id| self.right_by(kept, id))
+            .max();
+        best.unwrap_or_else(|| {
+            if self.facts.is_named(&root, &key) {
+                Right::No
+            } else {
+                Right::Open
+            }
+        })
+    }
+
+    /// The same, by one statement that lets the signer write.
+    fn right_by(&self, kept: &Kept, id: &EntryId) -> Right {
+        let force = under(&self.facts, kept, id, self.now, &mut Reads::default());
+        if force.lapse.is_none() {
+            Right::Yes
+        } else if force.is_cut_for_good() {
+            Right::No
+        } else {
+            Right::Open
+        }
+    }
+
+    /// The removals that a receipt under `root` names and this node does not
+    /// hold.
+    pub(crate) fn unheld_removals(&self, root: &Root) -> BTreeSet<EntryId> {
+        let signers = self
+            .owner(root)
+            .into_iter()
+            .flat_map(|owner| owner.nodes.members())
+            .map(|member| ChainId::of(&member.key, root));
+        signers
+            .flat_map(|chain| {
+                self.facts
+                    .namings
+                    .range((chain, EntryId::LEAST)..)
+                    .take_while(move |((of, _), _)| *of == chain)
+            })
+            .map(|((_, removal), _)| *removal)
+            .filter(|removal| self.facts.kept(removal).is_none())
+            .collect()
+    }
+
+    /// The grants under `root` that stand now and whose principal this node
+    /// does not hold the founding of, so it cannot tell which nodes they are
+    /// for.
+    pub(crate) fn unlisted(&self, root: &Root) -> Vec<EntryId> {
+        self.facts
+            .granting
+            .iter()
+            .filter(|(id, roots)| roots.contains(root) && self.principal(id).is_none())
+            .flat_map(|(id, _)| Facts::listed(self.facts.grants.get(&(*root, *id))))
+            .filter(|id| self.speaks_now(id))
+            .collect()
+    }
+
+    /// Every node that may hold something of `root` now, whatever lets it:
+    /// the owner's list, a statement that names the node, or a grant to a
+    /// principal that lists it.
+    pub(crate) fn holders(&self, root: &Root) -> BTreeSet<NodeId> {
+        let members = |id: &PrincipalId| {
+            self.principal(id)
+                .into_iter()
+                .flat_map(|founding| founding.nodes.members())
+                .map(|member| member.node)
+        };
+        let mut holders: BTreeSet<_> = self
+            .owner(root)
+            .into_iter()
+            .flat_map(|owner| owner.nodes.members())
+            .map(|member| member.node)
+            .collect();
+        holders.extend(
+            self.facts
+                .nodes
+                .range((*root, NodeId::LEAST)..)
+                .take_while(|(under, _)| under == root)
+                .filter(|(_, node)| !self.speaking(root, node).is_empty())
+                .map(|(_, node)| *node),
+        );
+        for (principal, roots) in &self.facts.granting {
+            if roots.contains(root)
+                && Facts::listed(self.facts.grants.get(&(*root, *principal)))
+                    .iter()
+                    .any(|id| self.speaks_now(id))
+            {
+                holders.extend(members(principal));
+            }
+        }
+        holders
     }
 }

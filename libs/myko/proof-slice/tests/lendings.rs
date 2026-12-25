@@ -452,7 +452,7 @@ impl Loan {
                     continue;
                 }
                 again = again.saturating_add(1);
-                if self.mesh.node(who)?.standing_of(removal).is_some() {
+                if self.mesh.node(who)?.standing_of(removal)?.is_some() {
                     wrong.push(format!(
                         "{} shows {id} again, and its signer held {removal}",
                         receipt.header().id()
@@ -552,7 +552,7 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
         let id = entry.header().id();
         let whole = expected.get(&id);
         for who in [one, other] {
-            let node = loan.mesh.node(who)?.standing_of(&id);
+            let node = loan.mesh.node(who)?.standing_of(&id)?;
             let unkept = Verdict::Refused(Refusal::BrokenLink);
             if node.as_ref() != whole && whole.is_none_or(|whole| whole.verdict != unkept) {
                 wrong.push(format!("{name}: {whole:?}, and a node {node:?}"));
@@ -564,7 +564,7 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
                 plainly.get(&id)
             ));
         }
-        let less = loan.mesh.node(partial)?.standing_of(&id);
+        let less = loan.mesh.node(partial)?.standing_of(&id)?;
         if less.as_ref().map(Plain::of) != partly.get(&id).copied() {
             wrong.push(format!(
                 "{name}, with headers: {less:?}, and plainly {:?}",

@@ -6,8 +6,8 @@
 //! and give them bodies in `mesh.rs`.
 
 use myko_entry::{
-    ChainHead, ChainId, Entry, EntryId, FreshProof, KeylessId, Keypair, ListChange, ListProposal,
-    ListVersion, NodeId, Outgoing, PrincipalId, PublicKey, Roles, Root, Sequence, TypeName, Vote,
+    ChainHead, Entry, EntryId, FreshProof, KeylessId, Keypair, ListChange, ListProposal,
+    ListVersion, NodeId, Outgoing, PrincipalId, PublicKey, Roles, Root, TypeName, Vote,
 };
 use myko_journal::MemoryJournal;
 pub use myko_node::Shown;
@@ -66,13 +66,6 @@ pub enum EdgeAttempt {
     ChangeGrant,
     ChangeRole,
     ChangeOwner,
-}
-
-/// Where a resumed walk starts: after this number of the chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cursor {
-    pub chain: ChainId,
-    pub after: Sequence,
 }
 
 /// What a strict commit came to. `entry` is the strict entry when a majority
@@ -145,16 +138,6 @@ macro_rules! unbuilt {
 // like any receiver. A verb signed by a key that is no node's (`recover`,
 // `void`) stores it nowhere. Every case body follows this rule.
 unbuilt! {
-    /// `from` serves `chain` to `to`: content where `to` may read it, and
-    /// the header alone where it may not.
-    Walks: fn serve(from: Who, to: Who, chain: &ChainId) -> Vec<Verdict>;
-    /// As `serve`, interrupted after `through`. The cursor says where to
-    /// resume.
-    Walks: fn serve_through(from: Who, to: Who, chain: &ChainId, through: Sequence) -> (Vec<Verdict>, Cursor);
-    /// `from` serves `to` the rest of a walk from `cursor`.
-    Walks: fn resume(from: Who, to: Who, cursor: &Cursor) -> Vec<Verdict>;
-    /// How many times `at` swept for children that lost their parent.
-    Walks: fn sweeps(at: Who) -> usize;
 
     /// The entry `by` signs for `change`, without `by`'s own checks.
     ListChange: fn change_nodes(by: Who, change: &ListChange) -> Entry;

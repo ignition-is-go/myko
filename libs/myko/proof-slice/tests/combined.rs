@@ -224,7 +224,7 @@ impl History {
             let any = dice.pick(&all)?;
             let subject = Subject::Entity("one".into());
             let node = self.w.mesh.node(who)?;
-            Seen::new(match node.shown(root, &note(), &subject, field) {
+            Seen::new(match node.shown(root, &note(), &subject, field).value {
                 Shown::Collision(alternates) => {
                     alternates.into_iter().map(|one| one.entry).collect()
                 }
@@ -471,12 +471,17 @@ fn shown(w: &World, who: Who) -> Outcome<Vec<Shown>> {
     for ty in TYPES {
         for id in IDS {
             for field in FIELDS {
-                all.push(w.mesh.node(who)?.shown(
-                    w.project,
-                    &TypeName::new(&notes(), ty, 1),
-                    &Subject::Entity(id.into()),
-                    field,
-                ));
+                all.push(
+                    w.mesh
+                        .node(who)?
+                        .shown(
+                            w.project,
+                            &TypeName::new(&notes(), ty, 1),
+                            &Subject::Entity(id.into()),
+                            field,
+                        )
+                        .value,
+                );
             }
         }
     }
@@ -589,7 +594,7 @@ fn run(number: u64, tally: &mut Tally) -> Outcome {
     for (place, who) in receivers.iter().enumerate() {
         w.mesh.expire(*who)?;
         for (id, reference) in &expected {
-            let node = w.mesh.node(*who)?.standing_of(id);
+            let node = w.mesh.node(*who)?.standing_of(id)?;
             // A node keeps nothing it refused on arrival. The function puts
             // that in quarantine, where it is evidence of nothing.
             let agrees = node.as_ref().map_or_else(

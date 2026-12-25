@@ -417,8 +417,14 @@ fn a_name_replaces_only_within_its_type() -> Outcome {
     let node = w.mesh.node_mut(a)?;
     node.write(root, draft)?;
     let subject = Subject::Entity("n".into());
-    assert_eq!(node.shown(root, &note(), &subject, "title"), value(b"note"));
-    assert_eq!(node.shown(root, &other, &subject, "title"), value(b"other"));
+    assert_eq!(
+        node.shown(root, &note(), &subject, "title").value,
+        value(b"note")
+    );
+    assert_eq!(
+        node.shown(root, &other, &subject, "title").value,
+        value(b"other")
+    );
     Ok(())
 }
 

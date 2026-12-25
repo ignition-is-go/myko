@@ -12,7 +12,7 @@ use myko_entry::{
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
 use myko_proof_slice::{
-    EVERY_ROLE, Outcome, Who, World, garble, head_of, note, relaxed, renew, tamper,
+    EVERY_ROLE, Outcome, Shown, Who, World, garble, head_of, note, relaxed, renew, tamper,
 };
 
 const RECEIPTS_ONLY: Roles = Roles {
@@ -387,10 +387,10 @@ fn a_majority_of_the_voters_covers_a_fork_whatever_the_other_members_sign() -> O
     assert_eq!(world.mesh.shelf(reader, &right)?, Some(Shelf::Held));
 
     let key = world.mesh.node(writer)?.key();
-    assert!(world.mesh.node(reader)?.is_frozen(&key));
+    assert!(world.mesh.node(reader)?.is_frozen(&key)?);
     world.mesh.restart(reader)?;
     assert!(
-        world.mesh.node(reader)?.is_frozen(&key),
+        world.mesh.node(reader)?.is_frozen(&key)?,
         "a restart forgot the fork"
     );
     Ok(())
@@ -500,6 +500,57 @@ fn a_receipt_on_a_forked_chain_repeats_the_head_named_before() -> Outcome {
     Ok(())
 }
 
+/// A designated writer signs an entry that no node can accept, here with a
+/// height of 0, and one after it. A node given the first whole and a node
+/// given its header stand the second alike.
+#[test]
+fn a_refused_entry_and_its_header_leave_the_same_place() -> Outcome {
+    let (mut w, [a, whole, header]) = World::trio()?;
+    let key = w.mesh.key(a)?;
+    let good = w.mesh.write(a, w.project, "n", "title", b"a value")?;
+    let height = 1_u64.to_be_bytes();
+    let bad = tamper(
+        &good,
+        &key,
+        |_| {},
+        |content| {
+            if let Some(at) = content
+                .windows(height.len())
+                .rposition(|window| window == height)
+            {
+                content.splice(at..at.saturating_add(height.len()), [0; 8]);
+            }
+        },
+    )?;
+    let first = Unverified::decode(&bad)?.header().clone();
+    let refused = w.mesh.deliver_bytes(whole, &bad)?;
+    assert!(
+        matches!(refused, Verdict::Refused(Refusal::Malformed(_))),
+        "{refused:?}"
+    );
+    let after = ChainHead {
+        chain: first.chain(),
+        number: first.number().ok_or("no number")?,
+        entry: first.id(),
+    };
+    let withheld = Delivery::Withheld(first).encode();
+    assert_eq!(w.mesh.deliver_bytes(header, &withheld)?, Verdict::Withheld);
+    let next = w.mesh.change(a, w.owner, relaxed("m", "title", b"next")?)?;
+    let next = w.mesh.forge_at(
+        a,
+        Place::Next(Link::after(&after).ok_or("the chain is full")?),
+        &Content::Change(Box::new(next)),
+    )?;
+    for node in [whole, header] {
+        assert_eq!(w.mesh.deliver(node, &next)?, Verdict::Accepted);
+        assert_eq!(
+            w.mesh.shown(node, w.project, "m", "title")?,
+            Shown::Value(b"next".to_vec())
+        );
+    }
+    Ok(())
+}
+
 /// A voter's entry of a kind this build does not read may be a removal, for
 /// all the node can tell. So what rests on a statement names it, as it would
 /// a header.
@@ -529,7 +580,7 @@ fn content_of_an_unknown_kind_is_content_the_node_lacks() -> Outcome {
     let standing = w
         .mesh
         .node(reader)?
-        .standing_of(&write.header().id())
+        .standing_of(&write.header().id())?
         .ok_or("the write is kept")?;
     assert_eq!(standing.verdict, Verdict::Accepted);
     assert!(standing.provisional);

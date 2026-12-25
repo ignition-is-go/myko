@@ -146,7 +146,7 @@ fn a_forked_entry_stands_only_with_receipts_from_a_majority() -> Outcome {
     for node in [entries_first, receipts_first] {
         assert_eq!(world.mesh.shelf(node, &left)?, Some(Shelf::Accepted));
         assert_eq!(world.mesh.shelf(node, &right)?, Some(Shelf::Held));
-        assert!(world.mesh.node(node)?.is_frozen(&fork.key));
+        assert!(world.mesh.node(node)?.is_frozen(&fork.key)?);
     }
     Ok(())
 }
