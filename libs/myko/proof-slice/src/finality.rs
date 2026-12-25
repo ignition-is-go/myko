@@ -193,15 +193,12 @@ fn reason(
     {
         return Some("a removal");
     }
-    if matches!(&now.verdict, Verdict::NotInForce(Lapse::Removed { .. })) {
-        match statement(set, &id) {
-            Some(Statement::ProofAccepted(_)) => {
-                return Some("a voter that accepted the proof of a removal");
-            }
-            Some(Statement::Session(_)) => {
-                return Some("a session stated again, under keys that were withdrawn");
-            }
-            _ => {}
+    if let Verdict::NotInForce(Lapse::Removed { removal, .. }) = &now.verdict {
+        if accepted_with(set, arrival).contains(removal) {
+            return Some("a voter that accepted the proof of a removal");
+        }
+        if matches!(statement(set, &id), Some(Statement::Session(_))) {
+            return Some("a session stated again, under keys that were withdrawn");
         }
     }
     // Another copy of the version shows the same value, and only until the
@@ -259,6 +256,30 @@ fn signed_a_receipt(set: &Set<'_>, chain: &ChainId) -> bool {
     })
 }
 
+/// The entries whose proof the arrival accepts, or an entry of its chain that
+/// waited for it. A later entry of a chain says nothing before the arrival
+/// closes the gap.
+fn accepted_with(set: &Set<'_>, arrival: &Durable) -> BTreeSet<EntryId> {
+    let id = arrival.header().id();
+    let chain = arrival.header().chain();
+    let waited = |last: &EntryId| {
+        std::iter::successors(Some(*last), |at| {
+            match &set.get(at)?.header().fields().place {
+                Place::Next(link) => Some(link.previous()),
+                Place::First { .. } | Place::Transient { .. } => None,
+            }
+        })
+        .any(|at| at == id)
+    };
+    set.iter()
+        .filter(|(last, kept)| kept.header().chain() == chain && waited(last))
+        .filter_map(|(last, _)| match statement(set, last) {
+            Some(Statement::ProofAccepted(accepted)) => Some(accepted.entry),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Whether `key` signed the entry `id`, under any root that the set knows.
 fn signs(set: &Set<'_>, key: &PublicKey, id: &EntryId) -> bool {
     let Some(entry) = set.get(id) else {
@@ -270,24 +291,36 @@ fn signs(set: &Set<'_>, key: &PublicKey, id: &EntryId) -> bool {
 }
 
 /// Why a settled entry that is still shown may be less sure after an arrival.
-fn doubt(set: &Set<'_>, arrival: &Durable, stands: &Standing) -> Option<&'static str> {
+/// `opened` gives the keys of the sessions that the arrival made permitted: it
+/// states one, or it is what one that was held had waited for.
+fn doubt(
+    set: &Set<'_>,
+    arrival: &Durable,
+    stands: &Standing,
+    opened: &BTreeSet<PublicKey>,
+) -> Option<&'static str> {
     // What the answer lacks is an entry that this arrival is a header of, for
     // whoever keeps the header alone of a token that says too much.
     if stands.lacks == Some(arrival.header().id()) {
         return Some("still shown, beside a header");
     }
+    if accepted_with(set, arrival)
+        .iter()
+        .any(|entry| matches!(statement(set, entry), Some(Statement::Removal(_))))
+    {
+        return Some("still shown, beside a removal whose proof is accepted now");
+    }
+    // A header lay here, and now its signer has a session. So it may speak for
+    // the person of that session.
+    if let Some(lacked) = &stands.lacks
+        && opened.iter().any(|key| signs(set, key, lacked))
+    {
+        return Some("still shown, beside a header of a session that holds now");
+    }
     let is_garbage = matches!(arrival.delivery(), Delivery::Full(entry) if entry.open().is_err());
     match (arrival.delivery(), content(arrival)) {
         (Delivery::Withheld(_), _) => Some("still shown, beside a header"),
         (_, None) if !is_garbage => Some("still shown, beside content this build does not read"),
-        // A header lay here, and now its signer has a session. So it may speak
-        // for the person of that session.
-        (_, Some(Content::Statement(statement)))
-            if matches!(&*statement, Statement::Session(session)
-                if stands.lacks.is_some_and(|lacked| signs(set, &session.terms.key, &lacked))) =>
-        {
-            Some("still shown, beside a header of a session that is stated now")
-        }
         (_, Some(Content::Statement(statement))) if matches!(*statement, Statement::Removal(_)) => {
             Some("still shown, beside a removal that lacks an entry")
         }
@@ -365,6 +398,7 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
     let mut set = Set::new();
     let mut cut: BTreeMap<EntryId, EntryId> = BTreeMap::new();
     let mut settled: BTreeSet<EntryId> = BTreeSet::new();
+    let mut sessions: BTreeSet<EntryId> = BTreeSet::new();
     let mut grown = Grown::default();
     for arrival in as_a_node_takes_them(arrivals) {
         let id = arrival.header().id();
@@ -377,6 +411,16 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
         set.insert(id, arrival);
         let all: BTreeMap<EntryId, Standing> =
             standing(set.values().copied(), now).into_iter().collect();
+        let opened: BTreeSet<PublicKey> = all
+            .iter()
+            .filter(|(_, stands)| stands.verdict == Verdict::Accepted)
+            .filter_map(|(id, _)| match statement(&set, id)? {
+                Statement::Session(session) => Some((*id, session.terms.key)),
+                _ => None,
+            })
+            .filter(|(id, _)| sessions.insert(*id))
+            .map(|(_, key)| key)
+            .collect();
         for entry in past_a_gap(&set, &all) {
             grown
                 .wrong
@@ -406,7 +450,7 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
             } else if settled.remove(&entry) {
                 let shown = stands.verdict == Verdict::Accepted;
                 let why = shown
-                    .then(|| doubt(&set, arrival, &stands))
+                    .then(|| doubt(&set, arrival, &stands, &opened))
                     .flatten()
                     .or_else(|| reason(&set, arrival, forks, &entry, &stands));
                 if let Some(why) = why {

@@ -408,6 +408,28 @@ impl<'p> Set<'p> {
         found
     }
 
+    /// The furthest head of `chain` that the signer of the chain `own` named,
+    /// and the date of the receipt. Of two heads at one number the first that
+    /// it signed counts, as it does for a majority.
+    fn furthest(&self, own: ChainId, root: Root, chain: ChainId) -> Option<(ChainHead, WallTime)> {
+        self.receipts(root)
+            .filter(|(signed, _)| signed.chain == own && !self.past_a_fork(signed))
+            .filter_map(|(signed, receipt)| {
+                Some((signed.number, *Self::head_of(receipt, chain)?, receipt.time))
+            })
+            .max_by_key(|(signed, head, _)| (head.number, std::cmp::Reverse(*signed)))
+            .map(|(_, head, time)| (head, time))
+    }
+
+    fn linked_at(&self, chain: ChainId, number: u64) -> BTreeSet<EntryId> {
+        self.linked
+            .iter()
+            .filter_map(|id| self.all.get(id))
+            .filter(|one| one.chain == chain && one.number == number)
+            .map(|one| one.id)
+            .collect()
+    }
+
     fn next_receipt(&self, signer: PublicKey, root: Root) -> Said {
         let mut said = Said::default();
         let Some(owner) = self.owner(root) else {
@@ -421,28 +443,12 @@ impl<'p> Set<'p> {
             .map(|one| one.chain)
             .collect();
         for chain in chains {
-            let before = || {
-                self.receipts(root)
-                    .filter(|(signed, _)| signed.chain == own && !self.past_a_fork(signed))
-                    .filter_map(|(signed, receipt)| {
-                        Some((signed.number, Self::head_of(receipt, chain).copied()?))
-                    })
-                    // Of two heads at one number the first that it signed
-                    // counts, as it does for a majority.
-                    .max_by_key(|(signed, head)| (head.number, std::cmp::Reverse(*signed)))
-                    .map(|(_, head)| head)
-            };
+            let before = || self.furthest(own, root, chain).map(|(head, _)| head);
             let key = self.all.values().find(|one| one.chain == chain);
             if key.is_some_and(|one| self.is_forked_session(one.key)) {
                 let before = before();
                 let next = before.map_or(1, |head| head.number.get().saturating_add(1));
-                let here: BTreeSet<EntryId> = self
-                    .linked
-                    .iter()
-                    .filter_map(|id| self.all.get(id))
-                    .filter(|one| one.chain == chain && one.number == next)
-                    .map(|one| one.id)
-                    .collect();
+                let here = self.linked_at(chain, next);
                 if !here.is_empty() {
                     said.left_out.insert(chain, here);
                 }
@@ -482,15 +488,8 @@ impl<'p> Set<'p> {
                 .extend(judged.into_iter().chain(before).max_by_key(|it| it.number));
         }
         for chain in said.left_out.keys() {
-            let furthest = self
-                .receipts(root)
-                .filter(|(signed, _)| signed.chain == own && !self.past_a_fork(signed))
-                .filter_map(|(signed, receipt)| {
-                    Some((signed.number, Self::head_of(receipt, *chain)?, receipt.time))
-                })
-                .max_by_key(|(signed, head, _)| (head.number, std::cmp::Reverse(*signed)));
-            if let Some((_, head, time)) = furthest {
-                said.reached.insert(*chain, (*head, time));
+            if let Some(furthest) = self.furthest(own, root, *chain) {
+                said.reached.insert(*chain, furthest);
             }
         }
         // Whoever may withdraw what a change it holds rests on.
@@ -1130,11 +1129,13 @@ impl<'p> Set<'p> {
                 self.owner(one.root)
                     .is_some_and(|owner| self.lacks_a_voter(one, owner))
             };
-            withdraws(one) == Some(id)
-                && one.id != judged.id
-                && (self.may_say(one) || withdraws(judged).is_none() && waits())
+            one.id != judged.id && (self.may_say(one) || withdraws(judged).is_none() && waits())
         };
-        self.all.values().filter(counts).collect()
+        self.all
+            .values()
+            .filter(|one| withdraws(one) == Some(id))
+            .filter(counts)
+            .collect()
     }
 
     fn voter_accepts(&self, id: EntryId) -> bool {

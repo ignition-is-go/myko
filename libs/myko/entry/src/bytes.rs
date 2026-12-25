@@ -121,7 +121,7 @@ impl Writer {
         self
     }
 
-    pub const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.0.len()
     }
 
@@ -132,7 +132,7 @@ impl Writer {
         self
     }
 
-    pub fn written(&self) -> &[u8] {
+    pub(crate) fn written(&self) -> &[u8] {
         &self.0
     }
 

@@ -1379,7 +1379,8 @@ fn real_receipts(
     let headers = if dice.chance(50) { &few } else { &none };
     let mut failures = deliver(history, who, headers, dice, tally)?;
     let key = history.key(by)?.public();
-    for root in history.roots.iter().take(3).copied().collect::<Vec<_>>() {
+    let roots = history.roots.clone();
+    for root in roots.into_iter().take(3) {
         // The founding of a thing may be the entry that reached nobody.
         if history.w.mesh.node(who)?.owner_of(&root)?.is_none() {
             continue;
@@ -1400,13 +1401,13 @@ fn real_receipts(
             let heads: BTreeSet<_> = receipt.heads().iter().copied().collect();
             let removals: BTreeSet<_> = receipt.removals().iter().copied().collect();
             if heads != rule.heads || removals != rule.removals {
-                let node = history.w.mesh.node(who)?;
+                let voter = history.w.mesh.node(who)?;
                 failures.push(format!(
                     "a receipt under {root} by {by}: heads beside the rule {:?}, removals {:?}",
                     heads.symmetric_difference(&rule.heads).collect::<Vec<_>>(),
                     removals
                         .symmetric_difference(&rule.removals)
-                        .map(|id| (id, removals.contains(id), node.standing_of(id)))
+                        .map(|id| (id, removals.contains(id), voter.standing_of(id)))
                         .collect::<Vec<_>>()
                 ));
             }
@@ -1415,8 +1416,8 @@ fn real_receipts(
                 if !stop.is_some_and(|stop| {
                     first.contains(&stop.entry) && stop.reached == rule.reached.get(chain).copied()
                 }) {
-                    let node = history.w.mesh.node(who)?;
-                    let stands: Vec<_> = first.iter().map(|id| node.standing_of(id)).collect();
+                    let voter = history.w.mesh.node(who)?;
+                    let stands: Vec<_> = first.iter().map(|id| voter.standing_of(id)).collect();
                     failures.push(format!(
                         "{chain} stops at {first:?}, which is {stands:?}, and {stop:?}"
                     ));
@@ -1704,15 +1705,39 @@ fn talk(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec<St
     Ok(failures)
 }
 
+/// Every entry that was made or that the node `at` holds, each once, and which
+/// of them were made.
+fn everything(history: &History, at: Who) -> Outcome<(Vec<Durable>, BTreeSet<EntryId>)> {
+    let mut set = history
+        .made
+        .iter()
+        .map(durable)
+        .collect::<Outcome<Vec<_>>>()?;
+    // The same statement made twice at one place is one entry. Kept twice, it
+    // could seem to lose its content when the second arrives as a header.
+    let mut ours = BTreeSet::new();
+    set.retain(|one| ours.insert(one.header().id()));
+    set.extend(
+        disk(&history.w.mesh, at)?
+            .into_iter()
+            .filter(|one| !ours.contains(&one.header().id())),
+    );
+    Ok((set, ours))
+}
+
+/// One entry may reach nobody.
+fn lose_one(history: &mut History, dice: &mut Dice) {
+    if dice.chance(25) {
+        let lost = dice.below(history.made.len());
+        history.made.remove(lost);
+    }
+}
+
 fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     let mut dice = Dice(seed);
     let mut history = History::new()?;
     history.grow(&mut dice, size)?;
-    if dice.chance(25) {
-        // One entry reaches nobody.
-        let lost = dice.below(history.made.len());
-        history.made.remove(lost);
-    }
+    lose_one(&mut history, &mut dice);
     let [one, two, three, partial, late] = *history.receivers.as_slice() else {
         return Err("five receivers".into());
     };
@@ -1742,20 +1767,7 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
         failures.extend(found);
     }
     // The whole set, which no node computed.
-    let mut set = history
-        .made
-        .iter()
-        .map(durable)
-        .collect::<Outcome<Vec<_>>>()?;
-    // The same statement made twice at one place is one entry. Kept twice, it
-    // could seem to lose its content when the second arrives as a header.
-    let mut ours = BTreeSet::new();
-    set.retain(|one| ours.insert(one.header().id()));
-    set.extend(
-        disk(&history.w.mesh, one)?
-            .into_iter()
-            .filter(|one| !ours.contains(&one.header().id())),
-    );
+    let (set, ours) = everything(&history, one)?;
     let now = history.w.mesh.now();
     let plainly = plain_with(&set, now, &history.providers);
     let function = standing(&set, now);

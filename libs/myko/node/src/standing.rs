@@ -1675,10 +1675,9 @@ fn force_of<V: View>(
 ) -> Force {
     if let ActsBy::Session { session, .. } = &change.by {
         let force = session::holds(view, kept, session, now, reads);
-        return match rests_on(change) {
-            Some(grant) => force.and(granted_by(view, kept, grant, now, reads)),
-            None => force,
-        };
+        return rests_on(change).map_or(force, |grant| {
+            force.and(granted_by(view, kept, grant, now, reads))
+        });
     }
     let Some(id) = rests_on(change) else {
         return Force::FINAL;
