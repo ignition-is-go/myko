@@ -225,7 +225,7 @@ fn what_a_source_got_while_a_walk_was_cut_is_not_missed() -> Outcome {
         // One that was never cut goes past all of it once. The second cut is
         // in the pass over all that follows the rest.
         let mut is_over = false;
-        for most in [12, cut] {
+        for most in [18, cut] {
             let own = net.dial(asker, source)?;
             let mut steps = 0;
             while steps < most
@@ -258,7 +258,7 @@ fn what_a_source_got_while_a_walk_was_cut_is_not_missed() -> Outcome {
         let is_same = net.stored(asker)? == net.stored(source)?;
         assert!(is_same, "cut after {cut} frames");
         if is_over {
-            assert!(cut > 30, "{cut}");
+            assert!(cut > 40, "{cut}");
             println!("{cut} frames");
             break;
         }
@@ -401,7 +401,20 @@ fn an_answer_that_waits_is_not_sent_when_a_part_was_withdrawn() -> Outcome {
 
 #[test]
 fn an_answer_that_waits_is_asked_for_again_when_a_part_was_withdrawn() -> Outcome {
+    asked_again(0)
+}
+
+/// The same with a reply that has more behind it, which the source gives
+/// without being asked.
+#[test]
+fn a_run_that_waits_is_asked_for_again_when_a_part_was_withdrawn() -> Outcome {
+    asked_again(30)
+}
+
+/// Withdraws a part while a reply with it waits. So many entries follow it.
+fn asked_again(more: u8) -> Outcome {
     let (mut net, project) = alone(Options {
+        reply_bytes: 6000,
         ahead_bytes: 1000,
         channels: [("fill".to_owned(), Channel::Walk)].into(),
         ..options()
@@ -421,6 +434,10 @@ fn an_answer_that_waits_is_asked_for_again_when_a_part_was_withdrawn() -> Outcom
     }
     let shown = net.write(0, project, "a", b"open")?;
     let secret = net.write(0, project, "b", b"secret")?;
+    let mut last = shown;
+    for number in 0..more {
+        last = net.write(0, project, "a", &[number; 500])?;
+    }
     let fill = |_: &mut _, _: &_, _: &[u8]| Ok(vec![0; 900]);
     net.hub(0)?
         .on("fill", myko_peer::Limit::NONE, Box::new(fill));
@@ -465,9 +482,19 @@ fn an_answer_that_waits_is_asked_for_again_when_a_part_was_withdrawn() -> Outcom
         sent.iter()
             .all(|(_, bytes)| !given_in(bytes).contains(&secret))
     );
+    // What was asked for before ends there, with the word to ask again.
+    let answers = sent.iter().filter(|(at, _)| *at == 0);
+    let mut answers = answers.filter_map(|(_, bytes)| match Frame::decode(bytes) {
+        Ok(Frame::Answer { id, outcome }) => Some((id, outcome)),
+        _ => None,
+    });
+    let later = answers.find(|(_, outcome)| matches!(outcome, Given::Later(_)));
+    let (withdrawn, _) = later.ok_or("nothing was withdrawn")?;
+    assert!(answers.all(|(id, _)| id != withdrawn));
     assert_eq!(net.closings, []);
     let holds = |net: &Net, id| net.stored(guest).map(|all| all.contains(&(id, true)));
     assert!(holds(&net, shown)?, "what it may read came all the same");
+    assert!(holds(&net, last)?, "and all that followed");
     assert!(!holds(&net, secret)?);
     Ok(())
 }

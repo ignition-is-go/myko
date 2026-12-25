@@ -11,7 +11,8 @@ use common::{
     options,
 };
 use myko_entry::{
-    Access, Ask, Grant, Holder, NodeId, Part, PublicKey, Removal, Removed, Reply, Root, Statement,
+    Access, Ask, Grant, Holder, NodeId, Part, PublicKey, Removal, Removed, Reply, Root,
+    Signer as _, Statement,
 };
 use myko_peer::{
     About, Channel, Closing, Frame, Limit, Options, Out, Outcome as Given, Released, kind,
@@ -374,10 +375,17 @@ type Asker = (Net, Hand, PublicKey, Root, (u64, Ask));
 /// The hub with an empty node, and a peer that has a project it wants. Gives
 /// the first ask for it.
 fn asker(notes: usize) -> Outcome<Asker> {
+    asker_of(notes, "source")
+}
+
+/// The same with a source of this name. One that is not the owner's is asked
+/// because it is named.
+fn asker_of(notes: usize, name: &str) -> Outcome<Asker> {
     let (mut net, project) = behind(small(), notes)?;
     let key = net.key(1)?;
-    let hand = Hand::new("source");
+    let hand = Hand::new(name);
     let hub = net.hub(1)?;
+    hub.name(hand.keys.public(), About::Everything);
     hand.enter(hub);
     let mut terms = terms();
     terms.kinds.push(kind::RUN.into());
@@ -460,6 +468,26 @@ fn a_run_that_goes_elsewhere_is_left() -> Outcome {
         (asks(&released), closed(&released)),
         (Vec::new(), Vec::new())
     );
+    Ok(())
+}
+
+/// The source is no longer one to ask, in the middle of a run.
+#[test]
+fn a_run_ends_with_the_right_to_ask() -> Outcome {
+    let (mut net, hand, key, _, (id, ask)) = asker_of(60, "stranger")?;
+    let (reply, then) = net
+        .hub(0)?
+        .local(|node| node.serve_on(&key, &ask, 1500))??;
+    let outcome = Given::Run {
+        reply,
+        next: then.ok_or("it goes on")?.digest(),
+    };
+    let hub = net.hub(1)?;
+    hub.name(hand.keys.public(), About::Roots([].into()));
+    let released = hand.give(hub, &Frame::Answer { id, outcome });
+    assert!(frames(&released).contains(&Frame::Enough(id)));
+    let is_asked = |(_, kind, _): &(_, String, _)| kind == kind::RUN;
+    assert!(!asks(&released).iter().any(is_asked));
     Ok(())
 }
 
