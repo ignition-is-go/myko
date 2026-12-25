@@ -469,6 +469,10 @@ fn permit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(
             Refusal::NotAReceiptSigner,
         ),
         Content::Statement(statement) => permit_statement(view, kept, statement, owner),
+        Content::FinishedTransactions(finished) => allowed(
+            designated_as(owner.nodes, &finished.writer, key),
+            Refusal::NotDesignated,
+        ),
         Content::Change(change) => {
             permit_change(view, kept, change, owner)?;
             agreed(change, owner, &kept.root)

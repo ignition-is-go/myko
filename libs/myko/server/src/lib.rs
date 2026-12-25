@@ -279,11 +279,12 @@ impl MykoServerBuilder {
     /// [`MykoServer::run`]. The builder's caller has nothing to do for it but
     /// let `run` end, or drop it, before the process exits.
     ///
-    /// Not on a store yet, each refused or absent by name: the saga cursor
-    /// ([`with_saga_cursor`](Self::with_saga_cursor) is refused at startup),
-    /// and history, undo and replay, which answer that no provider is
-    /// configured unless [`with_history_replay`](Self::with_history_replay)
-    /// supplies one.
+    /// Undo, history and replay read what the store gives as its history,
+    /// unless [`with_history_replay`](Self::with_history_replay) supplies
+    /// another provider.
+    ///
+    /// Not on a store yet: the saga cursor.
+    /// [`with_saga_cursor`](Self::with_saga_cursor) is refused at startup.
     #[must_use]
     pub fn with_store(mut self, store: Arc<dyn DurableStore>) -> Self {
         self.store = Some(store);
@@ -425,6 +426,7 @@ impl MykoServerBuilder {
             peer_clients: self.peer_clients,
         });
         if let Some(store) = self.store {
+            server.history_replay = store.history();
             server.ready.store(false, Ordering::SeqCst);
             server.store = Some(StoreStart {
                 store,

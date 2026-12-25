@@ -100,7 +100,7 @@ The first field of the acting evidence says what a change was written under. Eve
 | `Statement` | tag 2, the statement's entry id | A node that an acts-for, a lending or a grant to that node lets write. |
 | `Grant` | tag 3, the grant's entry id, the version of the holder's node list | A node of a principal that holds a grant, for that principal. |
 
-This is change kind `myko/change/2`. A build reads no `myko/change/1`. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all three.
+This is change kind `myko/change/5`. A build reads none of the kinds before it. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all three.
 
 ### Statements
 
@@ -357,7 +357,7 @@ set_aside()          every record that is not on the accepted shelf
 
 A `Record` is a `Durable` and a `Shelf`. The shelves are accepted, quarantined and held. The journal stores and indexes. The node judges. Reads go by id and by place, so nothing loads the whole history.
 
-A `Note` is a name and a value that the node may replace. It holds what a voter must remember, which is no entry. The redb journal keeps notes in a table of their own. That is layout 4, and a file of any other layout is refused. Layout 3 was given to two different tables of notes that were built apart.
+A `Note` is a name and a value that the node may replace. It holds what a voter must remember, which is no entry. The redb journal keeps notes in a table of their own. That is layout 5, and a file of any other layout is refused. Layout 3 was given to two different tables of notes that were built apart. Layout 4 held changes that did not name their transaction.
 
 ### Node
 
