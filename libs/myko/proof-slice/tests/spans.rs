@@ -11,8 +11,8 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    Access, ActsFor, Content, Entry, Grant, Holder, Lending, ListVersion, PrincipalId, Receipt,
-    Root, Scope, Statement, WallTime,
+    Access, ActsFor, Content, Entry, Grant, Holder, Lending, Link, ListVersion, Place, PrincipalId,
+    Receipt, Roles, Root, Scope, Signs, Statement, WallTime,
 };
 use myko_journal::Shelf;
 use myko_node::{Lapse, Verdict};
@@ -352,5 +352,140 @@ fn a_statement_without_a_start_or_an_end_is_never_a_matter_of_time() -> Outcome 
         assert_eq!(w.mesh.deliver(receiver, entry)?, Verdict::Accepted);
     }
     assert!(!w.mesh.node(receiver)?.is_provisional(&write.header().id()));
+    Ok(())
+}
+
+fn every_order<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    let Some((first, rest)) = items.split_first() else {
+        return vec![Vec::new()];
+    };
+    every_order(rest)
+        .into_iter()
+        .flat_map(|order| {
+            (0..=order.len()).map(move |at| {
+                let mut longer = order.clone();
+                longer.insert(at, first.clone());
+                longer
+            })
+        })
+        .collect()
+}
+
+/// A signer with no vote dates a write and then forks its chain, below the
+/// receipt that dated it. As soon as one voter named that receipt, the fork
+/// takes nothing back, in any order. The word of a voter on its own fork still
+/// goes, since a voter may withdraw the statement as well.
+#[test]
+fn a_signer_with_no_vote_expires_nothing_by_a_fork_once_a_voter_named_its_receipt() -> Outcome {
+    let receipts = Roles {
+        signs: Signs::Receipts,
+        hosts_proof_page: false,
+    };
+    let (mut w, [granter, first, second, signer]) = World::with([
+        ("granter", EVERY_ROLE),
+        ("first", EVERY_ROLE),
+        ("second", EVERY_ROLE),
+        ("signer", receipts),
+    ])?;
+    let guest = w.mesh.start("guest")?;
+    w.join(guest)?;
+    let grant = Statement::Grant(Grant {
+        holder: Holder::Node(w.mesh.node(guest)?.id()),
+        access: Access::Write,
+        scope: Scope::Type(note()),
+        not_before: None,
+        not_after: Some(WallTime(END)),
+    });
+    let grant = w.mesh.node_mut(granter)?.state(w.project, grant)?;
+    let draft = relaxed("note", "title", b"timed")?;
+    let write = w.mesh.write_under(guest, &grant, w.project, &draft)?;
+    let receipt = |by: Who, heads: &[&Entry], time: u64| -> Outcome<Content> {
+        let heads = heads
+            .iter()
+            .map(|entry| head_of(entry))
+            .collect::<Outcome<Vec<_>>>()?;
+        let node = w.mesh.node(by)?.id();
+        let receipt = Receipt::new(w.owner, ListVersion::FIRST, node, heads, WallTime(time))
+            .ok_or("a receipt names each chain once")?;
+        Ok(Content::Receipt(receipt))
+    };
+    let after = |by: Who, last: &Entry, content: &Content| -> Outcome<Entry> {
+        let place = Place::Next(Link::after(&head_of(last)?).ok_or("the chain is full")?);
+        w.mesh.forge_at(by, place, content)
+    };
+    // The chain of the one that dates: a start, the receipt in time, and a twin
+    // of that one which says that the write came late.
+    let chain = |by: Who| -> Outcome<[Entry; 3]> {
+        let start = w
+            .mesh
+            .forge_content(by, w.project, &receipt(by, &[], START)?)?;
+        let in_time = after(by, &start, &receipt(by, &[&write], START)?)?;
+        let late = after(by, &start, &receipt(by, &[&write], END + 1)?)?;
+        Ok([start, in_time, late])
+    };
+    let names = |by: Who, head: &Entry| -> Outcome<Entry> {
+        w.mesh
+            .forge_content(by, w.project, &receipt(by, &[head], END + 1)?)
+    };
+    let of_signer = chain(signer)?;
+    let of_voter = chain(second)?;
+    let [_, in_time, late] = &of_signer;
+    let expired = Verdict::NotInForce(Lapse::Expired {
+        statement: grant.header().id(),
+    });
+    let mut cases = vec![
+        (of_signer.to_vec(), Vec::new(), &expired),
+        (
+            of_signer.to_vec(),
+            vec![names(first, in_time)?],
+            &Verdict::Accepted,
+        ),
+        (of_signer.to_vec(), vec![names(first, late)?], &expired),
+        (
+            of_signer.to_vec(),
+            vec![names(first, late)?, names(granter, in_time)?],
+            &Verdict::Accepted,
+        ),
+    ];
+    let [_, voters_word, _] = &of_voter;
+    cases.push((
+        of_voter.to_vec(),
+        vec![names(first, voters_word)?],
+        &expired,
+    ));
+    // The grant's chain is the granter's, so its receipt follows the grant.
+    for (_, words, _) in &mut cases {
+        for word in words {
+            if word.header().chain() == grant.header().chain() {
+                *word = after(granter, &grant, &receipt(granter, &[in_time], END + 1)?)?;
+            }
+        }
+    }
+    let mut w = w;
+    w.mesh.set_now(END + 50);
+    for (case, (dating, words, verdict)) in cases.iter().enumerate() {
+        let mut entries = vec![write.clone()];
+        entries.extend(dating.iter().chain(words).cloned());
+        for (turn, order) in every_order(&entries).iter().enumerate() {
+            if entries.len() > 5 && turn % 7 != 0 {
+                continue;
+            }
+            let reader = w.mesh.start(&format!("reader-{case}-{turn}"))?;
+            w.join(reader)?;
+            w.mesh.deliver(reader, &grant)?;
+            // Twice, since the start of a chain may come after the rest.
+            for entry in order.iter().chain(order) {
+                w.mesh.deliver(reader, entry)?;
+            }
+            let standing = w
+                .mesh
+                .node(reader)?
+                .standing_of(&write.header().id())
+                .ok_or("the write is kept")?;
+            assert_eq!(&standing.verdict, *verdict, "case {case}, order {turn}");
+            assert_eq!(standing.lacks, None);
+            assert!(!standing.provisional);
+        }
+    }
     Ok(())
 }

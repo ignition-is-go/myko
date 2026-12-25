@@ -706,6 +706,24 @@ impl Set {
         let Some(owner) = self.owner(one.root).and_then(|owner| self.principal(owner)) else {
             return false;
         };
+        self.speaking_for(one, owner) > owner.nodes.voters() / 2
+    }
+
+    /// Whether what a receipt says of the time counts. The word of a signer
+    /// with no vote counts past a fork as soon as one voter spoke for it.
+    fn dates(&self, signed: &One) -> bool {
+        self.counts(signed)
+            || self.owner(signed.root).is_some_and(|id| {
+                !self.votes(id, signed.key)
+                    && self
+                        .principal(id)
+                        .is_some_and(|owner| self.speaking_for(signed, owner) > 0)
+            })
+    }
+
+    /// How many voters speak for the branch of the entry, past the fork of its
+    /// chain, and name it or a later one there.
+    fn speaking_for(&self, one: &One, owner: &FoundPrincipal) -> usize {
         let voters: Vec<&Member> = owner
             .nodes
             .members()
@@ -713,7 +731,7 @@ impl Set {
             .filter(|member| member.roles.votes())
             .collect();
         let line: Vec<EntryId> = self.back_from(one).iter().map(|before| before.id).collect();
-        let agree = voters
+        voters
             .iter()
             .filter(|voter| {
                 let mut named: Vec<(u64, &ChainHead)> = self
@@ -742,8 +760,7 @@ impl Set {
                 }
                 false
             })
-            .count();
-        agree > voters.len() / 2
+            .count()
     }
 
     /// The receipts that cover the entry, with the entry each is, whether or
@@ -1017,7 +1034,7 @@ impl Set {
         let times: Vec<WallTime> = self
             .covering(one)
             .iter()
-            .filter(|(signed, _)| self.counts(signed))
+            .filter(|(signed, _)| self.dates(signed))
             .map(|(_, receipt)| receipt.time)
             .collect();
         if times.iter().any(|time| !early(*time) && !late(*time)) {

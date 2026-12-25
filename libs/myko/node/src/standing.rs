@@ -1140,14 +1140,18 @@ fn in_force<V: View>(view: &V, kept: &Kept) -> bool {
 /// the fork of its own signer's chain never counts either, so this asks
 /// nothing about whether a receipt is covered.
 fn covered<V: View>(view: &V, kept: &Kept) -> bool {
-    let Ok(owner) = owner(view, &kept.root) else {
-        return false;
-    };
+    owner(view, &kept.root)
+        .is_ok_and(|owner| is_majority(voters_for(view, kept, owner), owner.nodes.voters()))
+}
+
+/// How many voters of the owner speak for the branch of `kept` and name it, or
+/// an entry that links back to it.
+fn voters_for<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> usize {
     let fork = view
         .fork_point(&kept.chain)
         .map_or(kept.number, |fork| fork.min(kept.number));
     let line = line_from(view, kept, fork);
-    let covering = owner
+    owner
         .nodes
         .members()
         .iter()
@@ -1162,8 +1166,26 @@ fn covered<V: View>(view: &V, kept: &Kept) -> bool {
                     && reaches(view, last, kept)
             })
         })
-        .count();
-    is_majority(covering, owner.nodes.voters())
+        .count()
+}
+
+/// Whether the receipt `signed` dates what it covers: it is in force, or its
+/// signer has no vote and one voter speaks for the branch it lies on.
+///
+/// A signer with no vote is asked for nothing but the time. If a fork of its
+/// chain took its word back, it could expire the work of others whenever it
+/// liked. A voter that saw one branch first holds what that one said. A voter
+/// that forks its own chain may expire what it dated, since it may withdraw
+/// the statement as well.
+fn dates<V: View>(view: &V, signed: &Kept) -> bool {
+    if !is_past_fork(view, signed) {
+        return true;
+    }
+    owner(view, &signed.root).is_ok_and(|owner| {
+        let speaking = voters_for(view, signed, owner);
+        is_majority(speaking, owner.nodes.voters())
+            || speaking > 0 && !votes(owner.nodes, &signed.key)
+    })
 }
 
 /// The entries before `kept` in its chain that it links back to, from the
@@ -1410,7 +1432,7 @@ fn covering<'a, V: View>(
         })
 }
 
-/// The receipts in force that cover `kept`. These date an entry.
+/// The receipts in force that cover `kept`.
 fn in_force_over<'a, V: View>(
     view: &'a V,
     kept: &'a Kept,
@@ -1484,8 +1506,8 @@ fn finished<V: View>(
 /// Whether an entry was written inside the span of the statement it rests
 /// on.
 ///
-/// A receipt in force, from a receipt signer of the root's owner, that
-/// covers the entry and is dated inside the span says it was. Failing that,
+/// A receipt that counts ([`dates`]), from a receipt signer of the root's owner,
+/// that covers the entry and is dated inside the span says it was. Failing that,
 /// one dated after the end says it was not. Failing both, the node's clock
 /// answers, and that answer is provisional. The writer's own date is never
 /// read.
@@ -1504,7 +1526,7 @@ fn in_span<V: View>(
         Rests::SIGNERS,
     );
     let mut late = false;
-    for (_, receipt) in in_force_over(view, kept) {
+    for (_, receipt) in covering(view, kept).filter(|(signed, _)| dates(view, signed)) {
         if span.is_late(receipt.time) {
             late = true;
         } else if !span.is_early(receipt.time) {

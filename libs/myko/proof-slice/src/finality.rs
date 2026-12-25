@@ -135,10 +135,31 @@ fn reason(
                 Verdict::NotInForce(Lapse::Expired { .. } | Lapse::NotYet { .. })
             ))
     {
-        Some("a fork of the chain of a signer that dated it")
+        Some(if votes(set, &chain) {
+            "a fork of the chain of a voter that dated it"
+        } else {
+            "a fork of the chain of a signer with no vote that dated it"
+        })
     } else {
         None
     }
+}
+
+/// Whether the key of `chain` has a vote on some list in the set.
+fn votes(set: &Set<'_>, chain: &ChainId) -> bool {
+    let key = set
+        .values()
+        .filter(|kept| kept.header().chain() == *chain)
+        .find_map(|kept| kept.header().opening())
+        .map(|(key, _)| key);
+    set.values().any(|kept| match content(kept) {
+        Some(Content::FoundPrincipal(founding)) => founding
+            .nodes
+            .members()
+            .iter()
+            .any(|member| Some(member.key) == key && member.roles.votes()),
+        _ => false,
+    })
 }
 
 fn signed_a_receipt(set: &Set<'_>, chain: &ChainId) -> bool {
