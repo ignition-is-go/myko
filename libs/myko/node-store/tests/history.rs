@@ -50,7 +50,10 @@ use myko_entry::{
 use myko_journal::Journal as _;
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node::{Build, Draft, Identity, Node};
-use myko_node_store::{NodeStore, Readers, StoreOptions, reversal::{Histories, Whose}};
+use myko_node_store::{
+    NodeStore, Readers, StoreOptions,
+    reversal::{Histories, Whose},
+};
 use myko_server::{DurableStore as _, MykoServer};
 
 mod item {
@@ -375,7 +378,7 @@ fn a_row_of_another_package_with_the_same_name_is_another_row() {
             transaction: tx.into(),
             operation: Some(Operation {
                 command: command.into(),
-                user: Some(user.into()).filter(|_| !user.is_empty()),
+                user: (!user.is_empty()).then(|| user.into()),
                 undoes: undoes.map(|tx| Undoes::Transaction(tx.into())),
                 client: None,
                 lineage: Vec::new(),
@@ -395,7 +398,13 @@ fn a_row_of_another_package_with_the_same_name_is_another_row() {
     let theirs = |name: &str| TypeName::new(OTHER, name, 1);
     write("made", "ann", ours.clone(), "a", None);
     write("beside", "ben", theirs("UndoNote"), "a", None);
-    write("claim", "ann", theirs("TransactionUndo"), "made", Some("made"));
+    write(
+        "claim",
+        "ann",
+        theirs("TransactionUndo"),
+        "made",
+        Some("made"),
+    );
     write("line", "", theirs("UndoHistoryBoundary"), "b", None);
     // A write beside such a receipt is in the way of an undo like any other.
     write("first", "cat", ours.clone(), "c", None);

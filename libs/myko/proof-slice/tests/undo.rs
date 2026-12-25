@@ -11,9 +11,9 @@ use std::sync::Arc;
 use myko::item::item_origin;
 use myko_entry::{
     Access, ActsBy, Authority, ChainId, Change, Content, Delivery, Edit, EntityRef, Entry, EntryId,
-    FieldEdit, FieldEdits, Finish, FinishedInSession, FinishedParts, Grant, Height, Holder, IssuerKeys,
-    Login, Millis, NodeId, Operation, Origin, Payload, PrincipalId, RecordVersion, Removal,
-    Removed, Right, Root, Scope, Seen, SessionTerms, SignInPage, Signer as _, SignsInFor,
+    FieldEdit, FieldEdits, Finish, FinishedInSession, FinishedParts, Grant, Height, Holder,
+    IssuerKeys, Login, Millis, NodeId, Operation, Origin, Payload, PrincipalId, RecordVersion,
+    Removal, Removed, Right, Root, Scope, Seen, SessionTerms, SignInPage, Signer as _, SignsInFor,
     Statement, Subject, TypeName, Undoes, WallTime,
 };
 use myko_journal::Shelf;
@@ -1010,7 +1010,10 @@ fn a_finish_is_signed_with_the_key_of_the_session_under_a_root_it_reaches() -> O
     }
     let standing = |town: &Town| -> Outcome<_> {
         let node = town.w.mesh.node(near_2)?;
-        Ok(node.standing_of(&said.header().id()).ok_or("the finish")?.verdict)
+        Ok(node
+            .standing_of(&said.header().id())
+            .ok_or("the finish")?
+            .verdict)
     };
     assert_eq!(standing(&other)?, Verdict::Accepted);
     let end = Removal::new(Removed::Statement(tab_2.session), Vec::new()).ok_or("an end")?;
@@ -1021,7 +1024,10 @@ fn a_finish_is_signed_with_the_key_of_the_session_under_a_root_it_reaches() -> O
         .node_mut(other.voter)?
         .state(owner, Statement::Removal(end))?;
     other.w.mesh.deliver(near_2, &end)?;
-    assert!(matches!(standing(&other)?, Verdict::NotInForce(Lapse::Removed { .. })));
+    assert!(matches!(
+        standing(&other)?,
+        Verdict::NotInForce(Lapse::Removed { .. })
+    ));
     // A key whose session has ended says nothing more. What was open is at its
     // end by then.
     town.w.mesh.set_now(NOW + LONGEST + 1);
@@ -1401,11 +1407,8 @@ fn an_undo_that_wrote_more_than_it_took_back_is_named_when_it_is_in_the_way() ->
     let node = town.w.mesh.node_mut(tab.node)?;
     let undoes = Undoes::entries(ids(&first));
     let draft = set(note(), "n", &[("title", "x")])?;
-    let made = node.write_seen_in_session(
-        project,
-        tab.session,
-        vec![(draft, origin("claim", undoes))],
-    )?;
+    let made =
+        node.write_seen_in_session(project, tab.session, vec![(draft, origin("claim", undoes))])?;
     town.finish(tab, "claim", &ids(&made))?;
     let refused = town.undo(tab, &tab.did("edit"), "u")?;
     let Err(UndoRefused::InTheWay(blocked)) = refused else {

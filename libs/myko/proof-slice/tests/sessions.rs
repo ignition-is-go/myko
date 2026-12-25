@@ -4038,7 +4038,7 @@ fn a_receipt_names_an_end_once_it_counts() -> Outcome {
 /// that ends a write in either statement.
 #[test]
 fn a_receipt_names_the_ends_of_every_statement_of_a_session() -> Outcome {
-    for withdrawn in 0..2 {
+    for is_first in [true, false] {
         let mut desk = Desk::new()?;
         let project = desk.w.project;
         let [a, _, c] = desk.voters;
@@ -4047,7 +4047,7 @@ fn a_receipt_names_the_ends_of_every_statement_of_a_session() -> Outcome {
             keys: desk.issuer_keys(0, 0, 2_000_000)?,
             ..begun.clone()
         };
-        let keys = [begun.keys, other.keys];
+        let [old, new] = [begun.keys, other.keys];
         let mut stated = Vec::new();
         for session in [begun, other] {
             let said = Statement::Session(session);
@@ -4055,15 +4055,19 @@ fn a_receipt_names_the_ends_of_every_statement_of_a_session() -> Outcome {
             desk.hear(&said, &desk.everybody())?;
             stated.push(said.header().id());
         }
-        let first = desk.write("tab", stated[0], None, "one")?;
-        let second = desk.write("tab", stated[1], Some(&first), "two")?;
+        let [one, two] = stated[..] else {
+            return Err("two statements".into());
+        };
+        let (keys, ended) = if is_first { (old, one) } else { (new, two) };
+        let first = desk.write("tab", one, None, "one")?;
+        let second = desk.write("tab", two, Some(&first), "two")?;
         desk.hear(&first, &[a, c])?;
         desk.hear(&second, &[a, c])?;
-        let end = desk.state(desk.home(), Desk::removal(keys[withdrawn], &[])?)?;
+        let end = desk.state(desk.home(), Desk::removal(keys, &[])?)?;
         let receipt = desk.w.mesh.receipt(a, project)?;
         let named = ends_named(&receipt)?;
         assert!(named.contains(&end));
-        assert!(named.contains(&stated[withdrawn]));
+        assert!(named.contains(&ended));
         desk.w.mesh.deliver(c, &receipt)?;
         for write in [&first, &second] {
             let verdict = desk.verdict(c, write)?;

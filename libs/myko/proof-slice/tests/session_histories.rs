@@ -874,7 +874,7 @@ impl History {
             1 => change.time = WallTime(dice.pick(&[0, 1, u64::MAX])?),
             // The name that another change has when it names nothing.
             2 => {
-                let other = dice.pick(&others).unwrap_or_else(|_| change_like(at));
+                let other = dice.pick(&others).or_else(|_| change_like(at))?;
                 origin.transaction = other.to_string().into();
                 change.origin = Some(origin);
             }
@@ -888,7 +888,7 @@ impl History {
                 change.edit = change
                     .edit
                     .clone()
-                    .map_seen(|_, _| Seen::new(others.iter().copied().collect()));
+                    .map_seen(|_, _| Seen::new(others.clone()));
             }
             _ => {
                 origin.operation = Some(Operation {
@@ -1322,9 +1322,9 @@ impl History {
 }
 
 /// An entry that no history holds.
-fn change_like(number: usize) -> EntryId {
+fn change_like(number: usize) -> Outcome<EntryId> {
     let hash = blake3::hash(&number.to_be_bytes());
-    EntryId::parse(&format!("entry-blake3:{hash}")).unwrap_or_else(|_| unreachable!("an id"))
+    Ok(EntryId::parse(&format!("entry-blake3:{hash}"))?)
 }
 
 fn task() -> TypeName {
@@ -1872,9 +1872,9 @@ fn a_voter_forked(history: &History) -> bool {
     let mut places = BTreeSet::new();
     history.made.iter().any(|made| {
         let header = made.entry.header();
-        let is_a_voter = (0..2).chain([DEVICE]).any(|by| {
-            history.key(by).is_ok_and(|key| key.public() == made.key)
-        });
+        let is_a_voter = (0..2)
+            .chain([DEVICE])
+            .any(|by| history.key(by).is_ok_and(|key| key.public() == made.key));
         is_a_voter && !places.insert((header.chain(), header.number()))
     })
 }

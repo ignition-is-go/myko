@@ -102,7 +102,9 @@ use myko_entry::{
 use myko_journal::{Record, Shelf};
 use myko_node::{Shown, shown_by};
 
-pub use self::in_session::{Asked, Blocked, Done, Older, Parts, UndoRefused, Undone, done_by, undo};
+pub use self::in_session::{
+    Asked, Blocked, Done, Older, Parts, UndoRefused, Undone, done_by, undo,
+};
 pub use crate::history::index::Whose;
 use crate::history::index::{BOUNDARY, BOUNDARY_COMMAND, RECEIPT, is_own_type, user_of};
 
@@ -504,6 +506,20 @@ impl Histories {
         }
     }
 
+    /// What the voters knew who decided `change`, from what it names.
+    fn decided_on(&self, change: &Change) -> Option<Clock> {
+        change.authority.decision()?;
+        let mut on = Clock::new();
+        for known in named(change).filter_map(|known| self.held.get(known)) {
+            let knew = known.decided_on.as_ref().unwrap_or(&known.knew);
+            for (chain, number) in knew {
+                merge(&mut on, *chain, *number);
+            }
+            merge(&mut on, known.chain, known.number);
+        }
+        Some(on)
+    }
+
     fn take(
         &mut self,
         record: Record,
@@ -539,19 +555,7 @@ impl Histories {
             .copied()
             .chain(before)
             .collect();
-        if let Some(change) = held.change()
-            && change.authority.decision().is_some()
-        {
-            let mut on = Clock::new();
-            for known in named(change).filter_map(|known| self.held.get(known)) {
-                let knew = known.decided_on.as_ref().unwrap_or(&known.knew);
-                for (chain, number) in knew {
-                    merge(&mut on, *chain, *number);
-                }
-                merge(&mut on, known.chain, known.number);
-            }
-            held.decided_on = Some(on);
-        }
+        held.decided_on = held.change().and_then(|change| self.decided_on(change));
         for known in known.iter().filter_map(|known| self.held.get(known)) {
             for (chain, number) in &known.knew {
                 merge(&mut held.knew, *chain, *number);
