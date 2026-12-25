@@ -13,7 +13,8 @@
 //! every write that any node said was stored.
 //!
 //! `MYKO_SOAK_SECONDS`, `MYKO_SOAK_NODES` and `MYKO_SOAK_SEED` set how long,
-//! with how many nodes and from which seed. Children end when their input
+//! with how many nodes and from which seed. `MYKO_SOAK_KIND` keeps to one kind
+//! of trouble, by its place in [`KINDS`]. Children end when their input
 //! ends and after a time limit, whatever becomes of the parent.
 
 #![allow(clippy::panic_in_result_fn, clippy::panic)]
@@ -482,7 +483,11 @@ impl Soak {
         self.troubles = left;
         for (_, trouble) in over {
             match trouble {
-                Trouble::Down(number) => self.start(number)?,
+                Trouble::Down(number) => {
+                    let started = Instant::now();
+                    self.start(number)?;
+                    println!("node {number} was up after {:?}", started.elapsed());
+                }
                 Trouble::Stopped(number) => {
                     if let Some(Some(node)) = self.nodes.get(number) {
                         node.signal("-CONT")?;
@@ -709,7 +714,13 @@ fn nodes_agree_after_kills_and_cuts() -> Outcome {
     soak.agree()?;
     let started = Instant::now();
     let mut waits: [Vec<(Duration, Duration)>; 5] = Default::default();
-    for kind in (0..KINDS.len()).cycle() {
+    let only = setting("MYKO_SOAK_KIND", u64::MAX);
+    let kinds = 0..KINDS.len();
+    let kinds: Vec<_> = match usize::try_from(only) {
+        Ok(kind) if kinds.contains(&kind) => vec![kind],
+        _ => kinds.collect(),
+    };
+    for kind in kinds.into_iter().cycle() {
         if started.elapsed() > Duration::from_secs(seconds) {
             break;
         }
