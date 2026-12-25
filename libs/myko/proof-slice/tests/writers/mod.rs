@@ -13,7 +13,7 @@ use myko_proof_slice::{Outcome, Who, World, head_of, note};
 /// Someone with a grant who writes in a chain of their own.
 pub struct Writer {
     pub key: Keypair,
-    grant: EntryId,
+    pub grant: EntryId,
     pub last: Option<myko_entry::Entry>,
 }
 

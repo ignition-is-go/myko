@@ -322,7 +322,7 @@ fn designated(nodes: &NodeList, key: &PublicKey) -> bool {
 }
 
 /// Whether `key` is the key of a voter on `nodes`.
-fn votes(nodes: &NodeList, key: &PublicKey) -> bool {
+pub fn votes(nodes: &NodeList, key: &PublicKey) -> bool {
     nodes
         .members()
         .iter()
@@ -1109,7 +1109,7 @@ impl Force {
     }
 
     /// Whether it is a lapse that no arrival undoes.
-    fn is_cut_for_good(&self) -> bool {
+    pub fn is_cut_for_good(&self) -> bool {
         self.lapse.is_some() && self.rests == Rests::NOBODY
     }
 
@@ -1222,7 +1222,7 @@ fn is_outdated_copy<V: View>(view: &V, kept: &Kept) -> bool {
 }
 
 /// Whether `kept` sits at or past the fork of its chain.
-fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
+pub fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
     view.has_twin(kept)
         || view
             .fork_point(&kept.chain)

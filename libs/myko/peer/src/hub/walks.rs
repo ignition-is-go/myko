@@ -650,7 +650,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                     fault,
                 });
             }
-            Some(End::Through | End::Full) => {
+            Some(End::Through | End::RoomTooSmall { .. }) => {
                 // NOTE(ts): an earlier walk began the last pass, so this end
                 // speaks of what the peer held then.
                 course.due |= running.walk.is_resumed();

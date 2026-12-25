@@ -2,14 +2,20 @@
 //! keeps of it stays within what the caller allowed, and a walk is not called
 //! through when something is known to be missing.
 
-#![allow(clippy::panic_in_result_fn)]
+#![allow(
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 mod writers;
 
+use std::collections::BTreeSet;
+
 use myko_entry::{
     ActsBy, Ask, Bookmark, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId,
-    Keypair, ListVersion, Opens, Part, Place, Placing, Receipt, Reply, Sequence, Signer as _, Stop,
-    WallTime,
+    Keypair, Link, ListVersion, Opens, Part, Place, Placing, Receipt, Reply, Scope, Sequence,
+    Signer as _, Stop, WallTime,
 };
 use myko_journal::{Journal as _, Note};
 use myko_node::{End, Fault, Limits, Verdict};
@@ -337,6 +343,63 @@ fn an_entry_that_is_believed_later_leaves_its_room_to_others() -> Outcome {
     Ok(())
 }
 
+/// The grants come from elsewhere while the walk is open. What had no room
+/// before fits then, and the same walk asks for it.
+#[test]
+fn an_entry_that_fits_by_the_end_of_a_pass_is_asked_for_again() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let mut chains = Vec::new();
+    for number in 10..14 {
+        let mut writer = Writer::new(&mut w, a, number)?;
+        writer.write(&mut w, &[a], "a")?;
+        chains.push(writer.last.ok_or("written")?);
+    }
+    chains.sort_by_key(|entry| entry.header().chain());
+    let all: Vec<_> = chains
+        .iter()
+        .map(|one| Delivery::Full(one.clone()).encode())
+        .collect();
+    let limits = Limits {
+        idle: 10,
+        unproved: all.iter().map(Vec::len).sum::<usize>() / 2 + 20,
+    };
+    let held = |w: &World| -> Outcome<usize> {
+        let records = w.mesh.node(b)?.journal().records();
+        let ids: Vec<_> = records.map(|record| record.header().id()).collect();
+        let is_held = |entry: &&Entry| ids.contains(&entry.header().id());
+        Ok(chains.iter().filter(is_held).count())
+    };
+    let mut walk = w.mesh.node(b)?.walk_within(w.project, source, limits)?;
+    let mut is_first = true;
+    while let Some(ask) = w.mesh.node(b)?.ask(&mut walk, ROOM)? {
+        let reply = match Ask::decode(&ask)? {
+            Ask::Entries { .. } => page(all.clone(), Vec::new(), false),
+            Ask::Named { .. } => Reply::Named {
+                entries: Vec::new(),
+                by: Vec::new(),
+                outside: Vec::new(),
+                labels: Vec::new(),
+                done: u64::MAX,
+            },
+        };
+        if is_first {
+            // A question of its own keeps the walk open past this page.
+            let far = head_of(&stray(&w, a, 1)?)?;
+            let signer = w.mesh.node(a)?.id();
+            let receipt = Receipt::new(w.owner, ListVersion::FIRST, signer, vec![far], WallTime(1));
+            let receipt = Content::Receipt(receipt.ok_or("one head")?);
+            let receipt = w.mesh.forge_content(a, w.project, &receipt)?;
+            w.mesh.deliver(a, &receipt)?;
+            w.mesh.relay(a, b, &receipt.header().chain(), None)?;
+        }
+        w.mesh.node_mut(b)?.take_reply(&mut walk, &reply.encode())?;
+        is_first = false;
+    }
+    assert_eq!(held(&w)?, 4, "{:?}", walk.end());
+    Ok(())
+}
+
 /// Gives each of `news` in a reply, and after each one a reply that brings
 /// nothing. Says how many replies the walk took, and how it ended.
 fn by_turns(w: &mut World, b: Who, source: Who, news: &[Entry]) -> Outcome<(usize, Option<End>)> {
@@ -553,6 +616,129 @@ fn an_entry_that_was_not_taken_is_remembered_over_a_cut() -> Outcome {
     Ok(())
 }
 
+/// The room that an end names would have held all that the source gave, also
+/// what came after the first entry that did not fit.
+#[test]
+fn the_room_that_an_end_names_would_have_done() -> Outcome {
+    let (mut w, [_, b, liar], _) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let strays = changes_of(&w, liar, &Keypair::from_seed(&[5; 32]), 10, None)?;
+    let all: Vec<_> = strays
+        .iter()
+        .map(|one| Delivery::Full(one.clone()).encode())
+        .collect();
+    let mut limits = Limits {
+        idle: 10,
+        unproved: 0,
+    };
+    for is_enough in [false, true] {
+        let node = w.mesh.node_mut(b)?;
+        let mut walk = node.walk_within(w.project, source, limits)?;
+        while node.ask(&mut walk, ROOM)?.is_some() {
+            let reply = page(all.clone(), Vec::new(), false);
+            node.take_reply(&mut walk, &reply.encode())?;
+        }
+        match walk.end() {
+            Some(End::RoomTooSmall { needs }) if !is_enough => limits.unproved = needs,
+            end => assert!(is_enough && end == Some(End::Through), "{end:?}"),
+        }
+    }
+    let last = strays.last().ok_or("a last one")?.header().id();
+    assert!(w.mesh.node(b)?.verdict_of(&last)?.is_some());
+    Ok(())
+}
+
+/// A source can give more entries without a place than there is room to
+/// remember. Then nothing says that each came again, so the walk is not
+/// through, and the next one is.
+#[test]
+fn more_than_a_walk_can_remember_keeps_it_from_being_through() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let mut writer = Writer::new(&mut w, a, 5)?;
+    let mut line = Vec::new();
+    for _ in 0..30 {
+        writer.write(&mut w, &[a], "a")?;
+        line.push(Delivery::Full(writer.last.clone().ok_or("written")?).encode());
+    }
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    for (first, last) in [
+        // The second is first, so that all but one have no place.
+        (line[1..].to_vec(), End::BrokenOff),
+        (Vec::new(), End::Through),
+    ] {
+        let node = w.mesh.node_mut(b)?;
+        let mut walk = node.walk_within(w.project, source, FEW)?;
+        let mut first = Some(first);
+        while node.ask(&mut walk, ROOM)?.is_some() {
+            let reply = first.take().map_or_else(
+                || page(line.clone(), Vec::new(), false),
+                |some| page(some, Vec::new(), true),
+            );
+            node.take_reply(&mut walk, &reply.encode())?;
+        }
+        assert_eq!(walk.end(), Some(last));
+    }
+    Ok(())
+}
+
+/// What a source that is not believed says of headers takes room while the
+/// walk is open. When there is none left, the end says so.
+#[test]
+fn a_long_name_needs_room() -> Outcome {
+    let (mut w, [a, _, liar], _) = lied_to(1)?;
+    w.mesh.write(a, w.project, "b", "title", b"one")?;
+    let asker = guest(&mut w, a, "asker")?;
+    let part = Part::Under(EntityRef {
+        ty: note().plain(),
+        id: "a".into(),
+    });
+    w.mesh.node_mut(asker)?.want(w.project, [part])?;
+    let believed = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(asker)?.walk(w.project, believed)?;
+    w.mesh.step(&mut walk, a, asker, ROOM, |_| ())?;
+    let source = w.mesh.node(liar)?.key();
+    let own = ChainId::of(&believed, &w.project);
+    let myko_node::HeadReading::Current(head) = w.mesh.node(a)?.head(&own)? else {
+        return Err("no head".into());
+    };
+    for (length, is_small) in [(10, false), (4_000, true)] {
+        let node = w.mesh.node_mut(asker)?;
+        let mut walk = node.walk_within(w.project, source, FEW)?;
+        let mut names = 0_u32;
+        while let Some(ask) = node.ask(&mut walk, ROOM)? {
+            let reply = match Ask::decode(&ask)? {
+                Ask::Entries { .. } => page(Vec::new(), Vec::new(), false),
+                Ask::Named { .. } => {
+                    names += 1;
+                    let placing = Placing {
+                        entity: EntityRef {
+                            ty: note().plain(),
+                            id: "x".repeat(length).into(),
+                        },
+                        into: None,
+                        is_known: true,
+                    };
+                    Reply::Named {
+                        entries: Vec::new(),
+                        by: vec![head],
+                        outside: Vec::new(),
+                        labels: vec![(Some(placing), vec![(0, u64::MAX)])],
+                        done: u64::MAX,
+                    }
+                }
+            };
+            node.take_reply(&mut walk, &reply.encode())?;
+        }
+        assert!(names > 0);
+        let end = walk.end();
+        let is_full = matches!(end, Some(End::RoomTooSmall { needs }) if needs > 4_000);
+        assert_eq!(is_full, is_small, "{end:?}");
+    }
+    Ok(())
+}
+
 /// An answer about headers that gets past none of what was asked is none that
 /// a node gives.
 #[test]
@@ -714,5 +900,293 @@ fn counts_that_are_said_again_cost_nothing() -> Outcome {
     println!("{asks} replies took {:?}", began.elapsed());
     assert!(asks > 5);
     assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+    Ok(())
+}
+
+/// A source gives entries of a forked chain that come before what it gave
+/// already. The asker does not go back along the chain for each of them.
+#[test]
+fn entries_that_come_before_a_branch_that_was_given_cost_little() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let writer = Writer::new(&mut w, a, 5)?;
+    let line = changes_of(&w, a, &writer.key, 20_000, None)?;
+    let first = head_of(line.first().ok_or("a first one")?)?;
+    // Two branches after the first entry.
+    let twin = {
+        let place = Place::Next(Link::after(&first).ok_or("the chain is full")?);
+        let change = w.mesh.change(a, w.owner, relaxed("b", "title", b"twin")?)?;
+        let content = Content::Change(Box::new(change));
+        w.mesh.forge_with_key(&writer.key, a, place, &content)?
+    };
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    for entry in line.iter().chain([&twin]) {
+        w.mesh.deliver(b, entry)?;
+    }
+    let source = w.mesh.node(liar)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source)?;
+    let mut give = |some: Vec<Vec<u8>>| -> Outcome<std::time::Duration> {
+        let _ask = node.ask(&mut walk, ROOM)?.ok_or("nothing to ask")?;
+        let reply = page(some, Vec::new(), true).encode();
+        let began = std::time::Instant::now();
+        node.take_reply(&mut walk, &reply)?;
+        Ok(began.elapsed())
+    };
+    let last = line.last().ok_or("a last one")?;
+    give(vec![header_of(&twin), header_of(last)])?;
+    let before = line.iter().rev().skip(1).take(4_000).map(header_of);
+    let took = give(before.collect())?;
+    println!("4000 entries took {took:?}");
+    assert!(took.as_secs() < 5, "{took:?}");
+    Ok(())
+}
+
+/// A reply can say one thing of all that was asked as often as it has room
+/// for. The asker takes each once.
+#[test]
+fn what_a_reply_says_again_costs_little() -> Outcome {
+    let (mut w, [a, b, _], _) = lied_to(1)?;
+    let writer = Writer::new(&mut w, a, 5)?;
+    let line = changes_of(&w, a, &writer.key, 4_000, None)?;
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    // Every other one is a header alone, so each is a run of its own.
+    for pair in line.chunks(2) {
+        if let [withheld, whole] = pair {
+            w.mesh.deliver_header(b, withheld)?;
+            w.mesh.deliver(b, whole)?;
+        }
+    }
+    let last = head_of(line.last().ok_or("a last one")?)?;
+    let source = w.mesh.node(a)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source)?;
+    let room = 1 << 20;
+    let _ask = node.ask(&mut walk, room)?.ok_or("nothing to ask")?;
+    let nothing = page(Vec::new(), Vec::new(), false).encode();
+    node.take_reply(&mut walk, &nothing)?;
+    let ask = node
+        .ask(&mut walk, room)?
+        .ok_or("no headers to ask about")?;
+    let Ask::Named { runs, .. } = Ask::decode(&ask)? else {
+        return Err("it asks about no header".into());
+    };
+    let asked: usize = runs.iter().map(|(_, runs)| runs.len()).sum();
+    assert!(asked >= 2_000, "{asked}");
+    let all = vec![(0, u64::MAX)];
+    let reply = Reply::Named {
+        entries: Vec::new(),
+        by: vec![last],
+        outside: vec![(0, all.clone()); 200_000],
+        labels: vec![(None, all); 200_000],
+        done: 1,
+    }
+    .encode();
+    let began = std::time::Instant::now();
+    node.take_reply(&mut walk, &reply)?;
+    let took = began.elapsed();
+    println!("400000 statements took {took:?}");
+    assert!(took.as_secs() < 2, "{took:?}");
+    Ok(())
+}
+
+/// While a walk asks about headers, a receipt comes that names more. The asker
+/// asks about what is new alone. Else each receipt would let a source have all
+/// of the other questions put to it again.
+#[test]
+fn a_receipt_has_no_question_asked_twice() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let writer = Writer::new(&mut w, a, 5)?;
+    let other = Writer::new(&mut w, a, 6)?;
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    // One chain has two branches, so what is past its fork is asked by id.
+    let line = changes_of(&w, a, &writer.key, 4, None)?;
+    let first = head_of(line.first().ok_or("a first one")?)?;
+    let place = Place::Next(Link::after(&first).ok_or("the chain is full")?);
+    let change = w.mesh.change(a, w.owner, relaxed("b", "title", b"twin")?)?;
+    let content = Content::Change(Box::new(change));
+    let twin = w.mesh.forge_with_key(&writer.key, a, place, &content)?;
+    let straight = changes_of(&w, a, &other.key, 4, None)?;
+    for entry in line.iter().chain([&twin]).chain(&straight) {
+        w.mesh.deliver_header(b, entry)?;
+    }
+    let mut late = Writer::new(&mut w, a, 7)?;
+    w.mesh.relay(a, b, &signer, None)?;
+    late.write(&mut w, &[a], "late")?;
+    let receipt = w.mesh.receipt(a, w.project)?;
+    let mut give = vec![Delivery::Full(receipt).encode()];
+    let source = w.mesh.node(liar)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source)?;
+    let _ask = node.ask(&mut walk, ROOM)?.ok_or("nothing to ask")?;
+    node.take_reply(&mut walk, &page(Vec::new(), Vec::new(), false).encode())?;
+    let (mut numbers, mut ids, mut asks) = (BTreeSet::new(), BTreeSet::new(), 0);
+    while let Some(ask) = node.ask(&mut walk, ROOM)? {
+        let Ask::Named { runs, lacks, .. } = Ask::decode(&ask)? else {
+            break;
+        };
+        asks += 1;
+        for (chain, runs) in runs {
+            for (from, to) in runs {
+                for number in from.get()..=to.get() {
+                    assert!(numbers.insert((chain, number)), "{chain} {number} again");
+                }
+            }
+        }
+        for id in lacks {
+            assert!(ids.insert(id), "{id} again");
+        }
+        let reply = Reply::Named {
+            entries: std::mem::take(&mut give),
+            by: Vec::new(),
+            outside: Vec::new(),
+            labels: Vec::new(),
+            done: u64::MAX,
+        };
+        node.take_reply(&mut walk, &reply.encode())?;
+    }
+    assert!(asks > 1, "the receipt named nothing new");
+    assert!(!numbers.is_empty() && !ids.is_empty());
+    Ok(())
+}
+
+/// Entries that `who` signs with its own key after `last`, whatever lets it.
+fn own_changes(w: &World, who: Who, count: u32, last: Option<ChainHead>) -> Outcome<Vec<Entry>> {
+    changes_of(w, who, &w.mesh.key(who)?, count, last)
+}
+
+/// The same, signed with any key.
+fn changes_of(
+    w: &World,
+    who: Who,
+    key: &Keypair,
+    count: u32,
+    mut last: Option<ChainHead>,
+) -> Outcome<Vec<Entry>> {
+    let mut all = Vec::new();
+    for _ in 0..count {
+        let place = match last {
+            None => Place::First {
+                key: key.public(),
+                opens: Opens::Under(w.project),
+            },
+            Some(last) => Place::Next(Link::after(&last).ok_or("the chain is full")?),
+        };
+        let mut change = w
+            .mesh
+            .change(who, w.owner, relaxed("a", "title", b"mine")?)?;
+        change.by = ActsBy::Statement(EntryId::LEAST);
+        let entry = w
+            .mesh
+            .forge_with_key(key, who, place, &Content::Change(Box::new(change)))?;
+        last = Some(head_of(&entry)?);
+        all.push(entry);
+    }
+    Ok(all)
+}
+
+fn header_of(entry: &Entry) -> Vec<u8> {
+    Delivery::Withheld(entry.header().clone()).encode()
+}
+
+fn stored(w: &World, who: Who) -> Outcome<usize> {
+    let journal = w.mesh.node(who)?.journal();
+    let notes = journal.notes()?;
+    let notes = notes.iter().map(|note| note.name.len() + note.value.len());
+    let entries = journal.records();
+    let entries = entries.map(|record| record.durable().stored_bytes().len());
+    Ok(notes.sum::<usize>() + entries.sum::<usize>())
+}
+
+/// A grant to read names its holder, so nothing that the holder signs is of a
+/// stranger. It may write nothing all the same, and its headers are worth
+/// nothing to the asker.
+#[test]
+fn the_headers_of_a_reader_get_a_walk_no_further() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    let before = stored(&w, b)?;
+    let source = w.mesh.node(liar)?.key();
+    let mut walk = w.mesh.node(b)?.walk_within(w.project, source, FEW)?;
+    let mut last = None;
+    let mut replies = 0_u32;
+    while w.mesh.node(b)?.ask(&mut walk, ROOM)?.is_some() {
+        replies += 1;
+        assert!(replies < 100, "the walk does not end");
+        let one = own_changes(&w, liar, 1, last)?;
+        let one = one.first().ok_or("one")?;
+        last = Some(head_of(one)?);
+        let reply = page(vec![header_of(one)], Vec::new(), true).encode();
+        w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
+    }
+    assert_eq!(walk.end(), Some(End::Fault(Fault::NothingBelieved)));
+    let more = stored(&w, b)? - before;
+    assert!(more < 2_000, "{more} bytes stored for {replies} replies");
+    Ok(())
+}
+
+/// One header of a reader says nothing of what the asker shows, so it leaves
+/// no gap. The answer names the chain that was left out.
+#[test]
+fn a_header_of_a_reader_is_no_gap() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let one = own_changes(&w, liar, 1, None)?;
+    w.mesh.walk(a, b, w.project)?;
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk_within(w.project, source, FEW)?;
+    assert!(node.ask(&mut walk, ROOM)?.is_some());
+    let reply = page(vec![header_of(&one[0])], Vec::new(), true).encode();
+    node.take_reply(&mut walk, &reply)?;
+    for _ in 0..3 {
+        w.mesh.walk(a, b, w.project)?;
+    }
+    let node = w.mesh.node(b)?;
+    assert_eq!(node.missing(&w.project)?, Vec::new());
+    let answer = node.list(w.project, &Part::All)?;
+    assert!(answer.is_complete(), "{:?}", answer.gaps);
+    Ok(())
+}
+
+/// An honest source gives chains of writers whose grants the asker never saw,
+/// and none of them fits in the room there is. It did nothing wrong. The end
+/// says which room would do, and walks with that one come to the end.
+#[test]
+fn a_room_that_is_too_small_is_no_fault_of_the_source() -> Outcome {
+    let (mut w, [a, b, honest], _) = lied_to(1)?;
+    w.mesh
+        .node_mut(honest)?
+        .want(w.project, [Part::Of(Scope::Root)])?;
+    for number in 0..20 {
+        let mut writer = Writer::new(&mut w, a, 100 + number)?;
+        for _ in 0..3 {
+            writer.write(&mut w, &[a], "a")?;
+        }
+    }
+    let mut long = Writer::new(&mut w, a, 200)?;
+    for _ in 0..100 {
+        long.write(&mut w, &[a], "a")?;
+    }
+    w.mesh.walk(a, honest, w.project)?;
+    let source = w.mesh.node(honest)?.key();
+    let mut limits = Limits {
+        idle: 3,
+        unproved: 0,
+    };
+    let mut walks = 0;
+    let end = loop {
+        walks += 1;
+        let mut walk = w.mesh.node(b)?.walk_within(w.project, source, limits)?;
+        while w.mesh.step(&mut walk, honest, b, 400, |_| ())?.is_some() {}
+        match walk.end() {
+            Some(End::RoomTooSmall { needs }) if walks < 20 => limits.unproved = needs,
+            end => break end,
+        }
+    };
+    assert_eq!(end, Some(End::Through));
+    assert!(walks > 1, "the first room was enough");
     Ok(())
 }

@@ -83,7 +83,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 }
                 let known = opened.get(&chain).copied();
                 let key = known
-                    .or_else(|| self.engine.opening(&chain))
+                    .or_else(|| self.opening_of(&chain))
                     .filter(|(_, under)| under == root && self.is_copied(under))
                     .filter(|_| !self.engine.kept(&header.id()).is_some_and(Kept::is_full))
                     .map(|(key, _)| key);

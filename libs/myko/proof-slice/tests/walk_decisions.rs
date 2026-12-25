@@ -416,3 +416,43 @@ fn a_voter_that_walks_keeps_both_kinds_of_notes() -> Outcome {
     );
     Ok(())
 }
+
+/// The disk of a voter is set back by one entry, and its chain forks.
+fn forks(w: &mut World, who: Who, tell: Who) -> Outcome {
+    let disk = w.mesh.snapshot(who)?;
+    let lost = w.mesh.write(who, w.project, "other", "title", b"lost")?;
+    w.mesh.roll_back(who, disk)?;
+    let other = w.mesh.write(who, w.project, "other", "title", b"again")?;
+    w.mesh.deliver(tell, &lost)?;
+    w.mesh.deliver(tell, &other)?;
+    w.mesh.deliver(who, &lost)?;
+    assert!(w.mesh.node(who)?.is_frozen(&w.mesh.node(who)?.key())?);
+    Ok(())
+}
+
+/// The chain of the proposer forked, so it writes no entry for what the
+/// voters decided. A walk brings what an entry carries, and no more. Once a voter without a fork carries the version, a walk brings it.
+#[test]
+fn a_version_that_no_entry_carries_comes_once_a_voter_carries_it() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    want_all(&mut w, c)?;
+    let project = w.project;
+    forks(&mut w, a, b)?;
+    let step = asks(&mut w, a, "a")?;
+    let step = hears(&mut w, a, b, &step)?;
+    let step = hears(&mut w, b, a, &step)?;
+    let step = hears(&mut w, a, b, &step)?;
+    let decided = hears(&mut w, b, a, &step)?;
+    let Some(Learned::Decided { finished, entry }) = decided.outcome else {
+        return Err("the votes decide it".into());
+    };
+    assert!(entry.is_none(), "a node with a fork writes nothing");
+    assert!(w.mesh.node_mut(a)?.carry(project, &finished).is_err());
+    w.mesh.walk(a, c, project)?;
+    assert_eq!(newest(&w, c)?, None);
+
+    let _carried = w.mesh.node_mut(b)?.carry(project, &finished)?;
+    w.mesh.walk(b, c, project)?;
+    assert_eq!(newest(&w, c)?, Some(motion("a")?));
+    Ok(())
+}

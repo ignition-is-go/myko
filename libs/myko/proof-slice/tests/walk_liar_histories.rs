@@ -164,7 +164,7 @@ impl Tally {
         let count = match end {
             End::Through => &mut self.through,
             End::BrokenOff => &mut self.broken_off,
-            End::Full => &mut self.full,
+            End::RoomTooSmall { .. } => &mut self.full,
             End::Refused => &mut self.refused,
             End::Fault(Fault::NothingBelieved) => &mut self.nothing_believed,
             End::Fault(Fault::NoAnswer) => &mut self.no_answer,

@@ -1058,6 +1058,38 @@ fn a_wider_part_fetches_what_is_missing_and_no_more() -> Outcome {
     Ok(())
 }
 
+/// What a reply has no room for is named again in the next ask. So an ask names
+/// about twice as much as the last reply got through, and not all there is.
+#[test]
+fn an_ask_names_about_as_much_as_a_reply_has_room_for() -> Outcome {
+    let (mut w, [a, _, phone]) = World::trio()?;
+    for number in 0..200_u8 {
+        w.mesh.write(a, w.project, "a", "title", &[number])?;
+        w.mesh.write(a, w.project, "b", "title", &[number])?;
+    }
+    want(&mut w, phone, &[one("a")])?;
+    walk(&mut w, a, phone)?;
+    want(&mut w, phone, &[notes()])?;
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(phone)?.walk(w.project, source)?;
+    let (mut asks, mut named) = (0_usize, 0_usize);
+    let mut count = |ask: &mut Ask| {
+        if let Ask::Named { runs, .. } = ask {
+            asks += 1;
+            named += runs.iter().map(|(_, runs)| runs.len()).sum::<usize>();
+        }
+    };
+    while w
+        .mesh
+        .step(&mut walk, a, phone, 4_000, &mut count)?
+        .is_some()
+    {}
+    assert!(gaps(&w, phone, &notes())?.is_empty());
+    assert!(asks > 20, "{asks} asks");
+    assert!(named < 1_000, "{asks} asks named {named} runs");
+    Ok(())
+}
+
 #[test]
 fn an_entity_that_moves_in_brings_its_history_and_is_followed_out() -> Outcome {
     let (mut w, [a, _, phone]) = World::trio()?;
@@ -1752,6 +1784,34 @@ fn a_receipt_that_comes_for_a_header_is_followed_up() -> Outcome {
     Ok(())
 }
 
+/// A receipt that comes in a reply names more of a chain than the ask did.
+/// What the reply says of the chain is still taken for what was asked.
+#[test]
+fn a_receipt_does_not_undo_what_its_own_reply_says() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    want(&mut w, b, &[one("a")])?;
+    let writer = w.mesh.start("writer")?;
+    w.join(writer)?;
+    let grant = w.mesh.grant(a, w.project, writer, "z")?;
+    walk(&mut w, a, b)?;
+    let mut receipts = Vec::new();
+    for value in [b"one", b"two"] {
+        let draft = relaxed("z", "title", value)?;
+        let elsewhere = w.mesh.write_under(writer, &grant, w.project, &draft)?;
+        w.mesh.deliver(a, &elsewhere)?;
+        receipts.push(w.mesh.receipt(a, w.project)?);
+    }
+    let [first, second] = &receipts[..] else {
+        return Err("two receipts".into());
+    };
+    w.mesh.deliver(b, first)?;
+    w.mesh.deliver_header(b, second)?;
+    walk(&mut w, a, b)?;
+    assert_eq!(whole(&w, b, second)?, Some(true));
+    assert_eq!(gaps(&w, b, &one("a"))?, []);
+    Ok(())
+}
+
 /// Whoever knows the id of an entry of another root learns nothing by it.
 #[test]
 fn an_entry_of_another_root_is_answered_as_one_that_is_not_held() -> Outcome {
@@ -2071,7 +2131,8 @@ fn a_source_that_hands_on_strangers_without_end_is_left() -> Outcome {
         };
         node.take_reply(&mut walk, &reply.encode())?;
     }
-    assert_eq!(walk.end(), Some(End::Fault(Fault::NothingBelieved)));
+    // An honest source can hold as many. So this is the room of the asker.
+    assert!(matches!(walk.end(), Some(End::RoomTooSmall { .. })));
     assert!(asks < 10, "{asks} replies were taken");
     Ok(())
 }
@@ -2713,7 +2774,12 @@ fn a_header_is_not_placed_by_the_word_of_a_source_that_is_not_believed() -> Outc
             node.take_reply(&mut walk, &answer)?;
         }
         assert!(said > 0);
-        assert_eq!(walk.end() == Some(End::Full), is_full, "{:?}", walk.end());
+        assert_eq!(
+            matches!(walk.end(), Some(End::RoomTooSmall { .. })),
+            is_full,
+            "{:?}",
+            walk.end()
+        );
     }
     assert_eq!(noted(&w)?, 0);
     assert_eq!(gaps(&w, asker, &part)?, before);

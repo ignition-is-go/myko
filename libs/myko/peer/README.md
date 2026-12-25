@@ -141,7 +141,7 @@ The hub leaves the messages of a walk to the node. It knows whether a reply chan
 
 | End | What follows |
 | --- | --- |
-| `Through`, `Full` | The next walk waits for news, a change here or the refresh. When an earlier walk began the last pass, one more follows at once, since this one speaks of what the peer held then |
+| `Through`, `RoomTooSmall` | The next walk waits for news, a change here or the refresh. When an earlier walk began the last pass, one more follows at once, since this one speaks of what the peer held then |
 | `BrokenOff` | One more follows at once if this one brought something. Otherwise as above |
 | `Refused` | As above |
 | `Fault` | The peer is not asked about the root again on this connection. Its other roots go on, it is answered as before, and other peers are asked. `Event::AtFault` says so, and `Peer::faults` names the root and the fault until a later walk of it from this peer comes to its end |
