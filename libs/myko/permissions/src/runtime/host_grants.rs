@@ -125,7 +125,9 @@ impl Permissions {
     /// grant was changed or revoked in the meantime sets it again. The edit
     /// passes the same validation, unknown-scope and lockout checks as a
     /// caller's, and is recorded as
-    /// `Operator { identity: "host: <reason>" }`.
+    /// `Operator { identity: "host: <reason>" }`. The call returns once the
+    /// change is stored, or inside a command at once, which is then answered
+    /// after that.
     ///
     /// A [`HostGrantSubject::User`] with no principal record is recorded in the
     /// same edit, and so is the `@everyone` role for [`HostGrantSubject::Everyone`].
@@ -136,6 +138,16 @@ impl Permissions {
     /// administrator, or storage failure. A conflicting writer causes a retry,
     /// never an error.
     pub fn set_grant_as_host(
+        &self,
+        resource: &PermissionResource,
+        subject: &HostGrantSubject,
+        allow: &[String],
+        reason: &str,
+    ) -> PermissionResult<PermissionChangeResult> {
+        crate::storage::once_stored(|| self.set_host_grant(resource, subject, allow, reason))
+    }
+
+    fn set_host_grant(
         &self,
         resource: &PermissionResource,
         subject: &HostGrantSubject,

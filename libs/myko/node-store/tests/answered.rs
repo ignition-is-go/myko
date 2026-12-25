@@ -10,7 +10,7 @@
 mod common;
 
 use std::{
-    net::{SocketAddr, TcpListener},
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -76,7 +76,9 @@ fn an_operation_is_answered_after_its_commit_and_one_commit_answers_all_that_wai
     let (store, control, path) = busy("answered-together", StoreOptions::default());
     let _release = Release(Arc::clone(&control));
     let commits = store.status().commits;
-    let answers: Vec<_> = (0..64)
+    // A debug build takes milliseconds for an entry, and commits by time.
+    let count = if cfg!(debug_assertions) { 2 } else { 64 };
+    let answers: Vec<_> = (0..count)
         .map(|number| {
             let rows = vec![note(&format!("a{number}")), note(&format!("b{number}"))];
             operate(&store, rows)
@@ -177,13 +179,16 @@ fn a_store_that_closes_answers_everybody_who_waits() {
     let answer = operate(&store, vec![note("n1")]);
     let persister = store.persister();
     let (go, goes) = flume::bounded::<()>(1);
+    let (began, begins) = flume::bounded::<()>(1);
     let runs = spawn(move || {
         let ((), unstored) = Operation::run(|| {
             persister.persist(note("n2")).unwrap();
+            began.send(()).unwrap();
             goes.recv().unwrap();
         });
         unstored.wait()
     });
+    begins.recv().unwrap();
     let refused = {
         let store = Arc::clone(&store);
         spawn(move || store.close())
@@ -334,9 +339,13 @@ struct Caller(MykoClient);
 
 impl Caller {
     fn connect(address: SocketAddr) -> Self {
+        let deadline = Instant::now() + LIMIT;
+        while TcpStream::connect(address).is_err() {
+            assert!(Instant::now() < deadline, "the server did not listen");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let client = MykoClient::new_with_auto_reconnect(false);
         client.set_address(Some(format!("ws://{address}/myko")));
-        let deadline = Instant::now() + LIMIT;
         while !matches!(
             client.connection_status_sync(),
             ConnectionStatus::Connected(_)

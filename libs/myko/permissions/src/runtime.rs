@@ -141,6 +141,10 @@ impl Permissions {
     /// # Errors
     /// Rejects invalid source grants, a missing administrator, or persistence failures.
     pub fn import_from(&self, source: &dyn PermissionStorage) -> PermissionResult<bool> {
+        crate::storage::once_stored(|| self.import(source))
+    }
+
+    fn import(&self, source: &dyn PermissionStorage) -> PermissionResult<bool> {
         let _gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
         if self.0.storage.load_shared()?.is_some() {
             return Ok(false);

@@ -132,7 +132,7 @@ pub fn commit_operator(
         },
         document,
     };
-    storage.compare_and_swap(expected, &snapshot)?;
+    crate::storage::once_stored(|| storage.compare_and_swap(expected, &snapshot))?;
     Ok(PermissionChangeResult {
         revision: snapshot.authority.revision,
         change_id: snapshot.authority.change_id,

@@ -3,7 +3,7 @@
 #![allow(clippy::panic_in_result_fn, clippy::indexing_slicing)]
 
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError, mpsc},
     time::{Duration, SystemTime},
 };
 
@@ -11,7 +11,11 @@ use myko::{
     command::{CommandContext, CommandHandler},
     core::capability::EventPublishing,
     request::RequestContext,
-    server::MykoServerContext,
+    server::{
+        MykoServerContext, NotStored, Operation, OperationId, PersistError, Persister,
+        StoresOperations, WhenStored,
+    },
+    wire::MEvent,
 };
 use myko_auth::{
     AuthSession, AuthenticatedIdentity, Principal, PrincipalKind, RoleKey, ScopedAuthorizer,
@@ -780,5 +784,75 @@ fn reading_one_row_sorts_and_filters_what_the_store_holds() -> TestResult {
         .collect();
 
     assert_eq!(ids, ["aa", "zz"]);
+    Ok(())
+}
+
+/// A store that says what became of an operation when the test tells it to.
+struct Slow(Arc<Told>);
+
+#[derive(Default)]
+struct Told(Mutex<Option<Vec<WhenStored>>>);
+
+impl Told {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Option<Vec<WhenStored>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl StoresOperations for Told {
+    fn ended(&self, _id: OperationId, then: WhenStored) {
+        let mut waiting = self.waiting();
+        if let Some(waiting) = waiting.as_mut() {
+            waiting.push(then);
+            return;
+        }
+        drop(waiting);
+        then(Ok(()));
+    }
+}
+
+impl Persister for Slow {
+    fn persist(&self, _event: MEvent) -> Result<(), PersistError> {
+        if let Some(operation) = Operation::current() {
+            operation.join(&(Arc::clone(&self.0) as Arc<dyn StoresOperations>));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_host_grant_returns_once_it_is_stored_and_fails_when_it_is_not() -> TestResult {
+    let told = Arc::new(Told::default());
+    let server = MykoServer::builder()
+        .with_default_persister(Arc::new(Slow(Arc::clone(&told))))
+        .build();
+    let permissions = Arc::new(Permissions::from_entities(CredentialScopeMode::LocalGrants));
+    permissions.attach(Arc::new(server.ctx()))?;
+    assert!(permissions.import_from(&bootstrapped_seed()?)?);
+    *told.waiting() = Some(Vec::new());
+    let answers = [
+        Ok(()),
+        Err(NotStored::Unknown("the disk said nothing".into())),
+    ];
+    for (row_id, stored) in ["n1", "n2"].into_iter().zip(answers) {
+        let (done, result) = mpsc::channel();
+        let grants = Arc::clone(&permissions);
+        let granting = std::thread::spawn(move || {
+            let made =
+                grants.set_grant_as_host(&row(row_id), &user("maker"), &read_write(), REASON);
+            drop(done.send(made));
+        });
+        assert!(
+            result.recv_timeout(Duration::from_millis(200)).is_err(),
+            "it returned before the grant was stored"
+        );
+        let waiting = told.waiting().as_mut().map(std::mem::take);
+        for then in waiting.into_iter().flatten() {
+            then(stored.clone());
+        }
+        let made = result.recv_timeout(Duration::from_secs(20))?;
+        assert_eq!(made.is_ok(), stored.is_ok(), "{made:?}");
+        assert!(granting.join().is_ok());
+    }
     Ok(())
 }
