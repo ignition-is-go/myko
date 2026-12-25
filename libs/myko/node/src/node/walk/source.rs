@@ -326,7 +326,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     fn reply_to(&self, asker: &PublicKey, ask: &Ask, space: usize) -> Result<Reply, JournalError> {
         let root = *ask.root();
-        if !self.serves(&root) {
+        if !self.serves(&root)? {
             return Ok(Reply::Nothing);
         }
         let theirs = self.may_be_read(&root, asker);

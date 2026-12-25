@@ -196,7 +196,7 @@ fn open_finds_its_provisional_entries_without_a_walk_from_a_claimed_number() -> 
 
         // Before the expiry the node finds the provisional entry again.
         let (opened, reads) = open_counted(&w, node, 500)?;
-        assert!(opened.is_provisional(&write.header().id()));
+        assert!(opened.is_provisional(&write.header().id())?);
         counts.push(reads.get());
         // After it, the node holds the entry as it opens.
         let (opened, reads) = open_counted(&w, node, 2_000)?;
@@ -288,9 +288,9 @@ fn a_removal_moves_the_writes_past_it_without_a_walk_from_a_claimed_number() -> 
 /// The journal reads and the judgments one accepted arrival costs `node`.
 fn cost_of(node: &mut CountingNode, reads: &Rc<Cell<u64>>, entry: &Entry) -> Outcome<(u64, u64)> {
     reads.set(0);
-    let before = node.judgments();
+    let before = node.judgments()?;
     assert_eq!(hand(node, entry)?, Verdict::Accepted);
-    Ok((reads.get(), node.judgments().saturating_sub(before)))
+    Ok((reads.get(), node.judgments()?.saturating_sub(before)))
 }
 
 /// How the grants a node holds are spread when a principal's write arrives.
@@ -475,13 +475,13 @@ fn an_outsiders_entry_costs_one_try_whatever_a_node_holds() -> Outcome {
             .chain(twins.iter().map(|entry| (entry, true)))
             .skip(1)
         {
-            let before = w.mesh.node(node)?.judgments();
+            let before = w.mesh.node(node)?.judgments()?;
             if whole {
                 w.mesh.deliver(node, entry)?;
             } else {
                 w.mesh.deliver_header(node, entry)?;
             }
-            let after = w.mesh.node(node)?.judgments();
+            let after = w.mesh.node(node)?.judgments()?;
             // The first of the twins forks the chain it was sent before, and
             // looks once at each entry past the fork.
             if Some(entry) != twins.first() {
@@ -521,9 +521,9 @@ fn a_second_receipt_over_settled_writes_judges_none_of_them() -> Outcome {
         let mut each = Vec::new();
         for _ in 0..2 {
             let receipt = w.mesh.receipt(signer, w.project)?;
-            let before = w.mesh.node(node)?.judgments();
+            let before = w.mesh.node(node)?.judgments()?;
             assert_eq!(w.mesh.deliver(node, &receipt)?, Verdict::Accepted);
-            each.push(w.mesh.node(node)?.judgments().saturating_sub(before));
+            each.push(w.mesh.node(node)?.judgments()?.saturating_sub(before));
         }
         costs.push(each);
     }

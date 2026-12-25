@@ -199,7 +199,7 @@ impl<'a> Bench<'a> {
                 }
                 for record in found {
                     let id = record.header().id();
-                    entries.push((id, record.shelf, node.standing_of(&id)));
+                    entries.push((id, record.shelf, node.standing_of(&id)?));
                 }
                 at = number.next();
             }
@@ -221,12 +221,19 @@ impl<'a> Bench<'a> {
         let subject = myko_entry::Subject::Entity("note".into());
         let asked = self.commits.get();
         assert!(node.failure().is_some());
-        assert_eq!(node.standing_of(&id), None);
+        assert!(node.standing_of(&id).is_err());
+        assert!(node.is_provisional(&id).is_err());
+        assert!(node.is_frozen(&node.key()).is_err());
+        assert!(node.judgments().is_err());
+        assert!(node.unread(&root).is_err());
+        assert!(node.unknown_fields(root, &note(), &subject).is_err());
+        assert!(node.unpublished(root).is_err());
+        assert!(node.forgotten().is_err());
         let shown = node.shown(root, &note(), &subject, "title");
         assert_eq!(shown.value, Shown::Stopped);
         assert_eq!(shown.gaps, [Gap::Stopped]);
         assert_eq!(node.level(&root, &note().package), LevelReading::Stopped);
-        assert!(!node.serves(&root));
+        assert!(node.serves(&root).is_err());
         assert!(node.fields(root, &note(), &subject).is_err());
         assert!(node.subjects(root).is_err());
         assert!(node.first_withheld(&known.header().chain()).is_err());
@@ -481,4 +488,55 @@ fn an_own_write_that_is_not_stored_is_no_head_to_sign_after() -> Outcome {
     let disk = s.w.mesh.snapshot(s.reader)?;
     bench.each_fault(&disk, &Step::Write, &s.grant)?;
     bench.each_fault(&disk, &Step::Receipt, &s.grant)
+}
+
+/// The source of one file, and of every one under a folder.
+fn sources(path: &std::path::Path, all: &mut Vec<String>) -> Outcome {
+    if !path.is_dir() {
+        all.push(std::fs::read_to_string(path)?);
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(path)? {
+        sources(&entry?.path(), all)?;
+    }
+    Ok(())
+}
+
+/// After a failed commit no read of a node may answer from memory. A new one
+/// cannot forget that when its answer has a place for the error. These have
+/// none, and none of them speaks of what the journal holds.
+#[test]
+fn every_read_of_a_node_can_answer_with_an_error() -> Outcome {
+    const FIXED: [&str; 6] = ["failure", "close", "id", "key", "starts", "journal"];
+    // `Gap::Stopped`, `Shown::Stopped` and `LevelReading::Stopped`.
+    const OWN_ERROR: [&str; 2] = ["Answer<", "LevelReading"];
+    let node = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../node/src/node");
+    let mut all = Vec::new();
+    sources(&node.with_extension("rs"), &mut all)?;
+    sources(&node, &mut all)?;
+    let mut reads = 0_u32;
+    for source in &all {
+        for block in source.split("\nimpl").skip(1) {
+            let block = block.split("\n}\n").next().unwrap_or_default();
+            let (of, methods) = block.split_once('{').ok_or("an impl without a body")?;
+            if !of.contains("Node<J, S>") {
+                continue;
+            }
+            for method in methods.split("\n    pub ").skip(1) {
+                let (head, _) = method.split_once(" {\n").ok_or("a method without a body")?;
+                let head = head.trim_start_matches("const ");
+                let Some((name, rest)) = head.strip_prefix("fn ").and_then(|it| it.split_once('('))
+                else {
+                    continue;
+                };
+                let answer = rest.rsplit_once("-> ").map_or("", |(_, answer)| answer);
+                let has_error = answer.starts_with("Result<")
+                    || OWN_ERROR.iter().any(|own| answer.starts_with(own));
+                assert!(has_error || FIXED.contains(&name), "{name} -> {answer}");
+                reads = reads.saturating_add(1);
+            }
+        }
+    }
+    assert!(reads > 40, "{reads} methods were found");
+    Ok(())
 }

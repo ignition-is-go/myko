@@ -319,9 +319,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Whether this node has seen `key`, which something permitted names,
     /// sign two entries with one number. It is a report. What a fork holds back is
     /// decided for each chain, from the forked number up.
-    #[must_use]
-    pub fn is_frozen(&self, key: &PublicKey) -> bool {
-        self.engine.is_frozen(key)
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn is_frozen(&self, key: &PublicKey) -> Result<bool, JournalError> {
+        self.running()?;
+        Ok(self.engine.is_frozen(key))
     }
 
     /// Whether this node accepts `entry` for now: by its own clock alone,
@@ -332,19 +336,25 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// An entry that is not provisional can still name in
     /// [`Standing::lacks`] what could show that it was withdrawn.
     /// [`Standing::is_settled`] asks for neither.
-    #[must_use]
-    pub fn is_provisional(&self, entry: &EntryId) -> bool {
-        self.engine
-            .standing(entry)
-            .is_some_and(|standing| standing.provisional)
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn is_provisional(&self, entry: &EntryId) -> Result<bool, JournalError> {
+        let standing = self.standing_of(entry)?;
+        Ok(standing.is_some_and(|standing| standing.provisional))
     }
 
     /// How this node's checks answer for an entry it holds, as of the last
     /// time the node read its clock. It says why a quarantined or a held
     /// entry is where it is.
-    #[must_use]
-    pub fn standing_of(&self, entry: &EntryId) -> Option<Standing> {
-        self.engine.standing(entry)
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn standing_of(&self, entry: &EntryId) -> Result<Option<Standing>, JournalError> {
+        self.running()?;
+        Ok(self.engine.standing(entry))
     }
 
     /// The verdict of [`Node::standing_of`].
@@ -353,15 +363,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// Returns the journal's error once it has failed.
     pub fn verdict_of(&self, entry: &EntryId) -> Result<Option<Verdict>, JournalError> {
-        self.running()?;
-        Ok(self.standing_of(entry).map(|standing| standing.verdict))
+        let standing = self.standing_of(entry)?;
+        Ok(standing.map(|standing| standing.verdict))
     }
 
     /// How many times this node tried an entry or judged one, since it
     /// opened. The cost of an arrival is counted by it.
-    #[must_use]
-    pub const fn judgments(&self) -> u64 {
-        self.engine.judgments()
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn judgments(&self) -> Result<u64, JournalError> {
+        self.running()?;
+        Ok(self.engine.judgments())
     }
 
     /// Compares what the node answers, and what its journal stores, with
@@ -753,30 +767,44 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// The control types that a decision under `root` used and this build
     /// does not read. A node must judge by every control type, so while there
     /// is one it serves nothing of the root.
-    #[must_use]
-    pub fn unread(&self, root: &Root) -> Vec<&str> {
-        self.levels.unread(root, &self.build)
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn unread(&self, root: &Root) -> Result<Vec<&str>, JournalError> {
+        self.running()?;
+        Ok(self.levels.unread(root, &self.build))
     }
 
     /// Whether this node may serve what it holds of `root`. A node that holds
     /// a package because the level is above what it reads still serves.
-    #[must_use]
-    pub fn serves(&self, root: &Root) -> bool {
-        self.engine.holds_founding(root) && self.unread(root).is_empty()
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn serves(&self, root: &Root) -> Result<bool, JournalError> {
+        Ok(self.unread(root)?.is_empty() && self.engine.holds_founding(root))
     }
 
     /// The fields this node holds of a subject that its build does not know.
     /// It keeps them and passes them on. Empty when the build states no
     /// fields for the type.
-    #[must_use]
-    pub fn unknown_fields(&self, root: Root, ty: &TypeName, subject: &Subject) -> Vec<&str> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn unknown_fields(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+    ) -> Result<Vec<&str>, JournalError> {
+        self.running()?;
         let Some(known) = self.build.fields_of(ty) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        self.state
-            .fields_of(root, ty, subject)
-            .filter(|field| !known.contains(*field))
-            .collect()
+        let fields = self.state.fields_of(root, ty, subject);
+        Ok(fields.filter(|field| !known.contains(*field)).collect())
     }
 
     /// Says under `root` which majors this build reads, when that is not
@@ -1070,17 +1098,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The migrations under `root` that wrote values and whose level is not
     /// published, as the package and the major each goes to.
-    #[must_use]
-    pub fn unpublished(&self, root: Root) -> Vec<(Arc<str>, u32)> {
-        self.state
-            .migrations(root)
-            .into_iter()
-            .filter(|(package, major)| {
-                self.levels
-                    .of(&root, package)
-                    .is_some_and(|at| *major > at.level)
-            })
-            .collect()
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn unpublished(&self, root: Root) -> Result<Vec<(Arc<str>, u32)>, JournalError> {
+        self.running()?;
+        let mut written = self.state.migrations(root);
+        written.retain(|(package, major)| {
+            self.levels
+                .of(&root, package)
+                .is_some_and(|at| *major > at.level)
+        });
+        Ok(written.into_iter().collect())
     }
 
     /// The one change that raises each of these packages, and the version of
@@ -1299,7 +1329,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.look_for_forgotten(&opening.1, &id);
         self.end_overtaken()?;
         let verdict = self
-            .standing_of(&id)
+            .engine
+            .standing(&id)
             .map_or(Verdict::Duplicate, |standing| standing.verdict);
         if matches!(verdict, Verdict::Refused(_)) {
             self.refused.insert(id);

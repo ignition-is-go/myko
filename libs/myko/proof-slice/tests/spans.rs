@@ -144,7 +144,7 @@ impl Timed {
             .w
             .mesh
             .node(self.receiver)?
-            .standing_of(&self.write.header().id())
+            .standing_of(&self.write.header().id())?
             .map(|standing| (standing.verdict, standing.provisional)))
     }
 
@@ -351,6 +351,6 @@ fn a_statement_without_a_start_or_an_end_is_never_a_matter_of_time() -> Outcome 
     for entry in [&grant, &write] {
         assert_eq!(w.mesh.deliver(receiver, entry)?, Verdict::Accepted);
     }
-    assert!(!w.mesh.node(receiver)?.is_provisional(&write.header().id()));
+    assert!(!w.mesh.node(receiver)?.is_provisional(&write.header().id())?);
     Ok(())
 }

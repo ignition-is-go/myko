@@ -1945,7 +1945,7 @@ impl<J: Disk> History<J> {
         let mut everyone: Vec<Who> = live.iter().map(|at| self.voters[*at]).collect();
         everyone.push(joiner);
         for who in everyone {
-            if let Some(mark) = self.mesh.node(who)?.forgotten() {
+            if let Some(mark) = self.mesh.node(who)?.forgotten()? {
                 return Err(format!("it was never put back, and was shown {mark:?}").into());
             }
             for record in 0..RECORDS {

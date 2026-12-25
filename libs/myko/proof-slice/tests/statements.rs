@@ -987,13 +987,13 @@ fn an_entry_stands_for_now_until_the_entry_a_removal_names_arrives() -> Outcome 
     // it. An entry at or below the named number stands for now.
     for early in [first, second] {
         assert_eq!(w.mesh.deliver(peer, early)?, Verdict::Accepted);
-        assert!(w.mesh.node(peer)?.is_provisional(&early.header().id()));
+        assert!(w.mesh.node(peer)?.is_provisional(&early.header().id())?);
         assert!(w.mesh.visible(peer, w.project, early)?);
     }
     assert_eq!(w.mesh.deliver(peer, third)?, Verdict::Accepted);
     for stands in [first, second, third] {
         assert_eq!(w.mesh.shelf(peer, stands)?, Some(Shelf::Accepted));
-        assert!(!w.mesh.node(peer)?.is_provisional(&stands.header().id()));
+        assert!(!w.mesh.node(peer)?.is_provisional(&stands.header().id())?);
     }
     assert_eq!(
         w.mesh.deliver(peer, fourth)?,
@@ -1035,14 +1035,14 @@ fn an_entry_is_provisional_until_a_trusted_receipt_covers_it() -> Outcome {
         for entry in [&statement, &write] {
             assert_eq!(w.mesh.deliver(node, entry)?, Verdict::Accepted);
         }
-        assert!(w.mesh.node(node)?.is_provisional(&id));
+        assert!(w.mesh.node(node)?.is_provisional(&id)?);
     }
     // The signer's own receipt makes the entry final on the signer, and
     // the same receipt makes it final on a node that receives it.
     let receipt = w.mesh.receipt(signer, w.project)?;
-    assert!(!w.mesh.node(signer)?.is_provisional(&id));
+    assert!(!w.mesh.node(signer)?.is_provisional(&id)?);
     assert_eq!(w.mesh.deliver(peer, &receipt)?, Verdict::Accepted);
-    assert!(!w.mesh.node(peer)?.is_provisional(&id));
+    assert!(!w.mesh.node(peer)?.is_provisional(&id)?);
 
     w.mesh.advance(1_000_000);
     for node in [signer, peer] {
@@ -1067,7 +1067,7 @@ fn a_provisional_entry_is_held_when_its_statement_expires_first() -> Outcome {
     w.mesh.advance(600);
     w.mesh.node_mut(peer)?.expire()?;
     assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Accepted));
-    assert!(w.mesh.node(peer)?.is_provisional(&write.header().id()));
+    assert!(w.mesh.node(peer)?.is_provisional(&write.header().id())?);
     let on_time = w.mesh.start("on time")?;
     w.join(on_time)?;
     for entry in [&statement, &write] {
@@ -1076,7 +1076,7 @@ fn a_provisional_entry_is_held_when_its_statement_expires_first() -> Outcome {
     w.mesh.advance(1);
     w.mesh.node_mut(peer)?.expire()?;
     assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Held));
-    assert!(!w.mesh.node(peer)?.is_provisional(&write.header().id()));
+    assert!(!w.mesh.node(peer)?.is_provisional(&write.header().id())?);
     assert_eq!(
         w.mesh.node(peer)?.verdict_of(&write.header().id())?,
         Some(expired(&statement))
@@ -1085,7 +1085,7 @@ fn a_provisional_entry_is_held_when_its_statement_expires_first() -> Outcome {
     // The receipt from before the expiry arrives late, and the entry stands.
     assert_eq!(w.mesh.deliver(peer, &receipt)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Accepted));
-    assert!(!w.mesh.node(peer)?.is_provisional(&write.header().id()));
+    assert!(!w.mesh.node(peer)?.is_provisional(&write.header().id())?);
     Ok(())
 }
 
@@ -1115,7 +1115,7 @@ fn a_receipt_decides_expiry_by_its_own_time_whatever_the_clock_says() -> Outcome
     let after = receipt_at(&w, signer, &[&write], 1_001)?;
     assert_eq!(w.mesh.deliver(peer, &after)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Held));
-    assert!(!w.mesh.node(peer)?.is_provisional(&write.header().id()));
+    assert!(!w.mesh.node(peer)?.is_provisional(&write.header().id())?);
 
     // A second signer's receipt, signed at the last moment of the statement,
     // covers it as well. One receipt from before the expiry is enough.
@@ -1131,7 +1131,7 @@ fn a_receipt_decides_expiry_by_its_own_time_whatever_the_clock_says() -> Outcome
         w.mesh.deliver(reader, entry)?;
     }
     assert_eq!(w.mesh.deliver(reader, &write)?, Verdict::Accepted);
-    assert!(!w.mesh.node(reader)?.is_provisional(&write.header().id()));
+    assert!(!w.mesh.node(reader)?.is_provisional(&write.header().id())?);
     Ok(())
 }
 
@@ -1168,8 +1168,8 @@ fn a_provisional_entry_is_found_again_after_a_restart() -> Outcome {
     }
     // The signer's receipt covers the entry, so it is final there. On the
     // peer no receipt does, and the restart does not make it final.
-    assert!(!w.mesh.node(signer)?.is_provisional(&write.header().id()));
-    assert!(w.mesh.node(peer)?.is_provisional(&write.header().id()));
+    assert!(!w.mesh.node(signer)?.is_provisional(&write.header().id())?);
+    assert!(w.mesh.node(peer)?.is_provisional(&write.header().id())?);
     w.mesh.advance(601);
     for node in [signer, peer] {
         w.mesh.node_mut(node)?.expire()?;
@@ -1189,7 +1189,7 @@ fn a_node_writes_nothing_under_a_statement_that_expired_by_its_clock() -> Outcom
         .mesh
         .node_mut(guest)?
         .write_under(w.project, id, draft.clone())?;
-    assert!(w.mesh.node(guest)?.is_provisional(&in_time.header().id()));
+    assert!(w.mesh.node(guest)?.is_provisional(&in_time.header().id())?);
     assert_eq!(w.mesh.deliver(peer, &statement)?, Verdict::Accepted);
     assert_eq!(w.mesh.deliver(peer, &in_time)?, Verdict::Accepted);
 
@@ -1215,7 +1215,7 @@ fn a_node_that_starts_after_the_expiry_holds_what_no_receipt_covers() -> Outcome
     w.mesh.advance(601);
     w.mesh.restart(peer)?;
     assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Held));
-    assert!(!w.mesh.node(peer)?.is_provisional(&write.header().id()));
+    assert!(!w.mesh.node(peer)?.is_provisional(&write.header().id())?);
     Ok(())
 }
 
@@ -1307,7 +1307,7 @@ fn a_receipt_does_not_carry_a_write_past_a_removal() -> Outcome {
     for entry in [&statement, &write, &second, &receipt] {
         assert_eq!(w.mesh.deliver(peer, entry)?, Verdict::Accepted);
     }
-    assert!(!w.mesh.node(peer)?.is_provisional(&second.header().id()));
+    assert!(!w.mesh.node(peer)?.is_provisional(&second.header().id())?);
     assert_eq!(w.mesh.deliver(peer, &removal)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Accepted));
     assert_eq!(

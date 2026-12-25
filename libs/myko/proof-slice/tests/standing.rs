@@ -57,7 +57,7 @@ fn note_of(value: &[u8]) -> Outcome<myko_node::Draft> {
 fn stands(w: &World, at: Who, entry: &Entry) -> Outcome<Option<(Verdict, bool)>> {
     Ok(w.mesh
         .node(at)?
-        .standing_of(&entry.header().id())
+        .standing_of(&entry.header().id())?
         .map(|standing| (standing.verdict, standing.provisional)))
 }
 
@@ -1211,7 +1211,7 @@ fn an_entry_after_a_refused_one_stands_the_same_beside_its_header() -> Outcome {
     for node in [one, other] {
         w.mesh.restart(node)?;
         let refused = refused.header().id();
-        let standing = w.mesh.node(node)?.standing_of(&refused).ok_or("kept")?;
+        let standing = w.mesh.node(node)?.standing_of(&refused)?.ok_or("kept")?;
         assert!(standing.in_chain && !standing.is_permitted());
         let kept = w
             .mesh

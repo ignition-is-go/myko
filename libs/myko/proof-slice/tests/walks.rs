@@ -1862,7 +1862,7 @@ fn a_node_that_stops_copying_keeps_what_it_has_and_takes_no_more() -> Outcome {
             Verdict::NotCopied(root)
         );
         assert_eq!(whole(&w, who, &second)?, None);
-        assert!(w.mesh.node(who)?.serves(&root));
+        assert!(w.mesh.node(who)?.serves(&root)?);
         assert_eq!(gaps(&w, who, &one("a"))?, [Gap::NeverWalked]);
     }
     want(&mut w, who, &[one("a")])?;

@@ -421,10 +421,10 @@ fn a_majority_of_the_voters_covers_a_fork_whatever_the_other_members_sign() -> O
     assert_eq!(world.mesh.shelf(reader, &right)?, Some(Shelf::Held));
 
     let key = world.mesh.node(writer)?.key();
-    assert!(world.mesh.node(reader)?.is_frozen(&key));
+    assert!(world.mesh.node(reader)?.is_frozen(&key)?);
     world.mesh.restart(reader)?;
     assert!(
-        world.mesh.node(reader)?.is_frozen(&key),
+        world.mesh.node(reader)?.is_frozen(&key)?,
         "a restart forgot the fork"
     );
     Ok(())
@@ -614,7 +614,7 @@ fn content_of_an_unknown_kind_is_content_the_node_lacks() -> Outcome {
     let standing = w
         .mesh
         .node(reader)?
-        .standing_of(&write.header().id())
+        .standing_of(&write.header().id())?
         .ok_or("the write is kept")?;
     assert_eq!(standing.verdict, Verdict::Accepted);
     assert!(standing.provisional);

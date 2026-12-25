@@ -1273,6 +1273,8 @@ impl History {
             .iter()
             .filter(|id| {
                 node.standing_of(id)
+                    .ok()
+                    .flatten()
                     .is_some_and(|now| now.verdict == Verdict::Accepted)
             })
             .filter_map(|id| change_of(self.made.get(id)?))
@@ -1861,7 +1863,7 @@ impl History {
     fn compare_entry(&self, who: Who, whole: Who, id: &EntryId, tally: &mut Tally) -> Outcome {
         let project = self.w.project;
         let (node, reference) = (self.w.mesh.node(who)?, self.w.mesh.node(whole)?);
-        let (one, other) = (node.standing_of(id), reference.standing_of(id));
+        let (one, other) = (node.standing_of(id)?, reference.standing_of(id)?);
         let verdict = |standing: Option<myko_node::Standing>| standing.map(|now| now.verdict);
         if verdict(one.clone()) != verdict(other.clone()) {
             return Err(format!("{who:?} has {id} as {one:?} and not as {other:?}").into());

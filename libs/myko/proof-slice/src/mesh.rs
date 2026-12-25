@@ -437,7 +437,7 @@ impl<J: Disk> Mesh<J> {
         for record in &records {
             let entry = record.header().id();
             let expected = reference.get(&entry);
-            let answered = node.standing_of(&entry);
+            let answered = node.standing_of(&entry)?;
             let shelved = expected.is_some_and(|expected| expected.shelf() == record.shelf);
             if (expected != answered.as_ref() || !shelved)
                 && found.iter().all(|one| one.entry != entry)
@@ -729,7 +729,7 @@ impl<J: Disk> Mesh<J> {
         let (node, id) = (self.node(at)?, entry.header().id());
         let refused = |standing: Standing| matches!(&standing.verdict, Verdict::Refused(reason) if *reason != Refusal::NoAcceptance);
         let lies_on = node.journal().entry(&id)?.map(|record| record.shelf);
-        if lies_on != Some(Shelf::Accepted) && node.standing_of(&id).is_some_and(refused) {
+        if lies_on != Some(Shelf::Accepted) && node.standing_of(&id)?.is_some_and(refused) {
             return Ok(None);
         }
         Ok(lies_on)
@@ -755,7 +755,7 @@ impl<J: Disk> Mesh<J> {
 
     /// Whether `at` may serve what it holds of `root`.
     pub fn serving(&self, at: Who, root: Root) -> Outcome<bool> {
-        Ok(self.node(at)?.serves(&root))
+        Ok(self.node(at)?.serves(&root)?)
     }
 
     /// Has `proposer` ask for `draft` as `record` and carries every message
@@ -1035,7 +1035,7 @@ impl<J: Disk> Mesh<J> {
     pub fn resume_migration(&mut self, by: Who, root: Root) -> Outcome<Migration> {
         let node = self.node_mut(by)?;
         let (package, to) = node
-            .unpublished(root)
+            .unpublished(root)?
             .pop()
             .ok_or("no migration was begun")?;
         Ok(node.migrate(root, &package, to)?)

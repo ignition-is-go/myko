@@ -371,9 +371,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The first signature of its own that this node was shown since it was
     /// opened, and that its journal does not count.
-    #[must_use]
-    pub const fn forgotten(&self) -> Option<Mark> {
-        self.forgotten
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn forgotten(&self) -> Result<Option<Mark>, JournalError> {
+        self.running()?;
+        Ok(self.forgotten)
     }
 
     /// Looks for a signature of its own in a decision that an entry under
