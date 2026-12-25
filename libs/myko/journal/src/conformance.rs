@@ -119,7 +119,19 @@ fn expect_notes(journal: &impl Journal) -> Result<(), String> {
         journal.notes().map_err(|error| error.to_string())?
             == [note(b"a", b"one"), note(b"b", b"second")],
         "a note did not survive a reopen, or did not replace the one with its name",
-    )
+    )?;
+    for (name, value) in [
+        (&b"a"[..], Some(&b"one"[..])),
+        (b"b", Some(b"second")),
+        (b"c", None),
+    ] {
+        let found = journal.note(name).map_err(|error| error.to_string())?;
+        expect(
+            found.as_deref() == value,
+            "a note was not found alone under its name",
+        )?;
+    }
+    Ok(())
 }
 
 /// Checks that a journal keeps the contract of [`Journal`].

@@ -21,9 +21,10 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, ChainId, Declined, Delivery, Edit, EntryId, FieldEdit, FieldEdits, FoundPrincipal,
-    Keypair, Member, Message, Millis, Motion, NodeId, NodeList, Payload, RecordVersion, Roles,
-    Root, Round, Seen, Sequence, Signer as _, Signs, Starts, Subject, TypeName, WallTime,
+    Act, Admission, Authority, ChainId, DecisionId, Delivery, Edit, EntryId, FieldEdit, FieldEdits,
+    Finished, FoundPrincipal, Keypair, Member, Message, Motion, NodeId, NodeList, Payload,
+    RecordVersion, Roles, Root, Round, Seen, Sequence, Signer as _, Signs, Starts, Subject, Term,
+    TypeName, WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record, Shelf};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
@@ -278,19 +279,7 @@ fn a_node_signs_no_second_entry_for_the_number_of_a_failed_write() {
         };
         let mut first = node();
         let key = Keypair::from_seed(&[7; 32]).public();
-        let founding = FoundPrincipal {
-            nodes: NodeList::new(vec![Member {
-                node: NodeId::of_first_key(&key),
-                key,
-                roles: Roles {
-                    signs: Signs::Votes,
-                    hosts_proof_page: false,
-                },
-            }])
-            .unwrap_or_else(|error| panic!("{error}")),
-            recovery: Vec::new(),
-            undo_window: Millis(0),
-        };
+        let founding = founding(&[(7, first.admission())]);
         let (owner, _) = first
             .found_principal(founding)
             .unwrap_or_else(|error| panic!("{error}"));
@@ -360,6 +349,25 @@ fn node_on<J: Journal>(seed: u8, journal: J, count: &Rc<RefCell<u64>>) -> Node<J
     .unwrap_or_else(|error| panic!("{error}"))
 }
 
+/// A principal with these voters, by seed.
+fn founding(voters: &[(u8, Admission)]) -> FoundPrincipal {
+    let members = voters.iter().map(|(seed, admission)| {
+        let key = Keypair::from_seed(&[*seed; 32]).public();
+        Member {
+            node: NodeId::of_first_key(&key),
+            key,
+            roles: Roles {
+                signs: Signs::Votes,
+                hosts_proof_page: false,
+            },
+            admission: *admission,
+        }
+    });
+    FoundPrincipal {
+        nodes: NodeList::new(members.collect()).unwrap_or_else(|error| panic!("{error}")),
+    }
+}
+
 fn only(step: myko_node::Step) -> Option<Message> {
     step.send.into_iter().next().map(|(_, message)| message)
 }
@@ -376,22 +384,11 @@ fn two_voters(
 ) {
     let mut voter = node_on(7, opened(disk), count);
     let mut proposer = node_on(8, MemoryJournal::new(), count);
-    let members = [7, 8, 9].map(|seed| {
-        let key = Keypair::from_seed(&[seed; 32]).public();
-        Member {
-            node: NodeId::of_first_key(&key),
-            key,
-            roles: Roles {
-                signs: Signs::Votes,
-                hosts_proof_page: false,
-            },
-        }
-    });
-    let founding = FoundPrincipal {
-        nodes: NodeList::new(members.to_vec()).unwrap_or_else(|error| panic!("{error}")),
-        recovery: Vec::new(),
-        undo_window: Millis(0),
-    };
+    let founding = founding(&[
+        (7, voter.admission()),
+        (8, proposer.admission()),
+        (9, Admission([9; 16])),
+    ]);
     let (owner, first) = voter
         .found_principal(founding)
         .unwrap_or_else(|error| panic!("{error}"));
@@ -404,6 +401,13 @@ fn two_voters(
             .unwrap_or_else(|error| panic!("{error}"));
     }
     (voter, proposer, Root::Thing(thing))
+}
+
+fn prepared(asked: &Message) -> Term {
+    let Message::Prepare { term, .. } = asked else {
+        panic!("it asks for a promise first");
+    };
+    *term
 }
 
 /// A voter whose commit failed says nothing. Opened again it holds the whole
@@ -427,7 +431,7 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
                 .decide(root, motion.clone(), RecordVersion(1))
                 .unwrap_or_else(|error| panic!("{error}"));
             let mut asked = only(asks).unwrap_or_else(|| panic!("it asks"));
-            let round = asked.term().round;
+            let term = prepared(&asked);
             if is_vote {
                 let promised = voter
                     .answer(proposer_id, asked)
@@ -451,26 +455,30 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
             drop(voter);
 
             let mut voter = node_on(7, opened(&disk), &count);
-            let mut term = asked.term().clone();
-            term.round = Round {
-                number: u64::MAX,
-                ..round
+            let far = Message::Prepare {
+                term: Term {
+                    round: Round {
+                        number: u64::MAX,
+                        ..term.round
+                    },
+                    ..term
+                },
+                finished: DecisionId::founding(&term.owner),
             };
             let own = voter
-                .answer(proposer_id, Message::Prepare { term })
+                .answer(proposer_id, far)
                 .unwrap_or_else(|error| panic!("{error}"));
-            let Some(Message::Declined {
-                why: Declined::At(own),
-                ..
-            }) = only(own)
-            else {
+            let Some(Message::Outranked { own, .. }) = only(own) else {
                 panic!("it says its own round");
             };
             let is_stored = if is_vote {
-                assert_eq!(own, Some(round), "step {step}: it forgot its promise");
+                assert_eq!(own, Some(term.round), "step {step}: it forgot its promise");
                 voter.waiting().is_ok_and(|waiting| !waiting.is_empty())
             } else {
-                assert!(own.is_none_or(|own| own == round), "step {step}: {own:?}");
+                assert!(
+                    own.is_none_or(|own| own == term.round),
+                    "step {step}: {own:?}"
+                );
                 own.is_some()
             };
             let again = voter
@@ -481,7 +489,7 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
             match only(again) {
                 Some(Message::Voted { .. }) => assert!(is_vote),
                 Some(Message::Promised { .. }) => assert!(!is_vote && !is_stored),
-                Some(Message::Declined { .. }) => assert!(!is_vote && is_stored),
+                Some(Message::Outranked { .. }) => assert!(!is_vote && is_stored),
                 other => panic!("step {step}: {other:?}"),
             }
             if is_stored {
@@ -529,20 +537,7 @@ fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
         let count = Rc::new(RefCell::new(0));
         let mut voter = node_on(7, opened(&disk), &count);
         let mut twin = node_on(7, MemoryJournal::new(), &count);
-        let key = Keypair::from_seed(&[7; 32]).public();
-        let founding = FoundPrincipal {
-            nodes: NodeList::new(vec![Member {
-                node: NodeId::of_first_key(&key),
-                key,
-                roles: Roles {
-                    signs: Signs::Votes,
-                    hosts_proof_page: false,
-                },
-            }])
-            .unwrap_or_else(|error| panic!("{error}")),
-            recovery: Vec::new(),
-            undo_window: Millis(0),
-        };
+        let founding = founding(&[(7, voter.admission())]);
         let (owner, first) = voter
             .found_principal(founding)
             .unwrap_or_else(|error| panic!("{error}"));
@@ -572,10 +567,9 @@ fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
         let result = voter.decide(root, wish.clone(), RecordVersion(1));
         if disk.armed() {
             let decided = result.unwrap_or_else(|error| panic!("{error}"));
-            assert!(matches!(
-                decided.outcome,
-                Some(Outcome::Decided { entry: None, .. })
-            ));
+            assert!(
+                matches!(&decided.outcomes[..], [Outcome::Decided { entries, .. }] if entries.is_empty())
+            );
             break;
         }
         disk.arm(None);
@@ -584,23 +578,40 @@ fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
         drop(voter);
 
         let mut voter = node_on(7, opened(&disk), &count);
-        let kept = voter.newest(&job).unwrap_or_else(|error| panic!("{error}"));
+        let last = |voter: &mut Node<RedbJournal, Keypair>| {
+            let last = voter
+                .last_change(&job)
+                .unwrap_or_else(|error| panic!("{error}"));
+            let decision = voter
+                .finished(owner, &last.decision)
+                .unwrap_or_else(|error| panic!("{error}"));
+            (last.version, decision)
+        };
+        let (version, kept) = last(&mut voter);
         // It wants something else now, at the same version.
         let step = voter
             .decide(root, motion("y"), RecordVersion(1))
             .unwrap_or_else(|error| panic!("{error}"));
-        let newest = voter
-            .newest(&job)
-            .unwrap_or_else(|error| panic!("{error}"))
-            .unwrap_or_else(|| panic!("a version is finished"));
-        assert_eq!(newest.version(), RecordVersion(1));
-        if let Some(kept) = kept {
-            assert_eq!(kept.motion.hash(), wish.hash());
-            assert_eq!(newest, kept, "it decided one version twice");
-            assert!(!matches!(step.outcome, Some(Outcome::Decided { .. })));
+        let (newest, decision) = last(&mut voter);
+        let changes = |finished: &Finished| match &finished.decision.leaves()[0].act {
+            Act::Change(change) => change.motion.hash(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(newest, RecordVersion(1));
+        let decision = decision.unwrap_or_else(|| panic!("a decision is finished"));
+        if version == newest {
+            let kept = kept.unwrap_or_else(|| panic!("a decision is finished"));
+            assert_eq!(changes(&kept), wish.hash());
+            assert_eq!(decision, kept, "it decided one place twice");
+            assert!(
+                !step
+                    .outcomes
+                    .iter()
+                    .any(|outcome| matches!(outcome, Outcome::Decided { .. }))
+            );
             back += 1;
         } else {
-            assert_eq!(newest.motion.hash(), motion("y").hash());
+            assert_eq!(changes(&decision), motion("y").hash());
             gone += 1;
         }
     }

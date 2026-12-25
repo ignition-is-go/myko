@@ -8,10 +8,10 @@ use std::{
 };
 
 use myko_entry::{
-    ActsBy, Authority, Change, Content, Delivery, Edit, Entry, FieldEdit, FieldEdits,
-    FoundPrincipal, Group, Keypair, Link, DecisionId, Member, Millis, NodeId, NodeList, Opens,
-    Payload, Place, Placed, PrincipalId, PublicKey, Roles, Root, RootKind, RuleSet, Salt, Seen,
-    Signer as _, Signs, Starts, Subject, TypeName, Unsigned, Unverified, WallTime,
+    ActsBy, Admission, Authority, Change, Content, DecisionId, Delivery, Edit, Entry, FieldEdit,
+    FieldEdits, FoundPrincipal, Group, Keypair, Link, Member, NodeId, NodeList, Opens, Payload,
+    Place, Placed, PrincipalId, PublicKey, Roles, Root, RootKind, RuleSet, Salt, Seen, Signer as _,
+    Signs, Starts, Subject, TypeName, Unsigned, Unverified, WallTime,
 };
 use myko_journal::{Record, Shelf};
 use myko_journal_redb::StorageBackend;
@@ -47,6 +47,7 @@ impl Chain {
                 signs: Signs::Votes,
                 hosts_proof_page: false,
             },
+            admission: Admission([seed; 16]),
         }])
         .unwrap_or_else(|error| panic!("{error}"));
         let founding = Unsigned::new(
@@ -56,11 +57,7 @@ impl Chain {
                 key: key.public(),
                 opens: Opens::Founding(RootKind::Principal),
             },
-            &Content::FoundPrincipal(FoundPrincipal {
-                nodes,
-                recovery: Vec::new(),
-                undo_window: Millis(0),
-            }),
+            &Content::FoundPrincipal(FoundPrincipal { nodes }),
             Salt([0; 32]),
         )
         .sign(&key);
@@ -118,7 +115,7 @@ impl Chain {
             &Content::Change(Box::new(Change {
                 writer: self.node,
                 made_for: self.owner,
-                by: ActsBy::Designation(ListVersion::FIRST),
+                by: ActsBy::Designation(DecisionId::founding(&self.owner)),
                 group: Group([0; 16]),
                 origin: None,
                 ty: TypeName::new("journal-redb-test", "Note", 1),
