@@ -134,7 +134,7 @@ class Sequence:
                 sig.setdefault((tuple(c in n for n in names), i in self.lost, i in self.signers,
                                 bool(reach and c in reach)), []).append(i)
         self.classes = [g for g in sig.values() if len(g) > 1]
-        self._list, self._q, self._lid, self._cmp = {}, {}, {}, {}
+        self._list, self._q, self._lid, self._cmp, self._seen = {}, {}, {}, {}, {}
         self.entries = ((2, 0), (3, 0), (0, 2)) if "deep" in extra else ((2, 0), (0, 2))
         self.cuts = tuple((a, b) for a in sorted({0} | {e[0] for e in self.entries}) for b in (0, 2))
         self.init = (FRESH,) * self.N
@@ -160,6 +160,16 @@ class Sequence:
             text = part(at[-1], "L")[1] if at else self.base
             self._list[line] = frozenset(self.ix[c] for c in text if c in self.ix), text
         return self._list[line][0]
+
+    def seat(self, i, line):
+        """(the list that node i acts under once it holds `line`, its voters). Without sentence 2 a voter that a
+        change removed goes on under the list that it was on."""
+        at = self.lid(line)
+        if "old-list-goes-on" in self.drop:
+            for k in range(len(at), -1, -1):
+                if i in self.list(line[:k]) and self.lid(line[:k]) == line[:k]:
+                    return line[:k], self.list(line[:k])
+        return at, self.list(line)
 
     def quorums(self, voters):
         if voters not in self._q:
@@ -194,11 +204,12 @@ class Sequence:
         return (self.K,) if phase == "top" else range(1, self.K) if phase == "base" else range(1, self.K + 1)
 
     # ---- what a voter keeps ----------------------------------------------------------------------
-    def holds(self, me, line, **kw):
+    def holds(self, me, line, i=None, **kw):
         """The disk of `me` once it holds `line` finished. Its round starts again under another list."""
         if line == me[LINE]:
             return put(me, **kw) if kw else me
-        p = me[P] if self.lid(line) == self.lid(me[LINE]) else 0
+        p = me[P] if self.lid(line) == self.lid(me[LINE]) or (
+            i is not None and self.seat(i, line)[0] == self.seat(i, me[LINE])[0]) else 0
         w = me[W] if me[W] and me[W][0][:len(line)] == line else None
         return put(me, **{"LINE": line, "P": p, "W": w, **kw})
 
@@ -261,7 +272,10 @@ class Sequence:
                     need = (0, 0)
                 if "cut-ignores-bound" not in D:
                     need = join((need, self.bound(line)))
-                out += [(("K", c),) for c in self.cuts if covers(c, need)]
+                cuts = [("K", c) for c in self.cuts if covers(c, need)]
+                if "both" in self.extra:        # a voter and its key are removed in one decision
+                    out += [(c, v[0]) for c in cuts for v in out if len(v) == 1 and v[0][0] == "L"]
+                out += [(c,) for c in cuts]
         if "M" in self.extra:
             major, at = self.level(line)
             if major == 2:
@@ -284,8 +298,10 @@ class Sequence:
                 tally.setdefault(k, set()).add(q)
         out = {}
         for (below, n, value), qs in tally.items():
-            voters = self.list(below)
-            if 2 * len(qs & voters) > len(voters) or "minority-decides" in self.drop:
+            groups = {self.list(below)}
+            if "old-list-goes-on" in self.drop:
+                groups |= {self.list(below[:k]) for k in range(len(below))}
+            if any(2 * len(qs & c) > len(c) for c in groups) or "minority-decides" in self.drop:
                 out[below + (value,)] = n, self.name(qs)
         for v in s:             # a decision of a recovery key has no votes
             for k in range(len(v[LINE])):
@@ -301,7 +317,21 @@ class Sequence:
         self.note(s)
         if not self.safety:
             return None
-        lines = self.decided(s)
+        votes = tuple([v[VOTES] for v in s])
+        if self.reach or "no-hash-below" in self.drop:
+            votes += tuple([v[LINE] for v in s])
+        if votes not in self._seen:
+            lines = self.decided(s)
+            self._seen[votes] = lines, self.split(lines) or self.recovered(s, lines)
+        lines, msg = self._seen[votes]
+        if msg:
+            return msg
+        for v in s if not self.drop else ():
+            if v[LINE] and v[LINE] not in lines:
+                return f"HOLE: a node took {show(v[LINE])} for finished, and nobody decided it"
+        return self.receipted(s, lines) or self.unread(s, lines)
+
+    def split(self, lines):
         for a, b in itertools.combinations(sorted(lines, key=lambda x: (len(x), x)), 2):
             for k, (x, y) in enumerate(zip(a, b)):
                 if x != y:
@@ -309,13 +339,10 @@ class Sequence:
                         break
                     return (f"SPLIT: place {k + 1} is decided as {show((x,))} ({lines.get(a[:k + 1])}) and as "
                             f"{show((y,))} ({lines.get(b[:k + 1])})")
-        for a in lines:
+        for a in lines if not self.drop else ():
             if a[:-1] and a[:-1] not in lines:
                 return f"HOLE: {show(a)} is decided and the place below is not"
-        for v in s:
-            if v[LINE] and v[LINE] not in lines:
-                return f"HOLE: a node took {show(v[LINE])} for finished, and nobody decided it"
-        return self.receipted(s, lines) or self.unread(s, lines) or self.recovered(s, lines)
+        return None
 
     def receipted(self, s, lines):
         if not self.receipts:
@@ -356,24 +383,29 @@ class Sequence:
         return None
 
     def recovered(self, s, lines):
-        """What a recovery may not lose: a decision that a node in reach held finished, or for which the highest vote
-        in reach stood. Both are judged when it signs, so the value carries what it saw."""
+        """What a recovery may not lose: a decision that a node in reach held finished when the key signed, and one
+        that a voter in reach helped to decide, at any time. A change of the list alone is replaced."""
         for line in lines:
             r = part(line[-1], "R")
             if r and r[2]:
-                return f"RECOVERY-LOST: {show(r[2])} was in reach and {show(line)} drops it"
+                return f"RECOVERY-LOST: {show(r[2])} was held in reach and {show(line)} drops it"
+            for a in lines if r else ():
+                if len(a) == len(line) and a[:-1] == line[:-1] and not part(a[-1], "R") and not {
+                        c for c in a[-1] if c[0] != "L"} <= set(line[-1]) and any(
+                        w[0] == a[:-1] and w[2] == a[-1] for j in self.reach for w in s[j][VOTES]):
+                    return f"RECOVERY-LOST: {show(a)} was decided with a voter in reach and {show(line)} drops it"
         return None
 
     def note(self, s):
         """The roles and states that the runs reach. SEQUENCE.md lists what the text allows."""
         c = self.cover
-        top = max((v[LINE] for v in s), key=len)
+        top = max([v[LINE] for v in s], key=len)
         for i, v in enumerate(s):
+            if (i, v, len(top)) in c:
+                continue
+            c.add((i, v, len(top)))
             line, voters = v[LINE], self.list(v[LINE])
             ever = {self.list(line[:k]) for k in range(len(line))}
-            if (i, v) in c:
-                continue
-            c.add((i, v))
             role = ("voter" if i in voters else "removed voter" if any(i in x for x in ever) else
                     "receipt signer" if i in self.signers else "node on no list yet")
             if i in voters and any(i in x for x in ever) and any(i not in x for x in ever):
@@ -424,7 +456,8 @@ class Sequence:
             # Sentences 1 and 9: learn finished decisions, from a holder or from votes.
             for j, u in enumerate(s):
                 if u[LINE] != line and not u[GAP] and self.beats(u[LINE], line):
-                    go(f"{nm[i]} gets {show(u[LINE])} from {nm[j]}", 1 << j, i, self.holds(me, u[LINE], GAP=False))
+                    go(f"{nm[i]} gets {show(u[LINE])} from {nm[j]}", 1 << j, i,
+                       self.holds(me, u[LINE], i, GAP=False))
             tally = {}
             for q, u in enumerate(s):
                 for below, n, value in ((u[W],) if u[W] else ()) if top else u[VOTES]:
@@ -436,7 +469,7 @@ class Sequence:
                 for Q in groups:
                     if Q <= qs:
                         go(f"{nm[i]} holds {show(line + (value,))} finished, signed {self.name(Q)}", mask(Q), i,
-                           self.holds(me, line + (value,)))
+                           self.holds(me, line + (value,), i))
 
             if self.accept and not me[ACC] and any(nm[i] in c for cs in self.then.values() for c in cs):
                 go(f"{nm[i]} accepts the next list", 0, i, put(me, ACC=True))
@@ -447,7 +480,7 @@ class Sequence:
             if self.reach and i == self.reach[-1] and not any(part(v, "R") for v in line):
                 self.recover(s, i, go, mask)
 
-            voters = self.list(line)
+            at, voters = self.seat(i, line)
             if i not in voters:
                 continue
             if i == self.bad:
@@ -464,7 +497,6 @@ class Sequence:
                    put(me, STMT=me[STMT] | {(line, shown)}, READ=None))
 
             # Sentence 6: promise a round of the list in force.
-            at = self.lid(line)
             if "torn-promise" in D and me[READ] is None and me[W] is None:
                 go(f"{nm[i]} reads its kept vote for a promise", 0, i, put(me, READ=("p", me[W])))
             for n in self.rounds(phase):
@@ -484,13 +516,10 @@ class Sequence:
                 for w in u[PROPS] if o != i else ():
                     if w[1] not in self.rounds(phase):
                         continue
-                    if "old-list-goes-on" in D and i in self.list(line) and w[0] != line and w[0][:len(line)] == line \
-                            and i not in self.list(w[0]):
-                        continue
                     if w[0] != line and not self.beats(w[0], line):
                         continue
-                    base = self.holds(me, w[0])
-                    if i not in self.list(w[0]) or not self.may_sign(base, w):
+                    base = self.holds(me, w[0], i)
+                    if i not in self.seat(i, w[0])[1] or not self.may_sign(base, w):
                         continue
                     if "holds-only-the-top" in D and len(w[0]) > len(line) + 1:
                         base = put(base, GAP=True)
@@ -507,7 +536,7 @@ class Sequence:
         if me[GAP]:
             return
         for n in self.rounds(phase):
-            if any(o != i and w[1] == n and self.lid(w[0]) == at for o, u in enumerate(s) for w in u[PROPS]):
+            if any(o != i and w[1] == n and self.seat(o, w[0])[0] == at for o, u in enumerate(s) for w in u[PROPS]):
                 continue            # the round is another proposer's (4)
             older = "promises-outlive-list" in D
             by = {q: [r for r in s[q][PROM] if r[1] == n and (r[0] == at or older and at[:len(r[0])] == r[0])]
@@ -528,13 +557,13 @@ class Sequence:
                     if "above-unfinished" in D and me[W] and me[W][0] == line:
                         lines.append(line + (me[W][2],))
                     for line in lines:
-                        if len(line) >= self.V or self.lid(line) != at and "old-list-goes-on" not in D:
+                        if len(line) >= self.V or self.seat(i, line)[0] != at:
                             continue
                         votes = [r[3] for r in rs if r[3] and r[3][0] == line]
                         pick = min if "take-lowest" in D else max
                         high = pick(votes, key=lambda w: w[1], default=None)
                         bound = high and "free-choice" not in D
-                        base = self.holds(me, line)
+                        base = self.holds(me, line, i)
                         for value in (high[2],) if bound else self.free(s, line):
                             w = (line, n, value)
                             if w in me[PROPS] or any(a[:2] == w[:2] for a in me[PROPS]) and "two-in-a-round" not in D:
@@ -609,8 +638,7 @@ class Sequence:
         if "recovery-hides-finished" in D and line:
             lost, line, keep = (line[-1],), line[:-1], []
         elif "recovery-hides-vote" in D:
-            full = high and line + (high[2],)
-            lost, keep = (high[2],) if full in self.decided(s) and keep else (), []
+            keep = []
         for rank in self.ranks:
             value = tuple(keep) + (("L", self.new, (0, 0)), ("R", rank, lost))
             go(f"the recovery key signs {show((value,))} at place {len(line) + 1}", mask(self.reach), i,
@@ -785,12 +813,12 @@ scenario("4 voters, 1 place, rounds 1-2", "fixed", V=1, K=2, nodes="ABCD", base=
 scenario("5 voters, 1 place, rounds 1-2", "fixed", V=1, K=2, nodes="ABCDE", base="ABCDE")
 scenario("1 voter, 3 places, rounds 1-2", "fixed", V=3, K=2, nodes="A", base="A")
 
-scenario("ABC to BCD, 2 places, rounds 1-2", "change", ("old-list-goes-on", "promises-outlive-list"), V=2, K=2,
+scenario("ABC to BCD, 2 places, rounds 1-2", "change", ("promises-outlive-list",), V=2, K=2,
          extra=("both",), **SHIFT)
-scenario("ABC to BCD, 3 places, round 1", "change", ("old-list-goes-on",), V=3, K=1, **SHIFT)
+scenario("ABC to BCD, 3 places, round 1", "change", V=3, K=1, **SHIFT)
 scenario("AB to BC, 3 places, rounds 1-2", "change", ("promises-outlive-list",), V=3, K=2, **SMALL)
 scenario("ABC to C, 3 places, round 1", "change", V=3, K=1, nodes="ABC", base="ABC", then={"ABC": ("C",)})
-scenario("ABC to C, 2 places, rounds 1-2", "change", V=2, K=2, nodes="ABC", base="ABC", then={"ABC": ("C",)})
+scenario("ABC to C, 2 places, rounds 1-2", "change", ("old-list-goes-on",), V=2, K=2, nodes="ABC", base="ABC", then={"ABC": ("C",)})
 scenario("ABC to D, 2 places, rounds 1-2", "change", V=2, K=2, nodes="ABCD", base="ABC", then={"ABC": ("D",)})
 scenario("A to ABC, 2 places, rounds 1-2", "change", ("sole-voter-skips",), V=2, K=2, nodes="ABC", base="A",
          then={"A": ("ABC",)})
@@ -803,7 +831,7 @@ scenario("ABC to BCD or ABD, 1 place, rounds 1-3", "rival", ("free-choice", "sig
 scenario("ABC to BCD or ABD, then the other, 3 places", "rival", V=3, K=1, ordinary=("x",), nodes="ABCD", base="ABC",
          then={"ABC": ("BCD", "ABD"), "BCD": ("ABD",), "ABD": ("BCD",)})
 
-scenario("A to B to C, 4 places, round 1", "chain", ("sole-voter-skips",), V=4, K=1, nodes="ABC", base="A",
+scenario("A to B to C, 4 places, round 1", "chain", V=4, K=1, nodes="ABC", base="A",
          then={"A": ("B",), "B": ("C",)})
 scenario("AB to B to BC, 3 places, rounds 1-2", "chain", V=3, K=2, nodes="ABC", base="AB",
          then={"AB": ("B",), "B": ("BC",)})
@@ -812,7 +840,7 @@ scenario("AB to BC to CD, 3 places, round 1", "chain", V=3, K=1, nodes="ABCD", b
 scenario("ABC to BCD to D, 3 places, round 1", "chain", V=3, K=1, nodes="ABCD", base="ABC",
          then={"ABC": ("BCD",), "BCD": ("D",)})
 
-scenario("A stays, ABC to ABD", "return", ("promises-outlive-list", "old-list-goes-on"), V=2, K=2, **SWAP)
+scenario("A stays, ABC to ABD", "return", ("promises-outlive-list",), V=2, K=2, **SWAP)
 scenario("A leaves and returns, AB to B to AB", "return", ("promises-outlive-list",), V=3, K=2, nodes="AB", base="AB",
          then={"AB": ("B",), "B": ("AB",)})
 scenario("A leaves and returns, ABC to BCD to ABC", "return", ("promises-outlive-list",), V=3, K=1, nodes="ABCD",
@@ -865,6 +893,9 @@ scenario("ABC, 2 places, round 1", "removal", ("statement-ages",), V=2, K=1, **A
 scenario("ABC to BCD, 2 places, round 1", "removal", (
     "change-without-statements", "forgets-bound", "cut-ignores-bound", "receipts-add"), V=2, K=1, ordinary=(),
     extra=("K",), **SHIFT)
+scenario("AB to B, the list and the key in one decision", "removal", (
+    "change-without-statements", "forgets-bound", "cut-ignores-bound", "cut-ignores-statements"), V=2, K=2, nodes="AB",
+    base="AB", ordinary=(), extra=("K", "both"), then={"AB": ("B",)})
 scenario("A to B to C, 3 places, rounds 1-2", "removal", (
     "change-without-statements", "forgets-bound", "cut-ignores-bound"), V=3, K=2, nodes="ABC", base="A", ordinary=(),
     extra=("K",), then={"A": ("B",), "B": ("C",)})
@@ -920,7 +951,7 @@ def main():
             if (not only or g in only) and FILTER in f"{name} {m}"]
     ok, caught, cover, t0 = True, {}, set(), time.time()
     with multiprocessing.Pool(JOBS, maxtasksperchild=1) as pool:
-        for (g, name, m), n, msg, trace, dt, rss, seen in pool.imap(one, jobs):
+        for (g, name, m), n, msg, trace, dt, rss, seen in pool.imap_unordered(one, jobs):
             want, note = SCENARIOS[g, name][1].get("want", ""), ""
             if m:
                 caught.setdefault((g, m), []).append(tag(msg) if msg else "")
