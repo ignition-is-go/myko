@@ -57,9 +57,11 @@ Statements are marked measured, computed, read (from code), argued (a proof by h
 12. **Change of the list.** It is valid only with an acceptance from every added voter and from a majority of the new
     voters. An acceptance names the voter's admission, the list in force and the content of the new list. An added
     voter is one whose admission the list in force does not name. A node accepts only when it holds everything below
-    and its build reads all of it. An acceptance says nothing of levels. The change also carries statements of receipts
-    (13) for every key from a majority of the voters in force, and names the newest receipts that they show. When a
-    node leaves that is no longer trusted, the same decision removes its key.
+    and its build reads all of it. An acceptance says nothing of levels. A new admission makes every acceptance void
+    that its voter gave before. A free proposer counts none of a voter that told it of another admission since. It
+    proposes no list in which no majority can vote, as far as it was told. The change also carries statements of
+    receipts (13) for every key from a majority of the voters in force, and names the newest receipts that they show.
+    When a node leaves that is no longer trusted, the same decision removes its key.
 13. **Statement of receipts.** It names the newest finished decision, and the newest receipts that the voter signed,
     for all keys. It counts only for the place right above that decision. From then on, until it holds that place
     finished, the voter signs no receipts and acknowledges no renewal (17). It also ends when the voter takes another
@@ -105,7 +107,9 @@ Statements are marked measured, computed, read (from code), argued (a proof by h
 20. **Restored voter.** A tool that puts a disk back writes a new admission. So does a voter that is shown a signature
     of its own under its present admission that its journal lacks. By 2 it then signs nothing, neither a receipt nor an
     acknowledgment, but an acceptance under its new admission. It returns as an added voter by a decision made without
-    it.
+    it. It tells the voters its admission whenever it asks for decisions or answers a proposer. The word may come after
+    the change was decided, or the disk may go back after that. If the new list then has no majority that can vote, only
+    a recovery key helps (18).
 
 21. **What a node believes.** This is for every node, whether it votes or not. A decision counts only under the list in
     force at its place, on the line that the node holds. When a list ended, only what lies below the change that ended
@@ -139,6 +143,8 @@ nothing. It waits for a newer build.
 | Two changes at once | One wins the place. The other is proposed again for the next place, to the new voters, and judged again. If both are for one record, the other is refused, because it does not name the last change |
 | A thief wrote entries that were receipted | "Cut here" before them. The decision lists what it cuts, and the owner sees the list |
 | An older backup | Rule 20. A list of one or two voters needs a recovery key |
+| A new voter accepted, and then its disk was put back | Its acceptance is void (12). The proposer gives the change up and says so. The owner asks again, with the new admission |
+| The same, and the change was decided before the proposer heard of it | The others go on when they are a majority of the new list. If not, a recovery key (18) |
 | The majority is lost | Rule 18 |
 
 ### What stays out of the sequence
@@ -189,7 +195,7 @@ The tool does each step and shows what it found.
    to read.
 9. **One voter put back, a majority still there.** Use the tool. The others add the voter again by one decision.
 10. **So many put back that no majority is left** (two of three, one of two, a sole voter). Steps 1 to 3, with the new
-    admissions in the new list.
+    admissions in the new list. The same when a new sole voter was put back while it was added.
 
 What only lost nodes knew is gone, also when it was finished. A receipt that no node in reach holds does not count.
 After step 6 a stolen lower key gains nothing. At or below that decision its lines lose to the higher signature (19),
@@ -324,6 +330,7 @@ Each history is a run with one part of the text left out. `-v` prints it.
 | Third review. A node that left founds a thing | `founds-after-leaving` | FOOLED in 2 steps | the same |
 | Third review. The newest of two removals of a key counts alone | `last-removal-counts` | RETURNED in 6 steps | pass, 1,476 states |
 | Third review. Nobody tells a new voter, and it does not ask | `nobody-asks` | STUCK in 3 steps | pass, 127,518 states |
+| Fourth review. A voter accepted, and then its disk was put back | `old-acceptance-counts` | STUCK in 2 steps | pass, 262 states |
 | 5. A level is lowered | `level-lowered` | LOWERED in 11 steps | pass, 1,212,496 states |
 | A voter refuses a content that another one signed | `judges-by-own` | STUCK | pass, 134,650 states |
 | Second review. A voter bound to two branches picks one | `bound-to-two-picks` | BOTH-STAND in 11 steps | pass, 223,771 states |
@@ -494,7 +501,7 @@ exclude each other in one transaction (13).
 | `node/src/node/handing.rs` | decisions and entries handed over in parts, and the way down from a change of the list (1, 15, 21) |
 | `proof-slice/src/plain_sequence.rs` | the voter of `sequence.py` once more, which `proof-slice/tests/sequences.rs` compares every answer with |
 
-A node does four things that the sentences leave open.
+A node does five things that the sentences leave open.
 
 - It tells the other voters of a decision that its proposal finished. They would learn of it with the next proposal.
 - A voter that is shown a list or a decision that it lacks asks for the decisions, and asks again only after it learned
@@ -505,6 +512,8 @@ A node does four things that the sentences leave open.
 - A voter that is behind may know from an entry that its list ended before it holds the decisions. It then takes a
   decision under that list only when the decision lies below the end. When it cannot tell, it asks for the way down from
   the change, which is one hash and one tree hash for each decision and needs no trust.
+- A proposer keeps the admission that each node told it last in memory only. After a restart it judges by what it is
+  told from then on, and it asks every added voter for its acceptance again.
 
 `ActsBy::Grant` names the list of another principal. A node that judges it needs the changes of the list of that
 principal, which it gets as a reader of one root does.
@@ -521,6 +530,9 @@ principal, which it gets as a reader of one root does.
   while lost voters that are alive acknowledge it. Its result is void when it hears of the recovery.
 - **Dishonest voters.** One of three can split a place. A vote that it invented is not proved. A voter that hands in a
   change with false statements is found by readers and not by voters that do not read the form.
+- **A voter that is put back while it is added.** No other round closes this. The disk can always go back right after
+  the last answer, before the change is decided. So the proposer judges by the last word that it has, and a recovery key
+  is there for the rest (12, 18). A receiver cannot see it either, since both signatures are good.
 - **What only a person ends.** A new form while a voter in force cannot read it, voters that stopped for a recovery that
   nobody signs, voters whose build was put back below a finished form, and a removal whose statements never come. That
   removal goes first, so it blocks every other change until a majority states its receipts.

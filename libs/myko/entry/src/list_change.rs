@@ -336,6 +336,11 @@ impl ListChange {
         }
     }
 
+    /// The voters that accepted the new list.
+    pub fn accepted_by(&self) -> impl Iterator<Item = NodeId> {
+        self.acceptances.iter().map(|accepted| accepted.voter)
+    }
+
     #[must_use]
     pub fn statements(&self) -> &[ReceiptStatement] {
         &self.statements

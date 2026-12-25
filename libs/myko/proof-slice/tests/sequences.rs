@@ -692,6 +692,9 @@ impl<J: Disk> History<J> {
             if is_replaced && before.get(rank) != Some(admission) {
                 return Err(format!("{at} adds {place:?}, which has another admission").into());
             }
+            if is_replaced && change.accepted_by().any(|by| by == node) {
+                return Err(format!("{at} counts what {place:?} accepted before").into());
+            }
         }
         if !is_majority(left, after.len()) {
             return Err(format!("{at} decides on a list that it knows cannot decide").into());

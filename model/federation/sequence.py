@@ -87,6 +87,7 @@ RULES = {
     "new-minority": (12, "the acceptances are from a majority (receiver)"),
     "accept-other-list": (12, "an acceptance names the new list (receiver)"),
     "accept-other-admission": (12, "an acceptance names the admission of its voter (receiver)"),
+    "old-acceptance-counts": (12, "a proposer counts no acceptance under an admission that its voter replaced"),
     "change-without-statements": (12, "a change of the list carries statements of receipts"),
     "receipts-after-statement": (13, "a voter that stated its receipts signs none until it holds that place"),
     "statement-outlives-line": (13, "a statement of receipts ends when the voter takes another line"),
@@ -224,8 +225,8 @@ class Sequence:
     """One scenario. `then` maps a list to those that may follow it. `later` is the number of rounds under every list
     but the first. Without `learn` nobody takes over a finished decision, which only leaves out states. The key is
     removed at place `key_from` or later. `extra` is what else may be decided: "both" for two changes in one decision,
-    "K" for the removal that keeps what was finished, "here" for the one that cuts it, "again" for a second one, "M" for the level, "J" for a job,
-    "N" for a form that the voters in `old` do not read. `accept` is True when every new voter must accept, and "back"
+    "K" for the removal that keeps what was finished, "here" for the one that cuts it, "again" for a second one, "M"
+    for the level, "J" for a job, "N" for a form that the voters in `old` do not read. `accept` is True when every new voter must accept, and "back"
     when only one that was put back is looked at. `wants` are the only nodes with a wish of their own. `restores` are
     the nodes whose disk may be saved once and put back once. `start` makes the first state. `proposers` names who may
     propose at each place."""
@@ -424,7 +425,8 @@ class Sequence:
             if self.accept and "no-acceptance" not in D:
                 now_named = self.names(line)
                 named = {self.ix[c]: int(new[k + 1:k + 2] == "*") for k, c in enumerate(new) if c in self.ix}
-                said = {i for i in group if s[i][ACC] >> named[i] & 1}
+                said = {i for i in group if s[i][ACC] >> named[i] & 1 and (
+                    self.accept == "back" or "old-acceptance-counts" in D or s[i][ADM] == named[i])}
                 added = {i for i in group if now_named.get(i) != named[i]}
                 if self.accept == "back":
                     if not {i for i in added if named[i]} <= said:
@@ -1365,6 +1367,22 @@ scenario("AB, B put back, the key and A bring it back", "restore", V=2, K=2, nod
          reach="AB", new="AB*")
 scenario("A alone, put back, the key brings it back", "restore", V=3, K=2, nodes="AD", base="A", restores="A",
          reach="AD", new="A*")
+
+
+def put_back_after_accepting(m):
+    """B accepted the next list, and then its disk was put back. It told the others of its new admission."""
+    return tuple(put(FRESH, ACC=1, ADM=1, COPY=("back", ())) if c == "B" else FRESH for c in m.nodes)
+
+
+AGAIN = dict(live=True, accept=True, restores="B")
+scenario("live, A to B, B accepted and was put back", "restore", ("old-acceptance-counts",), V=2, K=2, nodes="AB",
+         base="A", then={"A": ("B", "B*")}, start=put_back_after_accepting, **AGAIN)
+scenario("live, A to AB, B accepted and was put back", "restore", ("old-acceptance-counts",), V=2, K=2, nodes="AB",
+         base="A", then={"A": ("AB", "AB*")}, start=put_back_after_accepting, **AGAIN)
+scenario("live, AC to BC, B accepted and was put back", "restore", ("old-acceptance-counts",), V=2, K=2, nodes="ABC",
+         base="AC", then={"AC": ("BC", "B*C")}, start=put_back_after_accepting, **AGAIN)
+scenario("live, A to B, B is put back at any time", "restore", V=2, K=2, nodes="AB", base="A",
+         then={"A": ("B", "B*")}, want="STUCK", **AGAIN)
 
 # Checks that are no search over voters.
 scenario("two lines, every order of keys and votes", "order", (
