@@ -125,12 +125,13 @@ fn a_journal_that_is_gone_is_not_replaced_by_an_empty_one() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// Layout 2 had no notes, layout 3 was two forms of them, and layout 4 held
-/// changes that did not name their transaction.
+/// Layout 2 had no notes, layout 3 was two forms of them, layout 4 held changes
+/// that did not name their transaction, and layout 5 receipts that named no
+/// removal.
 #[test]
 fn a_journal_of_an_older_layout_is_refused_by_name_and_left_as_it_was() {
     let folder = written("older-layout");
-    for older in 1..5_u32 {
+    for older in 1..6_u32 {
         let db = redb::Database::create(folder.join("journal.redb")).unwrap();
         let txn = db.begin_write().unwrap();
         txn.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
@@ -144,7 +145,7 @@ fn a_journal_of_an_older_layout_is_refused_by_name_and_left_as_it_was() {
         assert!(
             refused.contains("journal.redb did not open")
                 && refused.contains(&format!(
-                    "layout version {older}, and this build knows only 5"
+                    "layout version {older}, and this build knows only 6"
                 )),
             "{refused}"
         );
