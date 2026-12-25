@@ -276,7 +276,8 @@ fn form(input: &DeriveInput, krate: &syn::Path) -> Result<TokenStream> {
         return Ok(unknown("a type serde does not take", krate));
     };
     let attrs = &container.attrs;
-    let same = |one: &syn::Type, two: &syn::Type| one == two;
+    let same =
+        |one: &syn::Type, two: &syn::Type| quote!(#one).to_string() == quote!(#two).to_string();
     let from = attrs.type_from().or_else(|| attrs.type_try_from());
     match (from, attrs.type_into()) {
         (Some(from), Some(into)) if same(from, into) => return Ok(probe(from, krate)),
