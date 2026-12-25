@@ -232,8 +232,11 @@ receipts for the open place, or hold a statement whose place went elsewhere. Eac
 
 - Recovery together with receipts. A recovery cannot have statements from a majority, so two branches could each hold a
   majority of receipts across it (inferred). The undo window, and a stolen key that signs far back, are not settled.
-- ABC to ACD to A with receipts was stopped at 40,000,000 states without a failure, which is not a pass. AB to AC to A
-  stands for it. A restored voter was run with two rounds in one place and with one round in two, not with both.
+- Receipts for the removed key over a list change of three voters, ABC to BCD and ABC to ACD to A. Both were stopped at
+  40,000,000 states without a failure, which is not a pass. AB to ABC, ABC to BC and AB to AC to A stand for them, and
+  they passed. The four rule breaks of ABC to BCD are caught.
+- Two scenarios cannot show that promises end with their list. It is caught in AB to B to AB only. A restored
+  voter was run with two rounds in one place and with one round in two, not with both.
 - Leases, time, the tree, and more than one key or package.
 - Two changes in one decision only for a list with an ordinary change, and for a list with a removal.
 - That voters judge every kind of change alike. The proof needs it, and the code has to give it.
@@ -248,4 +251,82 @@ Every number is measured, on a busy machine and with several runs at a time. "St
 trace. A run that is meant to fail says so in the text of ROUNDS.md: three `live` runs end in STUCK, and the `bad` runs
 end in a split.
 
-RESULTS
+| group | scenario | states | time | result | one rule dropped: how it ends, steps |
+| --- | --- | --- | --- | --- | --- |
+| fixed | 3 voters, 1 place, rounds 1-3 | 181,148 | 38 s | pass | `promise-in-memory` SPLIT 9, `vote-in-memory` SPLIT 9, `torn-promise` SPLIT 9, `torn-vote` SPLIT 9, `sign-below-promise` SPLIT 8, `minority-promises` SPLIT 6, `free-choice` SPLIT 8, `take-lowest` SPLIT 11, `proposer-exempt` SPLIT 8, `two-in-a-round` SPLIT 6, `vote-no-promise` SPLIT 11, `minority-decides` SPLIT 6 |
+| fixed | 3 voters, 1 place, rounds 1-4 | 778,984 | 87 s | pass | `mixed-rounds` SPLIT 12 |
+| fixed | 3 voters, 2 places, rounds 1-2 | 92,863 | 17 s | pass | `above-unfinished` SPLIT 11, `hides-finished` SPLIT 9, `free-choice` SPLIT 8 |
+| fixed | 4 voters, 1 place, rounds 1-2 | 14,137 | 4 s | pass | none |
+| fixed | 5 voters, 1 place, rounds 1-2 | 368,733 | 80 s | pass | none |
+| fixed | 1 voter, 3 places, rounds 1-2 | 141 | 0 s | pass | none |
+| change | ABC to BCD, 2 places, rounds 1-2, then 1 | 3,674,284 | 538 s | pass | none |
+| change | ABC to BCD, 2 places, round 1, then 1-2 | 3,117,163 | 506 s | pass | none |
+| change | ABC to BCD, 3 places, round 1 | 448,162 | 58 s | pass | none |
+| change | AB to BC, 3 places, rounds 1-2 | 252,176 | 23 s | pass | none |
+| change | ABC to C, 3 places, round 1 | 20,559 | 1 s | pass | none |
+| change | ABC to C, 2 places, rounds 1-2 | 853,467 | 83 s | pass | `old-list-goes-on` SPLIT 10 |
+| change | ABC to D, 2 places, rounds 1-2 | 778,380 | 141 s | pass | none |
+| change | A to ABC, 2 places, rounds 1-2 | 96,536 | 12 s | pass | `sole-voter-skips` SPLIT 2 |
+| change | A to AB to ABC to AB to A, 5 places, round 1 | 236,682 | 28 s | pass | none |
+| rival | ABC to BC or AB, 2 places, rounds 1-2 | 7,938,508 | 719 s | pass | none |
+| rival | ABC to BCD or ABD, 1 place, rounds 1-3 | 366,848 | 40 s | pass | `free-choice` SPLIT 8, `sign-below-promise` SPLIT 8 |
+| rival | ABC to BCD or ABD, then the other, 3 places | 6,387,603 | 806 s | pass | none |
+| chain | A to B to C, 4 places, round 1 | 2,740 | 0 s | pass | none |
+| chain | AB to B to BC, 3 places, rounds 1-2 | 342,236 | 32 s | pass | none |
+| chain | AB to BC to CD, 3 places, round 1 | 6,376 | 0 s | pass | none |
+| chain | ABC to BCD to D, 3 places, round 1 | 755,498 | 102 s | pass | none |
+| return | A stays, ABC to ABD, rounds 1-2, then 1 | 3,674,284 | 555 s | pass | none |
+| return | A leaves and returns, AB to B to AB | 132,500 | 11 s | pass | `promises-outlive-list` SPLIT 8 |
+| return | A leaves and returns, ABC to BCD to ABC | 2,372,011 | 310 s | pass | none |
+| return | A stays through two, ABC to ABD to ABC | 2,372,011 | 359 s | pass | none |
+| return | live: AB to B to AB | 1,553 | 0 s | pass | none |
+| return | live: ABC to BCD to ABC | 34,275,200 | 2353 s | pass | none |
+| live | 3 voters, 1 place, 3 rounds | 134,650 | 9 s | pass | `refuse-second` STUCK 3 |
+| live | 3 voters, 2 places, 2 rounds | 21,381 | 2 s | pass | none |
+| live | 3 voters, 3 places, 2 rounds | 52,315 | 4 s | pass | `holds-only-the-top` STUCK 11 |
+| live | 5 voters, 1 place, 2 rounds | 603,903 | 47 s | pass | none |
+| live | AB to BC, 2 places, 3 rounds | 127,518 | 4 s | pass | `refuse-second` STUCK 3 |
+| live | ABC to ABD, 2 places, 2 rounds | 762,430 | 31 s | pass | `hash-only` STUCK 4 |
+| live | ABC to ABD, 1 place, 3 rounds | 4,761,184 | 245 s | pass | none |
+| live | ABC to BCD or ABD, 2 places, 2 rounds | 1,403,211 | 73 s | pass | `refuse-second` STUCK 3 |
+| live | AB to BC to C, 3 places, 2 rounds | 8,638 | 0 s | pass | none |
+| live | ABC to BCD, old voters leave early | 62,216 | 6 s | STUCK 3 | none |
+| live | ABC to ADE, D and E vanish | 24,794 | 2 s | STUCK 6 | none |
+| live | ABC to ADE, D and E never answered | 11,557 | 1 s | pass | `no-acceptance` STUCK 4 |
+| live | ABC to ABD, D never answered | 66,228 | 3 s | pass | `no-acceptance` STUCK 3, `added-by-majority` STUCK 5 |
+| live | ABC to C, C never answered | 164 | 0 s | pass | `only-added-accept` STUCK 3 |
+| live | ABC to ABD, D accepts and is lost, A and B stay | 178,945 | 9 s | pass | none |
+| live | ABC to ABD, D accepts and is lost, A too | 33,859 | 3 s | STUCK 5 | none |
+| bad | C signs or proposes twice in a round | 27,165 | 3 s | FOUND 6 | none |
+| bad | C also signs late and hides | 54,955 | 5 s | FOUND 6 | none |
+| bad | C hides a finished decision or a vote, 2 places | 695,424 | 53 s | FOUND 8 | none |
+| bad | C shows a vote it invented | 2,303 | 0 s | NOT-FOUND 8 | none |
+| bad | live: C dishonest, A and B finish | 4,178 | 0 s | pass | none |
+| removal | ABC, 1 place, rounds 1-2, receipts to a3 | 488,956 | 34 s | pass | `receipts-after-statement` MAJORITY-LOST 8, `minority-states` MAJORITY-LOST 7, `cut-ignores-statements` MAJORITY-LOST 8, `two-in-a-round` SPLIT 8, `torn-statement` MAJORITY-LOST 9, `both-branches` BOTH-STAND 4 |
+| removal | ABC, 2 places, round 1 | 6,333,172 | 497 s | pass | `statement-ages` MAJORITY-LOST 11 |
+| removal | ABC to BCD, 2 places, round 1 | 40,000,001 | 3052 s | CAPPED | `change-without-statements` BOTH-STAND 10, `forgets-bound` BOTH-STAND 12, `cut-ignores-bound` MAJORITY-LOST 16, `receipts-add` BOTH-STAND 13 |
+| removal | AB to ABC, 2 places, round 1 | 545,354 | 75 s | pass | none |
+| removal | ABC to BC, 2 places, round 1 | 3,947,619 | 299 s | pass | none |
+| removal | AB to B, the list and the key in one decision | 93,212 | 4 s | pass | `cut-ignores-statements` MAJORITY-LOST 8 |
+| removal | ABC to BC, the list and the key in one decision | 4,157,235 | 344 s | pass | `cut-ignores-statements` MAJORITY-LOST 8 |
+| removal | A to B to C, 3 places, rounds 1-2 | 278,568 | 18 s | pass | `change-without-statements` BOTH-STAND 5, `forgets-bound` BOTH-STAND 6, `cut-ignores-bound` MAJORITY-LOST 8 |
+| removal | A to B to C, R signs receipts only, then votes | 9,395,498 | 741 s | pass | `count-non-voter` BOTH-STAND 2, `receipts-add` BOTH-STAND 7 |
+| removal | AB to AC to A, 3 places, rounds 1-2 | 36,243,300 | 3088 s | pass | none |
+| removal | live, ABC, 1 place, 3 rounds | 6,423,732 | 317 s | pass | `refuse-at-vote` STUCK 6 |
+| removal | live, AB to BC, 2 places, 2 rounds | 292,740 | 23 s | pass | none |
+| level | ABC to BCD, raise, lower, raise | 409,536 | 29 s | pass | `level-without-majority` UNREADABLE 6, `old-list-reads` UNREADABLE 14 |
+| level | ABC, raise, lower, raise, builds put back | 95,026 | 5 s | pass | `readiness-ages` UNREADABLE 14 |
+| level | live: ABC to BCD, raise | 8,433,198 | 466 s | pass | none |
+| recovery | ABC, B and C lost, A in reach, D new, 2 places | 6,770,282 | 547 s | pass | `recovery-hides-vote` RECOVERY-LOST 6, `recovery-hides-finished` RECOVERY-LOST 7, `recovery-no-promise` RECOVERY-LOST 5 |
+| recovery | ABC to BCD unseen, A recovers to ACD, 2 places | 1,824,493 | 131 s | pass | `no-hash-below` HOLE 13, `recovery-loses` PARTED 7 |
+| recovery | ABC to BCD unseen, A recovers to ACD, 3 places | 11,855,035 | 984 s | pass | none |
+| recovery | sole voter A lost, D recovers | 71,710 | 3 s | pass | none |
+| recovery | two recovery keys, ranks 1 and 2 | 81,150 | 5 s | pass | none |
+| restore | B restored, shown its signatures, 1 place, rounds 1-2 | 6,022,734 | 599 s | pass | `restore-unnoticed` SPLIT 10, `restore-noticed-late` SPLIT 10, `restore-own-vote` SPLIT 10 |
+| restore | B restored, shown its signatures, 2 places, round 1 | 518,280 | 48 s | pass | none |
+| restore | B restored, marked by the tool, 1 place, rounds 1-2 | 6,325,340 | 605 s | pass | none |
+| restore | B restored, marked by the tool, 2 places, round 1 | 563,218 | 43 s | pass | none |
+| climb | 3 voters, numbers to 9, 6 requests | 23 | 0 s | pass | `any-number` LOCKED 2 |
+| record | finished decisions, every signer subset | 183,126 | 0 s | pass | `mix-rounds` RECORD, `mix-hashes` RECORD, `other-list` RECORD, `count-non-voter` RECORD, `half-counts` RECORD, `no-new-accept` CHANGE-RECORD, `added-missing` CHANGE-RECORD, `new-minority` CHANGE-RECORD, `accept-other-list` CHANGE-RECORD |
+
+60 of 60 rule breaks (a group and a rule) are caught. The runs took 19,595 s together.

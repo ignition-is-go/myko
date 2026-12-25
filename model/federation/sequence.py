@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Model checks of one sequence of decisions for each owner, the alternative to votes for each strict record.
 
-Standard library only. Run:  python3 sequence.py [-v] [--filter=TEXT] [--jobs=N] [group ...]
+Standard library only. Run:  python3 sequence.py [-v] [--filter=TEXT] [--jobs=N] [--cap=STATES] [--slow] [group ...]
+A scenario marked slow has run to 40,000,000 states without an end. Its rule breaks are run without --slow too.
 
 The rules are stated in SEQUENCE.md beside this file, and RULES names every part of a sentence that a run can drop. As
 in rounds.py, a message is never removed, so it may arrive late, twice or never, and every interleaving is explored
@@ -905,8 +906,12 @@ scenario("ABC, 1 place, rounds 1-2, receipts to a3", "removal", (
     "both-branches"), V=1, K=2, learn=False, nodes="ABC", base="ABC", ordinary=(), extra=("K", "deep"))
 scenario("ABC, 2 places, round 1", "removal", ("statement-ages",), V=2, K=1, **ABC, **ONE_KEY)
 scenario("ABC to BCD, 2 places, round 1", "removal", (
-    "change-without-statements", "forgets-bound", "cut-ignores-bound", "receipts-add"), V=2, K=1, key_from=2,
-    ordinary=(), extra=("K",), **SHIFT)
+    "change-without-statements", "forgets-bound", "cut-ignores-bound", "receipts-add"), slow=True, V=2, K=1,
+    key_from=2, ordinary=(), extra=("K",), **SHIFT)
+scenario("AB to ABC, 2 places, round 1", "removal", V=2, K=1, nodes="ABC", base="AB", ordinary=(), extra=("K",),
+         then={"AB": ("ABC",)})
+scenario("ABC to BC, 2 places, round 1", "removal", V=2, K=1, nodes="ABC", base="ABC", ordinary=(), extra=("K",),
+         then={"ABC": ("BC",)})
 scenario("AB to B, the list and the key in one decision", "removal", ("cut-ignores-statements",), V=2, K=2, nodes="AB",
          base="AB", ordinary=(), extra=("K", "both"), then={"AB": ("B",)})
 scenario("ABC to BC, the list and the key in one decision", "removal", ("cut-ignores-statements",), V=2, K=1,
@@ -964,6 +969,7 @@ def one(job):
     kw = dict(kw)
     search = bfs_live if kw.pop("live", False) else bfs_safe
     kw.pop("want", None)
+    kw.pop("slow", None)
     model = cls(drop=(mut,) if mut else (), **kw)
     t = time.time()
     try:
@@ -976,7 +982,8 @@ def one(job):
 
 def main():
     only = [a for a in sys.argv[1:] if not a.startswith("-")]
-    jobs = [(g, name, m) for (g, name), (_, _, muts) in SCENARIOS.items() for m in (None,) + tuple(muts)
+    jobs = [(g, name, m) for (g, name), (_, kw, muts) in SCENARIOS.items()
+            for m in (() if kw.get("slow") and "--slow" not in sys.argv else (None,)) + tuple(muts)
             if (not only or g in only) and FILTER in f"{name} {m}"]
     ok, caught, cover, t0 = True, {}, set(), time.time()
     with multiprocessing.Pool(JOBS, maxtasksperchild=1) as pool:
