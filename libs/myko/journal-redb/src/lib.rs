@@ -694,7 +694,9 @@ impl Journal for RedbJournal {
         self.writing(|| self.commit_unguarded(&batch, &notes))
     }
 
-    /// redb serves reads from the commit before while one is on its way.
+    /// redb serves reads from the commit before while one is on its way. They
+    /// wait only while redb makes the file longer, which it does under a lock
+    /// that reads take.
     fn reader(&self) -> Option<Self> {
         Some(Self(Arc::clone(&self.0)))
     }

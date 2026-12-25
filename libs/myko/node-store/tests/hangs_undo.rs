@@ -12,10 +12,10 @@ mod common;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use common::{
+    edited::{EditedRow, EditedRowId},
     held::{Control, LIMIT, Release, open, spawn},
     user::command,
 };
-use item::HangRow;
 use myko::{
     command::{CommandContext, CommandHandler as _},
     entities::undo::{UndoTransaction, begin_undo_history, undo_latest_matching},
@@ -26,21 +26,12 @@ use myko::{
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::{DurableStore as _, MykoServer};
 
-mod item {
-    use myko::prelude::*;
-
-    #[myko_item(undoable)]
-    pub struct HangRow {
-        pub value: i64,
-    }
-}
-
 /// How long a test waits to be sure something did not happen.
 const QUIET: Duration = Duration::from_millis(300);
 
 fn set(context: &CommandContext, id: &str, value: i64) {
     let id = id.into();
-    context.emit_set(&HangRow { id, value }).unwrap();
+    context.emit_set(&EditedRow { id, value }).unwrap();
 }
 
 struct Life {
@@ -86,8 +77,8 @@ impl Life {
     }
 
     fn value(&self, id: &str) -> Option<i64> {
-        let id = item::HangRowId::from(Arc::<str>::from(id));
-        Some(self.server.entity_snapshot::<HangRow>(&id)?.value)
+        let id = EditedRowId::from(Arc::<str>::from(id));
+        Some(self.server.entity_snapshot::<EditedRow>(&id)?.value)
     }
 
     fn close(self) {
@@ -126,7 +117,7 @@ fn an_undo_on_a_disk_that_hangs_waits_and_holds_up_nobody() {
     wrote.recv_timeout(LIMIT).expect("a write went on");
     let history = life.store.history().unwrap();
     let read = spawn(move || {
-        let key = HistoryEntityKey::new(HangRow::ENTITY_NAME_STATIC, "r1");
+        let key = HistoryEntityKey::new(EditedRow::ENTITY_NAME_STATIC, "r1");
         let page = history.entity_history_page(
             &key,
             &QueryWindow {
@@ -167,30 +158,48 @@ fn a_start_of_undo_history_on_a_disk_that_hangs_waits_and_holds_up_nobody() {
     life.close();
 }
 
-/// The undo read the history before, so it must look again.
+/// The policy reads the history while others write. What it chose is looked
+/// at again when somebody changed a row of it since.
 #[test]
-fn a_change_made_while_an_undo_waits_is_in_its_way() {
+fn a_change_made_while_an_undo_reads_is_in_its_way() {
     let life = Life::open("hangs-undo-late");
     life.edit("ann", "t1", "r1", 1);
+    life.edit("ann", "t2", "r2", 1);
     life.store.flush().unwrap();
-    let release = Release(Arc::clone(&life.control));
-    life.control.set(|disk| disk.hold = true);
-    let undone = life.undo("ann", "t1", "u1");
-    // It waits for this one, or read before it.
-    life.edit("bob", "t2", "r1", 2);
-    drop(release);
-    let error = undone.recv_timeout(LIMIT).unwrap();
-    // Both orders are right, and neither loses the change of the other.
-    match error {
-        Ok(()) => assert_eq!(life.value("r1"), Some(2)),
-        Err(error) => {
-            assert!(
-                error.contains("change") || error.contains("conflict"),
-                "{error}"
-            );
-            assert_eq!(life.value("r1"), Some(2));
+    let mut seen = Vec::new();
+    let undone = undo_latest_matching(command(&life.server, "ann", "u1"), |_, history| {
+        seen.push(history.transaction_id.to_string());
+        if seen.len() == 1 {
+            let context = command(&life.server, "bob", "t3");
+            let wrote = spawn(move || drop(Operation::run(|| set(&context, "r2", 2))));
+            wrote.recv_timeout(LIMIT).expect("a write went on");
         }
-    }
+        Ok(true)
+    });
+    let error = undone.map(drop).unwrap_err().message;
+    assert!(error.contains("conflicts"), "{error}");
+    assert_eq!(seen, ["t2", "t2"], "it did not look again");
+    assert_eq!((life.value("r1"), life.value("r2")), (Some(1), Some(2)));
+    life.close();
+}
+
+/// A new transaction of the same user is the latest one then.
+#[test]
+fn a_transaction_that_ends_while_an_undo_reads_is_the_latest() {
+    let life = Life::open("hangs-undo-latest");
+    life.edit("ann", "t1", "r1", 1);
+    life.store.flush().unwrap();
+    let mut seen = Vec::new();
+    let undone = undo_latest_matching(command(&life.server, "ann", "u1"), |_, history| {
+        seen.push(history.transaction_id.to_string());
+        if seen.len() == 1 {
+            life.edit("ann", "t2", "r2", 1);
+        }
+        Ok(true)
+    });
+    assert_eq!(&*undone.unwrap().unwrap().transaction_id, "t2");
+    assert_eq!(seen, ["t1", "t2"]);
+    assert_eq!((life.value("r1"), life.value("r2")), (Some(1), None));
     life.close();
 }
 

@@ -33,7 +33,7 @@ pub(super) fn stored<T>(
     if unstored.is_empty() {
         return result;
     }
-    answer(result, aside(|| unstored.wait()), ctx.tx(), &ctx.command_id)
+    answer(result, unstored.wait(), ctx.tx(), &ctx.command_id)
 }
 
 /// Waits until the history holds all that was written before this, and every

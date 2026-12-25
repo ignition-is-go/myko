@@ -2582,3 +2582,48 @@ impl Partitions {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+    use crate::{
+        server::{HandlerRegistry, MykoServerRuntime, RelationshipManager},
+        store::StoreRegistry,
+    };
+
+    /// A queued job runs on the thread of whoever comes next. What it writes
+    /// still belongs to the operation that queued it.
+    #[test]
+    fn a_job_that_another_thread_runs_belongs_to_the_operation_that_queued_it() {
+        let root = MykoServerContext::new(
+            uuid::Uuid::new_v4(),
+            Arc::new(StoreRegistry::new()),
+            Arc::new(HandlerRegistry::new()),
+            Arc::new(RelationshipManager::new()),
+            Arc::default(),
+            Arc::new(crate::search::SearchIndex::new()),
+            MykoServerRuntime {
+                peer_clients: Arc::new(dashmap::DashMap::new()),
+                event_sink: None,
+                history_replay: None,
+            },
+        )
+        .with_partitions(PartitionSchema::new());
+        let partitions = root.partitions().expect("it has partitions");
+        let partition = partitions.open(PartitionKey::new("a"));
+        let (ran, runs) = std::sync::mpsc::channel();
+        let ((queued_by, ticket), _unstored) = Operation::run(|| {
+            let job = move || {
+                let operation = Operation::current().map(|operation| operation.id());
+                drop(ran.send(operation));
+            };
+            let queued_by = Operation::current().map(|operation| operation.id());
+            (queued_by, partition.sequence(job))
+        });
+        assert!(queued_by.is_some());
+        let ((), _other) = Operation::run(|| partition.sequencer.run_until(ticket));
+        assert_eq!(runs.recv(), Ok(queued_by));
+    }
+}

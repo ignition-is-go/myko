@@ -910,3 +910,73 @@ fn arguments_object(arguments: Value) -> Value {
         json!({})
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use std::sync::{Mutex, PoisonError};
+
+    use myko::{
+        command::{CommandContext, CommandError, CommandHandler},
+        server::{Operation, OperationId, StoresOperations, WhenStored},
+    };
+
+    use super::*;
+
+    /// A store that says when a test has it say so.
+    struct Slow;
+
+    static ASKED: Mutex<Vec<WhenStored>> = Mutex::new(Vec::new());
+
+    impl StoresOperations for Slow {
+        fn ended(&self, _: OperationId, then: WhenStored) {
+            ASKED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(then);
+        }
+
+        fn ended_without_a_write(&self, _: OperationId, then: WhenStored) {
+            then(Ok(()));
+        }
+
+        fn is_settled(&self) -> bool {
+            true
+        }
+    }
+
+    #[myko::myko_command(String)]
+    pub struct WriteToSlowStore {}
+
+    impl CommandHandler for WriteToSlowStore {
+        fn execute(self, _: CommandContext) -> Result<String, CommandError> {
+            let store: Arc<dyn StoresOperations> = Arc::new(Slow);
+            if let Some(operation) = Operation::current() {
+                operation.join(&store);
+            }
+            Ok("done".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_is_answered_once_the_store_has_what_it_wrote() {
+        let server = crate::MykoServer::builder().build();
+        let ctx = server.ctx();
+        for stored in [Ok(()), Err(NotStored::Unknown("it failed".to_owned()))] {
+            let command = in_process_execute_command(&ctx, "WriteToSlowStore", json!({}), None);
+            tokio::pin!(command);
+            let early = tokio::time::timeout(Duration::from_millis(50), &mut command).await;
+            assert!(early.is_err(), "it was answered before");
+            let then = ASKED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop()
+                .expect("the store was asked");
+            let fails = stored.is_err();
+            then(stored);
+            let answer = command.await;
+            assert_eq!(answer.is_err(), fails, "{answer:?}");
+        }
+    }
+}

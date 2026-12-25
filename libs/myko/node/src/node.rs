@@ -104,6 +104,8 @@ pub struct Node<J, S> {
     journal: J,
     env: Env,
     starts: Starts,
+    /// Whether an entry of its own was checked since it was opened.
+    signs_as_named: bool,
     /// How every entry in the journal stands. The shelves in the journal
     /// are a durable copy of this answer, and it is made again from the
     /// journal at open.
@@ -238,6 +240,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             journal,
             env,
             starts,
+            signs_as_named: false,
             engine,
             state,
             build,
@@ -1394,11 +1397,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
         };
         let mut salt = [0; 32];
         self.env.entropy.fill(&mut salt);
-        let entry = Unsigned::new(RuleSet::CURRENT, self.starts, place, content, Salt(salt))
-            .sign(&self.identity.key);
-        let verified = Unverified::from(Delivery::Full(entry.clone()))
-            .verify(&key)
-            .map_err(|_| WriteError::Unbuildable("the node's key did not sign its own entry"))?;
+        let unsigned = Unsigned::new(RuleSet::CURRENT, self.starts, place, content, Salt(salt));
+        // NOTE(ts): the first entry since the node was opened shows that the
+        // signer signs with the key it names. The check costs more than all
+        // the rest of a write, so the entries after it go without.
+        let verified = if self.signs_as_named {
+            unsigned.sign_own(&self.identity.key)
+        } else {
+            let entry = unsigned.sign(&self.identity.key);
+            Unverified::from(Delivery::Full(entry))
+                .verify(&key)
+                .map_err(|_| WriteError::Unbuildable("the node's key did not sign its own entry"))?
+        };
+        self.signs_as_named = true;
+        let Delivery::Full(entry) = verified.delivery().clone() else {
+            return Err(WriteError::Unbuildable(
+                "a node's own write has its content",
+            ));
+        };
         let Placed::Durable(durable) = verified.placed() else {
             return Err(WriteError::Unbuildable("a node's own write is numbered"));
         };

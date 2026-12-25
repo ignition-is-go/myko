@@ -137,11 +137,55 @@ impl Unsigned {
 
     /// Signs with `signer`. The entry is not trusted for that: it becomes a
     /// [`Verified`] only through [`Unverified::verify`], as a received one
-    /// does.
+    /// does. [`Self::sign_own`] is for a node's own.
     #[must_use]
     pub fn sign(self, signer: &impl Signer) -> Entry {
         let signature = signer.sign(&self.bytes);
         self.attach(signature)
+    }
+
+    /// Signs an entry of this process's own, and trusts it without checking
+    /// the signature that was made just now. The content hash was made here
+    /// too. The caller has seen a signature of `signer` match before, so it
+    /// knows that the signer signs with the key it names.
+    ///
+    /// Only an entry that [`Self::new`] built here has this way. An
+    /// [`Unsigned`] is not read from bytes, and is not made of an entry that a
+    /// disk or another node gave:
+    ///
+    /// ```compile_fail
+    /// # use myko_entry::{Entry, Keypair, Verified};
+    /// fn trust(received: Entry, key: &Keypair) -> Verified {
+    ///     received.sign_own(key)
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # use myko_entry::{Entry, Unsigned};
+    /// fn unsign(received: Entry) -> Unsigned {
+    ///     Unsigned::from(received)
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # use myko_entry::{Delivery, Unverified, Keypair, Verified};
+    /// fn trust(received: Unverified, key: &Keypair) -> Verified {
+    ///     received.sign_own(key)
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// # use myko_entry::{Keypair, Unsigned, Verified};
+    /// fn own(built: Unsigned, key: &Keypair) -> Verified {
+    ///     built.sign_own(key)
+    /// }
+    /// ```
+    #[must_use]
+    pub fn sign_own(self, signer: &impl Signer) -> Verified {
+        Verified {
+            key: signer.public(),
+            delivery: Delivery::Full(self.sign(signer)),
+        }
     }
 
     /// Attaches a signature made elsewhere over [`Self::signing_bytes`], and
@@ -177,7 +221,8 @@ impl From<Delivery> for Unverified {
 }
 
 /// A delivery whose signature matched `key` and whose content matched its
-/// header's hash. [`Unverified::verify`] is the only way to make one.
+/// header's hash. [`Unverified::verify`] makes one of anything, and
+/// [`Unsigned::sign_own`] of what this process built and signed itself.
 ///
 /// ```compile_fail
 /// # use myko_entry::{Delivery, Verified};
@@ -229,7 +274,7 @@ impl Verified {
         self.delivery.header()
     }
 
-    /// The key the signature was checked against.
+    /// The key the signature is of.
     #[must_use]
     pub const fn key(&self) -> PublicKey {
         self.key

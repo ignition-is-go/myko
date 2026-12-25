@@ -20,10 +20,10 @@ use std::{
 };
 
 use common::{
+    edited::{EditedRow, EditedRowId},
     held::{LIMIT, Release, open, spawn},
     user::command,
 };
-use edited::{NamedRow, NamedRowId};
 use item::MeterRow;
 use myko::{
     command::CommandHandler as _,
@@ -43,16 +43,6 @@ mod item {
     pub struct MeterRow {
         pub level: u64,
         pub text: String,
-    }
-}
-
-mod edited {
-    use myko::prelude::*;
-
-    /// What a user edits.
-    #[myko_item(undoable)]
-    pub struct NamedRow {
-        pub value: i64,
     }
 }
 
@@ -97,7 +87,7 @@ fn values_that_nobody_waits_for_take_no_more_memory_the_longer_the_disk_hangs() 
     let edit = |tx: &str, id: &str, value: i64| {
         let ann = command(&context, "ann", tx);
         let id = id.into();
-        let (written, unstored) = Operation::run(|| ann.emit_set(&NamedRow { id, value }));
+        let (written, unstored) = Operation::run(|| ann.emit_set(&EditedRow { id, value }));
         written.unwrap();
         unstored
     };
@@ -170,7 +160,7 @@ fn values_that_nobody_waits_for_take_no_more_memory_the_longer_the_disk_hangs() 
         let level = events.first().unwrap().event.item.get("level").cloned();
         assert_eq!(level, Some(number.into()));
     }
-    let values: Vec<_> = events(NamedRow::ENTITY_NAME_STATIC, "n1")
+    let values: Vec<_> = events(EditedRow::ENTITY_NAME_STATIC, "n1")
         .iter()
         .rev()
         .map(|event| event.event.item["value"].as_i64().unwrap())
@@ -181,8 +171,8 @@ fn values_that_nobody_waits_for_take_no_more_memory_the_longer_the_disk_hangs() 
     }
     .execute(command(&context, "ann", "u1"));
     undone.unwrap();
-    let id = NamedRowId::from(Arc::<str>::from("n1"));
-    let value = context.entity_snapshot::<NamedRow>(&id).unwrap().value;
+    let id = EditedRowId::from(Arc::<str>::from("n1"));
+    let value = context.entity_snapshot::<EditedRow>(&id).unwrap().value;
     assert_eq!(value, edits - 1);
 
     drop((server, context, persister, history));

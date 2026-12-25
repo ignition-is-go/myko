@@ -338,7 +338,7 @@ impl Unstored {
         }
         let (done, stored) = flume::bounded(1);
         self.when_stored(move |outcome| drop(done.send(outcome)));
-        stored.recv().unwrap_or_else(|_| {
+        super::aside(|| stored.recv()).unwrap_or_else(|_| {
             Err(NotStored::Unknown(
                 "the store went away and gave no answer".to_owned(),
             ))

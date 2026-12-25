@@ -25,9 +25,20 @@ pub fn begin_undo_history(
         "undo-boundary",
     ));
     let ctx = CommandContext::new("myko:undo-history-boundary".into(), request, server.clone());
-    ctx.emit_set(&UndoHistoryBoundary { id: id.into() })
-        .map_err(|error| error.message)?;
+    // Another caller can have begun it since, and is not on the disk yet.
+    let begins = server.registry.coordinate_exclusive(|| {
+        let boundary = UndoHistoryBoundary { id: id.into() };
+        if server
+            .entity_snapshot::<UndoHistoryBoundary>(&boundary.id)
+            .is_some()
+        {
+            return Ok(false);
+        }
+        ctx.emit_set(&boundary)
+            .map_err(|error| error.message)
+            .map(|()| true)
+    })?;
     drop(ctx);
     server.settle_history()?;
-    Ok(true)
+    Ok(begins)
 }

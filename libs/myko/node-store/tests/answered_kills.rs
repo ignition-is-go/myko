@@ -129,7 +129,15 @@ impl Drop for Server {
     }
 }
 
+/// Another program can take the port before the server does, and it then takes
+/// another one.
 fn spawn(folder: &Path, hang_after: Option<Duration>) -> (Server, SocketAddr) {
+    (0..10)
+        .find_map(|_| try_spawn(folder, hang_after))
+        .expect("the server ends before it listens")
+}
+
+fn try_spawn(folder: &Path, hang_after: Option<Duration>) -> Option<(Server, SocketAddr)> {
     let address = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -138,7 +146,7 @@ fn spawn(folder: &Path, hang_after: Option<Duration>) -> (Server, SocketAddr) {
     if let Some(after) = hang_after {
         command.env(HANG_ENV, after.as_millis().to_string());
     }
-    let server = Server(
+    let mut server = Server(
         command
             .args(["-c", r#"ulimit -c 0; ulimit -f 4194304; exec "$0" "$@""#])
             .arg(std::env::current_exe().unwrap())
@@ -153,9 +161,12 @@ fn spawn(folder: &Path, hang_after: Option<Duration>) -> (Server, SocketAddr) {
     let deadline = Instant::now() + LIMIT;
     while TcpStream::connect(address).is_err() {
         assert!(Instant::now() < deadline, "the server did not listen");
+        if server.0.try_wait().unwrap().is_some() {
+            return None;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
-    (server, address)
+    Some((server, address))
 }
 
 struct Caller(MykoClient);

@@ -249,6 +249,14 @@ impl StoresOperations for AtOnce {
     fn ended(&self, _id: OperationId, then: WhenStored) {
         then(Ok(()));
     }
+
+    fn ended_without_a_write(&self, _id: OperationId, then: WhenStored) {
+        then(Ok(()));
+    }
+
+    fn is_settled(&self) -> bool {
+        true
+    }
 }
 
 impl Log {

@@ -43,6 +43,16 @@ pub mod note {
     }
 }
 
+pub mod edited {
+    use myko::prelude::*;
+
+    /// What a user edits, and can undo.
+    #[myko_item(undoable)]
+    pub struct EditedRow {
+        pub value: i64,
+    }
+}
+
 pub mod tag {
     use myko::prelude::*;
 
