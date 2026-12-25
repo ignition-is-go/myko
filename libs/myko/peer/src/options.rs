@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::PublicKey;
+use myko_node::Limits;
 
 use crate::{channel::Channel, hub::kind};
 
@@ -82,8 +83,8 @@ pub struct Options {
     pub guest_bytes: usize,
     /// The longest ask, answer or message from a peer that is named here or
     /// may read a root. One that is longer than a frame comes in parts, one
-    /// after another on each channel, so this is all that is held for one
-    /// peer in parts of one channel.
+    /// after another on each channel, and what is held or announced of those
+    /// on all channels together is no more than this.
     pub whole_bytes: usize,
     /// How many bytes for one peer and channel the driver has at a time,
     /// besides the frame it writes. The rest waits here, where the kinds take
@@ -116,14 +117,23 @@ pub struct Options {
     /// endpoint of a peer that is named has a place of its own besides.
     pub strangers: usize,
     /// How many peers may be connected that are not named here and may read
-    /// nothing here.
+    /// nothing here. One more takes the place of the one that was of no use
+    /// for longest, unless all are being answered.
     pub guests: usize,
     /// How many of these may come from one endpoint.
     pub guests_each: usize,
-    /// How long nothing may come of a peer that owes an answer. Then it is cut
-    /// off. While anything comes, or the peer says that it still gets what
-    /// this node sends, the line is slow and not silent.
+    /// How long an ask may come no nearer to its answer. Then the peer is cut
+    /// off, whatever else comes of it. It comes nearer with each byte of its
+    /// answer, with each byte of an answer to an ask that left before it, and
+    /// when the peer got more of what went before it or of itself.
     pub answer_ms: u64,
+    /// How many replies of one walk may bring nothing that this node believes,
+    /// as [`myko_node::Limits::idle`]. Past it the peer is not asked about the
+    /// root again on the same connection.
+    pub walk_idle: u64,
+    /// The bytes kept of one peer and root that this node does not believe
+    /// yet, as [`myko_node::Limits::unproved`].
+    pub walk_unproved: usize,
     /// How often a node walks every root again though no news came. News is
     /// not lost while a connection lives, so this is a second line.
     pub refresh_ms: u64,
@@ -147,6 +157,11 @@ pub struct Options {
     pub shares: Shares,
 }
 
+const WALK: Limits = Limits {
+    idle: 1_024,
+    unproved: 8 * 1024 * 1024,
+};
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -167,6 +182,8 @@ impl Default for Options {
             guests: 64,
             guests_each: 4,
             answer_ms: 30_000,
+            walk_idle: WALK.idle,
+            walk_unproved: WALK.unproved,
             refresh_ms: 60_000,
             rights: 1000,
             seen_ms: 60_000,
@@ -198,21 +215,23 @@ impl Options {
             &mut self.guests,
             &mut self.guests_each,
             &mut self.rights,
+            &mut self.walk_unproved,
         ] {
             if *size == 0 {
                 *size = usize::MAX;
             }
         }
-        for time in [
+        for count in [
             &mut self.hello_ms,
             &mut self.answer_ms,
             &mut self.refresh_ms,
             &mut self.seen_ms,
             &mut self.again_most_ms,
             &mut self.later_ms,
+            &mut self.walk_idle,
         ] {
-            if *time == 0 {
-                *time = u64::MAX;
+            if *count == 0 {
+                *count = u64::MAX;
             }
         }
         if self.lull_after == 0 {
@@ -230,6 +249,13 @@ impl Options {
             _ => Channel::Live,
         };
         self.channels.get(of).copied().unwrap_or_else(own)
+    }
+
+    pub(crate) const fn walk(&self) -> Limits {
+        Limits {
+            idle: self.walk_idle,
+            unproved: self.walk_unproved,
+        }
     }
 
     pub(crate) const fn patience(&self) -> Patience {

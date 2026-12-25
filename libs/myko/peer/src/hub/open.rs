@@ -89,7 +89,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             }
             self.close(other, Closing::Replaced);
         }
-        let mut open = Open::new(hello.key, hello.run);
+        let mut open = Open::new(hello.key, hello.run, self.now);
         let Some(roots) = self.or_stop(self.node.roots()) else {
             return;
         };
@@ -102,7 +102,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             }
         }
         let is_named = self.named.contains_key(&hello.key);
-        if open.reads.is_empty() && !is_named && !self.has_room_for_guest(origin) {
+        if open.reads.is_empty() && !is_named && !self.make_room_for_guest(origin) {
             return self.end(id, Closing::Busy, Closing::Busy);
         }
         if is_named && let Some(origin) = origin {
@@ -125,17 +125,33 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.walk_all_of(&hello.key);
     }
 
-    /// Whether one more guest may come, and one more from there.
-    fn has_room_for_guest(&self, origin: Option<Origin>) -> bool {
-        let (mut all, mut from_there) = (0_usize, 0_usize);
-        for link in self.open.values().filter(|link| !self.is_trusted(**link)) {
-            all = all.saturating_add(1);
-            let from = self.links.get(link).and_then(|link| link.origin);
-            if origin.is_some() && from == origin {
-                from_there = from_there.saturating_add(1);
+    /// Whether one more guest may come from there. When the places are taken,
+    /// all of them or those of its endpoint, the guest that was of no use for
+    /// longest goes. None goes that is being answered.
+    fn make_room_for_guest(&mut self, origin: Option<Origin>) -> bool {
+        let mut guests = Vec::new();
+        for id in self.open.values().filter(|id| !self.is_trusted(**id)) {
+            if let Some(link) = self.links.get(id)
+                && let Stage::Open(open) = &link.stage
+            {
+                let is_from_there = origin.is_some() && link.origin == origin;
+                guests.push((open.served, *id, is_from_there, link.is_busy()));
             }
         }
-        all < self.options.guests && from_there < self.options.guests_each
+        let from_there = guests.iter().filter(|(_, _, is, _)| *is).count();
+        let is_there_full = from_there >= self.options.guests_each;
+        if !is_there_full && guests.len() < self.options.guests {
+            return true;
+        }
+        let idle = guests
+            .into_iter()
+            .filter(|(_, _, is_from_there, is_busy)| !is_busy && (*is_from_there || !is_there_full))
+            .min();
+        let Some((_, id, ..)) = idle else {
+            return false;
+        };
+        self.close(id, Closing::Busy);
+        true
     }
 
     /// Whether the connection `old` stays when `new` comes with `hello`.

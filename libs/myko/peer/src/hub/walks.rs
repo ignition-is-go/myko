@@ -6,6 +6,7 @@ use myko_entry::{
     Ask, Content, Delivery, Holder, NodeId, Opened, Part, PublicKey, Root, Signer, Statement,
 };
 use myko_journal::{Journal, JournalError, Record};
+use myko_node::End;
 
 use super::{
     Closing, Event, Hub, LinkId, kind,
@@ -252,10 +253,25 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         let had = open.reads.get(&root);
         let (is_new, is_other) = (had.is_none(), had != Some(&parts));
+        let is_less = had
+            .into_iter()
+            .flatten()
+            .any(|part| !parts.iter().any(|now| part.is_within(now)));
         if is_all || is_news || is_other {
             *open.news.entry(root).or_default() |= is_news || is_other;
         }
         open.reads.insert(root, parts);
+        // NOTE(ts): an answer that waits was made while the peer might read
+        // more. It asks again, and is answered by what it may read now.
+        if is_less
+            && let Some(link) = self.links.get_mut(&id)
+            && !link.recall(kind::WALK)
+        {
+            return self.close(id, Closing::Withdrawn);
+        }
+        let Some(open) = self.opened(id) else {
+            return;
+        };
         if is_other {
             // NOTE(ts): a peer that may read something somewhere is not shut
             // out, so it may be asked about other roots again.
@@ -535,7 +551,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 }
                 continue;
             }
-            let wants = self.wants;
+            let (wants, limits) = (self.wants, self.options.walk());
             let Some(open) = self.opened(id) else {
                 return;
             };
@@ -547,7 +563,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 // What is wanted is the same, so the walk goes on.
                 running.again = false;
             } else {
-                let Some(walk) = self.or_stop(self.node.walk(root, *peer)) else {
+                let Some(walk) = self.or_stop(self.node.walk_within(root, *peer, limits)) else {
                     return;
                 };
                 if let Some(course) = self.course(id, &root) {
@@ -584,17 +600,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Some(asked) = self.or_stop(self.node.ask(&mut running.walk, space)) else {
             return;
         };
-        let (now, patience) = (self.now, self.options.patience());
         let Some(ask) = asked else {
-            if let Some(course) = self.course(id, &root) {
-                if running.got {
-                    course.empty = 0;
-                    course.stuck = None;
-                } else {
-                    course.brought_nothing(now, patience);
-                }
-            }
-            return;
+            return self.is_over(id, peer, root, &running);
         };
         let theirs = self.links.get(&id).map_or(0, Link::whole_bytes);
         let size = ask.len().saturating_add(kind::WALK.len());
@@ -607,6 +614,46 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             && let Some(course) = self.course(id, &root)
         {
             course.running = Some(running);
+        }
+    }
+
+    /// Notes how a walk ended.
+    fn is_over(&mut self, id: LinkId, peer: &PublicKey, root: Root, running: &Running) {
+        let (now, patience) = (self.now, self.options.patience());
+        let Some(course) = self.course(id, &root) else {
+            return;
+        };
+        if running.got {
+            course.empty = 0;
+            course.stuck = None;
+        } else {
+            course.brought_nothing(now, patience);
+        }
+        match running.walk.end() {
+            Some(End::Fault(fault)) => {
+                course.at_fault = true;
+                self.faults.entry(*peer).or_default().insert(root, fault);
+                self.events.push(Event::AtFault {
+                    peer: *peer,
+                    root,
+                    fault,
+                });
+            }
+            Some(End::Through | End::Full) => {
+                // NOTE(ts): an earlier walk began the last pass, so this end
+                // speaks of what the peer held then.
+                course.due |= running.walk.is_resumed();
+                if let Some(faults) = self.faults.get_mut(peer) {
+                    faults.remove(&root);
+                    if faults.is_empty() {
+                        self.faults.remove(peer);
+                    }
+                }
+            }
+            // NOTE(ts): a later walk may do better. One that brought nothing
+            // waits for news or the refresh, or it would begin again for ever.
+            Some(End::BrokenOff) => course.due |= running.got,
+            Some(End::Refused) | None => {}
         }
     }
 

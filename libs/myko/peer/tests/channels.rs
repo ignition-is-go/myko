@@ -1,5 +1,4 @@
-//! What goes on which channel, what each order on the line was good for, and
-//! when a line is silent.
+//! What goes on which channel, and what each order on the line was good for.
 
 #![allow(clippy::panic_in_result_fn)]
 
@@ -7,7 +6,7 @@ mod common;
 
 use common::{
     Dice, Net, Outcome, TestHub, group,
-    hand::{BINDING, Hand, LINK, alone, asks, closed, frames, terms},
+    hand::{BINDING, Hand, LINK, alone, asks, closed, frames, give_on, quiet, terms},
     options,
 };
 use myko_entry::{
@@ -36,40 +35,6 @@ fn bytes_on(released: &Released, on: Channel) -> usize {
         _ => None,
     });
     sent.sum()
-}
-
-/// A hub with a named peer that knows its kinds, all of whose asks for walks
-/// and news are answered with nothing.
-fn quiet(settings: Options) -> Outcome<(Net, Hand)> {
-    let (mut net, _) = alone(settings)?;
-    let hand = Hand::new("server 1");
-    let hub = net.hub(0)?;
-    for name in [kind::VOTE, kind::LIVE, "other", "echo"] {
-        hub.on(name, Limit::NONE, Box::new(|_, _, body| Ok(body.to_vec())));
-    }
-    hub.name(hand.keys.public(), About::Everything);
-    hand.enter(hub);
-    let mut terms = terms();
-    terms.answer_ms = 4000;
-    for name in [kind::VOTE, kind::LIVE, "other", "echo"] {
-        terms.kinds.push(name.into());
-    }
-    let mut waiting = asks(&hand.give(hub, &Frame::Terms(terms)));
-    while let Some((id, kind, _)) = waiting.pop() {
-        let body = if kind == kind::NEWS {
-            Vec::new()
-        } else {
-            myko_entry::Reply::Nothing.encode()
-        };
-        let outcome = Given::Body(body);
-        waiting.extend(asks(&hand.give(hub, &Frame::Answer { id, outcome })));
-    }
-    Ok((net, hand))
-}
-
-fn give_on(hub: &mut TestHub, channel: Channel, frame: &Frame, now: u64) -> Released {
-    hub.received(LINK, channel, &frame.encode(), now);
-    hub.release(now)
 }
 
 // The order of a connection, which was one stream before.
@@ -524,180 +489,6 @@ fn whatever_channel_is_read_first_all_agree() -> Outcome {
             assert_eq!(net.stored(at)?, all, "seed {seed}");
         }
         assert_eq!(net.closings.len(), 0, "seed {seed}: {:?}", net.closings);
-    }
-    Ok(())
-}
-
-// When a line is silent.
-
-const WAIT: u64 = 1000;
-
-fn asked(settings: Options) -> Outcome<(Net, Hand, u64)> {
-    let settings = Options {
-        answer_ms: WAIT,
-        ..settings
-    };
-    let (mut net, hand) = quiet(settings)?;
-    let hub = net.hub(0)?;
-    let peer = hand.keys.public();
-    let ask = hub.ask(&peer, "echo", vec![1]).ok_or("no ask")?;
-    hub.release(1);
-    Ok((net, hand, ask))
-}
-
-/// What the hub makes of `now`.
-fn tick(hub: &mut TestHub, now: u64) -> (Vec<Closing>, Vec<Frame>) {
-    hub.tick(now);
-    let released = hub.release(now);
-    (closed(&released), frames(&released))
-}
-
-#[test]
-fn an_ask_runs_out_only_when_nothing_comes() -> Outcome {
-    let (mut net, _, _) = asked(options())?;
-    let hub = net.hub(0)?;
-    // The same frame comes on, a little more of it each time.
-    for step in 1..=20 {
-        hub.moved(
-            LINK,
-            Channel::Bulk,
-            1000 * usize::try_from(step)?,
-            step * 900,
-        );
-        assert_eq!(tick(hub, step * 900 + 50).0, []);
-    }
-    // So does a whole one of another kind, and parts of an answer to
-    // something else.
-    let tell = Frame::Tell {
-        kind: kind::LIVE.into(),
-        body: vec![1],
-    };
-    give_on(hub, Channel::Live, &tell, 18_900);
-    assert_eq!(tick(hub, 19_800).0, []);
-    let part = Frame::Part {
-        left: 500,
-        bytes: vec![1; 10],
-    };
-    give_on(hub, Channel::Walk, &part, 19_800);
-    assert_eq!(tick(hub, 20_799).0, []);
-    assert_eq!(tick(hub, 20_800).0, [Closing::Silent]);
-    Ok(())
-}
-
-#[test]
-fn an_ask_that_is_still_on_its_way_does_not_run_out() -> Outcome {
-    let (mut net, hand, _) = asked(options())?;
-    let hub = net.hub(0)?;
-    let peer = hand.keys.public();
-    assert!(hub.tell(&peer, kind::LIVE, vec![1; 100_000]));
-    hub.release(1);
-    let hearing = |hub: &mut TestHub, bytes, now| {
-        give_on(hub, Channel::First, &Frame::Hearing { bytes }, now);
-    };
-    // The peer says that it gets more and more of what this node sends.
-    for step in 1..=10 {
-        hearing(hub, step * 1000, step * 900);
-        assert_eq!(tick(hub, step * 900 + 50).0, []);
-    }
-    // Saying the same again, less or more than there is gains it nothing.
-    for bytes in [10_000, 5000, 10_000_000, u64::MAX] {
-        hearing(hub, bytes, 9900);
-    }
-    assert_eq!(tick(hub, 9999).0, []);
-    assert_eq!(tick(hub, 10_000).0, [Closing::Silent]);
-    Ok(())
-}
-
-#[test]
-fn a_node_says_that_it_hears_when_it_says_nothing_else() -> Outcome {
-    let (mut net, hand) = quiet(options())?;
-    let hub = net.hub(0)?;
-    let said = |frames: Vec<Frame>| match frames.as_slice() {
-        [] => None,
-        [Frame::Hearing { bytes }] => Some(*bytes),
-        other => Some(u64::try_from(other.len()).unwrap_or(0)),
-    };
-    let start = 10_000;
-    hub.release(start);
-    let first = said(tick(hub, start).1);
-    // The peer waits four seconds for an answer, so it is told each second.
-    hub.moved(LINK, Channel::Bulk, 1000, start);
-    assert_eq!(said(tick(hub, start + 999).1), None);
-    let one = said(tick(hub, start + 1000).1).ok_or("nothing said")?;
-    assert!(first.is_none_or(|first| first < one));
-    // Nothing new came since, so there is nothing to say.
-    assert_eq!(said(tick(hub, start + 9000).1), None);
-    hub.moved(LINK, Channel::Bulk, 3000, start + 9000);
-    let two = said(tick(hub, start + 10_000).1);
-    assert_eq!(two, Some(one + 2000));
-    // Whatever else goes to the peer says it as well.
-    hub.moved(LINK, Channel::Bulk, 4000, start + 10_000);
-    assert!(hub.tell(&hand.keys.public(), kind::LIVE, vec![1]));
-    hub.release(start + 10_500);
-    assert_eq!(said(tick(hub, start + 11_200).1), None);
-    Ok(())
-}
-
-#[test]
-fn a_frame_that_waits_for_this_node_is_no_silence_of_the_peer() -> Outcome {
-    let (mut net, _, _) = asked(options())?;
-    let hub = net.hub(0)?;
-    hub.waits(LINK, 5000);
-    assert_eq!(tick(hub, 5000).0, []);
-    assert_eq!(tick(hub, 5999).0, []);
-    assert_eq!(tick(hub, 6000).0, [Closing::Silent]);
-    // The same of a proof. One that comes slowly has no more time by that.
-    let hello = net.hub(0)?.options().hello_ms;
-    let hub = net.hub(0)?;
-    hub.attach(LinkId(1), BINDING, None, None, 10_000);
-    hub.waits(LinkId(1), 11_000);
-    hub.moved(LinkId(1), Channel::First, 10, 12_000);
-    assert_eq!(tick(hub, 10_999 + hello).0, []);
-    assert_eq!(tick(hub, 11_000 + hello).0, [Closing::Silent]);
-    Ok(())
-}
-
-// The places of guests.
-
-#[test]
-fn one_endpoint_takes_only_its_share_of_the_places_of_guests() -> Outcome {
-    let come = |hub: &mut TestHub, number: u64, from: Option<u8>| {
-        let mut hand = Hand::new(&format!("guest {number}"));
-        (hand.link, hand.binding) = (LinkId(number), [u8::try_from(number).unwrap_or(0); 32]);
-        let origin = from.map(|from| Origin([from; 32]));
-        hub.attach(hand.link, hand.binding, origin, None, 0);
-        (
-            closed(&hand.give(hub, &Frame::Hello(hand.proof(End::Dialer)))),
-            hand,
-        )
-    };
-    let settings = |guests, guests_each| Options {
-        guests,
-        guests_each,
-        ..options()
-    };
-    let (mut net, _) = alone(settings(5, 2))?;
-    let hub = net.hub(0)?;
-    assert_eq!(come(hub, 1, Some(1)).0, []);
-    let (why, second) = come(hub, 2, Some(1));
-    assert_eq!(why, []);
-    assert_eq!(come(hub, 3, Some(1)).0, [Closing::Busy]);
-    // Others still find a place, until there is none.
-    assert_eq!(come(hub, 4, Some(2)).0, []);
-    // Of a driver that proves no origin nothing can be said.
-    for number in 5..=6 {
-        assert_eq!(come(hub, number, None).0, []);
-    }
-    assert_eq!(come(hub, 7, Some(3)).0, [Closing::Busy]);
-    // Whoever is named takes no place of a guest.
-    hub.name(second.keys.public(), About::Everything);
-    assert_eq!(come(hub, 8, Some(1)).0, []);
-    assert_eq!(come(hub, 9, Some(1)).0, [Closing::Busy]);
-    // Nothing is no limit.
-    let (mut net, _) = alone(settings(0, 0))?;
-    let hub = net.hub(0)?;
-    for number in 1..=200 {
-        assert_eq!(come(hub, number, Some(1)).0, []);
     }
     Ok(())
 }

@@ -2,8 +2,8 @@
 
 use myko_entry::{Keypair, PublicKey, Root, Signer as _};
 use myko_peer::{
-    Binding, Channel, Closing, End, Event, Frame, Hello, LinkId, Options, Out, Outcome as Given,
-    Released, Terms, kind,
+    About, Binding, Channel, Closing, End, Event, Frame, Hello, Limit, LinkId, Options, Out,
+    Outcome as Given, Released, Terms, kind,
 };
 
 use super::{Net, Outcome, TestHub, seed};
@@ -167,4 +167,38 @@ pub fn wrote(hub: &mut TestHub) {
     for channel in Channel::ALL {
         hub.sent(LINK, channel);
     }
+}
+
+/// A hub with a named peer that knows its kinds, all of whose asks for walks
+/// and news are answered with nothing.
+pub fn quiet(settings: Options) -> Outcome<(Net, Hand)> {
+    let (mut net, _) = alone(settings)?;
+    let hand = Hand::new("server 1");
+    let hub = net.hub(0)?;
+    for name in [kind::VOTE, kind::LIVE, "other", "echo"] {
+        hub.on(name, Limit::NONE, Box::new(|_, _, body| Ok(body.to_vec())));
+    }
+    hub.name(hand.keys.public(), About::Everything);
+    hand.enter(hub);
+    let mut terms = terms();
+    terms.answer_ms = 4000;
+    for name in [kind::VOTE, kind::LIVE, "other", "echo"] {
+        terms.kinds.push(name.into());
+    }
+    let mut waiting = asks(&hand.give(hub, &Frame::Terms(terms)));
+    while let Some((id, kind, _)) = waiting.pop() {
+        let body = if kind == kind::NEWS {
+            Vec::new()
+        } else {
+            myko_entry::Reply::Nothing.encode()
+        };
+        let outcome = Given::Body(body);
+        waiting.extend(asks(&hand.give(hub, &Frame::Answer { id, outcome })));
+    }
+    Ok((net, hand))
+}
+
+pub fn give_on(hub: &mut TestHub, channel: Channel, frame: &Frame, now: u64) -> Released {
+    hub.received(LINK, channel, &frame.encode(), now);
+    hub.release(now)
 }

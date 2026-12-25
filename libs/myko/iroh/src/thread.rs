@@ -36,7 +36,7 @@ struct Line {
     last: Option<Channel>,
 }
 
-/// The frames that were taken, each with who waits to read the next.
+/// Who waits to read the frame after a proof that was taken.
 type Taken = Vec<(LinkId, oneshot::Sender<()>)>;
 
 struct Owner<J: Journal, S: Signer> {
@@ -209,8 +209,10 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                 self.ticked = Instant::now();
                 let now = self.clock.now();
                 for (id, lane) in &self.lanes {
-                    if lane.has_frame() {
-                        self.hub.waits(*id, now);
+                    for channel in Channel::ALL {
+                        if lane.frames.of(channel).is_some() {
+                            self.hub.waits(*id, channel, now);
+                        }
                     }
                 }
                 self.hub.tick(now);
@@ -313,17 +315,23 @@ impl<J: Journal, S: Signer> Owner<J, S> {
         }
     }
 
-    /// Gives the connections their turns, for as long as a round lasts.
-    /// Answers the classes that had something written.
+    /// Gives each connection that has something to do one turn, for as long as
+    /// a round lasts. Answers the classes that had something written.
+    ///
+    /// There is one frame here of each channel. So a connection that got a
+    /// turn for each would get one for each channel it uses.
     fn take_turns(&mut self, read: &mut Taken, load: &mut Load) -> BTreeSet<Class> {
         let most = Duration::from_millis(self.shared.options.round_ms);
         let began = Instant::now();
         let mut writers = BTreeSet::new();
+        let mut has_more = Vec::new();
         while let Some((class, id)) = self.turns.take_turn() {
             let started = Instant::now();
             let before = self.hub.writes();
-            if let Some(lane) = self.lanes.remove(&id) {
-                self.serve(id, lane, read);
+            if let Some(lane) = self.lanes.remove(&id)
+                && self.serve(id, lane, read)
+            {
+                has_more.push(id);
             }
             if self.hub.writes() != before {
                 writers.insert(class);
@@ -336,13 +344,16 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                 break;
             }
         }
+        for id in has_more {
+            self.turns.wait(self.hub.class(id), id);
+        }
         writers
     }
 
     /// One turn of a connection: it is let in, and one frame of it is heard,
     /// whichever channel that is on. It is let go when it is gone and all of
-    /// it was heard.
-    fn serve(&mut self, id: LinkId, mut lane: Lane, read: &mut Taken) {
+    /// it was heard. Answers whether it has more to do.
+    fn serve(&mut self, id: LinkId, mut lane: Lane, read: &mut Taken) -> bool {
         let now = self.clock.now();
         if let Some(fresh) = lane.fresh.take() {
             let from = fresh.connection.remote_id();
@@ -350,7 +361,7 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             if lane.closed && fresh.dialed.is_none() {
                 let count = self.turned_away.entry(None).or_default();
                 *count = count.saturating_add(1);
-                return;
+                return false;
             }
             self.lines.insert(
                 id,
@@ -368,7 +379,7 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                 .attach(id, fresh.binding, Some(origin), fresh.dialed, now);
         }
         let Some(open) = self.lines.get_mut(&id) else {
-            return;
+            return false;
         };
         let has_some = |channel| lane.frames.of(channel).is_some();
         if let Some(channel) = Channel::next(open.was_first, open.last, has_some) {
@@ -381,9 +392,8 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             }
         }
         if lane.has_frame() {
-            self.turns.wait(self.hub.class(id), id);
             self.lanes.insert(id, lane);
-            return;
+            return true;
         }
         if let Some(why) = lane.broke {
             self.hub.broke(id, why, now);
@@ -392,15 +402,26 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             self.hub.closed(id, now);
             self.lines.remove(&id);
         }
+        false
     }
 
     fn hear(&mut self, (id, channel): (LinkId, Channel), arrived: Arrived, read: &mut Taken) {
         let now = self.clock.now();
         match arrived.read {
-            Read::Proof(proof) => self.hub.proved(id, proof, now),
-            Read::Frame(bytes) => self.hub.received(id, channel, &bytes, now),
+            // NOTE(ts): how long the next frame may be is known only after
+            // the round.
+            Read::Proof(proof) => {
+                self.hub.proved(id, proof, now);
+                read.push((id, arrived.next));
+            }
+            // NOTE(ts): the next one is read while this one is heard. After it,
+            // a peer that uses one channel would miss each second round, and
+            // one that uses more would not.
+            Read::Frame(bytes) => {
+                arrived.next.send(()).ok();
+                self.hub.received(id, channel, &bytes, now);
+            }
         }
-        read.push((id, arrived.next));
     }
 
     /// Says how many strangers were turned away, in few words however many
@@ -461,6 +482,9 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                     *count = count.saturating_add(1);
                 }
                 event => {
+                    if let Event::AtFault { peer, root, fault } = &event {
+                        tracing::warn!(%peer, %root, ?fault, "a peer did not answer as a node does");
+                    }
                     let is_of_guest = self.is_of_guest(&event);
                     is_other |= !is_of_guest
                         && matches!(event, Event::Opened { .. } | Event::Closed { .. });

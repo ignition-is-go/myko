@@ -8,7 +8,7 @@ use myko_node::Walk;
 use super::{LinkId, Origin, Out};
 use crate::{
     channel::{Channel, Each},
-    frame::{Binding, End, Frame, Front, OVERHEAD, Terms},
+    frame::{Binding, End, Frame, Front, OVERHEAD, Outcome, Start, Terms},
     options::Patience,
 };
 
@@ -31,8 +31,20 @@ pub(super) enum Awaited {
 pub(super) struct Pending {
     pub what: Awaited,
     pub kind: String,
-    /// When it was asked.
+    pub channel: Channel,
+    /// When it last came nearer to its answer. At first, when it was asked.
     pub at: u64,
+    /// When all of it had gone to the driver.
+    pub left: Option<Left>,
+}
+
+/// Where an ask is among what this node sent.
+#[derive(Clone, Copy)]
+pub(super) struct Left {
+    /// Its place among all asks of the connection, in the order they left.
+    place: u64,
+    /// The bytes of its channel up to its end.
+    upto: u64,
 }
 
 /// The walks of one root from one peer. There is one at a time.
@@ -50,6 +62,9 @@ pub(super) struct Course {
     /// The peer may not be asked about the root, as far as was known when it
     /// was last looked up.
     pub barred: bool,
+    /// The peer did not answer as a node does. It is not asked about the root
+    /// again on this connection.
+    pub at_fault: bool,
     /// When the last one started.
     pub started: u64,
     /// The bytes and the limit that the program was last told of.
@@ -77,7 +92,7 @@ impl Course {
     pub(super) fn is_ready(&self, now: u64) -> bool {
         let running = self.running.as_ref();
         let has_more = running.map_or(self.due, |running| running.again);
-        has_more && self.after <= now && !self.barred
+        has_more && self.after <= now && !self.barred && !self.at_fault
     }
 
     fn wait(&mut self, now: u64, wait: u64) {
@@ -101,6 +116,14 @@ pub(super) struct Running {
 pub(super) struct Partial {
     pub bytes: Vec<u8>,
     pub left: u64,
+    pub start: Start,
+}
+
+impl Partial {
+    /// The size of the whole message.
+    pub(super) fn size(&self) -> u64 {
+        long(self.bytes.len()).saturating_add(self.left)
+    }
 }
 
 pub(super) struct Open {
@@ -133,10 +156,12 @@ pub(super) struct Open {
     pub courses: BTreeMap<Root, Course>,
     /// The root that was asked about last, so that each gets its turn.
     pub last: Option<Root>,
+    /// When it was last answered something, or when it came.
+    pub served: u64,
 }
 
 impl Open {
-    pub(super) fn new(key: PublicKey, run: [u8; 16]) -> Self {
+    pub(super) fn new(key: PublicKey, run: [u8; 16], now: u64) -> Self {
         Self {
             key,
             run,
@@ -155,18 +180,55 @@ impl Open {
             heard: BTreeMap::new(),
             courses: BTreeMap::new(),
             last: None,
+            served: now,
         }
     }
 
     /// Notes an ask and gives it its number.
-    pub(super) fn note_ask(&mut self, kind: &str, what: Awaited, at: u64) -> u64 {
+    pub(super) fn note_ask(&mut self, kind: &str, channel: Channel, what: Awaited, at: u64) -> u64 {
         let ask = self.next;
         self.next = self.next.wrapping_add(1);
         let kind = kind.to_owned();
         let count = self.asked.entry(kind.clone()).or_default();
         *count = count.saturating_add(1);
-        self.pending.insert(ask, Pending { what, kind, at });
+        let pending = Pending {
+            what,
+            kind,
+            channel,
+            at,
+            left: None,
+        };
+        self.pending.insert(ask, pending);
         ask
+    }
+
+    /// Something came of the answer to an ask. That brings the ask nearer to
+    /// its end, and those that left after it, since the peer sends what is
+    /// older first. One that left before gains nothing by it, or new asks
+    /// could put off the end of an old one for ever.
+    pub(super) fn is_answered(&mut self, ask: u64, now: u64) {
+        let Some(answered) = self.pending.get_mut(&ask) else {
+            return;
+        };
+        answered.at = now;
+        let Some(before) = answered.left else {
+            return;
+        };
+        for pending in self.pending.values_mut() {
+            if pending.left.is_none_or(|left| left.place > before.place) {
+                pending.at = now;
+            }
+        }
+    }
+
+    /// The bytes of the messages of which parts came, all of what they are to
+    /// be, but for those on `channel`.
+    pub(super) fn held_besides(&self, channel: Channel) -> u64 {
+        Channel::ALL
+            .into_iter()
+            .filter(|other| *other != channel)
+            .filter_map(|other| self.partial.of(other).as_ref())
+            .fold(0, |sum, partial| sum.saturating_add(partial.size()))
     }
 
     /// Takes an ask off the list. `None` when it was answered before, or
@@ -194,10 +256,27 @@ struct Message {
     bytes: Vec<u8>,
     /// How many of them went in parts.
     gone: usize,
-    /// The ask it answers.
-    answers: Option<u64>,
-    /// What counts towards the messages that want no answer.
-    told: usize,
+    what: Sent,
+    /// Its place among all messages of the connection.
+    place: u64,
+}
+
+/// What a message is to the connection.
+#[derive(Clone, Copy)]
+pub(super) enum Sent {
+    Ask(u64),
+    Answer(u64),
+    /// It wants no answer, and counts so many bytes towards those that wait.
+    Told(usize),
+}
+
+impl Sent {
+    const fn told(self) -> usize {
+        match self {
+            Self::Told(bytes) => bytes,
+            Self::Ask(_) | Self::Answer(_) => 0,
+        }
+    }
 }
 
 /// A frame that the driver has and has not taken yet.
@@ -206,6 +285,46 @@ struct Handed {
     told: usize,
     /// The kind of the answer that is whole with it.
     answered: Option<String>,
+}
+
+/// A frame for the driver.
+struct Given {
+    bytes: Vec<u8>,
+    /// The kind of the message that ends with it, and what that is.
+    ends: Option<(String, Sent)>,
+    /// The size of the message that begins with it and has more parts.
+    begins: Option<u64>,
+    is_last_part: bool,
+}
+
+/// A long message that the other end may still hold in parts.
+struct Underway {
+    size: u64,
+    /// The bytes of its channel up to its end, once all of it left.
+    upto: Option<u64>,
+}
+
+/// Which messages in parts may begin.
+#[derive(Clone, Copy)]
+struct Room {
+    /// The longest one that fits. `None` when any does.
+    size: Option<u64>,
+    /// Only one that is older than this. The one with this place waits until
+    /// there is room for it, and would do so for ever if younger ones took it.
+    before: u64,
+}
+
+impl Room {
+    fn fits(self, size: usize) -> bool {
+        self.size.is_none_or(|most| long(size) <= most)
+    }
+}
+
+/// Something that arrives, or came and waits for its turn at the driver.
+#[derive(Clone, Copy)]
+struct Arriving {
+    began: u64,
+    last: u64,
 }
 
 /// What is to go on one channel.
@@ -228,22 +347,16 @@ struct Lane {
 #[derive(Default)]
 struct Coming {
     /// The bytes of whole frames, and of those that are not whole yet.
-    whole: u64,
+    whole: Each<u64>,
     arriving: Each<u64>,
-    /// How much it was when something last left for the other end, and since
-    /// when there is more.
-    said: u64,
+    /// Since when there is more than the other end was told of.
     since: Option<u64>,
+    /// The bytes of messages in parts that became whole since then.
+    long: u64,
     /// What the other end said last that it got.
-    theirs: u64,
-}
-
-impl Coming {
-    fn all(&self) -> u64 {
-        Channel::ALL.into_iter().fold(self.whole, |sum, channel| {
-            sum.saturating_add(*self.arriving.of(channel))
-        })
-    }
+    theirs: Each<u64>,
+    /// The frames that are not taken in yet.
+    now: Each<Option<Arriving>>,
 }
 
 pub(super) struct Link {
@@ -254,16 +367,24 @@ pub(super) struct Link {
     /// Where its other end is, as far as the driver proved that.
     pub origin: Option<Origin>,
     pub since: u64,
-    /// When something last came that shows that the line is not silent.
-    pub heard: u64,
     coming: Coming,
     /// What the driver is to do next. Dropped when the connection ends.
     out: Vec<Out>,
     lanes: Each<Lane>,
+    /// How many messages and asks there were so far.
+    messages: u64,
+    asks: u64,
+    /// The bytes given to the driver that the other end counts.
+    handed: Each<u64>,
+    underway: Each<VecDeque<Underway>>,
     /// How many answers of each kind the driver has not taken whole.
     answers: BTreeMap<String, usize>,
     pub sent: (u64, u64),
     pub received: (u64, u64),
+}
+
+fn long(size: usize) -> u64 {
+    u64::try_from(size).unwrap_or(u64::MAX)
 }
 
 fn small(size: u64) -> usize {
@@ -291,10 +412,13 @@ impl Link {
             end,
             origin,
             since,
-            heard: since,
             coming: Coming::default(),
             out: Vec::new(),
             lanes: Each::default(),
+            messages: 0,
+            asks: 0,
+            handed: Each::default(),
+            underway: Each::default(),
             answers: BTreeMap::new(),
             sent: (0, 0),
             received: (0, 0),
@@ -348,41 +472,146 @@ impl Link {
 
     /// Gives a frame of the connection itself to the driver at once.
     pub(super) fn hand(&mut self, id: LinkId, frame: &Frame) {
-        let frame = Handed::of(frame.encode(), 0, None);
-        self.hand_over(id, Channel::First, frame);
+        let bytes = frame.encode();
+        if !matches!(frame, Frame::Hello(_) | Frame::Hearing(_)) {
+            let handed = self.handed.of_mut(Channel::First);
+            *handed = handed.saturating_add(long(bytes.len()));
+        }
+        self.hand_over(id, Channel::First, bytes, 0, None);
     }
 
-    fn hand_over(&mut self, id: LinkId, channel: Channel, (bytes, handed): (Vec<u8>, Handed)) {
+    fn hand_over(
+        &mut self,
+        id: LinkId,
+        channel: Channel,
+        bytes: Vec<u8>,
+        told: usize,
+        answered: Option<String>,
+    ) {
         add(&mut self.sent, bytes.len());
         let lane = self.lanes.of_mut(channel);
         lane.handed_bytes = lane.handed_bytes.saturating_add(bytes.len());
-        lane.handed.push_back(handed);
+        lane.handed.push_back(Handed {
+            bytes: bytes.len(),
+            told,
+            answered,
+        });
         self.out.push(Out::Send(id, channel, bytes));
     }
 
-    /// Has a message of a kind wait for its turn on a channel. `answers` is
-    /// the ask it answers.
-    pub(super) fn put(
-        &mut self,
-        channel: Channel,
-        kind: &str,
-        bytes: Vec<u8>,
-        answers: Option<u64>,
-        told: usize,
-    ) {
-        if answers.is_some() {
+    /// Gives the driver a message, or a part of one, and notes how far that
+    /// brings the channel.
+    fn give(&mut self, id: LinkId, channel: Channel, given: Given) {
+        let handed = self.handed.of_mut(channel);
+        *handed = handed.saturating_add(long(given.bytes.len()));
+        let upto = *handed;
+        let underway = self.underway.of_mut(channel);
+        if let Some(size) = given.begins {
+            underway.push_back(Underway { size, upto: None });
+        }
+        if given.is_last_part
+            && let Some(last) = underway.back_mut()
+        {
+            last.upto = Some(upto);
+        }
+        let (mut told, mut answered) = (0, None);
+        if let Some((kind, what)) = given.ends {
+            told = what.told();
+            match what {
+                Sent::Answer(_) => answered = Some(kind),
+                Sent::Ask(ask) => {
+                    let place = self.asks;
+                    self.asks = place.saturating_add(1);
+                    if let Stage::Open(open) = &mut self.stage
+                        && let Some(pending) = open.pending.get_mut(&ask)
+                    {
+                        pending.left = Some(Left { place, upto });
+                    }
+                }
+                Sent::Told(_) => {}
+            }
+        }
+        self.hand_over(id, channel, given.bytes, told, answered);
+    }
+
+    /// Has a message of a kind wait for its turn on a channel.
+    pub(super) fn put(&mut self, channel: Channel, kind: &str, bytes: Vec<u8>, what: Sent) {
+        if matches!(what, Sent::Answer(_)) {
             let count = self.answers.entry(kind.to_owned()).or_default();
             *count = count.saturating_add(1);
         }
+        let place = self.messages;
+        self.messages = place.saturating_add(1);
         let lane = self.lanes.of_mut(channel);
-        lane.told = lane.told.saturating_add(told);
+        lane.told = lane.told.saturating_add(what.told());
         let queue = lane.queues.entry(kind.to_owned()).or_default();
         queue.push_back(Message {
             bytes,
             gone: 0,
-            answers,
-            told,
+            what,
+            place,
         });
+    }
+
+    /// Puts `later` in place of every answer of a kind that waits, so that the
+    /// other end asks again. Answers false when the driver has one already, or
+    /// a part of one. Only the end of the connection stops those.
+    pub(super) fn recall(&mut self, kind: &str) -> bool {
+        for channel in Channel::ALL {
+            let lane = self.lanes.of_mut(channel);
+            if lane.in_parts.as_deref() == Some(kind)
+                || lane
+                    .handed
+                    .iter()
+                    .any(|frame| frame.answered.as_deref() == Some(kind))
+            {
+                return false;
+            }
+            for message in lane.queues.get_mut(kind).into_iter().flatten() {
+                if let Sent::Answer(id) = message.what {
+                    let outcome = Outcome::Later(0);
+                    message.bytes = Frame::Answer { id, outcome }.encode();
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether it is being answered, or asks or is asked something.
+    pub(super) fn is_busy(&self) -> bool {
+        let is_open = match &self.stage {
+            Stage::Open(open) => {
+                let is_partial = |channel| open.partial.of(channel).is_some();
+                !open.pending.is_empty() || Channel::ALL.into_iter().any(is_partial)
+            }
+            Stage::Listening | Stage::Dialed(_) => false,
+        };
+        is_open || self.answers.values().any(|count| *count > 0)
+    }
+
+    /// Which messages in parts may begin now. The other end holds no more of
+    /// them than it said, all channels together, and what left counts until
+    /// it says that it came.
+    fn room_for_parts(&self, most: usize) -> Room {
+        let all = Channel::ALL.into_iter();
+        let mut underway = all
+            .clone()
+            .flat_map(|channel| self.underway.of(channel))
+            .map(|one| one.size)
+            .peekable();
+        let mut room = Room {
+            size: underway
+                .peek()
+                .is_some()
+                .then(|| underway.fold(long(self.whole_bytes()), u64::saturating_sub)),
+            before: u64::MAX,
+        };
+        for message in all.flat_map(|channel| self.lanes.of(channel).fronts()) {
+            if message.is_to_begin(most) && !room.fits(message.bytes.len()) {
+                room.before = room.before.min(message.place);
+            }
+        }
+        room
     }
 
     /// Gives the driver what it has room for on each channel, from each kind
@@ -395,19 +624,18 @@ impl Link {
             .map_or(usize::MAX, |terms| small(terms.frame_bytes));
         let most = frame.min(ahead);
         for channel in Channel::ALL {
-            while let Some(frame) = self.lanes.of_mut(channel).next(ahead, most) {
-                self.hand_over(id, channel, frame);
+            while self.lanes.of(channel).has_some(ahead) {
+                let room = self.room_for_parts(most);
+                let Some(given) = self.lanes.of_mut(channel).next(most, room) else {
+                    break;
+                };
+                self.give(id, channel, given);
             }
         }
     }
 
     /// What the driver is to do, in order.
     pub(super) fn take_out(&mut self) -> Vec<Out> {
-        // NOTE(ts): whatever leaves shows the other end that it is heard.
-        if self.out.iter().any(|out| matches!(out, Out::Send(..))) {
-            self.coming.said = self.coming.all();
-            self.coming.since = None;
-        }
         std::mem::take(&mut self.out)
     }
 
@@ -440,58 +668,145 @@ impl Link {
     /// Notes that so much came on a channel: a whole frame, or as much as
     /// there is of the one that is arriving.
     pub(super) fn came(&mut self, channel: Channel, bytes: usize, is_whole: bool, now: u64) {
-        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        let arriving = self.coming.arriving.of_mut(channel);
-        *arriving = if is_whole { 0 } else { bytes };
+        let bytes = long(bytes);
+        let coming = &mut self.coming;
         if is_whole {
-            self.coming.whole = self.coming.whole.saturating_add(bytes);
+            let whole = coming.whole.of_mut(channel);
+            *whole = whole.saturating_add(bytes);
+            self.is_gone(channel);
+        } else {
+            *coming.arriving.of_mut(channel) = bytes;
+            self.is_here(channel, now);
         }
-        self.heard = now;
-        if self.coming.all() > self.coming.said {
-            self.coming.since.get_or_insert(now);
+        self.coming.since.get_or_insert(now);
+    }
+
+    /// Something of a frame is here that nobody can say yet what it is.
+    pub(super) fn is_here(&mut self, channel: Channel, now: u64) {
+        let arriving = self.coming.now.of_mut(channel);
+        let began = arriving.map_or(now, |arriving| arriving.began);
+        *arriving = Some(Arriving { began, last: now });
+    }
+
+    /// The frame that was here on a channel is taken in.
+    pub(super) const fn is_gone(&mut self, channel: Channel) {
+        *self.coming.now.of_mut(channel) = None;
+        *self.coming.arriving.of_mut(channel) = 0;
+    }
+
+    /// The other end says how much came. It counts for an ask when that is
+    /// more of what this node sent up to the end of the ask on its channel.
+    /// So a peer that owes an answer can put it off with this for no longer
+    /// than there is something on its way.
+    pub(super) fn is_heard(&mut self, came: &Each<u64>, now: u64) {
+        for channel in Channel::ALL {
+            let (said, before) = (*came.of(channel), *self.coming.theirs.of(channel));
+            if said <= before || said > *self.handed.of(channel) {
+                continue;
+            }
+            *self.coming.theirs.of_mut(channel) = said;
+            let underway = self.underway.of_mut(channel);
+            while underway
+                .front()
+                .is_some_and(|one| one.upto.is_some_and(|upto| upto <= said))
+            {
+                underway.pop_front();
+            }
+            if let Stage::Open(open) = &mut self.stage {
+                for pending in open.pending.values_mut() {
+                    if pending.channel == channel
+                        && pending.left.is_none_or(|left| left.upto > before)
+                    {
+                        pending.at = now;
+                    }
+                }
+            }
         }
     }
 
-    /// The other end says that so much came. It counts when that is more than
-    /// before, and no more than was sent. So a peer that owes an answer can
-    /// put it off with this for no longer than there is something on its way.
-    pub(super) const fn is_heard(&mut self, bytes: u64, now: u64) {
-        if bytes > self.coming.theirs && bytes <= self.sent.1 {
-            self.coming.theirs = bytes;
-            self.heard = now;
-        }
+    /// Whether an ask came no nearer to its answer for `limit`. A frame that
+    /// is here in part, or waits for its turn, may be the answer. So may only
+    /// one that began in time, or one after the other would put it off.
+    pub(super) fn is_late(&self, now: u64, limit: u64) -> bool {
+        let Stage::Open(open) = &self.stage else {
+            return false;
+        };
+        open.pending.values().any(|pending| {
+            let end = pending.at.saturating_add(limit);
+            let is_coming = Channel::ALL.into_iter().any(|channel| {
+                self.coming.now.of(channel).is_some_and(|arriving| {
+                    arriving.began < end && now.saturating_sub(arriving.last) < limit
+                })
+            });
+            now >= end && !is_coming
+        })
     }
 
-    /// What to say of what came, when nothing was said for long.
-    pub(super) fn unsaid(&self, now: u64) -> Option<u64> {
-        let waits = self.terms()?.answer_ms.checked_div(4)?.max(1);
-        let since = self.coming.since?;
-        (now.saturating_sub(since) >= waits).then(|| self.coming.all())
+    /// A message in parts became whole here. Answers whether the other end is
+    /// to be told at once, since it may wait for the room.
+    pub(super) fn is_whole(&mut self, size: usize, most: usize) -> bool {
+        self.coming.long = self.coming.long.saturating_add(long(size));
+        let is_told_in_time = self.terms().is_some_and(|terms| terms.answer_ms < u64::MAX);
+        let share = long(most).checked_div(8).unwrap_or(0);
+        !is_told_in_time || self.coming.long >= share
+    }
+
+    /// Whether something came long enough ago that the other end is to be
+    /// told.
+    pub(super) fn is_unsaid(&self, now: u64) -> bool {
+        let waits = self
+            .terms()
+            .and_then(|terms| terms.answer_ms.checked_div(4));
+        let since = self.coming.since;
+        since
+            .zip(waits)
+            .is_some_and(|(since, waits)| now.saturating_sub(since) >= waits.max(1))
+    }
+
+    /// Tells the other end what came.
+    pub(super) fn say_what_came(&mut self, id: LinkId) {
+        self.coming.since = None;
+        self.coming.long = 0;
+        let came = Each::make(|channel| {
+            let whole = *self.coming.whole.of(channel);
+            whole.saturating_add(*self.coming.arriving.of(channel))
+        });
+        self.hand(id, &Frame::Hearing(came));
     }
 }
 
-impl Handed {
-    const fn of(bytes: Vec<u8>, told: usize, answered: Option<String>) -> (Vec<u8>, Self) {
-        let handed = Self {
-            bytes: bytes.len(),
-            told,
-            answered,
-        };
-        (bytes, handed)
+impl Message {
+    /// Whether it goes in parts and none of them went yet.
+    const fn is_to_begin(&self, most: usize) -> bool {
+        self.gone == 0 && self.bytes.len() > most
     }
 }
 
 impl Lane {
-    /// The next frame for the driver, from each kind in turn. `None` when it
-    /// has `ahead` bytes, or there is nothing.
-    fn next(&mut self, ahead: usize, most: usize) -> Option<(Vec<u8>, Handed)> {
-        if self.handed_bytes >= ahead {
-            return None;
-        }
-        let in_parts = self.in_parts.as_ref();
-        let is_ready = |(kind, queue): &(&String, &VecDeque<Message>)| {
-            let size = queue.front().map(|message| message.bytes.len());
-            in_parts.is_none_or(|other| other == *kind || size.is_some_and(|size| size <= most))
+    /// The oldest message of each kind.
+    fn fronts(&self) -> impl Iterator<Item = &Message> {
+        self.queues.values().filter_map(VecDeque::front)
+    }
+
+    /// Whether something waits and the driver has less than `ahead` bytes.
+    fn has_some(&self, ahead: usize) -> bool {
+        self.handed_bytes < ahead && !self.queues.is_empty()
+    }
+
+    /// The next frame for the driver, from each kind in turn. A message in
+    /// parts begins when it is the oldest of all kinds. So an answer waits for
+    /// those that were there before it, and for short ones.
+    fn next(&mut self, most: usize, room: Room) -> Option<Given> {
+        let oldest = self.fronts().map(|message| message.place).min();
+        let is_free = self.in_parts.is_none();
+        let is_ready = |(_, queue): &(&String, &VecDeque<Message>)| {
+            queue.front().is_some_and(|message| {
+                !message.is_to_begin(most)
+                    || is_free
+                        && oldest == Some(message.place)
+                        && message.place < room.before
+                        && room.fits(message.bytes.len())
+            })
         };
         let mut ready = self.queues.iter().filter(is_ready);
         let first = ready.clone().next();
@@ -503,37 +818,43 @@ impl Lane {
 
     /// The next message of a kind, or a part of it when it is longer than
     /// `most`.
-    fn take(&mut self, kind: String, most: usize) -> Option<(Vec<u8>, Handed)> {
+    fn take(&mut self, kind: String, most: usize) -> Option<Given> {
         let message = self.queues.get_mut(&kind)?.front_mut()?;
         let size = message.bytes.len();
-        let part = if message.gone > 0 || size > most {
-            let from = message.gone;
-            let to = from
-                .saturating_add(most.saturating_sub(OVERHEAD).max(1))
-                .min(size);
-            message.gone = to;
-            let left = size.saturating_sub(to);
-            let bytes = Frame::Part {
-                left: u64::try_from(left).unwrap_or(u64::MAX),
-                bytes: message.bytes.get(from..to).unwrap_or_default().to_vec(),
-            }
-            .encode();
-            if left > 0 {
-                self.in_parts = Some(kind);
-                return Some(Handed::of(bytes, 0, None));
-            }
-            self.in_parts = None;
-            Some(bytes)
-        } else {
+        if message.gone == 0 && size <= most {
+            let message = self.pop(&kind)?;
+            return Some(Given {
+                bytes: message.bytes,
+                ends: Some((kind, message.what)),
+                begins: None,
+                is_last_part: false,
+            });
+        }
+        let from = message.gone;
+        let to = from
+            .saturating_add(most.saturating_sub(OVERHEAD).max(1))
+            .min(size);
+        message.gone = to;
+        let left = size.saturating_sub(to);
+        let bytes = Frame::Part {
+            left: long(left),
+            bytes: message.bytes.get(from..to).unwrap_or_default().to_vec(),
+        }
+        .encode();
+        let ends = if left > 0 {
+            self.in_parts = Some(kind);
             None
+        } else {
+            self.in_parts = None;
+            let message = self.pop(&kind)?;
+            Some((kind, message.what))
         };
-        let message = self.pop(&kind)?;
-        let answered = message.answers.map(|_| kind);
-        Some(Handed::of(
-            part.unwrap_or(message.bytes),
-            message.told,
-            answered,
-        ))
+        Some(Given {
+            bytes,
+            begins: (from == 0).then(|| long(size)),
+            is_last_part: ends.is_some(),
+            ends,
+        })
     }
 
     fn pop(&mut self, kind: &str) -> Option<Message> {

@@ -9,7 +9,7 @@ attach(link, binding, origin, dialed, now)
                                      a new connection, where its other end is, and the key that must be there if this node dialed it
 received(link, channel, bytes, now)  one frame arrived
 moved(link, channel, bytes, now)     so much of a frame that is not whole yet arrived
-waits(link, now)                     a whole frame waits here for its turn
+waits(link, channel, now)            a whole frame waits here for its turn
 sent(link, channel)                  the driver is about to write the oldest frame of a channel
 closed(link, now)                    the connection is gone
 tick(now)                            time passed
@@ -54,17 +54,23 @@ These things were true because there was one order. Each has a test in `tests/ch
 
 ## Removals
 
-A removal goes to every connected peer that may read it, on `First`, at once. A peer that did not have it sends it on. The walks bring it to those who were not there. It is an entry like any other and is judged like one.
+A removal goes to every connected peer that may read something of its root, on `First`, at once. It is open evidence, so each of them may read it. A peer that did not have it sends it on. The walks bring it to those who were not there. It is an entry like any other and is judged like one.
 
 A removal links to what its writer wrote before it. One that comes before those entries is not kept. It comes with the walk that the news of it begins. So a removal goes ahead of all that others wrote, and does not go ahead of what its own writer wrote and the peer lacks.
 
-## When a line is silent
+## When an ask ends
 
-A slow line is slow and not broken. An ask runs out when nothing came for `answer_ms` since it was asked. Whatever comes counts: a frame of any channel, a part, or some bytes of a frame that is not whole. An ask may be behind much that this node sends. The peer gets all that and has nothing to say yet. So a node that hears much and says nothing else sends the count of bytes that came, four times in the peer's `answer_ms`. The count is believed when it grew and is no more than was sent.
+Every ask ends, with an answer or with the connection. It ends when it comes no nearer to its answer for `answer_ms`, whatever else the peer sends. These bring it nearer:
+
+- A part of its answer, or of the answer to an ask that left before it. A peer sends long answers of a channel in the order in which they were made, so that one is ahead in its queue. New asks do not put off the end of an old one.
+- The peer says that it got more of what this node sent on the channel of the ask, up to its end. Each node says so four times in the `answer_ms` of the other while something comes. `Hearing` carries it, and nothing else stands for it.
+- A frame that is here in part, or waits for its turn at the driver. It may be the answer. It counts only if it began while the ask still had time.
+
+A line that needs more than `answer_ms` for `tell_bytes` can be cut off while messages without an answer are ahead of a long answer.
 
 | Clock | Starts | Starts again | A slow, lossy or frozen line | A peer that stalls |
 | --- | --- | --- | --- | --- |
-| `answer_ms` | With an ask | Whatever comes, and a count that grew. While a frame waits for this node it stands | Only one that is frozen for all of it is closed, and dialed again | Keeps its own connection and its own asks open. It must send for that, or have been sent. What it sends in parts ends with what it announced |
+| `answer_ms` | With an ask | When the ask comes nearer to its answer, as above | Only one on which neither the ask nor the answer moves for all of it is closed, and dialed again | Puts the end off only by sending the answer, or by taking the ask, a little at a time |
 | `hello_ms` | With a connection | While the proof waits for this node | The proof is some 300 bytes. A line that needs 10 s for them is closed | Has one place of a stranger for so long |
 | `later_ms`, `again_*`, the lull | With `later`, a refusal or walks that bring nothing | Each time, twice as long | Nothing is closed | Is asked less. Nobody else is |
 | `refresh_ms`, `seen_ms` | At the last time | Each time | Nothing is closed | Nothing |
@@ -113,13 +119,24 @@ Each side walks every root it wants from each peer it may ask, one walk at a tim
 
 News says where to look and is believed in nothing else. It is an ask with an empty answer, so a lost one shows as a missing answer and the connection is closed. There is one at a time for each connection, and roots that change meanwhile are gathered for the next. A doubled or late one costs a walk that brings nothing. No peer is taken to be current. Each is asked for what it has.
 
-The hub leaves the messages of a walk to the node. It reads the root of an ask, to judge whether the peer may still hear of it, and otherwise knows only whether a reply changed something here.
+The hub leaves the messages of a walk to the node. It knows whether a reply changed something here, and how the walk ended:
+
+| End | What follows |
+| --- | --- |
+| `Through`, `Full` | The next walk waits for news, a change here or the refresh. When an earlier walk began the last pass, one more follows at once, since this one speaks of what the peer held then |
+| `BrokenOff` | One more follows at once if this one brought something. Otherwise as above |
+| `Refused` | As above |
+| `Fault` | The peer is not asked about the root again on this connection. Its other roots go on, it is answered as before, and other peers are asked. `Event::AtFault` says so, and `Peer::faults` names the root and the fault until a later walk of it from this peer comes to its end |
+
+A new connection begins without that. So a peer that lost data in a crash, or was mended, comes back by connecting.
+
+Where a walk goes on, and what a source gave that is not believed, is kept by the node with the source. So a walk that a lost connection cut goes on after the last reply that was stored. Such a note is nothing that a walk brought, and starts none.
 
 A node that copies all of a root and lacks nothing says so with a hash. News that would tell it what it has is left out. So nodes with nothing new say nothing.
 
 ## Stored first
 
-The hub gives the node a journal that holds writes back. `release` stores all of them in one flush and only then gives out the frames. When a flush fails, every frame that waited is dropped, every connection is closed without the cause, and every later call is refused until the node is opened again. The program's own writes go to the journal at once and are not held back.
+The hub gives the node a journal that holds writes back. `release` stores all of them in one flush and only then gives out the frames. When a flush or a read fails, every frame that waited is dropped, every connection is closed with `Closing::Stopped`, and every later call is refused until the node is opened again. A peer that proved its key is told that cause. It is never told that there is nothing new. The program's own writes go to the journal at once and are not held back.
 
 ## Who may make whom wait
 
@@ -128,20 +145,24 @@ There are three classes. *Named* are peers that are named or may read something,
 | | Named | Proving | Guests |
 | --- | --- | --- | --- |
 | Time of the thread | 8 shares | 4 shares | 1 share |
-| Places | Not limited, and nobody takes them | `strangers`. The newest stay, one for each endpoint | `guests`, and `guests_each` for one endpoint. The first stay |
+| Places | Not limited, and nobody takes them | `strangers`. The newest stay, one for each endpoint | `guests`, and `guests_each` for one endpoint. A newcomer takes the place of the one that was of no use for longest |
 | Window | `asks` of each kind, and the kinds of a channel take turns | One frame | As named, and all unknown kinds together are one |
-| Memory, for each channel | `whole_bytes` in parts, `tell_bytes`, `ahead_bytes` at the driver | `hello_bytes` | `guest_bytes` in parts, no list of roots |
+| Memory | `whole_bytes` in parts, for all channels together. `tell_bytes` and `ahead_bytes` at the driver, for each channel | `hello_bytes` | `guest_bytes` in parts, no list of roots |
 | Disk | Its flush is charged to its class | Nothing is written | No note of it is kept. What a handler writes is charged |
 
-`Turns` shares the time. The class that had the least for its share goes next, so no class waits until another is empty. A class without work gives its share away and saves none up. In a class the connections take turns, one frame each, whichever channel it is on. So a connection gains nothing by using more channels.
+`Turns` shares the time. The class that had the least for its share goes next, so no class waits until another is empty. A class without work gives its share away and saves none up. In a class the connections take turns, one frame each, whichever channel it is on. A driver gives a connection one turn in a round, so it gains nothing by using more channels. `Channel::First` goes ahead of its own others in that turn.
 
 Whoever asks decides how soon it asks again. After `later`, a refusal, or too many walks that brought nothing, it waits `again_first_ms`, and twice as long each time in a row. The peer can make that longer and never shorter. A walk that was told `later` goes on where it was. One that began anew would never end when it needs more asks than the peer allows in one time.
 
-An ask, answer or message that is longer than a frame, or than `ahead_bytes`, goes in parts, one message at a time on each channel. A short message of another kind goes in between.
+An ask, answer or message that is longer than a frame, or than `ahead_bytes`, goes in parts, one message at a time on each channel. A short message of another kind goes in between. A long one begins when it is the oldest on its channel and the peer has room for it.
+
+What a peer announces in parts counts whole, for all channels together, against `whole_bytes`. More closes the connection, and so does an announced answer to no open ask. The sender keeps to that. What it sent counts until the peer says that it came.
+
+When a peer may read less of a root than before and still something, the answers of walks that wait for it are replaced by `later`. It asks again and is answered by what it may read now. When the driver has such an answer already, or a part of one, the connection is closed, which drops it.
 
 What a guest can do to other guests:
 
-- **Take their places.** One endpoint has `guests_each` of them, whatever its node keys. Endpoint keys are free to make as well, so someone with 16 of them takes all 64 by the defaults, and keeps them for as long as it stays connected. No place is taken back. A share for each key or endpoint only makes this dearer. `Admit::Only` ends it, and so does a limit on addresses in front of the endpoint.
+- **Take their places.** A newcomer always finds one, unless all are being answered at that moment. It takes the place of the guest that was last answered longest ago. One endpoint has `guests_each` of them, whatever its node keys, and past that its newcomers push out its own. Endpoint keys are free to make, so someone who comes again and again with new ones pushes out guests that ask nothing. They can come again as well. `Admit::Only` ends it, and so does a limit on addresses in front of the endpoint.
 - **Take their time.** Guests have one share together and take turns in it. With 64 that ask without end, each has a 64th.
 
 It can do neither to a named peer or to one that may read something. Those have places and a share of their own.
@@ -165,13 +186,15 @@ All are fields of `Options`. Times are in milliseconds. 0 is no limit in every o
 | `guests_each` | 4 | How many of these may come from one endpoint |
 | `guest_bytes` | 64 KiB | A frame of a guest, and a message of it in parts |
 | `frame_bytes` | 8 MiB | A frame of any other peer |
-| `whole_bytes` | 64 MiB | A message in parts of any other peer |
+| `whole_bytes` | 64 MiB | A message in parts of any other peer, and all of them together |
 | `ahead_bytes` | 256 KiB | What the driver has for one peer and channel at a time |
 | `short_bytes` | 16 KiB | An answer of a walk that goes on `Walk`. A longer one goes on `Bulk`. Without a limit all go on `Walk` |
 | `reply_bytes` | 256 KiB | The entries of one reply. A longer entry goes alone |
 | `asks` | 8 | Open asks of each kind each way. One more closes the connection |
 | `tell_bytes` | 1 MiB | Waiting messages that want no answer, for each channel |
-| `answer_ms` | 30 s | How long nothing may come from a peer that owes an answer |
+| `answer_ms` | 30 s | How long an ask may come no nearer to its answer |
+| `walk_idle` | 1024 | Replies of a walk that may bring nothing believed. Then it ends with a fault |
+| `walk_unproved` | 8 MiB | What is kept of one peer and root without believing it |
 | `refresh_ms` | 60 s | A walk without news |
 | `seen_ms` | 60 s | How often the time of a connected peer is noted |
 | `again_first_ms`, `again_most_ms` | 10 ms, 1 s | The least wait of the asker. A first wait of 0 leaves it to the peer |
@@ -183,4 +206,4 @@ An entry longer than `whole_bytes` of the asker cannot be copied to it. The prog
 
 ## Tests
 
-`tests/channels.rs` takes the channels, removals and silence. `tests/fairness.rs` takes the table of classes. `tests/rules.rs` and `tests/strangers_and_rights.rs` take one rule at a time with a peer played by hand. `tests/hub_histories.rs` runs random histories of seven hubs with cuts, kills, failing disks, and news that is lost, doubled and moved. In half of them the channels are read in random order. `MYKO_HISTORIES` sets how many.
+`tests/channels.rs` takes the channels and removals, `tests/asks.rs` when an ask ends and what is held in parts, `tests/ends.rs` the ends of walks and of rights, and `tests/guests.rs` the places of guests. `tests/fairness.rs` takes the table of classes. `tests/rules.rs` and `tests/strangers_and_rights.rs` take one rule at a time with a peer played by hand. `tests/hub_histories.rs` runs random histories of seven hubs with cuts, kills, failing disks, and news that is lost, doubled and moved. In half of them the channels are read in random order. `MYKO_HISTORIES` sets how many.

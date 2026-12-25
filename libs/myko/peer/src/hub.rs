@@ -14,16 +14,16 @@ use std::{
 
 use myko_entry::{Part, PublicKey, Root, Signer, WallTime};
 use myko_journal::{Journal, JournalError, Record};
-use myko_node::{Build, Env, Identity, Node, Taken};
+use myko_node::{Build, Env, Fault, Identity, Node, Taken};
 
 use crate::{
     channel::Channel,
-    frame::{Binding, End, Frame, Front, OVERHEAD, Outcome, Proved, Terms},
+    frame::{Binding, End, Frame, Front, OVERHEAD, Outcome, Proved, Start, Terms},
     held::{Held, Stored},
     options::{Limit, Options},
     turns::Class,
 };
-use link::{Awaited, Link, Partial, Stage};
+use link::{Awaited, Link, Partial, Sent, Stage};
 use meter::Meters;
 use places::Places;
 
@@ -80,7 +80,8 @@ pub enum Closing {
     /// this one.
     #[error("came again")]
     Again,
-    /// What let the peer read here was removed or ended. It is told
+    /// What let the peer read here was removed or ended, all of it, or some
+    /// while an answer that may hold of it was on its way. It is told
     /// [`Closing::Refused`].
     #[error("withdrawn")]
     Withdrawn,
@@ -96,9 +97,14 @@ pub enum Closing {
     Garbage,
     #[error("more asks at once than were allowed")]
     TooMany,
+    /// An ask came no nearer to its answer, or the proof did not come.
     #[error("no answer in time")]
     Silent,
-    /// This node's journal failed.
+    /// It began to send a long answer to nothing that it was asked.
+    #[error("an answer that nobody asked for")]
+    Unasked,
+    /// This node's journal failed. It may hold what the peer lacks, and says
+    /// nothing more until it is opened again.
     #[error("this node stopped because its journal failed")]
     Stopped,
     #[error("leaving")]
@@ -157,6 +163,13 @@ pub enum Event {
         bytes: u64,
         limit: u64,
     },
+    /// The peer did not answer the asks of a walk as a node does. It is not
+    /// asked about the root again on this connection.
+    AtFault {
+        peer: PublicKey,
+        root: Root,
+        fault: Fault,
+    },
     /// The answer to [`Hub::ask`]. `None` when the connection closed first.
     Answered {
         peer: PublicKey,
@@ -207,7 +220,7 @@ pub type Handler<J, S> =
     Box<dyn FnMut(&mut Node<Held<J>, S>, &PublicKey, &[u8]) -> Result<Vec<u8>, JournalError>>;
 
 /// What the hub knows of a peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub key: PublicKey,
     /// The open connection, if there is one.
@@ -222,6 +235,9 @@ pub struct Peer {
     /// The frames and bytes of this connection, both ways.
     pub sent: (u64, u64),
     pub received: (u64, u64),
+    /// The roots it did not answer for as a node does. A root is in here until
+    /// a later walk of it from this peer comes to its end.
+    pub faults: BTreeMap<Root, Fault>,
 }
 
 /// A node and its connections.
@@ -242,6 +258,7 @@ pub struct Hub<J: Journal, S: Signer> {
     open: BTreeMap<PublicKey, LinkId>,
     /// The last connection that is gone, of each named peer.
     lost: BTreeMap<PublicKey, Binding>,
+    faults: BTreeMap<PublicKey, BTreeMap<Root, Fault>>,
     handlers: BTreeMap<String, Handler<J, S>>,
     meters: Meters,
     /// Roots of which something was stored without an entry.
@@ -306,6 +323,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             links: BTreeMap::new(),
             open: BTreeMap::new(),
             lost: BTreeMap::new(),
+            faults: BTreeMap::new(),
             handlers: BTreeMap::new(),
             noted: BTreeSet::new(),
             fronts: BTreeMap::new(),
@@ -401,6 +419,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.named.remove(peer);
         self.places.forget(peer);
         self.lost.remove(peer);
+        self.faults.remove(peer);
         if let Some(link) = self.open.get(peer) {
             self.close(*link, Closing::Leaving);
         }
@@ -483,6 +502,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             .keys()
             .chain(self.open.keys())
             .chain(seen.keys())
+            .chain(self.faults.keys())
             .copied()
             .collect();
         let peers = keys
@@ -498,6 +518,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                     last_seen: seen.get(&key).copied(),
                     sent: counts.map_or((0, 0), |link| link.sent),
                     received: counts.map_or((0, 0), |link| link.received),
+                    faults: self.faults.get(&key).cloned().unwrap_or_default(),
                 }
             })
             .collect();
@@ -672,15 +693,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let (mut silent, mut hearing) = (Vec::new(), Vec::new());
         for (id, link) in &self.links {
             match &link.stage {
-                Stage::Open(open) => {
-                    // NOTE(ts): an answer can come only after the ask is there
-                    // and after what is before it on the line. So no ask has
-                    // a clock of its own while anything comes.
-                    let first = open.pending.values().map(|pending| pending.at).min();
-                    if first.is_some_and(|at| late(at.max(link.heard), self.options.answer_ms)) {
+                Stage::Open(_) => {
+                    if link.is_late(now, self.options.answer_ms) {
                         silent.push(*id);
-                    } else if let Some(bytes) = link.unsaid(now) {
-                        hearing.push((*id, bytes));
+                    } else if link.is_unsaid(now) {
+                        hearing.push(*id);
                     }
                 }
                 Stage::Listening | Stage::Dialed(_) => {
@@ -693,8 +710,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         for link in silent {
             self.close(link, Closing::Silent);
         }
-        for (link, bytes) in hearing {
-            self.hand(link, &Frame::Hearing { bytes });
+        for link in hearing {
+            self.say_what_came(link);
         }
         if late(self.seen_at, self.options.seen_ms) {
             self.seen_at = now;
@@ -748,8 +765,15 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if told > self.options.tell_bytes || frame.len() > link.whole_bytes() {
             return false;
         }
-        link.put(channel, kind, frame, None, size);
+        link.put(channel, kind, frame, Sent::Told(size));
         true
+    }
+
+    fn say_what_came(&mut self, id: LinkId) {
+        if let Some(link) = self.links.get_mut(&id) {
+            link.say_what_came(id);
+            self.loud.insert(id);
+        }
     }
 
     /// Sends a frame of the connection itself, which waits for no turn.
@@ -775,13 +799,14 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Stage::Open(open) = &mut link.stage else {
             return None;
         };
-        let ask = open.note_ask(kind, what, self.now);
+        let channel = self.options.channel(kind);
+        let ask = open.note_ask(kind, channel, what, self.now);
         let frame = Frame::Ask {
             id: ask,
             kind: kind.to_owned(),
             body,
         };
-        link.put(self.options.channel(kind), kind, frame.encode(), None, 0);
+        link.put(channel, kind, frame.encode(), Sent::Ask(ask));
         Some(ask)
     }
 
@@ -876,14 +901,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     /// Ends a connection from this side. Whoever proved no key is told no
-    /// cause, and neither is a peer that is not to be sent anything. That the
-    /// journal failed is told to nobody.
+    /// cause, and neither is a peer that is not to be sent anything.
     fn close(&mut self, id: LinkId, why: Closing) {
         let is_open = matches!(
             self.links.get(&id).map(|link| &link.stage),
             Some(Stage::Open(_))
         );
-        let told = if is_open && !matches!(why, Closing::Withdrawn | Closing::Stopped) {
+        let told = if is_open && why != Closing::Withdrawn {
             why
         } else {
             Closing::Refused
@@ -921,9 +945,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     /// The driver has `bytes` bytes of a frame that is not whole yet. It says
-    /// so now and then while a long one arrives, since a line on which
-    /// something comes is not silent. A peer that proved no key gets no more
-    /// time by it.
+    /// so now and then while a long one arrives, since that may be an answer.
+    /// A peer that proved no key gets no more time by it.
     pub fn moved(&mut self, id: LinkId, channel: Channel, bytes: usize, now: u64) {
         if let Some(link) = self.links.get_mut(&id)
             && matches!(link.stage, Stage::Open(_))
@@ -932,11 +955,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
     }
 
-    /// A whole frame of the connection waits for its turn at the driver. So
-    /// what is late is this node, and not the peer.
-    pub fn waits(&mut self, id: LinkId, now: u64) {
+    /// A whole frame of a channel waits for its turn at the driver. It may be
+    /// the answer or the proof, and then what is late is this node, and not
+    /// the peer.
+    pub fn waits(&mut self, id: LinkId, channel: Channel, now: u64) {
         if let Some(link) = self.links.get_mut(&id) {
-            link.heard = now;
+            link.is_here(channel, now);
             link.since = now;
         }
     }
@@ -1025,8 +1049,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             }
         };
         link.count(bytes.len());
-        if let Ok(Frame::Hearing { bytes }) = frame {
-            return link.is_heard(bytes, now);
+        if let Ok(Frame::Hearing(came)) = frame {
+            // NOTE(ts): it is no longer here, and counts for no channel.
+            link.is_heard(&came, now);
+            return link.is_gone(channel);
         }
         link.came(channel, bytes.len(), true, now);
         self.journal.hold();
@@ -1051,24 +1077,25 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         left: u64,
         bytes: Vec<u8>,
     ) {
-        let most = self.longest_whole(id);
+        let (most, now) = (self.longest_whole(id), self.now);
         let Some(open) = self.opened(id) else {
             return;
         };
-        let partial = open.partial.of_mut(channel);
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let mut whole = match partial.take() {
+        let mut partial = match open.partial.of_mut(channel).take() {
             Some(partial) if partial.left != size.saturating_add(left) => {
                 return self.close(id, Closing::Garbage);
             }
-            Some(partial) => partial.bytes,
-            None => Vec::new(),
+            Some(partial) => partial,
+            None => Partial {
+                bytes: Vec::new(),
+                left: 0,
+                start: Start::Unread,
+            },
         };
-        let total = u64::try_from(whole.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(size)
-            .saturating_add(left);
-        if usize::try_from(total).is_ok_and(|total| total > most) {
+        partial.left = size.saturating_add(left);
+        let held = partial.size().saturating_add(open.held_besides(channel));
+        if usize::try_from(held).map_or(most < usize::MAX, |held| held > most) {
             return self.close(id, Closing::TooLong);
         }
         // NOTE(ts): there is an end to a message, since each part has a byte
@@ -1076,10 +1103,26 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if bytes.is_empty() {
             return self.close(id, Closing::Garbage);
         }
-        whole.extend(bytes);
+        partial.bytes.extend(bytes);
+        partial.left = left;
+        if partial.start == Start::Unread {
+            partial.start = Start::of(&partial.bytes);
+        }
+        if let Start::Answer(ask) = partial.start {
+            if !open.pending.contains_key(&ask) {
+                return self.close(id, Closing::Unasked);
+            }
+            open.is_answered(ask, now);
+        }
         if left > 0 {
-            *partial = Some(Partial { bytes: whole, left });
+            *open.partial.of_mut(channel) = Some(partial);
             return;
+        }
+        let whole = partial.bytes;
+        if let Some(link) = self.links.get_mut(&id)
+            && link.is_whole(whole.len(), most)
+        {
+            self.say_what_came(id);
         }
         match Frame::decode(&whole) {
             Ok(frame @ (Frame::Ask { .. } | Frame::Answer { .. } | Frame::Tell { .. })) => {
@@ -1118,7 +1161,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                     self.handle(&kind, peer, &body);
                 }
             }
-            Frame::Hearing { .. } | Frame::Unknown(_) => {}
+            Frame::Hearing(_) | Frame::Unknown(_) => {}
         }
     }
 
@@ -1159,6 +1202,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             Ok(None) => Outcome::UnknownKind,
             Ok(Some(body)) => Outcome::Body(body),
         };
+        let now = self.now;
+        if matches!(outcome, Outcome::Body(_))
+            && let Some(open) = self.opened(id)
+        {
+            open.served = now;
+        }
         self.put_answer(id, (kind, place), ask, outcome);
     }
 
@@ -1180,12 +1229,17 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         } else {
             self.options.channel(kind)
         };
-        link.put(channel, place, frame, Some(ask), 0);
+        link.put(channel, place, frame, Sent::Answer(ask));
     }
 
     fn answered(&mut self, id: LinkId, peer: &PublicKey, ask: u64, outcome: Outcome) {
+        let now = self.now;
+        let Some(open) = self.opened(id) else {
+            return;
+        };
+        open.is_answered(ask, now);
         // NOTE(ts): an answer that came twice, or to nothing.
-        let Some(what) = self.opened(id).and_then(|open| open.take_ask(ask)) else {
+        let Some(what) = open.take_ask(ask) else {
             return;
         };
         match what {

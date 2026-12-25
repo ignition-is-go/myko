@@ -151,3 +151,61 @@ async fn a_peer_that_is_withdrawn_gets_nothing_more_on_any_channel() -> Outcome 
     assert_eq!((before, asks.len()), (after, 3));
     one.stop().await
 }
+
+/// How many frames of each of two peers are heard in a second, when one sends
+/// on every channel and the other on one, and each frame takes so long.
+async fn heard(one: &Station, micros: u16) -> Outcome<[u64; 2]> {
+    let (all, single) = (guest(one, 6).await?, guest(one, 7).await?);
+    let keys = [6, 7].map(|number| Keypair::from_seed(&[number; 32]).public());
+    let mut tasks = tokio::task::JoinSet::new();
+    let whole = frame(&Frame::Tell {
+        kind: common::BUSY.into(),
+        body: micros.to_be_bytes().to_vec(),
+    })?;
+    let mut streams = Vec::new();
+    for channel in [Channel::Live, Channel::Walk, Channel::Bulk] {
+        streams.push(stream(&all, channel.number()).await?);
+    }
+    streams.push(stream(&single, Channel::Live.number()).await?);
+    let (all, single) = (all.split(), single.split());
+    streams.push(all.0);
+    for mut stream in streams {
+        let whole = whole.clone();
+        tasks.spawn(async move { while stream.write_all(&whole).await.is_ok() {} });
+    }
+    for key in keys {
+        one.handle.name(key, About::Everything).await?;
+    }
+    let count = async || -> Outcome<[u64; 2]> {
+        let peers = one.handle.peers().await?;
+        Ok(keys.map(|key| {
+            let peer = peers.iter().find(|peer| peer.key == key);
+            peer.map_or(0, |peer| peer.received.0)
+        }))
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = count().await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = count().await?;
+    tasks.shutdown().await;
+    drop((all.1, single));
+    let [first, second] = after;
+    Ok([
+        first.saturating_sub(before[0]),
+        second.saturating_sub(before[1]),
+    ])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_gains_no_turn_by_using_more_channels() -> Outcome {
+    let folder = scratch()?;
+    let one = station(folder.path(), 0, 0, Options::default()).await?;
+    // Below that the thread waits for the peers, and there is nothing to share.
+    for micros in [500, 2000] {
+        let [all, single] = heard(&one, micros).await?;
+        println!("{micros} us each: {all} of all channels, {single} of one");
+        assert!(single > 20, "{single}");
+        assert!(all < single.saturating_mul(3) / 2, "{all} beside {single}");
+    }
+    one.stop().await
+}

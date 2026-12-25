@@ -34,6 +34,8 @@ pub type TestNode = Node<Held<Disk>, Keypair>;
 
 pub const SLOW: &str = "test/slow/1";
 pub const STORE: &str = "test/store/1";
+/// Keeps the node's thread for as many microseconds as it is told.
+pub const BUSY: &str = "test/busy/1";
 
 pub struct System;
 
@@ -198,6 +200,16 @@ pub async fn start(
             Box::new(|_, _, body: &[u8]| {
                 let millis = body.first().copied().unwrap_or(0);
                 std::thread::sleep(Duration::from_millis(u64::from(millis)));
+                Ok(Vec::new())
+            }),
+        );
+        hub.on(
+            BUSY,
+            Limit::NONE,
+            Box::new(|_, _, body: &[u8]| {
+                let micros = <[u8; 2]>::try_from(body).map_or(0, u16::from_be_bytes);
+                let until = std::time::Instant::now() + Duration::from_micros(micros.into());
+                while std::time::Instant::now() < until {}
                 Ok(Vec::new())
             }),
         );
@@ -473,7 +485,20 @@ impl Stranger {
     }
 }
 
+/// All of a connection but the first stream, which another task has.
+type Rest = (
+    iroh::endpoint::Connection,
+    iroh::endpoint::RecvStream,
+    Vec<iroh::endpoint::RecvStream>,
+    Option<Endpoint>,
+);
+
 impl Opened {
+    pub fn split(self) -> (iroh::endpoint::SendStream, Rest) {
+        let rest = (self.connection, self.receive, self.others, self.endpoint);
+        (self.send, rest)
+    }
+
     pub async fn send(&mut self, frame: &myko_peer::Frame) -> Outcome {
         let bytes = frame.encode();
         let length = u32::try_from(bytes.len())?.to_be_bytes();

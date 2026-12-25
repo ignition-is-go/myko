@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 
 use common::{
     Net, Outcome, TestHub, group,
-    hand::{BINDING, Hand, LINK, RUN, alone, asks, closed, frames, proof, terms, walk_of, wrote},
+    hand::{
+        BINDING, Hand, LINK, RUN, alone, asks, closed, frames, proof, terms, told, walk_of, wrote,
+    },
     options, pair,
 };
 use myko_entry::{Ask, Keypair, Part, Reply, Root, Signer as _, WallTime};
@@ -212,7 +214,7 @@ fn nothing_leaves_when_the_flush_failed() -> Outcome {
                     released
                         .out
                         .iter()
-                        .all(|out| matches!(out, Out::Close(_, Closing::Refused)))
+                        .all(|out| matches!(out, Out::Close(_, Closing::Stopped)))
                 );
                 assert_eq!(released.out.len(), 2);
                 assert!(matches!(released.events.last(), Some(Event::Stopped(_))));
@@ -316,10 +318,9 @@ fn limits_hold() -> Outcome {
         link: LinkId(5001),
         ..Hand::new("another")
     };
-    assert_eq!(
-        second.enter(hub).out,
-        [Out::Close(LinkId(5001), Closing::Busy)]
-    );
+    let released = second.enter(hub);
+    assert_eq!(told(&released), [Closing::Busy]);
+    assert_eq!(hub.connected().collect::<Vec<_>>(), [second.keys.public()]);
     // One that is named is no guest.
     let named = Hand {
         link: LinkId(5002),

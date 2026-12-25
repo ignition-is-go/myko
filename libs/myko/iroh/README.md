@@ -27,9 +27,11 @@ What a line itself holds cannot be overtaken. A vote on a line of 100 kB in a se
 
 ## How it runs
 
-One thread owns the node, since a journal write blocks. Everything else hands it work. In each round the program's own work goes first for `work_ms`. Then the connections take turns for `round_ms`, by the shares of `myko-peer`. Letting one in, checking its proof, a frame and its end each cost it a turn. Then all that was written is stored in one flush, which is charged to those who had it written, and what rests on it is sent. A connection's next frame is read only after its last one was taken. So a peer that sends much waits for itself, and one that reads nothing holds up nobody else.
+One thread owns the node, since a journal write blocks. Everything else hands it work. In each round the program's own work goes first for `work_ms`. Then the connections take turns for `round_ms`, by the shares of `myko-peer`, and each gets one turn in a round. A turn lets one in, hears one frame of it on whichever channel, or ends it. Then all that was written is stored in one flush, which is charged to those who had it written, and what rests on it is sent. The next frame of a channel is read only when the last one has its turn. So a peer that sends much waits for itself, and one that reads nothing holds up nobody else.
 
 While the thread is kept by one piece of work, it hears nobody. Of such a time only two ticks count against a peer that owes an answer.
+
+When the journal fails, the thread closes every connection with that cause and sends nothing more. Every later call of `Peering` that asks the node something answers with `Error::Stopped`, so nothing reads like a node that holds nothing. A peer dials on, and is let in once the node is opened again.
 
 A peer that was given to `dial` is dialed whenever it is not connected. After a connection was lost the wait is `dial_first_ms`. It doubles while the dials fail. It is as at first when a dial got through, when the peer called, when this node's own addresses change, when `dial` names another address and by `nudge`.
 

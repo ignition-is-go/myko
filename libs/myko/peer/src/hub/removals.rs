@@ -14,23 +14,18 @@ use super::{Closing, Hub, LinkId, kind};
 /// A removal, with its root and the bytes that a peer takes in.
 pub(super) struct Going {
     root: Root,
-    content: Content,
     bytes: Vec<u8>,
 }
 
-fn removal_in(delivery: &Delivery) -> Option<Content> {
+fn is_removal(delivery: &Delivery) -> bool {
     let Delivery::Full(entry) = delivery else {
-        return None;
+        return false;
     };
-    match entry.open().ok()? {
-        Opened::Content(content @ Content::Statement(_)) => {
-            let Content::Statement(statement) = &content else {
-                return None;
-            };
-            matches!(**statement, Statement::Removal(_)).then_some(content)
-        }
-        _ => None,
-    }
+    matches!(
+        entry.open(),
+        Ok(Opened::Content(Content::Statement(statement)))
+            if matches!(*statement, Statement::Removal(_))
+    )
 }
 
 impl<J: Journal, S: Signer> Hub<J, S> {
@@ -38,12 +33,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     pub(super) fn removals_in(&self, records: &[Record]) -> Result<Vec<Going>, JournalError> {
         let mut going = Vec::new();
         for record in records {
-            if let Some(content) = removal_in(record.delivery())
+            if is_removal(record.delivery())
                 && let Some(root) = self.node.root_of(&record.header().chain())?
             {
                 going.push(Going {
                     root,
-                    content,
                     bytes: record.delivery().encode(),
                 });
             }
@@ -51,8 +45,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         Ok(going)
     }
 
-    /// Sends removals to every peer that may read them. One that they came
-    /// from holds them, and passes nothing on that it holds.
+    /// Sends removals to every peer that may read something of their root,
+    /// since they are open evidence. One that they came from holds them, and
+    /// passes nothing on that it holds.
     pub(super) fn pass_on(&mut self, removals: &[Going]) {
         for removal in removals {
             let peers: Vec<_> = self.open.keys().copied().collect();
@@ -60,9 +55,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 let Some(parts) = self.or_stop(self.reads(&removal.root, &peer)) else {
                     return;
                 };
-                let is_for = !parts.is_empty()
-                    && self.or_stop(self.is_for(&removal.content, &peer, &parts)) == Some(true);
-                if is_for {
+                if !parts.is_empty() {
                     self.tell(&peer, kind::REMOVAL, removal.bytes.clone());
                 }
             }

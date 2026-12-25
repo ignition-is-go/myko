@@ -301,7 +301,8 @@ fn whoever_proved_no_key_is_told_one_thing_whatever_the_cause() -> Outcome {
     hub.local(|node| node.saw([friend.keys.public()]).is_ok())
         .ok();
     let released = hub.release(0);
-    assert_eq!(told(&released), [Closing::Refused, Closing::Refused]);
+    // Whoever proved a key is told why nothing more comes.
+    assert_eq!(told(&released), [Closing::Refused, Closing::Stopped]);
     assert_eq!(closed(&released), [Closing::Stopped, Closing::Stopped]);
     let hub = net.hub(0)?;
     come_from(hub, 2, None);
@@ -1089,7 +1090,7 @@ fn a_node_whose_journal_failed_does_not_look_like_one_that_has_nothing() -> Outc
             1_000_000,
         );
         let released = hub.release(1_000_000);
-        assert_eq!(released.out, [Out::Close(link, Closing::Refused)], "{case}");
+        assert_eq!(released.out, [Out::Close(link, Closing::Stopped)], "{case}");
         assert!(matches!(released.events.last(), Some(Event::Stopped(_))));
         // Nobody is asked, let in or judged by what is held no more.
         assert!(hub.is_withdrawn(&source).is_err());

@@ -6,6 +6,8 @@
 
 use myko_entry::{Malformed, PublicKey, Reader, Signature, Writer};
 
+use crate::channel::{Channel, Each};
+
 const HELLO: &str = "myko/peer/hello/1";
 const TERMS: &str = "myko/peer/terms/1";
 const ASK: &str = "myko/peer/ask/1";
@@ -43,8 +45,8 @@ pub struct Terms {
     pub reply_bytes: u64,
     /// How many asks of each kind it takes before it answered the first.
     pub asks: u64,
-    /// How long it waits for an answer while nothing comes. The other end
-    /// says more often than that what came of it, when it says nothing else.
+    /// How long it waits for an answer that does not come nearer. The other
+    /// end says more often than that what came of it.
     pub answer_ms: u64,
     /// The kinds it answers and hears.
     pub kinds: Vec<String>,
@@ -89,13 +91,11 @@ pub enum Frame {
         left: u64,
         bytes: Vec<u8>,
     },
-    /// How much came of the other end on this connection, all channels
-    /// together. It is said while much comes and there is nothing to answer
-    /// yet, so that whoever waits for an answer knows that its ask is still
-    /// on its way.
-    Hearing {
-        bytes: u64,
-    },
+    /// How many bytes came of the other end on each channel, those of the
+    /// proof and of these frames aside. By it the other end knows that an ask
+    /// is still on its way, and that a long message is no longer held here
+    /// in parts.
+    Hearing(Each<u64>),
     /// A frame of a kind this version does not know.
     Unknown(String),
 }
@@ -148,9 +148,11 @@ impl Frame {
                 writer = Writer::new(PART);
                 writer.u64(*left).bytes(bytes);
             }
-            Self::Hearing { bytes } => {
+            Self::Hearing(came) => {
                 writer = Writer::new(HEARING);
-                writer.u64(*bytes);
+                for channel in Channel::ALL {
+                    writer.u64(*came.of(channel));
+                }
             }
             Self::Unknown(kind) => writer = Writer::new(kind),
         }
@@ -211,13 +213,38 @@ impl Frame {
                 left: reader.u64("what is left")?,
                 bytes: reader.bytes("the part")?.to_vec(),
             },
-            HEARING => Self::Hearing {
-                bytes: reader.u64("what came")?,
-            },
+            HEARING => {
+                let mut came = Each::default();
+                for channel in Channel::ALL {
+                    *came.of_mut(channel) = reader.u64("what came")?;
+                }
+                Self::Hearing(came)
+            }
             kind => return Ok(Self::Unknown(kind.to_owned())),
         };
         reader.finish()?;
         Ok(frame)
+    }
+}
+
+/// What the first bytes of a message in parts say of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// The answer to the ask with this number.
+    Answer(u64),
+    /// Anything else.
+    Other,
+    /// There are too few of them.
+    Unread,
+}
+
+impl Start {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        match Reader::any(bytes) {
+            Ok((ANSWER, mut reader)) => reader.u64("the id").map_or(Self::Unread, Self::Answer),
+            Ok(_) => Self::Other,
+            Err(_) => Self::Unread,
+        }
     }
 }
 
