@@ -11,6 +11,11 @@
 //! and the asker then answers as one that never met the source. In some
 //! histories the node that may only read gets the right to write in the end.
 //!
+//! The asker also holds entries of another root, and a twin of it holds the same
+//! but for those. Both are given the same replies, and the source draws some of
+//! what it gives and names from the other root. Every ask of the two is the same
+//! to the byte, so no ask tells anything of what the asker holds there.
+//!
 //! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as in
 //! the histories of standing.
 
@@ -161,11 +166,14 @@ struct Case {
     hostile: Who,
     reader: Who,
     asker: Who,
+    /// Holds what the asker does, but for the other root.
+    twin: Who,
     limits: Limits,
     /// The entries of an honest history of the root.
     truth: Vec<Entry>,
     known: BTreeSet<EntryId>,
-    foreign: Entry,
+    /// The entries of the other root that the asker holds.
+    foreign: Vec<Entry>,
     /// Whether the asker knew of both removals before it met the source.
     has_removals: bool,
     /// The chain of the reader, once it may write.
@@ -283,6 +291,13 @@ impl Case {
         if dice.chance(60) {
             walk_some(&mut w, &mut dice)?;
         }
+        let owner = w.owner;
+        let (other, founding) = w.mesh.found_thing(honest, owner, &note())?;
+        let other = Root::Thing(other);
+        let mut foreign = vec![founding];
+        for _ in 0..3 {
+            foreign.push(w.mesh.write(honest, other, "a", "title", b"one")?);
+        }
         if dice.chance(40) {
             let far = ChainHead {
                 chain: ChainId::of(&Keypair::from_seed(&[5; 32]).public(), &root),
@@ -290,8 +305,18 @@ impl Case {
                 entry: EntryId::LEAST,
             };
             let signer = w.mesh.node(honest)?.id();
-            let receipt = Receipt::new(w.owner, ListVersion::FIRST, signer, vec![far], WallTime(1))
-                .ok_or("one head")?;
+            let mut heads = vec![far];
+            let mut removals = Vec::new();
+            if dice.chance(60) {
+                let last = head_of(&dice.pick(&foreign)?)?;
+                let number = Sequence::new(last.number.get() + dice.pick(&[0, 3])?);
+                let number = number.ok_or("a number")?;
+                heads.push(ChainHead { number, ..last });
+                removals.push(last.entry);
+            }
+            let receipt = Receipt::new(w.owner, ListVersion::FIRST, signer, heads, WallTime(1))
+                .ok_or("each chain once")?
+                .naming(removals);
             let receipt = w
                 .mesh
                 .forge_content(honest, root, &Content::Receipt(receipt))?;
@@ -299,11 +324,13 @@ impl Case {
             let chain = receipt.header().chain();
             w.mesh.relay(honest, asker, &chain, None)?;
         }
-        let owner = w.owner;
-        let (other, _) = w.mesh.node_mut(spare)?.found_thing(owner, note())?;
-        let foreign = w
-            .mesh
-            .write(spare, Root::Thing(other), "a", "title", b"one")?;
+        let disk = w.mesh.snapshot(asker)?;
+        let twin = w.mesh.blank_twin(asker)?;
+        w.mesh.roll_back(twin, disk)?;
+        w.mesh.node_mut(asker)?.want(other, [Part::All])?;
+        for entry in &foreign {
+            w.mesh.deliver(asker, entry)?;
+        }
         let before = records(&w, asker)?;
         let has_removals = removals.iter().all(|id| before.contains_key(id));
         let truth: Vec<Entry> = w
@@ -315,6 +342,7 @@ impl Case {
                 Delivery::Full(entry) => Some(entry.clone()),
                 Delivery::Withheld(_) => None,
             })
+            .filter(|entry| !foreign.contains(entry))
             .collect();
         let [former_line, helper_line] = lines;
         let signers = [
@@ -345,6 +373,7 @@ impl Case {
             hostile,
             reader,
             asker,
+            twin,
             limits,
             truth,
             foreign,
@@ -468,7 +497,7 @@ impl Case {
     fn delivery(&mut self) -> Outcome<Vec<u8>> {
         let entry = match self.dice.below(20) {
             0 => return Ok(vec![1, 2, 3]),
-            1 => self.foreign.clone(),
+            1 => self.dice.pick(&self.foreign)?,
             2..=5 if !self.given.is_empty() => return self.dice.pick(&self.given),
             6..=11 => self.dice.pick(&self.truth)?,
             _ => self.sign()?,
@@ -495,7 +524,8 @@ impl Case {
             self.sign()?
         };
         let head = head_of(&entry)?;
-        Ok(match self.dice.below(4) {
+        let foreign = head_of(&self.dice.pick(&self.foreign)?)?;
+        Ok(match self.dice.below(6) {
             0 => ChainHead {
                 entry: EntryId::LEAST,
                 ..head
@@ -503,6 +533,11 @@ impl Case {
             1 => ChainHead {
                 number: Sequence::new(self.dice.roll()).unwrap_or(Sequence::LAST),
                 entry: EntryId::LEAST,
+                ..head
+            },
+            2 => foreign,
+            3 => ChainHead {
+                entry: foreign.entry,
                 ..head
             },
             _ => head,
@@ -623,10 +658,16 @@ impl Case {
             .node(asker)?
             .walk_within(root, source, self.limits)?;
         let mut left = HOLDS.get() - before;
+        let twin = self.w.mesh.node(self.twin)?;
+        let mut other = twin.walk_within(root, source, self.limits)?;
         let mut replies = 0_u64;
         loop {
+            let same = self.w.mesh.node(self.twin)?.ask(&mut other, space)?;
             let before = HOLDS.get();
             let ask = self.w.mesh.node(asker)?.ask(&mut walk, space)?;
+            if ask != same {
+                return Err(differ(ask.as_deref(), same.as_deref()).into());
+            }
             let Some(ask) = ask.filter(|_| replies < cut) else {
                 break;
             };
@@ -642,6 +683,11 @@ impl Case {
             let before = HOLDS.get();
             drop(self.w.mesh.node_mut(asker)?.take_reply(&mut walk, &reply)?);
             left += HOLDS.get() - before;
+            let twin = self.w.mesh.node_mut(self.twin)?;
+            twin.take_reply(&mut other, &reply)?;
+        }
+        if walk.end() != other.end() {
+            return Err(format!("it ends with {:?} and not {:?}", walk.end(), other.end()).into());
         }
         let now = records(&self.w, asker)?;
         let most = self.most(&was, &now)?;
@@ -687,8 +733,9 @@ impl Case {
             let most = self.limits.unproved;
             return Err(format!("{unproved} bytes are kept of the source, of {most}").into());
         }
-        let foreign = self.foreign.header().id();
-        if held.contains_key(&foreign) && !self.known.contains(&foreign) {
+        let twin = records(&self.w, self.twin)?;
+        let is_kept = |entry: &Entry| twin.contains_key(&entry.header().id());
+        if self.foreign.iter().any(is_kept) {
             return Err("an entry of another root is kept".into());
         }
         // What is true, the room for the rest with a note for each entry, one
@@ -721,6 +768,7 @@ impl Case {
             self.check_disk(before, tally)?;
             if self.dice.chance(30) {
                 self.w.mesh.restart(self.asker)?;
+                self.w.mesh.restart(self.twin)?;
             }
         }
         if self.dice.chance(30) {
@@ -770,12 +818,15 @@ impl Case {
         let clean = self.w.mesh.blank_twin(self.asker)?;
         self.w.mesh.node_mut(clean)?.want(root, wants.clone())?;
         let source = self.w.mesh.node(self.honest)?.key();
-        for who in [self.asker, clean] {
+        let mut asked = Vec::new();
+        for who in [self.asker, self.twin, clean] {
+            let mut asks = Vec::new();
             loop {
                 let mut walk = self.w.mesh.node(who)?.walk(root, source)?;
                 let mut step = || {
                     let mesh = &mut self.w.mesh;
-                    mesh.step(&mut walk, self.honest, who, 20_000, |_| ())
+                    let mut keep = |ask: &mut Ask| asks.push(ask.encode());
+                    mesh.step(&mut walk, self.honest, who, 20_000, &mut keep)
                 };
                 while step()?.is_some() {}
                 if walk.end() != Some(End::Through) {
@@ -785,6 +836,12 @@ impl Case {
                     break;
                 }
             }
+            asked.push(asks);
+        }
+        if let [one, other, _] = &asked[..]
+            && one != other
+        {
+            return Err("it asks an honest source for something else than its twin".into());
         }
         let (one, other) = (self.w.mesh.node(self.asker)?, self.w.mesh.node(clean)?);
         let mut has_forks = false;
@@ -841,6 +898,12 @@ impl Case {
         }
         Ok(())
     }
+}
+
+/// How two asks that should be the same are not.
+fn differ(ask: Option<&[u8]>, same: Option<&[u8]>) -> String {
+    let [one, other] = [ask, same].map(|ask| ask.map(Ask::decode));
+    format!("it asks {one:?}, and its twin {other:?}")
 }
 
 fn setting(name: &str, default: u64) -> u64 {
