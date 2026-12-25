@@ -95,6 +95,13 @@ impl Clock for Shared {
     }
 }
 
+fn edit() -> myko_entry::Origin {
+    myko_entry::Origin {
+        transaction: "edit".into(),
+        operation: None,
+    }
+}
+
 /// Gives other bytes every time, so no two entries are the same.
 struct Fresh(Rc<RefCell<u64>>);
 
@@ -248,12 +255,30 @@ impl<'a> Bench<'a> {
             Err(LevelRefused::Stopped)
         );
         assert!(node.receipt_stops(&root).is_err());
+        assert!(node.records(&root).is_err());
+        let login = myko_entry::Login {
+            principal: myko_entry::PrincipalId::parse(OWNER)?,
+            issuer: "https://one.example".into(),
+            subject: "1".into(),
+        };
+        let key = Keypair::from_seed(&[1; 32]).public();
+        assert!(node.session_rights(&login, &key, []).is_err());
         let draft = relaxed("note", "title", b"more")?;
         let writes = [
             node.write(root, draft.clone()).map(drop),
             node.write_seen(root, draft.clone()).map(drop),
             node.write_under(root, id, draft.clone()).map(drop),
-            node.write_in_session(root, id, draft).map(drop),
+            node.write_in_session(root, id, draft.clone()).map(drop),
+            node.write_seen_in_session(root, id, vec![(draft, edit())])
+                .map(drop),
+            node.finish_in_session(
+                root,
+                id,
+                myko_entry::FinishedParts::new("edit".into(), [id])
+                    .into_iter()
+                    .collect(),
+            )
+            .map(drop),
             node.accept_proof(&id).map(drop),
             node.state(
                 root,

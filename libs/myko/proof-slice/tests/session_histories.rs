@@ -50,7 +50,7 @@ use myko_node::{
     WriteError, standing,
 };
 use myko_node_store::reversal::{
-    Asked, Doer, Done, Parts, Refusal as NotUndone, UndoRefused, Undone, done_by, undo,
+    Asked, Did, Doer, Done, Parts, Refusal as NotUndone, UndoRefused, Undone, done_by, undo,
 };
 use myko_proof_slice::{
     EVERY_ROLE, Mesh, Outcome, Who, World,
@@ -793,7 +793,7 @@ impl History {
             },
             relaxed(dice.pick(&ROWS)?, "title", &step.to_be_bytes())?,
         )?;
-        let (row, transaction) = self.name_transaction(dice, &mut change, at)?;
+        let (row, transaction) = self.name_transaction(dice, &mut change, (session, at))?;
         if control {
             change.ty = TypeName::new(CONTROL, "Later", 1);
         } else if dice.chance(12) {
@@ -858,7 +858,7 @@ impl History {
         &self,
         dice: &mut Dice,
         change: &mut myko_entry::Change,
-        at: usize,
+        (session, at): (EntryId, usize),
     ) -> Outcome<(&'static str, Arc<str>)> {
         let mut row = ROWS[0];
         let mut undoes = Vec::new();
@@ -879,7 +879,13 @@ impl History {
             .find(|row| change.subject == Subject::Entity((*row).into()))
             .ok_or("a row")?;
         let undoes = Undoes::entries(undoes);
-        let transaction: Arc<str> = dice.pick(&TRANSACTIONS)?.into();
+        // Most transactions have more than one part.
+        let mut before = self.wrote.iter().rev();
+        let open = before.find(|one| (one.session, one.at) == (session, at));
+        let transaction = match open {
+            Some(one) if dice.chance(60) => Arc::clone(&one.transaction),
+            _ => dice.pick(&TRANSACTIONS)?.into(),
+        };
         if undoes.is_some() || dice.chance(85) {
             change.origin = Some(Origin {
                 transaction: Arc::clone(&transaction),
@@ -1818,11 +1824,20 @@ impl<'h> Browser<'h> {
     /// Holds the whole history, and maybe some of what people wrote as
     /// headers alone.
     fn new(history: &'h History, dice: &mut Dice) -> Outcome<Self> {
-        let (session, which, _, login) = history.some_session(dice)?;
+        let of = history.some_session(dice)?;
+        let now = WallTime(dice.pick(&[0, 30_000, 70_000])?);
+        Self::with(history, dice, of, now)
+    }
+
+    fn with(
+        history: &'h History,
+        dice: &mut Dice,
+        (session, which, _, login): (EntryId, usize, SessionTerms, EntryId),
+        now: WallTime,
+    ) -> Outcome<Self> {
         let number = which.saturating_sub(SIGNERS);
         let seed = *blake3::hash(format!("browser {number}").as_bytes()).as_bytes();
         let storage = Faulty::default();
-        let now = WallTime(dice.pick(&[0, 30_000, 70_000])?);
         let mut node = Self::open_node(&storage, &seed, now)?;
         let percent = dice.pick(&[0, 40, 60])?;
         let hidden: BTreeSet<EntryId> = history
@@ -1939,6 +1954,34 @@ impl<'h> Browser<'h> {
         self.compare(tally)
     }
 
+    /// Another node gets all that this one holds, and some of the changes as
+    /// headers alone.
+    fn elsewhere(&mut self, dice: &mut Dice, tally: &mut Tally) -> Outcome {
+        let set = stored(self.node.journal())?;
+        let changes: BTreeSet<EntryId> = self.plainly()?.all().collect();
+        let mut told: Vec<Vec<u8>> = Vec::new();
+        for one in &set {
+            let is_hidden = changes.contains(&one.header().id()) && dice.chance(30);
+            let one = if is_hidden {
+                one.clone().withheld()
+            } else {
+                one.clone()
+            };
+            told.push(one.delivery().encode());
+        }
+        self.storage = Faulty::default();
+        self.seed = [9; 32];
+        self.node = Self::open_node(&self.storage, &self.seed, self.now)?;
+        for _ in 0..4 {
+            dice.shuffle(&mut told);
+            for delivery in &told {
+                self.node.receive(delivery)?;
+            }
+        }
+        self.node.expire()?;
+        self.compare(tally)
+    }
+
     /// An undo takes back what was still there of the transaction, and nothing
     /// of anybody else's. One that is refused is refused for what the list
     /// says.
@@ -2015,6 +2058,7 @@ fn undone_for_real(history: &History, dice: &mut Dice, tally: &mut Tally) -> Out
     if !browser.node.audit()?.is_empty() {
         browser.failures.push("the browser's audit".to_owned());
     }
+    browser.elsewhere(dice, tally)?;
     Ok(browser.failures)
 }
 
@@ -2367,5 +2411,104 @@ fn every_node_judges_sessions_as_the_plain_function_does() -> Outcome {
             );
         }
     }
+    Ok(())
+}
+
+/// Each step of each commit of a transaction and of its undo fails in turn.
+/// The node stops, holds what is stored when it opens again and no more, and
+/// the person asks again until all rows are back.
+#[test]
+fn an_undo_whose_commit_fails_at_any_step_goes_on_when_it_is_asked_for_again() -> Outcome {
+    let mut tally = Tally::default();
+    let mut dice = Dice(7);
+    let mut history = History::new()?;
+    history.grow(&mut dice, 0)?;
+    let of = history.sessions.first().cloned().ok_or("a good session")?;
+    let id: Arc<str> = "edit".into();
+    let mut stopped = [0_u32; 2];
+    for (is_undo, stopped) in [false, true].into_iter().zip(&mut stopped) {
+        for step in 0.. {
+            let mut browser = Browser::with(&history, &mut dice, of.clone(), WallTime(20_000))?;
+            let (root, session) = (browser.root, browser.session);
+            let drafts = |id: &Arc<str>| {
+                ROWS.into_iter()
+                    .map(|row| {
+                        let origin = Origin {
+                            transaction: Arc::clone(id),
+                            operation: None,
+                        };
+                        Ok((relaxed(row, "title", b"new")?, origin))
+                    })
+                    .collect::<Outcome<Vec<_>>>()
+            };
+            let undoes = Did {
+                transaction: Arc::clone(&id),
+                by: Doer::Person {
+                    person: browser.person,
+                    session,
+                },
+            };
+            let asked = |id: &str| Asked {
+                undoes: undoes.clone(),
+                transaction: id.into(),
+                command: "Undo".into(),
+                parts: Parts::All,
+            };
+            let finish = |browser: &mut Browser<'_>| -> Result<Entry, WriteError> {
+                let plain = browser
+                    .plainly()
+                    .map_err(|_| WriteError::Unbuildable("a list"))?;
+                let parts = plain.parts(&(session, id.to_string()));
+                let parts = FinishedParts::new(Arc::clone(&id), parts);
+                let node = &mut browser.node;
+                node.finish_in_session(root, session, parts.into_iter().collect())
+            };
+            let arm = |browser: &Browser<'_>, on: bool| {
+                *locked(&browser.storage.fails_in) = on.then_some(step);
+            };
+            arm(&browser, !is_undo);
+            let written = browser
+                .node
+                .write_seen_in_session(root, session, drafts(&id)?)
+                .and_then(|_| finish(&mut browser));
+            arm(&browser, false);
+            if browser.node.failure().is_none() {
+                written?;
+                arm(&browser, is_undo);
+                let done = undo(&mut browser.node, root, session, &asked("undo"));
+                arm(&browser, false);
+                if browser.node.failure().is_none() {
+                    assert_eq!(done?.changes.len(), ROWS.len());
+                    break;
+                }
+            }
+            *stopped = stopped.saturating_add(1);
+            browser.node = Browser::open_node(&browser.storage, &browser.seed, browser.now)?;
+            browser.compare(&mut tally)?;
+            let plain = browser.plainly()?;
+            let left = plain.parts(&(session, id.to_string()));
+            if !left.is_empty() {
+                finish(&mut browser)?;
+                let done = undo(&mut browser.node, root, session, &asked("again"));
+                if left.iter().all(|id| plain.is_undone(id)) {
+                    let undone = UndoRefused::Refusal(NotUndone::Undone);
+                    assert_eq!(done, Err(undone), "it was stored whole");
+                } else {
+                    done?;
+                }
+                for row in ROWS {
+                    let shown =
+                        browser
+                            .node
+                            .shown(root, &note(), &Subject::Entity(row.into()), "title");
+                    assert!(!matches!(shown, myko_node::Shown::Value(_)), "{shown:?}");
+                }
+            }
+            browser.compare(&mut tally)?;
+            assert_eq!(browser.failures, Vec::<String>::new());
+            assert_eq!(browser.node.audit()?, []);
+        }
+    }
+    assert!(stopped.iter().all(|steps| *steps > 8), "{stopped:?}");
     Ok(())
 }
