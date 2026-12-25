@@ -36,7 +36,8 @@ fn answer_walks(
     while let Some((id, kind, body)) = open.pop() {
         let body = if kind == kind::WALK {
             let root = *Ask::decode(&body)?.root();
-            *count.entry(root).or_default() += 1;
+            let count: &mut u32 = count.entry(root).or_default();
+            *count = count.saturating_add(1);
             reply(root)
         } else {
             Vec::new()
@@ -220,7 +221,7 @@ fn what_a_source_got_while_a_walk_was_cut_is_not_missed() -> Outcome {
             net.write(*writer, project, &format!("of {writer}"), b"1")?;
         }
         net.settle()?;
-        let next = |net: &Net, own| net.ready().into_iter().find(|(link, _)| *link == own);
+        let ready = |net: &Net, own| net.ready().into_iter().find(|(link, _)| *link == own);
         // One that was never cut goes past all of it once. The second cut is
         // in the pass over all that follows the rest.
         let mut is_over = false;
@@ -228,7 +229,7 @@ fn what_a_source_got_while_a_walk_was_cut_is_not_missed() -> Outcome {
             let own = net.dial(asker, source)?;
             let mut steps = 0;
             while steps < most
-                && let Some((link, end)) = next(&net, own)
+                && let Some((link, end)) = ready(&net, own)
             {
                 net.step(link, end)?;
                 steps += 1;
@@ -241,7 +242,7 @@ fn what_a_source_got_while_a_walk_was_cut_is_not_missed() -> Outcome {
         }
         net.settle()?;
         let own = net.dial(asker, source)?;
-        while let Some((link, end)) = next(&net, own) {
+        while let Some((link, end)) = ready(&net, own) {
             let Some((to, frame)) = net.take(link, end)? else {
                 continue;
             };

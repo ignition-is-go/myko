@@ -44,7 +44,7 @@ fn tick(hub: &mut TestHub, now: u64) -> (Vec<Closing>, Vec<Frame>) {
 
 /// When the hub cuts the peer off, which does `other` each 900 ms.
 fn cut_at(hub: &mut TestHub, mut other: impl FnMut(&mut TestHub, u64)) -> Option<u64> {
-    (1..50).map(|step| step * 100).find(|now| {
+    (100..5000).step_by(100).find(|now| {
         if now % 900 == 0 {
             other(hub, *now);
         }
@@ -281,8 +281,8 @@ fn narrow() -> Outcome<(Net, LinkId)> {
         channels: [("two".to_owned(), Channel::Walk)].into(),
         ..options()
     };
-    for at in 0..2 {
-        net.add(["one", "two"][at], settings())?;
+    for (at, name) in ["one", "two"].into_iter().enumerate() {
+        net.add(name, settings())?;
         for name in ["one", "two"] {
             let echo = |_: &mut _, _: &_, body: &[u8]| Ok(body.to_vec());
             net.hub(at)?.on(name, Limit::NONE, Box::new(echo));

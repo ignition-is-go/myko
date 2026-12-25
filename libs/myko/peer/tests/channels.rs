@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    Dice, Net, Outcome, TestHub, group,
-    hand::{BINDING, Hand, LINK, alone, asks, closed, frames, give_on, quiet, terms},
+    Dice, Net, Outcome, group,
+    hand::{BINDING, Hand, LINK, alone, closed, frames, give_on, quiet, terms},
     options,
 };
 use myko_entry::{
@@ -14,8 +14,7 @@ use myko_entry::{
     Statement,
 };
 use myko_peer::{
-    About, Channel, Closing, End, Event, Frame, Limit, LinkId, Options, Origin, Out,
-    Outcome as Given, Released, kind,
+    About, Channel, Closing, End, Event, Frame, Options, Out, Outcome as Given, Released, kind,
 };
 
 const OTHERS: [Channel; 3] = [Channel::Live, Channel::Walk, Channel::Bulk];

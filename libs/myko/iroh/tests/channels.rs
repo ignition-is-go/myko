@@ -251,10 +251,11 @@ async fn the_first_channel_goes_ahead_and_the_others_take_turns() -> Outcome {
     let first = order.iter().position(|id| *id == 0).ok_or("no answer")?;
     assert!(first <= 3, "{order:?}");
     let others: Vec<_> = order.iter().filter(|id| **id > 0).collect();
-    for three in others.chunks_exact(3) {
+    for three in others.as_chunks::<3>().0 {
         let channels: BTreeSet<_> = three.iter().map(|id| *id / 10).collect();
         assert_eq!(channels.len(), 3, "{order:?}");
     }
+    drop(streams);
     one.stop().await
 }
 

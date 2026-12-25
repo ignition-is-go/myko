@@ -17,7 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Lag, Line, Outcome, at, hear_only, keys, same, scratch, station, until};
+use common::{
+    Lag, Line, Outcome, at, hear_only, keys, port_of_its_own, same, scratch, station, until,
+};
 use myko_entry::{EntryId, Root, Sequence, Signer as _};
 use myko_iroh::Options;
 use myko_journal::{Journal, Shelf};
@@ -159,7 +161,8 @@ async fn a_walk_that_is_cut_at_any_time_copies_the_same() -> Outcome {
     };
     // Two holds the wants, and nothing yet of what it wants. The third copies
     // it all at once.
-    let one = station(folder.path(), 0, 0, Options::default()).await?;
+    let port = port_of_its_own()?;
+    let one = station(folder.path(), 0, port, Options::default()).await?;
     let (owner, project) = one.found(3).await?;
     for number in 0..count {
         let value = vec![u8::try_from(number % 251)?; 100 + number * 37 % 900];
@@ -180,7 +183,6 @@ async fn a_walk_that_is_cut_at_any_time_copies_the_same() -> Outcome {
         same([&one, &third], project, count).await
     })
     .await?;
-    let port = one.address()?.ip_addrs().next().ok_or("no address")?.port();
     third.stop().await?;
     one.stop().await?;
 
@@ -213,9 +215,10 @@ async fn a_walk_that_is_cut_at_any_time_copies_the_same() -> Outcome {
         }
         if left > 0 && since.elapsed() >= next {
             let which = usize::try_from(roll(2))?;
-            nodes[which].0.kill()?;
-            nodes[which].0.wait()?;
-            nodes[which] = start(which)?;
+            let node = nodes.get_mut(which).ok_or("no such node")?;
+            node.0.kill()?;
+            node.0.wait()?;
+            *node = start(which)?;
             left -= 1;
             println!(
                 "{:?}: killed {which} at {:?} of {count}",

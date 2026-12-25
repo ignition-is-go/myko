@@ -6,7 +6,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Outcome, Station, at, scratch, station, until};
+use common::{Outcome, Station, at, port_of_its_own, scratch, station, until};
 use myko_iroh::Options;
 use myko_peer::About;
 
@@ -39,9 +39,8 @@ async fn the_wait_before_a_dial_begins_anew_when_there_is_cause() -> Outcome {
     let one = station(folder.path(), 0, 0, options).await?;
     let quiet = Options::default;
     // An address where the other will be.
-    let first = station(folder.path(), 1, 0, quiet()).await?;
-    let to = first.address()?;
-    let port = to.ip_addrs().next().ok_or("no address")?.port();
+    let port = port_of_its_own()?;
+    let first = station(folder.path(), 1, port, quiet()).await?;
     let key = first.key();
     first.handle.name(one.key(), About::Everything).await?;
     first.stop().await?;
@@ -91,9 +90,8 @@ async fn the_wait_before_a_dial_begins_anew_when_the_peer_called_during_one() ->
         ..Options::default()
     };
     let one = station(folder.path(), 0, 0, options).await?;
-    let two = station(folder.path(), 1, 0, Options::default()).await?;
-    let to = two.address()?;
-    let port = to.ip_addrs().next().ok_or("no address")?.port();
+    let ports = [port_of_its_own()?, port_of_its_own()?];
+    let two = station(folder.path(), 1, ports[0], Options::default()).await?;
     let key = two.key();
     two.handle.name(one.key(), About::Everything).await?;
     two.stop().await?;
@@ -105,16 +103,14 @@ async fn the_wait_before_a_dial_begins_anew_when_the_peer_called_during_one() ->
         .dial(key, silent.clone(), About::Everything)
         .await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let two = station(folder.path(), 1, port, Options::default()).await?;
+    let two = station(folder.path(), 1, ports[0], Options::default()).await?;
     two.handle
         .dial(one.key(), one.address()?, About::Everything)
         .await?;
     is_in(&one, &two).await?;
-    drop(nowhere);
     two.stop().await?;
-    // The endpoint of the one that is to be dialed is where the dials go now.
-    let port = silent.ip_addrs().next().ok_or("no address")?.port();
-    let two = station(folder.path(), 1, port, Options::default()).await?;
+    // Now it is where the dials go.
+    let two = station(folder.path(), 1, ports[1], Options::default()).await?;
     let took = is_in(&two, &one).await?;
     assert!(took < SOON, "after a loss: {took:?}");
     two.stop().await?;

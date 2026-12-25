@@ -140,10 +140,10 @@ async fn the_thread_shares_its_time_and_not_its_turns() -> Outcome {
         tick_ms: 20,
         ..Options::default()
     };
-    options.peer.answer_ms = 100;
+    options.peer.answer_ms = 500;
     let one = station(folder.path(), 0, 0, options).await?;
     let (_, project) = one.found(7).await?;
-    let crowd = Crowd::new(folder.path(), &one, 6, 30).await?;
+    let crowd = Crowd::new(folder.path(), &one, 6, 100).await?;
     let connected = async || {
         let peers = one.handle.peers().await?;
         Outcome::Ok(
@@ -158,7 +158,7 @@ async fn the_thread_shares_its_time_and_not_its_turns() -> Outcome {
     })
     .await?;
     let before = connected().await?;
-    for write in 0..30 {
+    for write in 0..50 {
         one.write(project, &format!("{write}"), b"news").await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

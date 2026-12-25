@@ -73,6 +73,22 @@ pub fn endpoint_key(number: u8) -> SecretKey {
     SecretKey::from_bytes(&[number.wrapping_add(101); 32])
 }
 
+/// A port that stays free while a test leaves it. The system gives none below
+/// 32768 to whoever asks for any.
+pub fn port_of_its_own() -> Outcome<u16> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let place = u64::from(std::process::id())
+            .wrapping_mul(16)
+            .wrapping_add(next);
+        let port = u16::try_from((place % 20_000).saturating_add(10_000))?;
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+}
+
 pub async fn endpoint(number: u8, port: u16) -> Outcome<Endpoint> {
     endpoint_of(endpoint_key(number), port).await
 }
@@ -220,8 +236,11 @@ pub async fn start(
             Limit::NONE,
             Box::new(|_, _, body: &[u8]| {
                 let micros = <[u8; 2]>::try_from(body).map_or(0, u16::from_be_bytes);
-                let until = std::time::Instant::now() + Duration::from_micros(micros.into());
-                while std::time::Instant::now() < until {}
+                let (since, most) = (
+                    std::time::Instant::now(),
+                    Duration::from_micros(micros.into()),
+                );
+                while since.elapsed() < most {}
                 Ok(Vec::new())
             }),
         );
