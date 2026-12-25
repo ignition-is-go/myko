@@ -304,7 +304,8 @@ SCENARIOS = {
     "removal: R votes, signs receipts, votes, AR to A to AR": (dict(K=1, fin=True, **DEMOTED), False, ()),
     "removal: the finished removal held, AB to C": (dict(
         K=2, fin=True, nodes="ABC", lists=("AB", "C")), False, ("receipt-after-finished",)),
-    "removal: the finished removal held, ABC to BCD": (dict(K={1: 1, 2: 0}, fin=True, **TWO), False, ("receipt-after-finished",)),
+    "removal: the finished removal held, ABC to BCD": (dict(K={1: 1, 2: 0}, fin=True, **TWO), False, (
+        "receipt-after-finished",)),
     # No round of the removal under the second list. Such a round only adds votes that bind (inferred).
     "removal: ABC to ACD to A, no round under ACD": (dict(K={2: 0}, **BACK), False, (
         "only-current-list", "old-votes-count")),

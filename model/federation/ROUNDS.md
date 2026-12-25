@@ -14,9 +14,9 @@ text splits a version in 8 steps in this model (group `literal`).
 
 ## The protocol
 
-1. **Vote.** A vote is a voter's signature over the text `myko/vote/2`, the owner, the record (root, type, subject),
-   the record version, the list version, the round, the hash of the change and, for a change of the list, what sentence
-   10 makes it carry. The hash leaves the acceptances of sentence 9 out.
+1. **Vote.** A vote is a voter's signature over the text `myko/vote/3`, the owner, the record (root, type, subject),
+   the record version, the list version, the round, the hash of the change, the start id and count of the signature (see
+   "A voter restored from a backup") and, for a change of the list, what sentence 10 makes it carry. The hash leaves the acceptances of sentence 9 out.
 2. **Round.** A round belongs to one list version. It is a number and the node id of the one proposer that may use it,
    ordered by number and then id. Numbers start again at 1 under each list version, and a voter refuses to promise a
    number more than one above the number of its own round for that record.
@@ -50,23 +50,27 @@ text splits a version in 8 steps in this model (group `literal`).
     under the old list but promises and votes for the change of the list.
 11. **Move.** Votes of a record are ordered by version, then list version, then round. A node acts only under the
     newest list it moved to, and may pass over a list. A node, on the new list or not, moves to it once, when it holds
-    the finished change and every finished version that its tables name, or a later one. For each record it then takes
-    over the highest vote carried if that is higher than its own. The tables are kept until every voter of the new list
-    has moved.
+    the finished change and every finished version that its tables name, or a later one. The same change may be finished
+    in more than one round, with other votes and tables, and a node may move with any of them. For each record it then
+    takes over the highest vote carried if that is higher than its own. A vote for list version L+1 names list version
+    L. A voter that holds that change finished and has not moved still promises, proposes and signs it under sentences
+    5, 6 and 7, as if it did not hold it, and nothing above it. A node keeps the tables until every voter of the new
+    list signed something under that list or a newer one, or until the node itself moved to a newer list.
 12. **Receipts.** A voter signs receipts for one branch of a fork only, and carried receipts bind it like its own. A
     branch stands when a majority of one list's voters signed receipts for it under that list version. Receipts under
     two list versions are never added together.
 13. **Removal of a key.** It is a strict record with one version, whose change names the new key and the last accepted
     entry of each branch, called the cut, and those entries travel with the change. A promise for it also shows the
-    receipts that bind the voter for that key, each with its list version.
-14. **Receipts and the cut.** From its first promise for a removal, or its first vote for one, own or taken over, a
-    voter signs no more receipts for that key. A proposer that is free to choose takes a cut that covers every receipt
+    receipts that bind the voter for that key, each with its signer and its list version.
+14. **Receipts and the cut.** From its first promise for a removal, its first vote for one, own or taken over, or the
+    moment it holds one finished, a voter signs no more receipts for that key. A proposer that is free to choose takes a cut that covers every receipt
     shown.
-15. **Old votes.** A vote for a removal does not count in sentence 6 when a receipt shown was signed under a list
-    version newer than that vote's.
+15. **Old votes.** A vote for a removal does not count in sentence 6 when a receipt shown was signed by a
+    voter of a list version newer than that vote's, under that version.
 16. **Change of a level.** A change of a package's level is valid only with statements of readiness for that major
     signed by a majority of the voters of the list that the vote names. A statement names the voter, the package, the
     newest major that its build reads, and the finished version that the change follows. It counts for that change only.
+    A level is never lowered.
     When a change was carried to a new list and lacks statements there, voters of the new list whose builds read that
     major add theirs.
 
@@ -151,6 +155,50 @@ Two rules of the text were not strong enough or were never dropped alone:
 | 24. A and B alone met sentence 9 for A, B, D, so a mistyped D passed | Every added voter accepts (9) | `added-by-majority`, STUCK 3 |
 | 25. A node acts only under the newest list | Dropped alone for the first time (11) | `serves-old-list`, SPLIT 12 |
 
+The review of f0624f8a found two more, 26 and 27. Both came from a role or a state that the model did not have. So every
+role was set against every state (next section), and that found 28 to 31.
+
+| fault | correction | the run without it |
+| --- | --- | --- |
+| 26. A node that signs receipts and does not vote is not bound by sentence 14. It votes later, and its receipt voids a cut that was decided | Only the receipt of a voter of that list version voids a vote (15) | `any-signer-voids`, SPLIT 10 (A to A to R) and 18 |
+| 27. Sentences 7 and 9 forbade to sign a change again that the voter holds finished, and the correction of fault 22 needs that | The voter that has not moved still signs it (11) | `held-not-signed`, STUCK 8 |
+| 28. With sentence 6 a voter that holds list version 2 and has not moved proposes list version 3 under list 1 | Nothing above it (11). A vote for version L+1 names list L | `above-held`, LIST-SPLIT 6 |
+| 29. A change finished twice has two sets of tables. A node that keeps to the first one can wait for a version that is lost | Any finished form will do (11) | `first-form`, STUCK 8 |
+| 30. A new voter that holds the removal finished, by name and without a vote, signs receipts past the cut | Receipts stop there too (14) | `receipt-after-finished`, MAJORITY-LOST 11 |
+| 31. "Drops the tables when it holds a newer finished change". It may be unable to move with the newer one, and another voter needs the older tables | Only when it moved to a newer list (11) | `tables-dropped-early`, STUCK 12 |
+
+## Every role against every state
+
+`f` is reached by the runs of f0624f8a, `n` only by the runs added since, `-` by no run, and `x` cannot be. The columns
+are for one node under the list that it acts under. "Open vote" is a vote of another record than the list whose version
+it does not hold finished. In the removal runs that record is the removal.
+
+| role | holds a finished change, not moved | moved | not moved yet | open vote | no open vote | promised | not promised |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| voter that stays | n | f | f | f | f | f | f |
+| voter that the change removes | n | f | f | f | f | f | f |
+| proposer | n | f | f | f | f | f | f |
+| added, before its list | n | f | f | f | f | x | f |
+| removed, not on a later list | - | f | x | f | f | x | f |
+| returning, before its list | n | f | x | f | f | x | f |
+| receipt signer without a vote | - | n | n | n | n | x | n |
+| reader | - | x | - | x | - | x | - |
+| restored, before its return | n | n | f | f | f | f | f |
+| voter, removal held finished | - | n | n | x | n | n | n |
+| receipt signer, removal held finished | - | n | n | x | n | x | n |
+
+What the pairs that no run reaches could do (inferred):
+
+- **Removed, not on a later list.** It signs nothing more. It can only hand on what it holds.
+- **Reader.** It has nothing to move. It checks a finished version against the voters of the list version that the
+  version names, which it knows from the history of the list, whatever list is the newest. It may keep and hand on
+  tables like any node.
+- **Receipt signer, and the removal runs, with a held change.** `removal.py` has no such state. The node acts under
+  its old list until it moves, exactly as one that has not heard of the change, and that one is in every run. Its
+  change of the list has one round there, so there is nothing to sign again.
+- **Restored, with receipts for a removed key.** Not run. The change that brings the voter back is signed by a majority
+  without it, and that majority shares a voter with every majority that signed receipts.
+
 ## A round number that nobody can pass
 
 | way | what is wrong with it |
@@ -169,8 +217,9 @@ promise by that voter and lifts it to the round at once. A hostile node pays as 
 
 A vote for a change carries whole only the versions that are open, which are few. The finished ones are named in a
 table of 40 bytes each, a hash of the record and a version. The signature covers the hash of the table, and the table
-travels beside the change. Every node that has it keeps it until every voter of the new list has moved or a newer change
-is finished, because a voter that comes late may find only one mover alive (`tables-dropped`). No later reader of the
+travels beside the change. Every node that has it keeps it until every voter of the new list signed something under that
+list or a newer one, or until the node moved to a newer list itself, because a voter that comes late may find only one
+mover alive (`tables-dropped`). A newer change in hand is not enough (`tables-dropped-early`). No later reader of the
 change needs it. Leaving the names out splits (`no-names`, SPLIT 13 with one change, 18 with two), and so does moving
 without holding what they name (`names-not-held`, SPLIT 13).
 
@@ -235,32 +284,38 @@ therefore stops receipts for that key for good at the voters that promised, so f
 voter that signed a change of the list signs no receipts until it has moved. Receipts of a signer that does not vote
 go on.
 
-Sentence 15 is safe for this reason (inferred, and the runs agree). A voter that signs a receipt under list 2 holds the
-change to list 2 and knows no vote for the removal. A cut decided under list 1 is named or carried in every finished
+Sentence 15 is safe for this reason (inferred, and the runs agree). A voter of list 2 that signs a receipt under list 2
+moved to it and knows no vote for the removal, open or finished (14). A cut decided under list 1 is named or carried in every finished
 change to list 2. So that receipt proves that no older vote was part of a decision.
+A node that signs receipts and does not vote is not bound by sentence 14, so its receipt proves nothing, also when that
+node votes under a later list (`any-signer-voids`). A free cut still covers it.
 
 A holder that acts on a removal accepts old-key entries only up to the cut. That part is in the checker of
 [FINDINGS.md](../FINDINGS.md) section 6 and is not repeated here.
-
-## Recovery
-
-Recovery is outside the sentences and was not modeled. A change signed by a recovery key replaces voters that are
-gone, so it cannot carry their votes. A version those voters finished, and that no new voter holds, can then be decided
-again with another change (inferred). The change should carry the votes of every old voter that can still be reached,
-each as in sentence 10 (inferred).
 
 ## A voter restored from a backup
 
 This is not part of the sentences. They assume that a disk never goes back. A voter whose disk was put back to an older
 backup has forgotten promises and votes that others hold, and a version splits in 8 steps (`restore-unnoticed`).
 
-1. Every signature of a voter names a start id and a count. The start id is new each time the journal is opened and is
-   written to the journal first. The count goes up by one for each signature.
-2. Peers show a voter the newest signature of its own that they hold. A voter that is shown one that its journal lacks
-   signs nothing more.
-3. It returns only as an added voter (9), by a change of the list that is decided without its vote. Its acceptance names
-   its new start id.
-4. The tool that restores a backup marks the journal. A voter with a marked journal signs nothing from the start.
+1. **Admission.** The list names each voter by its node id and its admission, 16 random bytes that the voter keeps in
+   its journal. It signs as a voter only while the newest list it moved to names that admission. An ordinary
+   start changes nothing here.
+2. **Start and count.** Every signature names a start id and a count. The start id is new each time the journal is
+   opened. The count goes up by one for each signature. The journal keeps the highest count of each start, written in
+   the same transaction as what was signed, before the signature is sent.
+3. **Lacks.** A journal lacks a signature of its own voter when it does not name the start of that signature, or when
+   the highest count it keeps for that start is lower. Otherwise it holds everything that was signed up to there,
+   because one start writes one journal in order.
+4. **New admission.** The tool that restores a backup puts a new admission in the journal. A voter that is shown a valid
+   signature of its own key that its journal lacks does the same before it answers anything. Peers show a voter the
+   newest signature of its own that they hold. No list names the new admission, so by rule 1 the voter has stopped.
+5. **What it may still sign.** One thing, the acceptance (9) of a list that names its new admission. It signs no
+   promise, vote, receipt or statement of readiness. It goes on as a replica. It copies finished versions, and it moves
+   when it holds what a change names.
+6. **Return.** A list with the new admission is a change of the list, and the voter counts as added, so its acceptance
+   is needed. The current list decides that change without its vote. It votes again once it moved to that list. A
+   change that was decided before, and names the old admission, does not bring it back.
 
 | run | result |
 | --- | --- |
@@ -269,11 +324,36 @@ backup has forgotten promises and votes that others hold, and a version splits i
 | Only the peer that it answers shows what it holds | SPLIT 8 (`restore-noticed-late`) |
 | It votes for the change by which it returns | SPLIT 16 (`restore-own-vote`) |
 | The tool marked the journal | pass |
+| It is put back to before an older change, and moves with that change first | pass |
+| Any change brings it back | SPLIT 14 (`restore-any-change`) |
 
-**What is left.** Rule 2 alone does not close it. B and C decided x. B is restored without the tool, C is off, and A
-holds none of the lost signatures. B then decides another value with A before anybody notices. So the mark of rule 4 is the
-protection, and rule 2 finds a disk that was put back by other means, if a peer that knows better is reached in time. A
-list of one or two voters cannot decide a change without the restored one, so it needs recovery keys (inferred).
+**What is left.** Showing alone does not close it. B and C decided x. B is restored without the tool, C is off, and A
+holds none of the lost signatures. B then decides another value with A before anybody notices. So the tool is the
+protection, and rule 4 finds a disk that was put back by other means, if a peer that knows better is reached in time.
+
+Why the return is safe (inferred, and the runs agree). The change is decided by a majority of the old list without the
+restored voter. Every decision and every branch that stands under the old list has a voter in that majority, which
+still has its disk and carries what it knows.
+
+## Lists of one and two voters, and the recovery key
+
+A list of one or two voters has no majority without the restored voter, or without one that is lost for good. The
+recovery key then signs the change of the list in the place of that voter. It signs the same text as a vote for the
+change. It signs nothing else, and carries nothing, because a key has no disk.
+
+- **Two voters.** The other voter signs too, with everything that sentence 10 makes it carry. Every decision of two
+  voters has its vote, so nothing decided is lost. This is as safe as any change of the list (measured). The key beside
+  the restored voter alone splits in 15 steps (`restore-key-alone`).
+- **One voter.** Nobody else has a vote to carry. Before the key signs, the owner asks every replica for its newest
+  finished versions, and the change names the newest of each record in a table. The kept votes of the restored journal
+  are carried too. A version that the lost disk finished, and that no replica that was asked holds, can be decided
+  again with another value. No rule closes that. A node that holds the recovery change must refuse a version of an older
+  list above the ones that its table names, and tell the owner when it applied one before (inferred, not modeled).
+- **Both of two voters lost or restored** is the case of one voter (inferred).
+- With three voters or more the key is needed only when a majority is lost or restored. The voters that are left sign
+  as above, and what only the lost ones finished has the same gap as with one voter (inferred, not modeled).
+
+The rank of the keys and the time in which a higher key can undo a change are not part of this file.
 
 ## What a normal decision costs
 
@@ -293,7 +373,9 @@ Against 88f741e8:
 
 | item | change |
 | --- | --- |
-| Every signature of a voter | Names a start id and a count (see "A voter restored from a backup") |
+| Every signature of a voter | Names a start id and a count (see "A voter restored from a backup"). The text of a vote is `myko/vote/3` for that |
+| The node list | Names the admission of each voter beside its node id. The acceptance covers it, because it covers the hash of the list |
+| A change signed by a recovery key | The text of a vote for that change, with the key in the place of the voter and nothing carried |
 | Statement of readiness | Voter, owner, package, newest major, and the finished version that the change follows. Outside the hash of the change, as acceptances are |
 | Vote, promise, table, receipt | None |
 
@@ -487,7 +569,7 @@ does not exist. No honest voter moves with such a change, and the other two sign
   usual induction over rounds, inferred).
 - Records share only the list, so one record stands for all (inferred). Sentence 4 says "for the whole owner" because
   the vote for a change reads all of them.
-- Recovery keys, two removals of one key, a removed key that belongs to a voter, checkpoints, and time.
+- The recovery key of an owner with one voter, two removals of one key, a removed key that belongs to a voter, checkpoints, and time.
 
 ### Bounds
 
@@ -513,9 +595,13 @@ does not exist. No honest voter moves with such a change, and the other two sign
   a pass. That larger run is the one that showed fault 22 before the correction.
 - `level.py` leaves the rounds out, and takes a raise that one voter signed as bound. It has at most three versions of
   the levels and one change of the list.
-- `restore` has three voters, one version, rounds 1 and 2 under list 1, one backup, one restore and one change of the
-  list, which is the return. A restore after an earlier change was not run. The start id makes the older change no way
-  back (inferred).
-- In `removal.py` only a node that is not on a list passes over it. In rounds.py every node may.
+- `restore` has three voters, one version, one backup and one restore. It has rounds 1 and 2 under list 1 and one change
+  of the list, which is the return, or two changes with no round of the record under list 1. The case of two voters has
+  one change, AB to BC. A restore of a voter that signed receipts, and two restored voters, were not run.
+- In `removal.py` only a node that is not on a list passes over it, but in the runs with a receipt signer every node
+  may, as in rounds.py. A held removal is a state of those runs and of the two runs named for it.
+- "The change is held before the move" lets each node hold one finished form at a time. Several at once was stopped
+  after about 25 minutes and is not a pass. A second form only adds ways to move (inferred). The run ABC to BCD for the
+  held removal has no round of the removal under list 2. With one it was stopped at 3.5 GB, no failure, not a pass.
 - In a safe run a node that is on no later list does not move, because it signs nothing afterwards. In a live run it
   moves, and that is how fault 22 was found.
