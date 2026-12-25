@@ -52,11 +52,42 @@ pub mod tag {
 pub mod put {
     use myko::{
         command::{CommandContext, CommandError, CommandHandler},
+        core::capability::ServerScoped as _,
         myko_command,
         prelude::EventPublishing as _,
+        server::HistoryEntityKey,
+        wire::QueryWindow,
     };
 
     use super::note::StoreNote;
+
+    /// Reads the changes of a row, as a page that shows its history does.
+    #[myko_command(usize)]
+    pub struct ReadNoteHistory {
+        pub id: String,
+    }
+
+    impl CommandHandler for ReadNoteHistory {
+        fn execute(self, ctx: CommandContext) -> Result<usize, CommandError> {
+            let key = HistoryEntityKey {
+                item_type: "StoreNote".into(),
+                item_id: self.id.as_str().into(),
+            };
+            let window = QueryWindow {
+                offset: 0,
+                limit: 10,
+            };
+            tracing::info!("reading the history of a row");
+            let page = ctx
+                .__server_ctx()
+                .history_replay()
+                .ok_or_else(|| "no history".to_owned())
+                .and_then(|history| history.entity_history_page(&key, &window));
+            tracing::info!("the read of the history ended");
+            page.map(|page| page.total_count)
+                .map_err(|error| CommandError::new("", "ReadNoteHistory", error))
+        }
+    }
 
     /// Writes one row, as an application's command does.
     #[myko_command]

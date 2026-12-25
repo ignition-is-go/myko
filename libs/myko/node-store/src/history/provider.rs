@@ -41,6 +41,14 @@ impl Provider {
     }
 }
 
+#[cfg(test)]
+impl Provider {
+    /// Keeps the index in use, as a call that hangs in the disk does.
+    pub(crate) fn hold_index(&self) -> impl Drop + '_ {
+        self.history.index()
+    }
+}
+
 impl History {
     /// Names this history. A store and its provider give the same name.
     pub(crate) fn identity(&self) -> String {

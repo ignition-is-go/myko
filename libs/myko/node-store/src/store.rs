@@ -2649,6 +2649,9 @@ fn head_of<J: Journal>(
 }
 
 #[cfg(test)]
+mod ending;
+
+#[cfg(test)]
 mod tests {
     #![allow(
         clippy::unwrap_used,
