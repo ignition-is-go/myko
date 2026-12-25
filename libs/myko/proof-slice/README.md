@@ -1598,7 +1598,9 @@ These 34 rules were broken alone against the code after that, and each made a ru
 | The engine opens an answer when an end arrives | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` |
 | A write is open while an end waits for what its proof names | `a_write_is_open_while_an_end_waits_for_the_keys_its_proof_names` |
 
-19,800 random histories of sessions (seeds 30000 to 49799) ran on the merged code, 1,980 of them on redb, where 5,696 commits failed on purpose (measured). In each a voter signs real receipts, 113,342 in all, and they are compared with `plain.rs`. Two histories disagreed. In both the node was right and `finality.rs` did not know a reason for an answer to open again. It knows them now, and both seeds pass.
+20,000 random histories of sessions with undo (seeds 100000 to 119999) ran with no disagreement, 2,000 of them on redb, where 6,095 commits failed on purpose (measured). In each every node lists what two people did, and the list is compared with `src/plain_undo.rs`, which shares no code with the reader. A signer without a vote signs about a third of the receipts under the owner's roots (read from code). In a quarter of the histories a browser's node undoes for real: 3,609 transactions and 2,134 undos were undone, and 2,459 commits failed in between.
+
+Before undo, 19,800 random histories of sessions (seeds 30000 to 49799) ran on the merged code, 1,980 of them on redb, where 5,696 commits failed on purpose (measured). In each a voter signs real receipts, 113,342 in all, and they are compared with `plain.rs`. Two histories disagreed. In both the node was right and `finality.rs` did not know a reason for an answer to open again. It knows them now, and both seeds pass.
 
 Earlier runs of the merged code found one fault of the rules, which the engine and `plain.rs` shared: a write was settled while an end of its session waited for the provider's keys that its proof names. That is the last row above. They also found one fault of `plain.rs`, which took the last of two heads that a signer named at one number, where the first counts.
 
