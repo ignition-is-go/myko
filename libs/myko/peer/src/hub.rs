@@ -1,9 +1,9 @@
 //! One node and all of its connections.
 
 mod link;
-mod pace;
 mod meter;
 mod open;
+mod pace;
 mod places;
 mod removals;
 mod walks;

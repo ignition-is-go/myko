@@ -43,7 +43,7 @@ impl Line {
     /// How long the path that is used takes there and back.
     fn millis(&self) -> Option<u64> {
         let paths = self.connection.paths();
-        let used = paths.iter().find(|path| path.is_selected())?;
+        let used = paths.iter().find(iroh::endpoint::Path::is_selected)?;
         u64::try_from(used.rtt().as_millis()).ok()
     }
 }

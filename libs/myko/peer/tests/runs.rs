@@ -280,6 +280,18 @@ fn a_run_waits_for_what_the_peer_took() -> Outcome {
     Ok(())
 }
 
+/// Nobody says any more what was taken of a run that ended.
+#[test]
+fn a_run_that_was_left_takes_no_room() -> Outcome {
+    let (mut net, _, ask) = source(paced(), 100)?;
+    assert_eq!(given_for(&mut net, &run(1, &ask), 10)?, 1);
+    // The last answer of the one, and the first of the next.
+    assert_eq!(given_for(&mut net, &Frame::Enough(1), 20)?, 1);
+    assert_eq!(given_for(&mut net, &run(2, &ask), 30)?, 1);
+    assert!(given_for(&mut net, &Frame::Took(2), 40)? > 0);
+    Ok(())
+}
+
 /// The peer takes longer each time, and the driver knows that it is not the
 /// line. Then it is the line.
 #[test]

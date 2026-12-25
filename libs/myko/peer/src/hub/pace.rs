@@ -139,14 +139,14 @@ mod tests {
             while pace.has_room(most) {
                 pace.gives(1, REPLY, now);
                 let starts = now.max(free);
-                if now > millis / 2 {
+                if now > millis.div_euclid(2) {
                     longest = longest.max(starts.saturating_sub(now));
                 }
-                free = starts.saturating_add(bytes / rate);
+                free = starts.saturating_add(bytes.div_euclid(rate));
                 back.push_back(free.saturating_add(lag));
             }
         }
-        (all / millis, longest)
+        (all.div_euclid(millis), longest)
     }
 
     #[test]
@@ -194,7 +194,9 @@ mod tests {
                 pace.gives(1, REPLY, now);
                 count = count.saturating_add(1);
             }
-            now = now.saturating_add(20).saturating_add(round.saturating_mul(100));
+            now = now
+                .saturating_add(20)
+                .saturating_add(round.saturating_mul(100));
             for _ in 0..count {
                 pace.took(1, now, 50);
             }
