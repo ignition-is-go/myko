@@ -5,7 +5,12 @@
 //! Some follow a trace that decided a place two ways under an earlier wording
 //! of the rules. Voters are named A to E, and decisions x, y and z.
 
-#![allow(clippy::panic, clippy::panic_in_result_fn, clippy::indexing_slicing)]
+#![allow(
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 use std::error::Error;
 
@@ -893,6 +898,40 @@ fn a_change_that_nobody_reads_is_not_decided() -> Outcome {
     // A control type that this build does not know is for later builds.
     let later = above(&line, vec![change(&line, other_control)?])?;
     assert_eq!(line.admits(&later), Ok(()));
+    Ok(())
+}
+
+/// Other voters may read it and go on. This one signs nothing above it, since
+/// it cannot judge what comes after.
+#[test]
+fn a_voter_signs_nothing_above_a_change_that_it_does_not_read() -> Outcome {
+    let mut voter = fresh(&[A, B, C])?;
+    let x = finished(&voter.line, &sets(&voter.line, "x")?, &[B, C]);
+    let mut bytes = Message::Decisions {
+        owner: owner(),
+        above: vec![x],
+    }
+    .encode();
+    let kind = b"change";
+    let mut at = (0..bytes.len()).filter(|at| bytes[*at..].starts_with(kind));
+    let (Some(at), None) = (at.next(), at.next()) else {
+        return Err("the kind is there once".into());
+    };
+    bytes[at..at + kind.len()].copy_from_slice(b"modern");
+    let Message::Decisions { above, .. } = Message::decode(&bytes)? else {
+        return Err("decisions".into());
+    };
+    let later = above[0].decision.clone();
+    assert!(!later.is_read());
+    assert!(seat(&voter, A).votes());
+
+    let term = term(1, B);
+    let proposal = forge(&term, &later, free(&term, &[B, C]))?;
+    assert_eq!(seat(&voter, A).check(&proposal), Err(Unsigned::MayNot));
+
+    let later = finished(&voter.line, &later, &[B, C]);
+    assert_eq!(voter.line.take(&later), Ok(1));
+    assert!(!seat(&voter, A).votes());
     Ok(())
 }
 

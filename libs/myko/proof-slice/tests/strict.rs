@@ -1,5 +1,5 @@
 //! What a strict record means to the nodes that hold it, and to an operator.
-//! How its versions are decided is in `rounds.rs`.
+//! How they are decided, in any order of messages, is in `sequences.rs`.
 
 #![allow(
     clippy::panic_in_result_fn,
@@ -584,6 +584,41 @@ fn only_voters_take_part() -> Outcome {
     for (to, message) in [(b, prepare), (a, declined)] {
         let answer = w.mesh.node_mut(to)?.answer(stranger, message)?;
         assert!(answer.send.is_empty() && answer.outcomes.is_empty());
+    }
+    Ok(())
+}
+
+/// A decision names what changed under every root of the owner, so only who
+/// voted on a place, or is about to, may have it. A voter that was taken off
+/// is owed what was decided while it was one.
+#[test]
+fn decisions_go_to_voters_alone() -> Outcome {
+    let (mut w, [a, b, c, outsider]) = World::with([
+        ("a", EVERY_ROLE),
+        ("b", EVERY_ROLE),
+        ("c", EVERY_ROLE),
+        ("d", RECEIPTS),
+    ])?;
+    decided(&mut w, a, &[a, b], "first", 1)?;
+    let two = [(a, EVERY_ROLE), (b, EVERY_ROLE)];
+    assert!(!w.mesh.change_list(a, w.owner, &two, &[a, b])?.is_empty());
+    decided(&mut w, a, &[a, b], "second", 2)?;
+    for (who, brought) in [(b, 3), (c, 2), (outsider, 0)] {
+        let from = w.mesh.node(who)?.id();
+        let asked = Message::Behind {
+            owner: w.owner,
+            finished: myko_entry::DecisionId::founding(&w.owner),
+        };
+        let step = w.mesh.node_mut(a)?.answer(from, asked)?;
+        let above: usize = step
+            .send
+            .iter()
+            .map(|(_, message)| match message {
+                Message::Decisions { above, .. } => above.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(above, brought);
     }
     Ok(())
 }
