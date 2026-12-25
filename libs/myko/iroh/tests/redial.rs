@@ -97,10 +97,8 @@ async fn the_wait_before_a_dial_begins_anew_when_the_peer_called_during_one() ->
     two.stop().await?;
     // After ten seconds it is in the fifth dial, which lasts for more than
     // six, and would wait for one and a half to three after it.
-    let nowhere = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-    let silent = at(1, nowhere.local_addr()?.port());
     one.handle
-        .dial(key, silent.clone(), About::Everything)
+        .dial(key, at(1, ports[1]), About::Everything)
         .await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
     let two = station(folder.path(), 1, ports[0], Options::default()).await?;
