@@ -975,6 +975,53 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 637 | myko-node | A version stands through any copy, and once a later one is known only the lowest copy counts, cut or not | `a_version_stands_through_any_copy_of_it` (`tests/strict_removals.rs`) | yes |
 | 638 | myko-node | A receipt says nothing of promises and votes. It goes past a decided version, one without a majority and a level nobody states to read, and ends before one of a later list | `a_receipt_goes_past_what_its_signer_can_judge_of_a_decision` (`tests/strict_removals.rs`) | yes |
 | 639 | myko-node | A right that rests on a statement refused for good is judged, though a statement between them lacks its place, and a receipt covers it | `a_right_that_is_refused_for_good_waits_for_no_place` (`tests/receipt_stops.rs`) | yes |
+| 640 | myko-entry | A vote names its list | `a_ballot_covers_every_field` (entry `src/rules/sequence.rs`) | yes |
+| 641 | myko-entry | Votes of one list prove nothing under another | `a_finished_decision_proves_itself_to_one_list` (entry `src/rules/sequence.rs`) | yes |
+| 642 | myko-entry | The name of a decision covers the decision below | `the_name_of_a_decision_covers_every_field` (entry `src/rules/sequence.rs`) | yes |
+| 643 | myko-entry | The path of one change says from which side it comes | `one_change_is_proved_without_the_others` (entry `src/rules/sequence.rs`) | yes |
+| 644 | myko-entry | A statement of receipts is for one place | `a_statement_of_receipts_covers_every_field` (entry `src/rules/sequence.rs`) | yes |
+| 645 | myko-entry | Every added voter accepts | `a_list_changes_when_the_new_voters_accept_and_the_old_ones_state` (entry `src/rules/sequence.rs`) | yes |
+| 646 | myko-entry | A majority of the new list accepts | `a_list_changes_when_the_new_voters_accept_and_the_old_ones_state` (entry `src/rules/sequence.rs`) | yes |
+| 647 | myko-entry | A voter with a new admission accepts as a new one | `a_restored_voter_accepts_as_a_new_one` (entry `src/rules/sequence.rs`) | yes |
+| 648 | myko-entry | A majority of the old list states its receipts | `a_list_changes_when_the_new_voters_accept_and_the_old_ones_state` (entry `src/rules/sequence.rs`) | yes |
+| 649 | myko-entry | A change of the list names the receipts that were stated | `a_list_changes_when_the_new_voters_accept_and_the_old_ones_state` (entry `src/rules/sequence.rs`) | yes |
+| 650 | myko-entry | A vote does not change the recovery keys | `a_list_changes_when_the_new_voters_accept_and_the_old_ones_state` (entry `src/rules/sequence.rs`) | yes |
+| 651 | myko-entry | A removal of a key needs statements of a majority | `a_removal_of_a_key_says_which_receipts_it_cuts` (entry `src/rules/sequence.rs`) | yes |
+| 652 | myko-entry | A removal that keeps what was finished cuts no receipt | `a_removal_of_a_key_says_which_receipts_it_cuts` (entry `src/rules/sequence.rs`) | yes |
+| 653 | myko-entry | A removal that cuts lists the receipts that it cuts | `a_removal_of_a_key_says_which_receipts_it_cuts` (entry `src/rules/sequence.rs`) | yes |
+| 654 | myko-entry | A removal counts what a change of the list named | `a_removal_of_a_key_says_which_receipts_it_cuts` (entry `src/rules/sequence.rs`) | yes |
+| 655 | myko-entry | A removal brings the entries of its cut | `a_removal_of_a_key_says_which_receipts_it_cuts` (entry `src/rules/sequence.rs`) | yes |
+| 656 | myko-node | A line takes only the decision right above its newest | `a_line_takes_what_a_majority_of_its_list_finished` (node `src/strict/rules.rs`) | yes |
+| 657 | myko-node | A line takes only what votes prove | `a_line_takes_what_a_majority_of_its_list_finished` (node `src/strict/rules.rs`) | yes |
+| 658 | myko-node | A change names the last decision of its root | `a_change_goes_on_top_of_the_last_one` (node `src/strict/rules.rs`) | yes |
+| 659 | myko-node | A change names the last change of its record, and the next version | `a_change_goes_on_top_of_the_last_one` (node `src/strict/rules.rs`) | yes |
+| 660 | myko-node | A level is not lowered | `a_level_carries_what_a_majority_reads` (node `src/strict/rules.rs`) | yes |
+| 661 | myko-node | A level needs a majority that reads it | `a_level_carries_what_a_majority_reads` (node `src/strict/rules.rs`) | yes |
+| 662 | myko-node | A change of the list leaves no root out | `a_change_of_the_list_has_a_part_for_each_root` (node `src/strict/rules.rs`) | yes |
+| 663 | myko-node | A change of the list binds what it names | `a_change_of_the_list_has_a_part_for_each_root` (node `src/strict/rules.rs`) | yes |
+| 664 | myko-node | A voter counts under the admission that the list names | `a_voter_counts_under_the_admission_that_the_list_names` (node `src/strict/rules.rs`) | yes |
+| 665 | myko-node | A round belongs to one list | `a_round_belongs_to_one_list` (node `src/strict/rules.rs`) | yes |
+| 666 | myko-node | A kept vote is shown for its own place and list alone | `a_round_belongs_to_one_list` (node `src/strict/rules.rs`) | yes |
+| 667 | myko-node | A round is at most one above the own one | `a_voter_goes_up_by_one_number_at_most` (node `src/strict/rules.rs`) | yes |
+| 668 | myko-node | A lower round is not promised | `a_voter_goes_up_by_one_number_at_most` (node `src/strict/rules.rs`) | yes |
+| 669 | myko-node | A promise shows the kept vote | `signing_in_a_round_promises_it` (node `src/strict/rules.rs`) | yes |
+| 670 | myko-node | A voter signs in no round below its own | `a_proposer_obeys_its_own_promise` (node `src/strict/rules.rs`) | yes |
+| 671 | myko-node | A proposal needs promises of a majority | `a_voter_refuses_a_proposal_that_breaks_a_rule` (node `src/strict/rules.rs`) | yes |
+| 672 | myko-node | A voter checks that the proposal is the highest vote shown | `a_proposal_follows_the_highest_vote_shown` (node `src/strict/rules.rs`) | yes |
+| 673 | myko-node | One decision is signed in a round | `a_voter_signs_one_decision_in_a_round` (node `src/strict/rules.rs`) | yes |
+| 674 | myko-node | A voter judges the changes before it signs | `voting::two_separate_groups` (`tests/cases`) | yes |
+| 675 | myko-node | A vote promises its round | `signing_in_a_round_promises_it` (node `src/strict/rules.rs`) | yes |
+| 676 | myko-node | A proposer follows the highest vote | `a_proposer_checks_what_a_promise_shows` (node `src/strict/rules.rs`) | yes |
+| 677 | myko-node | A proposer counts votes for its own proposal | `a_proposer_counts_votes_for_its_own_proposal` (node `src/strict/rules.rs`) | yes |
+| 678 | myko-node | A voter signs nothing above a change that it does not read | `a_voter_signs_nothing_above_a_change_that_it_does_not_read` (node `src/strict/rules.rs`) | yes |
+| 679 | myko-node | A voter knows a signature that its journal lost | `a_voter_knows_a_signature_that_its_journal_lost` (node `src/strict/rules.rs`) | yes |
+| 680 | myko-node | A vote is stored before it is sent | `a_half_decided_level_is_finished_by_voters_that_do_not_read_it` (`tests/readiness.rs`) | yes |
+| 681 | myko-node | A statement of receipts is stored before it is sent | `every_answer_is_the_models_and_no_place_is_decided_two_ways` (`tests/sequences.rs`) | yes |
+| 682 | myko-node | A voter that stated its receipts signs none until the place is finished | `voting::designated_node_change` (`tests/cases`) | yes |
+| 683 | myko-node | A voter that forgot a signature takes a new admission | `a_restored_voter_is_told_by_its_own_signature` (`tests/marks.rs`) | yes |
+| 684 | myko-node | Decisions go to voters alone | `decisions_go_to_voters_alone` (`tests/strict.rs`) | yes |
+| 685 | myko-node | The other voters are told of a finished decision | `voting::three_voter_handover` (`tests/cases`) | yes |
+| 686 | myko-node | A sole voter obeys the same checks | `a_sole_voter_obeys_the_same_checks` (node `src/strict/rules.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
@@ -1027,7 +1074,7 @@ Growing a set one entry at a time showed four ways in which a settled answer cha
 
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
 
-BREAKS
+Rows 640 to 686 hold the sequence of decisions. 47 rules were broken alone in a scratch copy, with 300 random histories, and each break made a test fail (measured). At first 5 of them did not, and each got a test. The rows from 1 to 639 that the sequence replaced were taken out, and their numbers are not used again.
 
 ## The cases
 
