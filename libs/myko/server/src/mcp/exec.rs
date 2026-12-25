@@ -922,7 +922,7 @@ mod tests {
 
     use myko::{
         command::{CommandContext, CommandError, CommandHandler},
-        server::{Operation, OperationId, StoresOperations, WhenStored},
+        server::{End, Operation, OperationId, StoresOperations, WhenStored},
     };
 
     use super::*;
@@ -933,16 +933,18 @@ mod tests {
     static ASKED: Mutex<Vec<WhenStored>> = Mutex::new(Vec::new());
 
     impl StoresOperations for Slow {
-        fn ended(&self, _: OperationId, then: WhenStored) {
+        fn ended(&self, _: OperationId, end: End, then: WhenStored) {
+            if !end.wrote {
+                then(Ok(()));
+                return;
+            }
             ASKED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(then);
         }
 
-        fn ended_without_a_write(&self, _: OperationId, then: WhenStored) {
-            then(Ok(()));
-        }
+        fn stands(&self, _: OperationId, _: End) {}
 
         fn is_settled(&self) -> bool {
             true

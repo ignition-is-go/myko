@@ -67,9 +67,11 @@ impl QueryBuildContext {
         entity_type: &str,
         ids: &[Arc<str>],
     ) -> Arc<crate::store::EntityStore> {
-        for id in ids {
-            crate::store::reads::note_row(entity_type, id);
-        }
+        self.noting(|| {
+            for id in ids {
+                crate::store::reads::note_row(entity_type, id);
+            }
+        });
         self.registry.store_of(entity_type)
     }
 
@@ -131,9 +133,34 @@ impl QueryBuildContext {
         Ok(server_ctx.report(report, self.query_context.req.clone()))
     }
 
+    /// The stores themselves. Nothing can tell what is read through them, so
+    /// a command that runs this query rests on every row. A query that reads
+    /// one type asks for [`Self::store`].
     #[must_use]
     pub fn registry(&self) -> Arc<StoreRegistry> {
+        self.noting(crate::store::reads::note_everything);
         self.registry.clone()
+    }
+
+    /// As [`Self::registry`], for generated code that says what it reads.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __registry(&self) -> Arc<StoreRegistry> {
+        self.registry.clone()
+    }
+
+    /// The store of `entity_type`.
+    #[must_use]
+    pub fn store(&self, entity_type: &str) -> Arc<crate::store::EntityStore> {
+        self.noting(|| crate::store::reads::note_type(entity_type));
+        self.registry.store_of(entity_type)
+    }
+
+    fn noting(&self, note: impl FnOnce()) {
+        match &self.server_ctx {
+            Some(server) => server.noting(note),
+            None => note(),
+        }
     }
 
     /// The caller's gate for edge type `E`, `None` when it sees every edge.

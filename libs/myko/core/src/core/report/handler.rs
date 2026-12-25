@@ -41,6 +41,15 @@ impl ReportContext {
         entity_type: &str,
         query: &dyn std::any::Any,
     ) -> crate::query::FilteredCellMap {
+        self.server_ctx
+            .noting(|| self.entity_query_source_noted(entity_type, query))
+    }
+
+    fn entity_query_source_noted(
+        &self,
+        entity_type: &str,
+        query: &dyn std::any::Any,
+    ) -> crate::query::FilteredCellMap {
         let context = crate::query::QueryBuildContext::new(
             Arc::new(crate::query::QueryContext {
                 req: self.__request().clone(),
@@ -82,7 +91,8 @@ impl ReportContext {
         {
             return self.entity_query_source(entity_type, query);
         }
-        crate::store::reads::note_row(entity_type, id);
+        self.server_ctx
+            .noting(|| crate::store::reads::note_row(entity_type, id));
         self.store_registry
             .store_of(entity_type)
             .as_ref()

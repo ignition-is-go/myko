@@ -135,8 +135,7 @@ fn generate_get_all_query(
                 // the raw map avoids installing a no-op `select(|_| true)` runtime.
                 Some(
                     ctx.query_context
-                        .registry()
-                        .get_or_create(<#name as #krate::prelude::Eventable>::ENTITY_NAME_STATIC)
+                        .store(<#name as #krate::prelude::Eventable>::ENTITY_NAME_STATIC)
                         .as_ref()
                         .clone()
                         .lock(),
@@ -429,7 +428,7 @@ fn generate_filter_query(
                     }
                     #krate::query::QueryRoute::BelongsTo(route) => {
                         #krate::query::build_index_union_source_map(
-                            ctx.query_context.registry(),
+                            ctx.query_context.__registry(),
                             #name_str, route,
                         )
                     }

@@ -77,6 +77,63 @@ mod many {
             Ok(())
         }
     }
+
+    /// As [`PutRows`], and counts all rows of the type.
+    #[myko_command]
+    pub struct PutAndCount {
+        pub ids: Vec<String>,
+        pub title: String,
+    }
+
+    impl CommandHandler for PutAndCount {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            PutRows {
+                ids: self.ids,
+                title: self.title,
+            }
+            .execute(ctx.clone())?;
+            ctx.exec_report(CountAllLoadRows {}).map(drop)
+        }
+    }
+
+    /// Writes a row every ten milliseconds, for so many seconds.
+    #[myko_command]
+    pub struct PutSlowly {
+        pub seconds: u64,
+        /// Of the type that the others write.
+        pub same: bool,
+    }
+
+    impl CommandHandler for PutSlowly {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            for number in 0..self.seconds * 100 {
+                let id = format!("slow {number}");
+                if self.same {
+                    PutRows {
+                        ids: vec![id],
+                        title: String::new(),
+                    }
+                    .execute(ctx.clone())?;
+                } else {
+                    ctx.emit_set(&super::slow::SlowRow {
+                        id: id.as_str().into(),
+                        number,
+                    })?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(())
+        }
+    }
+}
+
+mod slow {
+    use myko::prelude::*;
+
+    #[myko_item]
+    pub struct SlowRow {
+        pub number: u64,
+    }
 }
 
 const FOLDER_ENV: &str = "MYKO_NODE_STORE_ANSWER_FOLDER";
@@ -435,7 +492,9 @@ fn run(
 
 /// `MYKO_NODE_STORE_DELAY_CLIENTS`, `_ROWS`, `_SECONDS` and `_ROUNDS`. `_LIVE`
 /// is how many values a second a sender writes beside them that nobody waits
-/// for.
+/// for. `_LONG` is a command that runs all the time beside them: `other` writes
+/// rows of another type, `same` rows of the same one, and with `counted` the
+/// clients count the rows of that type as well.
 #[test]
 #[ignore = "a measurement"]
 fn delay() {
@@ -445,6 +504,8 @@ fn delay() {
     };
     let (clients, rows) = (number("CLIENTS", 16), number("ROWS", 1));
     let seconds = number("SECONDS", 5);
+    let long = std::env::var("MYKO_NODE_STORE_DELAY_LONG").unwrap_or_default();
+    let counted = long == "counted";
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -467,6 +528,7 @@ fn delay() {
                     let caller = Caller::connect(address, &AtomicBool::new(false)).unwrap();
                     ready.fetch_add(1, Ordering::SeqCst);
                     let mut took = Vec::new();
+                    let mut late = 0_u64;
                     let mut number = 0;
                     while !ends.load(Ordering::SeqCst) {
                         let put = PutRows {
@@ -478,12 +540,20 @@ fn delay() {
                         number += rows;
                         let counts = measures.load(Ordering::SeqCst);
                         let began = Instant::now();
-                        caller.call(&put).unwrap().unwrap();
-                        if counts {
+                        let answer = if counted {
+                            let PutRows { ids, title } = put;
+                            caller.call(&many::PutAndCount { ids, title })
+                        } else {
+                            caller.call(&put)
+                        };
+                        if let Err(error) = answer.unwrap() {
+                            assert!(error.contains("PutSlowly"), "{error}");
+                            late += 1;
+                        } else if counts {
                             took.push(began.elapsed());
                         }
                     }
-                    took
+                    (took, late)
                 })
             })
             .collect();
@@ -518,19 +588,36 @@ fn delay() {
         while ready.load(Ordering::SeqCst) < clients {
             std::thread::sleep(Duration::from_millis(5));
         }
+        let slow = (!long.is_empty()).then(|| {
+            let put = many::PutSlowly {
+                seconds: seconds + 1,
+                same: long != "other",
+            };
+            let handle = runtime.handle().clone();
+            std::thread::spawn(move || {
+                let _entered = handle.enter();
+                let caller = Caller::connect(address, &AtomicBool::new(false)).unwrap();
+                caller.call(&put).unwrap().unwrap();
+            })
+        });
         std::thread::sleep(Duration::from_secs(1));
         measures.store(true, Ordering::SeqCst);
         std::thread::sleep(Duration::from_secs(seconds));
         ends.store(true, Ordering::SeqCst);
-        let mut took: Vec<_> = callers
-            .into_iter()
-            .flat_map(|caller| caller.join().unwrap())
-            .collect();
+        let (mut took, mut late) = (Vec::new(), 0);
+        for caller in callers {
+            let (each, of_it) = caller.join().unwrap();
+            took.extend(each);
+            late += of_it;
+        }
         sender.join().unwrap();
+        if let Some(slow) = slow {
+            slow.join().unwrap();
+        }
         took.sort_unstable();
-        let at = |of: usize| took.get(took.len() * of / 100).unwrap();
+        let at = |of: usize| took.get(took.len() * of / 100).copied();
         println!(
-            "DELAY round {round} clients {clients} rows {rows} median {:?} p99 {:?} rate {}",
+            "DELAY round {round} clients {clients} rows {rows} median {:?} p99 {:?} rate {} late {late}",
             at(50),
             at(99),
             u64::try_from(took.len()).unwrap() / seconds,

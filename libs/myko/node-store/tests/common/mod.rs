@@ -601,6 +601,8 @@ pub mod held {
         committed: usize,
         /// Records of the largest commit.
         largest: usize,
+        /// How many records there were after each commit.
+        ends: Vec<usize>,
         records: MemoryJournal,
     }
 
@@ -661,6 +663,11 @@ pub mod held {
 
         pub fn committed(&self) -> usize {
             self.lock().committed
+        }
+
+        /// How many records there were after each commit.
+        pub fn ends(&self) -> Vec<usize> {
+            self.lock().ends.clone()
         }
 
         /// Records of the largest commit.
@@ -764,6 +771,8 @@ pub mod held {
             let count = batch.len();
             disk.records.commit_noted(batch, notes)?;
             disk.committed += count;
+            let committed = disk.committed;
+            disk.ends.push(committed);
             disk.largest = disk.largest.max(count);
             let fails = std::mem::take(&mut disk.lands_and_fails);
             if fails {

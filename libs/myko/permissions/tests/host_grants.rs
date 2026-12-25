@@ -12,7 +12,7 @@ use myko::{
     core::capability::EventPublishing,
     request::RequestContext,
     server::{
-        MykoServerContext, NotStored, Operation, OperationId, PersistError, Persister,
+        End, MykoServerContext, NotStored, Operation, OperationId, PersistError, Persister,
         StoresOperations, WhenStored,
     },
     wire::MEvent,
@@ -800,7 +800,7 @@ impl Told {
 }
 
 impl StoresOperations for Told {
-    fn ended(&self, _id: OperationId, then: WhenStored) {
+    fn ended(&self, _id: OperationId, _end: End, then: WhenStored) {
         let mut waiting = self.waiting();
         if let Some(waiting) = waiting.as_mut() {
             waiting.push(then);
@@ -810,9 +810,7 @@ impl StoresOperations for Told {
         then(Ok(()));
     }
 
-    fn ended_without_a_write(&self, id: OperationId, then: WhenStored) {
-        self.ended(id, then);
-    }
+    fn stands(&self, _id: OperationId, _end: End) {}
 
     fn is_settled(&self) -> bool {
         self.waiting().is_none()

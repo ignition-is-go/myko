@@ -634,7 +634,7 @@ impl MykoServerContext {
 
     /// Runs `read` for the query, view or report that holds this context, and
     /// for whom this thread reads when none does.
-    fn noting<R>(&self, read: impl FnOnce() -> R) -> R {
+    pub(crate) fn noting<R>(&self, read: impl FnOnce() -> R) -> R {
         match &self.reads {
             Some(reads) => reads::reading_for(Some(Arc::clone(reads)), read),
             None => read(),
@@ -1828,16 +1828,18 @@ impl MykoServerContext {
 
         let existing = self.registry.one_row(entity_type, &id_arc);
         let first = origin.should_persist() && self.hands_over_first(entity_type);
-        let order = self.registry.in_order(existing.iter().filter(|_| first));
-        if first && let Some(item) = &existing {
-            self.persist_mutation(item, MEventType::DEL, Some(item))?;
-        }
+        reads::batch(|| -> Result<(), PersistError> {
+            let _order = self.registry.in_order(existing.iter().filter(|_| first));
+            if first && let Some(item) = &existing {
+                self.persist_mutation(item, MEventType::DEL, Some(item))?;
+            }
 
-        crate::server::entity_set_stats::record_del(entity_type);
+            crate::server::entity_set_stats::record_del(entity_type);
 
-        // Reduce: remove from store
-        self.registry.store_of(entity_type).remove(&id_arc);
-        drop(order);
+            // Reduce: remove from store
+            self.registry.store_of(entity_type).remove(&id_arc);
+            Ok(())
+        })?;
 
         // Search: remove from index
         self.search_index.remove_entity(entity_type, id);

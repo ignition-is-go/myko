@@ -10,7 +10,6 @@ in a data folder, and no database is needed. The crate documentation in
 | `MYKO_NODE_STORE_STALL_TIMEOUT_SECS` | 10 | The health report turns unhealthy when writes wait and none was stored for this long, or when one write waited this long while others were stored. 0 never reports it. |
 | `MYKO_NODE_STORE_RETRY_DELAY_MS` | 1000 | The wait between tries to reach a disk that failed. |
 | `MYKO_NODE_STORE_MAX_PENDING` | no limit | Writes that may wait for the disk before the store keeps only the last value of each row that nobody waits for and no user made. It does that without this number too, once the oldest write has waited for `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS`, or for 10 seconds when that is 0. No write blocks. |
-| `MYKO_NODE_STORE_TOGETHER_MS` | 1000 | A command at its end waits this long for one that wrote the same row before it and still runs. 0 sets no limit. |
 | `MYKO_NODE_STORE_HISTORY_CACHE_BYTES` | 67108864 | Memory for pages of the history index. |
 
 A supervisor must give the process longer to stop than the store needs to
@@ -29,6 +28,63 @@ gives up on a disk that has come back.
 Memory grows with every write, not only with rows. Each rewrite of one field
 of a small row added about 4.8 KB of resident memory (measured over 90,000
 rewrites).
+
+## For the author of a command
+
+You may rely on this:
+
+1. An answer "done" means that all the command wrote, and all it saw, is on the disk.
+2. A kill leaves all of what a command wrote, or nothing. The commands that it calls are part of it.
+3. A command reads its own writes. Others see them at once too, and get no answer before yours is stored.
+4. "May still be stored" comes at the latest after `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS`, and names who is waited for.
+
+You must do this:
+
+5. Keep a command short, or call `ctx.what_i_wrote_stands()` after each step that is a whole. Only a `CommandContext` has it.
+6. Read through the context, by id where you can. A list, a count or a search rests on the whole type.
+7. Call `ctx.read_out_of_sight()` when you read a cell or a cache that you did not ask the context for.
+8. Do not flush in a command that wrote something. That returns an error, because it would wait for itself.
+9. Do not wait in a command for the answer of another that reads what you wrote. It gets "may still be stored".
+
+## Answers and the disk
+
+A command changes the rows in memory while it runs, and everybody sees them
+before they are saved. So the server notes what each command reads. A command
+is saved with, or after, every unsaved change of another one that it can have
+seen, and its answer waits for that. Nobody splits a running command. Who saw
+nothing of it does not wait for it.
+
+The other design was to keep the changes of a running command to itself and to
+show them at its end. It would not need the notes. It was not taken, for two
+reasons.
+
+- Services rely on what it takes away. A command reads its own writes through
+  queries, reports and relations. Event handlers and live views react while a
+  command runs, and a long import shows its progress.
+- It is much larger. Every store, query, report, view, relation, graph index,
+  search index and permission check needs a second version of the rows for each
+  running command, and two commands that wrote one row need a rule for the end.
+
+A command waits for more than it must in these cases. The cost is a later answer
+while the other command runs, and never a wrong one.
+
+- One row by its id counts as that row. Everything else counts as the type: a
+  query, a count, a view, a search, the edges of a graph. More than 1,024 rows of
+  one type count as the type.
+- A command rests on every change of a permission.
+- A query, report or view that takes the whole registry rests on every type.
+- What a command read before `what_i_wrote_stands` counts for its later parts.
+- Commands that reach the disk together are one commit. A row that is refused
+  there refuses all of them.
+
+Two commands that read each other's rows are saved together. A load and a
+flush wait for the end of the commands that run. A close waits too, for at most
+the flush time, and stores nothing of those that have not ended by then. An undo
+waits for the end of a running command that is in its way for at most the flush
+time, and then names it.
+
+The server cannot see what a client read in a live view before it sent a
+command.
 
 ## A checked batch
 

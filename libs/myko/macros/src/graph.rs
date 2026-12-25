@@ -1198,7 +1198,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                 where
                     Self: Send + Sync + 'static,
                 {
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.store(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let id = std::sync::Arc::<str>::from(ctx.query.id.clone());
@@ -1269,7 +1269,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                 {
                     let expected =
                         <<<#edge_type as #krate::graph::GraphEdge>::Ends as #krate::graph::TypedEdgeEnds>::A as #krate::graph::EndpointSpec>::erase(&ctx.query.endpoint).ok()?;
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.store(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let mut ids = ctx.query.ids.iter().cloned()
@@ -1478,7 +1478,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                 where
                     Self: Send + Sync + 'static,
                 {
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.store(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let id = std::sync::Arc::<str>::from(ctx.query.id.clone());
@@ -1549,7 +1549,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                 {
                     let expected =
                         <<<#edge_type as #krate::graph::GraphEdge>::Ends as #krate::graph::TypedEdgeEnds>::B as #krate::graph::EndpointSpec>::erase(&ctx.query.endpoint).ok()?;
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.store(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let mut ids = ctx.query.ids.iter().cloned()
@@ -1784,7 +1784,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                 where
                     Self: Send + Sync + 'static,
                 {
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.store(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let id = std::sync::Arc::<str>::from(ctx.query.id.clone());
@@ -1869,7 +1869,7 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
                         <<<#edge_type as #krate::graph::GraphEdge>::Ends as #krate::graph::TypedEdgeEnds>::A as #krate::graph::EndpointSpec>::erase(&ctx.query.a).ok()?;
                     let b =
                         <<<#edge_type as #krate::graph::GraphEdge>::Ends as #krate::graph::TypedEdgeEnds>::B as #krate::graph::EndpointSpec>::erase(&ctx.query.b).ok()?;
-                    let store = ctx.query_context.registry().get_or_create(
+                    let store = ctx.query_context.store(
                         <#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC,
                     );
                     let mut ids = ctx.query.ids.iter().cloned()

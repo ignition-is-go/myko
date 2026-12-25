@@ -393,7 +393,9 @@ pub struct Status {
 ///
 /// The writes of a command are held until it is at its end, and are then in
 /// one commit. So a crash leaves all of it or none. Nothing but its author can
-/// split it, by [`Operation`]'s `stands`. Who rests on a command that runs for
+/// split it, with [`myko::command::CommandContext::what_i_wrote_stands`]. A
+/// command that read what another one wrote is stored with it or after it, and
+/// the README says what counts as read. Who rests on a command that runs for
 /// longer than the limit that [`FLUSH_TIMEOUT_ENV`] sets gets
 /// [`NotStored::Unknown`] or [`NotStored::RestsOn`], which names that command.
 /// Nobody else waits for it.
@@ -3722,8 +3724,8 @@ mod tests {
     use myko_journal_redb::{Options, RedbJournal};
 
     use super::{
-        EventRecord, Lost, NodeStore, NotStored, Operation, Persister as _, Readers, Request, Step,
-        StoreOptions, Work, Write,
+        End, EventRecord, Lost, NodeStore, NotStored, Operation, Persister as _, Readers, Request,
+        Step, StoreOptions, Work, Write,
     };
     use crate::{folder::DataFolder, grouped::Grouped};
 
@@ -3775,8 +3777,8 @@ mod tests {
         store.flush().unwrap_err();
         assert_eq!(store.status().entries, founding);
 
-        // A part of it went on before, so nobody can say that nothing is
-        // stored, whichever part is refused.
+        // A part of it stood before, so nobody can say that nothing is stored,
+        // whichever part is refused.
         for first in [true, false] {
             let ((), stored) = Operation::run(|| {
                 let write = |bad| {
@@ -3787,7 +3789,12 @@ mod tests {
                     }
                 };
                 write(first);
-                drop(store.flush());
+                let so_far = End {
+                    wrote: true,
+                    rests_on: std::sync::Arc::default(),
+                };
+                let id = Operation::current().unwrap().id();
+                store.persister.operations.stands(id, so_far);
                 write(!first);
             });
             let answer = stored.wait();
