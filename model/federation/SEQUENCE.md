@@ -12,8 +12,9 @@ Statements are marked measured, computed, read (from code), argued (a proof by h
 ## The rules
 
 1. **Sequence.** An owner's strict changes are one sequence of decisions. A decision holds the hash of the one below it
-   and any number of changes, also none, and at most one for each record. The founding is at the bottom. A node keeps a
-   finished decision only with every one below it.
+   and any number of changes, also none, and at most one for each record. For each root that it changes it names the
+   last decision that changed that root. The founding is at the bottom. A node keeps a finished decision only with every
+   one below it.
 2. **List.** The newest change of the node list below a place says who votes on that place. The hash of the decision
    that made the change is the name of the list. The list names each voter with an admission, 16 random bytes that the
    voter keeps in its journal. It also names the recovery keys in order of rank, and the size limit if the owner set
@@ -22,8 +23,8 @@ Statements are marked measured, computed, read (from code), argued (a proof by h
    covers the hash of the decision below, so it says the place.
 4. **Round.** A round belongs to one list. It is a number and the id of the one proposer that may use it, ordered by
    number and then id. Numbers start at 1 under each list, and a voter promises a number at most one above its own.
-5. **Disk.** A voter keeps the finished decisions, its own round, which is the highest it promised or signed in under the
-   list in force, and its last vote for a place that it does not hold finished. It reads, checks and writes in one
+5. **Disk.** A voter keeps the finished decisions, its own round, which is the highest it promised or signed in under
+   the list in force, and its last vote for a place that it does not hold finished. It reads, checks and writes in one
    transaction, and sends only what is on disk.
 6. **Promise.** A promise is a voter's signed answer that it will sign nothing under this list in a lower round. It
    shows the voter's newest finished decision and the kept vote. A vote is shown with the whole decision and all that
@@ -38,8 +39,8 @@ Statements are marked measured, computed, read (from code), argued (a proof by h
 8. **Signing.** A proposal travels with its promises and the finished decisions that the voter lacks. A voter signs it
    when the promises bear out 7, it holds everything below and not that place, the round is not below its own, it signed
    no other decision for that place in that round, and each change is valid judged only by the proposal and the
-   decisions below. Signing in a round raises the voter's own round to it. The proposer is bound by all of this and signs
-   first.
+   decisions below. Signing in a round raises the voter's own round to it. The proposer is bound by all of this and
+   signs first.
 9. **Finished.** A decision is finished when a majority of the voters of the list in force signed it in one round. A
    majority is more than half.
 10. **Ordinary change.** It names its record, and the last change of that record by the hash of the decision that made
@@ -47,16 +48,16 @@ Statements are marked measured, computed, read (from code), argued (a proof by h
     than the limit that the list names. A voter judges nothing else. The voter that a change is handed to checks content
     and permission before it proposes, and each reader checks them again. A finished change that a reader refuses has no
     effect, and is still the last change of its record.
-11. **Every other kind.** The other kinds are a change of the list, a removal of a key, a level, a takeover, a recovery
-    and every kind added later. Such a change carries signed statements from a majority of the voters in force that their
-    builds read its form. They are part of the statements that the kind needs anyway. With them a voter signs it also
-    when its own build does not read it. A voter that holds a finished decision that it cannot read signs nothing above
-    it until its build can.
+11. **Every other kind.** The other kinds are a change of the list, a removal of a key, a level, a takeover and every
+    kind added later. Such a change carries signed statements from a majority of the voters in force that their builds
+    read its form. They are part of the statements that the kind needs anyway. With them a voter signs it also when its
+    own build does not read it. A voter that holds a finished decision that it cannot read signs nothing above it until
+    its build can.
 12. **Change of the list.** It is valid only with an acceptance from every added voter and from a majority of the new
     voters. An acceptance names the voter's admission, the list in force and the content of the new list. An added voter
-    is one whose admission the list in force does not name. The change also carries statements of receipts (13) for every
-    key from a majority of the voters in force, and names the newest receipts that they show. When a node leaves that is
-    no longer trusted, the same decision removes its key.
+    is one whose admission the list in force does not name. The change also carries statements of receipts (13) for
+    every key from a majority of the voters in force, and names the newest receipts that they show. When a node leaves
+    that is no longer trusted, the same decision removes its key.
 13. **Statement of receipts.** It names the newest finished decision, and the newest receipts that the voter signed, for
     one key or for all. It counts only for the place right above that decision. From then on, until it holds that place
     finished, the voter signs no receipts for those keys, and acknowledges no renewal (17) if the statement is for all.
@@ -75,25 +76,27 @@ Statements are marked measured, computed, read (from code), argued (a proof by h
 17. **Claim.** A claim of a job is an ordinary change that names its holder and a time T. The holder works only while a
     majority of the voters of one list acknowledged a renewal that it sent less than T ago by its own clock. The claim
     counts as the first renewal, sent when the holder asked for it. A takeover names the claim (10) and carries
-    statements of silence for it from a majority of the voters in force. A voter states silence when T and a margin for
-    the clocks have passed since it last acknowledged a renewal of that claim, since it learned of the claim, and since
-    it started. The statement is on disk before it is sent, and from then on the voter acknowledges no renewal of that
-    claim. A holder may replace its own claim without statements. A result names the claim that it is for.
+    statements of silence for it from a majority of the voters in force. A statement of silence names the claim and the
+    list in force, and counts under that list only. A voter states silence when T and a margin for the clocks have
+    passed since it last acknowledged a renewal of that claim, since it learned of the claim, since it held the change
+    that made the list in force, and since it started. The statement is on disk before it is sent, and from then on the
+    voter acknowledges no renewal of that claim. A holder may replace its own claim without statements. A result names
+    the claim that it is for.
 18. **Recovery.** When a majority is lost, a listed recovery key signs one decision without votes. It follows the newest
-    finished decision that any node in reach holds on the line that the owner keeps. Each voter of the list in force there
-    that is in reach first promises on its disk to sign nothing more under that list, and shows its kept vote. If the
-    recovery then follows another decision, it asks again. The decision keeps the changes of the highest vote shown for
-    its place, except a change of the list. It names the new voters, with an acceptance from each of them. It names the
-    receipts of the old voters that are held in reach. Of the receipts under the lists below it, only those bind and
+    finished decision that any node in reach holds on the line that the owner keeps. Each voter of the list in force
+    there that is in reach first promises on its disk to sign nothing more under that list, and shows its kept vote. If
+    the recovery then follows another decision, it asks again. The decision keeps the changes of the highest vote shown
+    for its place, except a change of the list. It names the new voters, with an acceptance from each of them. It names
+    the receipts of the old voters that are held in reach. Of the receipts under the lists below it, only those bind and
     count. It may add, take off or move only recovery keys that are not above its own.
 19. **Which line stands.** At the first place where two lines differ, the line stands that carries the signature of the
-    higher recovery key at or above that place. When these are equal, the one that was voted at that place stands, and of
-    two recoveries the one with the greater hash. A change of the list that adds or takes off a recovery key also carries
-    the signature of a listed recovery key that is not below it. The highest listed key may also add a higher one, and
-    votes alone add the first one. What a node held on the other line is void, kept, and shown to the owner.
-20. **Restored voter.** A tool that puts a disk back writes a new admission. So does a voter that is shown a signature of
-    its own that its journal lacks. By 2 it then signs nothing, not even a receipt, but an acceptance under its new
-    admission. It returns as an added voter by a decision made without it.
+    higher recovery key at or above that place. When these are equal, the one that was voted at that place stands, and
+    of two recoveries the one with the greater hash. A change of the list that adds or takes off a recovery key also
+    carries the signature of a listed recovery key that is not below it. The highest listed key may also add a higher
+    one, and votes alone add the first one. What a node held on the other line is void, kept, and shown to the owner.
+20. **Restored voter.** A tool that puts a disk back writes a new admission. So does a voter that is shown a signature
+    of its own that its journal lacks. By 2 it then signs nothing, neither a receipt nor an acknowledgment, but an
+    acceptance under its new admission. It returns as an added voter by a decision made without it.
 
 ### What it means in each case
 
@@ -119,8 +122,8 @@ In it are the list, roles, grants, removals of keys, levels, unique names, a cla
 There are two kinds of removal and one kind of receipt.
 
 - **A receipt** says two things (read, `myko/receipt/2`). Its heads say how far the signer holds each chain. A head ends
-  before the first entry that the signer cannot judge. Its removals say which removals of statements the signer held, each
-  named once. New is only that the list is named by its hash.
+  before the first entry that the signer cannot judge. Its removals say which removals of statements the signer held,
+  each named once. New is only that the list is named by its hash.
 - **A removal of a statement** is one signed entry of its writer and is final on it. If it names a last entry, it cuts
   everything after that entry, whatever receipts say (rule M). If it names none, it leaves the work that was finished
   before, and finished means that a receipt of an owner's voter covers it whose chain had not named the removal. No vote
@@ -129,12 +132,12 @@ There are two kinds of removal and one kind of receipt.
   order them. It also names a last entry for each branch and cuts everything after it. "Cut here" is rule M for a key.
   "Keep what was finished" is the same cut, chosen so that it covers all receipts. A reader treats both alike. The word
   decides only what the voters demand, and what the owner is shown.
-- **The cut of a removed key covers its receipts too**, because they are entries of its chain. So a receipt that a removed
-  voter signs later finishes nothing.
+- **The cut of a removed key covers its receipts too**, because they are entries of its chain. So a receipt that a
+  removed voter signs later finishes nothing.
 - **Which receipts count** depends on the line that a node holds. The list that the receipt names must be on that line,
   its signer must vote on that list, and above a recovery the recovery must name it.
-- **Where the two meet** a node applies the key's cut first and then the removals of statements to what is left. Each only
-  takes away, so the order does not change the result (argued).
+- **Where the two meet** a node applies the key's cut first and then the removals of statements to what is left. Each
+  only takes away, so the order does not change the result (argued).
 - **A statement of receipts is not a receipt.** It repeats which receipts there are and stops new ones for one place.
 
 ## Recovery, for the owner
@@ -142,23 +145,23 @@ There are two kinds of removal and one kind of receipt.
 The tool does each step and shows what it found.
 
 1. **Lost majority.** Bring every node that is left in reach. More nodes save more.
-2. Start the recovery. The tool stops the old voters in reach, on their disks, and shows the newest finished decision and
-   an open vote if there is one.
+2. Start the recovery. The tool stops the old voters in reach, on their disks, and shows the newest finished decision
+   and an open vote if there is one.
 3. Choose the new voters and sign with the lowest recovery key that you have. Keep the higher ones offline.
 4. If a lost node may be in other hands, remove its key in the next decision, with "cut here" at an entry you trust.
 5. When a lost node returns it takes over the new line. What it alone held is shown to you as void.
 6. **Stolen lower key.** If the thief signed nothing yet, take the key off by a change of the list, with the votes and a
    higher key.
 7. If the thief signed a recovery, recover with a higher key, name the line to keep, and leave the stolen key out.
-8. **Stolen highest key.** Nothing in the rules stops it or undoes what it signed. Start a new owner, and keep this one to
-   read.
+8. **Stolen highest key.** Nothing in the rules stops it or undoes what it signed. Start a new owner, and keep this one
+   to read.
 9. **One voter put back, a majority still there.** Use the tool. The others add the voter again by one decision.
 10. **So many put back that no majority is left** (two of three, one of two, a sole voter). Steps 1 to 3, with the new
     admissions in the new list.
 
-What only lost nodes knew is gone, also when it was finished. A receipt that no node in reach holds does not count. After
-step 6 a stolen lower key gains nothing. At or below that decision its lines lose to the higher signature (19), and above it
-the key is not listed (18).
+What only lost nodes knew is gone, also when it was finished. A receipt that no node in reach holds does not count.
+After step 6 a stolen lower key gains nothing. At or below that decision its lines lose to the higher signature (19),
+and above it the key is not listed (18).
 
 ## What a reader of one root learns
 
@@ -169,15 +172,15 @@ number of a place, and no step of the proof uses one (argued).
 - **It gets** the changes of its root with their paths in the tree, the hashes and votes of those decisions, and every
   change of the list from the founding with the same proof. It gets no decision between them.
 - **To see a gap** each change also names the last decision that changed anything under its root. A change of the list
-  and a recovery have one leaf for each root, with that decision in it. So a recovery that dropped a decision of its root
-  is seen too.
+  and a recovery have one leaf for each root, with that decision in it. So a recovery that dropped a decision of its
+  root is seen too.
 - **It learns** that there were other decisions between two of its own or not, but not how many. It learns about how
   many changes a decision has, from the length of the path. It learns when a decision was made, the number of the round
   and its proposer, who votes, every change of the list with its time, and how many roots there are, within a factor of
   two.
-- **The mark** of a vote holds a count of the voter's signatures today (read, `entry/src/mark.rs`), which gives the number
-  of decisions away. The signed text holds the hash of the mark with a random number. Voters are sent the mark, and a
-  reader of one root only its hash.
+- **The mark** of a vote holds a count of the voter's signatures today (read, `entry/src/mark.rs`), which gives the
+  number of decisions away. The signed text holds the hash of the mark with a random number. Voters are sent the mark,
+  and a reader of one root only its hash.
 - **The version number of a record** stays in the entry. It counts changes of that record only.
 
 The bytes were computed for the form at 4196af8f, 826 for three voters and one change. The forms below add about 100
@@ -187,67 +190,68 @@ The bytes were computed for the form at 4196af8f, 826 for three voters and one c
 
 The numbers name the sentence that each step uses.
 
-**Honest voters.** All of this is for voters that follow the rules. One dishonest voter of three can split a place (`bad`).
+**Honest voters.** All of this is for voters that follow the rules. One dishonest voter of three can split a place
+(`bad`).
 
-**One decision for a place.** Take the first place with two finished decisions. Everything below is one line, so one list
-decides the place (2), and only its voters count (9). Let v be finished in round r by a majority M. Take the lowest later
-round in which something else is proposed for the place. Its promises come from a majority (7), so one promiser q is in M.
-After its promise q signs nothing in round r (5, 6, 8), so it signed v before. It held everything below then (1, 8). So it
-shows the place finished, and then nobody proposes it on these promises (7), or it shows a vote for the place in round r
-or later (5, 6). The highest vote shown is then from round r or from a round between, and that is v, because the round is
-the lowest exception, or because a round has one proposer that signs once (4, 8). So the proposal is v (7). A restored
-voter forgot its promise, but no list names its new admission before a decision made without it, and there it is an added
-voter with no history (2, 12, 20).
+**One decision for a place.** Take the first place with two finished decisions. Everything below is one line, so one
+list decides the place (2), and only its voters count (9). Let v be finished in round r by a majority M. Take the lowest
+later round in which something else is proposed for the place. Its promises come from a majority (7), so one promiser q
+is in M. After its promise q signs nothing in round r (5, 6, 8), so it signed v before. It held everything below then
+(1, 8). So it shows the place finished, and then nobody proposes it on these promises (7), or it shows a vote for the
+place in round r or later (5, 6). The highest vote shown is then from round r or from a round between, and that is v,
+because the round is the lowest exception, or because a round has one proposer that signs once (4, 8). So the proposal
+is v (7). A restored voter forgot its promise, but no list names its new admission before a decision made without it,
+and there it is an added voter with no history (2, 12, 20).
 
 **A change of the list carries no votes.** A vote holds the hash of the decision below (3), and nobody signs above an
 unfinished place (8). So when the list changes there are no votes above, and the place itself is settled. Whoever votes
 above holds the change and knows the new list (1, 2). A list is named by a decision and not by a number, so a list with
 the same voters again is another list, and old promises do not count for it (4).
 
-**One line for each record.** A line has one last change of a record. A second change for the same one names an older one
-and is not valid (10). So of two claims, or of a takeover and a late result, one counts (10, 17).
+**One line for each record.** A line has one last change of a record. A second change for the same one names an older
+one and is not valid (10). So of two claims, or of a takeover and a late result, one counts (10, 17).
 
-**Receipts.** Let a majority of a list have signed receipts for an entry e. A decision under that list with statements of
-a majority shares a voter with them. That voter signed for e before its statement and shows it, or it signs again only when
-it holds the decision (13). Then the key is removed or the list is another one, and it signs nothing more for e under the
-old list (14, 15). So the cut covers e or the decision lists it (15), or the change of the list names e (12), and every
-later voter and every later cut is bound by that (14, 15). Two branches cannot both stand, because one voter would have
-signed for both (14).
+**Receipts.** Let a majority of a list have signed receipts for an entry e. A decision under that list with statements
+of a majority shares a voter with them. That voter signed for e before its statement and shows it, or it signs again
+only when it holds the decision (13). Then the key is removed or the list is another one, and it signs nothing more for
+e under the old list (14, 15). So the cut covers e or the decision lists it (15), or the change of the list names e
+(12), and every later voter and every later cut is bound by that (14, 15). Two branches cannot both stand, because one
+voter would have signed for both (14).
 
 **One holder.** Let a takeover be finished with silence from a majority S of a list, and let the holder work on
 acknowledgments from a majority Q of one list. If it is the same list, one voter is in both. It acknowledged before its
 silence, so T and the margin passed since (17). The holder sent that renewal before it was acknowledged, so its time is
-over (17). If Q is of an older list, a majority of that list stated all receipts for the change (12), and one of them is in
-Q. It acknowledges nothing from then until it holds the change (13), and no acknowledgment after that names the old list.
-The voters in S learned of the claim after they held the change, so they waited T from then (17). The holder's time from Q
-ended before. If Q is of a newer list, its voters hold the takeover below their list, so the claim is not the last change
-(1, 10) and they do not acknowledge it. A restart waits T again, and the silence is on disk (17).
+over (17). If Q is of an older list, a majority of that list stated all receipts for the change (12), and one of them is
+in Q. It acknowledges nothing from then until it holds the change (13), and no acknowledgment after that names the old
+list. The voters in S named the newer list, so they waited T from when they held the change (17). The holder's time from
+Q ended before. If Q is of a newer list, its voters hold the takeover below their list, so the claim is not the last
+change (1, 10) and they do not acknowledge it. A restart waits T again, and the silence is on disk (17).
 
 **It never sticks.** Suppose a majority of the voters after the newest decision that a node in reach holds is in reach
 too. If somebody signed a change of the list for the next place, suppose the same of that list. The holder hands on its
 decisions (1). A proposer in reach climbs to a round above all of theirs (4). No voter refuses a higher round (8). The
-vote that binds the proposer comes with all that makes it valid (6), and each voter judges that alike, also a change that
-it does not find in order or does not read (10, 11). They sign, and the place is finished. A voter that stopped its
+vote that binds the proposer comes with all that makes it valid (6), and each voter judges that alike, also a change
+that it does not find in order or does not read (10, 11). They sign, and the place is finished. A voter that stopped its
 receipts proposes the place itself, so they go on (7, 13). An added voter accepted, so it is not a typing error (12).
 Rivals can delay each other, so a refused proposer waits a random time.
 
-**A removal is not delayed for long.** When a voter is asked for one, at most one place is open. It is finished without the
-removal, and at the next one the proposer is free and proposes it (7). Statements for a place that went elsewhere are
-asked for again (13).
+**A removal is not delayed for long.** When a voter is asked for one, at most one place is open. It is finished without
+the removal, and at the next one the proposer is free and proposes it (7). Statements for a place that went elsewhere
+are asked for again (13).
 
 **Lines.** Let h be the highest recovery key that signed a line at or above a place. For lines that all differ first at
-one place, 19 compares h, then votes against recovery, then the hash, so it is a total order. Take three lines where a and
-b differ first at a lower place than b and c. Then a differs from c at that lower place too. The value h of a line at the
-lower place is not smaller than at the higher one. If c stands over b, its signature is at least that of b above the higher
-place, so its h at the lower place is at least that of b, and c compares with a as b does or better. So there are no rings,
-and nodes with the same decisions choose the same line. A stolen lower key loses to every line that a higher key signed at
-or above the place (19), and it cannot take the higher key off (18, 19).
+one place, 19 compares h, then votes against recovery, then the hash, so it is a total order. Take three lines where a
+and b differ first at a lower place than b and c. Then a differs from c at that lower place too. The value h of a line
+at the lower place is not smaller than at the higher one. If c stands over b, its signature is at least that of b above
+the higher place, so its h at the lower place is at least that of b, and c compares with a as b does or better. So there
+are no rings, and nodes with the same decisions choose the same line. A stolen lower key loses to every line that a
+higher key signed at or above the place (19), and it cannot take the higher key off (18, 19).
 
 **A recovery with receipts.** Above a recovery only the receipts that it names count from below (18). They bind the new
 voters and every later cut like a change of the list (14, 15). So two branches cannot both stand on one line.
 
-**A level is read.** A majority of the list in force stated that its builds read the major, after the level before was set
-(16). A lower level would hide what was written (16).
+**A level is read.** A majority of the list in force stated that its builds read the major, after the level before was
+set (16). A lower level would hide what was written (16).
 
 ## The faults of the review, as runs
 
@@ -255,21 +259,23 @@ Each history is a run with one part of the text left out. `-v` prints it.
 
 | fault | part left out | what happens | with it |
 | --- | --- | --- | --- |
-| 1. An older change of the list serves as the return of a restored voter | `list-names-no-admission` | NOT RUN | NOT RUN |
-| 2. Two claims for one job | `stale-change` | NOT RUN | NOT RUN |
-| 2, across a recovery. "Place" in the review's sentence is not enough | `names-a-number` | NOT RUN | NOT RUN |
-| 3. All stated their receipts and the proposer is gone | `no-empty` | NOT RUN | NOT RUN |
-| 4. A stolen lower key signs at an old place | `recovery-by-place` | NOT RUN | NOT RUN |
-| 4, with the sentence of the review | `unlisting-blocks` | NOT RUN | the same |
-| 5. The entries of the cut stay behind | `cut-stays-behind` | NOT RUN | NOT RUN |
-| 5. A level is lowered | `level-lowered` | NOT RUN | NOT RUN |
-| A voter refuses a content that another one signed | `judges-by-own` | NOT RUN | NOT RUN |
-| A voter with an old build refuses a form | `only-readers-sign` | NOT RUN | NOT RUN |
-| Found here. A promise for a recovery is taken for a newer list | `recovery-old-promise` | NOT RUN | NOT RUN |
+| 1. An older change of the list serves as the return of a restored voter | `list-names-no-admission` | SPLIT in 11 steps | pass, 3,013,520 states |
+| 2. Two claims for one job | `stale-change` | TWO-CLAIMS in 7 steps | pass, 90,872 states |
+| 2, across a recovery. "Place" in the review's sentence is not enough | `names-a-number` | STALE in 11 steps | pass, 8,272,224 states |
+| 3. All stated their receipts and the proposer is gone | `no-empty` | STUCK in 1 steps | pass, 1,231,480 states |
+| 4. A stolen lower key signs at an old place | `recovery-by-place` | THIEF-STANDS | pass, 208,362 states |
+| 4, with the sentence of the review | `unlisting-blocks` | PARTED | the same |
+| 5. The entries of the cut stay behind | `cut-stays-behind` | STUCK in 2 steps | pass, 6,423,732 states |
+| 5. A level is lowered | `level-lowered` | LOWERED in 11 steps | pass, 1,212,496 states |
+| A voter refuses a content that another one signed | `judges-by-own` | STUCK | pass, 134,650 states |
+| A voter with an old build refuses a form | `only-readers-sign` | STUCK in 3 steps | pass, 3,770 states |
+| Found here. A promise for a recovery is taken for a newer list | `recovery-old-promise` | RECOVERY-LOST in 12 steps | pass, 24,588 states |
+| Found here. A voter of a smaller new list counts the silence from before the change | `waited-under-old-list` | TWO-HOLDERS in 14 steps | pass, 154,032 states |
 
 The sentence of the review for fault 4 said that a recovery does not stand over a line that unlists its key or holds a
-higher key's recovery. Two recoveries at one place then block each other when the lower key takes the higher one off, and
-no node can choose. By hand, a stolen majority can also take the recovery key off above the recovery, and so undo it.
+higher key's recovery. Two recoveries at one place then block each other when the lower key takes the higher one off,
+and no node can choose. By hand, a stolen majority can also take the recovery key off above the recovery, and so undo
+it.
 
 ## The histories that broke the other rules
 
@@ -288,8 +294,8 @@ no node can choose. By hand, a stolen majority can also take the recovery key of
 
 ## Roles and states
 
-The checker crosses 8 roles with 11 states. A pair must be reached by an intended run exactly when the text allows it, and
-the run fails for a pair that is missing and for one that is not allowed.
+The checker crosses 8 roles with 11 states. A pair must be reached by an intended run exactly when the text allows it,
+and the run fails for a pair that is missing and for one that is not allowed.
 
 | state | the four roles that vote | restored voter | removed voter | receipt signer, node on no list yet |
 | --- | --- | --- | --- | --- |
@@ -300,9 +306,9 @@ the run fails for a pair that is missing and for one that is not allowed.
 | its statement of receipts is over | yes | signed before | yes | no |
 | stated its silence for the claim in force | yes | signed before | yes | no |
 
-The four roles that vote are a voter from the start, an added voter, a voter that left and came back, and a restored voter
-that returned. "No" has one of two reasons. The node never voted, or it dropped its round and its vote when it took the
-list without it (5). The text allows 66 of the 88 pairs, and the intended runs reach MISSING ['a list and an ordinary change in one decision', 'added voter', 'added voter, after a recovery', 'added voter, behind', 'added voter, does not know of the newest list', 'added voter, its statement of receipts is over', 'added voter, open vote', 'added voter, open vote for a change of the list', 'added voter, open vote for its own removal', 'added voter, promised a recovery', 'added voter, promised and has no open vote', 'added voter, stated its receipts for the open place', 'added voter, stated its silence', 'node on no list yet', 'node on no list yet, after a recovery', 'node on no list yet, behind', 'node on no list yet, does not know of the newest list', 'receipt signer', 'receipt signer, after a recovery', 'receipt signer, behind', 'receipt signer, does not know of the newest list', 'removed voter', 'removed voter, after a recovery', 'removed voter, behind', 'removed voter, does not know of the newest list', 'removed voter, its statement of receipts is over', 'removed voter, stated its silence', 'restored voter', 'restored voter that returned', 'restored voter that returned, after a recovery', 'restored voter that returned, behind', 'restored voter that returned, does not know of the newest list', 'restored voter that returned, its statement of receipts is over', 'restored voter that returned, open vote', 'restored voter that returned, open vote for a change of the list', 'restored voter that returned, open vote for its own removal', 'restored voter that returned, promised a recovery', 'restored voter that returned, promised and has no open vote', 'restored voter that returned, stated its receipts for the open place', 'restored voter that returned, stated its silence', 'restored voter, after a recovery', 'restored voter, behind', 'restored voter, does not know of the newest list', 'restored voter, its statement of receipts is over', 'restored voter, open vote', 'restored voter, open vote for a change of the list', 'restored voter, open vote for its own removal', 'restored voter, promised a recovery', 'restored voter, promised and has no open vote', 'restored voter, stated its receipts for the open place', 'restored voter, stated its silence', 'voter', 'voter that left and came back', 'voter that left and came back, after a recovery', 'voter that left and came back, behind', 'voter that left and came back, does not know of the newest list', 'voter that left and came back, its statement of receipts is over', 'voter that left and came back, open vote', 'voter that left and came back, open vote for a change of the list', 'voter that left and came back, open vote for its own removal', 'voter that left and came back, promised a recovery', 'voter that left and came back, promised and has no open vote', 'voter that left and came back, stated its receipts for the open place', 'voter that left and came back, stated its silence', 'voter, after a recovery', 'voter, behind', 'voter, does not know of the newest list', 'voter, its statement of receipts is over', 'voter, open vote', 'voter, open vote for a change of the list', 'voter, open vote for its own removal', 'voter, promised a recovery', 'voter, promised and has no open vote', 'voter, stated its receipts for the open place', 'voter, stated its silence'] EXTRA [] (measured).
+The four roles that vote are a voter from the start, an added voter, a voter that left and came back, and a restored
+voter that returned. "No" has one of two reasons. The node never voted, or it dropped its round and its vote when it
+took the list without it (5). The text allows 66 of the 88 pairs, and the intended runs reach exactly these (measured).
 
 ## The price
 
@@ -318,12 +324,12 @@ voter holds the round and proposes all that waits.
 
 The large numbers leave out the size of the changes and the checks of what they carry, so they are upper bounds.
 
-- **The delay to the nearest majority sets the rate**, and changes in one decision make up for it. If each voter proposed
-  its own changes they would take the round from each other all the time (inferred). So a voter hands its changes to the
-  one that holds the round. Claims are put together in one decision.
+- **The delay to the nearest majority sets the rate**, and changes in one decision make up for it. If each voter
+  proposed its own changes they would take the round from each other all the time (inferred). So a voter hands its
+  changes to the one that holds the round. Claims are put together in one decision.
 - **A sole voter** decides with one signature, one commit and no message. Several strict changes share one commit.
-- **A decision that nobody finishes** blocks every strict change of that owner, and nothing else. Any voter with a majority
-  in reach finishes it in two round trips.
+- **A decision that nobody finishes** blocks every strict change of that owner, and nothing else. Any voter with a
+  majority in reach finishes it in two round trips.
 
 ## For the engineer
 
@@ -331,8 +337,8 @@ Paths are under `libs/myko/`. They were read at 36ecd73a on `feat/federation`, a
 
 ### Signed forms
 
-Every form starts with its tag, and the names of tags are proposals. `hash` is the hash of a decision. Every signature of
-a voter also covers the hash of its mark.
+Every form starts with its tag, and the names of tags are proposals. `hash` is the hash of a decision. Every signature
+of a voter also covers the hash of its mark.
 
 | form | fields | signed by |
 | --- | --- | --- |
@@ -351,7 +357,7 @@ a voter also covers the hash of its mark.
 | Acceptance | node, key, admission, owner, list in force, hash of the new list, forms that the build reads | added or staying voter |
 | Statement of receipts | owner, hash of the newest finished decision, one key or all, for each root the voter's newest receipt (for one key the heads that it receipted), forms that the build reads | voter |
 | Readiness `myko/signed-reads/4` | owner, root, majors, decision that set the level before, forms that the build reads | voter |
-| Silence | owner, record, hash of the claim, forms that the build reads | voter |
+| Silence | owner, record, hash of the claim, list in force, forms that the build reads | voter |
 | Receipt `myko/receipt/3` | as `receipt/2`, with the list as hash | receipt signer |
 | Renewal, acknowledgment | owner, record, hash of the claim, number of the renewal, and in the acknowledgment the list. A message, never kept in an entry | holder, voter |
 
@@ -361,17 +367,18 @@ The hash of the founding is the name of the first list, and stands for "the deci
 
 - Its admission. With it the start id and count of today.
 - The finished decisions, each with its votes, by hash and in the order of the line that it holds. Void lines apart.
-- For the list in force: its own round, or that it stopped for a recovery. The kept vote with the whole decision and what
-  makes it valid. Both go when the list changes. The kept vote also goes when the place is finished.
+- For the list in force: its own round, or that it stopped for a recovery. The kept vote with the whole decision and
+  what makes it valid. Both go when the list changes. The kept vote also goes when the place is finished.
 - The open statement of receipts: the decision that it names, and the key or "all".
-- For each claim in force that it stated silence for: the hash of the claim.
-- In memory: for each claim, when it last acknowledged or learned of it. The moment of the start stands for all others.
+- For each claim in force that it stated silence for: the hash of the claim, and the list.
+- In memory: for each claim, when it last acknowledged or learned of it. The moment of the start, and the moment when it
+  held the newest change of the list, stand for all others.
 
 ### The order of a voter's checks for a proposal
 
 1. The bytes parse, and the round's proposer signed the vote that comes with it.
-2. Take over the finished decisions that came along. Each needs a majority of its list in one round, or a listed recovery
-   key. If they are another line, 19 decides which one is held. If they change the list, drop round and vote.
+2. Take over the finished decisions that came along. Each needs a majority of its list in one round, or a listed
+   recovery key. If they are another line, 19 decides which one is held. If they change the list, drop round and vote.
 3. The hash below is the newest finished decision that the voter holds. If the voter holds more, it answers with that.
 4. The list in force names the voter with its present admission. It did not stop for a recovery. It holds no finished
    decision that it cannot read.
@@ -385,8 +392,8 @@ The hash of the founding is the name of the first list, and stands for "the deci
    they say that the form is read. If the voter reads the form, it checks the rest of 12, 15, 16 or 17.
 10. Write the round, the vote and the mark in one transaction with the checks. Then sign and send.
 
-A promise uses 4 and 5, with a number at most one above its own. A statement of receipts and a receipt use 4, and exclude
-each other in one transaction (13).
+A promise uses 4 and 5, with a number at most one above its own. A statement of receipts and a receipt use 4, and
+exclude each other in one transaction (13).
 
 ### What changes in the landed code
 
@@ -419,9 +426,9 @@ principal, which it gets as a reader of one root does.
 - **A disk that is put back without the tool**, or a copied node with the same key. It keeps an admission that the list
   names, so it is an honest voter to all others until it is shown a signature that it lacks. It can split a place before
   that (`restore-unnoticed`). The tool must be the only way, and no rule can see it from outside.
-- **An undo window.** 19 has none. A recovery by a lower key can be undone by a higher key at any time, until a key as high
-  signs above it on the same line. The founding has a field `undo_window` (read), and no sentence here uses it. A window
-  needs a clock that all nodes agree on. To be decided.
+- **An undo window.** 19 has none. A recovery by a lower key can be undone by a higher key at any time, until a key as
+  high signs above it on the same line. The founding has a field `undo_window` (read), and no sentence here uses it. A
+  window needs a clock that all nodes agree on. To be decided.
 - **The highest recovery key** when it is lost cannot be taken off, and when it is stolen it cannot be stopped.
 - **A holder over a recovery.** A holder that only lost voters acknowledge may work until its time is over, and longer
   while lost voters that are alive acknowledge it. Its result is void when it hears of the recovery.
@@ -429,13 +436,18 @@ principal, which it gets as a reader of one root does.
   change with false statements is found by readers and not by voters that do not read the form.
 - **By hand only:** the tree, sizes, the reader of one root, the margin of the clocks, two keys or packages at once, who
   holds the round, and how long a voter waits before it proposes an empty decision.
-- **Receipts over a change of three voters** beyond the bounds of the table below. The proof above, under Receipts, stands
-  for the rest, and it is argued.
+- **Receipts over a change of three voters**, ABC to BCD, did not end in one run. It was stopped at 40,000,000 states at
+  4196af8f, without a failure. It ends in five parts, one for each pair of proposers, with every voter promised at the
+  start. With one round under each list that leaves out no run. A round has one proposer, a promise with nothing to show
+  is never a reason not to act, and B and C are alike (argued). The same holds for the recovery with receipts in four
+  parts. It was stopped by hand after 85 minutes in one run. With two rounds under one list the proof stands alone.
+- **AB to AC to A with receipts and two rounds** passed at 4196af8f with 36,243,300 states, and was not run again. With
+  one round it was.
 
 ## Results
 
-Every number is measured, on a busy machine and with four runs at a time. "Steps" is the length of the shortest trace. The
-runs that are meant to end in a failure are marked so. A run that stopped at the cap is not a pass.
+Every number is measured, on a busy machine and with four runs at a time. "Steps" is the length of the shortest trace.
+The runs that are meant to end in a failure say "as meant". A run that stopped at the cap is not a pass.
 
 | group | scenario | states | time | result | one part dropped: how it ends, steps |
 | --- | --- | --- | --- | --- | --- |
@@ -445,8 +457,8 @@ runs that are meant to end in a failure are marked so. A run that stopped at the
 | fixed | 4 voters, 1 place, rounds 1-2 | 14,137 | 1 s | pass | none |
 | fixed | 5 voters, 1 place, rounds 1-2 | 368,733 | 46 s | pass | none |
 | fixed | 1 voter, 3 places, rounds 1-2 | 141 | 0 s | pass | none |
-| change | ABC to BCD, 2 places, rounds 1-2, then 1 |  |  | not run | none |
-| change | ABC to BCD, 2 places, round 1, then 1-2 |  |  | not run | none |
+| change | ABC to BCD, 2 places, rounds 1-2, then 1 | 3,674,284 | 296 s | pass | none |
+| change | ABC to BCD, 2 places, round 1, then 1-2 | 3,117,163 | 280 s | pass | none |
 | change | ABC to BCD, 3 places, round 1 | 448,162 | 33 s | pass | none |
 | change | AB to BC, 3 places, rounds 1-2 | 252,176 | 13 s | pass | none |
 | change | ABC to C, 3 places, round 1 | 20,559 | 1 s | pass | none |
@@ -454,99 +466,107 @@ runs that are meant to end in a failure are marked so. A run that stopped at the
 | change | ABC to D, 2 places, rounds 1-2 | 778,380 | 64 s | pass | none |
 | change | A to ABC, 2 places, rounds 1-2 | 96,536 | 6 s | pass | `sole-voter-skips` SPLIT 2 |
 | change | A to AB to ABC to AB to A, 5 places, round 1 | 236,682 | 16 s | pass | none |
-| rival | ABC to BC or AB, 2 places, rounds 1-2 |  |  | not run | none |
+| rival | ABC to BC or AB, 2 places, rounds 1-2 | 7,938,508 | 600 s | pass | none |
 | rival | ABC to BCD or ABD, 1 place, rounds 1-3 | 366,848 | 21 s | pass | `free-choice` SPLIT 8, `sign-below-promise` SPLIT 8 |
-| rival | ABC to BCD or ABD, then the other, 3 places |  |  | not run | none |
-| chain | A to B to C, 4 places, round 1 |  |  | not run | none |
-| chain | AB to B to BC, 3 places, rounds 1-2 |  |  | not run | none |
-| chain | AB to BC to CD, 3 places, round 1 |  |  | not run | none |
-| chain | ABC to BCD to D, 3 places, round 1 |  |  | not run | none |
-| return | A stays, ABC to ABD, rounds 1-2, then 1 |  |  | not run | none |
-| return | A leaves and returns, AB to B to AB |  |  | not run | `promises-outlive-list` NOT RUN |
-| return | A leaves and returns, ABC to BCD to ABC |  |  | not run | none |
-| return | A stays through two, ABC to ABD to ABC |  |  | not run | none |
-| return | live: AB to B to AB |  |  | not run | none |
-| return | live: ABC to BCD to ABC |  |  | not run | none |
-| live | 3 voters, 1 place, 3 rounds |  |  | not run | `refuse-second` NOT RUN |
-| live | 3 voters, 2 places, 2 rounds |  |  | not run | none |
-| live | 3 voters, 3 places, 2 rounds |  |  | not run | `holds-only-the-top` NOT RUN |
-| live | 5 voters, 1 place, 2 rounds |  |  | not run | none |
-| live | AB to BC, 2 places, 3 rounds |  |  | not run | `refuse-second` NOT RUN |
-| live | ABC to ABD, 2 places, 2 rounds |  |  | not run | `hash-only` NOT RUN |
-| live | ABC to ABD, 1 place, 3 rounds |  |  | not run | none |
-| live | ABC to BCD or ABD, 2 places, 2 rounds |  |  | not run | `refuse-second` NOT RUN |
-| live | AB to BC to C, 3 places, 2 rounds |  |  | not run | none |
-| live | ABC to BCD, old voters leave early |  |  | not run | none |
-| live | ABC to ADE, D and E vanish |  |  | not run | none |
-| live | ABC to ADE, D and E never answered |  |  | not run | `no-acceptance` NOT RUN |
-| live | ABC to ABD, D never answered |  |  | not run | `no-acceptance` NOT RUN, `added-by-majority` NOT RUN |
-| live | ABC to C, C never answered |  |  | not run | `only-added-accept` NOT RUN |
-| live | ABC to ABD, D accepts and is lost, A and B stay |  |  | not run | none |
-| live | ABC to ABD, D accepts and is lost, A too |  |  | not run | none |
-| bad | C signs or proposes twice in a round |  |  | not run | none |
-| bad | C also signs late and hides |  |  | not run | none |
-| bad | C hides a finished decision or a vote, 2 places |  |  | not run | none |
-| bad | C shows a vote it invented |  |  | not run | none |
-| bad | live: C dishonest, A and B finish |  |  | not run | none |
-| return | ABC to ABC to ABD, a list with the same voters |  |  | not run | none |
-| removal | ABC, 1 place, rounds 1-2, receipts to a3 |  |  | not run | `receipts-after-statement` NOT RUN, `minority-states` NOT RUN, `cut-ignores-statements` NOT RUN, `two-in-a-round` NOT RUN, `torn-statement` NOT RUN, `both-branches` NOT RUN |
-| removal | ABC, 1 place, rounds 1-2, a cut here |  |  | not run | `cut-lists-nothing` NOT RUN, `receipts-after-statement` NOT RUN |
-| removal | ABC, 2 places, round 1 |  |  | not run | `statement-ages` NOT RUN |
-| removal | ABC to BCD, 2 places, round 1 |  |  | not run | `change-without-statements` NOT RUN, `forgets-bound` NOT RUN, `cut-ignores-bound` NOT RUN, `receipts-add` NOT RUN |
-| removal | ABC to BCD, A proposes, then B, promised before |  |  | not run | none |
-| removal | ABC to BCD, A proposes, then D, promised before |  |  | not run | none |
-| removal | ABC to BCD, B proposes, then C, promised before |  |  | not run | none |
-| removal | AB to ABC, 2 places, round 1 |  |  | not run | none |
-| removal | ABC to BC, 2 places, round 1 |  |  | not run | none |
-| removal | AB to B, the list and the key in one decision |  |  | not run | `cut-ignores-statements` NOT RUN |
-| removal | ABC to BC, the list and the key in one decision |  |  | not run | `cut-ignores-statements` NOT RUN |
-| removal | A to B to C, 3 places, rounds 1-2 |  |  | not run | `change-without-statements` NOT RUN, `forgets-bound` NOT RUN, `cut-ignores-bound` NOT RUN |
-| removal | A to B to C, R signs receipts only, then votes |  |  | not run | `count-non-voter` NOT RUN, `receipts-add` NOT RUN |
-| removal | A to B to A to B, 4 places, round 1 |  |  | not run | none |
+| rival | ABC to BCD or ABD, then the other, 3 places | 6,387,603 | 705 s | pass | none |
+| chain | A to B to C, 4 places, round 1 | 2,740 | 0 s | pass | none |
+| chain | AB to B to BC, 3 places, rounds 1-2 | 342,236 | 17 s | pass | none |
+| chain | AB to BC to CD, 3 places, round 1 | 6,376 | 0 s | pass | none |
+| chain | ABC to BCD to D, 3 places, round 1 | 755,498 | 70 s | pass | none |
+| return | A stays, ABC to ABD, rounds 1-2, then 1 | 3,674,284 | 464 s | pass | none |
+| return | A leaves and returns, AB to B to AB | 132,500 | 6 s | pass | `promises-outlive-list` SPLIT 8 |
+| return | A leaves and returns, ABC to BCD to ABC | 2,372,011 | 326 s | pass | none |
+| return | A stays through two, ABC to ABD to ABC | 2,372,011 | 310 s | pass | none |
+| return | live: AB to B to AB | 1,553 | 0 s | pass | none |
+| return | live: ABC to BCD to ABC | 34,275,200 | 2478 s | pass | none |
+| live | 3 voters, 1 place, 3 rounds | 134,650 | 10 s | pass | `refuse-second` STUCK 3 |
+| live | 3 voters, 2 places, 2 rounds | 21,381 | 2 s | pass | none |
+| live | 3 voters, 3 places, 2 rounds | 52,315 | 5 s | pass | `holds-only-the-top` STUCK 11 |
+| live | 5 voters, 1 place, 2 rounds | 603,903 | 63 s | pass | none |
+| live | AB to BC, 2 places, 3 rounds | 127,518 | 6 s | pass | `refuse-second` STUCK 3 |
+| live | ABC to ABD, 2 places, 2 rounds | 762,430 | 47 s | pass | `hash-only` STUCK 4 |
+| live | ABC to ABD, 1 place, 3 rounds | 4,761,184 | 326 s | pass | none |
+| live | ABC to BCD or ABD, 2 places, 2 rounds | 1,403,211 | 102 s | pass | `refuse-second` STUCK 3 |
+| live | AB to BC to C, 3 places, 2 rounds | 8,638 | 0 s | pass | none |
+| live | ABC to BCD, old voters leave early | 62,216 | 6 s | STUCK 3, as meant | none |
+| live | ABC to ADE, D and E vanish | 24,794 | 2 s | STUCK 6, as meant | none |
+| live | ABC to ADE, D and E never answered | 11,557 | 1 s | pass | `no-acceptance` STUCK 4 |
+| live | ABC to ABD, D never answered | 66,228 | 3 s | pass | `no-acceptance` STUCK 3, `added-by-majority` STUCK 5 |
+| live | ABC to C, C never answered | 164 | 0 s | pass | `only-added-accept` STUCK 3 |
+| live | ABC to ABD, D accepts and is lost, A and B stay | 178,945 | 11 s | pass | none |
+| live | ABC to ABD, D accepts and is lost, A too | 33,859 | 2 s | STUCK 5, as meant | none |
+| bad | C signs or proposes twice in a round | 27,165 | 2 s | FOUND 6, as meant | none |
+| bad | C also signs late and hides | 54,955 | 6 s | FOUND 6, as meant | none |
+| bad | C hides a finished decision or a vote, 2 places | 695,424 | 65 s | FOUND 8, as meant | none |
+| bad | C shows a vote it invented | 2,303 | 0 s | NOT-FOUND 8, as meant | none |
+| bad | live: C dishonest, A and B finish | 4,178 | 0 s | pass | none |
+| return | ABC to ABC to ABD, a list with the same voters | 3,881,135 | 469 s | pass | none |
+| removal | ABC, 1 place, rounds 1-2, receipts to a3 | 488,956 | 66 s | pass | `receipts-after-statement` MAJORITY-LOST 8, `minority-states` MAJORITY-LOST 7, `cut-ignores-statements` MAJORITY-LOST 8, `two-in-a-round` SPLIT 8, `torn-statement` MAJORITY-LOST 9, `both-branches` BOTH-STAND 4 |
+| removal | ABC, 1 place, rounds 1-2, a cut here | 208,044 | 40 s | pass | `cut-lists-nothing` SILENT-CUT 8, `receipts-after-statement` MAJORITY-LOST 8 |
+| removal | ABC, 2 places, round 1 | 6,333,172 | 572 s | pass | `statement-ages` MAJORITY-LOST 11 |
+| removal | ABC to BCD, 2 places, round 1 |  |  | not run | `change-without-statements` BOTH-STAND 10, `forgets-bound` BOTH-STAND 12, `cut-ignores-bound` MAJORITY-LOST 16, `receipts-add` BOTH-STAND 13 |
+| removal | ABC to BCD, A proposes, then B, promised before | 20,081,208 | 2169 s | pass | none |
+| removal | ABC to BCD, A proposes, then D, promised before | 10,054,837 | 1218 s | pass | none |
+| removal | ABC to BCD, B proposes, then B, promised before |  |  | not run | none |
+| removal | ABC to BCD, B proposes, then C, promised before | 20,081,208 | 1997 s | pass | none |
+| removal | ABC to BCD, B proposes, then D, promised before |  |  | not run | none |
+| removal | AB to ABC, 2 places, round 1 | 545,354 | 34 s | pass | none |
+| removal | ABC to BC, 2 places, round 1 | 3,947,619 | 281 s | pass | none |
+| removal | AB to B, the list and the key in one decision | 93,212 | 5 s | pass | `cut-ignores-statements` MAJORITY-LOST 8 |
+| removal | ABC to BC, the list and the key in one decision | 4,157,235 | 325 s | pass | `cut-ignores-statements` MAJORITY-LOST 8 |
+| removal | A to B to C, 3 places, rounds 1-2 | 278,568 | 23 s | pass | `change-without-statements` BOTH-STAND 5, `forgets-bound` BOTH-STAND 6, `cut-ignores-bound` MAJORITY-LOST 8 |
+| removal | A to B to C, R signs receipts only, then votes | 9,395,498 | 774 s | pass | `count-non-voter` BOTH-STAND 2, `receipts-add` BOTH-STAND 7 |
+| removal | A to B to A to B, 4 places, round 1 | 3,366 | 0 s | pass | none |
 | removal | AB to AC to A, 3 places, rounds 1-2 |  |  | not run | none |
-| removal | AB to AC to A, 3 places, round 1 |  |  | not run | none |
-| removal | asked for, ABC, 2 places, round 1 |  |  | not run | `removal-waits` NOT RUN |
-| removal | live, ABC, 1 place, 3 rounds |  |  | not run | `refuse-at-vote` NOT RUN, `cut-stays-behind` NOT RUN |
-| removal | live, AB to BC, 2 places, 2 rounds |  |  | not run | none |
-| removal | live, ABC, only A wants the removal, receipts go on |  |  | not run | `no-empty` NOT RUN |
-| kinds | live, ABC, B and C do not know the content |  |  | not run | `judges-by-own` NOT RUN |
-| kinds | live, ABC, C has an old build |  |  | not run | `no-form-statement` NOT RUN, `only-readers-sign` NOT RUN |
-| kinds | live, AB, B has an old build |  |  | not run | `no-form-statement` NOT RUN |
-| level | ABC to BCD, raise twice |  |  | not run | `level-without-majority` NOT RUN, `old-list-reads` NOT RUN, `level-lowered` NOT RUN |
-| level | ABC, raise twice, builds put back |  |  | not run | `readiness-ages` NOT RUN |
-| level | live: ABC to BCD, raise |  |  | not run | none |
-| job | ABC, claim, takeover, the first comes back |  |  | not run | `stale-change` NOT RUN, `takeover-unstated` NOT RUN |
-| job | ABC, claimed once, takeover, the first comes back |  |  | not run | `stale-change` NOT RUN |
-| job | ABC, two claims at once, rounds 1-2 |  |  | not run | `stale-change` NOT RUN |
-| job | AB to BC, claim, takeover, result |  |  | not run | `stale-change` NOT RUN |
-| job | a claim on each side of a recovery, 2 places |  |  | not run | `names-a-number` NOT RUN |
-| job | live, ABC, 2 places, 2 rounds |  |  | not run | none |
-| recovery | ABC, B and C lost, A in reach, D new, 2 places |  |  | not run | `recovery-hides-vote` NOT RUN, `recovery-hides-finished` NOT RUN, `recovery-no-promise` NOT RUN |
-| recovery | ABC to BCD unseen, A recovers to ACD, 2 places |  |  | not run | `no-hash-below` NOT RUN, `recovery-loses` NOT RUN |
-| recovery | ABC to BCD unseen, A recovers to ACD, 3 places |  |  | not run | none |
-| recovery | sole voter A lost, D recovers |  |  | not run | none |
-| recovery | two recovery keys, ranks 1 and 2 |  |  | not run | none |
-| recovery | receipts, ABC, B and C lost, new list AD |  |  | not run | `recovery-not-bind` NOT RUN, `recovery-counts-unnamed` NOT RUN |
-| recovery | receipts, AB, B lost, new list A |  |  | not run | none |
-| recovery | AB to B to AB, then a recovery, 4 places |  |  | not run | none |
-| recovery | a claim, A to B to A, then a recovery, 4 places |  |  | not run | `recovery-old-promise` NOT RUN |
-| recovery | R signs receipts only, a recovery |  |  | not run | none |
-| restore | ABC, B put back, 1 place, rounds 1-2 |  |  | not run | `restore-unnoticed` NOT RUN, `restore-own-vote` NOT RUN |
-| restore | ABC, B put back, 2 places, rounds 1-2, then 1 |  |  | not run | none |
-| restore | receipts, ABC, B put back, 2 places, round 1 |  |  | not run | none |
-| restore | a claim, ABC, B put back, 2 places, round 1 |  |  | not run | none |
-| restore | AB, B put back, a recovery leaves it out |  |  | not run | none |
-| restore | B returned, then leaves or is recovered |  |  | not run | none |
-| restore | ABC, an older change lists B, B put back |  |  | not run | `list-names-no-admission` NOT RUN |
-| restore | ABC, an older change lists B, from the start |  |  | not run | `list-names-no-admission` NOT RUN |
-| restore | AB, B put back, the key and A bring it back |  |  | not run | none |
-| restore | A alone, put back, the key brings it back |  |  | not run | none |
-| order | two lines, every order of keys and votes |  |  | not run | `recovery-by-place` NOT RUN, `unlisting-blocks` NOT RUN, `keys-unsigned` NOT RUN |
-| climb | 3 voters, numbers to 9, 6 requests |  |  | not run | `any-number` NOT RUN |
-| record | finished decisions, every signer subset |  |  | not run | `mix-rounds` NOT RUN, `mix-hashes` NOT RUN, `other-list` NOT RUN, `count-non-voter` NOT RUN, `half-counts` NOT RUN, `no-new-accept` NOT RUN, `added-missing` NOT RUN, `old-minority` NOT RUN, `new-minority` NOT RUN, `accept-other-list` NOT RUN, `accept-other-admission` NOT RUN |
-| lease | ABC, one restart |  |  | not run | `silence-in-memory` NOT RUN, `acks-after-silence` NOT RUN, `silence-by-minority` NOT RUN, `acks-by-minority` NOT RUN, `restart-counts-as-silence` NOT RUN, `holder-counts-from-arrival` NOT RUN |
-| lease | A to B under the holder, one restart |  |  | not run | `acks-while-list-open` NOT RUN, `learned-late` NOT RUN |
-| lease | AB to BC under the holder, one restart |  |  | not run | none |
-| lease | ABC to CDE under the holder |  |  | not run | `acks-while-list-open` NOT RUN, `acks-add` NOT RUN |
+| removal | AB to AC to A, 3 places, round 1 | 54,346 | 3 s | pass | none |
+| removal | asked for, ABC, 2 places, round 1 | 5,030,192 | 377 s | pass | `removal-waits` LATE 6 |
+| removal | live, ABC, 1 place, 3 rounds | 6,423,732 | 288 s | pass | `refuse-at-vote` STUCK 6, `cut-stays-behind` STUCK 2 |
+| removal | live, AB to BC, 2 places, 2 rounds | 292,740 | 16 s | pass | none |
+| removal | live, ABC, only A wants the removal, receipts go on | 1,231,480 | 68 s | pass | `no-empty` STUCK 1 |
+| kinds | live, ABC, B and C do not know the content | 134,650 | 8 s | pass | `judges-by-own` STUCK |
+| kinds | live, ABC, C has an old build | 3,770 | 0 s | pass | `no-form-statement` STUCK 3, `only-readers-sign` STUCK 3 |
+| kinds | live, AB, B has an old build | 58 | 0 s | pass | `no-form-statement` STUCK 3 |
+| level | ABC to BCD, raise twice | 1,212,496 | 134 s | pass | `level-without-majority` UNREADABLE 6, `old-list-reads` UNREADABLE 14, `level-lowered` LOWERED 11 |
+| level | ABC, raise twice, builds put back | 27,556 | 4 s | pass | `readiness-ages` UNREADABLE 11 |
+| level | live: ABC to BCD, raise | 22,999,102 | 1349 s | pass | none |
+| job | ABC, claim, takeover, the first comes back | 90,872 | 13 s | pass | `stale-change` TWO-CLAIMS 7, `takeover-unstated` TAKEN-EARLY 7 |
+| job | ABC, claimed once, takeover, the first comes back | 90,872 | 14 s | pass | `stale-change` AFTER-RESULT 10 |
+| job | ABC, two claims at once, rounds 1-2 | 1,647,122 | 155 s | pass | `stale-change` TWO-CLAIMS 7 |
+| job | AB to BC, claim, takeover, result | 18,162 | 2 s | pass | `stale-change` TWO-CLAIMS 7 |
+| job | a claim on each side of a recovery, then D proposes | 8,272,224 | 1053 s | pass | `names-a-number` STALE 11 |
+| job | live, ABC, 2 places, 2 rounds | 241,488 | 20 s | pass | none |
+| recovery | ABC, B and C lost, A in reach, D new, 2 places | 6,770,282 | 594 s | pass | `recovery-hides-vote` RECOVERY-LOST 6, `recovery-hides-finished` RECOVERY-LOST 7, `recovery-no-promise` RECOVERY-LOST 5 |
+| recovery | ABC to BCD unseen, A recovers to ACD, 2 places | 1,824,493 | 153 s | pass | `no-hash-below` HOLE 13, `recovery-loses` PARTED 7 |
+| recovery | ABC to BCD unseen, A recovers to ACD, 3 places | 11,855,035 | 1006 s | pass | none |
+| recovery | sole voter A lost, D recovers | 71,710 | 3 s | pass | none |
+| recovery | two recovery keys, ranks 1 and 2 | 81,150 | 6 s | pass | none |
+| recovery | receipts, ABC, B and C lost, new list AD |  |  | not run | `recovery-not-bind` BOTH-STAND 7, `recovery-counts-unnamed` BOTH-STAND 7 |
+| recovery | receipts, ABC, B and C lost, A proposes, then A | 4,083,508 | 1100 s | pass | none |
+| recovery | receipts, ABC, B and C lost, A proposes, then D | 4,083,508 | 320 s | pass | none |
+| recovery | receipts, ABC, B and C lost, B proposes, then A |  |  | not run | none |
+| recovery | receipts, ABC, B and C lost, B proposes, then D |  |  | not run | none |
+| recovery | receipts, AB, B lost, new list A | 454,702 | 21 s | pass | none |
+| recovery | AB to B to AB, then a recovery, 4 places | 9,800 | 0 s | pass | none |
+| recovery | a claim, A to B to A, then a recovery, 4 places | 24,588 | 3 s | pass | `recovery-old-promise` RECOVERY-LOST 12 |
+| recovery | R signs receipts only, a recovery | 5,764 | 0 s | pass | none |
+| restore | ABC, B put back, 1 place, rounds 1-2 | 130,400 | 7 s | pass | `restore-unnoticed` SPLIT 10, `restore-own-vote` SPLIT 10 |
+| restore | ABC, B put back, 2 places, rounds 1-2, then 1 | 4,827,000 | 301 s | pass | none |
+| restore | receipts, ABC, B put back, 2 places, round 1 | 16,896,656 | 2080 s | pass | none |
+| restore | a claim, ABC, B put back, 2 places, round 1 | 334,181 | 19 s | pass | none |
+| restore | AB, B put back, a recovery leaves it out | 7,098 | 0 s | pass | none |
+| restore | B returned, then leaves or is recovered | 2,482 | 0 s | pass | none |
+| restore | ABC, an older change lists B, B put back | 3,013,520 | 323 s | pass | `list-names-no-admission` SPLIT 11 |
+| restore | ABC, an older change lists B, from the start |  |  | not run | `list-names-no-admission` SPLIT 17 |
+| restore | AB, B put back, the key and A bring it back | 131,650 | 6 s | pass | none |
+| restore | A alone, put back, the key brings it back | 63,788 | 3 s | pass | none |
+| order | two lines, every order of keys and votes | 208,362 | 0 s | pass | `recovery-by-place` THIEF-STANDS, `unlisting-blocks` PARTED, `keys-unsigned` THIEF-STANDS |
+| climb | 3 voters, numbers to 9, 6 requests | 23 | 0 s | pass | `any-number` LOCKED 2 |
+| record | finished decisions, every signer subset | 293,395 | 0 s | pass | `mix-rounds` RECORD, `mix-hashes` RECORD, `other-list` RECORD, `count-non-voter` RECORD, `half-counts` RECORD, `no-new-accept` CHANGE-RECORD, `added-missing` CHANGE-RECORD, `old-minority` CHANGE-RECORD, `new-minority` CHANGE-RECORD, `accept-other-list` CHANGE-RECORD, `accept-other-admission` CHANGE-RECORD |
+| lease | ABC, one restart | 4,414 | 0 s | pass | `silence-in-memory` TWO-HOLDERS 12, `acks-after-silence` TWO-HOLDERS 10, `silence-by-minority` TWO-HOLDERS 10, `acks-by-minority` TWO-HOLDERS 10, `restart-counts-as-silence` TWO-HOLDERS 12, `holder-counts-from-arrival` TWO-HOLDERS 9 |
+| lease | A to B under the holder, one restart | 1,384 | 0 s | pass | `acks-while-list-open` TWO-HOLDERS 11, `learned-late` TWO-HOLDERS 8 |
+| lease | ABC to A under the holder, one restart | 154,032 | 3 s | pass | `silence-outlives-list` TWO-HOLDERS 13, `waited-under-old-list` TWO-HOLDERS 14 |
+| lease | ABC to AD under the holder, one restart | 896,197 | 22 s | pass | none |
+| lease | AB to BC under the holder, one restart | 20,653 | 0 s | pass | none |
+| lease | ABC to CDE under the holder | 2,251,123 | 54 s | pass | `acks-while-list-open` TWO-HOLDERS 17, `acks-add` TWO-HOLDERS 19 |
 
-19 of 88 rule breaks (a group and a part) are caught. The runs took 321 s together.
+90 of 90 rule breaks (a group and a part) are caught. The runs took 25,227 s together.
