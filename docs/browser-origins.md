@@ -66,6 +66,9 @@ its own configuration adds it with `MykoServerBuilder::with_allowed_origins`.
 
 A listener has sign-in when it has a `MykoAuthProvider`. One that admits
 anonymous callers counts, so what it opens to them has to be fit for any page.
+A service that checks a session itself and then routes the connection without a
+provider counts as without sign-in. It adds the origin people open with
+`with_allowed_origins`.
 
 A service that reads requests from a listener of its own calls `router::admit`
 after `router::read_request_head`, with the provider that will authenticate the
