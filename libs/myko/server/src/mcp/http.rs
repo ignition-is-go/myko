@@ -21,7 +21,10 @@ use super::{
     },
     types::{LEGACY_PROTOCOL_VERSION, McpError, McpRequest, McpResponse, PROTOCOL_VERSION},
 };
-use crate::router::{HttpRequestHead, shutdown_cleanly, write_full, write_status};
+use crate::router::{
+    HttpRequestHead, admits, finish, has_identity, shutdown_cleanly, signed_in, write_full,
+    write_status,
+};
 
 /// Cap on incoming MCP JSON-RPC body size.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -168,6 +171,63 @@ async fn write_auth_error(
     Ok(())
 }
 
+/// Whether the body is declared as JSON. A page cannot declare that for
+/// another origin's server without asking it first, and this one never agrees.
+fn is_json(head: &HttpRequestHead) -> bool {
+    head.header("Content-Type").is_some_and(|value| {
+        let media = value.split(';').next().unwrap_or_default().trim();
+        media.eq_ignore_ascii_case("application/json")
+    })
+}
+
+/// Whether to go on with a `POST`. Answers it otherwise.
+async fn admits_post(
+    stream: &mut TcpStream,
+    ctx: &MykoServerContext,
+    head: &HttpRequestHead,
+    signed_in: bool,
+) -> std::io::Result<bool> {
+    let peer = stream.peer_addr()?;
+    if !admits(stream, peer, ctx, head, signed_in).await? {
+        return Ok(false);
+    }
+    if is_json(head) {
+        return Ok(true);
+    }
+    write_full(
+        stream,
+        415,
+        "Unsupported Media Type",
+        &[("Content-Type", "text/plain; charset=utf-8")],
+        b"Send Content-Type: application/json.\n",
+    )
+    .await?;
+    finish(stream).await;
+    Ok(false)
+}
+
+/// The body of a `POST`. Answers the request when there is none to go on with.
+async fn post_body(stream: &mut TcpStream, head: &HttpRequestHead) -> Option<Vec<u8>> {
+    let content_length: usize = head
+        .header("Content-Length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let (code, reason) = if content_length > MAX_BODY_BYTES {
+        (413, "Payload Too Large")
+    } else {
+        match read_body(stream, head, content_length).await {
+            Ok(body) => return Some(body),
+            Err(error) => {
+                tracing::debug!("MCP POST body read error: {error}");
+                (400, "Bad Request")
+            }
+        }
+    };
+    let _ = write_status(stream, code, reason).await;
+    finish(stream).await;
+    None
+}
+
 async fn run_post(
     mut stream: TcpStream,
     ctx: Arc<MykoServerContext>,
@@ -179,25 +239,13 @@ async fn run_post(
     if let Some(session) = &auth {
         session.check()?;
     }
-    let content_length: usize = head
-        .header("Content-Length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-
-    if content_length > MAX_BODY_BYTES {
-        let _ = write_status(&mut stream, 413, "Payload Too Large").await;
-        shutdown_cleanly(stream).await;
+    // A provider says who asks once the body is read.
+    let may_sign_in = has_identity(auth.as_ref()) || provider.is_some();
+    if !admits_post(&mut stream, &ctx, &head, may_sign_in).await? {
         return Ok(());
     }
-
-    let body = match read_body(&mut stream, &head, content_length).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::debug!("MCP POST body read error: {}", e);
-            let _ = write_status(&mut stream, 400, "Bad Request").await;
-            shutdown_cleanly(stream).await;
-            return Ok(());
-        }
+    let Some(body) = post_body(&mut stream, &head).await else {
+        return Ok(());
     };
 
     let request = serde_json::from_slice::<McpRequest>(&body);
@@ -216,6 +264,11 @@ async fn run_post(
             }
             Ok(session) => auth = session,
             Err(error) => return write_auth_error(stream, provider, error).await,
+        }
+        let peer = stream.peer_addr()?;
+        let signed_in = signed_in(&head, auth.as_ref());
+        if !admits(&mut stream, peer, &ctx, &head, signed_in).await? {
+            return Ok(());
         }
     }
     let (modern, cacheable) = if let Ok(request) = &request {
@@ -406,13 +459,16 @@ pub async fn handle_sse(
 /// # Errors
 /// Returns an error when transport handling fails or authority expires.
 pub async fn handle_sse_with_auth(
-    stream: TcpStream,
-    _ctx: Arc<MykoServerContext>,
+    mut stream: TcpStream,
+    ctx: Arc<MykoServerContext>,
     head: HttpRequestHead,
     auth: Option<AuthSession>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let peer = stream.peer_addr()?;
+    if !admits(&mut stream, peer, &ctx, &head, has_identity(auth.as_ref())).await? {
+        return Ok(());
+    }
     if head.header("MCP-Protocol-Version") == Some(PROTOCOL_VERSION) {
-        let mut stream = stream;
         write_full(
             &mut stream,
             405,

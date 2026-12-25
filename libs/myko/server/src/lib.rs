@@ -124,6 +124,7 @@ pub struct MykoServerBuilder {
     history_replay: Option<Arc<dyn myko::server::HistoryReplayProvider>>,
     partitions: Option<myko::server::PartitionSchema>,
     saga_cursor: Option<String>,
+    allowed_origins: AllowedOrigins,
 }
 
 type AfterInitCallback =
@@ -187,6 +188,17 @@ impl MykoServerBuilder {
     #[must_use]
     pub fn with_mcp_path(mut self, path: impl Into<String>) -> Self {
         self.mcp_path = Some(path.into());
+        self
+    }
+
+    /// Answer the web pages of these origins, besides the server's own and
+    /// those an operator lists in `MYKO_ALLOWED_ORIGINS`.
+    ///
+    /// For a service that reads the list from its own configuration. A service
+    /// that calls nothing here still gets the check and the operator's list.
+    #[must_use]
+    pub fn with_allowed_origins(mut self, origins: AllowedOrigins) -> Self {
+        self.allowed_origins = origins;
         self
     }
 
@@ -370,6 +382,7 @@ impl MykoServerBuilder {
         server.server_info = server_info;
         server.websocket_path = self.websocket_path.unwrap_or(server.websocket_path);
         server.mcp_path = self.mcp_path.unwrap_or(server.mcp_path);
+        server.allowed_origins = server.allowed_origins.and(&self.allowed_origins);
         // NOTE(ts): an invalid MCP path leaves the MCP resource underived; startup validation reports it.
         server.auth_provider = self.auth_provider.map(|provider| {
             (*provider)
@@ -411,6 +424,7 @@ pub struct MykoServer {
     config: MykoServerConfig,
     websocket_path: String,
     mcp_path: String,
+    allowed_origins: AllowedOrigins,
     /// Postgres producer (kept alive)
     _postgres_producer_owner: Option<PostgresProducer>,
     /// Postgres consumer (kept alive)
@@ -576,8 +590,16 @@ impl MykoServer {
             .clone()
             .unwrap_or_else(|| Arc::new(dashmap::DashMap::new()));
 
+        // `run` refuses a bad list. A service with a listener of its own never
+        // calls that, so it is told here and serves no listed page.
+        let allowed_origins = AllowedOrigins::from_env().unwrap_or_else(|reason| {
+            tracing::error!("No listed origin is served: {reason}");
+            AllowedOrigins::default()
+        });
+
         Self {
             auth_provider: None,
+            allowed_origins,
             registry,
             handler_registry,
             relationship_manager,
@@ -679,7 +701,8 @@ impl MykoServer {
                         history_replay,
                     },
                 )
-                .with_event_sink_filter(saga_event_matches);
+                .with_event_sink_filter(saga_event_matches)
+                .with_allowed_origins(self.allowed_origins.clone());
                 let schema = self
                     .partitions
                     .lock()
@@ -996,6 +1019,7 @@ impl MykoServer {
         time_limits::validate()
             .map_err(|reason| format!("Invalid time limit configuration:\n{reason}"))?;
 
+        AllowedOrigins::from_env()?;
         self.validate_endpoint_paths()?;
         myko::saga::check_no_sagas_in_shared_crates()?;
         self.validate_saga_cursor()?;
@@ -1147,6 +1171,7 @@ impl MykoServer {
     pub async fn run_ws_loop(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use tokio::net::TcpListener;
 
+        AllowedOrigins::from_env()?;
         self.validate_endpoint_paths()?;
         let listener = TcpListener::bind(&self.config.bind_addr).await?;
         tracing::info!("MykoServer listening on {}", self.config.bind_addr);
@@ -1203,10 +1228,29 @@ impl MykoServer {
         Ok(())
     }
 
+    /// An operator who lists nothing learns once what that means, where the
+    /// server serves callers whom it does not know.
+    fn say_which_pages_are_refused(&self) {
+        let serves_anybody = self
+            .auth_provider
+            .as_ref()
+            .is_none_or(|provider| provider.admits_anonymous());
+        if serves_anybody && self.allowed_origins == AllowedOrigins::default() {
+            tracing::warn!(
+                "This server serves callers without sign-in and {} is empty. It refuses pages of \
+                 any other origin. It also refuses a caller who has not signed in on a page that \
+                 opened it by a name with a dot, except under .local. A proxy that signs people \
+                 in does not change that. List the origins people open.",
+                AllowedOrigins::ENV
+            );
+        }
+    }
+
     async fn run_ws_accept_loop(
         &self,
         listener: tokio::net::TcpListener,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.say_which_pages_are_refused();
         let ready = self.ready.clone();
         let sweep_ctx = self.ctx();
         // Bound tombstone retention even while the listener is otherwise idle.
