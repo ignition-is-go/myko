@@ -114,8 +114,8 @@ class Rounds:
     accept_from = 2             # the first list version whose change needs acceptances in this run
 
     def __init__(self, nodes, base, cands=None, V=1, K=2, KL=1, vals=("x", "z"), drop=(), fin=True, accept=False,
-                 premise="majorities", bad=None, can=(), safety=True, lost=(), hold=False):
-        """hold: a node may keep a finished change, in one form or several, for any time before it moves."""
+                 premise="majorities", bad=None, can=(), safety=True, lost=(), hold=0):
+        """hold: how many finished changes, or forms of one, a node may hold for any time before it moves."""
         self.nodes, self.N = nodes, len(nodes)
         ix = {c: i for i, c in enumerate(nodes)}
         self.base = frozenset(ix[c] for c in base)
@@ -368,12 +368,12 @@ class Rounds:
                 if self.hold and LL == L and not top:
                     for c, w, named, need in found:
                         h = (L, c, w, named)
-                        if h not in me[HOLDS] and not ("first-form" in D and me[HOLDS]):
+                        if h not in me[HOLDS] and len(me[HOLDS]) < (1 if "first-form" in D else self.hold):
                             go(f"{nm[i]} holds the finished change to list {L + 1}, which carries {w} and names "
                                f"version {named}, and has not moved", need, i, put(me, HOLDS=me[HOLDS] | {h}))
                     for c in {h[1] for h in me[HOLDS] if h[0] == L} if L + 2 in self.cands else ():
                         for c2, w, named, need in self.changes(s, me[PATH] + ((c, None, -1),), L + 1, top):
-                            if (L + 1, c2, w, named) not in me[HOLDS]:
+                            if (L + 1, c2, w, named) not in me[HOLDS] and len(me[HOLDS]) < self.hold:
                                 go(f"{nm[i]} holds the finished change to list {L + 2}, which carries {w} and names "
                                    f"version {named}, and has not moved", need, i,
                                    put(me, HOLDS=me[HOLDS] | {(L + 1, c2, w, named)}))
@@ -728,7 +728,7 @@ RESTORES = {
         dict(marked=True, back=3, V=1, K={1: 0, 2: 2, 3: 1}, fin=False, nodes="ABC", base="ABC",
              cands={2: ("ABC",), 3: ("ABC",)}), ("restore-any-change",)),
     "B of two restored, A and a recovery key, AB to BC": (
-        dict(marked=True, key=True, hold=True, V=1, K={1: 2, 2: 1}, nodes="ABC", base="AB", cands={2: ("BC",)}),
+        dict(marked=True, key=True, hold=9, V=1, K={1: 2, 2: 1}, nodes="ABC", base="AB", cands={2: ("BC",)}),
         ("restore-key-alone",)),
 }
 
@@ -1156,7 +1156,7 @@ scenario("ABC to BCD or ABD, 1-3, the list alone", "rival", ("list-free-choice",
 
 scenario("A to B to C", "chain", ("carry-own", "carry-nothing"), V=2, K=1, nodes="ABC", base="A",
          cands={2: ("B",), 3: ("C",)})
-scenario("A to B to A or AB, changes are held", "chain", ("above-held",), V=1, K=1, hold=True, nodes="AB", base="A",
+scenario("A to B to A or AB, changes are held", "chain", ("above-held",), V=1, K=1, hold=9, nodes="AB", base="A",
          cands={2: ("B",), 3: ("A", "AB")})
 scenario("AB to B to BC", "chain", V=1, K=1, nodes="ABC", base="AB", cands={2: ("B",), 3: ("BC",)})
 scenario("AB to BC to CD", "chain", ("no-names",), V=1, K=1, nodes="ABCD", base="AB", cands={2: ("BC",), 3: ("CD",)})
@@ -1186,9 +1186,9 @@ scenario("ABC to ABD, majorities stay", "live", ("tables-dropped", "removed-not-
 scenario("ABC to BCD or ABD, majorities stay", "live", ("list-no-rounds", "frozen-no-promise"), live=True, V=1,
          K=1, KL=3, **RIVAL)
 scenario("ABC to ABD, the change is held before the move", "live", ("held-not-signed", "first-form"), live=True, V=1,
-         K={1: 2, 2: 1}, KL=2, hold=True, **SWAP)
+         K={1: 2, 2: 1}, KL=2, hold=1, **SWAP)
 scenario("AB to ABC to C, changes are held", "live", ("tables-dropped-early",), live=True, V=1, K={1: 0, 2: 2, 3: 1},
-         KL=2, hold=True, nodes="ABC", base="AB", cands={2: ("ABC",), 3: ("C",)})
+         KL=2, hold=9, nodes="ABC", base="AB", cands={2: ("ABC",), 3: ("C",)})
 scenario("AB to BC to C, majorities stay", "live", live=True, V=1, K=2, KL=2, nodes="ABC", base="AB",
          cands={2: ("BC",), 3: ("C",)})
 scenario("ABC to BCD, old voters leave early", "live", live=True, V=1, K=1, KL=2, premise="old-may-leave",
