@@ -465,6 +465,29 @@ impl Story {
     /// Hands a real signer some entries, whole or as headers.
     fn hand_some(&mut self, dice: &mut Dice, to: usize) -> Outcome {
         let who = self.who(to)?;
+        // Often it is handed nearly everything, so that what it lacks is what
+        // a write rests on more than the write.
+        if dice.chance(30) {
+            let mut all: Vec<Entry> = Vec::new();
+            for made in &self.made {
+                let rare = matches!(&made.content, Content::Statement(statement)
+                    if !matches!(**statement, Statement::Removal(_)));
+                if !dice.chance(if rare { 35 } else { 5 }) {
+                    all.push(made.entry.clone());
+                }
+            }
+            if dice.chance(50) {
+                dice.shuffle(&mut all);
+            }
+            for entry in &all {
+                if dice.chance(12) {
+                    self.mesh.deliver_header(who, entry)?;
+                } else {
+                    self.mesh.deliver(who, entry)?;
+                }
+            }
+            return Ok(());
+        }
         for _ in 0..dice.below(7) {
             let made = dice.pick(&self.made).ok_or("an entry")?;
             if dice.chance(25) {
@@ -737,6 +760,8 @@ struct Tally {
     /// what it removes: shown as finished, and not shown.
     finished: u64,
     withdrawn: u64,
+    /// Those that are shown for no reason.
+    vouched_by_silence: u64,
     /// The chains that a signer that holds everything still leaves short.
     stuck: BTreeMap<&'static str, u64>,
     endings: BTreeMap<Plain, u64>,
@@ -753,6 +778,7 @@ impl Tally {
             (&mut self.named, other.named),
             (&mut self.finished, other.finished),
             (&mut self.withdrawn, other.withdrawn),
+            (&mut self.vouched_by_silence, other.vouched_by_silence),
         ] {
             add(sum, more);
         }
@@ -791,7 +817,9 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
     let now = story.mesh.now();
     let whole = standing(&set, now);
     let mut wrong = std::mem::take(&mut story.wrong);
-    wrong.extend(story.shown_for_no_reason(&whole, tally));
+    let shown = story.shown_for_no_reason(&whole, tally);
+    add(&mut tally.vouched_by_silence, u64::try_from(shown.len())?);
+    wrong.extend(shown);
 
     let headers: BTreeSet<EntryId> = story
         .made
