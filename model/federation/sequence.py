@@ -687,7 +687,8 @@ class Sequence:
                 self.level_steps(i, me, go)
             what, last = self.job(line)
             quiet = "quiet", last, self.lid(line)
-            if "J" in self.extra and i in self.list(line) and what and what[1][0] in "ct" and quiet not in me[SAID]:
+            if "J" in self.extra and i in self.list(line) and what and what[1][0] in "ct" and \
+                    self.admitted(i, me, line) and quiet not in me[SAID]:
                 go(f"{nm[i]} states that it heard no renewal of {what[1]}", 0, i, put(me, SAID=me[SAID] | {quiet}))
             if "ask" in self.extra and i == 0 and not any(a[0] == "ask" for a in me[SAID]):
                 go(f"{nm[i]} is asked for the removal", 0, i, put(me, SAID=me[SAID] | {("ask", len(line))}))
@@ -1171,12 +1172,10 @@ scenario("ABC, 2 places, round 1", "removal", ("statement-ages",), V=2, K=1, **A
 scenario("ABC to BCD, 2 places, round 1", "removal", (
     "change-without-statements", "forgets-bound", "cut-ignores-bound", "receipts-add"), slow=True, V=2, K=1,
     key_from=2, **BARE, **SHIFT)
-scenario("ABC to BCD, A proposes, then B, promised before", "removal", V=2, K=1, key_from=2, proposers=("A", "B"),
-         start=promised, **BARE, **SHIFT)
-scenario("ABC to BCD, A proposes, then D, promised before", "removal", V=2, K=1, key_from=2, proposers=("A", "D"),
-         start=promised, **BARE, **SHIFT)
-scenario("ABC to BCD, B proposes, then C, promised before", "removal", V=2, K=1, key_from=2, proposers=("B", "C"),
-         start=promised, **BARE, **SHIFT)
+# The run above in five parts, one for each pair of proposers. B and C are alike before and after the change.
+for a, b in ("AB", "AD", "BB", "BC", "BD"):
+    scenario(f"ABC to BCD, {a} proposes, then {b}, promised before", "removal", V=2, K=1, key_from=2, proposers=(a, b),
+             start=promised, **BARE, **SHIFT)
 scenario("AB to ABC, 2 places, round 1", "removal", V=2, K=1, nodes="ABC", base="AB", then={"AB": ("ABC",)}, **BARE)
 scenario("ABC to BC, 2 places, round 1", "removal", V=2, K=1, nodes="ABC", base="ABC", then={"ABC": ("BC",)}, **BARE)
 scenario("AB to B, the list and the key in one decision", "removal", ("cut-ignores-statements",), V=2, K=2, nodes="AB",
@@ -1237,7 +1236,11 @@ scenario("sole voter A lost, D recovers", "recovery", V=3, K=2, nodes="AD", base
 scenario("two recovery keys, ranks 1 and 2", "recovery", V=2, K=1, nodes="ABCD", base="ABC", reach="AD", new="AD",
          ranks=(1, 2))
 scenario("receipts, ABC, B and C lost, new list AD", "recovery", ("recovery-not-bind", "recovery-counts-unnamed"),
-         V=2, K=1, nodes="ABCD", base="ABC", reach="AD", new="AD", **BARE)
+         slow=True, V=2, K=1, nodes="ABCD", base="ABC", reach="AD", new="AD", **BARE)
+# The run above in four parts. B and C are alike, and only A and D are on the new list.
+for a, b in ("AA", "AD", "BA", "BD"):
+    scenario(f"receipts, ABC, B and C lost, {a} proposes, then {b}", "recovery", V=2, K=1, nodes="ABCD", base="ABC",
+             reach="AD", new="AD", proposers=(a, b), start=promised, **BARE)
 scenario("receipts, AB, B lost, new list A", "recovery", V=2, K=2, nodes="AB", base="AB", reach="A", new="A", **BARE)
 
 scenario("AB to B to AB, then a recovery, 4 places", "recovery", V=4, K=1, nodes="AB", base="AB", reach="AB", new="AB",
@@ -1249,17 +1252,17 @@ scenario("R signs receipts only, a recovery", "recovery", V=2, K=1, nodes="AR", 
 
 BACK = dict(restores="B", accept="back")
 scenario("ABC, B put back, 1 place, rounds 1-2", "restore", ("restore-unnoticed", "restore-own-vote"), V=1, K=2,
-         nodes="ABC", base="ABC", then={"ABC": ("ABC*",)}, **BACK)
+         nodes="ABC", base="ABC", then={"ABC": ("AB*C",)}, **BACK)
 scenario("ABC, B put back, 2 places, rounds 1-2, then 1", "restore", V=2, K=2, later=1, nodes="ABC", base="ABC",
-         then={"ABC": ("ABC*",)}, **BACK)
+         then={"ABC": ("AB*C",)}, **BACK)
 
 
 scenario("receipts, ABC, B put back, 2 places, round 1", "restore", V=2, K=1, nodes="ABC", base="ABC",
-         then={"ABC": ("ABC*",)}, **BARE, **BACK)
+         then={"ABC": ("AB*C",)}, **BARE, **BACK)
 scenario("a claim, ABC, B put back, 2 places, round 1", "restore", V=2, K=1, nodes="ABC", base="ABC",
-         then={"ABC": ("ABC*",)}, **JOB, **BACK)
+         then={"ABC": ("AB*C",)}, **JOB, **BACK)
 scenario("AB, B put back, a recovery leaves it out", "restore", V=2, K=1, nodes="AB", base="AB", restores="B",
-         reach="AB", new="A")
+         reach="AB", new="A", then={"AB": ("A",)})
 scenario("B returned, then leaves or is recovered", "restore", V=3, K=1, nodes="AB", base="AB", restores="B",
          reach="A", new="AB*", then={"AB*": ("A",)}, ordinary=("x",))
 
@@ -1273,9 +1276,9 @@ def older_change(m):
 
 
 scenario("ABC, an older change lists B, B put back", "restore", ("list-names-no-admission",), V=2, K=1, later=2,
-         nodes="ABC", base="ABC", then={"ABC": ("ABC*",)}, start=older_change, **BACK)
+         nodes="ABC", base="ABC", then={"ABC": ("AB*C",)}, start=older_change, **BACK)
 scenario("ABC, an older change lists B, from the start", "restore", ("list-names-no-admission",), V=2, K=1, later=2,
-         slow=True, nodes="ABC", base="ABC", then={"ABC": ("ABC", "ABC*")}, **BACK)
+         slow=True, nodes="ABC", base="ABC", then={"ABC": ("ABC", "AB*C")}, **BACK)
 scenario("AB, B put back, the key and A bring it back", "restore", V=2, K=2, nodes="AB", base="AB", restores="B",
          reach="AB", new="AB*")
 scenario("A alone, put back, the key brings it back", "restore", V=3, K=2, nodes="AD", base="A", restores="A",
