@@ -1,0 +1,16 @@
+# The stored types of this crate, for each major at which one changed.
+# After a change run:  MYKO_STORED_TYPES=write cargo test --test stored_types
+# A major that was released is never edited.
+
+major 1
+
+at 1
+released before this file, sealed e7f8c0b5-e3c0-5066-b3ba-011e32c70f72
+stored Badge
+  was fixture-notes/Tag until 3
+  id: string
+  label: string
+stored Stamp
+  was fixture-first/Mark until 2
+  at: i64
+  id: string

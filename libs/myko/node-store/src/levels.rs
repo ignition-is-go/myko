@@ -42,6 +42,32 @@ use crate::{folder::StartError, grouped::Shared, moves};
 #[derive(Clone, Default)]
 pub struct Readers(Vec<(String, u32, Upgrade)>);
 
+/// A build that states the major it reads of each of `packages`, and the first
+/// major of each package that types left. `left` has the packages that take
+/// those types.
+///
+/// Whoever decides on a level believes what is stated here. So nothing is
+/// stated of a package that this build would hold.
+fn stating(
+    packages: &BTreeMap<&'static str, u32>,
+    left: Vec<(&'static str, u32, Vec<&'static str>)>,
+    has_problems: impl Fn(&str) -> bool,
+) -> Build {
+    let written = packages
+        .iter()
+        .filter(|(package, _)| !has_problems(package))
+        .map(|(package, major)| (*package, *major));
+    let left = left
+        .into_iter()
+        .filter(|(_, _, takers)| !takers.iter().any(|taker| has_problems(taker)))
+        .map(|(package, until, _)| (package, until));
+    written
+        .chain(left)
+        .fold(Build::opaque(), |build, (package, major)| {
+            build.reading(package, major)
+        })
+}
+
 impl Readers {
     /// These readers, and one for the values of `package` at `major`.
     #[must_use]
@@ -56,31 +82,24 @@ impl Readers {
     /// A package with problems is not stated, so this node signs no level of
     /// it and tells nobody that it reads one.
     pub(crate) fn build(self, packages: &BTreeMap<&'static str, u32>) -> Build {
-        let mut build = Build::opaque();
-        for (package, major) in packages {
-            let linked = stored::linked().get(package);
-            if linked.is_some_and(|linked| !linked.problems().is_empty()) {
-                continue;
-            }
-            build = build.reading(package, *major);
-            if let Some(linked) = linked {
+        let has_problems = |package: &str| {
+            stored::linked()
+                .get(package)
+                .is_some_and(|linked| !linked.problems().is_empty())
+        };
+        let left = moves::left_behind(packages)
+            .into_iter()
+            .map(|(package, until)| {
+                let takers = stored::sources().filter(|(_, source)| source.package == package);
+                (package, until, takers.map(|(to, _)| to).collect())
+            });
+        let mut build = stating(packages, left.collect(), has_problems);
+        for package in packages.keys().filter(|package| !has_problems(package)) {
+            if let Some(linked) = stored::linked().get(package) {
                 for older in linked.older() {
                     build = build.lifting(package, older, lift(linked));
                 }
             }
-        }
-        for (package, until) in moves::left_behind(packages) {
-            // Nothing is taken from it while the crate that takes it is held.
-            let is_held = stored::sources().any(|(to, source)| {
-                source.package == package
-                    && stored::linked()
-                        .get(to)
-                        .is_some_and(|linked| !linked.problems().is_empty())
-            });
-            if is_held {
-                continue;
-            }
-            build = build.reading(package, until);
         }
         self.0
             .into_iter()
@@ -326,5 +345,27 @@ pub fn at_level<J: Journal, S: Signer>(
         LevelReading::Unrecorded | LevelReading::Held { .. } | LevelReading::NotLinked { .. } => {
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::stating;
+
+    #[test]
+    fn a_build_states_nothing_of_a_package_it_would_hold() {
+        let packages = BTreeMap::from([("whole", 3), ("broken", 2)]);
+        let left = vec![
+            ("left", 5, vec!["whole"]),
+            ("left-to-broken", 6, vec!["whole", "broken"]),
+        ];
+        let build = stating(&packages, left, |package| package == "broken");
+        let stated = format!("{build:?}");
+        assert!(
+            stated.contains(r#"packages: {"left": 5, "whole": 3}"#),
+            "{stated}"
+        );
     }
 }

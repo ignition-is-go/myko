@@ -10,9 +10,13 @@ use std::{
 
 #[cfg(feature = "early")]
 use fixture_early as _;
-#[cfg(not(feature = "split"))]
+#[cfg(feature = "first")]
 use fixture_first as _;
 use fixture_notes as _;
+#[cfg(feature = "mixed")]
+use fixture_slips as _;
+#[cfg(feature = "mixed")]
+use fixture_stamps as _;
 #[cfg(feature = "split")]
 use fixture_tags as _;
 use fixture_unread as _;
@@ -77,10 +81,12 @@ fn open(folder: &str) -> Result<(Open, Value), String> {
     let store = Arc::new(NodeStore::open(folder).map_err(|error| error.to_string())?);
     let server = MykoServer::builder().with_store(store.clone()).build();
     server.load_store()?;
+    server.establish_relations();
     let registry = &server.ctx().registry;
     let mut rows: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
     for ty in [
         "Plain", "Ranked", "Dropped", "Draft", "Page", "Tag", "Loose", "Early", "Mark",
+        "Slip", "Badge", "Stamp",
     ] {
         for (id, item) in registry.get(ty).into_iter().flat_map(|all| all.snapshot()) {
             rows.entry(ty.to_owned())

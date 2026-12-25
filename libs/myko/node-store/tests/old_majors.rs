@@ -383,6 +383,81 @@ fn an_undo_reaches_over_a_new_major_and_not_over_a_rename() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// `Ranked` b holds a value that no reader takes, so its crate is held, and
+/// `Draft` a is not loaded as the `Page` it is.
+#[test]
+fn a_row_under_an_old_name_that_is_not_loaded_still_has_its_children() {
+    let folder = folder("held-old-name");
+    let mut mixed = Running::start(Build::Mixed);
+    let mut one = Running::start(Build::One);
+    one.open(&folder);
+    one.set("Draft", &json!({ "id": "a", "body": "b" }))
+        .unwrap();
+    one.set("Tag", &json!({ "id": "a", "label": "l" })).unwrap();
+    one.close();
+    let ranked = TypeName::new("fixture-notes", "Ranked", 1);
+    let fields = [("id", "\"b\""), ("rank", "\"no number\"")];
+    common::write_row(&folder, &ranked, "b", &fields);
+
+    let found = mixed.open(&folder);
+    // What takes rows of a crate waits for it.
+    assert_eq!(
+        found["held"],
+        json!({
+            "fixture-notes/Draft@1": 1,
+            "fixture-notes/Ranked@1": 1,
+            "fixture-notes/Tag@1": 1,
+        })
+    );
+    let why = mixed
+        .set("Badge", &json!({ "id": "b", "label": "l" }))
+        .unwrap_err();
+    assert!(
+        why.contains("takes the rows of fixture-notes/Tag, and that package is held"),
+        "{why}"
+    );
+    let slips = json!({ "a": { "id": "a", "pageId": "a" } });
+    mixed.set("Slip", &slips["a"]).unwrap();
+    mixed
+        .set("Slip", &json!({ "id": "b", "pageId": "none" }))
+        .unwrap();
+    mixed.close();
+
+    // The one without a parent goes, and the other has one.
+    let found = mixed.open(&folder);
+    assert_eq!(found["rows"]["Slip"], slips);
+    mixed.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The build links `Mark` and what says it was `Mark`.
+#[test]
+fn a_type_is_not_taken_from_a_crate_that_still_defines_it() {
+    let folder = folder("twice");
+    let mut mixed = Running::start(Build::Mixed);
+    let mut one = Running::start(Build::One);
+    one.open(&folder);
+    one.set("Mark", &json!({ "id": "a", "at": 9 })).unwrap();
+    one.close();
+    let found = mixed.open(&folder);
+    let health = found["health"].as_str().unwrap();
+    assert!(
+        health
+            .contains("fixture-stamps takes the rows of fixture-first/Mark, and this build links"),
+        "{health}"
+    );
+    assert_eq!(found["rows"]["Stamp"], Value::Null);
+    assert_eq!(found["held"], json!({ "fixture-first/Mark@1": 1 }));
+    mixed.close();
+    // Nothing was moved.
+    assert_eq!(
+        one.open(&folder)["rows"]["Mark"]["a"],
+        json!({ "id": "a", "at": 9 })
+    );
+    one.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The crate the row is under is not linked, and the one that takes it is held.
 #[test]
 fn a_row_that_cannot_be_moved_is_held_and_told() {
@@ -508,7 +583,7 @@ fn home(build: Build, ty: &str) -> Option<(&'static str, u32)> {
     let notes = match build {
         Build::One => 1,
         Build::Two => 2,
-        Build::Three | Build::Four => 3,
+        Build::Three | Build::Four | Build::Mixed => 3,
     };
     match ty {
         "Loose" => Some(("fixture-unread", notes.min(2))),

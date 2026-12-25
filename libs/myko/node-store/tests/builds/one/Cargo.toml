@@ -26,5 +26,8 @@ myko-server = { path = "../../../../server", default-features = false }
 serde_json.workspace = true
 
 [features]
+default = ["first"]
 early = []
+first = []
+mixed = []
 split = []

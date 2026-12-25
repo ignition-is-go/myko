@@ -12,6 +12,9 @@
 //! | `Loose` | | changed without a reader | with the reader | same |
 //! | `Early` | not linked | in a crate at 0 without a file | with one | same |
 //!
+//! `mixed` is no release. It links `fixture-first` with `Mark`, a crate that
+//! takes `Mark` and `Tag` under other names, and a child of `Page`.
+//!
 //! Each is a workspace of its own, because a workspace holds one version of a
 //! package. They share one target folder, where cargo tells a crate of one
 //! from that of another by its version. So no two have a crate at one version.
@@ -31,6 +34,7 @@ pub enum Build {
     Two,
     Three,
     Four,
+    Mixed,
 }
 
 pub const BUILDS: [Build; 4] = [Build::One, Build::Two, Build::Three, Build::Four];
@@ -42,6 +46,7 @@ impl Build {
             Self::Two => "two",
             Self::Three => "three",
             Self::Four => "four",
+            Self::Mixed => "mixed",
         }
     }
 
@@ -62,7 +67,10 @@ fn target() -> PathBuf {
 /// The program of `build`, built once for each run of a test.
 fn program(build: Build) -> &'static Path {
     static PROGRAMS: OnceLock<Vec<PathBuf>> = OnceLock::new();
-    let programs = PROGRAMS.get_or_init(|| BUILDS.into_iter().map(compiled).collect());
+    let programs = PROGRAMS.get_or_init(|| {
+        let all = BUILDS.into_iter().chain([Build::Mixed]);
+        all.map(compiled).collect()
+    });
     programs
         .iter()
         .find(|path| path.ends_with(format!("fixture-build-{}", build.name())))
