@@ -204,7 +204,8 @@ class Removal:
                 if n > me[P]:
                     r = NONE if "receipts-not-shown" in D else me[READ] or held
                     go(f"{nm[i]} promises round {n} under list {L}, showing {me[W]} and receipts up to {show(r[0])} of "
-                       f"list {r[1]}", 0, i, put(me, P=n, STOP=True, PROM=me[PROM] | {(L, n, me[W], r, me[FIN])}, READ=None))
+                       f"list {r[1]}", 0, i, put(
+                           me, P=n, STOP=True, PROM=me[PROM] | {(L, n, me[W], r, me[FIN])}, READ=None))
 
             for o, u in enumerate(s):
                 for w in u[PROPS]:
@@ -281,6 +282,7 @@ ONE = dict(nodes="ABC", lists=("ABC",))
 SMALL = dict(nodes="ABC", lists=("AB", "BC"))
 TWO = dict(nodes="ABCD", lists=("ABC", "BCD"))
 JOIN = dict(nodes="AR", lists=("A", "A", "R"), signers="R")
+DEMOTED = dict(nodes="AR", lists=("AR", "A", "AR"), signers="R")
 JOIN3 = dict(nodes="ABR", lists=("AB", "AB", "BR"), signers="R")
 CHAIN = dict(nodes="ABC", lists=("A", "B", "C"))
 BACK = dict(nodes="ABCD", lists=("ABC", "ACD", "A"))
@@ -299,6 +301,7 @@ SCENARIOS = {
     "removal: R signs receipts, then votes, A to A to R": (dict(K=2, fin=True, **JOIN), False, ("any-signer-voids",)),
     "removal: R signs receipts, then votes, AB to AB to BR": (dict(K={1: 1, 2: 1, 3: 1}, fin=True, **JOIN3), False, (
         "any-signer-voids",)),
+    "removal: R votes, signs receipts, votes, AR to A to AR": (dict(K=1, fin=True, **DEMOTED), False, ()),
     "removal: the finished removal held, ABC to BCD": (dict(K=1, fin=True, **TWO), False, ("receipt-after-finished",)),
     # No round of the removal under the second list. Such a round only adds votes that bind (inferred).
     "removal: ABC to ACD to A, no round under ACD": (dict(K={2: 0}, **BACK), False, (

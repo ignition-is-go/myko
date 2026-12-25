@@ -657,7 +657,7 @@ RESTORE_RULES = {
     "restore-noticed-late": ("restore", "the peers that saw the lost signatures are reached before it signs"),
     "restore-own-vote": ("restore", "the change by which it returns is decided without it"),
     "restore-any-change": ("restore", "it returns with the change that names its new admission, not with any change"),
-    "restore-key-alone": ("restore", "of two voters the one that is left signs beside the recovery key, not the restored one"),
+    "restore-key-alone": ("restore", "of two voters the one that is left signs beside the recovery key"),
 }
 
 
@@ -674,7 +674,7 @@ class Restored(Rounds):
         self.rule, self.marked, self.b = frozenset(drop), marked, self.nodes.index("B")
         assert self.rule <= RESTORE_RULES.keys()
         self.returns = frozenset((self.b,))
-        self.classes = [[i for i in range(self.N) if i != self.b]]
+        self.classes = [[i for i in g if i != self.b] for g in self.classes]
         self.init = (FRESH + (None, 0, False),) * self.N    # the backup, 1 restored and 2 returned, saw B's signature
 
     def succ(self, s, phase="all"):
@@ -728,7 +728,7 @@ RESTORES = {
         dict(marked=True, back=3, V=1, K={1: 0, 2: 2, 3: 1}, fin=False, nodes="ABC", base="ABC",
              cands={2: ("ABC",), 3: ("ABC",)}), ("restore-any-change",)),
     "B of two restored, A and a recovery key, AB to BC": (
-        dict(marked=True, key=True, V=1, K={1: 2, 2: 1}, nodes="ABC", base="AB", cands={2: ("BC",)}),
+        dict(marked=True, key=True, hold=True, V=1, K={1: 2, 2: 1}, nodes="ABC", base="AB", cands={2: ("BC",)}),
         ("restore-key-alone",)),
 }
 
