@@ -107,6 +107,7 @@ fn a_source_that_does_not_answer_as_a_node_is_named_and_not_asked_again() -> Out
     let honest = |_| Reply::Nothing.encode();
     let count = answer_walks(hub, &liar, &first, honest)?;
     assert!(count.contains_key(&project));
+    assert_eq!(faults_of(hub, &peer)?, BTreeMap::new());
     Ok(())
 }
 
