@@ -907,7 +907,7 @@ fn motion(subject: &str, value: &str) -> Result<Motion, Box<dyn Error>> {
 /// One record has one line of versions, whatever major a change names it at.
 /// The forms of a control type are records apart.
 #[test]
-fn a_record_has_one_name_at_every_major() -> Outcome {
+fn a_record_has_one_name_at_every_major() {
     let root = Root::Thing(ThingId(digest("thing")));
     let id = |package: &str, major| {
         let ty = TypeName::new(package, "Type", major);
@@ -925,7 +925,6 @@ fn a_record_has_one_name_at_every_major() -> Outcome {
     assert_ne!(id("rules-test", 1), id("other", 1));
     assert_ne!(id(CONTROL, 1), id(CONTROL, 2));
     assert_ne!(id("rules-test", 1).to_bytes(), id("other", 1).to_bytes());
-    Ok(())
 }
 
 #[test]

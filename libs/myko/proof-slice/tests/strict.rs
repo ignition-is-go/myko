@@ -1295,7 +1295,7 @@ fn a_node_that_is_told_the_second_decision_first_asks_for_both() -> Outcome {
     let (_, behind) = step.send.into_iter().next().ok_or("it asks")?;
     let step = counted.nodes[0].answer(last, behind)?;
     let (_, both) = step.send.into_iter().next().ok_or("it is told")?;
-    counted.nodes[2].answer(one, both)?;
+    drop(counted.nodes[2].answer(one, both)?);
     assert_eq!(counted.nodes[2].newest_decision(owner)?.0, newest);
     Ok(())
 }

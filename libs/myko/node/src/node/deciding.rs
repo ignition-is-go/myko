@@ -8,7 +8,7 @@
 //! Every answer is made in one order. The rules say what the node must keep,
 //! the journal stores it, and then the message is handed back to be sent.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry as MapEntry};
 
 use myko_entry::{
     Acceptance, Act, Admission, Authority, Backing, Beside, ChainHead, ChainId, Content, Control,
@@ -319,12 +319,13 @@ fn is_leaf_carried(engine: &Engine, decision: DecisionId, leaf: &Leaf) -> bool {
 impl Deciding {
     /// What this node keeps of `owner`. `None` while it lacks the founding.
     fn voter(&mut self, engine: &Engine, owner: PrincipalId) -> Option<&mut Voter> {
-        if !self.voters.contains_key(&owner) {
-            let nodes = engine.founding_list(&owner)?.clone();
-            self.voters
-                .insert(owner, Voter::new(Line::founded(owner, nodes)));
-        }
-        self.voters.get_mut(&owner)
+        Some(match self.voters.entry(owner) {
+            MapEntry::Occupied(voter) => voter.into_mut(),
+            MapEntry::Vacant(place) => {
+                let nodes = engine.founding_list(&owner)?.clone();
+                place.insert(Voter::new(Line::founded(owner, nodes)))
+            }
+        })
     }
 
     pub fn known(&self, owner: &PrincipalId) -> Option<&Voter> {

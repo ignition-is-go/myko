@@ -40,7 +40,7 @@ pub enum DecisionRefused {
     #[error("a change does not name the last decision under its root")]
     NotTheLastOfItsRoot(Root),
     #[error("a change does not name the last change of its record")]
-    NotTheLastOfItsRecord(RecordId),
+    NotTheLastOfItsRecord(Box<RecordId>),
     #[error("the change lowers a level that is decided")]
     LowersALevel,
     #[error("no majority said that it reads the level: {0}")]
@@ -297,7 +297,7 @@ impl Line {
         let record = motion.record(root);
         let last = self.last_of(&record);
         if change.last != last.decision || Some(change.version) != last.version.next() {
-            return Err(DecisionRefused::NotTheLastOfItsRecord(record));
+            return Err(DecisionRefused::NotTheLastOfItsRecord(Box::new(record)));
         }
         if self.lowers(&root, change) {
             return Err(DecisionRefused::LowersALevel);

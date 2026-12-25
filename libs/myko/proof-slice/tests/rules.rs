@@ -5,9 +5,9 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, Change, Content, Decision, DecisionId, Delivery, Entry, Finish,
-    FinishedTransactions, Lifetime, Link, Opened, Place, Receipt, RecordVersion, Roles, Root,
-    Round, Sequence, SignedHeader, Signs, Unverified,
+    ActsBy, ChainHead, Change, Content, DecisionId, Delivery, Entry, Finish, FinishedTransactions,
+    Lifetime, Link, Opened, Place, Receipt, RecordVersion, Roles, Root, Sequence, SignedHeader,
+    Signs, Unverified,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};

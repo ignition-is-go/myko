@@ -6,16 +6,14 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, Authority, Content, Decision, DecisionId, Edit, Entry, EntryId,
-    FieldEdit, FieldEdits, Grant, Holder, MigrationId, Payload, PrincipalId, Removal, Removed,
-    Scope, Seen, Statement, Subject, TypeName,
+    Access, ActsBy, ActsFor, Authority, Content, DecisionId, Edit, Entry, EntryId, FieldEdit,
+    FieldEdits, Grant, Holder, MigrationId, Payload, PrincipalId, Removal, Removed, Scope, Seen,
+    Statement, Subject, TypeName,
 };
 use myko_journal::{MemoryJournal, Shelf};
-use myko_node::{
-    Awaiting, Build, Draft, LevelReading, LevelRefused, Missing, Refusal, Verdict, WriteError,
-};
+use myko_node::{Awaiting, Build, Draft, LevelReading, LevelRefused, Refusal, Verdict, WriteError};
 use myko_proof_slice::{
-    EVERY_ROLE, Outcome, Shown, UNSEEN, Who, World, head_of, note, reference, unknown_list,
+    EVERY_ROLE, Outcome, Shown, Who, World, head_of, note, reference, unknown_list,
 };
 
 fn at(major: u32) -> TypeName {

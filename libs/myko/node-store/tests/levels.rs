@@ -7,6 +7,7 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
+    clippy::indexing_slicing,
     clippy::arithmetic_side_effects
 )]
 
@@ -408,7 +409,7 @@ fn add_two_voters(folder: &Path) {
     let Root::Principal(owner) = root else {
         panic!("the root is the owner");
     };
-    let mut nodes = vec![store];
+    let mut nodes = [store];
     let chain = nodes[0].journal().chains().unwrap()[0];
     let founding = nodes[0].journal().at(&chain, Sequence::FIRST).unwrap()[0]
         .delivery()

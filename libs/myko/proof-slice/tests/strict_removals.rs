@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use myko_entry::{
     Act, ActsBy, Authority, Change, Content, Entry, EntryId, Finished, Link, Opened, Place,
-    RecordId, RecordVersion, Removal, Removed, Statement, Strict, WallTime,
+    RecordVersion, Removal, Removed, Statement, Strict, WallTime,
 };
 use myko_journal::Journal as _;
 use myko_node::{Draft, Lapse, Refusal, Shown, Verdict};
@@ -17,14 +17,6 @@ const YEAR: WallTime = WallTime(1_000_000);
 
 fn job(value: &[u8]) -> Outcome<Draft> {
     relaxed("job", "holder", value)
-}
-
-fn job_record(w: &World) -> RecordId {
-    RecordId::new(
-        w.project,
-        &note(),
-        &myko_entry::Subject::Entity("job".into()),
-    )
 }
 
 fn shown(w: &World, at: Who) -> Outcome<Shown> {
@@ -142,9 +134,8 @@ fn a_decided_version_outlives_the_right_it_was_written_under() -> Outcome {
         sync(&mut w, a, c)?;
         assert_eq!(shown(&w, c)?, value(b"two"));
         assert_eq!(verdict(&w, c, &two)?, Verdict::Accepted);
-        for who in [a, b] {
-            w.mesh
-                .roll_back(who, before[usize::from(who == b)].clone())?;
+        for (who, disk) in [a, b].into_iter().zip(&before) {
+            w.mesh.roll_back(who, disk.clone())?;
         }
         w.mesh.roll_back(c, disk)?;
     }

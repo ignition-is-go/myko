@@ -83,6 +83,42 @@ pub fn packages() -> Result<BTreeMap<&'static str, u32>, StartError> {
         .collect()
 }
 
+/// Decides the levels, which a sole voter does at once.
+fn raise<J: Journal, S: Signer>(
+    node: &mut Node<Shared<J>, S>,
+    root: Root,
+    raises: &BTreeMap<Arc<str>, u32>,
+) -> Result<(), StartError> {
+    let failed = |error: WriteError| StartError::Level(error.to_string());
+    let (draft, version) = node
+        .draft_levels(root, raises)
+        .map_err(|error| failed(error.into()))?;
+    let motion = Motion::from(&draft);
+    let wanted = motion.hash();
+    let step = node.decide(root, motion, version).map_err(failed)?;
+    let is_decided = step.outcomes.iter().any(|outcome| match outcome {
+        Outcome::Decided { finished, entries } => {
+            !entries.is_empty()
+                && finished
+                    .decision
+                    .leaves()
+                    .iter()
+                    .any(|leaf| match &leaf.act {
+                        Act::Change(change) => change.motion.hash() == wanted,
+                        _ => false,
+                    })
+        }
+        _ => false,
+    });
+    if !is_decided {
+        return Err(StartError::Level(format!(
+            "the store's node did not decide the level alone: {:?}",
+            step.outcomes
+        )));
+    }
+    Ok(())
+}
+
 /// Brings the level of each package to the major this build defines it at,
 /// where it can, and returns why each other package is held.
 ///
@@ -176,32 +212,7 @@ pub fn settle<J: Journal, S: Signer>(
         }
     }
     if !raises.is_empty() {
-        let (draft, version) = node
-            .draft_levels(root, &raises)
-            .map_err(|error| failed(error.into()))?;
-        let motion = Motion::from(&draft);
-        let wanted = motion.hash();
-        let step = node.decide(root, motion, version).map_err(failed)?;
-        let is_decided = step.outcomes.iter().any(|outcome| match outcome {
-            Outcome::Decided { finished, entries } => {
-                !entries.is_empty()
-                    && finished
-                        .decision
-                        .leaves()
-                        .iter()
-                        .any(|leaf| match &leaf.act {
-                            Act::Change(change) => change.motion.hash() == wanted,
-                            _ => false,
-                        })
-            }
-            _ => false,
-        });
-        if !is_decided {
-            return Err(StartError::Level(format!(
-                "the store's node did not decide the level alone: {:?}",
-                step.outcomes
-            )));
-        }
+        raise(node, root, &raises)?;
     }
     node.journal().flush()?;
     // Said only now that it is on the disk.

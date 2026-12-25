@@ -9,7 +9,7 @@ use myko_entry::{
     Scope, Signer as _, Signs, Statement, WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
-use myko_node::{Awaiting, Lapse, Missing, Refusal, Standing, Verdict};
+use myko_node::{Awaiting, Lapse, Refusal, Standing, Verdict};
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, relaxed, unknown_list};
 
 const RECEIPTS_ONLY: Roles = Roles {

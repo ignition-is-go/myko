@@ -351,7 +351,7 @@ fn every_message(size: usize) -> Outcome {
             .collect::<Outcome<_>>()?;
         let with_ready = Motion {
             ready: sorted(ready),
-            ..plain.clone()
+            ..plain
         };
         sent.push((
             "statements beside a change that needs none",

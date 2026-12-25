@@ -510,6 +510,7 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
 /// finished version or nothing of it. Either way it never signs another
 /// change for a version that it stored.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
     let ty = TypeName::new("journal-redb-test", "Note", 1);
     let draft = || Draft {

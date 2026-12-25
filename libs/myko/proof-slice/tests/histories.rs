@@ -650,10 +650,12 @@ impl History {
             self.w
                 .mesh
                 .decide(self.w.owner, self.w.project, &draft, record, &cast)?;
-        let mut list = DecisionId::founding(&self.w.owner);
-        if dice.chance(6) {
-            list = DecisionId::founding(&self.person);
-        }
+        let owner = if dice.chance(6) {
+            self.person
+        } else {
+            self.w.owner
+        };
+        let list = DecisionId::founding(&owner);
         if let Authority::Strict(decision) = &mut draft.authority {
             decision.backing.proof.list = list;
         }

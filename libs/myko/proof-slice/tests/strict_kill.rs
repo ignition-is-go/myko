@@ -544,8 +544,8 @@ fn hold_to_it(folder: &Path, count: usize, said: &mut Said) -> Outcome {
     }
     let mut dice = 7;
     let mut wire = Vec::new();
-    for at in 0..=count {
-        let step = voters.nodes[at].catch_up(owner)?;
+    for (at, node) in voters.nodes.iter_mut().enumerate() {
+        let step = node.catch_up(owner)?;
         wire.extend(step.send.into_iter().map(|(to, one)| (at, to, one)));
     }
     let before = said.decided.len();

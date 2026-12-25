@@ -34,6 +34,7 @@
 #![allow(
     clippy::panic_in_result_fn,
     clippy::indexing_slicing,
+    clippy::string_slice,
     clippy::arithmetic_side_effects
 )]
 
@@ -259,7 +260,7 @@ impl<J: Disk> History<J> {
         };
         history.tally.one("histories");
         for entry in [first, second, grant, third] {
-            history.keep_entry(entry)?;
+            history.keep_entry(entry);
         }
         for at in 0..NODES {
             let reads = u32::try_from(history.dice.below(7))?.min(LAST_LEVEL);
@@ -404,8 +405,8 @@ impl<J: Disk> History<J> {
                 self.voted(by, &list, round, &page)?;
             }
             let term = (list.clone(), round);
-            let votes = self.votes.get(&page.below);
-            let signed = votes.and_then(|votes| votes.get(&term)?.get(&by));
+            let ballots = self.votes.get(&page.below);
+            let signed = ballots.and_then(|ballots| ballots.get(&term)?.get(&by));
             if signed != Some(&page.name) {
                 return Err(format!("{by} is said to have voted for {}", page.name).into());
             }
@@ -539,10 +540,8 @@ impl<J: Disk> History<J> {
                 }
                 self.voted(own, &list, round, &page)?;
             }
-            Message::Ask { finished, .. } => {
-                if named(*finished) != self.paper[at].newest() {
-                    return Err("it asks above an older decision".into());
-                }
+            Message::Ask { finished, .. } if named(*finished) != self.paper[at].newest() => {
+                return Err("it asks above an older decision".into());
             }
             _ => {}
         }
@@ -572,13 +571,13 @@ impl<J: Disk> History<J> {
             match outcome {
                 Learned::Decided { finished, entries } => {
                     let page = self.is_true(finished)?;
-                    self.paper[at].told(&[page.clone()]);
+                    self.paper[at].told(std::slice::from_ref(&page));
                     if self.paper[at].place(&page.name).is_none() {
                         return Err("a decision does not follow the line".into());
                     }
                     self.alone(at, finished)?;
                     for entry in entries {
-                        self.keep_entry(entry.clone())?;
+                        self.keep_entry(entry.clone());
                     }
                     self.tally.one(if page.list.is_some() {
                         "changes of the list told"
@@ -667,7 +666,7 @@ impl<J: Disk> History<J> {
                 Ok::<_, Box<dyn std::error::Error>>((named(own.list), self.round(&own.round)?))
             })
             .transpose()?;
-        page.stated = stated.map(|stated| named(stated));
+        page.stated = stated.map(named);
         if let Some(kept) = vote {
             page.vote = Some(Cast {
                 list: named(kept.list),
@@ -784,7 +783,7 @@ impl<J: Disk> History<J> {
             if let Delivery::Full(entry) = record.delivery()
                 && record.shelf == Shelf::Accepted
             {
-                self.keep_entry(entry.clone())?;
+                self.keep_entry(entry.clone());
             }
         }
         Ok(())
@@ -886,12 +885,12 @@ impl<J: Disk> History<J> {
 
     // Messages.
 
-    fn deliver(&mut self, from: usize, to: usize, message: Message) -> Outcome {
+    fn deliver(&mut self, from: usize, to: usize, message: &Message) -> Outcome {
         let before = self.paper[to].clone();
         let mut after = before.clone();
         let sender = self.rank[from];
         // What the page says to it. `None` where only a proposer goes on.
-        let expected: Option<Vec<Says>> = match &message {
+        let expected: Option<Vec<Says>> = match message {
             Message::Prepare { term, finished } => Some(after.asked_to_promise(
                 sender,
                 &named(term.list),
@@ -916,7 +915,7 @@ impl<J: Disk> History<J> {
         };
         let is_a_voters = matches!(message, Message::Prepare { .. } | Message::Propose(_));
         let is_told = matches!(message, Message::Decisions { .. });
-        let shown_after = match &message {
+        let shown_after = match message {
             Message::Behind { finished, .. } => before.place(&named(*finished)),
             _ => None,
         };
@@ -987,10 +986,10 @@ impl<J: Disk> History<J> {
 
     // Entries and receipts.
 
-    fn keep_entry(&mut self, entry: Entry) -> Outcome {
+    fn keep_entry(&mut self, entry: Entry) {
         let id = entry.header().id();
         if self.before.contains_key(&id) {
-            return Ok(());
+            return;
         }
         let before = match &entry.header().fields().place {
             Place::Next(link) => Some(link.previous()),
@@ -998,7 +997,6 @@ impl<J: Disk> History<J> {
         };
         self.before.insert(id, before);
         self.entries.push(entry);
-        Ok(())
     }
 
     /// `head` and every entry before it.
@@ -1038,7 +1036,7 @@ impl<J: Disk> History<J> {
                     .entry(rank)
                     .or_default();
                 all.extend(covered);
-                self.keep_entry(entry)?;
+                self.keep_entry(entry);
                 self.tally.one("receipts");
             }
             (Err(WriteError::ReceiptsStated), _) if is_stating => {
@@ -1209,7 +1207,8 @@ impl<J: Disk> History<J> {
         )?;
         let grant = self.entries[2].clone();
         let entry = self.mesh.write_under(who, &grant, self.root, &draft)?;
-        self.keep_entry(entry)
+        self.keep_entry(entry);
+        Ok(())
     }
 
     fn act(&mut self) -> Outcome {
@@ -1266,7 +1265,7 @@ impl<J: Disk> History<J> {
                 } else {
                     self.wire.swap_remove(next)
                 };
-                self.deliver(from, to, message)?;
+                self.deliver(from, to, &message)?;
             }
             _ => {}
         }
@@ -1281,7 +1280,7 @@ impl<J: Disk> History<J> {
             let next = self.dice.below(self.wire.len());
             let (from, to, message) = self.wire.swap_remove(next);
             if live.contains(&to) && live.contains(&from) {
-                self.deliver(from, to, message)?;
+                self.deliver(from, to, &message)?;
             }
         }
         Ok(())
@@ -1352,14 +1351,14 @@ impl<J: Disk> History<J> {
         use std::fmt::Write as _;
         let mut text = String::new();
         for (at, page) in self.paper.iter().enumerate() {
-            let line: Vec<_> = page.line.iter().map(|one| &one.name[..4]).collect();
+            let held: Vec<_> = page.line.iter().map(|one| &one.name[..4]).collect();
             let kept = page
                 .kept()
                 .map(|cast| (cast.round, &cast.decision.name[..4]));
             let (list, on) = page.list();
             writeln!(
                 text,
-                "\n  {at}, {} on paper, up {}, admission {}, holds {line:?}, list {} {on:?}, \
+                "\n  {at}, {} on paper, up {}, admission {}, holds {held:?}, list {} {on:?}, \
                  round {:?}, kept {kept:?}, stating {}",
                 page.node,
                 live.contains(&at),
@@ -1414,12 +1413,11 @@ impl<J: Disk> History<J> {
             .iter()
             .map(|at| (self.rank[*at], self.paper[*at].admission))
             .collect();
-        let wanted = everybody.clone();
         self.until(
             "the list",
             &live,
             |all, at| all.asks_for_list(at, &live, false),
-            move |_, page| *page.list().1 == wanted,
+            move |_, page| *page.list().1 == everybody,
         )?;
         for record in 0..=NOTES {
             let motion = if record == NOTES {
@@ -1465,7 +1463,7 @@ impl<J: Disk> History<J> {
                 match self.mesh.node_mut(self.nodes[*at])?.carry(&decision) {
                     Ok(entries) => {
                         for entry in entries {
-                            self.keep_entry(entry)?;
+                            self.keep_entry(entry);
                         }
                     }
                     // Its chain forked when its disk was put back.
@@ -1499,7 +1497,7 @@ impl<J: Disk> History<J> {
             return Err(format!("a removal cuts {lost}, which a majority receipted").into());
         }
         let everyone = live.iter().map(|at| self.nodes[*at]).chain([joiner]);
-        for who in everyone.collect::<Vec<_>>() {
+        for who in everyone {
             let node = self.mesh.node(who)?;
             let list = node.newest_list_of(&self.owner)?.ok_or("the owner")?.0;
             if named(list) != truth.list().0 {
@@ -1518,7 +1516,7 @@ impl<J: Disk> History<J> {
                     return Err(format!("{who:?} shows {shown:?}, not {decided:?}").into());
                 }
             }
-            let rows = self.entries.iter().map(|entry| entry.header());
+            let rows = self.entries.iter().map(Entry::header);
             for row in rows.filter(|row| row.chain() == self.chain) {
                 let standing = self.mesh.node(who)?.standing_of(&row.id());
                 let verdict = standing.ok_or("the entry is kept")?.verdict;
@@ -1631,7 +1629,7 @@ fn every_answer_is_the_models_and_no_place_is_decided_two_ways() -> Outcome {
     }
     println!("{:#?}, mismatches {}", tally.0, failures.len());
     for failure in failures.iter().take(200) {
-        println!("{:.3000}", failure);
+        println!("{failure:.3000}");
     }
     assert!(failures.is_empty());
     Ok(())

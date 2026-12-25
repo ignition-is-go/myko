@@ -111,7 +111,7 @@ pub(super) fn unproved() -> Strict {
 /// A ballot's bytes change with each of its fields, so a vote holds only for
 /// the ballot it was cast on.
 #[test]
-fn a_ballot_covers_every_field() -> Outcome {
+fn a_ballot_covers_every_field() {
     let base = ballot();
     let changed = [
         (
@@ -176,7 +176,6 @@ fn a_ballot_covers_every_field() -> Outcome {
         ..cast
     };
     assert!(base.is_voted(&sealed, &key(1).public()));
-    Ok(())
 }
 
 /// A vote cast in one round proves nothing in another, so votes from two
@@ -799,6 +798,7 @@ fn an_acceptance_covers_every_field() -> Outcome {
 /// A change of the list has the acceptance of each voter that it adds, and of
 /// a majority of the new list, and the receipts of a majority of the old one.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn a_list_changes_when_the_new_voters_accept_and_the_old_ones_state() -> Outcome {
     let old = voters(&[1, 2, 3])?;
     let new = voters(&[2, 3, 4])?;
@@ -975,6 +975,7 @@ fn head_of(entries: &[Delivery], at: usize) -> Result<ChainHead, Box<dyn Error>>
 /// A removal keeps its word: it names every receipted entry that it cuts, or
 /// it cuts none.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn a_removal_of_a_key_says_which_receipts_it_cuts() -> Outcome {
     let nodes = voters(&[1, 2, 3])?;
     let root = thing("thing");

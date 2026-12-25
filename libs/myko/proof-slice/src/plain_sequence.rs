@@ -255,8 +255,8 @@ impl Voter {
             return Some(Says::No("it is a second one in the round"));
         }
         let is_stale = |change: &Change| {
-            let (version, last) = self.last(&change.record);
-            change.last != last || Some(change.version) != version.checked_add(1)
+            let (version, decided) = self.last(&change.record);
+            change.last != decided || Some(change.version) != version.checked_add(1)
         };
         if decision.changes.iter().any(is_stale) {
             return Some(Says::No("a change is not on top of the last one"));

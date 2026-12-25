@@ -753,7 +753,7 @@ fn a_change_of_the_list_has_a_part_for_each_root() -> Outcome {
         ReceiptStatement::sign(owner(), below, id(voter), parts, MARK, &key(voter))
     };
     let changes = |roots: &[Root]| -> Outcome<_> {
-        let stated = |of: &Root| {
+        let part = |of: &Root| {
             let heads = if *of == root() {
                 vec![head]
             } else {
@@ -761,7 +761,7 @@ fn a_change_of_the_list_has_a_part_for_each_root() -> Outcome {
             };
             StatedReceipts::new(Salt([6; 32]), *of, None, heads)
         };
-        let parts: Vec<_> = roots.iter().map(stated).collect();
+        let parts: Vec<_> = roots.iter().map(part).collect();
         let accept = |voter: &u8| -> Outcome<_> {
             let member = nodes.member(&id(*voter)).ok_or("a member")?;
             let by = &key(*voter);
@@ -798,7 +798,7 @@ fn a_change_of_the_list_has_a_part_for_each_root() -> Outcome {
     after.add(&sets(&after, "x")?);
     let removes = |line: &Line| -> Outcome<_> {
         let part = empty(&root());
-        let stated = [A, B].map(|voter| {
+        let both = [A, B].map(|voter| {
             let parts = std::slice::from_ref(&part);
             (states(line.newest(), voter, parts), part.clone())
         });
@@ -806,7 +806,7 @@ fn a_change_of_the_list_has_a_part_for_each_root() -> Outcome {
             gone,
             Cut::KeepsFinished,
             Vec::new(),
-            stated.to_vec(),
+            both.to_vec(),
             Vec::new(),
         );
         let removal = (root(), Act::Removal(Box::new(removal)));
@@ -827,7 +827,7 @@ fn a_change_goes_on_top_of_the_last_one() -> Outcome {
     let stale = sets(&line, "stale")?.leaves()[0].clone();
     let x = sets(&line, "x")?;
     line.add(&x);
-    let Act::Change(old) = stale.act.clone() else {
+    let Act::Change(old) = &stale.act else {
         return Err("a change".into());
     };
     let with = |change: RecordChange, last_in_root| -> Outcome<_> {
@@ -842,7 +842,7 @@ fn a_change_goes_on_top_of_the_last_one() -> Outcome {
     let next = RecordChange {
         last: x.id(),
         version: RecordVersion(2),
-        ..(*old).clone()
+        ..RecordChange::clone(old)
     };
     assert_eq!(with(next.clone(), x.id())?, Ok(()));
     assert_eq!(
@@ -851,10 +851,10 @@ fn a_change_goes_on_top_of_the_last_one() -> Outcome {
     );
     let record = record(&old.motion);
     for wrong in [
-        (*old).clone(),
+        RecordChange::clone(old),
         RecordChange {
             version: RecordVersion(2),
-            ..(*old).clone()
+            ..RecordChange::clone(old)
         },
         RecordChange {
             version: RecordVersion(3),
@@ -867,7 +867,9 @@ fn a_change_goes_on_top_of_the_last_one() -> Outcome {
     ] {
         assert_eq!(
             with(wrong, x.id())?,
-            Err(DecisionRefused::NotTheLastOfItsRecord(record.clone()))
+            Err(DecisionRefused::NotTheLastOfItsRecord(Box::new(
+                record.clone()
+            )))
         );
     }
     // Another record under the same root starts at its first version.
@@ -1064,12 +1066,12 @@ fn a_voter_knows_a_signature_that_its_journal_lost() -> Outcome {
     let by_b = finished(&voter.line, &x, &[B, C]);
     assert_eq!(b.forgotten_by(&by_b), Some(lost));
     let by_another = vote(&one, &sets(&voter.line, "y")?, B).signature;
-    let votes = by_b.proof.votes().iter();
+    let signed = by_b.proof.votes().iter();
     let forged = Finished {
         proof: Proof::new(
             founding(),
             by_b.proof.round,
-            votes
+            signed
                 .map(|vote| Vote {
                     signature: by_another,
                     ..*vote

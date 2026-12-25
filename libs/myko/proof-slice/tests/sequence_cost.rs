@@ -149,7 +149,7 @@ fn disks(name: &str, count: usize) -> Outcome<(PathBuf, Vec<RedbJournal>)> {
         .join(format!("sequence-cost-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&folder)?;
     let journals = (0..count)
-        .map(|at| RedbJournal::open(&folder.join(format!("{at}.redb")), Options::default()))
+        .map(|at| RedbJournal::open(folder.join(format!("{at}.redb")), Options::default()))
         .collect::<Result<_, _>>()?;
     Ok((folder, journals))
 }
