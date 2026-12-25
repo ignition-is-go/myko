@@ -134,6 +134,7 @@ impl Tally {
             Some(End::Refused) => "refused",
             Some(End::BrokenOff) => "broken off",
             Some(End::RoomTooSmall { .. }) => "room too small",
+            Some(End::IdleTooSmall { .. }) => "idle too small",
             Some(End::Fault(Fault::NothingBelieved)) => "nothing believed",
             Some(End::Fault(Fault::NoAnswer)) => "no answer",
         };
@@ -882,7 +883,7 @@ fn whatever_is_drawn_a_walk_costs_what_its_rule_says() -> Outcome {
     }
     assert!(failures.is_empty(), "{} histories fail", failures.len());
     if first == 0 && histories >= DEFAULT_HISTORIES {
-        assert_eq!(all.ends.len(), 7, "every end is reached: {:?}", all.ends);
+        assert_eq!(all.ends.len(), 8, "every end is reached: {:?}", all.ends);
         assert!(all.kept > 0 && all.left_out > 0);
     }
     Ok(())

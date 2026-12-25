@@ -138,7 +138,8 @@ impl Default for Limits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     /// It used up the replies that may bring nothing, as [`Limits::idle`] has
-    /// it, and there was room for all that it gave.
+    /// it. There was room for all that it gave, and it went through none of what
+    /// it was asked a little at a time.
     NothingBelieved,
     /// It answered with something that is no answer to what it was asked.
     NoAnswer,
@@ -169,6 +170,17 @@ pub enum End {
         /// not fit, so nobody knows how long that is. This way a few walks
         /// find the room that would do.
         needs: usize,
+    },
+    /// The replies that may bring nothing, as [`Limits::idle`] has it, were used
+    /// up in a source that went a little further each time. It does so when it
+    /// has little room for a reply, and a receipt names a long chain that this
+    /// node may not be given. No fault of the source shows. Longer replies help,
+    /// and so does another source.
+    IdleTooSmall {
+        /// The [`Limits::idle`] to walk with next, about twice what there was.
+        /// A receipt can name a number that is far ahead of all there is, so no
+        /// number is sure to do.
+        needs: u64,
     },
     /// The source does not answer as a node does. Another one is worth
     /// asking.
@@ -266,6 +278,8 @@ pub struct Walk {
     walked: Option<BTreeSet<Part>>,
     /// The replies so far that brought nothing.
     spent: u64,
+    /// Whether one of them got through a part of a run and of nothing else.
+    is_slow: bool,
     /// What the replies so far came to.
     tally: Tally,
     /// The bytes that this node still keeps of the source without believing
@@ -677,6 +691,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
         chains
     }
 
+    /// Whether this node holds `id` in its place in a chain under `root`. What
+    /// it holds of another root plays no part in a walk of this one.
+    fn is_here(&self, root: &Root, id: &EntryId) -> bool {
+        self.engine.is_linked(id) && self.engine.kept(id).is_some_and(|kept| kept.root == *root)
+    }
+
+    /// The same for the entry that `head` names, in the place that it says.
+    fn has_head(&self, root: &Root, head: &ChainHead) -> bool {
+        self.is_here(root, &head.entry)
+            && self
+                .engine
+                .kept(&head.entry)
+                .is_some_and(|kept| (kept.chain, kept.number) == (head.chain, head.number))
+    }
+
     /// Whether `chain` is one of these.
     fn tells(&self, root: &Root, chain: &ChainId) -> bool {
         self.engine.is_under(root, chain) || self.is_given(root, chain)
@@ -818,7 +847,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.engine
                 .reported(root)
                 .filter(|head| {
-                    !self.engine.is_linked(&head.entry) && !self.is_told_of(&spots, head)
+                    !self.is_here(root, &head.entry) && !self.is_told_of(root, &spots, head)
                 })
                 .map(|head| Gap::Behind(*head)),
         );

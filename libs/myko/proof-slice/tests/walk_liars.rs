@@ -143,7 +143,8 @@ fn a_far_number_is_not_walked_to_one_by_one() -> Outcome {
         };
         node.take_reply(&mut walk, &reply.encode())?;
     }
-    assert_eq!(walk.end(), Some(End::Fault(Fault::NothingBelieved)));
+    // One that has little room does the same, so no fault is named.
+    assert_eq!(walk.end(), Some(End::IdleTooSmall { needs: 21 }));
     Ok(())
 }
 
@@ -1188,5 +1189,92 @@ fn a_room_that_is_too_small_is_no_fault_of_the_source() -> Outcome {
     };
     assert_eq!(end, Some(End::Through));
     assert!(walks > 1, "the first room was enough");
+    Ok(())
+}
+
+/// A receipt names a chain of `count` entries that are nothing to `b`. An honest
+/// guest holds them.
+fn far_ahead(count: usize) -> Outcome<(World, Who, Who)> {
+    let (mut w, [a, b, honest], _) = lied_to(1)?;
+    let every = Part::Of(Scope::Root);
+    w.mesh.node_mut(honest)?.want(w.project, [every])?;
+    let one = Part::subject(&note(), &myko_entry::Subject::Entity("a".into()));
+    w.mesh.node_mut(b)?.want(w.project, [one])?;
+    let mut writer = Writer::new(&mut w, a, 9)?;
+    for _ in 0..count {
+        writer.write(&mut w, &[a], "z")?;
+    }
+    w.mesh.walk(a, honest, w.project)?;
+    let receipt = w.mesh.receipt(a, w.project)?;
+    w.mesh.relay(a, b, &receipt.header().chain(), None)?;
+    Ok((w, b, honest))
+}
+
+/// One walk from `honest` with replies of `room`.
+fn walk_slowly(
+    w: &mut World,
+    [b, honest]: [Who; 2],
+    limits: Limits,
+    room: usize,
+    cut: usize,
+) -> Outcome<(usize, Option<End>)> {
+    let source = w.mesh.node(honest)?.key();
+    let mut walk = w.mesh.node(b)?.walk_within(w.project, source, limits)?;
+    let mut replies = 0;
+    while replies < cut && w.mesh.step(&mut walk, honest, b, room, |_| ())?.is_some() {
+        replies += 1;
+    }
+    Ok((replies, walk.end()))
+}
+
+/// An honest source with little room for a reply looks at one entry of a long
+/// run with each. It is slow and not at fault, and the end names more replies
+/// to walk with next. That holds also when the walk is cut on the way.
+#[test]
+fn a_slow_source_is_not_at_fault() -> Outcome {
+    for cut in [usize::MAX, 1, 4] {
+        for count in [2, 30] {
+            let (mut w, b, honest) = far_ahead(count)?;
+            let mut limits = Limits {
+                idle: 0,
+                ..Limits::default()
+            };
+            let mut grown = 0;
+            for walks in 0.. {
+                assert!(walks < 500, "the walks do not come to an end");
+                match walk_slowly(&mut w, [b, honest], limits, 90, cut)?.1 {
+                    Some(End::IdleTooSmall { needs }) => {
+                        assert!(needs > limits.idle);
+                        limits.idle = needs;
+                        grown += 1;
+                    }
+                    None => w.mesh.restart(b)?,
+                    end => {
+                        assert_eq!(end, Some(End::Through));
+                        break;
+                    }
+                }
+            }
+            assert!(grown > 0, "{cut} {count}");
+        }
+    }
+    Ok(())
+}
+
+/// What the limits that a caller gets by default leave a slow source. Below
+/// about 200 bytes for a reply it gets through one entry with each.
+#[test]
+fn by_default_only_a_source_with_hardly_any_room_is_too_slow() -> Outcome {
+    let (mut w, b, honest) = far_ahead(1_100)?;
+    let disk = w.mesh.snapshot(b)?;
+    for (room, is_slow) in [(90, true), (200, true), (210, false), (16_384, false)] {
+        w.mesh.roll_back(b, disk.clone())?;
+        let limits = Limits::default();
+        let (replies, end) = walk_slowly(&mut w, [b, honest], limits, room, usize::MAX)?;
+        println!("room {room}: {replies} replies, {end:?}");
+        let is = matches!(end, Some(End::IdleTooSmall { needs: 2_049 }));
+        assert_eq!(is, is_slow, "{room}: {end:?}");
+        assert!(is_slow || end == Some(End::Through), "{room}: {end:?}");
+    }
     Ok(())
 }

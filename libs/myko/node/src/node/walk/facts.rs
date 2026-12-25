@@ -297,8 +297,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Whether `spots` say that the entries of the head's chain that this
     /// node does not hold, up to the head, are nothing to it.
-    pub(super) fn is_told_of(&self, spots: &[&Spots], head: &ChainHead) -> bool {
-        self.unheld(head).is_some_and(|from| {
+    pub(super) fn is_told_of(&self, root: &Root, spots: &[&Spots], head: &ChainHead) -> bool {
+        self.unheld(root, head).is_some_and(|from| {
             spots
                 .iter()
                 .any(|spots| spots.run_end(&head.chain, from) >= Some(head.number))
@@ -307,7 +307,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The first number of the head's chain that this node lacks, when it
     /// lacks all from there up to the head.
-    pub(super) fn unheld(&self, head: &ChainHead) -> Option<Sequence> {
+    ///
+    /// A receipt can name a chain of another root. It is unheld here from its
+    /// first entry on, whatever this node holds there.
+    pub(super) fn unheld(&self, root: &Root, head: &ChainHead) -> Option<Sequence> {
+        let opening = self.engine.opening(&head.chain);
+        if opening.is_some_and(|(_, of)| of != *root) {
+            return Some(Sequence::FIRST);
+        }
         if self.engine.fork_point(&head.chain).is_some() {
             return None;
         }
