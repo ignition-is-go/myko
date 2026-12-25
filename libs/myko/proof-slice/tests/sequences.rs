@@ -594,6 +594,14 @@ impl<J: Disk> History<J> {
                 Learned::Refused(ProposalRefused::Decision(DecisionRefused::Removal(_))) => {
                     self.tally.one("removals that lacked an entry");
                 }
+                // Its own wish, which waited while a higher level was decided.
+                Learned::Refused(ProposalRefused::Decision(DecisionRefused::LowersALevel))
+                    if step.outcomes.iter().any(|one| {
+                        matches!(one, Learned::Decided { .. } | Learned::Learned(_))
+                    }) =>
+                {
+                    self.tally.one("levels that others raised further");
+                }
                 Learned::Refused(why) => {
                     return Err(format!("{at} refuses what an honest node sent: {why}").into());
                 }
@@ -812,7 +820,7 @@ impl<J: Disk> History<J> {
     }
 
     /// The lists that may have to decide from here on: the newest that a node
-    /// holds, each that is voted for above it, and each that is wanted.
+    /// holds, each that is voted for above it or kept, and each that is wanted.
     fn lists_in_play(&self) -> Vec<List> {
         let newest = self.furthest();
         let mut lists = vec![newest.list().1.clone()];
@@ -823,6 +831,9 @@ impl<J: Disk> History<J> {
                 lists.extend(names.filter_map(|name| self.lists.get(name).cloned()));
             }
         }
+        // A vote may be on a disk and with nobody, when the commit failed.
+        let kept = self.paper.iter().filter_map(Voter::kept);
+        lists.extend(kept.filter_map(|cast| cast.decision.list.clone()));
         lists.extend(self.wishes.iter().filter_map(|wishes| wishes.list.clone()));
         lists
     }
@@ -1536,17 +1547,23 @@ impl<J: Disk> History<J> {
         Ok(())
     }
 
-    /// The rows of the writer that the first removal of its key left standing.
+    /// The rows of the writer that every removal of its key left standing. A
+    /// second one, by a node that held less, may cut more than the first.
     fn last_accepted(&self, truth: &Voter) -> Outcome<BTreeSet<EntryId>> {
+        let mut left: Option<BTreeSet<EntryId>> = None;
         for one in &truth.line {
             for leaf in self.decisions[&one.name].leaves() {
                 if let Act::Removal(removal) = &leaf.act {
                     let last = removal.last().iter();
-                    return Ok(last.flat_map(|head| self.up_to(head.entry)).collect());
+                    let by_this = last.flat_map(|head| self.up_to(head.entry)).collect();
+                    left = Some(left.map_or_else(
+                        || BTreeSet::clone(&by_this),
+                        |left| left.intersection(&by_this).copied().collect(),
+                    ));
                 }
             }
         }
-        Err("the key is removed".into())
+        Ok(left.ok_or("the key is removed")?)
     }
 
     fn newest_value(&self, truth: &Voter, entity: &str) -> Outcome<Vec<u8>> {

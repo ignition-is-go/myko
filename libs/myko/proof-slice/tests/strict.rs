@@ -1206,6 +1206,86 @@ fn a_try_with_nothing_to_finish_is_over() -> Outcome {
     Ok(())
 }
 
+/// A sole voter that waits to put a second voter on the list is asked for a
+/// change too. With the new list it begins a round of that list for the change,
+/// and it stays in that round.
+#[test]
+fn a_sole_voter_stays_in_the_round_that_it_begins_with_a_new_list() -> Outcome {
+    let mut counted = Counted::new(1)?;
+    let mut second = Counted::new(2)?.nodes.pop().ok_or("a second node")?;
+    let owner = counted.owner()?;
+    let first = &mut counted.nodes[0];
+    let (root, one, two) = (counted.root, first.id(), second.id());
+    for record in myko_proof_slice::Disk::everything(&first.journal().inner)? {
+        second.receive(&record.delivery().encode())?;
+    }
+    let members = [&*first, &second].map(|node| Member {
+        node: node.id(),
+        key: node.key(),
+        roles: EVERY_ROLE,
+        admission: node.admission(),
+    });
+    let mut step = first.change_list(owner, NodeList::new(members.into())?)?;
+    // It decides one thing at a time, and the list comes first.
+    let waits = first.decide(root, numbered(1)?, RecordVersion(1))?;
+    assert_eq!(waits.outcomes, []);
+    let list = loop {
+        let listed = step.outcomes.iter().find_map(|one| match one {
+            Learned::Decided { finished, .. } => finished.decision.list().map(|_| finished),
+            _ => None,
+        });
+        if let Some(finished) = listed {
+            break finished.decision.id();
+        }
+        let (_, message) = step.send.first().cloned().ok_or("it asks for nothing")?;
+        let answer = second.answer(one, message)?;
+        let (_, answer) = answer.send.into_iter().next().ok_or("no answer")?;
+        step = first.answer(two, answer)?;
+    };
+    let asks_of_the_new_list = |(_, message): &(NodeId, Message)| matches!(message, Message::Prepare { term, .. } if term.list == list);
+    assert!(step.send.iter().any(asks_of_the_new_list));
+    let prepare = Message::Prepare {
+        term: Term {
+            owner,
+            list,
+            round: Round {
+                number: 2,
+                proposer: two,
+            },
+        },
+        finished: list,
+    };
+    let answer = first.answer(two, prepare)?;
+    assert!(matches!(answer.send[..], [(_, Message::Promised { .. })]));
+    Ok(())
+}
+
+/// Messages overtake each other. A node that is told a decision before the
+/// ones below it asks for those.
+#[test]
+fn a_node_that_is_told_the_second_decision_first_asks_for_both() -> Outcome {
+    let mut counted = Counted::new(3)?;
+    counted.decide(1, numbered(1)?)?;
+    counted.decide(2, numbered(2)?)?;
+    let owner = counted.owner()?;
+    let newest = counted.nodes[0].newest_decision(owner)?.0;
+    let finished = counted.nodes[0]
+        .finished(owner, &newest)?
+        .ok_or("it is held")?;
+    let (one, last) = (counted.nodes[0].id(), counted.nodes[2].id());
+    let told = Message::Decisions {
+        owner,
+        above: vec![finished],
+    };
+    let step = counted.nodes[2].answer(one, told)?;
+    let (_, behind) = step.send.into_iter().next().ok_or("it asks")?;
+    let step = counted.nodes[0].answer(last, behind)?;
+    let (_, both) = step.send.into_iter().next().ok_or("it is told")?;
+    counted.nodes[2].answer(one, both)?;
+    assert_eq!(counted.nodes[2].newest_decision(owner)?.0, newest);
+    Ok(())
+}
+
 /// What a voter that lies as a proposer can cost. Each request moves one
 /// voter up by one number, for one signature and one commit. One that asks
 /// for more costs neither. An honest proposer then needs one request for

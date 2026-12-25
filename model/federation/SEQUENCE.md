@@ -455,13 +455,15 @@ exclude each other in one transaction (13).
 | `node/src/standing.rs` | what a reader accepts: receipts by their list, cuts of removed keys, decided changes (9, 14, 15) |
 | `proof-slice/src/plain_sequence.rs` | the voter of `sequence.py` once more, which `proof-slice/tests/sequences.rs` compares every answer with |
 
-A node does three things that the sentences leave open.
+A node does four things that the sentences leave open.
 
 - It tells the other voters of a decision that its proposal finished. They would learn of it with the next proposal.
 - A voter that is shown a list or a decision that it lacks asks for the decisions, and asks again only after it learned
   something. Otherwise two nodes that wait for each other's decisions could send without end (measured, by the kills in
   `proof-slice/tests/strict_kill.rs`).
-- A node that starts asks for the decisions above its own. A new voter learns this way that it is one.
+- A node that starts asks for the decisions above its own. A new voter learns this way that it is one. So does a node
+  that is told a decision before the ones below it (measured, by `proof-slice/tests/sequences.rs`).
+- A key may be removed a second time. An entry then stands only when every removal of its key leaves it.
 
 `ActsBy::Grant` names the list of another principal. A node that judges it needs the changes of the list of that
 principal, which it gets as a reader of one root does.

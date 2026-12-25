@@ -555,7 +555,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         // NOTE(ts): decisions prove themselves, so anybody may bring them.
         if let Message::Decisions { above, .. } = message {
-            return self.told(owner, above);
+            return self.told(owner, from, above);
         }
         if let Message::Stated { finished, said, .. } = message {
             return self.hears(owner, from, finished, said);
@@ -1073,7 +1073,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Takes finished decisions from another node, each above the one before.
-    fn told(&mut self, owner: PrincipalId, above: Vec<Finished>) -> Result<Step, WriteError> {
+    fn told(
+        &mut self,
+        owner: PrincipalId,
+        from: NodeId,
+        above: Vec<Finished>,
+    ) -> Result<Step, WriteError> {
         let mut notes = Vec::new();
         let mut learned = Vec::new();
         let mut step = Step::default();
@@ -1096,7 +1101,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     learned.push(finished);
                 }
                 Err(NotTaken::Held) => {}
-                Err(NotTaken::AboveUnknown | NotTaken::OtherLine | NotTaken::Unproved(_)) => break,
+                // NOTE(ts): it was told before it was told of the ones below.
+                Err(NotTaken::AboveUnknown) => {
+                    step.join(self.falls_behind(owner, from));
+                    break;
+                }
+                Err(NotTaken::OtherLine | NotTaken::Unproved(_)) => break,
             }
             if let Some(mark) = forgotten {
                 // NOTE(ts): what it took so far is stored with the new
@@ -1401,21 +1411,28 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let Some(seat) = self.seat(owner) else {
             return Err(WriteError::NotAVoter);
         };
+        let below = decision.below();
         match seat.decide_alone(decision) {
             Ok((finished, round)) => {
-                if let Some(own) = round {
+                // NOTE(ts): set before the decision is taken, since that may
+                // begin a round of the next list, which has to stay.
+                let before = round.and_then(|own| {
                     self.deciding.with_next.push(Note {
                         name: Keeps::Round.name(owner),
                         value: own.encode(),
                     });
-                }
-                let step = self.decided(owner, finished)?;
-                if let Some(own) = round
+                    let voter = self.deciding.voters.get_mut(&owner)?;
+                    Some(voter.round.replace(own))
+                });
+                let decided = self.decided(owner, finished);
+                if decided.is_err()
+                    && let Some(before) = before
                     && let Some(voter) = self.deciding.voters.get_mut(&owner)
+                    && voter.line.newest() == below
                 {
-                    voter.round = Some(own);
+                    voter.round = before;
                 }
-                Ok(step)
+                decided
             }
             Err(refused) => {
                 self.deciding.tries.remove(&owner);
@@ -1921,13 +1938,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if was_alone
             && has_its_list
             && entries.is_empty()
-            && let Some(verdict) = refused.filter(|verdict| *verdict != Verdict::Held)
+            && let Some(error) =
+                refused.filter(|error| *error != WriteError::NotAccepted(Verdict::Held))
         {
             // NOTE(ts): nobody else holds what a sole voter signed, so it
             // decided nothing yet. A fork of its own chain does not stop it.
             self.deciding.with_next.clear();
             self.deciding.tries.remove(&owner);
-            return Err(WriteError::NotAccepted(verdict));
+            return Err(error);
         }
         self.store(Vec::new())?;
         let mut is_mine = false;
@@ -1987,7 +2005,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     fn carry_leaves(
         &mut self,
         finished: &Finished,
-    ) -> Result<(Vec<Entry>, Option<Verdict>), WriteError> {
+    ) -> Result<(Vec<Entry>, Option<WriteError>), JournalError> {
         let owner = finished.decision.owner();
         let id = finished.decision.id();
         let mut entries = Vec::new();
@@ -1998,12 +2016,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
             match self.carry_leaf(owner, leaf, backing) {
                 Ok(entry) => entries.push(entry),
+                Err(WriteError::Journal(error)) => return Err(error),
                 // NOTE(ts): the voters decided, whether or not this node can
                 // say so in its own chain.
-                Err(WriteError::NotAccepted(verdict)) => {
-                    refused.get_or_insert(verdict);
+                Err(error) => {
+                    refused.get_or_insert(error);
                 }
-                Err(error) => return Err(error),
             }
         }
         Ok((entries, refused))
@@ -2096,7 +2114,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Vec::new());
         };
         match self.carry_leaves(&finished)? {
-            (entries, Some(verdict)) if entries.is_empty() => Err(WriteError::NotAccepted(verdict)),
+            (entries, Some(error)) if entries.is_empty() => Err(error),
             (entries, _) => Ok(entries),
         }
     }
