@@ -113,6 +113,7 @@ RULES = {
     "recovery-hides-vote": (18, "a recovery takes the highest kept vote in reach"),
     "recovery-hides-finished": (18, "a recovery follows the newest finished decision in reach"),
     "recovery-no-promise": (18, "a voter that was read for a recovery signs nothing more under the old list"),
+    "recovery-old-promise": (18, "that promise is for the list in force where the recovery goes, not for an older one"),
     "recovery-not-bind": (18, "the receipts that a recovery names bind the new voters and later cuts"),
     "recovery-counts-unnamed": (18, "of the receipts under the lists below a recovery, only the named ones count"),
     "recovery-loses": (19, "where a recovery and votes decided one place, the recovery stands"),
@@ -194,7 +195,8 @@ class Sequence:
 
     def __init__(self, nodes, base, V, K, then=None, extra=(), drop=(), ordinary=("x", "z"), accept=False, lost=(),
                  can=(), premise="reach", signers="", bad=None, reach=None, new=None, safety=True, ranks=(1,),
-                 later=None, learn=True, key_from=1, proposers=None, old="", wants=None, goal="top", restores="", start=None):
+                 later=None, learn=True, key_from=1, proposers=None, old="", wants=None, goal="top", restores="",
+                 start=None):
         self.nodes, self.N, self.V, self.K = nodes, len(nodes), V, K
         self.later, self.learn, self.key_from = later or K, learn, key_from
         self.ix = {c: i for i, c in enumerate(nodes)}
@@ -215,7 +217,8 @@ class Sequence:
         for i, c in enumerate(nodes):
             if i != self.bad:
                 sig.setdefault((tuple(c in n for n in names), i in self.lost, i in self.signers, i in self.old,
-                                c in restores, "ask" in extra and not i, tuple(c in p for p in proposers or ()), wants is not None and c in wants, bool(reach and c in reach)),
+                                c in restores, "ask" in extra and not i, tuple(c in p for p in proposers or ()),
+                                wants is not None and c in wants, bool(reach and c in reach)),
                                []).append(i)
         self.classes = [g for g in sig.values() if len(g) > 1]
         self._list, self._q, self._lid, self._cmp, self._seen = {}, {}, {}, {}, {}
@@ -343,9 +346,9 @@ class Sequence:
         p = v[P] if "vote-no-promise" in self.drop else max(v[P], w[1])
         return put(v, W=w, P=p, VOTES=v[VOTES] | {w})
 
-    @staticmethod
-    def own(v):
-        return join(e for _, e in v[RCPT])
+    def own(self, v):
+        """The receipts that the voter knows as its own. A disk that was put back forgot those from before (20)."""
+        return join(e for at, e in v[RCPT] if not v[ADM] or "*" in (self.list(at) and self._list[at][1]))
 
     # ---- what may be proposed --------------------------------------------------------------------
     def stated(self, s, line):
@@ -362,7 +365,7 @@ class Sequence:
         if self.wants is not None and i not in self.wants:      # it wants nothing itself (7)
             return [()] if any(at == line for at, _ in s[i][STMT]) and "no-empty" not in self.drop else []
         out = self.choices(s, line)
-        if "ask" in self.extra and "removal-waits" not in self.drop and any(a[0] == "ask" for v in s for a in v[SAID]):
+        if "ask" in self.extra and "removal-waits" not in self.drop and any(a[0] == "ask" for a in s[i][SAID]):
             out = [v for v in out if part(v, "K")]
         return out
 
@@ -562,7 +565,8 @@ class Sequence:
         return None
 
     def late(self, s, lines):
-        """A removal that A asked for with n decisions finished is one of the next two. One may be open already."""
+        """Only A proposes. A removal that it was asked for with n decisions finished is one of the next
+        two. One may be open already."""
         for a in s[0][SAID] if "ask" in self.extra else ():
             for line in lines:
                 if a[0] == "ask" and len(line) > a[1] + 1 and not any(part(v, "K") for v in line):
@@ -607,33 +611,29 @@ class Sequence:
             if (i, v, len(top)) in c:
                 continue
             c.add((i, v, len(top)))
-            line = v[LINE]
+            line, w = v[LINE], v[W]
             on = [k for k, _ in itertools.groupby(i in self.list(line[:k]) for k in range(len(line) + 1))]
-            if on[-1]:
+            if v[ADM]:
+                role = "restored voter that returned" if self.names(line).get(i) == 1 else "restored voter"
+            elif on[-1]:
                 role = "voter" if on == [True] else "added voter" if len(on) == 2 else "voter that left and came back"
             else:
                 role = "removed voter" if len(on) > 1 else "receipt signer" if i in self.signers else \
                     "node on no list yet"
+            listed, last = w and part(w[2], "L"), self.job(line)
+            for state, true in (
+                    ("open vote", w), ("open vote for a change of the list", listed),
+                    ("open vote for its own removal", listed and self.nodes[i] not in listed[1]),
+                    ("promised and has no open vote", 0 < v[P] < NEVER and not w),
+                    ("promised a recovery", v[P] == NEVER), ("behind", len(top) > len(line)),
+                    ("does not know of the newest list", len(top) > len(line) and self.lid(top) != self.lid(line)),
+                    ("stated its receipts for the open place", any(at == line for at, _ in v[STMT])),
+                    ("its statement of receipts is over", any(at != line for at, _ in v[STMT])),
+                    ("stated its silence", last[0] and ("quiet", last[1]) in v[SAID]),
+                    ("after a recovery", any(part(x, "R") for x in line))):
+                if true:
+                    c.add(f"{role}, {state}")
             c.add(role)
-            w = v[W]
-            if w:
-                c.add(f"{role}, open vote")
-                if part(w[2], "L"):
-                    c.add(f"{role}, open vote for a change of the list")
-                    if self.nodes[i] not in part(w[2], "L")[1]:
-                        c.add(f"{role}, votes for its own removal")
-            if v[P] and not w:
-                c.add(f"{role}, promised and has no open vote")
-            if len(top) > len(line):
-                c.add(f"{role}, behind by {len(top) - len(line)}")
-                if self.lid(top) != self.lid(line):
-                    c.add(f"{role}, does not know of the newest list")
-            if any(at == line for at, _ in v[STMT]):
-                c.add(f"{role}, stated its receipts for the open place")
-            if any(line[:len(at)] == at and at != line for at, _ in v[STMT]):
-                c.add(f"{role}, its statement lost to another decision or was used")
-            if any(part(x, "R") for x in line):
-                c.add(f"{role}, after a recovery")
             if any(part(x, "L") and len(x) > 1 for x in line):
                 c.add("a list and an ordinary change in one decision")
 
@@ -851,7 +851,8 @@ class Sequence:
             if self.beats(v[LINE], line):
                 line = v[LINE]
         voters = self.list(line)
-        waits = [j for j in self.reach if j in voters and s[j][P] != NEVER and self.admitted(j, s[j], line)]
+        waits = [j for j in self.reach if j in voters and self.admitted(j, s[j], line) and not (
+            s[j][P] == NEVER and ("recovery-old-promise" in D or self.lid(s[j][LINE]) == self.lid(line)))]
         if waits and "recovery-no-promise" not in D:
             for j in waits:
                 go(f"{self.nodes[j]} holds {show(line)} and promises the recovery to sign nothing more", mask(
@@ -886,7 +887,7 @@ class Sequence:
                 for more in itertools.combinations(far, n)]
 
     def lies(self, s, i, me, phase, go):
-        """What the dishonest voter may do beyond the rules, as in rounds.py."""
+        """What the dishonest voter may do beyond the rules, whose names are in `can`."""
         nm, line, at = self.nodes[i] + " (dishonest)", me[LINE], self.lid(me[LINE])
         for u in s:
             for w in u[PROPS]:
@@ -970,17 +971,23 @@ class Sequence:
         return any(S >> i & 1 and i != self.bad and len(v[LINE]) >= self.V and not v[GAP] for i, v in enumerate(s))
 
 
-# What the text allows a node to be, and the states it allows each to be in. The intended runs must reach all of them.
-VOTING = ("voter", "added voter", "voter that left and came back")
-ALLOWED = {"removed voter", "receipt signer", "node on no list yet", "a list and an ordinary change in one decision",
-           "voter, votes for its own removal", "removed voter, behind by 1", "receipt signer, behind by 1",
-           "node on no list yet, does not know of the newest list", "removed voter, does not know of the newest list",
-           "added voter, after a recovery", "voter, after a recovery"} | set(VOTING) | {
-    f"{role}, {state}" for role in VOTING for state in (
-        "open vote", "promised and has no open vote", "behind by 1")} | {
-    f"{role}, {state}" for role in VOTING[:2] for state in (
-        "open vote for a change of the list", "does not know of the newest list",
-        "stated its receipts for the open place", "its statement lost to another decision or was used")}
+# Every role with every state. The intended runs must reach a pair exactly when it is not in FORBIDDEN.
+VOTING = ("voter", "added voter", "voter that left and came back", "restored voter that returned")
+OTHERS = ("removed voter", "receipt signer", "node on no list yet")
+ROLES = VOTING + ("restored voter",) + OTHERS
+STATES = ("open vote", "open vote for a change of the list", "open vote for its own removal",
+          "promised and has no open vote", "promised a recovery", "behind", "does not know of the newest list",
+          "stated its receipts for the open place", "its statement of receipts is over", "stated its silence",
+          "after a recovery")
+FORBIDDEN = {}
+for role in OTHERS:         # a node drops its round and its vote when it takes a list that does not name it (5, 8)
+    for state in STATES[:5] + STATES[7:8]:
+        FORBIDDEN[role, state] = "it does not vote"
+for role in OTHERS[1:]:
+    for state in STATES[8:10]:
+        FORBIDDEN[role, state] = "it never voted"
+ALLOWED = {f"{r}, {s}" for r in ROLES for s in STATES if (r, s) not in FORBIDDEN} | set(ROLES) | {
+    "a list and an ordinary change in one decision"}
 
 
 # =============================================================================
@@ -1177,12 +1184,14 @@ scenario("A to B to C, 3 places, rounds 1-2", "removal", (
     then={"A": ("B",), "B": ("C",)}, **BARE)
 scenario("A to B to C, R signs receipts only, then votes", "removal", ("count-non-voter", "receipts-add"), V=3, K=1,
          nodes="ABR", base="A", signers="R", then={"A": ("AB",), "AB": ("ABR", "R")}, **BARE)
+scenario("A to B to A to B, 4 places, round 1", "removal", V=4, K=1, nodes="AB", base="A",
+         then={"A": ("B",), "B": ("A",)}, **BARE)
 scenario("AB to AC to A, 3 places, rounds 1-2", "removal", slow=True, V=3, K=2, nodes="ABC", base="AB",
          then={"AB": ("AC",), "AC": ("A",)}, **BARE)
 scenario("AB to AC to A, 3 places, round 1", "removal", V=3, K=1, nodes="ABC", base="AB",
          then={"AB": ("AC",), "AC": ("A",)}, **BARE)
-scenario("asked for, ABC, 3 places, round 1", "removal", ("removal-waits",), V=3, K=1, nodes="ABC", base="ABC",
-         ordinary=("x",), extra=("K", "ask"))
+scenario("asked for, ABC, 2 places, round 1", "removal", ("removal-waits",), V=2, K=1, nodes="ABC", base="ABC",
+         proposers=("A", "A"), start=promised, ordinary=("x",), extra=("K", "ask"))
 scenario("live, ABC, 1 place, 3 rounds", "removal", ("refuse-at-vote", "cut-stays-behind"), live=True, V=1, K=3,
          learn=False, **BARE, **ABC)
 scenario("live, AB to BC, 2 places, 2 rounds", "removal", live=True, V=2, K=2, **{**SMALL, **ONE_KEY})
@@ -1227,11 +1236,28 @@ scenario("receipts, ABC, B and C lost, new list AD", "recovery", ("recovery-not-
          V=2, K=1, nodes="ABCD", base="ABC", reach="AD", new="AD", **BARE)
 scenario("receipts, AB, B lost, new list A", "recovery", V=2, K=2, nodes="AB", base="AB", reach="A", new="A", **BARE)
 
+scenario("AB to B to AB, then a recovery, 4 places", "recovery", V=4, K=1, nodes="AB", base="AB", reach="AB", new="AB",
+         ordinary=("x",), then={"AB": ("B",), "B": ("AB",)})
+scenario("a claim, A to B to A, then a recovery, 4 places", "recovery", ("recovery-old-promise",), V=4, K=1, nodes="AB", base="A", reach="AB",
+         new="A", then={"A": ("B",), "B": ("A",)}, **JOB)
+scenario("R signs receipts only, a recovery", "recovery", V=2, K=1, nodes="AR", base="A", signers="R", reach="AR",
+         new="A", **BARE)
+
 BACK = dict(restores="B", accept="back")
 scenario("ABC, B put back, 1 place, rounds 1-2", "restore", ("restore-unnoticed", "restore-own-vote"), V=1, K=2,
          nodes="ABC", base="ABC", then={"ABC": ("ABC*",)}, **BACK)
 scenario("ABC, B put back, 2 places, rounds 1-2, then 1", "restore", V=2, K=2, later=1, nodes="ABC", base="ABC",
          then={"ABC": ("ABC*",)}, **BACK)
+
+
+scenario("receipts, ABC, B put back, 2 places, round 1", "restore", V=2, K=1, nodes="ABC", base="ABC",
+         then={"ABC": ("ABC*",)}, **BARE, **BACK)
+scenario("a claim, ABC, B put back, 2 places, round 1", "restore", V=2, K=1, nodes="ABC", base="ABC",
+         then={"ABC": ("ABC*",)}, **JOB, **BACK)
+scenario("AB, B put back, a recovery leaves it out", "restore", V=2, K=1, nodes="AB", base="AB", restores="B",
+         reach="AB", new="A")
+scenario("B returned, then leaves or is recovered", "restore", V=3, K=1, nodes="AB", base="AB", restores="B",
+         reach="A", new="AB*", then={"AB*": ("A",)}, ordinary=("x",))
 
 
 def older_change(m):
@@ -1322,9 +1348,11 @@ def main():
     for c in sorted(cover):
         print(f"  {c}")
     missing = sorted(ALLOWED - cover) if not only and not FILTER else []
-    if missing:
-        print(f"NOT REACHED: {missing}")
-    ok = ok and not left and not unused and not missing
+    for a in missing:
+        print(f"NOT REACHED: {a}")
+    for a in sorted(cover - ALLOWED):
+        print(f"NOT ALLOWED: {a}")
+    ok = ok and not left and not unused and not missing and cover <= ALLOWED
     print(f"\n{'PASS' if ok else 'FAIL'}   {time.time() - t0:.0f}s")
     sys.exit(0 if ok else 1)
 
