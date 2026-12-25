@@ -29,8 +29,9 @@ mod walk;
 
 pub use bytes::Malformed;
 pub use content::{
-    ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, FoundPrincipal, FoundThing,
-    FreshProof, Group, Height, Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
+    ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, Finish, FinishedTransactions,
+    FoundPrincipal, FoundThing, FreshProof, Group, Height, Millis, Opened, Operation, Origin,
+    Receipt, Salt, Sealed, Seen, WallTime,
 };
 pub use entry::{
     Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified, stored,

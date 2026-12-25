@@ -316,7 +316,7 @@ impl Facts {
                         .insert((number, id));
                 }
             }
-            Content::ChangeNodes(_) => {}
+            Content::ChangeNodes(_) | Content::FinishedTransactions(_) => {}
         }
         changed
     }

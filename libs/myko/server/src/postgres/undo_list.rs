@@ -63,7 +63,7 @@ impl Source {
                             .engine
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .complete(sequence, &tx, &actor, first);
+                            .complete(sequence, &Arc::<str>::from(tx).into(), &actor, first);
                         for actor in refill {
                             let _ = source.sender.send(Job::Hydrate(actor.to_string()));
                         }
@@ -146,7 +146,7 @@ fn change(row: &postgres::Row) -> UndoListChange {
     let request: Option<String> = row.get(7);
     UndoListChange {
         row_id: row.get(0),
-        transaction_id: Arc::from(tx.as_str()),
+        transaction: Arc::<str>::from(tx.as_str()).into(),
         key: HistoryEntityKey::new(row.get::<_, String>(2), row.get::<_, String>(3)),
         created_at: Arc::from(row.get::<_, String>(4)),
         attributed: actor.is_some() && request.as_deref() == Some(tx.as_str()),
@@ -225,7 +225,7 @@ fn hydrate(
     for row in &metadata {
         let change = change(row);
         changes
-            .entry(change.transaction_id.clone())
+            .entry(change.transaction.transaction_id.clone())
             .or_default()
             .push(change);
     }

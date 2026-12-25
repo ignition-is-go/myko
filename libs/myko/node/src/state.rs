@@ -56,6 +56,7 @@ use myko_journal::{Record, Shelf};
 use crate::{
     level::{At, Rewrite},
     standing::Standing,
+    verdict::Verdict,
 };
 
 /// What a node shows for one field.
@@ -977,6 +978,44 @@ impl State {
     }
 }
 
+/// What each field of one subject shows on a node that holds `records` and no
+/// other change of it, at `level`.
+///
+/// A change of another subject among them plays no part. `published` is every
+/// major that the founding of `root` and its level decisions name for the
+/// type's package.
+///
+/// It is the rule a node shows its own state by, so a caller that leaves
+/// some changes out sees what a node without them would show.
+#[must_use]
+pub fn shown_by<'a>(
+    root: Root,
+    ty: &TypeName,
+    subject: &Subject,
+    records: impl IntoIterator<Item = &'a Record>,
+    level: u32,
+    published: &BTreeSet<u32>,
+) -> Vec<(Box<str>, Shown)> {
+    let mut state = State::default();
+    for record in records {
+        let standing = Standing {
+            in_chain: true,
+            verdict: match record.shelf {
+                Shelf::Accepted => Verdict::Accepted,
+                Shelf::Held => Verdict::Held,
+                Shelf::Quarantined => continue,
+            },
+            provisional: false,
+            lacks: None,
+        };
+        state.index(root, record, &standing);
+    }
+    state
+        .fields(root, ty, subject, At { level, published })
+        .map(|(field, shown)| (field.into(), shown))
+        .collect()
+}
+
 /// The fields `entry` wrote, when it changed the subject `key` names. A name
 /// reaches no further than its own subject.
 fn wrote<'a>(
@@ -1061,6 +1100,7 @@ mod tests {
             made_for: owner,
             by: ActsBy::Designation(ListVersion::FIRST),
             group,
+            origin: None,
             ty: TypeName::new("state-check", "Note", major),
             subject: Subject::Entity(subject.into()),
             edit,

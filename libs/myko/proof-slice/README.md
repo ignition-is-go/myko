@@ -100,7 +100,7 @@ The first field of the acting evidence says what a change was written under. Eve
 | `Statement` | tag 2, the statement's entry id | A node that an acts-for, a lending or a grant to that node lets write. |
 | `Grant` | tag 3, the grant's entry id, the version of the holder's node list | A node of a principal that holds a grant, for that principal. |
 
-This is change kind `myko/change/2`. A build reads no `myko/change/1`. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all three.
+This is change kind `myko/change/5`. A build reads none of the kinds before it. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all three.
 
 ### Statements
 
@@ -357,7 +357,7 @@ notes()              every note, ordered by name
 
 A `Record` is a `Durable` and a `Shelf`. The shelves are accepted, quarantined and held. The journal stores and indexes. The node judges. Reads go by id and by place, so nothing loads the whole history.
 
-A `Note` is a name and a value that the node may replace or remove. It holds what a voter must remember, and where a walk goes on, which are no entries. `commit_noted` is the only way to write one. So one rule is kept in one place: a note is on disk together with or after every entry that was handed over before it. A store that gathers entries for one flush writes them out with the next note. The redb journal keeps notes in a table of their own. That is layout 5, and a file of any other layout is refused by name. Layouts 3 and 4 were tables of notes that were built apart.
+A `Note` is a name and a value that the node may replace or remove. It holds what a voter must remember, and where a walk goes on, which are no entries. `commit_noted` is the only way to write one. So one rule is kept in one place: a note is on disk together with or after every entry that was handed over before it. A store that gathers entries for one flush writes them out with the next note. The redb journal keeps notes in a table of their own. That is layout 6, and a file of any other layout is refused by name. Layouts 3 to 5 were given to forms that were built apart, and the changes in some of them did not name their transaction.
 
 ### Node
 

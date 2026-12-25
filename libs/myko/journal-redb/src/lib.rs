@@ -60,10 +60,11 @@ pub const FORMAT: &str = "myko-journal-redb";
 /// The table layout this build reads and writes.
 ///
 /// Layout 1 kept each chain's key in its own table, and layout 2 had no
-/// notes. Layouts 3 and 4 had them in forms that were built apart, and a node
-/// that opened one could miss what a voter or a walk kept there. None of them
-/// is read.
-pub const LAYOUT: u32 = 5;
+/// notes. Layouts 3 and 4 were given to forms that were built apart, and a
+/// node that opened one could miss what a voter or a walk kept there. Layout 5
+/// was given to notes that nothing removes, and to changes that do not name
+/// their transaction. None of them is read.
+pub const LAYOUT: u32 = 6;
 
 /// The environment variable that sets the bytes of page cache of a journal
 /// opened without [`Options::cache_size`].

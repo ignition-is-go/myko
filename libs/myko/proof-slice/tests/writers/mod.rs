@@ -54,6 +54,7 @@ impl Writer {
             made_for: w.owner,
             by: ActsBy::Statement(self.grant),
             group: Group([0; 16]),
+            origin: None,
             ty: note(),
             subject: Subject::Entity(id.into()),
             edit: Edit::Fields(

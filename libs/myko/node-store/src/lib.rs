@@ -83,6 +83,28 @@
 //! is unhealthy too while writes are stored and one still waited that long,
 //! because then they arrive faster than they are stored.
 //!
+//! # Undo, history and replay
+//!
+//! The entry of a write says which transaction it belongs to, and which
+//! command made it for which user. The node signs that. The user did not, so
+//! it is the node's word and not proof. When a transaction is at its end an
+//! entry says so, and only then can it be undone.
+//!
+//! An undo is a transaction of its own. Its entries set what was before, name
+//! what they replace, and say which transaction they undo. Nothing is taken
+//! out of the chain. A transaction is undone once. A later change of somebody
+//! else's to a row of it is a conflict.
+//!
+//! `history.redb` in the folder is an index over the chain, made from the
+//! journal alone. The values stay in the journal and are read when asked for.
+//! It holds only what is on the disk, and is made again when it is missing or
+//! damaged.
+//!
+//! What a package's rewrite to a new major wrote is no user's change. What a
+//! transaction before it changed is brought to the new major by the
+//! [`Readers`] of the program that runs. A program without the reader does not
+//! offer the transaction, and refuses to undo it.
+//!
 //! # Closing
 //!
 //! [`NodeStore::close`] goes on for as long as writes reach the disk. When
@@ -108,11 +130,14 @@
 //!
 //! # What is not here yet
 //!
-//! - History, undo and replay read nothing from the journal.
 //! - No saga cursor is kept.
 //! - Nothing is sent to another node, and no grant is written or checked.
 //! - Every row sits under one owner, founded at the first start.
-//! - A write's provenance and transaction have no place in an entry.
+//! - Undo, history and replay refuse on a journal that holds the chain of
+//!   another node. [`reversal`] has the rules for several chains, and no
+//!   server uses them yet.
+//! - An undo is several entries, which can be in two commits. A crash between
+//!   them leaves part of an undo, which is then a transaction not at its end.
 //! - Every type is written to the chain. A type meant to be transient is
 //!   not told apart.
 
@@ -120,7 +145,9 @@
 
 mod folder;
 mod grouped;
+mod history;
 mod levels;
+pub mod reversal;
 mod rows;
 mod store;
 

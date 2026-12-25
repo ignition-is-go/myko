@@ -33,6 +33,8 @@
 //! sites to fix first: the timers want a `spawn_after` shim and the clocks
 //! want `web_time::Instant`.
 
+mod allowed_origins;
+pub use allowed_origins::{AllowedOrigins, OriginRefusal};
 mod auth_start;
 pub use auth_start::MykoServerAuth;
 pub mod client_registry;
@@ -77,8 +79,8 @@ pub use partition::{
     PartitionServices, QueryPlacement, RouteInput, SubscriptionWatch,
 };
 pub use persister::{
-    BlackholePersister, CheckedPersistError, NullPersister, PersistError, PersistHealth, Persister,
-    PersisterRouter, RevisionGuard,
+    BlackholePersister, CheckedPersistError, GroupedWrite, NullPersister, PersistError,
+    PersistHealth, Persister, PersisterRouter, RevisionGuard,
 };
 pub use protocol::{message_to_cbor, message_to_json};
 pub use relationship_manager::RelationshipManager;

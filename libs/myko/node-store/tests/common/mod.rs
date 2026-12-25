@@ -17,8 +17,9 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, CONTROL, Content, Delivery, Edit, FieldEdit, FieldEdits, Keypair, Motion, Opened,
-    Payload, Root, Seen, Sequence, Subject, TypeName, WallTime,
+    Authority, CONTROL, Content, Delivery, Edit, FieldEdit, FieldEdits, FoundPrincipal, Keypair,
+    Member, Millis, Motion, NodeList, Opened, Payload, RecordVersion, Roles, Root, Seen, Sequence,
+    Signs, Subject, TypeName, WallTime,
 };
 use myko_journal::Journal;
 use myko_journal_redb::{Options, RedbJournal};
@@ -288,6 +289,41 @@ pub fn write_key(folder: &Path) {
     }
 }
 
+/// A folder as a build that defines the package at `major` leaves it after
+/// its first start.
+pub fn founded_at(name: &str, major: u32) -> PathBuf {
+    let folder = folder(name);
+    write_key(&folder);
+    // The build starts with this build's founding, and with its own level.
+    let key = Keypair::from_seed(&[5; 32]);
+    let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let build = Build::opaque().reading(env!("CARGO_PKG_NAME"), major);
+    let env = fixed_env();
+    let mut node = Node::open(Identity::first(key), journal, build, env).unwrap();
+    let (owner, _) = node
+        .found_principal(FoundPrincipal {
+            nodes: NodeList::new(vec![Member {
+                node: node.id(),
+                key: node.key(),
+                roles: Roles {
+                    signs: Signs::Votes,
+                    hosts_proof_page: false,
+                },
+            }])
+            .unwrap(),
+            recovery: Vec::new(),
+            undo_window: Millis(0),
+        })
+        .unwrap();
+    raise(
+        &mut node,
+        Root::Principal(owner),
+        env!("CARGO_PKG_NAME"),
+        major,
+    );
+    folder
+}
+
 /// Checks that the node in a closed store's folder accepts every entry the
 /// journal holds and that none is held, refused or past a fork, by the node's
 /// own answer and by the standing function applied to the journal.
@@ -332,6 +368,55 @@ pub fn raise<J: Journal>(node: &mut Node<J, Keypair>, root: Root, package: &str,
         matches!(step.outcome, Some(Outcome::Decided { entry: Some(_), .. })),
         "{step:?}"
     );
+}
+
+/// Has the node of a closed store, which is the only voter, decide `fields` of
+/// one row as `version` of it.
+pub fn decide_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)], version: u64) {
+    let build = Build::opaque().reading(&ty.package, ty.major);
+    let (mut node, root) = node_of(folder, build);
+    let edits = fields
+        .iter()
+        .map(|(field, value)| FieldEdit {
+            field: (*field).into(),
+            value: Some(Payload::new(value.as_bytes().to_vec())),
+            seen: Seen::new(Vec::new()),
+        })
+        .collect();
+    let motion = Motion {
+        ty: ty.clone(),
+        subject: Subject::Entity(id.into()),
+        edit: Edit::Fields(FieldEdits::new(edits).unwrap()),
+        ready: Vec::new(),
+    };
+    let step = node.decide(root, motion, RecordVersion(version)).unwrap();
+    assert!(
+        matches!(step.outcome, Some(Outcome::Decided { entry: Some(_), .. })),
+        "{step:?}"
+    );
+}
+
+/// How many entries of the chain of a closed store carry a decision of a row.
+pub fn decisions(folder: &Path) -> usize {
+    let (node, _) = node_of(folder, Build::opaque());
+    let chain = *node.journal().chains().unwrap().first().unwrap();
+    let mut found = 0;
+    let mut number = Some(Sequence::FIRST);
+    while let Some(at) = number {
+        let records = node.journal().at(&chain, at).unwrap();
+        let Some(record) = records.first() else {
+            return found;
+        };
+        if let Delivery::Full(entry) = record.delivery()
+            && let Ok(Opened::Content(Content::Change(change))) = entry.open()
+            && &*change.ty.package != CONTROL
+            && change.authority.decision().is_some()
+        {
+            found += 1;
+        }
+        number = at.next();
+    }
+    found
 }
 
 /// Writes one row into the chain of a closed store's node, as another build
@@ -421,6 +506,8 @@ pub mod held {
         pub reads: u64,
         /// Records the disk took in.
         committed: usize,
+        /// Records of the largest commit.
+        largest: usize,
         records: MemoryJournal,
     }
 
@@ -481,6 +568,16 @@ pub mod held {
 
         pub fn committed(&self) -> usize {
             self.lock().committed
+        }
+
+        /// Records of the largest commit.
+        pub fn largest(&self) -> usize {
+            self.lock().largest
+        }
+
+        /// [`Self::largest`] counts from here on.
+        pub fn forget_largest(&self) {
+            self.lock().largest = 0;
         }
 
         /// Commits that failed.
@@ -570,6 +667,7 @@ pub mod held {
             let count = batch.len();
             disk.records.commit_noted(batch, notes)?;
             disk.committed += count;
+            disk.largest = disk.largest.max(count);
             let fails = std::mem::take(&mut disk.lands_and_fails);
             if fails {
                 disk.latched = true;
@@ -624,6 +722,7 @@ pub mod held {
         path: &std::path::Path,
         options: StoreOptions,
     ) -> Arc<NodeStore> {
+        control.lock().latched = false;
         let journal = HeldJournal {
             control: Arc::clone(control),
         };

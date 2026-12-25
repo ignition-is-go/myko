@@ -25,6 +25,6 @@ pub use node::{
     walk::{Answer, End, Fault, Gap, Limits, Taken, Walk},
 };
 pub use standing::{Standing, reference::standing};
-pub use state::{Alternate, Shown};
+pub use state::{Alternate, Shown, shown_by};
 pub use strict::ProposalRefused;
 pub use verdict::{Awaiting, Comparison, Fork, HeadReading, Lapse, Missing, Refusal, Verdict};
