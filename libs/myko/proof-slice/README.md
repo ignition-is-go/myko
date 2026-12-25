@@ -328,7 +328,9 @@ What is left open:
 - A provider's old key, once stolen, begins sessions with tokens dated before the end of the keys' statement. The last of them ends the longest session after that date. A proof with such a token is refused by its age. Withdrawing the statement ends what rests on it.
 - A principal that is not the owner states nothing under the owner's root through a session, not even by a login of its own root. A person who lends hardware does so from a node.
 - A node that lacks the founding of a session's person cannot tell which headers are by the person's nodes, so it names none of those. It names a removal that it reads.
-- A settled answer opens again when a session is stated whose key signed a header that is held. That header may be a removal by the person. The entry goes on being shown.
+- A settled answer opens again when a session begins to hold whose key signed a header that is held. It is stated then, or the last entry it waited for arrives. That header may be a removal by the person. The entry goes on being shown.
+- An end that waits only for a voter to accept its proof does not open the answer. When the voter accepts it, a settled write that no voter confirmed is cut.
+- An end whose proof names an entry that nobody has keeps the writes of its session open for good. Only whoever may end the session can make one.
 - A stranger can write a removal that seems to wait for a founding or a session. Each signer that keeps it names it once, for 85 bytes in its chain.
 - Whoever may end a session says where it ended. So a stolen session key can take back what the session wrote and no voter of the owner had confirmed, by an end that names an early entry. It cannot add anything.
 - A provider that never says when it asked for the person gives no fresh proofs.
@@ -1506,7 +1508,7 @@ Histories 0 to 59,999 ended with no disagreement (measured), in 35,413,610 deliv
 
 The rows with an S and the counts beside them were measured before this branch took in rounds, undo and removals that are named.
 
-These 33 rules were broken alone against the code after that, and each made a rule test in `tests/sessions.rs` fail (measured). Eight passed at first, and a test was added for each.
+These 34 rules were broken alone against the code after that, and each made a rule test in `tests/sessions.rs` fail (measured). Eight passed at first, and a test was added for each. The last row was found by a random history and not by a test.
 
 | Broken | A test that fails |
 | --- | --- |
@@ -1543,8 +1545,12 @@ These 33 rules were broken alone against the code after that, and each made a ru
 | Whoever named an end knows of it | `a_receipt_counts_until_its_signer_names_the_end` |
 | A fork in another chain of the key stops a receipt | `a_stop_names_the_fork_in_another_chain_of_a_sessions_key` |
 | The engine opens an answer when an end arrives | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` |
+| A write is open while an end waits for what its proof names | `a_write_is_open_while_an_end_waits_for_the_keys_its_proof_names` |
 
-10,500 random histories of sessions ran on the merged code, 1,050 of them on redb, where 3,000 commits failed on purpose (measured). In each a voter signs real receipts, 60,100 in all, and they are compared with `plain.rs`. Three histories disagreed. Each was a fault of a check and none of a node, and each passes since: two were reasons that `finality.rs` did not know, and in one `plain.rs` took the last of two heads that a signer named at one number, where the first counts.
+19,800 random histories of sessions (seeds 30000 to 49799) ran on the merged code, 1,980 of them on redb, where 5,696 commits failed on purpose (measured). In each a voter signs real receipts, 113,342 in all, and they are compared with `plain.rs`. Two histories disagreed. In both the node was right and `finality.rs` did not know a reason for an answer to open again. It knows them now, and both seeds pass.
+
+Earlier runs of the merged code found one fault of the rules, which the engine and `plain.rs` shared: a write was settled while an end of its session waited for the provider's keys that its proof names. That is the last row above. They also found one fault of `plain.rs`, which took the last of two heads that a signer named at one number, where the first counts.
+
 ## The cases
 
 The last column is what each body asserts of its roadmap text.

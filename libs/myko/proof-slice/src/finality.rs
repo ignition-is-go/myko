@@ -334,6 +334,21 @@ fn doubt(
     {
         return Some("still shown, beside a header of a session that holds now");
     }
+    // Without the founding of a session's person nobody could tell that this
+    // header is by a node of theirs.
+    if let (Some(lacked), Some(Content::FoundPrincipal(founding))) =
+        (&stands.lacks, content(arrival))
+        && set
+            .get(lacked)
+            .is_some_and(|lacked| matches!(lacked.delivery(), Delivery::Withheld(_)))
+        && founding
+            .nodes
+            .members()
+            .iter()
+            .any(|member| signs(set, &member.key, lacked))
+    {
+        return Some("still shown, beside a header by a person who is known now");
+    }
     let is_garbage = matches!(arrival.delivery(), Delivery::Full(entry) if entry.open().is_err());
     match (arrival.delivery(), content(arrival)) {
         (Delivery::Withheld(_), _) => Some("still shown, beside a header"),
