@@ -1057,3 +1057,54 @@ fn a_version_off_the_line_does_not_hide_the_true_one() -> Outcome {
     }
     Ok(())
 }
+
+/// One decision takes a voter off and removes a key. The owner's root then has
+/// an entry for each, and whichever comes first, a reader follows the list.
+#[test]
+fn a_removal_shown_first_does_not_hide_the_new_list() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let (owner, project) = (w.owner, w.project);
+    let key = w.mesh.node(c)?.key();
+    let left = [w.mesh.member(a, EVERY_ROLE)?, w.mesh.member(b, EVERY_ROLE)?];
+    let removal = [(project, key, Removing::Here(Vec::new()))];
+    let step =
+        w.mesh
+            .node_mut(a)?
+            .change_list_removing(owner, NodeList::new(left.to_vec())?, removal)?;
+    let (learned, ..) = talk(&mut w, a, step, &[a, b, c])?;
+    let entries: Vec<Entry> = learned
+        .into_iter()
+        .filter_map(|one| match one {
+            Learned::Decided { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let made = w.mesh.list_known(a, owner)?;
+    assert_ne!(made, DecisionId::founding(&owner));
+    let reader = newcomer(&mut w, "reader")?;
+    let shows = |entry: &Entry, what: fn(&Act) -> bool| {
+        matches!(entry.open(), Ok(Opened::Content(Content::Decided(decided)))
+            if decided.leaf.root == Root::Principal(owner) && what(&decided.leaf.act))
+    };
+    let removal = entries
+        .iter()
+        .find(|entry| shows(entry, |act| matches!(act, Act::Removal(_))));
+    let list = entries
+        .iter()
+        .find(|entry| shows(entry, |act| matches!(act, Act::List(_))));
+    // Two others carry them, each in its own chain.
+    let shown = [
+        (b, removal.ok_or("the removal")?),
+        (c, list.ok_or("the list")?),
+    ];
+    for (by, entry) in shown {
+        let Opened::Content(content) = entry.open()? else {
+            return Err("it is read".into());
+        };
+        let copy = w.mesh.forge_content(by, Root::Principal(owner), &content)?;
+        w.mesh.deliver(reader, &copy)?;
+    }
+    assert_eq!(w.mesh.list_known(reader, owner)?, made);
+    w.mesh.audited(reader)
+}

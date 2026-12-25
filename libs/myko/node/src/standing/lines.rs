@@ -246,7 +246,9 @@ impl Lines {
             below: shows.below,
             roots: BTreeMap::new(),
         });
-        if made.roots.insert(root, shows.last_in_root).is_some() {
+        // NOTE(ts): one decision may change the list and more under the same
+        // root. Another entry of it may have come first.
+        if made.roots.insert(root, shows.last_in_root).is_some() && !shows.changes_the_list {
             return BTreeSet::new();
         }
         self.under
