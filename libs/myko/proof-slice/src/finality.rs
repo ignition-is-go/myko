@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    ActsBy, ChainId, Content, Delivery, Durable, EntryId, Opened, Place, Removed, Root, Statement,
-    WallTime,
+    ActsBy, ChainId, Content, Delivery, Durable, EntryId, Opened, Place, PublicKey, Removed, Root,
+    Statement, WallTime,
 };
 use myko_node::{Lapse, Refusal, Standing, Verdict, standing};
 
@@ -259,12 +259,35 @@ fn signed_a_receipt(set: &Set<'_>, chain: &ChainId) -> bool {
     })
 }
 
+/// Whether `key` signed the entry `id`, under any root that the set knows.
+fn signs(set: &Set<'_>, key: &PublicKey, id: &EntryId) -> bool {
+    let Some(entry) = set.get(id) else {
+        return false;
+    };
+    set.values()
+        .filter_map(|one| one.header().founds())
+        .any(|root| entry.header().chain() == ChainId::of(key, &root))
+}
+
 /// Why a settled entry that is still shown may be less sure after an arrival.
-fn doubt(arrival: &Durable) -> Option<&'static str> {
+fn doubt(set: &Set<'_>, arrival: &Durable, stands: &Standing) -> Option<&'static str> {
+    // What the answer lacks is an entry that this arrival is a header of, for
+    // whoever keeps the header alone of a token that says too much.
+    if stands.lacks == Some(arrival.header().id()) {
+        return Some("still shown, beside a header");
+    }
     let is_garbage = matches!(arrival.delivery(), Delivery::Full(entry) if entry.open().is_err());
     match (arrival.delivery(), content(arrival)) {
         (Delivery::Withheld(_), _) => Some("still shown, beside a header"),
         (_, None) if !is_garbage => Some("still shown, beside content this build does not read"),
+        // A header lay here, and now its signer has a session. So it may speak
+        // for the person of that session.
+        (_, Some(Content::Statement(statement)))
+            if matches!(&*statement, Statement::Session(session)
+                if stands.lacks.is_some_and(|lacked| signs(set, &session.terms.key, &lacked))) =>
+        {
+            Some("still shown, beside a header of a session that is stated now")
+        }
         (_, Some(Content::Statement(statement))) if matches!(*statement, Statement::Removal(_)) => {
             Some("still shown, beside a removal that lacks an entry")
         }
@@ -383,7 +406,7 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
             } else if settled.remove(&entry) {
                 let shown = stands.verdict == Verdict::Accepted;
                 let why = shown
-                    .then(|| doubt(arrival))
+                    .then(|| doubt(&set, arrival, &stands))
                     .flatten()
                     .or_else(|| reason(&set, arrival, forks, &entry, &stands));
                 if let Some(why) = why {

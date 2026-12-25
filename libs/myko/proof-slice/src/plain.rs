@@ -424,8 +424,13 @@ impl<'p> Set<'p> {
             let before = || {
                 self.receipts(root)
                     .filter(|(signed, _)| signed.chain == own && !self.past_a_fork(signed))
-                    .filter_map(|(_, receipt)| Self::head_of(receipt, chain).copied())
-                    .max_by_key(|head| head.number)
+                    .filter_map(|(signed, receipt)| {
+                        Some((signed.number, Self::head_of(receipt, chain).copied()?))
+                    })
+                    // Of two heads at one number the first that it signed
+                    // counts, as it does for a majority.
+                    .max_by_key(|(signed, head)| (head.number, std::cmp::Reverse(*signed)))
+                    .map(|(_, head)| head)
             };
             let key = self.all.values().find(|one| one.chain == chain);
             if key.is_some_and(|one| self.is_forked_session(one.key)) {

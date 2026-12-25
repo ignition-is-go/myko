@@ -328,6 +328,7 @@ What is left open:
 - A provider's old key, once stolen, begins sessions with tokens dated before the end of the keys' statement. The last of them ends the longest session after that date. A proof with such a token is refused by its age. Withdrawing the statement ends what rests on it.
 - A principal that is not the owner states nothing under the owner's root through a session, not even by a login of its own root. A person who lends hardware does so from a node.
 - A node that lacks the founding of a session's person cannot tell which headers are by the person's nodes, so it names none of those. It names a removal that it reads.
+- A settled answer opens again when a session is stated whose key signed a header that is held. That header may be a removal by the person. The entry goes on being shown.
 - A stranger can write a removal that seems to wait for a founding or a session. Each signer that keeps it names it once, for 85 bytes in its chain.
 - Whoever may end a session says where it ended. So a stolen session key can take back what the session wrote and no voter of the owner had confirmed, by an end that names an early entry. It cannot add anything.
 - A provider that never says when it asked for the person gives no fresh proofs.
@@ -1504,6 +1505,46 @@ Rows S524 to S565 came when a removal was made final for sessions too, only a vo
 Histories 0 to 59,999 ended with no disagreement (measured), in 35,413,610 deliveries, 353,955 restarts and 720,000 messages. 6,000 of them were on redb, where 17,443 commits failed. An earlier run of the same range had three disagreements. The one it printed was between the engine and the slow reference: of several hidden entries that could each change an answer, they named different ones. The verdicts agreed. The reference now asks a person's session keys in the same order, and `of_several_hidden_entries_every_node_names_the_same` holds it.
 
 The rows with an S and the counts beside them were measured before this branch took in rounds, undo and removals that are named.
+
+These 33 rules were broken alone against the code after that, and each made a rule test in `tests/sessions.rs` fail (measured). Eight passed at first, and a test was added for each.
+
+| Broken | A test that fails |
+| --- | --- |
+| A session that another key signs for | `a_session_is_used_by_its_own_key_alone` |
+| The issuer of the keys against the page | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` |
+| The account of the login | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` |
+| The longest session of the page | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` |
+| The proof page is not on the edge, at any receiver | `no_proof_is_made_where_sessions_begin_unless_the_owner_has_one_node` |
+| The person of a proof is the person of the session | `a_proof_is_the_word_of_the_sessions_own_person` |
+| An acceptance under the root of its entry | `a_voter_accepts_under_the_root_of_the_entry` |
+| A voter counts a withdrawal that waits | `a_voter_counts_a_withdrawal_that_still_waits` |
+| A voter accepts no proof from a node with a page for sessions | `no_proof_is_made_where_sessions_begin_unless_the_owner_has_one_node` |
+| The age of a proof | `a_voter_accepts_a_proof_only_while_it_is_fresh_by_its_own_clock` |
+| Who may end a session | `the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else` |
+| A receipt names a second statement under withdrawn keys | `a_receipt_names_an_end_in_any_state` |
+| Such a statement is part of the cut | `an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew` |
+| A receipt names ends that wait and headers | `a_receipt_names_an_end_in_any_state` |
+| A receipt names an end whose proof nobody accepted | `a_receipt_names_an_end_in_any_state` |
+| A write of an ended session is open beside a header of a voter | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` |
+| After a fork of the key an unconfirmed write lapses | `a_fork_of_the_key_ends_the_session_under_every_root` |
+| After a fork of the key a confirmed write stays | `a_fork_of_the_key_ends_the_session_under_every_root` |
+| A voter counts a withdrawal that waits for a voter | `two_withdrawals_that_wait_do_not_stop_each_other` |
+| A forked key holds no session now | `a_session_whose_key_signed_two_things_in_one_place_holds_no_more` |
+| No session past its time, at a request | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` |
+| A receipt goes past an entry that waits for a voter | `a_proof_that_nobody_accepts_keeps_no_later_write_from_being_confirmed` |
+| A cut made by a second statement is not the owner's | `a_session_stated_again_cuts_no_confirmed_work_whatever_the_withdrawal_names` |
+| Only a voter of the owner cuts confirmed work | `only_a_voter_of_the_owner_ends_what_a_voter_confirmed` |
+| Nobody speaks for a principal that is not the owner | `an_owner_does_not_speak_for_another_principal` |
+| The rights list | `a_session_is_never_worth_more_than_its_list_or_than_the_person` |
+| A change is made for the person of its session | `a_change_in_a_session_names_the_browser_and_its_person` |
+| A person that is not the owner names a grant | `a_session_is_never_worth_more_than_its_list_or_than_the_person` |
+| No acceptance through a session | `a_statement_waits_for_the_word_of_one_voter_in_any_order` |
+| A token with a claim too many is held as a header | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` |
+| Whoever named an end knows of it | `a_receipt_counts_until_its_signer_names_the_end` |
+| A fork in another chain of the key stops a receipt | `a_stop_names_the_fork_in_another_chain_of_a_sessions_key` |
+| The engine opens an answer when an end arrives | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` |
+
+10,500 random histories of sessions ran on the merged code, 1,050 of them on redb, where 3,000 commits failed on purpose (measured). In each a voter signs real receipts, 60,100 in all, and they are compared with `plain.rs`. Three histories disagreed. Each was a fault of a check and none of a node, and each passes since: two were reasons that `finality.rs` did not know, and in one `plain.rs` took the last of two heads that a signer named at one number, where the first counts.
 ## The cases
 
 The last column is what each body asserts of its roadmap text.
