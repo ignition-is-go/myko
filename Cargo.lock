@@ -5212,6 +5212,7 @@ dependencies = [
  "myko-journal",
  "myko-journal-redb",
  "myko-node",
+ "myko-permissions",
  "myko-server",
  "redb",
  "serde",

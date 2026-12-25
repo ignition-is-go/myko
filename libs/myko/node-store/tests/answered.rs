@@ -10,20 +10,19 @@
 mod common;
 
 use std::{
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::TcpListener,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use common::{
+    caller::Caller,
     held::{Control, LIMIT, Release, close, note, open, open_again, spawn, titled},
     note::{DeleteStoreNotes, StoreNote, StoreNoteId},
     put::{Glance, PutNote, PutTwo},
 };
 use myko::{
-    client::{ConnectionStatus, MykoClient},
-    command::{CommandContext, CommandHandlerRegistration, CommandId},
-    hyphae::Gettable as _,
+    command::{CommandContext, CommandHandlerRegistration},
     request::RequestContext,
     server::{NotStored, Operation},
     wire::MEvent,
@@ -360,47 +359,6 @@ fn a_command_run_by_its_name_returns_once_it_is_stored() {
     assert!(error.message.contains("may still be stored"), "{error:?}");
     drop((release, server));
     close(store, &path);
-}
-
-struct Caller(MykoClient);
-
-impl Caller {
-    fn connect(address: SocketAddr) -> Self {
-        let deadline = Instant::now() + LIMIT;
-        while TcpStream::connect(address).is_err() {
-            assert!(Instant::now() < deadline, "the server did not listen");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let client = MykoClient::new_with_auto_reconnect(false);
-        client.set_address(Some(format!("ws://{address}/myko")));
-        while !matches!(
-            client.connection_status_sync(),
-            ConnectionStatus::Connected(_)
-        ) {
-            assert!(Instant::now() < deadline, "a client did not connect");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Self(client)
-    }
-
-    fn call<C>(&self, command: &C) -> impl Fn(Duration) -> Option<Result<(), String>> + use<C>
-    where
-        C: serde::Serialize + Clone + CommandId,
-    {
-        let answer = self.0.send_command::<_, serde_json::Value>(command);
-        move |limit| {
-            let deadline = Instant::now() + limit;
-            loop {
-                if let Some(answer) = answer.get() {
-                    return Some(answer.map(drop));
-                }
-                if Instant::now() > deadline {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-    }
 }
 
 #[test]
