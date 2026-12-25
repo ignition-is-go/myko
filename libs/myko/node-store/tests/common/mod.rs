@@ -577,6 +577,8 @@ pub mod held {
     #[derive(Default)]
     pub struct Disk {
         pub hold: bool,
+        /// How long each commit takes.
+        pub delay: Duration,
         /// Held commits that may pass anyway, one each.
         pub passes: u32,
         /// Times a commit began to wait on the hold.
@@ -747,6 +749,8 @@ pub mod held {
             batch: Vec<Record>,
             notes: Vec<NoteEdit>,
         ) -> Result<(), JournalError> {
+            let delay = self.control.lock().delay;
+            std::thread::sleep(delay);
             let mut disk = self.control.lock();
             if disk.hold && disk.passes == 0 {
                 disk.holds += 1;
@@ -769,10 +773,16 @@ pub mod held {
                 return Err(JournalError("the disk refused the commit".to_owned()));
             }
             let count = batch.len();
+            // One that failed and was stored all the same comes again.
+            let is_new = |record: &&Record| {
+                let held = disk.records.entry(&record.header().id());
+                held.is_ok_and(|held| held.is_none())
+            };
+            let new = batch.iter().filter(is_new).count();
             disk.records.commit_noted(batch, notes)?;
             disk.committed += count;
-            let committed = disk.committed;
-            disk.ends.push(committed);
+            let end = disk.ends.last().map_or(0, |end| *end) + new;
+            disk.ends.push(end);
             disk.largest = disk.largest.max(count);
             let fails = std::mem::take(&mut disk.lands_and_fails);
             if fails {

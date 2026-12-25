@@ -22,7 +22,7 @@ pub use myko::*;
 use myko::{
     prelude::{AnyItem, Eventable, ToValue as _},
     server::{
-        End, HandlerRegistry, MutationValidatorRegistration, MykoServerContext, MykoServerRuntime,
+        HandlerRegistry, MutationValidatorRegistration, MykoServerContext, MykoServerRuntime,
         NotStored, Operation, OperationId, PartitionKey, PartitionSchema, PersistError,
         ProposedState, RelationshipManager, StoresOperations, WhenStored,
         persister::{Persister, PersisterRouter},
@@ -246,11 +246,13 @@ static BY_OPERATION: Mutex<Vec<(Option<OperationId>, MEvent)>> = Mutex::new(Vec:
 struct AtOnce;
 
 impl StoresOperations for AtOnce {
-    fn ended(&self, _id: OperationId, _end: End, then: WhenStored) {
+    fn ended(&self, _id: OperationId, then: WhenStored) {
         then(Ok(()));
     }
 
-    fn stands(&self, _id: OperationId, _end: End) {}
+    fn ended_without_a_write(&self, _id: OperationId, then: WhenStored) {
+        then(Ok(()));
+    }
 
     fn is_settled(&self) -> bool {
         true

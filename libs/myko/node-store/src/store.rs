@@ -3291,12 +3291,14 @@ mod tests {
         clippy::string_slice
     )]
 
+    use std::sync::atomic::Ordering;
+
     use myko_entry::Signer as _;
     use myko_journal_redb::{Options, RedbJournal};
 
     use super::{
-        End, EventRecord, Lost, NodeStore, NotStored, Operation, Persister as _, Readers, Request,
-        Step, StoreOptions, Work, Write,
+        Batch, EventRecord, Lost, NodeStore, NotStored, Operation, Persister as _, Readers, Request,
+        Step, StoreOptions, Write,
     };
     use crate::{folder::DataFolder, grouped::Grouped};
 
@@ -3314,15 +3316,18 @@ mod tests {
             event,
             provenance: None,
         };
-        let write = Box::new(Write {
+        let writes = vec![Write {
             record,
             preview: None,
-        });
+        }];
         let mut state = persister.gate.enter(None).unwrap();
-        persister
-            .hand_over(&state, Request::Work(operation, Work::Write(write)))
-            .unwrap();
+        let batch = Batch {
+            writes,
+            part_of: None,
+        };
+        state.queue.push(Request::Write(operation, batch));
         persister.gate.accepted(&mut state);
+        persister.gate.queued(&mut state, true);
     }
 
     fn write_with_an_id(store: &NodeStore, id: &str) {
@@ -3331,55 +3336,42 @@ mod tests {
         store.persister.persist(event).unwrap();
     }
 
+    /// Others can have seen the write, so nothing after it is stored, nobody
+    /// is told "done", and the store says why.
     #[test]
-    fn an_operation_with_a_write_that_is_refused_stores_nothing_and_says_so() {
-        let path = std::env::temp_dir().join(format!("myko-refused-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
+    fn a_write_that_is_refused_after_it_has_its_place_stops_the_store() {
+        let path = crate::test_folder("refused").unwrap();
         let store = NodeStore::open(&path).unwrap();
-        let founding = store.status().entries;
-        let refused = |answer| matches!(answer, Err(NotStored::Refused(_)));
-
-        let ((), stored) = Operation::run(|| {
-            write_with_an_id(&store, "a");
-            write_without_an_id(&store);
-        });
-        let answer = stored.wait();
-        assert!(refused(answer.clone()), "{answer:?}");
-        store.flush().unwrap_err();
-        assert_eq!(store.status().entries, founding);
-
-        // A part of it stood before, so nobody can say that nothing is stored,
-        // whichever part is refused.
-        for first in [true, false] {
-            let ((), stored) = Operation::run(|| {
-                let write = |bad| {
-                    if bad {
-                        write_without_an_id(&store);
-                    } else {
-                        write_with_an_id(&store, &format!("b{first}"));
-                    }
-                };
-                write(first);
-                let so_far = End {
-                    wrote: true,
-                    rests_on: std::sync::Arc::default(),
-                };
-                let id = Operation::current().unwrap().id();
-                store.persister.operations.stands(id, so_far);
-                write(!first);
-            });
-            let answer = stored.wait();
-            assert!(matches!(answer, Err(NotStored::Unknown(_))), "{answer:?}");
-        }
-        drop(store.flush());
-        assert_eq!(store.status().entries, founding + 2);
-
-        // The store goes on.
-        let ((), stored) = Operation::run(|| write_with_an_id(&store, "c"));
+        let ((), stored) = Operation::run(|| write_with_an_id(&store, "a"));
         stored.wait().unwrap();
-        assert_eq!(store.status().entries, founding + 3);
-        assert!(!store.persister.operations.is_crowded());
-        store.close().unwrap();
+        let before = store.status().entries;
+
+        write_without_an_id(&store);
+        let ((), stored) = Operation::run(|| write_with_an_id(&store, "b"));
+        let answer = stored.wait();
+        assert!(matches!(answer, Err(NotStored::Unknown(_))), "{answer:?}");
+        // Neither does one that wrote nothing, and nothing more is taken in.
+        let operations = store.persister.operations().unwrap();
+        let ((), read) = Operation::run(|| Operation::current().unwrap().rest_on(&operations));
+        let answer = read.wait();
+        assert!(matches!(answer, Err(NotStored::Before(_))), "{answer:?}");
+        let why = store.flush().unwrap_err();
+        assert!(why.contains("no text id"), "{why}");
+        let event = myko::wire::MEvent::set_from_value(
+            "Server",
+            serde_json::json!({ "id": "c", "version": "1" }),
+            "test",
+        );
+        assert!(store.persister.persist(event).is_err());
+        let status = store.status();
+        assert_eq!(status.entries, before);
+        assert!(status.failure.unwrap().contains("no text id"));
+        assert!(store.persister.health().trouble().is_some() || {
+            let health = store.persister.health();
+            health.consecutive_errors.load(Ordering::Relaxed) > 0
+        });
+        let why = store.close().unwrap_err();
+        assert!(why.contains("no text id"), "{why}");
         drop(store);
         std::fs::remove_dir_all(&path).unwrap();
     }

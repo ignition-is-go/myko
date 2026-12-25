@@ -1,18 +1,19 @@
 //! Random commands that read and write a few rows at the same time, call each
-//! other, end in the middle, run for longer than others, say that a part of
-//! them stands, and undo what others did.
+//! other, end in the middle, run for longer than others, and undo what others
+//! did, on a disk that is slow, hangs, fails and comes back.
 //!
-//! A plain model says what may be on the disk together. It knows nothing of the
-//! store: only what each command wrote and saw, in the order it happened.
+//! A plain model says what may be on the disk. It knows nothing of the store:
+//! only what each command wrote and saw, in the order it happened.
 //!
-//! 1. The writes of a command, or of a part that its author let stand, are in
-//!    one commit.
-//! 2. What a command saw is in the same commit or an earlier one. So is the
-//!    earlier write of a row that it wrote again, and its own earlier part.
-//! 3. When a command is answered, all it wrote and saw is on the disk.
+//! 1. The disk holds a beginning of the order in which the writes were made.
+//! 2. When a command is answered, all it wrote and saw is on the disk.
+//! 3. A command of which the disk holds a part is listed as interrupted by a
+//!    start on that disk, and no other one is. All that an undo wrote is in one
+//!    commit.
+//! 4. Everybody has an answer or an error within twice the flush time.
 //!
-//! The first test looks at each commit, so it covers a kill at any of them. In
-//! the second one the process is killed.
+//! The first test looks at each commit, so it covers a kill at any of them, and
+//! starts a server on some. In the second one the process is killed.
 //!
 //! `MYKO_NODE_STORE_ANY_HISTORIES` and `MYKO_NODE_STORE_ANY_KILLS` set how many.
 #![cfg(unix)]
@@ -107,6 +108,8 @@ mod called {
     }
 }
 
+static CLOCK: AtomicU64 = AtomicU64::new(0);
+
 type Work = Box<dyn FnOnce(&CommandContext) + Send>;
 static SCRIPTS: AtomicU64 = AtomicU64::new(0);
 static CALLED: Mutex<BTreeMap<u64, Work>> = Mutex::new(BTreeMap::new());
@@ -116,15 +119,18 @@ type Row = (&'static str, String);
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
     /// The write with the number `n`. `by` is `None` for one of no command.
+    /// Those of one step have the same number `step`. `at` is the time on a
+    /// clock of all histories, just before it was made.
     Write {
         n: u64,
         by: Option<String>,
-        part: u64,
+        step: u64,
+        at: u64,
         row: Row,
         removes: bool,
     },
     /// The command saw the write `n`.
-    Saw { by: String, part: u64, n: u64 },
+    Saw { by: String, n: u64 },
     /// It undid something, and this many writes of it are to be there.
     Undid { by: String, writes: usize },
     /// Its answer was "done", when the disk had made so many commits.
@@ -139,14 +145,15 @@ impl Event {
             Self::Write {
                 n,
                 by,
-                part,
+                step,
+                at,
                 row,
                 removes,
             } => {
                 let by = by.as_deref().unwrap_or("-");
-                format!("w {n} {by} {part} {} {} {removes}", row.0, row.1)
+                format!("w {n} {by} {step} {at} {} {} {removes}", row.0, row.1)
             }
-            Self::Saw { by, part, n } => format!("s {by} {part} {n}"),
+            Self::Saw { by, n } => format!("s {by} {n}"),
             Self::Undid { by, writes } => format!("u {by} {writes}"),
             Self::Answered { by, .. } => format!("a {by}"),
         }
@@ -155,16 +162,16 @@ impl Event {
     fn parse(line: &str) -> Option<Self> {
         let words: Vec<&str> = line.split(' ').collect();
         Some(match words[..] {
-            ["w", n, by, part, ty, id, removes] => Self::Write {
+            ["w", n, by, step, at, ty, id, removes] => Self::Write {
                 n: n.parse().ok()?,
                 by: (by != "-").then(|| by.to_owned()),
-                part: part.parse().ok()?,
+                step: step.parse().ok()?,
+                at: at.parse().ok()?,
                 row: (TYPES.into_iter().find(|name| *name == ty)?, id.to_owned()),
                 removes: removes.parse().ok()?,
             },
-            ["s", by, part, n] => Self::Saw {
+            ["s", by, n] => Self::Saw {
                 by: by.to_owned(),
-                part: part.parse().ok()?,
                 n: n.parse().ok()?,
             },
             ["u", by, writes] => Self::Undid {
@@ -190,6 +197,7 @@ struct Trace {
     last: HashMap<Row, (u64, bool)>,
     /// The next number of a write.
     next: u64,
+    step: u64,
     /// A process that is to be killed says at once what it does.
     says: bool,
 }
@@ -211,7 +219,8 @@ impl Trace {
         self.push(Event::Write {
             n,
             by: by.map(|by| by.tx.clone()),
-            part: by.map_or(0, |by| by.part.load(Ordering::SeqCst)),
+            step: self.step,
+            at: CLOCK.fetch_add(1, Ordering::SeqCst),
             row,
             removes,
         });
@@ -227,7 +236,6 @@ impl Trace {
         };
         self.push(Event::Saw {
             by: by.tx.clone(),
-            part: by.part.load(Ordering::SeqCst),
             n,
         });
     }
@@ -238,7 +246,6 @@ type World = Arc<Mutex<Trace>>;
 /// One command and all that it calls.
 struct Actor {
     tx: String,
-    part: AtomicU64,
 }
 
 /// What the commands of one history share.
@@ -250,6 +257,8 @@ struct Scene {
     draws: Arc<Draws>,
     /// The disk, unless it is one of another process.
     control: Option<Arc<Control>>,
+    /// Commands that got an error.
+    failed: Arc<AtomicU64>,
 }
 
 impl Clone for Scene {
@@ -260,6 +269,7 @@ impl Clone for Scene {
             name: self.name.clone(),
             draws: Arc::clone(&self.draws),
             control: self.control.clone(),
+            failed: Arc::clone(&self.failed),
         }
     }
 }
@@ -291,6 +301,7 @@ impl Scene {
 
     fn step(&self, ctx: &CommandContext, by: &Arc<Actor>, may_call: bool) {
         let mut trace = self.world.lock().unwrap();
+        trace.step += 1;
         let row = self.row();
         let id: Arc<str> = row.1.as_str().into();
         match self.draws.below(20) {
@@ -346,17 +357,16 @@ impl Scene {
                     for _ in 0..steps {
                         scene.step(ctx, &actor, false);
                     }
-                    // It is no whole, and this must not make it one.
-                    ctx.what_i_wrote_stands();
                 });
                 CALLED.lock().unwrap().insert(script, work);
                 ctx.execute_command(called::Called { script }).unwrap();
             }
-            10 if may_call => {
-                ctx.what_i_wrote_stands();
-                by.part.fetch_add(1, Ordering::SeqCst);
+            10 if self.draws.below(20) == 0 => {
+                // It runs for longer than a flush looks for a gap.
+                drop(trace);
+                std::thread::sleep(Duration::from_millis(30 + self.draws.below(60)));
             }
-            11 | 12 => {
+            10..=12 => {
                 drop(trace);
                 std::thread::sleep(Duration::from_micros(self.draws.below(1500)));
             }
@@ -431,7 +441,6 @@ impl Scene {
     fn command(&self, number: u64) -> Result<(), NotStored> {
         let by = Arc::new(Actor {
             tx: format!("{}.{number}", self.name),
-            part: AtomicU64::new(0),
         });
         let user = ["ann", "ben"][usize::try_from(self.draws.below(2)).unwrap()];
         let ctx = command(&self.server, user, &by.tx);
@@ -442,7 +451,10 @@ impl Scene {
             }
         });
         drop(ctx);
-        unstored.wait()?;
+        let ended = Instant::now();
+        let stored = unstored.wait();
+        assert!(ended.elapsed() < FLUSH * 2, "{}: {:?}", by.tx, ended.elapsed());
+        stored?;
         self.answered(&by.tx);
         Ok(())
     }
@@ -480,6 +492,7 @@ impl Scene {
     /// A value that no command and no user made, such as that of a device.
     fn live(&self) {
         let mut trace = self.world.lock().unwrap();
+        trace.step += 1;
         let id = format!("{}.{}", self.name, self.draws.below(3));
         let n = trace.write(None, ("Whole", id.clone()), false);
         let row = Whole {
@@ -501,9 +514,12 @@ impl Scene {
                     if scene.draws.below(6) == 0 {
                         scene.undo(number);
                     } else {
-                        scene.command(number).unwrap();
+                        // The disk can be late.
+                        let answer = scene.command(number);
+                        assert!(scene.control.is_some() || answer.is_ok(), "{answer:?}");
+                        scene.failed.fetch_add(u64::from(answer.is_err()), Ordering::SeqCst);
                     }
-                    if scene.draws.below(5) == 0 {
+                    for _ in 0..scene.draws.below(3) {
                         scene.live();
                     }
                 });
@@ -524,7 +540,7 @@ fn number(row: &dyn AnyItem) -> u64 {
 }
 
 /// A change on the disk.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Found {
     /// The commit it is in, from 1.
     commit: usize,
@@ -534,9 +550,18 @@ struct Found {
     n: Option<u64>,
 }
 
+/// What the disk says of commands in parts.
+#[derive(Debug, Default)]
+struct Parts {
+    /// The command, and the commits that hold its first statement and its end.
+    listed: HashMap<String, (usize, Option<usize>)>,
+}
+
 /// All changes in the journal, of which `ends` says where each commit ends.
-fn found(journal: &impl Journal, ends: &[usize]) -> Vec<Found> {
+fn found(journal: &impl Journal, ends: &[usize]) -> (Vec<Found>, Parts) {
     let mut found = Vec::new();
+    let mut parts = Parts::default();
+    let mut names = HashMap::new();
     for chain in journal.chains().unwrap() {
         let mut at = Some(Sequence::FIRST);
         while let Some(number) = at {
@@ -546,6 +571,21 @@ fn found(journal: &impl Journal, ends: &[usize]) -> Vec<Found> {
             };
             let place = usize::try_from(number.get()).unwrap();
             let commit = ends.partition_point(|end| *end < place) + 1;
+            if let Delivery::Full(entry) = record.delivery()
+                && let Opened::Content(Content::Commands(commands)) = entry.open().unwrap()
+            {
+                for began in commands.began() {
+                    let tx = began.transaction.to_string();
+                    assert!(!began.entries.is_empty(), "{began:?}");
+                    names.insert(began.command, tx.clone());
+                    let first = parts.listed.insert(tx, (commit, None));
+                    assert!(first.is_none(), "{began:?} began twice");
+                }
+                for ended in commands.ended() {
+                    let end = &mut parts.listed.get_mut(&names[ended]).unwrap().1;
+                    assert!(end.replace(commit).is_none(), "it ended twice");
+                }
+            }
             if let Delivery::Full(entry) = record.delivery()
                 && let Opened::Content(Content::Change(change)) = entry.open().unwrap()
                 && &*change.ty.package != CONTROL
@@ -578,13 +618,16 @@ fn found(journal: &impl Journal, ends: &[usize]) -> Vec<Found> {
             at = number.next();
         }
     }
-    found
+    (found, parts)
 }
 
 /// Checks what is on the disk by the rules at the top. A failure comes with all
 /// that happened.
-fn check(events: &[Event], disk: &[Found], what: &str) {
-    let checked = std::panic::catch_unwind(|| check_all(events, disk, what));
+fn check(events: &[Event], disk: &[Found], parts: &Parts, what: &str) {
+    let checked = std::panic::catch_unwind(|| {
+        check_order(&[(events, commits_of(events, disk))], what);
+        check_all(events, disk, parts, what);
+    });
     if let Err(failure) = checked {
         for event in events {
             println!("{what}: {}", event.line());
@@ -592,24 +635,21 @@ fn check(events: &[Event], disk: &[Found], what: &str) {
         for found in disk {
             println!("{what}: {found:?}");
         }
+        for (tx, listed) in &parts.listed {
+            println!("{what}: {tx} is in parts: {listed:?}");
+        }
         std::panic::resume_unwind(failure);
     }
 }
 
-/// The writes of a part, each with its number and the commit it is in.
-type Writes = Vec<(u64, Option<usize>)>;
-
-#[allow(clippy::too_many_lines)]
-fn check_all(events: &[Event], disk: &[Found], what: &str) {
-    // The commit of each write. A removal has no number on the disk, so those
-    // of a command are taken in their order.
+/// The first commit that has each write, or a later value of its row when no
+/// command made it. While the disk is late only the last of those is kept.
+fn commits_of(events: &[Event], disk: &[Found]) -> HashMap<u64, usize> {
+    // A removal has no number on the disk, so those of a command are taken in
+    // their order.
     let mut commits: HashMap<u64, usize> = HashMap::new();
     let mut removals: HashMap<(Option<&str>, &str, &str), Vec<usize>> = HashMap::new();
-    let mut undone: HashMap<&str, Vec<usize>> = HashMap::new();
     for found in disk {
-        if let Some(tx) = &found.tx {
-            undone.entry(tx).or_default().push(found.commit);
-        }
         if let Some(n) = found.n {
             // An undo writes a number again.
             commits.entry(n).or_insert(found.commit);
@@ -622,105 +662,107 @@ fn check_all(events: &[Event], disk: &[Found], what: &str) {
         removal.reverse();
     }
     // An undo does not hold the lock of the trace. It can take a row away just
-    // before a command does, which then writes nothing and rests on the undo.
-    let undoes = |tx: &str| {
-        let is = |event: &Event| matches!(event, Event::Undid { by, .. } if by == tx);
-        events.iter().any(is)
-    };
+    // before a command does, which then writes nothing.
     let taken = |row: &Row| {
         let removes = |found: &&Found| {
             let same = found.row.0 == row.0 && found.row.1 == row.1;
-            same && found.n.is_none() && found.tx.as_deref().is_some_and(undoes)
+            same && found.n.is_none() && found.tx.as_deref().is_some_and(|tx| undoes(events, tx))
         };
         disk.iter().find(removes).map(|found| found.commit)
     };
-    let mut parts: HashMap<(&str, u64), Writes> = HashMap::new();
-    let mut rows: HashMap<&Row, Vec<(u64, Option<&str>)>> = HashMap::new();
     for event in events {
         if let Event::Write {
             n,
             by,
-            part,
             row,
-            removes,
+            removes: true,
+            ..
         } = event
         {
-            if *removes {
-                let key = (by.as_deref(), row.0, row.1.as_str());
-                if let Some(commit) = removals.get_mut(&key).and_then(Vec::pop) {
-                    commits.insert(*n, commit);
-                } else if let Some(commit) = taken(row) {
-                    commits.insert(*n, commit);
-                    rows.entry(row).or_default().push((*n, by.as_deref()));
-                    continue;
-                }
-            }
-            if let Some(by) = by {
-                let commit = commits.get(n).copied();
-                parts.entry((by, *part)).or_default().push((*n, commit));
-            }
-            rows.entry(row).or_default().push((*n, by.as_deref()));
+            let key = (by.as_deref(), row.0, row.1.as_str());
+            let own = removals.get_mut(&key).and_then(Vec::pop);
+            commits.extend(own.or_else(|| taken(row)).map(|commit| (*n, commit)));
         }
     }
-    let whole = |by: &str, part: u64| parts.get(&(by, part)).map(|writes| writes[0].1);
-    // 1. A part is in one commit or nowhere, and not before the one before it.
-    for ((by, part), writes) in &parts {
-        let commit = writes[0].1;
-        assert!(
-            writes.iter().all(|(_, other)| *other == commit),
-            "{what}: {by} part {part} is not in one commit: {writes:?}"
-        );
-        for earlier in (0..*part).filter_map(|earlier| whole(by, earlier)) {
+    let mut later: HashMap<&Row, usize> = HashMap::new();
+    for event in events.iter().rev() {
+        if let Event::Write { n, by, row, .. } = event {
+            if by.is_some() {
+                later.remove(row);
+            } else if let Some(commit) = commits.get(n).or_else(|| later.get(row)).copied() {
+                let first = later.get(row).map_or(commit, |later| commit.min(*later));
+                later.insert(row, first);
+                commits.insert(*n, commit);
+            }
+        }
+    }
+    commits
+}
+
+fn undoes(events: &[Event], tx: &str) -> bool {
+    let is = |event: &Event| matches!(event, Event::Undid { by, .. } if by == tx);
+    events.iter().any(is)
+}
+
+/// Rule 1 for all histories of a server. A write comes before another one when
+/// it was made before the other one began.
+fn check_order(all: &[(&[Event], HashMap<u64, usize>)], what: &str) {
+    // When a write began and was made, its commit and its number. A step holds
+    // the lock of its history, so it was over when the next step wrote.
+    let mut writes = Vec::new();
+    for (events, commits) in all {
+        let mut next = (u64::MAX, u64::MAX);
+        let mut over = u64::MAX;
+        for event in events.iter().rev() {
+            if let Event::Write { n, step, at, .. } = event {
+                if next.0 != *step {
+                    over = next.1;
+                }
+                next = (*step, *at);
+                writes.push((*at, over, commits.get(n).copied(), *n));
+            }
+        }
+    }
+    let mut made: Vec<_> = writes.iter().map(|(_, over, commit, n)| (*over, *commit, *n)).collect();
+    made.sort_unstable();
+    let mut made = made.into_iter().peekable();
+    writes.sort_unstable();
+    // The latest commit of all that was made before.
+    let mut before = (0, 0);
+    for (at, _, commit, n) in writes {
+        while let Some((_, commit, n)) = made.next_if(|(over, ..)| *over < at) {
+            before = before.max((commit.unwrap_or(usize::MAX), n));
+        }
+        if let Some(commit) = commit {
             assert!(
-                commit.is_none() || earlier.is_some() && earlier <= commit,
-                "{what}: {by} part {part} came before an earlier one"
+                before.0 <= commit,
+                "{what}: write {n} is on the disk with commit {commit} and {} before it came \
+                 with {}",
+                before.1,
+                before.0
             );
         }
     }
-    // The first commit that has the write, or a later value of its row when no
-    // command made it. While the disk is late only the last of those is kept.
-    let there = |n: u64| {
-        commits.get(&n).copied().or_else(|| {
-            let of = rows
-                .values()
-                .find(|writes| writes.iter().any(|(m, _)| *m == n))?;
-            let at = of.iter().position(|(m, _)| *m == n)?;
-            of[at].1.is_none().then_some(())?;
-            let later = of[at + 1..].iter();
-            later.filter_map(|(n, _)| commits.get(n).copied()).min()
-        })
-    };
-    // 2. An earlier write of the same row, and what was seen, came with it or
-    // before.
-    for writes in rows.values() {
-        for pair in writes.windows(2) {
-            if let Some(commit) = commits.get(&pair[1].0) {
-                let earlier = there(pair[0].0);
-                assert!(
-                    earlier.is_some_and(|earlier| earlier <= *commit),
-                    "{what}: write {} is on the disk and {} before it is not",
-                    pair[1].0,
-                    pair[0].0
-                );
-            }
+}
+
+#[allow(clippy::too_many_lines)]
+fn check_all(events: &[Event], disk: &[Found], parts: &Parts, what: &str) {
+    let commits = commits_of(events, disk);
+    let there = |n: u64| commits.get(&n).copied();
+    let mut undone: HashMap<&str, Vec<usize>> = HashMap::new();
+    for found in disk {
+        if let Some(tx) = &found.tx {
+            undone.entry(tx).or_default().push(found.commit);
         }
     }
     for event in events {
         match event {
-            Event::Saw { by, part, n } => {
-                if let Some(Some(commit)) = whole(by, *part) {
-                    assert!(
-                        there(*n).is_some_and(|seen| seen <= commit),
-                        "{what}: {by} part {part} is on the disk and {n}, which it saw, is not"
-                    );
-                }
-            }
             Event::Undid { by, writes } => {
                 let there = undone.get(by.as_str()).map_or(&[][..], Vec::as_slice);
                 assert_eq!(there.len(), *writes, "{what}: the undo {by}");
                 assert!(there.windows(2).all(|two| two[0] == two[1]), "{what}: {by}");
             }
-            // 3.
+            // 2.
             Event::Answered { by, commits } => {
                 let at = |n: &u64| there(*n).is_some_and(|commit| commit <= *commits);
                 let missing: Vec<_> = events
@@ -737,9 +779,32 @@ fn check_all(events: &[Event], disk: &[Found], what: &str) {
                     missing.is_empty(),
                     "{what}: {by} was answered before {missing:?} was on the disk"
                 );
+                if let Some((_, end)) = parts.listed.get(by) {
+                    assert!(
+                        end.is_some_and(|end| end <= *commits),
+                        "{what}: {by} was answered and counts as interrupted"
+                    );
+                }
             }
-            Event::Write { .. } => {}
+            Event::Write { .. } | Event::Saw { .. } => {}
         }
+    }
+    // 3. Between its first and its last commit it is listed.
+    for (tx, commits) in &undone {
+        let (first, last) = (commits.iter().min().unwrap(), commits.iter().max().unwrap());
+        match parts.listed.get(*tx) {
+            None => assert_eq!(first, last, "{what}: nobody says that {tx} is in parts"),
+            Some((began, end)) => {
+                assert!(began == first, "{what}: {tx} is listed from {began} on");
+                assert!(
+                    end.is_none_or(|end| end >= *last && end > *first),
+                    "{what}: {tx} has an end in {end:?} and a write in {last}"
+                );
+            }
+        }
+    }
+    for tx in parts.listed.keys() {
+        assert!(undone.contains_key(tx.as_str()), "{what}: {tx} wrote nothing");
     }
 }
 
@@ -747,10 +812,14 @@ fn count(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |set| set.parse().unwrap())
 }
 
-fn serve(store: Arc<NodeStore>) -> Arc<MykoServerContext> {
+fn start(store: Arc<NodeStore>) -> MykoServer {
     let server = MykoServer::builder().with_store(store).build();
     server.load_store().unwrap();
-    Arc::new(server.ctx())
+    server
+}
+
+fn serve(store: Arc<NodeStore>) -> Arc<MykoServerContext> {
+    Arc::new(start(store).ctx())
 }
 
 fn scene(server: &Arc<MykoServerContext>, number: u64, control: Option<Arc<Control>>) -> Scene {
@@ -760,8 +829,10 @@ fn scene(server: &Arc<MykoServerContext>, number: u64, control: Option<Arc<Contr
             events: Vec::new(),
             last: HashMap::new(),
             next: number * 1000 + 1,
+            step: 0,
             says: control.is_none(),
         })),
+        failed: Arc::default(),
         name: format!("h{number}"),
         draws: Arc::new(Draws::new(number.wrapping_mul(7919))),
         control,
@@ -774,7 +845,12 @@ struct Tried {
     /// Reads of what another command wrote that had no answer yet.
     unsaved: AtomicU64,
     undone: AtomicU64,
-    parts: AtomicU64,
+    /// Commands that a commit went through.
+    in_parts: AtomicU64,
+    failed: AtomicU64,
+    /// Servers that were started on a disk that was cut.
+    starts: AtomicU64,
+    interrupted: AtomicU64,
 }
 
 impl Tried {
@@ -783,10 +859,8 @@ impl Tried {
         let mut answered = Vec::new();
         for event in events {
             match event {
-                Event::Write { n, by, part, .. } => {
+                Event::Write { n, by, .. } => {
                     wrote.extend(by.as_deref().map(|by| (*n, by)));
-                    self.parts
-                        .fetch_add(u64::from(*part == 1), Ordering::SeqCst);
                 }
                 Event::Saw { by, n, .. } => {
                     let of = wrote
@@ -805,41 +879,194 @@ impl Tried {
 /// Histories of one server.
 const EACH: u64 = 50;
 
+/// The flush time.
+const FLUSH: Duration = Duration::from_millis(1_500);
+
+/// Makes the disk slow, hang, fail and come back until `ended`.
+fn trouble(control: &Control, draws: &Draws, ended: &flume::Receiver<()>) {
+    let mut hung = false;
+    loop {
+        let wait = Duration::from_millis(5 + draws.below(60));
+        if ended.recv_timeout(wait) != Err(flume::RecvTimeoutError::Timeout) {
+            break;
+        }
+        let mut lasts = Duration::from_millis(draws.below(40));
+        match draws.below(6) {
+            0 => control.set(|disk| disk.delay = Duration::from_millis(draws.below(25))),
+            1 => control.set(|disk| disk.fail = true),
+            2 => control.set(|disk| disk.lands_and_fails = true),
+            3 => control.set(|disk| disk.reads_left = Some(3)),
+            4 => {
+                control.set(|disk| disk.hold = true);
+                // Once for each server it is longer than the flush time.
+                if !std::mem::replace(&mut hung, true) && draws.below(4) == 0 {
+                    lasts = FLUSH + Duration::from_millis(200);
+                }
+            }
+            _ => {}
+        }
+        std::thread::sleep(lasts);
+        control.set(|disk| {
+            disk.hold = false;
+            disk.fail = false;
+        });
+    }
+    control.set(|disk| {
+        disk.hold = false;
+        disk.fail = false;
+        disk.reads_left = None;
+        disk.delay = Duration::ZERO;
+    });
+}
+
+/// Starts a server on the first `commits` of `records`, and compares what it
+/// lists as interrupted with what the disk says.
+fn start_on_a_part(
+    records: &myko_journal::MemoryJournal,
+    (commits, end): (usize, usize),
+    (disk, parts): (&[Found], &Parts),
+    tried: &Tried,
+    path: &Path,
+) {
+    let what = path.file_name().unwrap().to_string_lossy();
+    let mut cut = myko_journal::MemoryJournal::default();
+    let chain = records.chains().unwrap()[0];
+    let mut at = Some(Sequence::FIRST);
+    while let Some(number) = at.filter(|at| usize::try_from(at.get()).unwrap() <= end) {
+        cut.commit(records.at(&chain, number).unwrap()).unwrap();
+        at = number.next();
+    }
+    // The key of the node is the one of the folder, so the folder stays.
+    let control = Arc::new(Control::default());
+    control.put_journal(cut);
+    let folder = common::folder(&format!("any-cut-{what}"));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::copy(path.join("node.key"), folder.join("node.key")).unwrap();
+    let store = held::open_again(&control, &folder, StoreOptions::default());
+    let server = serve(Arc::clone(&store));
+    let mut listed: Vec<_> = server
+        .interrupted_commands()
+        .into_iter()
+        .map(|command| {
+            let mut rows: Vec<_> = command
+                .rows
+                .iter()
+                .map(|row| (row.entity_type.to_string(), row.id.to_string()))
+                .collect();
+            rows.sort();
+            (command.transaction_id.to_string(), rows)
+        })
+        .collect();
+    listed.sort();
+    let mut expected: Vec<_> = parts
+        .listed
+        .iter()
+        .filter(|(_, (began, end))| *began <= commits && end.is_none_or(|end| end > commits))
+        .map(|(tx, _)| {
+            let mut rows: Vec<_> = disk
+                .iter()
+                .filter(|found| found.commit <= commits && found.tx.as_ref() == Some(tx))
+                .map(|found| found.row.clone())
+                .collect();
+            rows.sort();
+            rows.dedup();
+            (tx.clone(), rows)
+        })
+        .collect();
+    expected.sort();
+    assert_eq!(listed, expected, "{what}: after {commits} commits");
+    let trouble = myko_server::DurableStore::persister(&*store).health().trouble();
+    assert_eq!(trouble.is_some(), !listed.is_empty(), "{what}: {trouble:?}");
+    tried.starts.fetch_add(1, Ordering::SeqCst);
+    let count = u64::try_from(listed.len()).unwrap();
+    tried.interrupted.fetch_add(count, Ordering::SeqCst);
+    drop(server);
+    held::close(store, &folder);
+}
+
 /// Runs `EACH` histories and checks the disk after each server.
 fn run(first: u64, tried: &Tried) {
+    let round = first / EACH;
     let options = StoreOptions {
         // Some keep only the last value of a row that nobody asks for.
-        max_pending: NonZeroU64::new(first / EACH % 4),
+        max_pending: NonZeroU64::new(round % 4),
+        retry_delay: Duration::from_millis(5),
+        flush_limit: Some(FLUSH),
+        gap: Duration::from_millis([20, 0, 2][usize::try_from(round % 3).unwrap()]),
         ..StoreOptions::default()
     };
-    let (store, control, path) = held::open(&format!("any-{first}"), options);
+    let what = format!("any-{first}");
+    let (store, control, path) = held::open(&what, options);
     let server = serve(Arc::clone(&store));
     let scenes: Vec<_> = (first..first + EACH)
         .map(|number| scene(&server, number, Some(Arc::clone(&control))))
         .collect();
+    let (ends, ended) = flume::bounded(0);
+    let troubled = {
+        let control = Arc::clone(&control);
+        spawn(move || trouble(&control, &Draws::new(first + 1), &ended))
+    };
+    // Two at the same time, so that one is open while another one ends.
+    let next = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                loop {
+                    let next = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(scene) = scenes.get(usize::try_from(next).unwrap()) else {
+                        return;
+                    };
+                    scene.play();
+                }
+            });
+        }
+    });
+    drop(ends);
+    troubled.recv().unwrap();
     let mut all = Vec::new();
     for scene in &scenes {
-        scene.play();
         let events = std::mem::take(&mut scene.world.lock().unwrap().events);
         all.push((scene.name.clone(), events));
+        let failed = scene.failed.load(Ordering::SeqCst);
+        tried.failed.fetch_add(failed, Ordering::SeqCst);
     }
     drop((scenes, server));
     store.close().unwrap();
     drop(store);
-    let disk = found(&control.records(), &control.ends());
-    let mut of: HashMap<&str, Vec<Found>> = HashMap::new();
-    let names: Vec<String> = all.iter().map(|(name, _)| name.clone()).collect();
+    let (records, ends) = (control.records(), control.ends());
+    let (disk, parts) = found(&records, &ends);
+    assert!(
+        parts.listed.values().all(|(_, end)| end.is_some()),
+        "a command has no end after a close: {parts:?}"
+    );
+    tried
+        .in_parts
+        .fetch_add(u64::try_from(parts.listed.len()).unwrap(), Ordering::SeqCst);
+    let draws = Draws::new(first + 2);
+    for _ in 0..3 {
+        // Not before the founding of the store.
+        let commit = 1 + draws.below(u64::try_from(ends.len()).unwrap());
+        let commit = usize::try_from(commit).unwrap();
+        let cut = (commit, ends[commit - 1]);
+        start_on_a_part(&records, cut, (&disk, &parts), tried, &path);
+    }
+    let mut of: HashMap<String, (Vec<Found>, Parts)> = HashMap::new();
+    let name = |id: &str| id.split('.').next().unwrap().to_owned();
     for change in disk {
-        let name = change.row.1.split('.').next().unwrap().to_owned();
-        if let Some(name) = names.iter().find(|held| **held == name) {
-            of.entry(name).or_default().push(change);
-        }
+        of.entry(name(&change.row.1)).or_default().0.push(change);
     }
+    for (tx, listed) in parts.listed {
+        let parts = &mut of.entry(name(&tx)).or_default().1;
+        parts.listed.insert(tx, listed);
+    }
+    let mut commits = Vec::new();
     for (name, events) in &all {
-        let disk = of.remove(name.as_str()).unwrap_or_default();
-        check(events, &disk, name);
+        let (disk, parts) = of.remove(name.as_str()).unwrap_or_default();
+        check(events, &disk, &parts, name);
         tried.add(events);
+        commits.push((&events[..], commits_of(events, &disk)));
     }
+    check_order(&commits, &what);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -866,14 +1093,22 @@ fn whatever_commands_do_the_disk_never_holds_what_the_model_forbids() {
     for thread in threads {
         thread.recv().expect("a history failed");
     }
-    let [unsaved, undone, parts] =
-        [&tried.unsaved, &tried.undone, &tried.parts].map(|count| count.load(Ordering::SeqCst));
+    let count = |count: &AtomicU64| count.load(Ordering::SeqCst);
+    let (unsaved, undone, in_parts) = (
+        count(&tried.unsaved),
+        count(&tried.undone),
+        count(&tried.in_parts),
+    );
     println!(
         "{histories} histories in {:?}: {unsaved} reads of what was not answered yet, {undone} \
-         undone, {parts} writes in a later part",
-        began.elapsed()
+         undone, {in_parts} commands in parts, {} errors, {} starts on a part of the disk with \
+         {} interrupted commands",
+        began.elapsed(),
+        count(&tried.failed),
+        count(&tried.starts),
+        count(&tried.interrupted),
     );
-    assert!(histories < 1_000 || unsaved > 0 && undone > 0 && parts > 0);
+    assert!(histories < 1_000 || unsaved > 0 && undone > 0 && in_parts > 0);
 }
 
 const FOLDER_ENV: &str = "MYKO_NODE_STORE_ANY_FOLDER";
@@ -935,6 +1170,131 @@ fn kill(folder: &Path, first: u64, lines: u64) -> Vec<Event> {
     events
 }
 
+/// Checks each history of a process that was killed, and their order.
+fn check_kill(events: &[Event], disk: &[Found], parts: &Parts, round: u64) {
+    let of = |id: &str| id.split('.').next().unwrap().to_owned();
+    let mut all: BTreeMap<String, (Vec<Event>, Vec<Found>, Parts)> = BTreeMap::new();
+    for event in events {
+        let name = match event {
+            Event::Write { row, .. } => of(&row.1),
+            Event::Saw { by, .. } | Event::Undid { by, .. } | Event::Answered { by, .. } => of(by),
+        };
+        all.entry(name).or_default().0.push(event.clone());
+    }
+    for found in disk {
+        all.entry(of(&found.row.1)).or_default().1.push(found.clone());
+    }
+    for (tx, listed) in &parts.listed {
+        let parts = &mut all.entry(of(tx)).or_default().2;
+        parts.listed.insert(tx.clone(), *listed);
+    }
+    let what = format!("kill {round}");
+    for (events, disk, parts) in all.values() {
+        check(events, disk, parts, &what);
+    }
+    let commits: Vec<_> = all
+        .values()
+        .map(|(events, disk, _)| (&events[..], commits_of(events, disk)))
+        .collect();
+    check_order(&commits, &what);
+}
+
+/// Starts a server on what a kill left, and deals with what was interrupted as
+/// a person and an operator do. Returns how many commands that were.
+fn start_after_a_kill(
+    folder: &Path,
+    events: &[Event],
+    disk: &[Found],
+    parts: &Parts,
+    round: u64,
+) -> usize {
+    let store = Arc::new(NodeStore::open(folder).unwrap());
+    let started = start(Arc::clone(&store));
+    let server = Arc::new(started.ctx());
+    let mut last = HashMap::new();
+    for change in disk {
+        last.insert(&change.row, change.n);
+    }
+    let shown = |row: &(String, String)| {
+        let rows = server.registry.get(&row.0);
+        let shown = rows.and_then(|rows| rows.get_value(&Arc::from(row.1.as_str())));
+        shown.map(|row| number(row.as_ref()))
+    };
+    for (row, n) in last {
+        assert_eq!(shown(row), n, "kill {round}: {row:?}");
+    }
+    assert_eq!(store.status().entries, 0, "kill {round}: a load wrote");
+    let unseen = |server: &MykoServerContext| {
+        let mut all = server.interrupted_commands();
+        all.retain(|command| !command.seen);
+        all
+    };
+    let found = unseen(&server);
+    let mut listed: Vec<_> = found
+        .iter()
+        .map(|command| command.transaction_id.to_string())
+        .collect();
+    listed.sort();
+    let open = parts.listed.iter().filter(|(_, (_, end))| end.is_none());
+    let mut expected: Vec<_> = open.map(|(tx, _)| tx.clone()).collect();
+    expected.sort();
+    assert_eq!(listed, expected, "kill {round}");
+    // One that said it wrote something that is not there is among them.
+    let there: std::collections::HashSet<_> = disk.iter().filter_map(|found| found.n).collect();
+    for event in events {
+        if let Event::Write {
+            n,
+            by: Some(by),
+            removes: false,
+            ..
+        } = event
+            && !there.contains(n)
+            && disk.iter().any(|found| found.tx.as_ref() == Some(by))
+        {
+            assert!(listed.contains(by), "kill {round}: {by} is not listed");
+        }
+    }
+    // A start ends what a removal began.
+    started.establish_relations();
+    let rows = |ty: &str| server.registry.get(ty).map(|rows| rows.snapshot());
+    for (_, part) in rows("Part").into_iter().flatten() {
+        let part = part.as_any().downcast_ref::<Part>().unwrap();
+        let whole = ("Whole".to_owned(), part.whole_id.0.to_string());
+        assert!(shown(&whole).is_some(), "kill {round}: {part:?} has no whole");
+    }
+    store.flush().unwrap();
+    let health = myko_server::DurableStore::persister(&*store).health();
+    assert_eq!(health.trouble().is_some(), !found.is_empty());
+    // The person undoes it, unless somebody else is in the way.
+    for command_of in &found {
+        let user = command_of.user_id.as_deref().unwrap();
+        let undo = UndoTransaction {
+            transaction_id: command_of.transaction_id.to_string(),
+        };
+        let by = format!("undo-{round}-{}", command_of.id);
+        if let Err(error) = undo.execute(command(&server, user, &by)) {
+            assert!(
+                error.message.contains("conflicts") || error.message.contains("not opted"),
+                "kill {round}: {}",
+                error.message
+            );
+        }
+    }
+    let ids: Vec<_> = found.iter().map(|command| command.id.clone()).collect();
+    if !ids.is_empty() {
+        let ctx = command(&server, "ann", &format!("see-{round}"));
+        let see = myko::entities::framework_reports::SeeInterruptedCommands { ids };
+        let (seen, unstored) = server.operate(|| see.execute(ctx));
+        seen.unwrap();
+        unstored.wait().unwrap();
+    }
+    assert_eq!(unseen(&server), [], "kill {round}");
+    assert_eq!(health.trouble(), None, "kill {round}");
+    drop((server, started));
+    store.close().unwrap();
+    found.len()
+}
+
 #[test]
 fn a_kill_at_any_time_leaves_what_the_model_allows() {
     let kills = count("MYKO_NODE_STORE_ANY_KILLS", 20);
@@ -942,7 +1302,7 @@ fn a_kill_at_any_time_leaves_what_the_model_allows() {
     if kills == 0 {
         return;
     }
-    let (mut answers, mut writes) = (0, 0);
+    let (mut answers, mut writes, mut interrupted) = (0, 0, 0);
     for round in 0..kills {
         if round % 10 == 0 && folder.exists() {
             std::fs::remove_dir_all(&folder).unwrap();
@@ -958,38 +1318,26 @@ fn a_kill_at_any_time_leaves_what_the_model_allows() {
             myko_journal_redb::Options::default(),
         )
         .unwrap();
-        // The rows of this round.
-        let mut disk = found(&journal, &[]);
-        let of = |number: u64| number / 1000 == round + 1;
-        disk.retain(|change| {
-            let name = change.row.1.split('.').next().unwrap();
-            of(name.trim_start_matches('h').parse().unwrap())
-        });
+        let (mut disk, mut parts) = found(&journal, &[]);
+        // The rows of this round. An earlier one that was interrupted stays.
+        let of = |id: &str| {
+            let name = id.split('.').next().unwrap();
+            let number: u64 = name.trim_start_matches('h').parse().unwrap();
+            number / 1000 == round + 1
+        };
+        disk.retain(|change| of(&change.row.1));
+        parts.listed.retain(|tx, _| of(tx));
         writes += disk.len();
-        check(&events, &disk, &format!("kill {round}"));
+        // The disk says nothing of its commits after a kill.
+        for (began, end) in parts.listed.values_mut() {
+            (*began, *end) = (1, end.map(|_| 2));
+        }
+        check_kill(&events, &disk, &parts, round);
         drop(journal);
-        // A start finds what the journal holds, and has nothing to repair.
-        let store = Arc::new(NodeStore::open(&folder).unwrap());
-        let server = serve(Arc::clone(&store));
-        let mut last = HashMap::new();
-        for change in &disk {
-            last.insert(&change.row, change.n);
-        }
-        for (row, n) in last {
-            let rows = server.registry.get(&row.0);
-            let shown = rows.and_then(|rows| rows.get_value(&Arc::from(row.1.as_str())));
-            assert_eq!(
-                shown.map(|row| number(row.as_ref())),
-                n,
-                "kill {round}: {row:?}"
-            );
-        }
-        let entries = store.status().entries;
-        assert_eq!(entries, 0, "kill {round}: the start had to repair rows");
-        drop(server);
-        store.close().unwrap();
+        interrupted += start_after_a_kill(&folder, &events, &disk, &parts, round);
     }
     std::fs::remove_dir_all(&folder).unwrap();
-    println!("{kills} kills, {answers} answers and {writes} writes on the disk");
+    println!("{kills} kills, {answers} answers, {writes} writes on the disk, {interrupted} interrupted");
     assert!(kills < 20 || answers > 0 && writes > 0);
+    assert!(kills < 100 || interrupted > 0);
 }

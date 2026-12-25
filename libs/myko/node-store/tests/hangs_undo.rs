@@ -17,9 +17,7 @@ use common::{
     user::command,
 };
 use myko::{
-    command::{
-        CommandContext, CommandExecutorAdapter, CommandHandler as _, DynCommandExecutor as _,
-    },
+    command::{CommandContext, CommandHandler as _},
     entities::undo::{UndoTransaction, begin_undo_history, undo_latest_matching},
     prelude::*,
     server::{HistoryEntityKey, MykoServerContext, Operation},
@@ -27,7 +25,6 @@ use myko::{
 };
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::{DurableStore as _, MykoServer};
-use named::SetSlowly;
 
 /// How long a test waits to be sure something did not happen.
 const QUIET: Duration = Duration::from_millis(300);
@@ -35,28 +32,6 @@ const QUIET: Duration = Duration::from_millis(300);
 fn set(context: &CommandContext, id: &str, value: i64) {
     let id = id.into();
     context.emit_set(&EditedRow { value, id }).unwrap();
-}
-
-mod named {
-    use myko::{
-        command::{CommandContext, CommandError, CommandHandler},
-        prelude::*,
-    };
-
-    /// Writes one row, and runs for some time after that.
-    #[myko_command]
-    pub struct SetSlowly {
-        pub id: String,
-        pub millis: u64,
-    }
-
-    impl CommandHandler for SetSlowly {
-        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
-            super::set(&ctx, &self.id, 2);
-            std::thread::sleep(std::time::Duration::from_millis(self.millis));
-            Ok(())
-        }
-    }
 }
 
 struct Life {
@@ -260,11 +235,10 @@ fn an_undo_waits_for_the_end_of_a_transaction_whose_writes_are_stored() {
     life.close();
 }
 
-/// A kill at any moment leaves all of the command that runs, or none of it.
-/// An undo waits for it when it changed a row of what is undone, and else goes
-/// first.
+/// An undo goes through a command that runs, and does not wait for its end. A
+/// change of that one is in its way.
 #[test]
-fn an_undo_does_not_store_half_of_a_command_that_still_runs() {
+fn an_undo_does_not_wait_for_a_command_that_still_runs() {
     let life = Life::open("hangs-undo-half");
     life.edit("ann", "t1", "r1", 1);
     life.edit("ann", "t4", "r2", 1);
@@ -290,20 +264,18 @@ fn an_undo_does_not_store_half_of_a_command_that_still_runs() {
     other.recv_timeout(LIMIT).expect("it went first").unwrap();
     assert_eq!((life.value("r1"), count("r1")), (None, 2));
     let undone = life.undo("ann", "t4", "u4");
-    assert!(undone.recv_timeout(QUIET).is_err(), "it did not wait");
-    // Whoever does not undo has their answer.
+    let error = undone.recv_timeout(LIMIT).unwrap().unwrap_err();
+    assert!(error.contains("conflicts"), "{error}");
+    // So does everybody else.
     let context = command(&life.server, "cid", "t3");
     let ((), other) = Operation::run(|| set(&context, "r4", 1));
     spawn(move || other.wait())
         .recv_timeout(LIMIT)
         .expect("a write went on")
         .unwrap();
-    assert_eq!(count("r2"), 1, "half of a command is on the disk");
+    assert_eq!((count("r2"), count("r3")), (2, 0));
     go_on.send(()).unwrap();
     runs.recv_timeout(LIMIT).unwrap().unwrap();
-    // The command changed the row, so it is in the way.
-    let error = undone.recv_timeout(LIMIT).unwrap().unwrap_err();
-    assert!(error.contains("conflicts"), "{error}");
     assert_eq!((count("r2"), count("r3")), (2, 1));
     assert_eq!(life.value("r2"), Some(2));
     life.close();
@@ -317,52 +289,16 @@ fn a_command_that_still_runs_and_wrote_the_same_value_is_in_the_way() {
     life.edit("ann", "t1", "r1", 1);
     life.store.flush().unwrap();
     let context = command(&life.server, "bob", "t2");
-    let ((undone, value), unstored) = Operation::run(|| {
+    let ((error, value), unstored) = Operation::run(|| {
         set(&context, "r1", 1);
         let undone = life.undo("ann", "t1", "u1");
-        assert!(undone.recv_timeout(QUIET).is_err(), "it did not wait");
-        (undone, life.value("r1"))
+        let error = undone.recv_timeout(LIMIT).unwrap().unwrap_err();
+        (error, life.value("r1"))
     });
     unstored.wait().unwrap();
     assert_eq!(value, Some(1), "it was undone under the command");
-    let error = undone.recv_timeout(LIMIT).unwrap().unwrap_err();
     assert!(error.contains("conflicts"), "{error}");
     drop(context);
-    life.close();
-}
-
-/// It says which command it waits for, once the time is over.
-#[test]
-fn an_undo_waits_for_a_command_that_runs_on_no_longer_than_the_limit() {
-    let options = StoreOptions {
-        flush_limit: Some(Duration::from_millis(500)),
-        ..StoreOptions::default()
-    };
-    let life = Life::open_with("hangs-undo-limit", options);
-    life.edit("ann", "t1", "r1", 1);
-    life.store.flush().unwrap();
-    let context = command(&life.server, "bob", "t2");
-    // As a client calls it, so it has a name.
-    let runs = spawn(move || {
-        let slow = SetSlowly {
-            id: "r1".into(),
-            millis: 2_000,
-        };
-        let call = CommandExecutorAdapter::<SetSlowly>::new();
-        call.execute_from_value(serde_json::to_value(slow).unwrap(), context)
-    });
-    while life.value("r1") != Some(2) {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let undone = life.undo("ann", "t1", "u1").recv_timeout(LIMIT).unwrap();
-    let error = undone.unwrap_err();
-    // The name that the context of the test has.
-    assert!(error.contains("500ms: Edit ("), "{error}");
-    assert!(runs.try_recv().is_err(), "it waited for the command");
-    runs.recv_timeout(LIMIT).unwrap().unwrap();
-    // Now it has an answer.
-    let undone = life.undo("ann", "t1", "u2").recv_timeout(LIMIT).unwrap();
-    assert!(undone.unwrap_err().contains("conflicts"));
     life.close();
 }
 

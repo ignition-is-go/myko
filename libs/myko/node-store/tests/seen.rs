@@ -1,6 +1,6 @@
 //! Every way in which a command can see a row that another command changed and
-//! that still runs. Its answer waits for the end of that one, and is then on
-//! the disk together with all that it rests on.
+//! that still runs. It is answered while that one runs, and the disk then has
+//! all that it saw.
 //!
 //! The kill is the disk as it is at the moment of the answer. Another server
 //! starts on that.
@@ -28,7 +28,7 @@ use myko::{
     prelude::Eventable as _,
     query::IdFilter,
     saga::{CausedSagaCommand, SagaCommand as _},
-    server::{MykoServerContext, NotStored, Unstored},
+    server::{MykoServerContext, Unstored},
 };
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::MykoServer;
@@ -138,8 +138,6 @@ mod asks {
     }
 }
 
-const QUIET: Duration = Duration::from_millis(60);
-
 type Server = Arc<MykoServerContext>;
 
 fn place(id: &str, name: &str) -> Place {
@@ -228,8 +226,6 @@ impl Life {
     fn open(name: &str) -> Self {
         let (store, control, path) = open(&format!("seen-{name}"), StoreOptions::default());
         let server = serve(&store);
-        // The rows that say who may do what, as a permission service has them.
-        server.commands_rest_on(&[StoreTag::ENTITY_NAME_STATIC]);
         let ctx = context(&server, "ann");
         let ((), unstored) = server.operate(|| {
             ctx.emit_set(&place("p0", "barn")).unwrap();
@@ -263,7 +259,7 @@ fn serve(store: &Arc<NodeStore>) -> Server {
 }
 
 /// Runs `change` and holds it open while `see` runs. The answer of `see` must
-/// wait for it, and the disk must have both then.
+/// not wait for its end, and the disk must have what it saw then.
 fn check(
     name: &str,
     change: Change,
@@ -273,9 +269,9 @@ fn check(
     let mut life = Life::open(name);
     before(&mut life);
     let first = context(&life.server, "ann");
-    let (answer, running) = {
+    let ((stored, records), running) = {
         let (told, answer) = flume::bounded(1);
-        let ((), running) = life.server.operate(|| {
+        life.server.operate(|| {
             change.make(&first);
             let server = Arc::clone(&life.server);
             let control = Arc::clone(&life.control);
@@ -297,15 +293,10 @@ fn check(
                 seen
             });
             assert!(seen.recv_timeout(LIMIT).unwrap(), "{name}: it saw nothing");
-            assert!(
-                answer.recv_timeout(QUIET).is_err(),
-                "{name}: it was answered while the other one runs"
-            );
-        });
-        (answer, running)
+            answer.recv_timeout(LIMIT).unwrap()
+        })
     };
     running.wait().unwrap();
-    let (stored, records) = answer.recv_timeout(LIMIT).unwrap();
     assert_eq!(stored, Ok(()), "{name}");
     let Life {
         store,
@@ -467,7 +458,7 @@ fn a_write_that_rests_on_a_row_of_another() {
 }
 
 #[test]
-fn another_command_the_permissions_and_what_a_command_says_itself() {
+fn another_command_the_permissions_and_a_cell_that_was_built_before() {
     check("called", Change::SetsThing, nothing, |_, ctx| {
         ctx.execute_command(ReadThings {}).unwrap().rows == 2
     });
@@ -479,8 +470,7 @@ fn another_command_the_permissions_and_what_a_command_says_itself() {
         held.send(count).unwrap();
     };
     let count = std::sync::OnceLock::new();
-    check("out-of-sight", Change::SetsThing, watch, move |_, ctx| {
-        ctx.read_out_of_sight();
+    check("out-of-sight", Change::SetsThing, watch, move |_, _| {
         let count = count.get_or_init(|| cell.recv().unwrap());
         count.get().count == 2
     });
@@ -488,7 +478,7 @@ fn another_command_the_permissions_and_what_a_command_says_itself() {
 
 /// Another row, another type and what is on the disk already.
 #[test]
-fn who_saw_nothing_of_it_does_not_wait() {
+fn who_saw_nothing_of_it_is_answered_too() {
     let life = Life::open("others");
     let first = context(&life.server, "ann");
     let answers = |see: fn(&Server, &CommandContext) -> bool| {
@@ -550,41 +540,28 @@ fn nobody_waits_for_ever() {
     for one in both {
         assert_eq!(one.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
     }
-    life.close();
-
-    let options = StoreOptions {
-        flush_limit: Some(Duration::from_secs(2)),
-        ..StoreOptions::default()
-    };
-    let (store, _control, path) = open("seen-network", options);
-    let server = serve(&store);
-    let ctx = context(&server, "ann");
-    let ((), outer) = server.operate(|| {
+    // One that waits in the middle for the answer of another that saw it.
+    let life = Life::open("network");
+    let ctx = context(&life.server, "ann");
+    let ((), outer) = life.server.operate(|| {
         ctx.emit_set(&place("p1", "barn")).unwrap();
-        let called = Arc::clone(&server);
+        let called = Arc::clone(&life.server);
         let inner = spawn(move || {
-            let ctx = context(&called, "ben");
             let run = || called.entity_snapshot::<Place>(&place_id("p1")).is_some();
             let (seen, unstored) = called.operate(run);
-            drop(ctx);
             (seen, unstored.wait())
         });
-        let (seen, answer) = inner.recv_timeout(LIMIT).unwrap();
-        let Err(NotStored::RestsOn(why)) = answer else {
-            panic!("{answer:?}");
-        };
-        assert!(seen && why.contains("has not ended"), "{why}");
+        assert_eq!(inner.recv_timeout(LIMIT), Ok((true, Ok(()))));
     });
     outer.wait().unwrap();
-    drop((server, ctx));
-    common::held::close(store, &path);
+    drop(ctx);
+    life.close();
 }
 
 /// While the disk is late the store keeps only the last value that a device
-/// sent. Who read that one is stored after it, also a part of a command.
+/// sent. Who read that one is stored after it.
 #[test]
 fn a_value_that_is_kept_back_is_stored_before_who_read_it() {
-    for stands in [false, true] {
         let options = StoreOptions {
             max_pending: std::num::NonZeroU64::new(1),
             ..StoreOptions::default()
@@ -605,28 +582,24 @@ fn a_value_that_is_kept_back_is_stored_before_who_read_it() {
             let row = server.entity_snapshot::<Thing>(&thing_id("t1")).unwrap();
             assert_eq!(row.size, 4);
             ctx.emit_set(&place("p2", "two")).unwrap();
-            if stands {
-                ctx.what_i_wrote_stands();
-            }
         });
         drop(release);
         unstored.wait().unwrap();
         let ids = control.ids();
         let of = |id: &str| ids.iter().rposition(|held| held == id).unwrap();
-        assert!(of("t1") < of("p2"), "{stands}: {ids:?}");
+        assert!(of("t1") < of("p2"), "{ids:?}");
         assert!(
             ids.iter().filter(|id| *id == "t1").count() < 5,
             "none was kept"
         );
         drop((server, ctx));
         common::held::close(store, &path);
-    }
 }
 
-/// A saga writes a row because of an event. It read nothing, and rests on the
-/// command that made the event.
+/// A saga writes a row because of an event. It read nothing, and comes after
+/// what set it off.
 #[test]
-fn what_a_saga_writes_is_stored_with_what_set_it_off() {
+fn what_a_saga_writes_is_stored_after_what_set_it_off() {
     let life = Life::open("saga");
     let first = command(&life.server, "ann", "cause");
     let ((), running) = life.server.operate(|| {
@@ -642,8 +615,6 @@ fn what_a_saga_writes_is_stored_with_what_set_it_off() {
             drop(unstored);
         });
         done.recv_timeout(LIMIT).unwrap();
-        std::thread::sleep(QUIET);
-        assert!(!life.control.ids().contains(&"g1".into()), "it went first");
     });
     running.wait().unwrap();
     life.store.flush().unwrap();
@@ -651,56 +622,6 @@ fn what_a_saga_writes_is_stored_with_what_set_it_off() {
     let of = |id: &str| ids.iter().position(|held| held == id).unwrap();
     assert!(of("t1") < of("g1"), "{ids:?}");
     drop(first);
-    life.close();
-}
-
-/// A command in steps. Who saw the first step waits for that alone.
-#[test]
-fn what_a_command_says_stands_is_waited_for_no_longer() {
-    let life = Life::open("stands");
-    let ctx = context(&life.server, "ann");
-    let sees = |id: &'static str| {
-        let server = Arc::clone(&life.server);
-        spawn(move || {
-            let see = || server.entity_snapshot::<Thing>(&thing_id(id)).is_some();
-            let (seen, unstored) = server.operate(see);
-            assert!(seen, "{id}");
-            unstored.wait()
-        })
-    };
-    let ((), running) = life.server.operate(|| {
-        ctx.emit_set(&thing("s1", "p0", 1)).unwrap();
-        ctx.emit_set(&thing("s2", "p0", 1)).unwrap();
-        let first = sees("s1");
-        assert!(first.recv_timeout(QUIET).is_err());
-        ctx.what_i_wrote_stands();
-        assert_eq!(first.recv_timeout(LIMIT), Ok(Ok(())));
-        assert!(life.control.ids().ends_with(&["s1".into(), "s2".into()]));
-        ctx.emit_set(&thing("s3", "p0", 1)).unwrap();
-        let next = sees("s3");
-        assert!(next.recv_timeout(QUIET).is_err());
-        assert!(!life.control.ids().contains(&"s3".into()));
-        assert_eq!(sees("s2").recv_timeout(LIMIT), Ok(Ok(())));
-    });
-    running.wait().unwrap();
-    assert!(life.control.ids().contains(&"s3".into()));
-    drop(ctx);
-    life.close();
-}
-
-/// Only the command that somebody sent knows what is a whole.
-#[test]
-fn a_command_that_another_one_calls_cannot_say_that_it_stands() {
-    let life = Life::open("called-stands");
-    let ctx = context(&life.server, "ann");
-    let ((), running) = life.server.operate(|| {
-        ctx.emit_set(&thing("s1", "p0", 1)).unwrap();
-        ctx.execute_command(steps::Stand {}).unwrap();
-        std::thread::sleep(QUIET);
-        assert!(!life.control.ids().contains(&"s1".into()));
-    });
-    running.wait().unwrap();
-    drop(ctx);
     life.close();
 }
 
@@ -719,16 +640,6 @@ mod steps {
                 id: "g1".into(),
                 label: "new".into(),
             })
-        }
-    }
-
-    #[myko_command]
-    pub struct Stand {}
-
-    impl CommandHandler for Stand {
-        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
-            ctx.what_i_wrote_stands();
-            Ok(())
         }
     }
 }

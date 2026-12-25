@@ -23,7 +23,7 @@ use common::{
 };
 use myko::{
     item::item_origin,
-    server::{EventRecord, GroupedWrite, OperationProvenance},
+    server::{EventRecord, GroupedWrite, Operation, OperationProvenance},
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
@@ -309,7 +309,13 @@ fn a_node_that_stops_in_a_group_leaves_no_part_of_it() {
             }
         });
         // The commit has every part, whether this says so or that it failed.
-        let answer = persister.persist_whole(writes.collect(), Some(("group", &"ann".into())));
+        let (ended, unstored) = Operation::run(|| {
+            persister.begin_whole();
+            persister.persist_batch(writes.collect()).unwrap();
+            persister.end_whole(Some(("group", &"ann".into())))
+        });
+        ended.unwrap();
+        let answer = unstored.wait().map_err(|error| error.to_string());
         if let Err(error) = &answer {
             assert!(error.contains("an earlier call failed"), "{error}");
             let held = common::changed_ids(&control.records());
