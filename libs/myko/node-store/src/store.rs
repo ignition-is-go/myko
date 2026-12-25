@@ -329,7 +329,7 @@ enum Life {
 /// The node's thread, and what it lets go of at its end.
 struct Thread {
     handle: JoinHandle<()>,
-    let_go: flume::Receiver<LetGo>,
+    files: flume::Receiver<LetGo>,
 }
 
 /// What the node's thread is done with, in this order. A disk can hang in each
@@ -349,8 +349,8 @@ impl Thread {
         let mut holds = "history index";
         loop {
             let next = match limit {
-                Some(limit) => self.let_go.recv_timeout(limit),
-                None => self.let_go.recv().map_err(Into::into),
+                Some(limit) => self.files.recv_timeout(limit),
+                None => self.files.recv().map_err(Into::into),
             };
             match (next, limit) {
                 (Ok(LetGo::Remake), _) => {}
@@ -755,7 +755,7 @@ impl NodeStore {
             waiting,
         };
         let (opened, open) = flume::bounded(1);
-        let (lets_go, let_go) = flume::unbounded();
+        let (done, files) = flume::unbounded();
         let worker_health = Arc::clone(&health);
         let path = folder.path().to_owned();
         let handle = std::thread::Builder::new()
@@ -781,14 +781,14 @@ impl NodeStore {
                 ) {
                     Ok((worker, report)) => {
                         if opened.send(Ok(report)).is_ok() {
-                            worker.run(&intake.waiting, &lets_go);
+                            worker.run(&intake.waiting, &done);
                         }
                     }
                     Err(error) => drop(opened.send(Err(error))),
                 }
             })
             .map_err(|error| StartError::Thread(error.to_string()))?;
-        let thread = Thread { handle, let_go };
+        let thread = Thread { handle, files };
         let report = open
             .recv()
             .map_err(|_| StartError::Thread("it stopped before the node opened".to_owned()))??;
@@ -988,10 +988,10 @@ impl NodeStore {
         let lost = state.pending.saturating_sub(state.refused_pending);
         let refused = state.refused.take();
         drop(state);
-        let last = went_wrong(lost, stored.err(), refused, hangs);
-        *life = Life::Closed(last.clone());
+        let answer = went_wrong(lost, stored.err(), refused, hangs);
+        *life = Life::Closed(answer.clone());
         drop(life);
-        last
+        answer
     }
 }
 
@@ -2267,11 +2267,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
     }
 
     /// Counts what cannot be an entry, for the next flush to report.
-    fn refuse(&mut self, error: String) {
+    fn refuse(&self, error: String) {
         tracing::error!(%error, "the node store refused a write");
         let mut state = self.gate.lock();
-        let (_, count) = state.refused.get_or_insert((error, 0));
-        *count = count.saturating_add(1);
+        let (first, count) = state.refused.take().unwrap_or((error, 0));
+        state.refused = Some((first, count.saturating_add(1)));
+        drop(state);
     }
 
     /// Records that the journal failed, and sets the time of the next try.
@@ -2412,7 +2413,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         }
     }
 
-    fn run(mut self, waiting: &flume::Receiver<Request>, let_go: &flume::Sender<LetGo>) {
+    fn run(mut self, waiting: &flume::Receiver<Request>, done: &flume::Sender<LetGo>) {
         self.serve(waiting);
         if let Some(why) = self.gate.lost() {
             let writes = self.gate.lock().pending;
@@ -2421,7 +2422,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             self.history.stop(&why);
         }
         // Nobody reads the history of a closed store, and its files are free.
-        self.history.close(|what| drop(let_go.send(what)));
+        self.history.close(|what| drop(done.send(what)));
     }
 
     fn serve(&mut self, waiting: &flume::Receiver<Request>) {
