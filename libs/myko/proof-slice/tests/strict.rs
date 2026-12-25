@@ -271,7 +271,7 @@ fn a_decision_outlives_the_chain_that_carries_it() -> Outcome {
             w.mesh.deliver(who, entry)?;
         }
         assert!(matches!(
-            w.mesh.node(who)?.standing_of(&one.header().id()),
+            w.mesh.node(who)?.standing_of(&one.header().id())?,
             Some(standing) if matches!(standing.verdict, Verdict::Forked(_))
         ));
         assert_eq!(shown(&w, who)?, value("a"));
@@ -515,7 +515,7 @@ fn receipts_under_different_lists_never_add_up() -> Outcome {
     };
     let next = ListVersion::FIRST.next().ok_or("a second list")?;
     let held = |w: &World| -> Outcome<bool> {
-        let standing = w.mesh.node(reader)?.standing_of(&covered.header().id());
+        let standing = w.mesh.node(reader)?.standing_of(&covered.header().id())?;
         Ok(standing.ok_or("held")?.verdict == Verdict::Accepted)
     };
     let (one, other) = (receipt(&w, a, ListVersion::FIRST)?, receipt(&w, b, next)?);

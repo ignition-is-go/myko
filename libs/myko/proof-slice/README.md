@@ -167,7 +167,7 @@ An entry whose signer nothing names is tried once as it arrives and is in no rec
 
 A node opens by making the answer again from its journal and correcting any shelf that differs, so a node that stopped at any point opens as if it had never stopped.
 
-**A node whose journal failed is stopped.** A commit that returns an error may still be stored, and nobody can say which until the journal is read again. So the node forgets what it holds and answers nothing more, though the journal may work again at the next call. Every call that can fail returns the journal's error, `shown` and `level` answer `Stopped`, and `Node::failure` gives the reason. `Node::close` hands the journal back, and `Node::open` starts from what it stored. The node could not do less. If it went on from the state before the commit, it would sign a second entry for a number that is stored.
+**A node whose journal failed is stopped.** A commit that returns an error may still be stored, and nobody can say which until the journal is read again. So the node forgets what it holds and answers nothing more, though the journal may work again at the next call. Every read of what it holds returns a `Result` with the journal's error, and a test looks at the signature of each, `shown` and `level` answer `Stopped`, and `Node::failure` gives the reason. `Node::close` hands the journal back, and `Node::open` starts from what it stored. The node could not do less. If it went on from the state before the commit, it would sign a second entry for a number that is stored.
 
 An arrival and every entry it moves to another shelf are stored in one journal commit (measured, `an_arrival_and_what_it_moves_are_stored_together_or_not_at_all`).
 
@@ -497,6 +497,7 @@ A walk copies what a node wants of a root from one other node. It is a function 
 ```text
 want(root, parts)          what this node copies from now on
 walk(root, source)         start a walk from the node with that key
+walk_within(.., limits)    the same, with what the source may cost
 ask(walk, space)           the next ask, or nothing when the walk is done
 serve(asker, ask, space)   the source's reply, of about that many bytes
 take_reply(walk, reply)    take what it brought
@@ -545,9 +546,58 @@ The same premise let a reply speak for more than it was asked. Two walks can run
 
 What moved out goes on costing its changes. A build that does not know what places an entity in another cannot answer what one contains, and always has a gap there.
 
-**How a walk ends.** From a source that holds something the asker lacks and may read, each walk brings it, however small the room. A reply holds at least one entry, or says something of at least one header. `Walk::end` says why a walk is over. `Through` is that the source was asked for all that is lacking, and `Node::missing` names what it did not give. `Refused` is that the source answers nothing of the root. `BrokenOff` is that it brought too little for what it was asked, or gave entries the node does not take. A walk goes over each header once, and over the headers again only when a new receipt or signer came to light. A page that says there is more and brings nothing of a chain that counts uses up a credit. There are as many credits as chains and one more, and each page that brings such an entry gives one back. So a source that lies cannot keep a walk running with what anyone can sign. It cannot make an answer complete either, since only a node of the owner is believed.
+**How a walk ends.** From a source that holds something the asker lacks and may read, each walk brings it, however small the room. A reply holds at least one entry, or says something of at least one header. `Walk::end` says why a walk is over.
+
+- `Through`: the source was asked for all that was lacking when the last pass over it began. `Node::missing` names what it did not give.
+- `Refused`: the source answers nothing of the root.
+- `BrokenOff`: the node went past something that it did not take and was not given again, or it was told to copy nothing more. No fault of the source shows.
+- `Full`: the source gave more that this node does not believe than there was room for. No fault of the source shows here either.
+- `Fault`: the source does not answer as a node does. It names what the source did. Another one is worth asking.
+
+**What a source can cost.** A source proves nothing by answering, and a stranger can sign entries without end. So every reply costs the walk one of the replies that may bring nothing (`Limits::idle`, 1,024 if nothing else is said). An entry that the node believes gives one back. A node believes an entry that is permitted, or that waits in a chain which a node of the owner gave. A reply costs none when it filled the room for what is not believed, or got past something that the asker had named by itself. Both are bounded without the source. An entry that is kept and not believed takes up room (`Limits::unproved`, 8 MiB if nothing else is said). That is counted for each source over all of its walks, and a note says it on the disk. A slow source, one that restarts and one that holds a part only are never at fault by this (measured, `tests/walk_histories.rs`, with 12 replies that may bring nothing and replies down to one byte of room).
+
+| What a source can make the asker do | What bounds it |
+| --- | --- |
+| Ask once more | `Limits::idle`, the entries that the asker comes to believe, `Limits::unproved`, and in each pass the chains and headers that the asker named by itself |
+| Give the same entries again, in any order | The ends of the branches that it gave only move forward. The rest costs a reply |
+| Walk to a far number that a receipt names | Only the end of the run, or a header that is held, is free. Each other step costs a reply |
+| Ask about all headers again | It costs a reply each time after the first of a pass |
+| Go through all of it once more | A walk that went on, an entry that has room by now, or a chain that came to count with entries out of their place. Room comes only from entries that are believed, and such a chain counts once |
+| Keep entries of strangers, refused ones and ones that wait | `Limits::unproved` for each source, over all walks and restarts |
+| Keep the two foundings of a root | Their ids are known before they come |
+| Keep what it says of headers | `Limits::unproved` once more, in memory, while the walk is open |
+| Remember entries that had no place | The same room. When it is used up the walk is not called through |
+| Send a longer ask | The chains of an ask are counted anew each time, and end where the room does |
+| List older entries of a chain | Twice for each chain that was listed, and for no other |
+| Write a longer bookmark | It holds the place, the count of replies, and the ends of branches that the asker holds. No name that only the source knows is in it, save the id of the chain that it stopped at |
+| Move another walk forward | Only the place of a node of the owner is lent to another source |
+| Remove the place of another source | It has one place, its own |
+| Go on with a new count after a cut | The replies that brought nothing are in the bookmark |
+| Change an end that was reached | A reply after the end is not read |
+| Look at one header many times for one reply | Counts that overlap are looked at once. Each part and each count of a header is taken once |
+| Look at all receipts for one head | A head is looked up by its chain |
+| Look at all that is charged for each entry | Once for a reply |
+| Call a part known from the founding on, or explain a header | Only a node of the owner is believed |
+| Say that it gave everything | An entry that it gave, and that was not taken, has to come again before the walk is `Through` |
+| Make one reply long | The transport sets the limit |
+
+What is left to trust. A writer that is permitted can sign without end, and each entry is one that the asker wants. A node of the owner can name signers without end. A caller that asks many sources gives each its own room.
+
+Nineteen kinds of sources that lie, and a mix of them, ended every walk within these bounds. An honest walk after them brought everything (measured, `tests/walk_liar_histories.rs`).
 
 **A walk that stops.** A source keeps nothing about an asker. An asker works out each ask from what it holds. So a walk cut anywhere goes on in a new one and is given nothing twice.
+
+After each reply the asker also notes where the walk goes on. That is after a chain, or at a header it asks about. The note holds what the asker found out by itself. The note is one small record for each root and source, in the notes of the journal, and the end of the walk removes it. So each reply that was taken counts, also when every walk is cut after one reply and when the node was stopped in between.
+
+- What is held does not say where a walk was. A chain with nothing new looks the same before and after it was asked about. An asker without a note could begin at a chance place, and then only most replies count. So the note is new durable state (inferred).
+- A reply that ends inside a chain moves the walk past the chains before that one. It stays before a chain with an entry that the asker did not take.
+- The first walk from another source goes on where the furthest one from a node of the owner is. From then on each source has its own place. So a chain that only one source has is asked for from that source, and a source that never comes back hides nothing.
+- A walk that went on in the middle goes to the end and then once through all of it. Only then is its end `Through`. That second pass costs as much as a walk that brings nothing. It can be cut too, and the next walk goes on in it. So walks that are cut after every reply come to `Through`, after as many replies as one whole walk and one that brings nothing (measured, `tests/walk_cuts.rs`). `Walk::is_resumed` then says that the pass began in an earlier walk, so what came to the source since needs one more.
+- The place also says which parts each reply so far called known from the founding on. The place of a source that is not believed says that of none.
+
+With 1,000 chains, replies of 4,000 bytes and one entry in each chain, a walk that was not cut took 417 replies. Walks cut after each reply took 417, also with a restart after each. With two sources in turn and a restart after every 5 they took 457. What was held was the same, byte for byte (measured, `tests/walk_cuts.rs`).
+
+**A walk and the voters.** An entry that a walk brings goes the way of any other. If it carries a decided version, the node takes the version as one that was decided here. `Node::newest` answers it, no vote of this node goes to another change at it, and an open try for it ends without an outcome. Only a try in a round that led to that version keeps its round, since the next version can be proposed in it. The caller of `Node::decide` reads `Node::newest` or `Node::waiting` after a walk to learn that its try is over. When late votes then finish the version once more, the outcome has no entry, since one carries it already. Promises, votes and notes are no entries, and no walk gives them. A reader who may not read the record gets the header of the entry that carries the decision, and nothing of the record or its votes.
 
 **A part that changes.** A wider part fetches the content of headers the node has already. A narrower one asks for less from then on and drops nothing, since no node can tell yet how many others keep a copy. `Node::stop_copying` ends the copying of a root, forgets what was noted of it and keeps every entry. To drop content needs a role that says who keeps it, and unit 8, Trimming, brings that.
 
@@ -557,7 +607,7 @@ What moved out goes on costing its changes. A build that does not know what plac
 
 A quarantine limit goes with one rule. An entry that a walk brings from a node on the owner's list needs no room. Such a source gives only chains that something named there, and the asker may not be shown what names them. Without the rule a node with a narrow part refuses the headers of such a chain, cannot check what follows them, and is never complete. In a scratch copy that kept nothing of a signer that nothing names, 8,000 histories passed with the rule. With a note of each refused entry in its place, 17 of 4,000 failed (measured). An entry refused outside a walk leaves no trace, and the next walk brings it from the first of its chain on, since an ask lists what the node holds.
 
-A transport proves the key of each end before the first ask, sets the limit of bytes for each reply and for each ask, runs one walk for each root and source, and starts a new one when a connection comes back or a source says it has more. `Node::newest` is what two nodes compare to learn whether a new walk can bring newer entries. The first ask of a walk does not serve for that, since it is of as many chains as fit in the room. `myko-peer` does this for any connection, and `myko-iroh` runs it over iroh.
+A transport proves the key of each end before the first ask, sets the limit of bytes for each reply and for each ask, runs one walk for each root and source, and starts a new one when a connection comes back or a source says it has more. `Node::newest_digest` is what two nodes compare to learn whether a new walk can bring newer entries. The first ask of a walk does not serve for that, since it is of as many chains as fit in the room. `myko-peer` does this for any connection, and `myko-iroh` runs it over iroh.
 
 #### What a walk costs
 
@@ -581,6 +631,14 @@ One asker that lacked 1,000,000 entries of one chain, over 1,000 notes, in repli
 | What one note contains, 101 notes | 656 | 4.5 MB | 538 MB | 82 s | 7.8 s | 3.2 GiB |
 
 Both sides grow in line with the entries from 30,000 on (measured at 30,000, 100,000 and 1,000,000). An asker of one note holds a header of every entry in the chain, and those are most of its memory.
+
+A walk that brings nothing goes over every chain, a few with each ask. Each ask and its answer look at the chains of that ask alone (measured, both nodes in one process, `MYKO_CHAINS` with `tests/walk_idle.rs`). Before, each looked at all chains.
+
+| Chains | Replies of 16 KiB | Time | Before | Replies of 1 MiB | Time | Before |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2,000 | 21 | 5 ms | 52 ms | 1 | 5 ms | 9 ms |
+| 8,000 | 84 | 29 ms | 500 ms | 2 | 45 ms | 75 ms |
+| 32,000 | 334 | 203 ms | 6.7 s | 6 | 217 ms | 179 ms |
 
 An ask that claims to have nothing, or a number no chain has, costs the source one reply of the space given. Finding what to give also takes steps in memory. They are bounded by what the asker may read and asks for again.
 
@@ -644,9 +702,10 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **A grant has no role as holder.** The roadmap's Grant row says "This principal may read or write this thing and what it contains". The scope of one subject comes from the case bodies, not from that row.
 - **A grant covers one subject and not what it contains.** The roadmap says "Access follows edges" and that a grant on a project covers what the project contains. The scopes built here are a root, a type and a subject. A walk of what an entity contains needs the right to every entity of the root. A scope that follows containment has to say who may move something into it.
 - **Nothing drops content.** A node that narrows or stops copying keeps all it held. Dropping comes with roles that say who keeps a copy.
-- **A walk lists the newest entry of every chain that counts.** That is about 170 bytes a chain. An ask is of as many chains as fit in the room and the next one goes on after them. It does not grow with entries. A chain whose signer nothing names is not listed.
-- **A walk that is always cut before its last window never reaches the later chains.** A transport that gives each walk fewer replies than there are windows has to know that.
+- **A walk lists the newest entry of every chain that counts.** That is about 170 bytes a chain. An ask is of as many chains as fit in the room and the next one goes on after them. It does not grow with entries. A chain whose signer nothing names is listed only to a source that gave an entry of it.
+- **What a source that is not believed says of headers is kept only while its walk is open.** When that walk is cut, the next one goes on after those headers. They stay a gap that `Node::missing` names. The pass that follows the end asks about them again.
 - **A node of the owner is trusted about two things.** They are what a header hides, and which chains count. One that gives the header of a stranger's entry leaves a gap that no honest source explains.
+- **The least of all replies can put an honest source at fault.** That takes a room of a few bytes and more than `Limits::idle` numbers in a row that a receipt names and the asker has no header of. In a room for one more entry the source gets past thousands with each reply (inferred).
 - **An authorized writer can keep a walk running.** It can sign new valid entries as fast as it is asked, and each is one that the asker wants.
 - **An offer that nobody took up stays with the node that heard it.** No walk tells another node of the borrower about the lender's chain before the offer is accepted, save when a node of the owner gives it.
 - **Builds that disagree on what places an entity give different answers.** A label is taken from a build that knows the type, and nothing compares the two readings.
@@ -1199,11 +1258,62 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 514 | myko-node | A grant to a principal the source does not know leaves no part unsure | `a_grant_to_a_principal_nobody_knows_yet_leaves_no_part_unsure` (`tests/walks.rs`) | yes |
 | 515 | myko-node | A source does not say that such a grant is not the asker's | `a_source_leaves_open_what_it_cannot_say` (`tests/walks.rs`) | yes |
 | 516 | myko-node | A build that reads no container is never sure of what one contains | `a_build_that_reads_no_container_is_never_sure_of_what_one_contains` (`tests/walks.rs`) | yes |
+| 517 | myko-node | Where a walk is is noted after each reply | `walks_that_are_always_cut_bring_a_thousand_chains` (`tests/walk_cuts.rs`) | yes |
+| 518 | myko-node | A walk that began in the middle goes through all of it before it is through | `a_walk_that_went_on_is_through_only_after_every_chain` (`tests/walk_cuts.rs`) | yes |
+| 519 | myko-node | A source goes on from its own place, though another one is further | `a_source_that_never_came_back_hides_no_chain_of_another` (`tests/walk_cuts.rs`) | yes |
+| 520 | myko-node | A source that was not asked before goes on where the furthest one of the owner is | `another_source_goes_on_where_the_first_one_was` (`tests/walk_cuts.rs`) | yes |
+| 521 | myko-node | The place of a source that is not believed makes no part sure | `a_part_is_not_sure_by_the_word_of_a_source_that_is_not_believed` (`tests/walk_cuts.rs`) | yes |
+| 522 | myko-node | Each reply that moves a walk on says which parts the source knows | `a_part_is_not_sure_by_the_word_of_a_source_that_is_not_believed` (`tests/walk_cuts.rs`) | yes |
+| 523 | myko-node | A page moves the walk past the chains before the one it ends in | `chains_that_nothing_names_are_passed_like_any_other` (`tests/walk_cuts.rs`) | yes |
 | 524 | myko-node | A page moves the walk past no chain that it broke off in | `a_walk_that_was_cut_goes_on_and_gives_nothing_twice` (`tests/walks.rs`) | yes |
-| 527 | myko-node | A page with the foundings moves the walk past no chain | `a_walk_that_was_cut_goes_on_and_gives_nothing_twice` (`tests/walks.rs`) | yes |
+| 525 | myko-node | A page moves the walk past no chain with an entry that was not taken | `an_entry_that_came_damaged_is_asked_for_again` (`tests/walk_cuts.rs`) | yes |
+| 526 | myko-node | A page moves the walk past no chain that the source has another branch of | `the_other_branch_of_a_chain_comes_by_walks_that_are_cut` (`tests/walk_cuts.rs`) | yes |
+| 527 | myko-node | A page with the foundings moves the walk past no chain | `foundings_that_come_first_move_a_walk_past_no_chain` (`tests/walk_cuts.rs`) | yes |
+| 528 | myko-node | A walk goes on after the headers it asked about | `headers_that_stay_in_question_do_not_hold_up_a_walk_that_is_cut` (`tests/walk_cuts.rs`) | yes |
+| 529 | myko-node | How far back a walk listed a forked chain is noted | `the_other_branch_of_a_chain_comes_by_walks_that_are_cut` (`tests/walk_cuts.rs`) | yes |
+| 530 | myko-node | What the source gave of a forked chain is noted | `the_other_branch_of_a_chain_comes_by_walks_that_are_cut` (`tests/walk_cuts.rs`) | yes |
+| 531 | myko-node | The chains that nothing names are noted while the walk is before them | `chains_that_nothing_names_are_passed_like_any_other` (`tests/walk_cuts.rs`) | yes |
+| 532 | myko-node | A node that stops copying forgets where its walks were | `a_node_that_stops_copying_forgets_where_a_walk_was` (`tests/walk_cuts.rs`) | yes |
+| 533 | myko-node | A reply that comes after a node stopped copying notes nothing | `a_node_that_stops_copying_forgets_where_a_walk_was` (`tests/walk_cuts.rs`) | yes |
+| 534 | myko-node | A source that refuses keeps its place | `a_source_that_refuses_keeps_its_place` (`tests/walk_cuts.rs`) | yes |
 | 535 | myko-node | A stopped node answers no question about a copy, and gives the error of its journal | `a_received_entry_that_is_not_stored_is_not_answered_for` (`tests/journal_failure.rs`) | yes |
-| 536 | myko-node-store | A note reaches the disk after every entry that waits | `a_note_reaches_the_disk_after_every_entry_that_waits` (`node-store/tests/notes.rs`) | yes |
+| 536 | myko-node-store | A note reaches the disk in one commit with every entry that waits | `a_note_is_stored_at_once_with_every_entry_that_waits` (`node-store/tests/notes.rs`) | yes |
 | 537 | myko-journal-redb | A journal of an older layout is refused by name | `a_journal_of_an_older_layout_is_refused_by_name_and_left_as_it_was` (`node-store/tests/refused_files.rs`) | yes |
+| 538 | myko-node | A place before the first chain that is taken over says nothing of any part | `a_place_before_the_first_chain_leaves_no_part_unsure` (`tests/walk_cuts.rs`) | yes |
+| 539 | myko-node | An entry that carries a version ends the open try for it | `a_walk_ends_the_try_for_a_version_that_it_brings` (`tests/walk_decisions.rs`) | yes |
+| 540 | myko-node | A try that ends so leaves its round to the node as its own | `no_version_is_decided_two_ways_and_every_one_can_be_decided` (`tests/rounds.rs`) | yes |
+| 541 | myko-node | A try whose round led to the version keeps its round | `a_late_vote_after_a_walk_writes_no_second_entry` (`tests/walk_decisions.rs`) | yes |
+| 542 | myko-node | An older version ends no try for a later one | `no_version_is_decided_two_ways_and_every_one_can_be_decided` (`tests/rounds.rs`) | yes |
+| 543 | myko-node | A try that goes on in its round is for the next version from then on | `a_try_for_the_next_version_outlives_an_entry_that_arrives` (`tests/walk_decisions.rs`) | yes |
+| 544 | myko-node | A version that an entry carries is not written again | `a_late_vote_after_a_walk_writes_no_second_entry` (`tests/walk_decisions.rs`) | yes |
+| 545 | myko-node | The notes of walks and those of a voter are told apart | `a_voter_that_walks_keeps_both_kinds_of_notes` (`tests/walk_decisions.rs`) | yes |
+| 546 | myko-node | A sweep leaves what the voters decided | `a_sweep_leaves_what_the_voters_decided` (`tests/walk_decisions.rs`) | yes |
+| 547 | myko-journal | A note that is removed is gone, in the order of the edits | `the_memory_journal_keeps_the_journal_contract` (journal `src/memory.rs`), `the_redb_journal_keeps_the_journal_contract` (journal-redb) | yes |
+| 548 | myko-node | A walk ends when more replies than its limit brought nothing | `a_far_number_is_not_walked_to_one_by_one` (`tests/walk_liars.rs`) | yes |
+| 549 | myko-node | An entry of a stranger pays for no reply | `strangers_do_not_pay_for_replies_that_bring_nothing` (`tests/walk_liars.rs`) | yes |
+| 550 | myko-node | An entry that is believed pays for one reply | `entries_that_are_believed_pay_for_replies_that_bring_nothing` (`tests/walk_liars.rs`) | yes |
+| 551 | myko-node | What is kept and not believed stays within the room of its source, over walks and restarts | `many_walks_from_one_source_share_its_room` (`tests/walk_liars.rs`) | yes |
+| 552 | myko-node | An entry that is believed later gives its room back | `an_entry_that_is_believed_later_leaves_its_room_to_others` (`tests/walk_liars.rs`) | yes |
+| 553 | myko-node | What a node of the owner gives takes up no room | `a_node_of_the_owner_is_charged_for_nothing` (`tests/walk_liars.rs`) | yes |
+| 554 | myko-node | What an unbelieved source says of headers takes up room | `a_header_is_not_placed_by_the_word_of_a_source_that_is_not_believed` (`tests/walks.rs`) | yes |
+| 555 | myko-node | A node that stops copying gives the room back | `a_node_that_stops_copying_gives_the_room_back` (`tests/walk_liars.rs`) | yes |
+| 556 | myko-node | A walk that had no room for something is not through | `whatever_a_source_says_a_walk_ends_and_keeps_a_bounded_amount` (`tests/walk_liar_histories.rs`) | yes |
+| 557 | myko-node | An entry that was given and not taken has to come again before a walk is through | `whatever_a_source_says_a_walk_ends_and_keeps_a_bounded_amount` (`tests/walk_liar_histories.rs`) | yes |
+| 558 | myko-node | The same holds over a cut | `an_entry_that_was_not_taken_is_remembered_over_a_cut` (`tests/walk_liars.rs`) | yes |
+| 559 | myko-node | The replies that brought nothing are counted over cuts | `replies_that_bring_nothing_are_counted_over_walks_that_are_cut` (`tests/walk_liars.rs`) | yes |
+| 560 | myko-node | The place of a source that is not believed is lent to no other, and says nothing of the parts | `the_place_of_a_source_that_is_not_believed_is_its_own` (`tests/walk_liars.rs`) | yes |
+| 561 | myko-node | Only a header that is held, or the end of a run, is passed for free | `a_far_number_is_not_walked_to_one_by_one` (`tests/walk_liars.rs`), `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
+| 562 | myko-node | Only a chain that was listed is listed further back | `a_source_that_always_has_one_more_stranger_is_left` (`tests/walk_liars.rs`) | yes |
+| 563 | myko-node | A reply after the end changes nothing | `a_reply_that_comes_late_leaves_the_end_as_it_was` (`tests/walk_liars.rs`) | yes |
+| 564 | myko-node | An answer that fits no ask is a fault, and no refusal | `an_answer_about_nothing_that_was_asked_is_a_fault` (`tests/walk_liars.rs`) | yes |
+| 565 | myko-node | A last page that came damaged is asked for again | `a_last_page_that_came_damaged_is_asked_for_again` (`tests/walk_liars.rs`) | yes |
+| 566 | myko-node | What is said twice of a header is looked at once | `counts_that_are_said_again_cost_nothing` (`tests/walk_liars.rs`) | yes |
+| 567 | myko-node | The pass that ends a walk goes on over cuts | `walks_that_are_always_cut_come_to_the_end` (`tests/walk_cuts.rs`) | yes |
+| 568 | myko-node | A walk that was left with nothing to ask begins again | `a_walk_that_was_left_with_nothing_to_ask_begins_again` (`tests/walk_cuts.rs`) | yes |
+| 569 | myko-node | A chain that is named after the walk passed it is asked for | `whatever_a_source_says_a_walk_ends_and_keeps_a_bounded_amount` (`tests/walk_liar_histories.rs`) | yes |
+| 570 | myko-node | An entry of another chain says nothing of the one it is listed for | `an_entry_of_another_chain_says_nothing_of_the_one_it_is_listed_for` (`tests/walks.rs`) | yes |
+| 571 | myko-node | Every read of a stopped node answers the error of its journal | `every_read_of_a_node_can_answer_with_an_error` (`tests/journal_failure.rs`) | yes |
+| 572 | myko-node | The end of a transaction is shown only to one who reads all of the root | `the_end_of_a_transaction_is_not_shown_to_one_who_reads_a_part` (`tests/walks.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
@@ -1246,7 +1356,13 @@ Rows 430 to 516 came with Walks, and were written again when it stopped taking a
 
 Rows 517 to 538 came when a walk that is cut began to go on, and when Walks met a node that stops. 32 changes were made one at a time, and 31 made a test fail (measured). Row 538 came from 10 of 60,000 random histories, where a whole walk left its parts unsure. Row 535 is ten of them, one for each question. The one left lists a subject that holds no field and no removal. The state drops such a subject, so the check is a second guard (inferred).
 
+Rows 539 to 547 came when Walks and Strict commit were joined. 43 changes to that code were made one at a time, 32 of them the ones of rows 517 to 538 again. 42 made a test fail (measured). The one left is the second guard named above, and its run was stopped before it ended. Rows 527, 539 and 543 needed a new fixed test. Before, row 527 failed only for some orders of the chain ids, and row 539 only in the random rounds.
+
+Rows 548 to 572 came when a source that lies was found to keep a walk going for ever, and when the undo was joined. 44 rules were broken one at a time, and 42 made a test fail (measured). Fifteen of them were caught only after a test was added. The two left are second guards: a chain that had no room is not listed at once, and an entry that the walk passed is not taken for the end of a branch again. What each saves is a reply, and replies are bounded without them (inferred).
+
 `tests/walk_histories.rs` compares a node with a plain statement of what its parts should hold and answer. Its histories hold grants, also to principals that no source knows, removals, lendings, level decisions, moves, forks, parts that change, ends of copying and restarts. The sources are partial, behind, or handed what they hold without ever walking, and some lie. Replies have room for one entry or for thousands. Several walks run at once, and their replies cross. Commits fail. Histories 100,000 to 179,999 ended with no failure in 5,146,271 walks (measured). 155,484 walks were cut, 254,104 replies crossed others, 56,231 walks were from a liar and 58,728 commits failed. 616,076 answers were complete and 765,898 said what they lacked. An earlier generator had each reply arrive before the next ask of any walk, so it missed the fault that row 490 holds.
+
+Since the join its histories mix walks with decisions. The owner's nodes ask for versions of notes and links, and their messages are lost, repeated and late while walks bring the entries. Histories 200,000 to 229,999 ended with no failure (measured). They made 2,486,756 walks, 589,621 messages between voters and 57,501 decisions. 50,832 commits failed, 6,626 of them of a voter that acted on a message or a wish of its own. 19 versions were finished by late votes after an entry had brought them.
 
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
 

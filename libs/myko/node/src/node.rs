@@ -290,6 +290,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.refused = BTreeSet::new();
             self.tree = Tree::default();
             self.walks = Walks::default();
+            self.seen = BTreeMap::new();
             self.deciding = deciding::Deciding::default();
         }
         result
@@ -319,9 +320,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The root a chain is under, when this node holds its first entry.
-    #[must_use]
-    pub fn root_of(&self, chain: &ChainId) -> Option<Root> {
-        self.engine.opening(chain).map(|(_, root)| root)
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn root_of(&self, chain: &ChainId) -> Result<Option<Root>, JournalError> {
+        self.running()?;
+        Ok(self.engine.opening(chain).map(|(_, root)| root))
     }
 
     #[must_use]
@@ -337,9 +342,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Whether this node has seen `key`, which something permitted names,
     /// sign two entries with one number. It is a report. What a fork holds back is
     /// decided for each chain, from the forked number up.
-    #[must_use]
-    pub fn is_frozen(&self, key: &PublicKey) -> bool {
-        self.engine.is_frozen(key)
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn is_frozen(&self, key: &PublicKey) -> Result<bool, JournalError> {
+        self.running()?;
+        Ok(self.engine.is_frozen(key))
     }
 
     /// Whether this node accepts `entry` for now: by its own clock alone,
@@ -350,19 +359,25 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// An entry that is not provisional can still name in
     /// [`Standing::lacks`] what could show that it was withdrawn.
     /// [`Standing::is_settled`] asks for neither.
-    #[must_use]
-    pub fn is_provisional(&self, entry: &EntryId) -> bool {
-        self.engine
-            .standing(entry)
-            .is_some_and(|standing| standing.provisional)
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn is_provisional(&self, entry: &EntryId) -> Result<bool, JournalError> {
+        let standing = self.standing_of(entry)?;
+        Ok(standing.is_some_and(|standing| standing.provisional))
     }
 
     /// How this node's checks answer for an entry it holds, as of the last
     /// time the node read its clock. It says why a quarantined or a held
     /// entry is where it is.
-    #[must_use]
-    pub fn standing_of(&self, entry: &EntryId) -> Option<Standing> {
-        self.engine.standing(entry)
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn standing_of(&self, entry: &EntryId) -> Result<Option<Standing>, JournalError> {
+        self.running()?;
+        Ok(self.engine.standing(entry))
     }
 
     /// The verdict of [`Node::standing_of`].
@@ -371,15 +386,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// Returns the journal's error once it has failed.
     pub fn verdict_of(&self, entry: &EntryId) -> Result<Option<Verdict>, JournalError> {
-        self.running()?;
-        Ok(self.standing_of(entry).map(|standing| standing.verdict))
+        let standing = self.standing_of(entry)?;
+        Ok(standing.map(|standing| standing.verdict))
     }
 
     /// How many times this node tried an entry or judged one, since it
     /// opened. The cost of an arrival is counted by it.
-    #[must_use]
-    pub const fn judgments(&self) -> u64 {
-        self.engine.judgments()
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn judgments(&self) -> Result<u64, JournalError> {
+        self.running()?;
+        Ok(self.engine.judgments())
     }
 
     /// Compares what the node answers, and what its journal stores, with
@@ -825,30 +844,44 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// The control types that a decision under `root` used and this build
     /// does not read. A node must judge by every control type, so while there
     /// is one it serves nothing of the root.
-    #[must_use]
-    pub fn unread(&self, root: &Root) -> Vec<&str> {
-        self.levels.unread(root, &self.build)
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn unread(&self, root: &Root) -> Result<Vec<&str>, JournalError> {
+        self.running()?;
+        Ok(self.levels.unread(root, &self.build))
     }
 
     /// Whether this node may serve what it holds of `root`. A node that holds
     /// a package because the level is above what it reads still serves.
-    #[must_use]
-    pub fn serves(&self, root: &Root) -> bool {
-        self.engine.holds_founding(root) && self.unread(root).is_empty()
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn serves(&self, root: &Root) -> Result<bool, JournalError> {
+        Ok(self.unread(root)?.is_empty() && self.engine.holds_founding(root))
     }
 
     /// The fields this node holds of a subject that its build does not know.
     /// It keeps them and passes them on. Empty when the build states no
     /// fields for the type.
-    #[must_use]
-    pub fn unknown_fields(&self, root: Root, ty: &TypeName, subject: &Subject) -> Vec<&str> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn unknown_fields(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+    ) -> Result<Vec<&str>, JournalError> {
+        self.running()?;
         let Some(known) = self.build.fields_of(ty) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        self.state
-            .fields_of(root, ty, subject)
-            .filter(|field| !known.contains(*field))
-            .collect()
+        let fields = self.state.fields_of(root, ty, subject);
+        Ok(fields.filter(|field| !known.contains(*field)).collect())
     }
 
     /// Says under `root` which majors this build reads, when that is not
@@ -1142,17 +1175,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The migrations under `root` that wrote values and whose level is not
     /// published, as the package and the major each goes to.
-    #[must_use]
-    pub fn unpublished(&self, root: Root) -> Vec<(Arc<str>, u32)> {
-        self.state
-            .migrations(root)
-            .into_iter()
-            .filter(|(package, major)| {
-                self.levels
-                    .of(&root, package)
-                    .is_some_and(|at| *major > at.level)
-            })
-            .collect()
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn unpublished(&self, root: Root) -> Result<Vec<(Arc<str>, u32)>, JournalError> {
+        self.running()?;
+        let mut written = self.state.migrations(root);
+        written.retain(|(package, major)| {
+            self.levels
+                .of(&root, package)
+                .is_some_and(|at| *major > at.level)
+        });
+        Ok(written.into_iter().collect())
     }
 
     /// The one change that raises each of these packages, and the version of
@@ -1294,18 +1329,35 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns an error if the journal fails. A verdict is not an error.
     /// The node is stopped then, as [`Node::failure`] says.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Verdict, JournalError> {
+        self.running()?;
+        match Unverified::decode(bytes) {
+            Ok(unverified) => {
+                let verdict = self.admit(unverified, |_, _| Ok(true))?;
+                // Nothing is turned away here.
+                Ok(verdict.unwrap_or(Verdict::Duplicate))
+            }
+            Err(malformed) => Ok(Verdict::Refused(Refusal::Malformed(malformed))),
+        }
+    }
+
+    /// Takes an entry when `is_wanted` says so. It is asked of an entry that
+    /// has its place here and is not held yet, or as a header alone. `None`
+    /// when it says no, and then nothing is kept.
+    fn admit(
+        &mut self,
+        unverified: Unverified,
+        is_wanted: impl FnOnce(&mut Self, &Kept) -> Result<bool, JournalError>,
+    ) -> Result<Option<Verdict>, JournalError> {
         self.expire()?;
-        let unverified = match Unverified::decode(bytes) {
-            Ok(unverified) => unverified,
-            Err(malformed) => return Ok(Verdict::Refused(Refusal::Malformed(malformed))),
-        };
         let header = unverified.header();
         let known = match header.opening() {
             Some(opening) => Some(opening),
             None => self.engine.opening(&header.chain()),
         };
         let Some(opening) = known else {
-            return Ok(Verdict::Refused(Refusal::UnknownChain(header.chain())));
+            return Ok(Some(Verdict::Refused(Refusal::UnknownChain(
+                header.chain(),
+            ))));
         };
         // NOTE(ts): before the signature is checked, so what this node does not
         // copy costs it no more than reading a header.
@@ -1314,30 +1366,30 @@ impl<J: Journal, S: Signer> Node<J, S> {
             && !self.is_copied(&root)
             && !(header.founds() == Some(root) && self.engine.awaits_founding(&root))
         {
-            return Ok(Verdict::NotCopied(root));
+            return Ok(Some(Verdict::NotCopied(root)));
         }
         let verified = match unverified.verify(&opening.0) {
             Ok(verified) => verified,
-            Err(unsound) => return Ok(Verdict::Refused(Refusal::Unsound(unsound))),
+            Err(unsound) => return Ok(Some(Verdict::Refused(Refusal::Unsound(unsound)))),
         };
         let durable = match verified.placed() {
             Placed::Durable(durable) => durable,
             // NOTE(ts): a transient entry is held in memory for its lifetime
             // and never journaled. This build has no such memory yet.
-            Placed::Transient(_) => return Ok(Verdict::Unjudged(Missing::Transient)),
+            Placed::Transient(_) => return Ok(Some(Verdict::Unjudged(Missing::Transient))),
         };
         let id = durable.header().id();
         let held = self.engine.kept(&id).map(Kept::is_full);
         if held == Some(true)
             || (held.is_some() && matches!(durable.delivery(), Delivery::Withheld(_)))
         {
-            return Ok(self.again(&id));
+            return Ok(Some(self.again(&id)));
         }
         let kept = Kept::of(&durable, opening);
         if held != Some(true)
             && let Some(lender) = self.uninvited(&kept)
         {
-            return Ok(Verdict::NotCopied(lender));
+            return Ok(Some(Verdict::NotCopied(lender)));
         }
         // NOTE(ts): an entry with no place in its chain is not kept. One
         // whose content is refused is, since the entries after it link to
@@ -1345,18 +1397,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if held.is_none()
             && self.engine.would(&kept).verdict == Verdict::Refused(Refusal::BrokenLink)
         {
-            return Ok(Verdict::Refused(Refusal::BrokenLink));
+            return Ok(Some(Verdict::Refused(Refusal::BrokenLink)));
+        }
+        if !is_wanted(self, &kept)? {
+            return Ok(None);
         }
         self.take(durable, kept)?;
         self.look_for_forgotten(&opening.1, &id);
         self.end_overtaken()?;
         let verdict = self
-            .standing_of(&id)
+            .engine
+            .standing(&id)
             .map_or(Verdict::Duplicate, |standing| standing.verdict);
         if matches!(verdict, Verdict::Refused(_)) {
             self.refused.insert(id);
         }
-        Ok(verdict)
+        Ok(Some(verdict))
     }
 
     /// The answer to an entry this node already holds. A sender that was

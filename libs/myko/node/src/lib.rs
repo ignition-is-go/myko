@@ -22,7 +22,7 @@ pub use env::{Clock, Entropy, Env};
 pub use level::{Build, LevelReading, LevelRefused, Migration, ReadContainer, Readiness, Upgrade};
 pub use node::{
     Disagreement, Draft, Identity, Node, Outcome, Step, Waiting, WriteError,
-    walk::{Answer, End, Gap, Learned, Taken, Walk},
+    walk::{Answer, End, Fault, Gap, Learned, Limits, Taken, Walk},
 };
 pub use standing::{Standing, reference::standing};
 pub use state::{Alternate, Shown, shown_by};

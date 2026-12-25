@@ -160,7 +160,9 @@ fn a_named_peer_has_a_place_that_no_stranger_takes() -> Outcome {
         crowd(hub, link.saturating_add(1));
         let hand = hand(link);
         hand.give(hub, &Frame::Hello(hand.proof(End::Dialer)));
-        let is_in = hub.peers().iter().any(|one| one.link == Some(hand.link));
+        let is_in = hub
+            .peers()
+            .is_ok_and(|all| all.iter().any(|one| one.link == Some(hand.link)));
         hub.closed(hand.link, 0);
         hub.release(0);
         is_in
@@ -180,7 +182,7 @@ fn a_named_peer_has_a_place_that_no_stranger_takes() -> Outcome {
     first.give(hub, &Frame::Hello(first.proof(End::Dialer)));
     hub.closed(LinkId(4000), 0);
     assert!(enters(hub, 5000, Some(origin(8))));
-    let shown = hub.peers();
+    let shown = hub.peers()?;
     let shown = shown.iter().find(|one| one.key == peer);
     assert_eq!(shown.and_then(|one| one.origin), Some(origin(8)));
     // No more than two for a peer, however many it proves its key from.

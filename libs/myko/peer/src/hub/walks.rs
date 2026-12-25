@@ -56,7 +56,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// Whether a peer lost what it might read, and may read nothing now.
     pub(super) fn is_out(&self, peer: &PublicKey) -> Result<bool, JournalError> {
         let mut lost = false;
-        for root in self.node.roots() {
+        for root in self.node.roots()? {
             if !self.reads(&root, peer)?.is_empty() {
                 return Ok(false);
             }
@@ -89,8 +89,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if !self.is_trusted(link) {
             return;
         }
+        let Some(all) = self.or_stop(self.node.roots()) else {
+            return;
+        };
         let mut roots = Vec::new();
-        for root in self.node.roots() {
+        for root in all {
             match self.or_stop(self.is_wanted(&root)) {
                 Some(true) => roots.push(root),
                 Some(false) => {}
@@ -274,7 +277,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// Looks up what the clock may have begun or ended of the rights of the
     /// peers that are connected, some at each tick.
     pub(super) fn look_again(&mut self) {
-        let roots = self.node.roots();
+        let Some(roots) = self.or_stop(self.node.roots()) else {
+            return;
+        };
         // NOTE(ts): the guests are looked up besides the others, so that many
         // of them do not make the end of a right show later.
         for of_guests in [false, true] {

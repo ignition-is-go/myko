@@ -208,7 +208,7 @@ pub async fn start(
             Box::new(|node, _, _| {
                 static COUNT: AtomicU64 = AtomicU64::new(0);
                 let number = COUNT.fetch_add(1, Ordering::Relaxed);
-                for root in node.roots() {
+                for root in node.roots()? {
                     if let Ok(draft) = relaxed(&format!("stored {number}"), "title", b"1") {
                         node.write(root, draft).ok();
                     }

@@ -65,8 +65,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// When each peer was last connected, by this node's clock. What a peer
     /// last wrote is in [`Node::holders`].
-    #[must_use]
-    pub const fn last_seen(&self) -> &BTreeMap<PublicKey, WallTime> {
-        &self.seen
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn last_seen(&self) -> Result<&BTreeMap<PublicKey, WallTime>, JournalError> {
+        self.running()?;
+        Ok(&self.seen)
     }
 }

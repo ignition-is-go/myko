@@ -400,7 +400,9 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
     ///
     /// Returns an error if the node is closed.
     pub async fn peers(&self) -> Result<Vec<Peer>, Error> {
-        self.hub(|hub| hub.peers()).await
+        self.hub(|hub| hub.peers())
+            .await?
+            .map_err(|stopped| Error::Stopped(stopped.0))
     }
 
     /// How far the node is with a root, as [`Hub::known_front`] tells it. It
@@ -410,7 +412,9 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
     ///
     /// Returns an error if the node is closed.
     pub async fn known_front(&self, root: Root) -> Result<Option<Front>, Error> {
-        self.hub(move |hub| hub.known_front(&root)).await
+        self.hub(move |hub| hub.known_front(&root))
+            .await?
+            .map_err(|stopped| Error::Stopped(stopped.0))
     }
 
     /// What happens from now on. A reader that falls behind by more than

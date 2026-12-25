@@ -145,7 +145,7 @@ fn file(disk: &Disk) -> Outcome<RedbJournal> {
 fn talk<A: Journal, B: Journal>(
     one: &mut Hub<A, Keypair>,
     two: &mut Hub<B, Keypair>,
-    told: &mut Vec<Vec<u8>>,
+    told: &mut Vec<EntryId>,
 ) -> bool {
     let link = LinkId(1);
     loop {
@@ -163,7 +163,9 @@ fn talk<A: Journal, B: Journal>(
                 quiet = false;
                 two.sent(link, *channel);
                 one.received(link, *channel, bytes, 1);
-                told.push(bytes.clone());
+                // Asked now, since a node that stopped answers nothing.
+                let named = ids_in(bytes).into_iter().chain(given_in(bytes));
+                told.extend(named.filter(|id| matches!(two.node().standing_of(id), Ok(Some(_)))));
             }
         }
         if two.stopped().is_some() {
@@ -229,12 +231,7 @@ fn what_was_told_is_in_the_file_after_any_failure() -> Outcome {
         });
         assert_eq!(failed, !runs, "step {step}: a failure went unseen");
         assert!(!failed || two.local(|_| ()).is_err(), "step {step}");
-        let held: Vec<EntryId> = told
-            .iter()
-            .flat_map(|frame| ids_in(frame).into_iter().chain(given_in(frame)))
-            .filter(|id| two.node().standing_of(id).is_some())
-            .chain(written)
-            .collect();
+        let held: Vec<EntryId> = told.iter().copied().chain(written).collect();
         named = named.saturating_add(held.len());
         drop(two);
 
@@ -290,13 +287,13 @@ fn a_node_saw_nobody_that_it_could_not_note() -> Outcome {
         let noted = node.saw([peer]);
         disk.with(|platter| platter.left = None);
         assert_eq!(
-            node.last_seen().contains_key(&peer),
+            node.last_seen().is_ok_and(|seen| seen.contains_key(&peer)),
             noted.is_ok(),
             "step {step}"
         );
         drop(node);
         if noted.is_ok() {
-            assert_eq!(open(2)?.last_seen().get(&peer), Some(&WallTime(1)));
+            assert_eq!(open(2)?.last_seen()?.get(&peer), Some(&WallTime(1)));
             break;
         }
         failures = failures.saturating_add(1);

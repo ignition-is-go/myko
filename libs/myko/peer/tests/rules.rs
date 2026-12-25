@@ -55,7 +55,7 @@ fn a_listener_says_nothing_before_the_dialer_proved_a_key() -> Outcome {
             [Out::Close(LINK, Closing::Refused)],
             "{frame:?}"
         );
-        assert!(hub.peers().iter().all(|peer| peer.link.is_none()));
+        assert!(hub.peers()?.iter().all(|peer| peer.link.is_none()));
     }
     hub.attach(LINK, BINDING, None, None, 0);
     hub.received(LINK, Channel::First, b"garbage", 0);
@@ -577,7 +577,7 @@ fn when_a_peer_was_last_seen_outlives_the_process() -> Outcome {
     let (mut net, _) = pair()?;
     let other = net.key(1)?;
     let at = |net: &Net| -> Outcome<Option<WallTime>> {
-        Ok(net.node(0)?.last_seen().get(&other).copied())
+        Ok(net.node(0)?.last_seen()?.get(&other).copied())
     };
     assert_eq!(at(&net)?, Some(WallTime(1000)));
     // While it is connected.
@@ -591,7 +591,7 @@ fn when_a_peer_was_last_seen_outlives_the_process() -> Outcome {
     net.kill(0)?;
     net.start(0)?;
     assert_eq!(at(&net)?, Some(WallTime(66_000)));
-    let peers = net.hub(0)?.peers();
+    let peers = net.hub(0)?.peers()?;
     assert!(
         peers
             .iter()
@@ -604,14 +604,14 @@ fn when_a_peer_was_last_seen_outlives_the_process() -> Outcome {
 fn a_guest_leaves_no_trace_on_the_disk() -> Outcome {
     let (mut net, _) = alone(options())?;
     let hub = net.hub(0)?;
-    let before = hub.node().last_seen().clone();
+    let before = hub.node().last_seen()?.clone();
     Hand::new("stranger").come(hub);
     hub.tick(100_000);
     hub.release(100_000);
     hub.closed(LINK, 100_001);
     hub.release(100_001);
-    assert_eq!(*hub.node().last_seen(), before);
-    assert_eq!(hub.peers(), []);
+    assert_eq!(*hub.node().last_seen()?, before);
+    assert_eq!(hub.peers()?, []);
     Ok(())
 }
 

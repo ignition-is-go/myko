@@ -356,10 +356,10 @@ fn recovery_inside_the_undo_window() -> Outcome {
         assert_eq!(mesh.node(node)?.designated(&owner)?, original);
         assert_eq!(mesh.shelf(node, &relied)?, Some(Shelf::Held));
         for key in [honest, keeper, thief, witness] {
-            assert!(!mesh.node(node)?.is_frozen(&mesh.node(key)?.key()));
+            assert!(!mesh.node(node)?.is_frozen(&mesh.node(key)?.key())?);
         }
         for key in [&higher, &lower] {
-            assert!(!mesh.node(node)?.is_frozen(&key.public()));
+            assert!(!mesh.node(node)?.is_frozen(&key.public())?);
         }
     }
 
@@ -460,7 +460,7 @@ fn recovery_inside_the_undo_window() -> Outcome {
     assert_eq!(mesh.deliver(witness, &void)?, Verdict::Accepted);
     assert_eq!(mesh.node(witness)?.designated(&owner)?, original);
     for key in [&higher, &lower] {
-        assert!(!mesh.node(witness)?.is_frozen(&key.public()));
+        assert!(!mesh.node(witness)?.is_frozen(&key.public())?);
     }
 
     // And past the window as the kept signer judged it.

@@ -35,15 +35,20 @@ fn removal_in(delivery: &Delivery) -> Option<Content> {
 
 impl<J: Journal, S: Signer> Hub<J, S> {
     /// The removals among what was stored.
-    pub(super) fn removals_in(&self, records: &[Record]) -> Vec<Going> {
-        let going = |record: &Record| {
-            Some(Going {
-                content: removal_in(record.delivery())?,
-                root: self.node.root_of(&record.header().chain())?,
-                bytes: record.delivery().encode(),
-            })
-        };
-        records.iter().filter_map(going).collect()
+    pub(super) fn removals_in(&self, records: &[Record]) -> Result<Vec<Going>, JournalError> {
+        let mut going = Vec::new();
+        for record in records {
+            if let Some(content) = removal_in(record.delivery())
+                && let Some(root) = self.node.root_of(&record.header().chain())?
+            {
+                going.push(Going {
+                    root,
+                    content,
+                    bytes: record.delivery().encode(),
+                });
+            }
+        }
+        Ok(going)
     }
 
     /// Sends removals to every peer that may read them. One that they came
@@ -79,7 +84,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         }
         let header = entry.header();
-        let known = self.node.root_of(&header.chain());
+        let Some(known) = self.or_stop(self.node.root_of(&header.chain())) else {
+            return;
+        };
         let Some(root) = known.or_else(|| header.opening().map(|(_, root)| root)) else {
             return;
         };
@@ -87,9 +94,15 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         }
         let is_next = match &header.fields().place {
-            Place::Next(before) => self.node.standing_of(&before.previous()).is_some_and(|it| {
-                !matches!(it.verdict, Verdict::Pending(Awaiting::Predecessor { .. }))
-            }),
+            Place::Next(before) => {
+                let before = self.node.standing_of(&before.previous());
+                let Some(before) = self.or_stop(before) else {
+                    return;
+                };
+                before.is_some_and(|it| {
+                    !matches!(it.verdict, Verdict::Pending(Awaiting::Predecessor { .. }))
+                })
+            }
             Place::First { .. } => true,
             Place::Transient { .. } => false,
         };

@@ -409,6 +409,12 @@ impl Unverified {
 
     /// The header as claimed. Use it to find the chain's key, and for nothing
     /// that trusts the entry.
+    /// Whether it carries the content, and not the header alone.
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        matches!(self.0, Delivery::Full(_))
+    }
+
     #[must_use]
     pub const fn header(&self) -> &SignedHeader {
         self.0.header()

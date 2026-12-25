@@ -83,7 +83,7 @@ fn each_commit(w: &mut World, who: Who, before: &MemoryJournal, step: &Step) -> 
                 return Ok(works);
             }
             assert!(taken.is_err(), "commit {works} failed unseen");
-            assert!(!node.serves(&w.project));
+            assert!(node.serves(&w.project).is_err());
             // It forgets what it copied, since the disk can say otherwise, and
             // it says so.
             assert!(node.list(w.project, &one("z")).is_err());

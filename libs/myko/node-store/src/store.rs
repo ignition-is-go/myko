@@ -2529,7 +2529,7 @@ fn head_of<J: Journal>(
     }
     if let Some(record) = aside.first() {
         readable(record)?;
-        let standing = node.standing_of(&record.header().id());
+        let standing = node.standing_of(&record.header().id())?;
         let verdict = standing.map(|standing| standing.verdict);
         return Err(broken(
             record.number(),

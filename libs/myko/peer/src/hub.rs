@@ -385,7 +385,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if !self.is_out(peer)? {
             return Ok(false);
         }
-        for root in self.node.roots() {
+        for root in self.node.roots()? {
             if self.is_named_for(&root, peer)
                 && self.is_wanted(&root)?
                 && !self.is_owner_known(&root)?
@@ -439,6 +439,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let given = work(&mut self.node);
         let after = self.journal.take_stored();
         let removals = self.removals_in(&after.records);
+        let removals = self.or_stop(removals).unwrap_or_default();
         // NOTE(ts): a walk that is under way took what was wanted before, so
         // its next reply would be read against the wrong wants.
         if !after.wants.is_empty() {
@@ -470,9 +471,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     /// Every peer that is named, connected or was seen.
-    #[must_use]
-    pub fn peers(&self) -> Vec<Peer> {
-        let seen = self.node.last_seen();
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node stopped.
+    pub fn peers(&self) -> Result<Vec<Peer>, Stopped> {
+        self.running()?;
+        let seen = self.node.last_seen().map_err(Stopped)?;
         let keys: BTreeSet<_> = self
             .named
             .keys()
@@ -480,7 +485,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             .chain(seen.keys())
             .copied()
             .collect();
-        keys.into_iter()
+        let peers = keys
+            .into_iter()
             .map(|key| {
                 let link = self.open.get(&key).copied();
                 let counts = link.and_then(|link| self.links.get(&link));
@@ -494,7 +500,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                     received: counts.map_or((0, 0), |link| link.received),
                 }
             })
-            .collect()
+            .collect();
+        Ok(peers)
     }
 
     /// Of how many roots this node keeps something for its walks from a peer.
@@ -529,8 +536,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.noted.extend(stored.knows);
         let mut roots: BTreeMap<Root, Vec<Record>> = BTreeMap::new();
         for record in stored.records {
-            if let Some(root) = self.node.root_of(&record.header().chain()) {
-                roots.entry(root).or_default().push(record);
+            match self.or_stop(self.node.root_of(&record.header().chain())) {
+                Some(Some(root)) => roots.entry(root).or_default().push(record),
+                Some(None) => {}
+                None => return,
             }
         }
         for (root, records) in roots {
@@ -590,9 +599,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
 
     /// How far this node is with a root, as it last worked that out to tell
     /// a peer. `None` when something changed since, or nobody was told.
-    #[must_use]
-    pub fn known_front(&self, root: &Root) -> Option<Front> {
-        self.fronts.get(root).copied()
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node stopped. It is nowhere then.
+    pub fn known_front(&self, root: &Root) -> Result<Option<Front>, Stopped> {
+        self.running()?;
+        Ok(self.fronts.get(root).copied())
     }
 
     /// Counts the writes that wait for the next flush, and never back. A

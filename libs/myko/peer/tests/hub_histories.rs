@@ -604,14 +604,14 @@ impl History {
             if !whole.contains(&(id, true)) && is_cut_off {
                 tally.add("writes that a removal cut off", 1);
             } else if !whole.contains(&(id, true)) {
-                let answered = self.net.node(0)?.standing_of(&id);
+                let answered = self.net.node(0)?.standing_of(&id)?;
                 self.explain(id)?;
                 return Err(format!("{id} was written and is on no server: {answered:?}").into());
             }
         }
         for at in 0..self.net.seats.len() {
             let key = self.net.key(at)?;
-            if self.net.node(0)?.is_frozen(&key) {
+            if self.net.node(0)?.is_frozen(&key)? {
                 return Err(format!("{at} signed one number twice").into());
             }
         }
@@ -626,7 +626,7 @@ impl History {
     fn explain(&mut self, id: EntryId) -> Outcome {
         for at in 0..self.net.seats.len() {
             let holds = self.net.stored(at)?.contains(&(id, true));
-            let standing = self.net.node(at)?.standing_of(&id);
+            let standing = self.net.node(at)?.standing_of(&id)?;
             let ours = self.net.key(0)?;
             let reads = self.net.node(at)?.readable(&self.project, &ours)?;
             self.trace.push(format!(

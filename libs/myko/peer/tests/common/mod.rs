@@ -441,7 +441,7 @@ impl Net {
                 let is_known = seat
                     .hub
                     .as_ref()
-                    .is_some_and(|hub| hub.node().standing_of(&id).is_some());
+                    .is_some_and(|hub| matches!(hub.node().standing_of(&id), Ok(Some(_))));
                 if is_known && disk.journal.entry(&id)?.is_none() {
                     return Err(format!("node {at} named {id} before it was stored").into());
                 }

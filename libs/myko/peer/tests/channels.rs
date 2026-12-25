@@ -333,7 +333,7 @@ fn a_long_answer_of_a_walk_goes_apart_from_the_short_ones() -> Outcome {
 }
 
 fn root_of(net: &Net) -> Outcome<Root> {
-    let things = net.node(0)?.roots().into_iter();
+    let things = net.node(0)?.roots()?.into_iter();
     let mut things = things.filter(|root| matches!(root, Root::Thing(_)));
     Ok(things.next().ok_or("no project")?)
 }

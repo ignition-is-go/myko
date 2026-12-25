@@ -926,8 +926,8 @@ fn contradictions(
     for made in entries {
         let id = made.entry.header().id();
         let (less, more) = (
-            w.mesh.node(partial)?.standing_of(&id),
-            w.mesh.node(whole)?.standing_of(&id),
+            w.mesh.node(partial)?.standing_of(&id)?,
+            w.mesh.node(whole)?.standing_of(&id)?,
         );
         let (Some(less), Some(more)) = (&less, &more) else {
             if less != more {
@@ -1047,7 +1047,7 @@ fn against_the_functions(
         // not in the set. No node can keep one: it has no key to check.
         let reference = expected.get(&id);
         for (place, receiver) in whole.iter().enumerate() {
-            let node = w.mesh.node(*receiver)?.standing_of(&id);
+            let node = w.mesh.node(*receiver)?.standing_of(&id)?;
             // A node keeps every entry it can place, and no entry with a
             // broken link.
             let agrees = match (&node, reference) {
@@ -1136,7 +1136,7 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     let on_disk = w.mesh.snapshot(*partial)?;
     let expected = plain(on_disk.records().map(Record::durable), w.mesh.now());
     for (id, expected) in expected {
-        let node = w.mesh.node(*partial)?.standing_of(&id);
+        let node = w.mesh.node(*partial)?.standing_of(&id)?;
         if node.as_ref().map(Plain::of) != Some(expected) {
             failures.push(format!("{id}: plainly {expected:?}, with headers {node:?}"));
         }

@@ -90,7 +90,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             self.close(other, Closing::Replaced);
         }
         let mut open = Open::new(hello.key, hello.run);
-        for root in self.node.roots() {
+        let Some(roots) = self.or_stop(self.node.roots()) else {
+            return;
+        };
+        for root in roots {
             let Some(reads) = self.or_stop(self.reads(&root, &hello.key)) else {
                 return;
             };

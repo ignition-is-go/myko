@@ -289,7 +289,7 @@ fn with_kinds(options: Options, frame: u64, roots: usize) -> Outcome<(Net, Hand,
     let (mut net, project) = alone(options)?;
     let owner = net
         .node(0)?
-        .roots()
+        .roots()?
         .into_iter()
         .find(|root| *root != project)
         .ok_or("no owner")?;
@@ -606,7 +606,7 @@ fn nothing_is_no_limit_for_each_size_and_count() -> Outcome {
         };
         assert_eq!(closed(&guest.come(hub)), []);
     }
-    assert_eq!(hub.peers().len(), 200);
+    assert_eq!(hub.peers()?.len(), 200);
 
     // Everything of a root in one reply.
     let (mut net, project) = alone(with(|o| (o.reply_bytes, o.ahead_bytes) = (0, 0)))?;
