@@ -474,7 +474,7 @@ impl State {
             return;
         };
         let major = change.ty.major;
-        let decided = change.authority.decision().map(|decision| decision.record);
+        let decided = change.authority.decision().map(|decision| decision.version);
         // NOTE(ts): the voters made a decision, whatever became of the chain
         // or the statement of the node that carries it.
         if decided.is_none() && standing.shelf() == Shelf::Held {

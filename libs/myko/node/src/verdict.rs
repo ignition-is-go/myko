@@ -1,8 +1,8 @@
 //! What a node answers when it is handed an entry.
 
 use myko_entry::{
-    ChainHead, ChainId, EntryId, ListChangeRefused, MajorityRefused, Malformed, NodeId,
-    PrincipalId, PublicKey, Root, RuleSet, Sequence, Unsound, WallTime,
+    ChainHead, ChainId, DecisionId, EntryId, MajorityRefused, Malformed, NodeId, PrincipalId,
+    PublicKey, Root, RuleSet, Sequence, Unsound, WallTime,
 };
 
 /// A part of the model this build does not have. Each is one unit of work.
@@ -13,9 +13,7 @@ use myko_entry::{
 pub enum Missing {
     #[error("walks: the serving gate, replication by walk, and widening")]
     Walks,
-    #[error("node list change: applying a change, and walking through list versions")]
-    ListChange,
-    #[error("recovery: ranked recovery keys and the undo window")]
+    #[error("recovery: decisions by a ranked recovery key, and which of two lines stands")]
     Recovery,
     #[error(
         "key replacement: the start check, a new key under the same node id, and the removal that closes a fork"
@@ -43,6 +41,8 @@ pub enum Awaiting {
     Predecessor { chain: ChainId, number: Sequence },
     /// The founding of the root it sits under, or of that root's owner.
     Founding(Root),
+    /// The decision that made the node list which the entry names.
+    List(DecisionId),
     /// A build that applies this rule set.
     Rules(RuleSet),
     /// A build that reads this kind of content, or this form of it.
@@ -81,6 +81,9 @@ pub enum Lapse {
         statement: EntryId,
         removal: EntryId,
     },
+    /// A decision removed the key that signed the entry, and the entry is
+    /// after the last ones that it leaves. This entry carries the decision.
+    KeyRemoved { removal: EntryId },
 }
 
 /// Two entries with one number in one chain. It says nothing about why.
@@ -109,14 +112,15 @@ pub enum Refusal {
     BrokenLink,
     #[error("the writer is not on the node list it names, or not under this key")]
     NotDesignated,
+    /// No list that is held here names the signer. A later list may.
+    #[error("no node list of the root's owner names the signer")]
+    NotOnAnyList,
     #[error("the signer is not a receipt signer of the root's owner")]
     NotAReceiptSigner,
     #[error("the strict entry does not prove a majority: {0}")]
     NoMajority(MajorityRefused),
     #[error("the level does not carry a majority that says it reads it: {0}")]
     NotReady(MajorityRefused),
-    #[error("the change of the node list was not agreed: {0}")]
-    ListChange(ListChangeRefused),
     /// A later version of the record has committed, and another entry
     /// carried this one first.
     #[error("a later version of the record has committed")]
@@ -148,18 +152,9 @@ pub enum Refusal {
     NotTheSessionKey,
     #[error("the entry is made for a principal that does not own the root, and names no grant")]
     NamesNoGrant,
-    /// The one refusal that an arrival can lift. The entry is kept and waits
-    /// for the borrower's half.
+    /// The entry is kept and waits for the borrower's half.
     #[error("the borrower has not accepted the lending")]
     NoAcceptance,
-    /// A void signed after the undo window closed, as a receipt signer on the
-    /// earlier list judged it.
-    #[error("the undo window closed before the void was signed")]
-    WindowClosed,
-    /// A void signed by a recovery key ranked at or below the key that
-    /// signed the recovery it voids.
-    #[error("the void is not signed by a higher recovery key")]
-    NotOutranked,
     /// The key handed over to a new key and writes nothing more.
     #[error("the key was handed over to a new key")]
     KeyHandedOver,
@@ -184,23 +179,23 @@ impl Refusal {
             | Self::OutsideGrant
             | Self::NotAStatement
             | Self::NotTheStatedActor
-            | Self::NotTheirStatement
-            | Self::NotTheirNode
             | Self::Misplaced
             | Self::NamesNoGrant => true,
-            // Said before an entry has a place in a chain, or not yet said.
-            Self::NoAcceptance
+            // The first three are said by the lists that are held, and a later one
+            // may name the key. The others are said before an entry has a place
+            // in a chain, or not yet.
+            Self::NotOnAnyList
+            | Self::NotTheirStatement
+            | Self::NotTheirNode
+            | Self::NoAcceptance
             | Self::Unsound(_)
             | Self::UnknownChain(_)
             | Self::BrokenLink
-            | Self::ListChange(_)
             | Self::StaleRecordVersion
             | Self::StaleGeneration
             | Self::NoFreshProof
             | Self::OutsideSessionRights
             | Self::NotTheSessionKey
-            | Self::WindowClosed
-            | Self::NotOutranked
             | Self::KeyHandedOver
             | Self::BeforeCheckpoint => false,
         }

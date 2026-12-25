@@ -29,16 +29,16 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ChainHead, ChainId, Change, Content, Decision, EntryId, FoundPrincipal, Grant,
-    Holder, NodeId, PrincipalId, PublicKey, RecordId, RecordVersion, Removed, Root, Sequence,
-    Statement, Subject, TypeName, WallTime,
+    Access, Act, ActsBy, ChainHead, ChainId, Content, DecisionId, EntryId, Grant, Holder, NodeId,
+    NodeList, PrincipalId, PublicKey, RecordId, RecordVersion, Removed, Root, Sequence, Statement,
+    Subject, TypeName, WallTime,
 };
 use myko_journal::Shelf;
 
 use super::{
-    Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Rests, Standing, Verdict,
-    View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner, rests_on,
-    speaks_for, uncut, under,
+    Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Rests, Said, Standing,
+    Verdict, View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner, principal,
+    rests_on, speaks_for, uncut, under, words_end,
 };
 use crate::verdict::{ChainStop, Fork, StoppedBy};
 
@@ -50,6 +50,8 @@ enum Asked {
     /// Whether an entry is kept, linked and permitted.
     Entry(EntryId),
     Founding(Root),
+    /// Which node lists of a principal are known.
+    Lists(PrincipalId),
     /// Whether a list, or a lender's vote, names a key under a root.
     Key(Root, PublicKey),
     /// Whether a statement under a root names a node itself.
@@ -70,6 +72,9 @@ enum Reshaped {
         was: Option<Sequence>,
     },
 }
+
+/// The number of each receipt, with the head that it names.
+type Words = Vec<(Sequence, ChainHead)>;
 
 /// The kept set, what is linked and permitted, and indexes over both.
 #[derive(Default)]
@@ -97,8 +102,17 @@ struct Facts {
     roots: BTreeMap<Root, EntryId>,
     keys: BTreeSet<(Root, PublicKey)>,
     nodes: BTreeSet<(Root, NodeId)>,
-    /// The roots where a principal holds a grant.
+    /// The decided lists of each principal beside that of its founding, by
+    /// name, each with an entry that carries it and the list before.
+    lists: BTreeMap<PrincipalId, BTreeMap<DecisionId, (EntryId, DecisionId)>>,
+    /// The entries that carry the removal of the key of a chain.
+    cuts: BTreeMap<ChainId, BTreeSet<EntryId>>,
+    /// The roots where a principal owns the thing or holds a grant, so that
+    /// each node on its lists is named.
     granting: BTreeMap<PrincipalId, BTreeSet<Root>>,
+    /// The roots where a principal lent a node and the owner accepted, so that
+    /// each voter on its lists is named.
+    lending: BTreeMap<PrincipalId, BTreeSet<Root>>,
     /// The grants a principal holds under a root.
     grants: BTreeMap<(Root, PrincipalId), BTreeSet<EntryId>>,
     acceptances: BTreeMap<EntryId, BTreeSet<EntryId>>,
@@ -106,9 +120,10 @@ struct Facts {
     /// The receipts that name a head for a chain, by the head's number.
     receipts: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
     /// The receipts in a signer's chain that name a further head for a chain
-    /// than every earlier one: the number of the receipt, and the head. Both
-    /// numbers rise along the list.
-    words: BTreeMap<(ChainId, ChainId), Vec<(Sequence, ChainHead)>>,
+    /// than every earlier one for the same list: the number of the receipt, and
+    /// the head. Both numbers rise along each. The key is the signer's chain
+    /// and the chain it speaks of, and then the list.
+    words: BTreeMap<(ChainId, ChainId), BTreeMap<DecisionId, Words>>,
     /// The receipts in a signer's chain that name a removal.
     namings: BTreeMap<(ChainId, EntryId), BTreeSet<EntryId>>,
     /// The entries under a root that are removals, or that are for all this
@@ -123,6 +138,9 @@ struct Facts {
     /// The principals under each root whose statements permitted changes rest
     /// on.
     speakers: BTreeMap<Root, BTreeSet<PrincipalId>>,
+    /// The parts of a change of a list that an entry carries, by root and by
+    /// decision.
+    beside: BTreeSet<(Root, DecisionId)>,
     /// The entries that carry each decided version of each strict record,
     /// the lowest number first.
     decided: BTreeMap<RecordId, BTreeMap<RecordVersion, BTreeSet<(Sequence, EntryId)>>>,
@@ -250,8 +268,9 @@ impl Facts {
     /// Takes the word of a receipt with `number` in its chain on the chain of
     /// `head`. The receipts of a chain may be read in any order, since one
     /// held as a header is read when its content arrives.
-    fn say(&mut self, signer: ChainId, number: Sequence, head: ChainHead) {
+    fn say(&mut self, signer: ChainId, list: DecisionId, number: Sequence, head: ChainHead) {
         let words = self.words.entry((signer, head.chain)).or_default();
+        let words = words.entry(list).or_default();
         let after = words.partition_point(|(signed, _)| *signed < number);
         let said = after
             .checked_sub(1)
@@ -264,16 +283,26 @@ impl Facts {
         words.splice(after..further.max(after), [(number, head)]);
     }
 
-    /// The words of a signer on a chain that lie below the fork of its own.
-    fn words_of(&self, signer: &ChainId, chain: &ChainId) -> &[(Sequence, ChainHead)] {
-        let words = self
-            .words
-            .get(&(*signer, *chain))
-            .map_or(&[][..], Vec::as_slice);
-        let below = self.forks.get(signer).map_or(words.len(), |fork| {
-            words.partition_point(|(signed, _)| signed < fork)
+    /// Those of `words` whose receipts have a number below `end`.
+    fn counted(words: &[(Sequence, ChainHead)], end: Option<Sequence>) -> &[(Sequence, ChainHead)] {
+        let below = end.map_or(words.len(), |end| {
+            words.partition_point(|(signed, _)| *signed < end)
         });
         words.get(..below).unwrap_or_default()
+    }
+
+    /// The furthest head of `chain` that `signer` named for any list in a
+    /// receipt that counts, with the number of that receipt. Of two that go as
+    /// far it is the earlier one.
+    fn furthest(&self, signer: &ChainId, chain: &ChainId) -> Option<(Sequence, ChainHead)> {
+        let end = words_end(self, signer);
+        self.words
+            .get(&(*signer, *chain))
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter_map(|words| Self::counted(words, end).last())
+            .max_by_key(|(signed, head)| (head.number, Reverse(*signed)))
+            .copied()
     }
 
     /// Notes that content is about to take the place of a header.
@@ -298,9 +327,11 @@ impl Facts {
     }
 
     fn name_list(&mut self, root: Root, id: &PrincipalId, voters: bool, changed: &mut Vec<Asked>) {
-        let keys: Vec<PublicKey> = super::principal(self, id)
-            .into_iter()
-            .flat_map(|founding| founding.nodes.members())
+        let Ok(principal) = principal(self, id) else {
+            return;
+        };
+        let keys: Vec<PublicKey> = principal
+            .members()
             .filter(|member| !voters || member.roles.votes())
             .map(|member| member.key)
             .collect();
@@ -332,19 +363,39 @@ impl Facts {
             return changed;
         };
         match content {
-            Content::FoundPrincipal(FoundPrincipal { .. }) => {
+            Content::FoundPrincipal(_) => {
                 if let Some(Root::Principal(principal)) = founds {
-                    let mut under = self.granting.get(&principal).cloned().unwrap_or_default();
-                    under.insert(root);
-                    for root in under {
-                        self.name_list(root, &principal, false, &mut changed);
-                    }
+                    self.granting.entry(principal).or_default().insert(root);
+                    self.know_list(principal, &mut changed);
                 }
             }
             Content::FoundThing(founding) => {
                 let owner = founding.owner;
+                self.granting.entry(owner).or_default().insert(root);
                 self.name_list(root, &owner, false, &mut changed);
             }
+            Content::Decided(decided) => match &decided.leaf.act {
+                Act::List(_) => {
+                    let owner = decided.owner;
+                    let (name, before) = (decided.decision(), decided.backing.proof.list);
+                    self.lists
+                        .entry(owner)
+                        .or_default()
+                        .entry(name)
+                        .or_insert((id, before));
+                    self.know_list(owner, &mut changed);
+                }
+                Act::Removal(removal) => {
+                    self.cuts
+                        .entry(ChainId::of(&removal.key, &root))
+                        .or_default()
+                        .insert(id);
+                }
+                Act::Beside(_) => {
+                    self.beside.insert((root, decided.decision()));
+                }
+                Act::Change(_) | Act::Unknown(_) => {}
+            },
             Content::Receipt(receipt) => {
                 for head in receipt.heads() {
                     self.receipts
@@ -352,9 +403,10 @@ impl Facts {
                         .or_default()
                         .insert((head.number, id));
                 }
+                let list = receipt.list;
                 let (heads, removals) = (receipt.heads().to_vec(), receipt.removals().to_vec());
                 for head in heads {
-                    self.say(chain, number, head);
+                    self.say(chain, list, number, head);
                 }
                 for removal in removals {
                     self.namings.entry((chain, removal)).or_default().insert(id);
@@ -369,7 +421,7 @@ impl Facts {
                     self.decided
                         .entry(RecordId::new(root, &change.ty, &change.subject))
                         .or_default()
-                        .entry(decision.record)
+                        .entry(decision.version)
                         .or_default()
                         .insert((number, id));
                 }
@@ -383,9 +435,21 @@ impl Facts {
                     self.speakers.entry(root).or_default().insert(speaker);
                 }
             }
-            Content::ChangeNodes(_) | Content::FinishedTransactions(_) => {}
+            Content::FinishedTransactions(_) => {}
         }
         changed
+    }
+
+    /// Names the nodes of a principal wherever it is named, once one more of
+    /// its lists is known.
+    fn know_list(&mut self, id: PrincipalId, changed: &mut Vec<Asked>) {
+        changed.push(Asked::Lists(id));
+        for root in Self::listed(self.granting.get(&id)) {
+            self.name_list(root, &id, false, changed);
+        }
+        for root in Self::listed(self.lending.get(&id)) {
+            self.name_list(root, &id, true, changed);
+        }
     }
 
     fn permit_statement(
@@ -415,6 +479,7 @@ impl Facts {
                     self.kept.get(&accepted.lending).and_then(Kept::statement)
                 {
                     let (node, lender) = (lending.node, lending.lender);
+                    self.lending.entry(lender).or_default().insert(root);
                     self.name_node(root, node, changed);
                     self.name_list(root, &lender, true, changed);
                 }
@@ -468,6 +533,33 @@ impl View for Facts {
         self.kept.get(self.roots.get(root)?)
     }
 
+    fn lists(&self, owner: &PrincipalId) -> Vec<(DecisionId, &NodeList)> {
+        self.ask(Asked::Lists(*owner));
+        let founding = self
+            .roots
+            .get(&Root::Principal(*owner))
+            .and_then(|id| self.kept.get(id))
+            .and_then(|kept| match &kept.body {
+                Body::Read(Content::FoundPrincipal(founding)) => {
+                    Some((DecisionId::founding(owner), &founding.nodes))
+                }
+                _ => None,
+            });
+        let later = self
+            .lists
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, (id, _))| self.kept.get(id)?.list());
+        // NOTE(ts): a later list is permitted only once the one before is, so
+        // there is none without the founding.
+        founding.into_iter().chain(later).collect()
+    }
+
+    fn cuts(&self, chain: &ChainId) -> Vec<EntryId> {
+        Self::listed(self.cuts.get(chain))
+    }
+
     fn is_named(&self, root: &Root, key: &PublicKey) -> bool {
         self.ask(Asked::Key(*root, *key));
         if self.keys.contains(&(*root, *key)) {
@@ -491,16 +583,14 @@ impl View for Facts {
         Self::listed(self.waiting.get(&(*root, *key)))
     }
 
-    fn words(
-        &self,
-        signer: &ChainId,
-        chain: &ChainId,
-        from: Sequence,
-        to: Sequence,
-    ) -> Vec<ChainHead> {
-        let words = self.words_of(signer, chain);
-        let first = words.partition_point(|(_, head)| head.number < from);
-        let last = words.partition_point(|(_, head)| head.number < to);
+    fn words(&self, said: &Said, end: Option<Sequence>) -> Vec<ChainHead> {
+        let words = self
+            .words
+            .get(&(said.signer, said.chain))
+            .and_then(|lists| lists.get(&said.list))
+            .map_or(&[][..], |words| Self::counted(words, end));
+        let first = words.partition_point(|(_, head)| head.number < said.from);
+        let last = words.partition_point(|(_, head)| head.number < said.to);
         words
             .get(first..words.len().min(last.saturating_add(1)))
             .into_iter()
@@ -645,21 +735,136 @@ impl Engine {
         owner(&self.facts, root)
     }
 
-    pub(crate) fn principal(&self, id: &PrincipalId) -> Option<&FoundPrincipal> {
-        super::principal(&self.facts, id)
+    /// The newest list of `principal` that this node holds, and its name.
+    pub(crate) fn newest_list(&self, id: &PrincipalId) -> Option<(DecisionId, &NodeList)> {
+        let lists = self.facts.lists(id);
+        let later = self.facts.lists.get(id);
+        let mut newest = DecisionId::founding(id);
+        // NOTE(ts): each list names the one before by its hash, so this ends.
+        // TODO(ts): with recovery two lists can follow one, and the line that
+        // stands says which counts.
+        while let Some((next, _)) = later
+            .into_iter()
+            .flatten()
+            .find(|(_, (_, before))| *before == newest)
+        {
+            newest = *next;
+        }
+        lists.into_iter().find(|(name, _)| *name == newest)
+    }
+
+    /// The list that the founding of `principal` names.
+    pub(crate) fn founding_list(&self, principal: &PrincipalId) -> Option<&NodeList> {
+        self.facts
+            .lists(principal)
+            .into_iter()
+            .next()
+            .map(|(_, nodes)| nodes)
+    }
+
+    /// The roots under which this node holds a chain of `key`.
+    pub(crate) fn roots_of(&self, key: &PublicKey) -> Vec<Root> {
+        self.openings
+            .values()
+            .filter(|(of, _)| of == key)
+            .map(|(_, root)| *root)
+            .collect()
+    }
+
+    /// Whether a decision that this node holds removes the key of `chain`.
+    pub(crate) fn is_removed(&self, chain: &ChainId) -> bool {
+        self.facts.cuts.contains_key(chain)
+    }
+
+    /// Whether the entry `ancestor` is `head` or one that it links back to.
+    /// `None` when this node has not linked the entry that `head` names.
+    pub(crate) fn leads_to(&self, head: &ChainHead, ancestor: &ChainHead) -> Option<bool> {
+        if head.chain != ancestor.chain || head.number < ancestor.number {
+            return Some(false);
+        }
+        let mut at = *head;
+        while at.number > ancestor.number {
+            let kept = self.linked_at(&at)?;
+            at = self.facts.kept.get(&kept.before?)?.head();
+        }
+        Some(at.entry == ancestor.entry)
+    }
+
+    /// The entry that `head` names, when this node has linked it.
+    pub(crate) fn linked_at(&self, head: &ChainHead) -> Option<&Kept> {
+        self.facts
+            .kept
+            .get(&head.entry)
+            .filter(|kept| self.facts.linked.contains(&kept.id) && kept.head() == *head)
+    }
+
+    /// The last receipt in `chain`, and every head that its receipts name and
+    /// that no other of them goes on from, as far as this node can tell.
+    pub(crate) fn receipts_of(&self, own: &ChainId) -> (Option<EntryId>, Vec<ChainHead>) {
+        let mut newest = None;
+        let mut heads: BTreeMap<ChainId, BTreeSet<ChainHead>> = BTreeMap::new();
+        for id in self
+            .facts
+            .lines
+            .get(own)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .flatten()
+            .filter(|id| self.facts.permitted.contains(id))
+        {
+            let Some(receipt) = self.facts.kept.get(id).and_then(Kept::receipt) else {
+                continue;
+            };
+            newest = Some(*id);
+            for head in receipt.heads() {
+                self.go_on_to(heads.entry(head.chain).or_default(), *head);
+            }
+        }
+        (newest, heads.into_values().flatten().collect())
+    }
+
+    /// Adds `head` to the heads of one chain, in the place of those that it
+    /// goes on from. A head that one of them goes on from adds nothing.
+    pub(crate) fn go_on_to(&self, heads: &mut BTreeSet<ChainHead>, head: ChainHead) {
+        if heads
+            .iter()
+            .any(|other| self.leads_to(other, &head) == Some(true))
+        {
+            return;
+        }
+        heads.retain(|other| self.leads_to(&head, other) != Some(true));
+        heads.insert(head);
     }
 
     pub(crate) fn fork_point(&self, chain: &ChainId) -> Option<Sequence> {
         self.facts.fork_point(chain)
     }
 
-    /// The change that carries the newest finished version of `record`.
-    pub(crate) fn newest_decided(&self, record: &RecordId) -> Option<(&Change, &Decision)> {
-        let (_, carriers) = self.facts.decided.get(record)?.last_key_value()?;
-        let (_, first) = carriers.first()?;
-        match &self.facts.kept.get(first)?.body {
-            Body::Read(Content::Change(change)) => Some((change, change.authority.decision()?)),
-            _ => None,
+    /// The entry that carries `version` of `record` first in its chain.
+    pub(crate) fn carrier(&self, record: &RecordId, version: RecordVersion) -> Option<EntryId> {
+        let (_, id) = self.facts.decided.get(record)?.get(&version)?.first()?;
+        Some(*id)
+    }
+
+    /// Whether an entry under `root` carries what `decision` says beside its
+    /// changes of records: the list, the part of a list, or a removal.
+    pub(crate) fn carries(&self, root: &Root, decision: &DecisionId, act: &Act) -> bool {
+        match act {
+            Act::Removal(removal) => {
+                Facts::listed(self.facts.cuts.get(&ChainId::of(&removal.key, root)))
+                    .iter()
+                    .filter_map(|id| self.facts.kept.get(id))
+                    .any(|kept| match &kept.body {
+                        Body::Read(Content::Decided(decided)) => decided.decision() == *decision,
+                        _ => false,
+                    })
+            }
+            Act::Beside(_) => self.facts.beside.contains(&(*root, *decision)),
+            _ => self
+                .facts
+                .lists
+                .values()
+                .any(|lists| lists.contains_key(decision)),
         }
     }
 
@@ -695,13 +900,10 @@ impl Engine {
         Facts::listed(self.facts.named_chains.get(root))
     }
 
-    /// The furthest head of `chain` that `signer` named below the fork of its
-    /// own chain.
+    /// The furthest head of `chain` that `signer` named in a receipt that
+    /// counts.
     pub(crate) fn furthest_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
-        self.facts
-            .words_of(signer, chain)
-            .last()
-            .map(|(_, head)| *head)
+        self.facts.furthest(signer, chain).map(|(_, head)| head)
     }
 
     /// The head of `chain` that the next receipt in the chain `own` names: the
@@ -712,15 +914,36 @@ impl Engine {
     ///
     /// A signer names one entry at one number, so for a forked chain it repeats
     /// what it named before when that goes further.
-    pub(crate) fn head_to_name(&mut self, own: &ChainId, chain: &ChainId) -> Option<ChainHead> {
-        let judged = self.judged_head(chain);
-        if self.fork_point(chain).is_none() {
-            return judged;
+    ///
+    /// `bound` are the heads that changes of the list name in the chain. They
+    /// bind the signer as its own do, so it names only what lies on one line
+    /// with each of them, and nothing where it lacks one of them.
+    ///
+    /// No receipt for a removed key follows its removal.
+    pub(crate) fn head_to_name(
+        &mut self,
+        own: &ChainId,
+        chain: &ChainId,
+        bound: &[ChainHead],
+    ) -> Option<ChainHead> {
+        if self.is_removed(chain) {
+            return None;
         }
-        judged
-            .into_iter()
-            .chain(self.furthest_head(own, chain))
-            .max_by_key(|head| head.number)
+        let judged = self.judged_head(chain);
+        let mut heads: Vec<ChainHead> = if self.fork_point(chain).is_none() {
+            judged.into_iter().collect()
+        } else {
+            judged
+                .into_iter()
+                .chain(self.furthest_head(own, chain))
+                .collect()
+        };
+        heads.sort_unstable_by_key(|head| Reverse(head.number));
+        heads.into_iter().find(|head| {
+            bound.iter().all(|bound| {
+                self.leads_to(head, bound) == Some(true) || self.leads_to(bound, head) == Some(true)
+            })
+        })
     }
 
     /// The last entry of `chain` before a fork and before the first entry that
@@ -838,9 +1061,9 @@ impl Engine {
     /// The furthest head of `chain` that the receipts in the chain `own` name,
     /// and the date of the first that did.
     fn reached(&self, own: &ChainId, chain: &ChainId) -> Option<(ChainHead, WallTime)> {
-        let (number, head) = self.facts.words_of(own, chain).last()?;
-        let signed = self.facts.lines.get(own)?.get(number)?.first()?;
-        Some((*head, self.facts.kept.get(signed)?.receipt()?.time))
+        let (number, head) = self.facts.furthest(own, chain)?;
+        let signed = self.facts.lines.get(own)?.get(&number)?.first()?;
+        Some((head, self.facts.kept.get(signed)?.receipt()?.time))
     }
 
     /// What the next receipt in the chain `own` under `root` names as the
@@ -865,10 +1088,13 @@ impl Engine {
         };
         let removers: BTreeSet<PublicKey> = std::iter::once(&owner)
             .chain(self.facts.speakers.get(root).into_iter().flatten())
-            .filter_map(|id| self.principal(id))
-            .flat_map(|founding| founding.nodes.members())
-            .filter(|member| member.roles.votes())
-            .map(|member| member.key)
+            .filter_map(|id| principal(&self.facts, id).ok())
+            .flat_map(|principal| {
+                principal
+                    .voters()
+                    .map(|member| member.key)
+                    .collect::<Vec<_>>()
+            })
             .collect();
         // NOTE(ts): a node whose own chain forked signs nothing more in it, so
         // what one of its receipts names, every later one follows.
@@ -1134,6 +1360,10 @@ impl Engine {
                 Statement::Removal(removal) => removal.last(),
                 _ => return,
             },
+            Content::Decided(decided) => match &decided.leaf.act {
+                Act::Removal(removal) => removal.last(),
+                _ => return,
+            },
             _ => return,
         };
         for head in heads {
@@ -1196,7 +1426,7 @@ impl Engine {
         let versions = self.facts.decided.get(&record);
         for (_, copies) in versions
             .into_iter()
-            .flat_map(|versions| versions.range(..=decision.record).rev().take(2))
+            .flat_map(|versions| versions.range(..=decision.version).rev().take(2))
         {
             dirty.extend(copies.iter().map(|(_, copy)| *copy));
         }
@@ -1311,6 +1541,17 @@ impl Engine {
         same.then_some(reads)
     }
 
+    fn whole_chain(&self, chain: &ChainId) -> Vec<EntryId> {
+        self.facts
+            .lines
+            .get(chain)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .flatten()
+            .copied()
+            .collect()
+    }
+
     fn past_fork(&self, chain: &ChainId) -> Vec<EntryId> {
         match (self.facts.forks.get(chain), self.facts.lines.get(chain)) {
             (Some(fork), Some(line)) => line
@@ -1362,6 +1603,12 @@ impl Engine {
             Some(Body::Read(Content::Statement(statement))) => {
                 self.resting_on_statement(id, statement)
             }
+            Some(Body::Read(Content::Decided(decided))) => match &decided.leaf.act {
+                Act::Removal(removal) => {
+                    self.whole_chain(&ChainId::of(&removal.key, &decided.leaf.root))
+                }
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         }
     }

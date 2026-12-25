@@ -55,6 +55,13 @@ pub struct Unknown {
     body: Arc<[u8]>,
 }
 
+impl Unknown {
+    #[must_use]
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+}
+
 /// One change of a decision, under one root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leaf {

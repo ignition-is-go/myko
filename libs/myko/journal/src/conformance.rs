@@ -1,10 +1,10 @@
 //! One check of the journal contract, for every journal to run in its tests.
 
 use myko_entry::{
-    ActsBy, Authority, Change, Content, Delivery, Edit, Entry, FoundPrincipal, Group, Keypair,
-    Link, ListVersion, Member, Millis, NodeId, NodeList, Opens, Place, Placed, PrincipalId, Roles,
-    Root, RootKind, RuleSet, Salt, Seen, Signer as _, Signs, Starts, Subject, TypeName, Unsigned,
-    Unverified, WallTime,
+    ActsBy, Admission, Authority, Change, Content, DecisionId, Delivery, Edit, Entry,
+    FoundPrincipal, Group, Keypair, Link, Member, NodeId, NodeList, Opens, Place, Placed,
+    PrincipalId, Roles, Root, RootKind, RuleSet, Salt, Seen, Signer as _, Signs, Starts, Subject,
+    TypeName, Unsigned, Unverified, WallTime,
 };
 
 use crate::{Journal, Note, Record, Shelf};
@@ -24,7 +24,7 @@ fn change(writer: NodeId, owner: PrincipalId) -> Content {
     Content::Change(Box::new(Change {
         writer,
         made_for: owner,
-        by: ActsBy::Designation(ListVersion::FIRST),
+        by: ActsBy::Designation(DecisionId::founding(&owner)),
         group: Group([0; 16]),
         origin: None,
         ty: TypeName::new("journal-check", "Note", 1),
@@ -73,6 +73,7 @@ fn fixture() -> Result<Fixture, String> {
             signs: Signs::Votes,
             hosts_proof_page: false,
         },
+        admission: Admission([1; 16]),
     }])
     .map_err(|error| error.to_string())?;
     let founding = entry(
@@ -81,11 +82,7 @@ fn fixture() -> Result<Fixture, String> {
             key: key.public(),
             opens: Opens::Founding(RootKind::Principal),
         },
-        &Content::FoundPrincipal(FoundPrincipal {
-            nodes,
-            recovery: Vec::new(),
-            undo_window: Millis(0),
-        }),
+        &Content::FoundPrincipal(FoundPrincipal { nodes }),
         1,
     );
     let (Some(head), Some(Root::Principal(owner))) =

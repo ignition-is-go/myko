@@ -2,8 +2,9 @@
 //!
 //! Standing is a function of the set of entries the node keeps and, for a
 //! provisional answer alone, of the node's clock. The order the entries
-//! arrived in plays no part. The node lists it reads are the foundings in
-//! that set.
+//! arrived in plays no part. The node lists it reads are the foundings and
+//! the decided changes of a list in that set. An entry names the list that it
+//! is judged by, and one that names a list which the node lacks waits for it.
 //!
 //! The function has three steps, and none reads its own answer.
 //!
@@ -25,8 +26,8 @@
 //!
 //! Force. An entry below the fork of its chain is judged as if there were no
 //! fork. An entry at or past it stands only while receipts from a majority
-//! of the owner's voters cover it, and only a receipt below the fork of its
-//! own signer's chain counts there. A statement is in force when it is
+//! of the voters of one list cover it, and only a receipt below the fork of its
+//! own signer's chain counts there. Receipts under two lists do not add up. A statement is in force when it is
 //! permitted and stands that way, and so is a receipt that dates an entry. A
 //! removal is in force once it is permitted, wherever its chain forks, so a
 //! fork takes away and never gives back. A change stands when the statement
@@ -39,6 +40,11 @@
 //! in that receipt nor before it on its branch. What a signer knew is read
 //! from the names in its receipts and from nothing else, and a fork of its
 //! chain plays no part.
+//!
+//! A decided removal of a key cuts every entry of its chain that is not up to
+//! one of the last entries it names. What it cuts is nothing to any rule
+//! above: a receipt covers nothing, a removal takes nothing away. It gives
+//! nothing back that needs receipts.
 //!
 //! A node that holds an entry as a header knows less, and says so. While the
 //! content of such an entry could change an answer, the answer names the
@@ -58,10 +64,11 @@ pub mod reference;
 use std::collections::BTreeMap;
 
 use myko_entry::{
-    Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Decision, Delivery,
-    Durable, EntryId, Following, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId,
-    NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordId, RecordVersion, Removal,
-    Removed, Roles, Root, RuleSet, Sequence, Span, Statement, WallTime, is_majority,
+    Access, Act, ActsBy, ChainHead, ChainId, Change, Content, Control, Decided, DecisionId,
+    Delivery, Durable, EntryId, Following, Grant, Holder, KeyRemoval, Malformed, Member, Motion,
+    NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordId, RecordVersion,
+    Removal, Removed, Roles, Root, RuleSet, Sequence, Span, Statement, Strict, WallTime,
+    is_majority,
 };
 use myko_journal::Shelf;
 
@@ -119,7 +126,9 @@ impl Standing {
     /// A copy of a strict version is the exception. Once a later version is
     /// known, only the copy that is lowest in its chain is accepted. So a
     /// later version, or the content of an earlier copy, can take a settled
-    /// copy back. No value that is shown depends on which copy counts.
+    /// copy back. No value that is shown depends on which copy counts. A
+    /// decision that removes the key of the chain is the other exception, also
+    /// while the node holds it as a header alone.
     #[must_use]
     pub const fn is_settled(&self) -> bool {
         matches!(self.verdict, Verdict::Accepted) && !self.provisional && self.lacks.is_none()
@@ -226,6 +235,28 @@ impl Kept {
         }
     }
 
+    /// The decided removal of a key that this entry carries.
+    pub(crate) fn key_removal(&self) -> Option<&KeyRemoval> {
+        match &self.body {
+            Body::Read(Content::Decided(decided)) => match &decided.leaf.act {
+                Act::Removal(removal) => Some(removal),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The list that this entry makes, and its name.
+    pub(crate) fn list(&self) -> Option<(DecisionId, &NodeList)> {
+        match &self.body {
+            Body::Read(Content::Decided(decided)) => match &decided.leaf.act {
+                Act::List(change) => Some((decided.decision(), &change.nodes)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub(crate) const fn head(&self) -> ChainHead {
         ChainHead {
             chain: self.chain,
@@ -253,8 +284,17 @@ pub trait View {
     /// The permitted founding of `root`.
     fn founding(&self, root: &Root) -> Option<&Kept>;
 
-    /// Whether something permitted names `key` as a signer under `root`: the
-    /// owner's node list, an acts-for statement or a grant of its node, a
+    /// Every list of `owner` that something permitted gives, by name: the one
+    /// of its founding first, and then the others in the order of their names.
+    /// Empty when the founding is not there.
+    fn lists(&self, owner: &PrincipalId) -> Vec<(DecisionId, &NodeList)>;
+
+    /// The permitted entries that carry the decided removal of the key of
+    /// `chain`.
+    fn cuts(&self, chain: &ChainId) -> Vec<EntryId>;
+
+    /// Whether something permitted names `key` as a signer under `root`: a
+    /// node list of the owner, an acts-for statement or a grant of its node, a
     /// grant to a principal that lists it, or a lending the owner accepted,
     /// which names the lent node and the lender's voters.
     fn is_named(&self, root: &Root, key: &PublicKey) -> bool;
@@ -268,17 +308,11 @@ pub trait View {
     /// or that may be removals and are not in their chain.
     fn waiting(&self, root: &Root, key: &PublicKey) -> Vec<EntryId>;
 
-    /// What `signer` said of `chain` from the number `from` on, as far as the
-    /// first head at `to` or later. These are the heads its receipts name in
-    /// turn, below the fork of its own chain, without those that go no further
-    /// than an earlier one.
-    fn words(
-        &self,
-        signer: &ChainId,
-        chain: &ChainId,
-        from: Sequence,
-        to: Sequence,
-    ) -> Vec<ChainHead>;
+    /// What `signer` said of `chain` as a voter of `list` from the number `from`
+    /// on, as far as the first head at `to` or later. These are the heads that
+    /// its receipts for this list name in turn, those with a number below `end`
+    /// alone, without those that go no further than an earlier one.
+    fn words(&self, said: &Said, end: Option<Sequence>) -> Vec<ChainHead>;
 
     /// The receipts that name a head for `chain` at `number` or later.
     fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId>;
@@ -297,11 +331,51 @@ pub trait View {
     fn carriers(&self, record: &RecordId, version: RecordVersion) -> Vec<EntryId>;
 }
 
-/// The owner of a root and the nodes it designated.
-#[derive(Clone, Copy)]
+/// What is asked of the words of one signer.
+#[derive(Debug, Clone, Copy)]
+pub struct Said {
+    pub signer: ChainId,
+    pub chain: ChainId,
+    pub list: DecisionId,
+    pub from: Sequence,
+    pub to: Sequence,
+}
+
+/// A principal and every list of its nodes that is known, by name.
 pub struct Owner<'a> {
     pub id: PrincipalId,
-    pub nodes: &'a NodeList,
+    lists: Vec<(DecisionId, &'a NodeList)>,
+}
+
+impl<'a> Owner<'a> {
+    /// The list with this name, or what a node that lacks it waits for.
+    fn list(&self, name: &DecisionId) -> Result<&'a NodeList, Verdict> {
+        self.lists
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, nodes)| *nodes)
+            .ok_or(Verdict::Pending(Awaiting::List(*name)))
+    }
+
+    /// The members of every list. A node is there once for each list that
+    /// names it.
+    pub fn members(&self) -> impl Iterator<Item = &'a Member> {
+        self.lists.iter().flat_map(|(_, nodes)| nodes.members())
+    }
+
+    pub fn voters(&self) -> impl Iterator<Item = &'a Member> {
+        self.members().filter(|member| member.roles.votes())
+    }
+
+    /// Whether any list names `key`, whatever its role.
+    fn lists_key(&self, key: &PublicKey) -> bool {
+        self.members().any(|member| member.key == *key)
+    }
+
+    /// Whether `key` is the key of a voter on any list.
+    fn votes(&self, key: &PublicKey) -> bool {
+        self.voters().any(|member| member.key == *key)
+    }
 }
 
 /// Whether `key` is the key of `node` on `nodes`.
@@ -309,23 +383,13 @@ pub fn designated_as(nodes: &NodeList, node: &NodeId, key: &PublicKey) -> bool {
     nodes.member(node).is_some_and(|member| member.key == *key)
 }
 
-/// Whether `key` is the key of any node on `nodes`, whatever its role.
-fn designated(nodes: &NodeList, key: &PublicKey) -> bool {
-    nodes.members().iter().any(|member| member.key == *key)
-}
-
-/// Whether `key` is the key of a voter on `nodes`.
-fn votes(nodes: &NodeList, key: &PublicKey) -> bool {
-    nodes
-        .members()
-        .iter()
-        .any(|member| member.key == *key && member.roles.votes())
-}
-
-pub fn principal<'a, V: View>(view: &'a V, id: &PrincipalId) -> Option<&'a FoundPrincipal> {
-    match &view.founding(&Root::Principal(*id))?.body {
-        Body::Read(Content::FoundPrincipal(founding)) => Some(founding),
-        _ => None,
+/// The principal `id`, or the founding the node must hold first.
+pub fn principal<'a, V: View>(view: &'a V, id: &PrincipalId) -> Result<Owner<'a>, Awaiting> {
+    let lists = view.lists(id);
+    if lists.is_empty() {
+        Err(Awaiting::Founding(Root::Principal(*id)))
+    } else {
+        Ok(Owner { id: *id, lists })
     }
 }
 
@@ -339,39 +403,55 @@ pub fn owner<'a, V: View>(view: &'a V, root: &Root) -> Result<Owner<'a>, Awaitin
         },
     };
     principal(view, &id)
-        .map(|founding| Owner {
-            id,
-            nodes: &founding.nodes,
-        })
-        .ok_or(Awaiting::Founding(Root::Principal(id)))
 }
 
-/// The proof a change carries that it was agreed, where it needs one.
-fn agreed(change: &Change, owner: Owner<'_>, root: &Root) -> Result<(), Verdict> {
-    match &change.authority {
-        Authority::Relaxed => Ok(()),
-        Authority::Strict(decision) | Authority::Level { decision, .. }
-            if decision.list != ListVersion::FIRST =>
-        {
-            Err(Verdict::Unjudged(Missing::ListChange))
-        }
-        Authority::Strict(decision) | Authority::Level { decision, .. } => {
-            let ballot = change.ballot(owner.id, *root, decision.record, decision.list);
-            owner
-                .nodes
-                .verify_majority(&ballot, &decision.round, decision.votes())
-                .map_err(Refusal::NoMajority)
-                .and_then(|()| {
-                    change
-                        .verify_ready(
-                            &Following::below(owner.id, *root, decision.record),
-                            owner.nodes,
-                        )
-                        .map_err(Refusal::NotReady)
-                })
-                .map_err(Verdict::Refused)
-        }
+/// The proof a change carries that it was decided, where it needs one. Which
+/// change of its record it follows is not asked: the voters did.
+fn agreed(change: &Change, owner: &Owner<'_>, root: &Root) -> Result<(), Verdict> {
+    let Some(strict) = change.authority.decision() else {
+        return Ok(());
+    };
+    let nodes = owner.list(&strict.backing.proof.list)?;
+    let motion = Motion::of(change);
+    let following = Following {
+        owner: owner.id,
+        root: *root,
+        last: strict.last,
+    };
+    motion
+        .verify_ready(&following, nodes)
+        .map_err(|refused| Verdict::Refused(Refusal::NotReady(refused)))?;
+    strict
+        .backing
+        .verify(owner.id, &strict.leaf(*root, motion), nodes)
+        .map(|_| ())
+        .map_err(|refused| Verdict::Refused(Refusal::NoMajority(refused)))
+}
+
+/// Whether a majority of the list that it names decided what `decided` says of
+/// `root`. The proof is all that is asked, so whoever may sign here carries it.
+fn permit_decided(decided: &Decided, owner: &Owner<'_>, root: &Root) -> Result<(), Verdict> {
+    let is_of_the_list = matches!(decided.leaf.act, Act::List(_));
+    if decided.owner != owner.id
+        || decided.leaf.root != *root
+        || is_of_the_list && *root != Root::Principal(owner.id)
+    {
+        return Err(Verdict::Refused(Refusal::Misplaced));
     }
+    if let Act::Unknown(unknown) = &decided.leaf.act {
+        return Err(Verdict::Pending(Awaiting::Reader(
+            unknown.kind().to_owned(),
+        )));
+    }
+    decided
+        .backing
+        .verify(
+            decided.owner,
+            &decided.leaf,
+            owner.list(&decided.backing.proof.list)?,
+        )
+        .map(|_| ())
+        .map_err(|refused| Verdict::Refused(Refusal::NoMajority(refused)))
 }
 
 /// Whether `kept` links to the start of its chain, given what else does. It
@@ -430,7 +510,8 @@ pub fn admit<V: View>(view: &V, kept: &Kept) -> Admission {
 
 /// Whether a permitted entry needs nothing else to name its signer. A
 /// founding is signed before anything under its root is. A lender speaks
-/// under a root that is not its own, and its founding names who signs.
+/// under a root that is not its own, and its founding names who signs. A
+/// decision that changes the list may be carried by a node that it adds.
 ///
 /// Such an entry names nobody for the rest of its chain. A lending does so
 /// once the borrower accepts it.
@@ -438,6 +519,7 @@ fn introduces_its_signer<V: View>(view: &V, kept: &Kept) -> bool {
     let lends = |statement: &Statement| matches!(statement, Statement::Lending(_));
     match &kept.body {
         Body::Read(Content::FoundPrincipal(_) | Content::FoundThing(_)) => true,
+        Body::Read(Content::Decided(_)) => kept.list().is_some(),
         Body::Read(Content::Statement(statement)) => match &**statement {
             Statement::Removal(removal) => {
                 let Removed::Statement(removed) = removal.removes;
@@ -496,29 +578,30 @@ fn permit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(
     };
     match content {
         Content::FoundPrincipal(_) => Ok(()),
-        // NOTE(ts): a founding names no statement, so only a designated
-        // node founds a thing for its owner.
-        Content::FoundThing(_) => allowed(designated(owner.nodes, key), Refusal::NotDesignated),
-        Content::ChangeNodes(_) => Err(Verdict::Unjudged(Missing::ListChange)),
-        Content::Receipt(receipt) if receipt.list != ListVersion::FIRST => {
-            Err(Verdict::Unjudged(Missing::ListChange))
+        // NOTE(ts): a founding names no statement and no list, so a node that
+        // any list designates founds a thing for its owner.
+        Content::FoundThing(_) => allowed(owner.lists_key(key), Refusal::NotOnAnyList),
+        Content::Decided(decided) => permit_decided(decided, &owner, &kept.root),
+        Content::Receipt(receipt) if receipt.owner != owner.id => {
+            Err(Verdict::Refused(Refusal::NotAReceiptSigner))
         }
         Content::Receipt(receipt) => allowed(
-            receipt.owner == owner.id
-                && owner
-                    .nodes
-                    .member(&receipt.signer)
-                    .is_some_and(|member| member.key == *key && member.roles.signs_receipts()),
+            owner
+                .list(&receipt.list)?
+                .member(&receipt.signer)
+                .is_some_and(|member| member.key == *key && member.roles.signs_receipts()),
             Refusal::NotAReceiptSigner,
         ),
-        Content::Statement(statement) => permit_statement(view, kept, statement, owner),
+        Content::Statement(statement) => permit_statement(view, kept, statement, &owner),
         Content::FinishedTransactions(finished) => allowed(
-            designated_as(owner.nodes, &finished.writer, key),
-            Refusal::NotDesignated,
+            owner
+                .members()
+                .any(|member| member.node == finished.writer && member.key == *key),
+            Refusal::NotOnAnyList,
         ),
         Content::Change(change) => {
-            permit_change(view, kept, change, owner)?;
-            agreed(change, owner, &kept.root)
+            permit_change(view, kept, change, &owner)?;
+            agreed(change, &owner, &kept.root)
         }
     }
 }
@@ -528,13 +611,14 @@ fn permit_statement<V: View>(
     view: &V,
     kept: &Kept,
     statement: &Statement,
-    owner: Owner<'_>,
+    owner: &Owner<'_>,
 ) -> Result<(), Verdict> {
     let (key, root) = (&kept.key, &kept.root);
     // NOTE(ts): a statement for a principal is signed by one of its voters.
-    // A node that only signs receipts speaks for nobody.
-    let signed_by = |nodes: &NodeList| {
-        if votes(nodes, key) {
+    // A node that only signs receipts speaks for nobody. A statement names no
+    // list, so a voter of any list may sign one until its key is removed.
+    let signed_by = |principal: &Owner<'_>| {
+        if principal.votes(key) {
             Ok(())
         } else {
             Err(Verdict::Refused(Refusal::NotTheirStatement))
@@ -554,16 +638,14 @@ fn permit_statement<V: View>(
         Statement::ActsFor(acts) if acts.principal != owner.id => {
             Err(Verdict::Refused(Refusal::Misplaced))
         }
-        Statement::ActsFor(_) | Statement::Grant(_) => signed_by(owner.nodes),
+        Statement::ActsFor(_) | Statement::Grant(_) => signed_by(owner),
         Statement::Lending(lending) if lending.borrower != owner.id => {
             Err(Verdict::Refused(Refusal::Misplaced))
         }
         Statement::Lending(lending) => {
-            let lender = principal(view, &lending.lender).ok_or(Verdict::Pending(
-                Awaiting::Founding(Root::Principal(lending.lender)),
-            ))?;
-            signed_by(&lender.nodes)?;
-            if lender.nodes.member(&lending.node).is_some() {
+            let lender = principal(view, &lending.lender).map_err(Verdict::Pending)?;
+            signed_by(&lender)?;
+            if lender.members().any(|member| member.node == lending.node) {
                 Ok(())
             } else {
                 Err(Verdict::Refused(Refusal::NotTheirNode))
@@ -572,7 +654,7 @@ fn permit_statement<V: View>(
         // NOTE(ts): the signer is checked before the lending is read, so a
         // node that is not the borrower's learns nothing by asking.
         Statement::LendingAccepted(accepted) => {
-            signed_by(owner.nodes)?;
+            signed_by(owner)?;
             match named(view, &accepted.lending, root)? {
                 Statement::Lending(_) => Ok(()),
                 _ => Err(Verdict::Refused(Refusal::NotAStatement)),
@@ -587,7 +669,7 @@ fn permit_statement<V: View>(
                 // NOTE(ts): a removal is never withdrawn. A write it cut
                 // would stand again.
                 Statement::Removal(_) => Err(Verdict::Refused(Refusal::NotAStatement)),
-                removed => signed_by(speaker(view, removed, owner).map_err(Verdict::Pending)?),
+                removed => signed_by(&speaker(view, removed, owner).map_err(Verdict::Pending)?),
             }
         }
     }
@@ -629,16 +711,13 @@ pub const fn speaks_for(statement: &Statement, owner: PrincipalId) -> PrincipalI
     }
 }
 
-/// The node list of the principal a statement speaks for.
+/// The principal a statement speaks for, with its lists.
 fn speaker<'a, V: View>(
     view: &'a V,
     statement: &Statement,
-    owner: Owner<'a>,
-) -> Result<&'a NodeList, Awaiting> {
-    let id = speaks_for(statement, owner.id);
-    principal(view, &id)
-        .map(|founding| &founding.nodes)
-        .ok_or(Awaiting::Founding(Root::Principal(id)))
+    owner: &Owner<'_>,
+) -> Result<Owner<'a>, Awaiting> {
+    principal(view, &speaks_for(statement, owner.id))
 }
 
 /// Whether this node can judge the right of `kept`: it is permitted, or no
@@ -710,7 +789,7 @@ fn permit_change<V: View>(
     view: &V,
     kept: &Kept,
     change: &Change,
-    owner: Owner<'_>,
+    owner: &Owner<'_>,
 ) -> Result<(), Verdict> {
     let (key, root) = (&kept.key, &kept.root);
     let refused = |refusal: Refusal| Err(Verdict::Refused(refusal));
@@ -723,21 +802,16 @@ fn permit_change<V: View>(
     };
     match &change.by {
         ActsBy::Designation(_) if change.made_for != owner.id => refused(Refusal::NamesNoGrant),
-        ActsBy::Designation(list) | ActsBy::Grant { list, .. } if *list != ListVersion::FIRST => {
-            Err(Verdict::Unjudged(Missing::ListChange))
-        }
-        ActsBy::Designation(_) => {
-            if designated_as(owner.nodes, &change.writer, key) {
+        ActsBy::Designation(list) => {
+            if designated_as(owner.list(list)?, &change.writer, key) {
                 Ok(())
             } else {
                 refused(Refusal::NotDesignated)
             }
         }
-        ActsBy::Grant { grant, .. } => {
-            let theirs = principal(view, &change.made_for).ok_or(Verdict::Pending(
-                Awaiting::Founding(Root::Principal(change.made_for)),
-            ))?;
-            if !designated_as(&theirs.nodes, &change.writer, key) {
+        ActsBy::Grant { grant, list } => {
+            let theirs = principal(view, &change.made_for).map_err(Verdict::Pending)?;
+            if !designated_as(theirs.list(list)?, &change.writer, key) {
                 return refused(Refusal::NotDesignated);
             }
             match named(view, grant, root)? {
@@ -756,7 +830,9 @@ fn permit_change<V: View>(
             // first key, so the key answers for itself until a key is
             // replaced.
             if NodeId::of_first_key(key) != change.writer
-                && !designated_as(owner.nodes, &change.writer, key)
+                && !owner
+                    .members()
+                    .any(|member| member.node == change.writer && member.key == *key)
             {
                 return Err(Verdict::Unjudged(Missing::KeyReplacement));
             }
@@ -915,27 +991,25 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
     let Ok(owner) = owner(view, &kept.root) else {
         return standing;
     };
-    let hidden = |nodes: &NodeList, counts: fn(Roles) -> bool| {
-        nodes
-            .members()
-            .iter()
+    let hidden = |of: &Owner<'_>, counts: fn(Roles) -> bool| {
+        of.members()
             .filter(|member| counts(member.roles))
             .find_map(|member| view.hidden_in(&kept.root, &member.key))
     };
     // NOTE(ts): every voter signs receipts, so the signers include them.
     standing.lacks = if rests.signers {
-        hidden(owner.nodes, Roles::signs_receipts)
+        hidden(&owner, Roles::signs_receipts)
     } else if rests.voters {
-        hidden(owner.nodes, Roles::votes)
+        hidden(&owner, Roles::votes)
     } else {
         None
     }
-    .or_else(|| hidden(&principal(view, &rests.lender?)?.nodes, Roles::votes))
+    .or_else(|| hidden(&principal(view, &rests.lender?).ok()?, Roles::votes))
     .or_else(|| match standing.verdict {
         // NOTE(ts): past a fork an entry stands by the word of the voters,
         // also when it rests on no statement.
-        Verdict::Accepted => awaited(view, kept, owner).or_else(|| {
-            waiting(view, &kept.root, owner.nodes)
+        Verdict::Accepted => awaited(view, kept, &owner).or_else(|| {
+            waiting(view, &kept.root, &owner)
                 .filter(|header| rests.voters && header.is_hidden())
                 .find_map(|header| before_it_links(view, header))
         }),
@@ -947,8 +1021,8 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
     match standing.verdict {
         Verdict::Refused(_) => standing.verdict = Verdict::Pending(Awaiting::Content(lacked)),
         Verdict::Accepted if !standing.provisional => {
-            standing.provisional =
-                !in_force_over(view, kept).any(|(signed, _)| votes(owner.nodes, &signed.key));
+            standing.provisional = !in_force_over(view, kept)
+                .any(|(signed, receipt)| is_by_a_voter(&owner, signed, receipt));
         }
         _ => {}
     }
@@ -958,7 +1032,7 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
 /// The entry that a removal held here waits for, when that removal could
 /// withdraw what `kept` rests on once the entry arrives. A header that waits
 /// may be such a removal.
-fn awaited<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> Option<EntryId> {
+fn awaited<V: View>(view: &V, kept: &Kept, owner: &Owner<'_>) -> Option<EntryId> {
     let Body::Read(Content::Change(change)) = &kept.body else {
         return None;
     };
@@ -966,13 +1040,13 @@ fn awaited<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> Option<EntryId> 
     let statement = view.kept(under)?.statement()?;
     // The voters that may remove the statement itself.
     let speakers = speaker(view, statement, owner).ok()?;
-    let of_the_statement = waiting(view, &kept.root, speakers)
+    let of_the_statement = waiting(view, &kept.root, &speakers)
         .filter(|removal| removal.is_hidden() || removal.removes().as_ref() == Some(under))
         .find_map(|removal| before_it_links(view, removal));
     if of_the_statement.is_some() || !matches!(statement, Statement::Lending(_)) {
         return of_the_statement;
     }
-    waiting(view, &kept.root, owner.nodes).find_map(|removal| {
+    waiting(view, &kept.root, owner).find_map(|removal| {
         if removal.is_hidden() {
             before_it_links(view, removal)
         } else {
@@ -981,17 +1055,14 @@ fn awaited<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> Option<EntryId> 
     })
 }
 
-/// The removals of the voters among `nodes` that wait for an entry, and the
-/// headers that do.
+/// The removals of the voters of `of` that wait for an entry, and the headers
+/// that do.
 fn waiting<'a, V: View>(
     view: &'a V,
     root: &'a Root,
-    nodes: &'a NodeList,
+    of: &Owner<'a>,
 ) -> impl Iterator<Item = &'a Kept> {
-    nodes
-        .members()
-        .iter()
-        .filter(|member| member.roles.votes())
+    of.voters()
         .flat_map(|member| view.waiting(root, &member.key))
         .filter_map(|id| view.kept(&id))
 }
@@ -1002,7 +1073,7 @@ fn before_it_ends<V: View>(
     view: &V,
     removal: &Kept,
     lending: &EntryId,
-    owner: Owner<'_>,
+    owner: &Owner<'_>,
 ) -> Option<EntryId> {
     let removed = removal.removes()?;
     let unlinked = |kept: &Kept| (!view.is_linked(&kept.id)).then(|| before_it_links(view, kept));
@@ -1014,7 +1085,7 @@ fn before_it_ends<V: View>(
     let Some(half) = view.kept(&removed) else {
         return removal_waits.flatten().or(Some(removed));
     };
-    if half.root != removal.root || !votes(owner.nodes, &half.key) {
+    if half.root != removal.root || !owner.votes(&half.key) {
         return None;
     }
     let accepts = matches!(
@@ -1135,6 +1206,10 @@ pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
     if is_outdated_copy(view, kept) {
         return Judged::of(true, Verdict::Refused(Refusal::StaleRecordVersion));
     }
+    let kept_by_the_cut = key_cut(view, kept);
+    if let KeyCut::After(removal) = kept_by_the_cut {
+        return Judged::of(true, Verdict::NotInForce(Lapse::KeyRemoved { removal }));
+    }
     let past_fork = is_past_fork(view, kept);
     if past_fork && !covered(view, kept) {
         let verdict = if view.has_twin(kept) {
@@ -1159,11 +1234,12 @@ pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
         },
     );
     judged.rests.voters = past_fork;
+    judged.standing.provisional = kept_by_the_cut == KeyCut::Unknown;
     let Body::Read(Content::Change(change)) = &kept.body else {
         return judged;
     };
     let force = force_of(view, kept, change, now, &mut judged.reads);
-    judged.standing.provisional = force.provisional;
+    judged.standing.provisional |= force.provisional;
     match force.lapse {
         None => judged.rests = judged.rests.or(force.rests),
         Some(lapse) => {
@@ -1186,7 +1262,10 @@ fn is_outdated_copy<V: View>(view: &V, kept: &Kept) -> bool {
     let Body::Read(Content::Change(change)) = &kept.body else {
         return false;
     };
-    let Some(Decision { record, .. }) = change.authority.decision() else {
+    let Some(Strict {
+        version: record, ..
+    }) = change.authority.decision()
+    else {
         return false;
     };
     let id = RecordId::new(kept.root, &change.ty, &change.subject);
@@ -1209,6 +1288,73 @@ fn is_outdated_copy<V: View>(view: &V, kept: &Kept) -> bool {
         })
 }
 
+/// Where an entry lies against the decided removals of its key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyCut {
+    /// None cuts it.
+    Before,
+    /// One may, once the entry arrives that it names as the last.
+    Unknown,
+    /// This one cuts it, and nothing gives it back.
+    After(EntryId),
+}
+
+/// Whether a decided removal of its key cuts `kept`. It leaves what is up to
+/// one of the last entries that it names, and with several each has to.
+fn key_cut<V: View>(view: &V, kept: &Kept) -> KeyCut {
+    let mut found = KeyCut::Before;
+    for id in view.cuts(&kept.chain) {
+        let Some(removal) = view.kept(&id).and_then(Kept::key_removal) else {
+            continue;
+        };
+        let mut of_this = KeyCut::After(id);
+        for last in removal.last() {
+            match reach(view, Some(last), kept) {
+                Reach::On => {
+                    of_this = KeyCut::Before;
+                    break;
+                }
+                Reach::Unknown => of_this = KeyCut::Unknown,
+                Reach::Off => {}
+            }
+        }
+        match of_this {
+            KeyCut::After(_) => return of_this,
+            KeyCut::Unknown => found = KeyCut::Unknown,
+            KeyCut::Before => {}
+        }
+    }
+    found
+}
+
+fn is_cut<V: View>(view: &V, kept: &Kept) -> bool {
+    matches!(key_cut(view, kept), KeyCut::After(_))
+}
+
+/// The first number of the chain `signer` whose receipts count toward no
+/// majority: that of its fork, or the one after what is left of a removed key.
+/// `None` when all of them count.
+///
+/// Below its fork a chain is one line, so a last entry leaves everything up to
+/// its own number. One that the node has not linked leaves nothing yet.
+pub fn words_end<V: View>(view: &V, signer: &ChainId) -> Option<Sequence> {
+    view.cuts(signer)
+        .iter()
+        .filter_map(|id| view.kept(id)?.key_removal())
+        .map(|removal| {
+            removal
+                .last()
+                .iter()
+                .filter(|last| view.is_linked(&last.entry))
+                .map(|last| last.number)
+                .max()
+                .and_then(Sequence::next)
+                .unwrap_or(Sequence::FIRST)
+        })
+        .chain(view.fork_point(signer))
+        .min()
+}
+
 /// Whether `kept` sits at or past the fork of its chain.
 fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
     view.has_twin(kept)
@@ -1218,12 +1364,14 @@ fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
 }
 
 /// Whether a permitted statement or receipt is in force: it sits below the
-/// fork of its chain, or a majority covers it.
+/// fork of its chain, or a majority covers it, and no removal of its key cuts
+/// it.
 fn in_force<V: View>(view: &V, kept: &Kept) -> bool {
-    !is_past_fork(view, kept) || covered(view, kept)
+    !is_cut(view, kept) && (!is_past_fork(view, kept) || covered(view, kept))
 }
 
-/// Whether receipts from a majority of the owner's voters cover this entry.
+/// Whether receipts from a majority of the voters of one list of the owner
+/// cover this entry. Those under another list do not add to them.
 ///
 /// A voter speaks for one branch. That is the branch of the first head it
 /// names past the fork, as far as its later heads follow it. Two majorities
@@ -1236,33 +1384,55 @@ fn in_force<V: View>(view: &V, kept: &Kept) -> bool {
 /// the fork of its own signer's chain never counts either, so this asks
 /// nothing about whether a receipt is covered.
 fn covered<V: View>(view: &V, kept: &Kept) -> bool {
-    owner(view, &kept.root)
-        .is_ok_and(|owner| is_majority(voters_for(view, kept, owner), owner.nodes.voters()))
+    owner(view, &kept.root).is_ok_and(|owner| speaking_for(view, kept, &owner).0)
 }
 
-/// How many voters of the owner speak for the branch of `kept` and name it, or
-/// an entry that links back to it.
-fn voters_for<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> usize {
+/// Whether a majority of the voters of one list speaks for the branch of `kept`
+/// and names it, or an entry that links back to it, and whether any voter does.
+fn speaking_for<V: View>(view: &V, kept: &Kept, owner: &Owner<'_>) -> (bool, bool) {
     let fork = view
         .fork_point(&kept.chain)
         .map_or(kept.number, |fork| fork.min(kept.number));
     let line = line_from(view, kept, fork);
-    owner
-        .nodes
-        .members()
-        .iter()
-        .filter(|member| member.roles.votes())
-        .filter(|member| {
-            let signer = ChainId::of(&member.key, &kept.root);
-            let words = view.words(&signer, &kept.chain, fork, kept.number);
-            words.split_last().is_some_and(|(last, before)| {
-                before
-                    .iter()
-                    .all(|word| line.get(&word.number) == Some(&word.entry))
-                    && reaches(view, last, kept)
+    let mut any = false;
+    for (list, nodes) in &owner.lists {
+        let voters = nodes
+            .members()
+            .iter()
+            .filter(|member| member.roles.votes())
+            .filter(|member| {
+                let signer = ChainId::of(&member.key, &kept.root);
+                let said = Said {
+                    signer,
+                    chain: kept.chain,
+                    list: *list,
+                    from: fork,
+                    to: kept.number,
+                };
+                let words = view.words(&said, words_end(view, &signer));
+                words.split_last().is_some_and(|(last, before)| {
+                    before
+                        .iter()
+                        .all(|word| line.get(&word.number) == Some(&word.entry))
+                        && reaches(view, last, kept)
+                })
             })
-        })
-        .count()
+            .count();
+        if is_majority(voters, nodes.voters()) {
+            return (true, true);
+        }
+        any |= voters > 0;
+    }
+    (false, any)
+}
+
+/// Whether the signer of `receipt` votes on the list that the receipt names.
+fn is_by_a_voter(owner: &Owner<'_>, signed: &Kept, receipt: &Receipt) -> bool {
+    owner.list(&receipt.list).is_ok_and(|nodes| {
+        nodes
+            .voter(&receipt.signer)
+            .is_some_and(|member| member.key == signed.key)
+    })
 }
 
 /// Whether the receipt `signed` dates what it covers: it is in force, or its
@@ -1278,9 +1448,12 @@ fn dates<V: View>(view: &V, signed: &Kept) -> bool {
         return true;
     }
     owner(view, &signed.root).is_ok_and(|owner| {
-        let speaking = voters_for(view, signed, owner);
-        is_majority(speaking, owner.nodes.voters())
-            || speaking > 0 && !votes(owner.nodes, &signed.key)
+        let (by_a_majority, by_any) = speaking_for(view, signed, &owner);
+        by_a_majority
+            || by_any
+                && signed
+                    .receipt()
+                    .is_some_and(|receipt| !is_by_a_voter(&owner, signed, receipt))
     })
 }
 
@@ -1436,12 +1609,13 @@ pub fn under<V: View>(
 ///
 /// NOTE(ts): a removal cuts wherever it lies in its signer's chain, past a
 /// fork and uncovered too. If a fork set it aside, any second entry with its
-/// number would give back what it took away.
+/// number would give back what it took away. Only a decision that removes the
+/// key of its signer sets it aside.
 fn removals<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &'a Removal)> {
     view.removals_of(id)
         .iter()
         .filter_map(|removal| {
-            let removing = view.kept(removal)?;
+            let removing = view.kept(removal).filter(|kept| !is_cut(view, kept))?;
             match removing.statement()? {
                 Statement::Removal(removal) => Some((removing, removal)),
                 _ => None,
@@ -1506,7 +1680,7 @@ const fn cut_by(removing: &Kept, removal: &Removal, rests: Rests) -> Force {
 }
 
 /// The receipts that cover `kept`, each with the entry it is, wherever their
-/// chains fork.
+/// chains fork. One that the removal of its signer's key cuts covers nothing.
 ///
 /// A receipt under another root is signed by that root's signers, whom this
 /// root's owner never trusted, so it is left out.
@@ -1525,6 +1699,7 @@ fn covering<'a, V: View>(
                 && receipt
                     .head_in(&kept.chain)
                     .is_some_and(|head| reaches(view, head, kept))
+                && !is_cut(view, signed)
         })
 }
 
@@ -1551,8 +1726,8 @@ fn first_words<'a, V: View>(view: &'a V, kept: &'a Kept) -> Vec<&'a Kept> {
         return Vec::new();
     };
     let mut receipts: Vec<&Kept> = covering(view, kept)
+        .filter(|(signed, receipt)| is_by_a_voter(&owner, signed, receipt))
         .map(|(signed, _)| signed)
-        .filter(|signed| votes(owner.nodes, &signed.key))
         .collect();
     receipts.sort_unstable_by_key(|signed| (signed.number, signed.id));
     let mut first: Vec<&Kept> = Vec::new();

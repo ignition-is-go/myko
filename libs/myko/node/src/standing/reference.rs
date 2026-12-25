@@ -5,11 +5,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    ChainHead, ChainId, Content, Durable, EntryId, Grant, Holder, NodeId, NodeList, PublicKey,
-    RecordId, RecordVersion, Root, Sequence, Statement, WallTime,
+    ChainHead, ChainId, Content, DecisionId, Durable, EntryId, Grant, Holder, NodeId, NodeList,
+    PrincipalId, PublicKey, RecordId, RecordVersion, Root, Sequence, Statement, WallTime,
 };
 
-use super::{Admission, Kept, Standing, View, admit, answer, judge, link, principal};
+use super::{
+    Admission, Body, Kept, Owner, Said, Standing, View, admit, answer, judge, link, principal,
+};
 
 /// How each entry of `kept` stands at `now`.
 ///
@@ -122,12 +124,12 @@ impl Set {
         record: &'a RecordId,
     ) -> impl Iterator<Item = (EntryId, RecordVersion)> + 'a {
         self.permitted().filter_map(|kept| {
-            let super::Body::Read(Content::Change(change)) = &kept.body else {
+            let Body::Read(Content::Change(change)) = &kept.body else {
                 return None;
             };
             let decision = change.authority.decision()?;
             (RecordId::new(kept.root, &change.ty, &change.subject) == *record)
-                .then_some((kept.id, decision.record))
+                .then_some((kept.id, decision.version))
         })
     }
 
@@ -152,6 +154,33 @@ impl View for Set {
 
     fn founding(&self, root: &Root) -> Option<&Kept> {
         self.permitted().find(|kept| kept.founds == Some(*root))
+    }
+
+    fn lists(&self, owner: &PrincipalId) -> Vec<(DecisionId, &NodeList)> {
+        let Some(Body::Read(Content::FoundPrincipal(founding))) = self
+            .founding(&Root::Principal(*owner))
+            .map(|kept| &kept.body)
+        else {
+            return Vec::new();
+        };
+        let later: BTreeMap<DecisionId, &NodeList> = self
+            .permitted()
+            .filter(|kept| kept.root == Root::Principal(*owner))
+            .filter_map(Kept::list)
+            .collect();
+        std::iter::once((DecisionId::founding(owner), &founding.nodes))
+            .chain(later)
+            .collect()
+    }
+
+    fn cuts(&self, chain: &ChainId) -> Vec<EntryId> {
+        self.permitted()
+            .filter(|kept| {
+                kept.key_removal()
+                    .is_some_and(|removal| ChainId::of(&removal.key, &kept.root) == *chain)
+            })
+            .map(|kept| kept.id)
+            .collect()
     }
 
     fn acceptances_of(&self, lending: &EntryId) -> Vec<EntryId> {
@@ -181,14 +210,9 @@ impl View for Set {
 
     fn is_named(&self, root: &Root, key: &PublicKey) -> bool {
         let node = NodeId::of_first_key(key);
-        let lists = |nodes: &NodeList| nodes.members().iter().any(|member| member.key == *key);
-        let votes = |nodes: &NodeList| {
-            nodes
-                .members()
-                .iter()
-                .any(|member| member.key == *key && member.roles.votes())
-        };
-        super::owner(self, root).is_ok_and(|owner| lists(owner.nodes))
+        let lists = |of: &Owner<'_>| of.members().any(|member| member.key == *key);
+        let votes = |of: &Owner<'_>| of.voters().any(|member| member.key == *key);
+        super::owner(self, root).is_ok_and(|owner| lists(&owner))
             || self
                 .statements()
                 .filter(|(kept, _)| kept.root == *root)
@@ -197,7 +221,7 @@ impl View for Set {
                     Statement::Grant(Grant { holder, .. }) => match holder {
                         Holder::Node(holder) => *holder == node,
                         Holder::Principal(holder) => {
-                            principal(self, holder).is_some_and(|founding| lists(&founding.nodes))
+                            principal(self, holder).is_ok_and(|holder| lists(&holder))
                         }
                     },
                     Statement::LendingAccepted(accepted) => {
@@ -205,7 +229,7 @@ impl View for Set {
                             Some(Statement::Lending(lending)) => {
                                 lending.node == node
                                     || principal(self, &lending.lender)
-                                        .is_some_and(|founding| votes(&founding.nodes))
+                                        .is_ok_and(|lender| votes(&lender))
                             }
                             _ => false,
                         }
@@ -241,22 +265,18 @@ impl View for Set {
             .collect()
     }
 
-    fn words(
-        &self,
-        signer: &ChainId,
-        chain: &ChainId,
-        from: Sequence,
-        to: Sequence,
-    ) -> Vec<ChainHead> {
-        let fork = self.fork_point(signer);
-        let mut said: Vec<(Sequence, ChainHead)> = self
+    fn words(&self, said: &Said, end: Option<Sequence>) -> Vec<ChainHead> {
+        let Said { from, to, .. } = *said;
+        let mut heads: Vec<(Sequence, ChainHead)> = self
             .permitted()
-            .filter(|kept| kept.chain == *signer && fork.is_none_or(|fork| kept.number < fork))
-            .filter_map(|kept| Some((kept.number, *kept.receipt()?.head_in(chain)?)))
+            .filter(|kept| kept.chain == said.signer && end.is_none_or(|end| kept.number < end))
+            .filter_map(|kept| Some((kept.number, kept.receipt()?)))
+            .filter(|(_, receipt)| receipt.list == said.list)
+            .filter_map(|(number, receipt)| Some((number, *receipt.head_in(&said.chain)?)))
             .collect();
-        said.sort_unstable();
+        heads.sort_unstable();
         let mut words: Vec<ChainHead> = Vec::new();
-        for (_, head) in said {
+        for (_, head) in heads {
             if words.last().is_none_or(|last| last.number < head.number) {
                 words.push(head);
             }
@@ -272,7 +292,7 @@ impl View for Set {
             .filter(|kept| {
                 matches!(
                     &kept.body,
-                    super::Body::Read(Content::Receipt(receipt)) if receipt
+                    Body::Read(Content::Receipt(receipt)) if receipt
                         .heads()
                         .iter()
                         .any(|head| head.chain == *chain && head.number >= number)

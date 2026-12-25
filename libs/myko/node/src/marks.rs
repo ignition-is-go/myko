@@ -22,14 +22,22 @@ pub struct Marks {
 
 impl Marks {
     /// The marks of a node that starts now, over those its journal counts.
-    pub fn new(start: StartId, counted: impl IntoIterator<Item = Mark>) -> Self {
+    ///
+    /// A start that drew the id of an earlier one takes another. Its count
+    /// would begin again below that of the earlier start, and this voter would
+    /// take its own older signatures for forgotten ones.
+    pub fn new(mut start: StartId, counted: impl IntoIterator<Item = Mark>) -> Self {
+        let stored: BTreeMap<_, _> = counted
+            .into_iter()
+            .map(|mark| (mark.start, mark.count.get()))
+            .collect();
+        while stored.contains_key(&start) {
+            start = start.other();
+        }
         Self {
             start,
             given: Cell::new(0),
-            stored: counted
-                .into_iter()
-                .map(|mark| (mark.start, mark.count.get()))
-                .collect(),
+            stored,
         }
     }
 

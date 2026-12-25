@@ -61,9 +61,10 @@ pub const FORMAT: &str = "myko-journal-redb";
 ///
 /// Layout 1 kept each chain's key in its own table, and layout 2 had no notes. Layout 3 was
 /// given to two different tables of notes while they were built apart. Layout 4 holds changes
-/// that do not name their transaction, and layout 5 holds receipts that name no removal. None of
-/// them is read.
-pub const LAYOUT: u32 = 6;
+/// that do not name their transaction, and layout 5 holds receipts that name no removal. Layout 6
+/// holds lists named by a number, and what a voter kept of each record. Layouts 7 and 8 were given
+/// to units that were built beside this one. None of them is read.
+pub const LAYOUT: u32 = 9;
 
 /// The environment variable that sets the bytes of page cache of a journal
 /// opened without [`Options::cache_size`].
@@ -690,6 +691,10 @@ impl Journal for RedbJournal {
         self.writing(|| self.commit_unguarded(&batch, &notes))
     }
 
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        self.guarded(|| self.note_unguarded(name))
+    }
+
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.guarded(|| self.notes_unguarded())
     }
@@ -794,6 +799,13 @@ impl RedbJournal {
         }
         // Returning early above drops the transaction, which aborts it.
         txn.commit().map_err(commit_failed)
+    }
+
+    fn note_unguarded(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
+        let notes = read.open_table(NOTES).map_err(storage)?;
+        let note = notes.get(name).map_err(storage)?;
+        Ok(note.map(|value| value.value().to_vec()))
     }
 
     fn notes_unguarded(&self) -> Result<Vec<Note>, JournalError> {

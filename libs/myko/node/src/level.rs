@@ -490,7 +490,7 @@ impl RootLevels {
                     for (package, major) in majors.get() {
                         self.name(package, *major);
                     }
-                    self.record = self.record.max(Some(decision.record));
+                    self.record = self.record.max(Some(decision.version));
                 }
                 (Ok(Some(Control::Other(name))), _) => {
                     self.others.insert(name);

@@ -127,6 +127,13 @@ pub trait Journal {
     /// Returns an error unless all of it is durable.
     fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError>;
 
+    /// The value of the note with this name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError>;
+
     /// Every stored note, ordered by name. A node reads them when it opens.
     ///
     /// # Errors

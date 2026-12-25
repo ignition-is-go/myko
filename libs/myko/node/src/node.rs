@@ -6,14 +6,14 @@ use std::{
 };
 
 use myko_entry::{
-    ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    Edit, Entry, EntryId, FieldEdit, FieldEdits, Finish, FinishedTransactions, FoundPrincipal,
-    FoundThing, Group, Link, ListVersion, Majors, Mark, MigrationId, NodeId, NodeList, Opens,
-    Origin, Payload, Place, Placed, PrincipalId, PublicKey, Receipt, RecordVersion, Root, RootKind,
-    RuleSet, Salt, Seen, Sequence, Signer, StartId, Starts, Statement, Subject, ThingId, TypeName,
-    Unsigned, Unverified,
+    ActsBy, Admission, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control,
+    DecisionId, Delivery, Durable, Edit, Entry, EntryId, FieldEdit, FieldEdits, Finish,
+    FinishedTransactions, FoundPrincipal, FoundThing, Group, Link, Majors, Mark, MigrationId,
+    NodeId, NodeList, Opens, Origin, Payload, Place, Placed, PrincipalId, PublicKey, Receipt,
+    RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer, StartId, Starts,
+    Statement, Subject, ThingId, TypeName, Unsigned, Unverified,
 };
-use myko_journal::{Journal, JournalError, Record, Shelf};
+use myko_journal::{Journal, JournalError, Note, Record, Shelf};
 
 use crate::{
     env::Env,
@@ -29,7 +29,7 @@ use crate::{
     verdict::{Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
-pub use deciding::{Outcome, Step, Waiting};
+pub use deciding::{Outcome, Removing, Step, Waiting};
 
 /// Who a node is: its id and the key it signs with now.
 ///
@@ -81,6 +81,13 @@ pub enum WriteError {
     Level(#[from] LevelRefused),
     #[error("only a voter of the root's owner proposes a strict change")]
     NotAVoter,
+    /// The node stated its receipts for the next decision, and signs none
+    /// until it holds that one. [`Node::finish`] finishes the place.
+    #[error("the node signs no receipt until the next decision is finished")]
+    ReceiptsStated,
+    /// The list in force names this node with another admission than it has.
+    #[error("the list names an earlier admission of this node")]
+    NotAdmitted,
     #[error("a voter promised the highest round there is")]
     RoundsUsedUp,
     #[error(transparent)]
@@ -119,9 +126,11 @@ pub struct Node<J, S> {
     /// The entries this node keeps and last answered as refused. The sender
     /// of one is told how it stands when it hands it over again.
     refused: BTreeSet<EntryId>,
-    /// What this node promised and voted, and the versions it tries to
-    /// decide.
+    /// What this node keeps of each owner's sequence, and what it tries to
+    /// have decided.
     deciding: deciding::Deciding,
+    /// What a list has to name so that this node signs as a member of it.
+    admission: Admission,
     /// Which signatures toward decisions it made.
     marks: Marks,
     /// One that it was shown and did not know.
@@ -178,6 +187,11 @@ fn load<J: Journal>(journal: &J) -> Result<Vec<Record>, JournalError> {
     Ok(records)
 }
 
+/// Whether the line of `voter` holds the list with this name.
+fn nodes_known(voter: Option<&crate::strict::Voter>, list: &DecisionId) -> bool {
+    voter.is_some_and(|voter| voter.line.list_named(list).is_some())
+}
+
 impl<J: Journal, S: Signer> Node<J, S> {
     /// Opens a node on its journal, and counts the start durably.
     ///
@@ -200,7 +214,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
         env.entropy.fill(&mut start);
         let mut notes = journal.notes()?;
         let marks = Marks::new(StartId(start), Marks::take_from(&mut notes)?);
-        let deciding = deciding::Deciding::load(notes)?;
+        let mut loaded = deciding::Loaded::from_notes(notes)?;
+        let admission = if let Some(admission) = loaded.admission.take() {
+            admission
+        } else {
+            let mut admission = Admission([0; 16]);
+            env.entropy.fill(&mut admission.0);
+            journal.commit_noted(
+                Vec::new(),
+                vec![Note {
+                    name: Admission::NAME.to_vec(),
+                    value: admission.encode(),
+                }],
+            )?;
+            admission
+        };
         let records = load(&journal)?;
         let mut engine = Engine::new(env.clock.now());
         let openings: BTreeMap<ChainId, (PublicKey, Root)> = records
@@ -233,6 +261,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if !corrected.is_empty() {
             journal.commit(corrected)?;
         }
+        let deciding = loaded.over(&engine)?;
         Ok(Self {
             identity,
             journal,
@@ -244,6 +273,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             levels,
             refused: BTreeSet::new(),
             deciding,
+            admission,
             marks,
             forgotten: None,
             failure: None,
@@ -407,7 +437,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(self.engine.owner(root).ok().map(|owner| owner.id))
     }
 
-    /// The nodes this node takes as designated for `owner`.
+    /// The nodes this node takes as designated for `owner`: those on the
+    /// newest list that it holds an entry of.
     ///
     /// # Errors
     ///
@@ -416,8 +447,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.running()?;
         Ok(self
             .engine
-            .principal(owner)
-            .map(|founding| founding.nodes.clone()))
+            .newest_list(owner)
+            .map(|(_, nodes)| nodes.clone()))
     }
 
     /// Founds a principal. Its id is the hash of the entry's header.
@@ -523,7 +554,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             made_for,
             by: ActsBy::Grant {
                 grant,
-                list: ListVersion::FIRST,
+                list: self.newest_list(&made_for)?.0,
             },
         };
         let group = self.group();
@@ -567,10 +598,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Acting for the root's owner as one of its designated nodes.
     fn for_owner(&self, root: &Root) -> Result<Acting, WriteError> {
+        let owner = self.owner_or_refuse(root)?;
         Ok(Acting {
-            made_for: self.owner_or_refuse(root)?,
-            by: ActsBy::Designation(ListVersion::FIRST),
+            made_for: owner,
+            by: ActsBy::Designation(self.newest_list(&owner)?.0),
         })
+    }
+
+    /// The newest list of `principal` that an entry held here makes, and its
+    /// name.
+    fn newest_list(&self, principal: &PrincipalId) -> Result<(DecisionId, &NodeList), WriteError> {
+        self.engine
+            .newest_list(principal)
+            .ok_or(WriteError::NotAccepted(Verdict::Pending(
+                Awaiting::Founding(Root::Principal(*principal)),
+            )))
     }
 
     /// Acting for the root's owner under `statement`.
@@ -864,7 +906,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns the journal's error once it has failed.
     pub fn ready(&self, root: &Root) -> Result<BTreeMap<Arc<str>, Readiness>, JournalError> {
         self.running()?;
-        let Ok(owner) = self.engine.owner(root) else {
+        let nodes = self
+            .engine
+            .owner(root)
+            .ok()
+            .and_then(|owner| self.engine.newest_list(&owner.id));
+        let Some((_, nodes)) = nodes else {
             return Ok(BTreeMap::new());
         };
         Ok(self
@@ -872,8 +919,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .all(root)
             .into_iter()
             .map(|(package, level)| {
-                let said = owner
-                    .nodes
+                let said = nodes
                     .members()
                     .iter()
                     .map(|member| {
@@ -1136,30 +1182,76 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// and that no earlier receipt in its chain names, so that what it covers
     /// from now on is not taken for work that was finished before.
     ///
+    /// It names the list in force. A chain whose key is removed is left out, and
+    /// so is one where a change of the list binds this voter to a branch that
+    /// this node does not hold, or to two.
+    ///
     /// # Errors
     ///
     /// Returns an error if this node is not a receipt signer for the root's
-    /// owner, or could not make the receipt durable.
+    /// owner, or could not make the receipt durable. A voter that stated its
+    /// receipts for the next decision signs none until it holds that one, and
+    /// a voter signs none while it lacks the decision that made the newest list
+    /// ([`Node::catch_up`]).
     pub fn sign_receipt(&mut self, root: Root) -> Result<Entry, WriteError> {
         self.running()?;
         let owner = self.owner_or_refuse(&root)?;
+        let list = self.list_for_receipts(&owner)?;
         let own = ChainId::of(&self.key(), &root);
         let heads = self
             .engine
             .chains_under(&root)
             .into_iter()
-            .filter_map(|chain| self.engine.head_to_name(&own, &chain))
+            .filter_map(|chain| {
+                // NOTE(ts): the line may hold a removal that no entry brought
+                // here yet.
+                let line = self.deciding.known(&owner).map(|voter| &voter.line);
+                if line.is_some_and(|line| line.is_removed(&chain)) {
+                    return None;
+                }
+                let bound = line.map(|line| line.bound_in(&chain)).unwrap_or_default();
+                self.engine.head_to_name(&own, &chain, &bound)
+            })
             .collect();
-        let receipt = Receipt::new(
-            owner,
-            ListVersion::FIRST,
-            self.identity.node,
-            heads,
-            self.env.clock.now(),
-        )
-        .ok_or(WriteError::Unbuildable("a receipt names each chain once"))?
-        .naming(self.engine.removals_to_name(&root, &own));
+        let receipt = Receipt::new(owner, list, self.identity.node, heads, self.env.clock.now())
+            .ok_or(WriteError::Unbuildable("a receipt names each chain once"))?
+            .naming(self.engine.removals_to_name(&root, &own));
         self.append(&Target::Under(root), &Content::Receipt(receipt))
+    }
+
+    /// The list that a receipt of this node names, when it may sign one.
+    fn list_for_receipts(&self, owner: &PrincipalId) -> Result<DecisionId, WriteError> {
+        let (list, nodes) = self.newest_list(owner)?;
+        let Some(member) = nodes.member(&self.identity.node) else {
+            // The checks of the entry say that it is no receipt signer.
+            return Ok(list);
+        };
+        if member.admission != self.admission {
+            return Err(WriteError::NotAdmitted);
+        }
+        if !member.roles.votes() {
+            return Ok(list);
+        }
+        let founding = DecisionId::founding(owner);
+        let voter = self.deciding.known(owner);
+        if voter.is_some_and(crate::strict::Voter::is_stating) {
+            return Err(WriteError::ReceiptsStated);
+        }
+        // NOTE(ts): the line and the entries come to a voter apart. While one
+        // of them lacks a list that the other has, this voter waits.
+        let of_the_line = voter.map_or(founding, |voter| voter.line.list().0);
+        if of_the_line == list {
+            Ok(list)
+        } else {
+            let lacked = if nodes_known(voter, &list) {
+                of_the_line
+            } else {
+                list
+            };
+            Err(WriteError::NotAccepted(Verdict::Pending(Awaiting::List(
+                lacked,
+            ))))
+        }
     }
 
     /// The chains under `root` that a receipt of this node does not cover to
@@ -1229,7 +1321,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Verdict::Refused(Refusal::BrokenLink));
         }
         self.take(durable, kept)?;
-        self.look_for_forgotten(&opening.1, &id);
+        self.take_the_entries_of_a_cut(&id)?;
         let verdict = self
             .standing_of(&id)
             .map_or(Verdict::Duplicate, |standing| standing.verdict);
@@ -1237,6 +1329,29 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.refused.insert(id);
         }
         Ok(verdict)
+    }
+
+    /// Takes the entries that a decided removal of a key brings, those that this
+    /// node lacks. They end where the removal cuts, so nobody has to ask for
+    /// them.
+    fn take_the_entries_of_a_cut(&mut self, id: &EntryId) -> Result<(), JournalError> {
+        let brought: Vec<Vec<u8>> = self
+            .engine
+            .kept(id)
+            .and_then(Kept::key_removal)
+            .into_iter()
+            .flat_map(myko_entry::KeyRemoval::entries)
+            .filter(|entry| {
+                self.engine
+                    .kept(&entry.header().id())
+                    .is_none_or(|held| !held.is_full())
+            })
+            .map(Delivery::encode)
+            .collect();
+        for entry in brought {
+            self.receive(&entry)?;
+        }
+        Ok(())
     }
 
     /// The answer to an entry this node already holds. A sender that was
@@ -1325,9 +1440,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // named, below the fork of the signer's own chain.
         let known = self.engine.owner(&root).ok().and_then(|owner| {
             owner
-                .nodes
                 .members()
-                .iter()
                 .filter_map(|member| {
                     self.engine
                         .furthest_head(&ChainId::of(&member.key, &root), chain)
@@ -1478,11 +1591,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if batch.is_empty() {
             return Ok(());
         }
-        // A sole voter signs its decision and writes it in one commit.
-        match self.marks.unstored() {
-            Some(note) => self.journal.commit_noted(batch.clone(), vec![note])?,
-            None => self.journal.commit(batch.clone())?,
-        }
+        // A sole voter signs its decision and writes it in one commit. The
+        // clock moves entries as well, and that takes no decision along.
+        let mut notes = if new.is_some() {
+            self.deciding.take_with_next()
+        } else {
+            Vec::new()
+        };
+        notes.extend(self.marks.unstored());
+        self.journal.commit_noted(batch.clone(), notes)?;
         self.marks.are_stored();
         for record in &batch {
             if let Some((_, root)) = self.engine.opening(&record.header().chain())

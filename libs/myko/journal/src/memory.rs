@@ -92,6 +92,10 @@ impl Journal for MemoryJournal {
         Ok(())
     }
 
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        Ok(self.notes.get(name).cloned())
+    }
+
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
         Ok(self
             .notes
