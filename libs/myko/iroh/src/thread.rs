@@ -39,6 +39,15 @@ struct Line {
     was_run: bool,
 }
 
+impl Line {
+    /// How long the path that is used takes there and back.
+    fn millis(&self) -> Option<u64> {
+        let paths = self.connection.paths();
+        let used = paths.iter().find(|path| path.is_selected())?;
+        u64::try_from(used.rtt().as_millis()).ok()
+    }
+}
+
 /// Who waits to read the frame after a proof that was taken.
 type Taken = Vec<(LinkId, oneshot::Sender<()>)>;
 
@@ -467,6 +476,9 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             // one that uses more would not.
             Read::Frame(bytes) => {
                 arrived.next.send(()).ok();
+                if let Some(line) = self.lines.get(&id).and_then(Line::millis) {
+                    self.hub.line(id, line);
+                }
                 self.hub.received(id, channel, &bytes, now);
             }
         }

@@ -1339,6 +1339,15 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
     }
 
+    /// How long the line of a connection takes there and back now, with what
+    /// waits in its queues. A driver that knows says it before it hands over
+    /// what arrived. See [`Options::run_wait_ms`].
+    pub fn line(&mut self, id: LinkId, millis: u64) {
+        if let Some(open) = self.opened(id) {
+            open.pace.takes(millis);
+        }
+    }
+
     /// Whether a run waits for a turn of this connection: the peer takes more
     /// without asking, and the driver has room for it. A driver asks this
     /// after each [`Hub::sent`] and each turn, and gives it a turn as it does

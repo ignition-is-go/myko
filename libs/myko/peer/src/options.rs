@@ -103,10 +103,11 @@ pub struct Options {
     /// that is longer goes alone. A source that goes on by itself holds one
     /// reply past `ahead_bytes`, and the peer holds what its window takes.
     pub reply_bytes: usize,
-    /// How much longer a reply of a run may take, until the peer has it, than
-    /// one with nothing before it. A source that sees it take longer has less
-    /// on its way, so that a slow line has no long queue in which all else
-    /// would wait.
+    /// How much longer the line may take there and back with the replies of
+    /// runs on it than with one of them. A source that sees it take longer has
+    /// less on its way, so that a slow line has no long queue in which all else
+    /// would wait. Of a driver that does not say it with [`crate::Hub::line`],
+    /// it is the time until the peer took a reply.
     pub run_wait_ms: u64,
     /// How many asks of each kind one peer may have open here, and this node
     /// there. The kinds take no places from each other.

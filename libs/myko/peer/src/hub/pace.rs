@@ -13,12 +13,18 @@ struct Given {
 
 /// A source that gives all that the line takes fills whatever queue there is
 /// on the line, and what must not wait then waits in that queue. So this looks
-/// at how long a reply takes until the peer has it. As long as that is not
-/// much more than one takes alone, more may be on its way.
+/// at how long the line takes there and back when the peer took a reply. As
+/// long as that is not much more than with one alone, more may be on its way.
+///
+/// The driver says how long the line takes. Of one that does not know, the
+/// time until the peer took the reply is all there is, and a peer with a slow
+/// disk then looks like a slow line.
 #[derive(Default)]
 pub(super) struct Pace {
     given: VecDeque<Given>,
-    /// How long a reply takes when nothing is before it.
+    /// How long the line takes there and back now, as the driver knows it.
+    line: Option<u64>,
+    /// How long it takes when nothing is before a reply.
     alone: Option<u64>,
     /// How many bytes may be on their way.
     room: usize,
@@ -46,6 +52,10 @@ impl Pace {
         });
     }
 
+    pub(super) const fn takes(&mut self, line: u64) {
+        self.line = Some(line);
+    }
+
     /// The peer took the oldest reply of a run. It may take `most` longer than
     /// one alone.
     pub(super) fn took(&mut self, ask: u64, now: u64, most: u64) {
@@ -54,9 +64,11 @@ impl Pace {
         let Some(one) = place.and_then(|place| self.given.remove(place)) else {
             return;
         };
-        let took = now.saturating_sub(one.at);
+        let took = self.line.unwrap_or_else(|| now.saturating_sub(one.at));
         let alone = match self.alone {
-            Some(alone) if !one.is_alone => alone.min(took),
+            // NOTE(ts): others may have gone after one that was given alone,
+            // and the line then has a queue. That is no measure to start from.
+            Some(alone) if !one.is_alone || !self.given.is_empty() => alone.min(took),
             _ => took,
         };
         self.alone = Some(alone);
@@ -65,8 +77,8 @@ impl Pace {
             // NOTE(ts): only when it was the room that held it up. Else the
             // room would grow while something else is the limit.
             if on_way.saturating_add(one.bytes) >= self.room {
-                // Twice as much each time around until it was too much once.
-                // Then one reply more each time around.
+                // Quickly until it was too much once. Then one reply more for
+                // each room full of them.
                 let more = match self.cut {
                     None => one.bytes,
                     Some(_) => one
@@ -169,6 +181,33 @@ mod tests {
         pace.gives(1, REPLY, 0);
         pace.forget();
         assert!(pace.has_room(50));
+    }
+
+    /// The peer's disk is slow, and the line is not.
+    #[test]
+    fn a_slow_disk_is_no_slow_line() {
+        let (mut pace, mut now, mut most) = (Pace::default(), 0, 0);
+        for round in 0..40_u64 {
+            pace.takes(5);
+            let mut count = 0_u64;
+            while count < 32 && pace.has_room(50) {
+                pace.gives(1, REPLY, now);
+                count = count.saturating_add(1);
+            }
+            now = now.saturating_add(20).saturating_add(round.saturating_mul(100));
+            for _ in 0..count {
+                pace.took(1, now, 50);
+            }
+            most = count;
+        }
+        assert_eq!(most, 32);
+        // Now it is the line.
+        pace.gives(1, REPLY, now);
+        pace.gives(1, REPLY, now);
+        pace.takes(500);
+        let before = pace.room;
+        pace.took(1, now, 50);
+        assert!(pace.room < before);
     }
 
     /// The peer's disk stood still once. The line has as much room as before.
