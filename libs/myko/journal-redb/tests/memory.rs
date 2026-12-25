@@ -28,7 +28,7 @@ use std::{
 
 use myko_entry::{Delivery, Sequence};
 use myko_journal::{Journal, Record, Shelf};
-use myko_journal_redb::{CACHE_ENV, OpenError, Options, RedbJournal};
+use myko_journal_redb::{CACHE_ENV, LAYOUT, OpenError, Options, RedbJournal};
 
 const FILE: &str = "MYKO_JOURNAL_MEMORY_FILE";
 const ENTRIES: &str = "MYKO_JOURNAL_OPEN_ENTRIES";
@@ -192,7 +192,12 @@ fn child_is_refused_the_layout() {
     let Some(path) = file() else { return };
     let refused = RedbJournal::open(&path, Options::default());
     assert!(
-        matches!(refused, Err(OpenError::UnknownLayout { found: 9 })),
+        matches!(
+            refused,
+            Err(OpenError::UnknownLayout {
+                found: UNKNOWN_LAYOUT
+            })
+        ),
         "{refused:?}"
     );
 }
@@ -248,10 +253,12 @@ fn the_default_cache_is_bounded() {
     assert!(!status.success(), "a cache of 1 GiB fits in 128 MB");
 }
 
-fn name_layout_9(path: &Path) -> Result<(), redb::Error> {
+const UNKNOWN_LAYOUT: u32 = LAYOUT + 1;
+
+fn name_an_unknown_layout(path: &Path) -> Result<(), redb::Error> {
     let txn = redb::Database::create(path)?.begin_write()?;
     txn.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))?
-        .insert("layout", 9_u32.to_be_bytes().as_slice())?;
+        .insert("layout", UNKNOWN_LAYOUT.to_be_bytes().as_slice())?;
     txn.commit()?;
     Ok(())
 }
@@ -277,7 +284,7 @@ fn a_journal_larger_than_the_memory_limit_opens() {
     // The check at open reads every page too, but takes a small cache of its
     // own whatever the journal is given. A layout this build does not know is
     // refused once the check is done, so nothing else reads the file here.
-    name_layout_9(&path).unwrap_or_else(|error| panic!("{error}"));
+    name_an_unknown_layout(&path).unwrap_or_else(|error| panic!("{error}"));
     let status = run(&limited, "child_is_refused_the_layout", &path, Some(LARGE));
     assert!(status.success(), "the check at open: {status}");
 }

@@ -15,7 +15,9 @@ use std::{fs, path::Path};
 
 use myko_entry::Entry;
 use myko_journal::{Journal, Shelf};
-use myko_journal_redb::{OpenError, Options, RedbJournal};
+use myko_journal_redb::{LAYOUT, OpenError, Options, RedbJournal};
+
+const UNKNOWN_LAYOUT: u32 = LAYOUT + 1;
 
 fn open(path: &Path) -> Result<RedbJournal, OpenError> {
     RedbJournal::open(path, Options::default())
@@ -132,7 +134,7 @@ fn an_unknown_layout_is_refused_unchanged() {
         txn.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
             .map_err(redb::Error::from)
             .and_then(|mut meta| {
-                meta.insert("layout", 9_u32.to_be_bytes().as_slice())
+                meta.insert("layout", UNKNOWN_LAYOUT.to_be_bytes().as_slice())
                     .map(|_| ())
                     .map_err(redb::Error::from)
             })
@@ -140,7 +142,12 @@ fn an_unknown_layout_is_refused_unchanged() {
         txn.commit().unwrap_or_else(|error| panic!("{error}"));
     }
     refused_unchanged(&path, |error| {
-        matches!(error, OpenError::UnknownLayout { found: 9 })
+        matches!(
+            error,
+            OpenError::UnknownLayout {
+                found: UNKNOWN_LAYOUT
+            }
+        )
     });
 }
 
