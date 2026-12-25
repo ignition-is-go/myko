@@ -24,8 +24,9 @@ use std::{
 
 use myko_entry::{
     Authority, Change, Content, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finish,
-    FoundPrincipal, Keypair, Member, Millis, Motion, NodeList, Opened, Operation, Origin, Payload,
-    RecordVersion, Roles, Root, Seen, Sequence, Signer as _, Signs, Subject, TypeName, WallTime,
+    FoundPrincipal, Keypair, Member, Millis, Motion, NodeList, Opened, Operation, Origin, Part,
+    Payload, RecordVersion, Roles, Root, Seen, Sequence, Signer as _, Signs, Subject, TypeName,
+    WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Outcome, Shown, Verdict};
@@ -111,6 +112,8 @@ impl Mesh {
             })
             .unwrap();
         for node in &mut nodes[1..] {
+            // A node takes entries only of a root that it copies.
+            node.want(Root::Principal(owner), [Part::All]).unwrap();
             let verdict = node
                 .receive(&Delivery::Full(founding.clone()).encode())
                 .unwrap();

@@ -156,7 +156,9 @@ fn the_same_entries_in_turn_get_a_walk_no_further() -> Outcome {
     };
     let mut asks = 0_usize;
     while node.ask(&mut walk, ROOM)?.is_some() {
-        let one = all.get(if asks % 2 == 0 { 5 } else { 4 }).ok_or("one")?;
+        let one = all
+            .get(if asks.is_multiple_of(2) { 5 } else { 4 })
+            .ok_or("one")?;
         let reply = if asks == 0 {
             page(Vec::new(), vec![head], false)
         } else {
