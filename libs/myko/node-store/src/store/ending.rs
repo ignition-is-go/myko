@@ -287,6 +287,38 @@ fn a_close_says_all_that_went_wrong() {
     }
 }
 
+/// A write that was refused and one that the disk does not take are in one
+/// group. Only the second is lost.
+#[test]
+fn a_refused_write_is_not_counted_as_lost() {
+    let opened = open("ending-counted");
+    let persister = &opened.store.persister;
+    // The thread waits for the index after this commit, so the next two writes
+    // are one group.
+    let next = opened.store.status().head.unwrap().number.next().unwrap();
+    let index = hold_index(&opened.store);
+    persister.persist(note("n2")).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while opened
+        .journal
+        .at(&opened.store.chain(), next)
+        .unwrap()
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "the write is not stored");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    opened.journal.close();
+    opened.accept_what_is_refused();
+    persister.persist(note("n3")).unwrap();
+    drop(index);
+    let (closed, _) = opened.close();
+    let error = closed.unwrap_err();
+    assert!(error.contains("1 accepted write(s) are not on"), "{error}");
+    assert!(error.contains("1 write(s) since the last"), "{error}");
+    opened.end();
+}
+
 /// The last commit hangs, and a write before it was refused.
 #[test]
 fn a_close_that_gives_up_in_a_commit_says_what_was_refused_before() {
