@@ -16,7 +16,7 @@ use myko_entry::{
     Link, NodeId, Place, Removal, Removed, Scope, Sequence, Signer as _, Starts, Statement,
     WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record, Shelf};
 use myko_node::{Build, Clock, Entropy, Env, HeadReading, Identity, Lapse, Node, Verdict};
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, note, relaxed};
 
@@ -48,8 +48,12 @@ impl Journal for Counting {
         self.inner.start()
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.inner.commit(batch)
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.inner.commit_noted(batch, notes)
+    }
+
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        self.inner.notes()
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {

@@ -13,8 +13,6 @@ use myko_entry::{
 pub enum Missing {
     #[error("walks: the serving gate, replication by walk, and widening")]
     Walks,
-    #[error("strict commit: gathering votes between nodes, and one line of versions per record")]
-    StrictCommit,
     #[error("node list change: applying a change, and walking through list versions")]
     ListChange,
     #[error("recovery: ranked recovery keys and the undo window")]
@@ -115,10 +113,12 @@ pub enum Refusal {
     NotAReceiptSigner,
     #[error("the strict entry does not prove a majority: {0}")]
     NoMajority(MajorityRefused),
+    #[error("the level does not carry a majority that says it reads it: {0}")]
+    NotReady(MajorityRefused),
     #[error("the change of the node list was not agreed: {0}")]
     ListChange(ListChangeRefused),
-    /// A later version of the record has committed, so a change decided at
-    /// this one acts on a view that is gone.
+    /// A later version of the record has committed, and another entry
+    /// carried this one first.
     #[error("a later version of the record has committed")]
     StaleRecordVersion,
     /// A claim or lease with a higher generation has committed.
@@ -180,6 +180,7 @@ impl Refusal {
             | Self::NotDesignated
             | Self::NotAReceiptSigner
             | Self::NoMajority(_)
+            | Self::NotReady(_)
             | Self::OutsideGrant
             | Self::NotAStatement
             | Self::NotTheStatedActor

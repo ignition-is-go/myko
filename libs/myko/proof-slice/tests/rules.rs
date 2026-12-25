@@ -6,8 +6,8 @@
 
 use myko_entry::{
     ActsBy, Authority, ChainHead, Change, Content, Decision, Delivery, Entry, Keypair, Lifetime,
-    Link, ListVersion, Opened, Place, Receipt, RecordVersion, Roles, Root, Sequence, SignedHeader,
-    Signer as _, Signs, Unverified,
+    Link, ListVersion, Opened, Place, Receipt, RecordVersion, Roles, Root, Round, Sequence,
+    SignedHeader, Signer as _, Signs, Unverified,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
@@ -456,6 +456,10 @@ fn a_decision_under_a_later_list_version_is_not_judged() -> Outcome {
     change.authority = Authority::Strict(Decision::new(
         RecordVersion(1),
         ListVersion::FIRST.next().ok_or("two")?,
+        Round {
+            number: 1,
+            proposer: change.writer,
+        },
         Vec::new(),
     ));
     let forged = w

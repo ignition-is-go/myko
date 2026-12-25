@@ -15,7 +15,7 @@ use myko_entry::{
     Opens, Place, PrincipalId, Receipt, Removal, Removed, Roles, Root, Sequence, Signer as _,
     Signs, Starts, Statement, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record, Shelf};
 use myko_node::{
     Awaiting, Clock, Entropy, Env, HeadReading, Identity, Lapse, Node, Refusal, Verdict, WriteError,
 };
@@ -467,12 +467,16 @@ impl Journal for Failing {
         self.inner.start()
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
         let Some(left) = self.commits_left.get().checked_sub(1) else {
             return Err(JournalError("the disk stopped".to_owned()));
         };
         self.commits_left.set(left);
-        self.inner.commit(batch)
+        self.inner.commit_noted(batch, notes)
+    }
+
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        self.inner.notes()
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -949,6 +953,10 @@ fn a_write_under_a_statement_still_carries_its_strict_proof() -> Outcome {
     change.authority = myko_entry::Authority::Strict(myko_entry::Decision::new(
         myko_entry::RecordVersion(1),
         ListVersion::FIRST,
+        myko_entry::Round {
+            number: 1,
+            proposer: change.writer,
+        },
         Vec::new(),
     ));
     let forged = w

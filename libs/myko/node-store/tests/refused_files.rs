@@ -125,6 +125,33 @@ fn a_journal_that_is_gone_is_not_replaced_by_an_empty_one() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// Layout 2 had no notes, and layout 3 was two forms of them.
+#[test]
+fn a_journal_of_an_older_layout_is_refused_by_name_and_left_as_it_was() {
+    let folder = written("older-layout");
+    for older in 1..4_u32 {
+        let db = redb::Database::create(folder.join("journal.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+            .unwrap()
+            .insert("layout", older.to_be_bytes().as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        drop(db);
+        let before = files(&folder);
+        let refused = refusal(&folder);
+        assert!(
+            refused.contains("journal.redb did not open")
+                && refused.contains(&format!(
+                    "layout version {older}, and this build knows only 4"
+                )),
+            "{refused}"
+        );
+        assert_eq!(files(&folder), before);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The file is damaged while the store runs, and a commit fails, so the store
 /// opens it again. It says what it finds and keeps what it accepted.
 #[test]

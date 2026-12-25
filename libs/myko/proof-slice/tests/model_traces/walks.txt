@@ -1,0 +1,1160 @@
+trace walk-0 ABCDE 1=A 2=A 3=A 4=E 5=A
+promise B 1 - 0
+promise A 5 - 0
+stale B 1
+promise D 2 - 0
+stale D 2
+promise E 4 - 0
+promise C 4 - 0
+promise B 5 - 0
+promise D 4 - 0
+stale D 2
+propose E 4 1 x CDE
+sign C 4 1 x
+sign D 4 1 x
+hold E 1 x CDE
+get D 1
+stale B 3
+promise C 5 1/4/x 0
+hold B 1 x CDE
+refuse D 4 1 x
+get A 1
+propose A 5 2 z ABC
+get C 1
+propose E 4 2 x CDE
+refuse A 4 2 x
+sign D 4 2 x
+promise D 5 2/4/x 1
+sign E 5 2 z
+stale E 5
+sign C 5 2 z
+trace walk-1 ABCD 1=B 2=A 3=A
+promise A 1 - 0
+restart B
+promise C 1 - 0
+promise B 2 - 0
+restart D
+promise D 2 - 0
+stale D 2
+promise A 3 - 0
+promise C 3 - 0
+promise B 3 - 0
+propose A 3 1 x ABC
+promise D 3 - 0
+sign D 3 1 x
+sign B 3 1 x
+restart D
+sign C 3 1 x
+hold D 1 x BCD
+hold A 1 x BCD
+stale D 3
+get C 1
+hold B 1 x ABD
+stale D 1
+trace walk-2 ABC 1=A 2=B 3=A
+promise B 2 - 0
+promise A 2 - 0
+promise A 3 - 0
+propose B 2 1 x AB
+promise C 3 - 0
+propose A 3 1 x AC
+stale B 1
+promise B 3 1/2/x 0
+sign C 3 1 x
+stale A 2
+sign B 3 1 x
+hold C 1 x AB
+hold B 1 x AC
+hold A 1 x BC
+stale C 1
+trace walk-3 ABC 1=A 2=A 3=A 4=B 5=A
+promise B 4 - 0
+promise C 4 - 0
+propose B 4 1 x BC
+stale C 3
+sign A 4 1 x
+sign C 4 1 x
+promise C 5 1/4/x 0
+restart B
+promise A 5 1/4/x 0
+propose A 5 1 x AC
+sign B 5 1 x
+hold A 1 x AC
+sign C 5 1 x
+hold C 1 x BC
+get B 1
+refuse B 5 1 x
+trace walk-4 ABC 1=A 2=C 3=B
+promise C 2 - 0
+promise B 1 - 0
+restart A
+promise A 2 - 0
+propose C 2 1 x AC
+sign B 2 1 x
+hold B 1 x BC
+sign A 2 1 x
+promise A 3 1/2/x 0
+hold A 1 x BC
+promise B 3 1/2/x 1
+hold C 1 x AB
+propose B 3 2 x AB
+sign C 3 2 x
+hold A 2 x BC
+hold B 2 x BC
+get C 2
+trace walk-5 ABC 1=A 2=A 3=A 4=B
+promise C 3 - 0
+promise A 3 - 0
+propose A 3 1 x AC
+sign C 3 1 x
+stale C 3
+sign B 3 1 x
+hold C 1 x AC
+promise C 4 1/3/x 1
+promise B 4 1/3/x 0
+refuse C 3 1 x
+promise A 4 1/3/x 0
+stale C 1
+propose B 4 1 x AB
+sign A 4 1 x
+refuse C 3 1 x
+hold A 1 x AC
+hold B 1 x AB
+trace walk-6 ABCDE 1=A 2=A 3=C
+promise D 3 - 0
+promise E 1 - 0
+promise A 3 - 0
+promise B 1 - 0
+promise B 2 - 0
+promise E 3 - 0
+promise C 3 - 0
+promise B 3 - 0
+stale E 2
+propose C 3 1 x CDE
+sign D 3 1 x
+stale C 1
+trace walk-7 ABC 1=A 2=A 3=A 4=B
+promise B 4 - 0
+promise A 4 - 0
+propose B 4 1 x AB
+stale B 3
+sign C 4 1 x
+hold C 1 x BC
+restart A
+get B 1
+stale C 4
+sign A 4 1 x
+hold A 1 x BC
+propose B 4 2 x AB
+sign C 4 2 x
+hold C 2 x BC
+stale B 2
+hold A 2 x BC
+stale B 2
+hold B 2 x BC
+trace walk-8 ABCDE 1=A 2=A 3=A 4=D 5=A
+promise D 3 - 0
+promise C 4 - 0
+promise D 4 - 0
+stale C 2
+promise A 4 - 0
+propose D 4 1 x ACD
+stale D 3
+sign A 4 1 x
+promise B 2 - 0
+stale D 1
+sign E 4 1 x
+promise C 5 - 0
+sign B 4 1 x
+stale E 2
+hold E 1 x ABD
+again A 4 1 x
+hold D 1 x ADE
+restart E
+get C 1
+refuse C 4 1 x
+hold A 1 x ABD
+propose D 4 2 x ACD
+sign A 4 2 x
+promise A 5 2/4/x 1
+promise E 5 1/4/x 1
+stale E 3
+sign B 4 2 x
+propose A 5 2 x ACE
+hold A 2 x ABD
+sign D 5 2 x
+sign C 5 2 x
+sign E 5 2 x
+trace walk-9 ABCD 1=A 2=D 3=A
+promise C 2 - 0
+promise D 1 - 0
+restart B
+promise A 2 - 0
+stale D 1
+promise B 1 - 0
+promise C 3 - 0
+stale C 1
+promise D 2 - 0
+stale C 2
+propose D 2 1 x ACD
+sign A 2 1 x
+sign B 2 1 x
+again B 2 1 x
+promise B 3 1/2/x 0
+refuse B 2 1 x
+hold C 1 x ABD
+promise A 3 1/2/x 0
+propose A 3 1 x ABC
+hold A 1 x ABD
+trace walk-10 ABCDE 1=B 2=A 3=D 4=A 5=D
+promise B 3 - 0
+promise A 1 - 0
+promise E 4 - 0
+promise E 5 - 0
+promise D 2 - 0
+stale B 2
+promise A 3 - 0
+stale D 2
+promise D 5 - 0
+stale E 3
+promise C 1 - 0
+promise B 5 - 0
+propose D 5 1 x BDE
+promise C 3 - 0
+stale B 2
+trace walk-11 ABCDE 1=A 2=A 3=A 4=E
+promise D 1 - 0
+restart D
+promise B 1 - 0
+promise B 3 - 0
+promise D 4 - 0
+promise A 1 - 0
+restart C
+propose A 1 1 x ABD
+promise C 1 - 0
+restart A
+promise E 1 - 0
+sign C 1 1 x
+sign E 1 1 x
+restart D
+hold C 1 x ACE
+stale D 3
+hold B 1 x ACE
+restart C
+promise A 4 1/1/x 0
+hold D 1 x ACE
+promise E 3 1/1/x 0
+restart B
+promise C 4 1/1/x 1
+promise B 4 - 1
+get A 1
+promise E 4 1/1/x 0
+propose E 4 1 x ADE
+stale B 3
+hold E 1 x ACE
+trace walk-12 ABC 1=A 2=A 3=C
+promise C 2 - 0
+promise B 3 - 0
+promise A 3 - 0
+promise C 3 - 0
+propose C 3 1 x BC
+sign B 3 1 x
+stale A 3
+sign A 3 1 x
+hold B 1 x AC
+stale C 1
+hold A 1 x BC
+hold C 1 x AB
+propose C 3 2 x AC
+sign B 3 2 x
+sign A 3 2 x
+hold C 2 x AB
+hold A 2 x AC
+hold B 2 x BC
+trace walk-13 ABC 1=A 2=A 3=B 4=C 5=C
+promise A 3 - 0
+promise B 4 - 0
+promise B 5 - 0
+promise A 4 - 0
+promise C 1 - 0
+promise C 5 - 0
+restart A
+propose C 5 1 x BC
+trace walk-14 ABCDE 1=A 2=B 3=A 4=D
+promise C 3 - 0
+stale C 3
+promise D 4 - 0
+restart E
+promise E 2 - 0
+stale E 2
+promise A 2 - 0
+promise A 4 - 0
+promise B 4 - 0
+propose D 4 1 x ABD
+sign C 4 1 x
+stale C 1
+sign B 4 1 x
+stale E 2
+sign A 4 1 x
+sign E 4 1 x
+hold B 1 x ABD
+stale A 4
+hold A 1 x ACD
+hold C 1 x ACE
+hold D 1 x ABD
+stale E 3
+propose D 4 2 x ABD
+stale D 2
+sign E 4 2 x
+refuse B 4 1 x
+sign C 4 2 x
+sign B 4 2 x
+trace walk-15 ABC 1=A 2=A 3=A 4=C
+promise B 3 - 0
+promise C 4 - 0
+promise B 4 - 0
+promise A 3 - 0
+propose A 3 1 x AB
+stale B 1
+propose C 4 1 x BC
+refuse C 3 1 x
+sign A 4 1 x
+sign B 4 1 x
+hold B 1 x AC
+again A 4 1 x
+hold C 1 x AC
+stale A 4
+hold A 1 x AC
+refuse A 4 1 x
+propose C 4 2 z BC
+sign B 4 2 z
+trace walk-16 ABC 1=B 2=A 3=A 4=C
+promise B 4 - 0
+promise C 4 - 0
+propose C 4 1 x BC
+promise A 1 - 0
+stale C 3
+promise A 4 - 0
+sign B 4 1 x
+sign A 4 1 x
+stale B 3
+hold B 1 x AC
+get C 1
+propose C 4 2 x BC
+restart B
+sign B 4 2 x
+sign A 4 2 x
+restart A
+trace walk-17 ABCD 1=A 2=B 3=A 4=A
+promise A 2 - 0
+promise D 4 - 0
+promise A 4 - 0
+promise C 1 - 0
+promise B 3 - 0
+promise C 3 - 0
+stale B 1
+promise C 4 - 0
+propose A 4 1 x ACD
+promise B 4 - 0
+sign C 4 1 x
+sign B 4 1 x
+sign D 4 1 x
+stale A 2
+hold C 1 x ABD
+hold D 1 x ABD
+stale D 4
+get B 1
+get A 1
+propose A 4 2 z ABD
+trace walk-18 ABCDE 1=A 2=A 3=B 4=E
+promise A 3 - 0
+restart B
+promise A 4 - 0
+promise B 2 - 0
+promise D 2 - 0
+promise C 4 - 0
+promise E 1 - 0
+promise D 3 - 0
+stale D 3
+promise E 4 - 0
+propose E 4 1 x ACE
+stale D 1
+sign C 4 1 x
+sign A 4 1 x
+sign D 4 1 x
+hold A 1 x ACE
+stale C 4
+sign B 4 1 x
+hold B 1 x ABD
+hold C 1 x ADE
+get D 1
+refuse D 4 1 x
+hold E 1 x BCE
+trace walk-19 ABCDE 1=A 2=A 3=A 4=C
+promise E 4 - 0
+promise D 2 - 0
+promise A 4 - 0
+promise C 2 - 0
+promise C 3 - 0
+promise C 4 - 0
+promise B 3 - 0
+propose C 4 1 x ACE
+stale D 2
+sign D 4 1 x
+promise B 4 - 0
+sign B 4 1 x
+stale B 4
+hold D 1 x BCD
+hold E 1 x BCD
+sign A 4 1 x
+hold A 1 x ABC
+get C 1
+propose C 4 2 x ACE
+sign E 4 2 x
+sign A 4 2 x
+sign B 4 2 x
+hold A 2 x ABE
+sign D 4 2 x
+get D 2
+hold C 2 x BCD
+get B 2
+hold E 2 x BDE
+stale E 2
+trace walk-20 ABCD 1=A 2=B 3=B
+promise C 3 - 0
+promise A 2 - 0
+restart C
+promise D 3 - 0
+promise B 3 - 0
+stale A 2
+propose B 3 1 x BCD
+promise A 3 - 0
+sign C 3 1 x
+again C 3 1 x
+sign D 3 1 x
+sign A 3 1 x
+hold D 1 x BCD
+get C 1
+get B 1
+hold A 1 x BCD
+trace walk-21 ABCDE 1=A 2=C 3=D
+promise B 1 - 0
+restart B
+promise C 1 - 0
+stale B 1
+promise B 2 - 0
+promise D 1 - 0
+restart A
+promise E 3 - 0
+promise C 3 - 0
+restart E
+promise A 2 - 0
+promise B 3 - 0
+promise D 3 - 0
+propose D 3 1 x CDE
+promise A 3 - 0
+sign C 3 1 x
+stale A 3
+sign B 3 1 x
+sign E 3 1 x
+hold E 1 x BDE
+sign A 3 1 x
+get D 1
+propose D 3 2 x BCD
+sign E 3 2 x
+sign B 3 2 x
+again E 3 2 x
+trace walk-22 ABCDE 1=A 2=A 3=C 4=C 5=A
+promise D 5 - 0
+promise C 3 - 0
+promise E 1 - 0
+promise B 3 - 0
+stale D 5
+promise A 3 - 0
+propose C 3 1 x ABC
+promise B 4 - 0
+stale B 1
+sign A 3 1 x
+restart D
+sign E 3 1 x
+stale E 1
+promise A 4 1/3/x 0
+trace walk-23 ABCDE 1=E 2=A 3=A 4=C
+promise A 4 - 0
+promise C 1 - 0
+promise C 4 - 0
+restart B
+promise D 4 - 0
+propose C 4 1 x ACD
+restart B
+promise E 1 - 0
+sign A 4 1 x
+promise B 1 - 0
+propose E 1 1 x BCE
+sign E 4 1 x
+promise B 4 - 0
+stale D 4
+sign B 4 1 x
+sign D 4 1 x
+hold D 1 x ACE
+hold A 1 x ABC
+trace walk-24 ABC 1=A 2=A 3=A 4=C 5=B
+promise B 3 - 0
+stale B 1
+promise B 4 - 0
+promise A 3 - 0
+propose A 3 1 x AB
+sign C 3 1 x
+hold B 1 x AC
+restart B
+promise C 4 1/3/x 0
+stale B 1
+propose C 4 1 x BC
+sign A 4 1 x
+hold C 1 x AC
+promise B 5 - 1
+stale C 3
+get A 1
+promise C 5 1/4/x 1
+promise A 5 1/4/x 1
+trace walk-25 ABC 1=B 2=B 3=A 4=A
+promise C 3 - 0
+stale C 1
+promise A 1 - 0
+promise A 2 - 0
+promise B 2 - 0
+propose B 2 1 x AB
+sign A 2 1 x
+hold B 1 x AB
+stale C 1
+promise A 4 1/2/x 0
+promise B 3 1/2/x 1
+restart B
+promise B 4 1/2/x 1
+get A 1
+hold C 1 x AB
+promise C 4 - 1
+trace walk-26 ABC 1=A 2=A 3=C 4=B 5=A
+promise C 1 - 0
+promise B 3 - 0
+promise C 3 - 0
+propose C 3 1 x BC
+promise C 5 1/3/x 0
+promise A 4 - 0
+trace walk-27 ABCDE 1=B 2=A 3=A 4=B 5=C
+promise E 1 - 0
+promise C 2 - 0
+promise C 3 - 0
+promise B 5 - 0
+promise C 5 - 0
+promise D 5 - 0
+propose C 5 1 x BCD
+promise A 1 - 0
+promise A 4 - 0
+promise E 5 - 0
+stale E 1
+promise A 5 - 0
+sign A 5 1 x
+stale E 2
+trace walk-28 ABC 1=A 2=A 3=B 4=B
+promise C 4 - 0
+promise A 3 - 0
+promise B 4 - 0
+propose B 4 1 x BC
+promise A 4 - 0
+sign C 4 1 x
+sign A 4 1 x
+stale C 1
+hold B 1 x BC
+get C 1
+hold A 1 x AB
+trace walk-29 ABCD 1=A 2=B 3=A
+promise D 1 - 0
+promise C 1 - 0
+promise A 2 - 0
+promise C 3 - 0
+promise D 3 - 0
+promise B 3 - 0
+promise A 3 - 0
+propose A 3 1 x ACD
+sign D 3 1 x
+sign B 3 1 x
+sign C 3 1 x
+hold D 1 x ACD
+restart D
+hold B 1 x ABD
+hold A 1 x ABC
+propose A 3 2 x ABD
+stale A 2
+sign B 3 2 x
+sign C 3 2 x
+hold D 2 x ABC
+stale D 1
+get C 2
+restart B
+trace walk-30 ABCD 1=A 2=B 3=C
+promise B 1 - 0
+stale B 1
+promise B 3 - 0
+restart A
+promise D 2 - 0
+promise A 2 - 0
+promise C 1 - 0
+stale C 1
+promise A 3 - 0
+promise C 3 - 0
+promise D 3 - 0
+restart A
+propose C 3 1 x ABC
+sign A 3 1 x
+sign D 3 1 x
+hold B 1 x ACD
+hold C 1 x ACD
+hold D 1 x ACD
+stale C 1
+propose C 3 2 x ABC
+restart A
+sign D 3 2 x
+sign B 3 2 x
+sign A 3 2 x
+hold A 2 x ABC
+hold D 2 x ABD
+hold B 2 x ABD
+stale D 1
+hold C 2 x BCD
+trace walk-31 ABCDE 1=A 2=B 3=A 4=A 5=B
+promise D 2 - 0
+promise B 3 - 0
+promise A 2 - 0
+promise C 1 - 0
+stale A 2
+promise B 4 - 0
+promise A 5 - 0
+promise C 5 - 0
+stale C 5
+promise E 1 - 0
+promise E 4 - 0
+stale B 4
+promise D 3 - 0
+restart B
+promise E 5 - 0
+promise D 5 - 0
+trace walk-32 ABCD 1=A 2=A 3=C 4=C
+promise C 4 - 0
+promise B 3 - 0
+promise D 2 - 0
+promise A 3 - 0
+promise B 4 - 0
+promise A 4 - 0
+promise D 4 - 0
+propose C 4 1 x BCD
+sign D 4 1 x
+restart A
+sign A 4 1 x
+sign B 4 1 x
+hold B 1 x BCD
+restart A
+hold C 1 x ABC
+restart B
+propose C 4 2 x ABC
+sign A 4 2 x
+trace walk-33 ABC 1=A 2=A 3=A 4=A 5=A
+promise B 5 - 0
+promise A 5 - 0
+propose A 5 1 x AB
+stale B 4
+promise C 3 - 0
+sign C 5 1 x
+sign B 5 1 x
+stale C 5
+hold C 1 x AB
+hold B 1 x AB
+hold A 1 x BC
+trace walk-34 ABC 1=B 2=C 3=A
+promise B 2 - 0
+stale B 2
+promise C 2 - 0
+promise B 3 - 0
+stale B 3
+promise A 1 - 0
+propose C 2 1 x BC
+promise A 3 - 0
+stale B 2
+propose A 3 1 z AB
+promise C 3 1/2/x 0
+sign C 3 1 z
+sign B 3 1 z
+stale A 1
+trace walk-35 ABC 1=A 2=B 3=A 4=A 5=C
+promise C 2 - 0
+stale C 1
+promise C 3 - 0
+promise B 2 - 0
+stale C 1
+propose B 2 1 x BC
+promise B 4 1/2/x 0
+promise C 5 - 0
+sign A 2 1 x
+restart A
+promise B 5 1/2/x 0
+propose C 5 1 x BC
+sign A 5 1 x
+hold B 1 x AB
+hold C 1 x AB
+propose C 5 2 z BC
+sign B 5 2 z
+stale C 4
+hold A 1 x AB
+sign A 5 2 z
+hold A 2 z AB
+get C 2
+hold B 2 z AB
+trace walk-36 ABCDE 1=A 2=B 3=A 4=D
+promise E 3 - 0
+promise A 2 - 0
+stale E 2
+promise D 1 - 0
+promise B 4 - 0
+promise C 2 - 0
+promise A 4 - 0
+restart A
+promise D 4 - 0
+promise C 4 - 0
+propose D 4 1 x ABD
+stale E 1
+promise E 4 - 0
+trace walk-37 ABC 1=A 2=A 3=B 4=B 5=C
+promise C 1 - 0
+restart A
+promise A 3 - 0
+promise B 5 - 0
+stale B 5
+promise C 4 - 0
+promise C 5 - 0
+propose C 5 1 x BC
+promise A 4 - 0
+sign A 5 1 x
+hold C 1 x AC
+propose C 5 2 z BC
+sign B 5 1 x
+hold A 1 x BC
+sign B 5 2 z
+hold C 2 z BC
+stale C 3
+sign A 5 2 z
+refuse B 5 1 x
+hold A 2 z BC
+hold B 2 z AB
+refuse A 5 2 z
+trace walk-38 ABCDE 1=A 2=A 3=A 4=A 5=D
+promise B 4 - 0
+promise C 4 - 0
+promise E 5 - 0
+promise D 2 - 0
+promise D 5 - 0
+promise A 5 - 0
+propose D 5 1 x ADE
+stale E 4
+sign E 5 1 x
+sign B 5 1 x
+trace walk-39 ABC 1=A 2=A 3=A 4=B 5=B
+promise C 1 - 0
+promise C 2 - 0
+promise A 2 - 0
+restart C
+promise B 5 - 0
+propose A 2 1 x AC
+sign C 2 1 x
+restart A
+promise C 3 1/2/x 0
+hold A 1 x AC
+refuse C 2 1 x
+promise A 4 1/2/x 1
+promise C 5 1/2/x 0
+stale C 4
+propose B 5 1 x BC
+promise A 5 1/2/x 1
+sign C 5 1 x
+hold C 1 x AC
+get B 1
+trace walk-40 ABC 1=C 2=A 3=A 4=A
+promise B 2 - 0
+promise A 1 - 0
+promise B 4 - 0
+stale A 1
+promise C 1 - 0
+propose C 1 1 x AC
+promise C 3 1/1/x 0
+trace walk-41 ABC 1=B 2=A 3=A 4=C 5=B
+promise B 2 - 0
+promise B 3 - 0
+promise A 1 - 0
+promise B 4 - 0
+promise B 5 - 0
+stale A 1
+promise C 3 - 0
+stale C 1
+promise C 4 - 0
+propose C 4 1 x BC
+promise A 5 - 0
+propose B 5 1 z AB
+sign C 5 1 z
+stale C 5
+sign A 5 1 z
+hold C 1 z AB
+hold B 1 z AB
+stale A 1
+hold A 1 z BC
+trace walk-42 ABCDE 1=A 2=B 3=A 4=A 5=E
+promise C 3 - 0
+promise B 5 - 0
+promise C 5 - 0
+restart B
+promise D 4 - 0
+promise E 1 - 0
+promise E 5 - 0
+promise A 2 - 0
+stale B 3
+propose E 5 1 x BCE
+sign B 5 1 x
+sign D 5 1 x
+sign A 5 1 x
+hold D 1 x ABD
+sign C 5 1 x
+get C 1
+hold B 1 x ADE
+hold E 1 x ACE
+propose E 5 2 x BCE
+sign B 5 2 x
+restart D
+sign D 5 2 x
+trace walk-43 ABC 1=A 2=A 3=A 4=B 5=C
+promise B 1 - 0
+stale B 1
+promise B 4 - 0
+promise A 1 - 0
+propose A 1 1 x AB
+sign C 1 1 x
+promise A 5 1/1/x 0
+promise C 4 1/1/x 0
+stale C 4
+promise C 5 1/1/x 0
+propose B 4 1 x BC
+refuse B 1 1 x
+propose C 5 1 x AC
+promise B 5 1/4/x 0
+sign B 5 1 x
+stale B 3
+sign A 5 1 x
+stale C 4
+hold A 1 x AC
+get C 1
+propose C 5 2 x AC
+hold B 1 x BC
+sign A 5 2 x
+sign B 5 2 x
+hold A 2 x BC
+hold B 2 x AB
+restart A
+hold C 2 x AB
+trace walk-44 ABCDE 1=A 2=A 3=E 4=B
+promise E 2 - 0
+promise E 3 - 0
+restart B
+promise A 3 - 0
+restart C
+promise D 3 - 0
+propose E 3 1 x ADE
+restart A
+promise A 4 - 0
+promise C 2 - 0
+sign D 3 1 x
+sign C 3 1 x
+again C 3 1 x
+sign B 3 1 x
+trace walk-45 ABC 1=A 2=A 3=C 4=B
+promise A 3 - 0
+promise B 2 - 0
+promise C 3 - 0
+promise B 3 - 0
+promise A 4 - 0
+propose C 3 1 x BC
+promise B 4 - 0
+propose B 4 1 x AB
+promise C 4 1/3/x 0
+refuse A 3 1 x
+sign A 4 1 x
+refuse A 3 1 x
+sign C 4 1 x
+hold B 1 x AC
+propose B 4 2 x AB
+trace walk-46 ABCD 1=C 2=A 3=B 4=B
+promise A 1 - 0
+promise D 4 - 0
+restart C
+promise C 4 - 0
+restart A
+promise B 1 - 0
+promise B 4 - 0
+propose B 4 1 x BCD
+sign C 4 1 x
+promise A 3 - 0
+sign A 4 1 x
+sign D 4 1 x
+stale D 3
+hold D 1 x BCD
+stale C 2
+hold A 1 x ACD
+hold C 1 x ACD
+hold B 1 x ACD
+propose B 4 2 x BCD
+sign D 4 2 x
+sign C 4 2 x
+stale D 1
+sign A 4 2 x
+hold A 2 x ABD
+stale C 4
+hold C 2 x ABD
+hold D 2 x ABD
+restart B
+hold B 2 x BCD
+trace walk-47 ABCD 1=A 2=A 3=B 4=B 5=B
+promise C 5 - 0
+promise B 5 - 0
+promise D 2 - 0
+promise A 3 - 0
+promise A 4 - 0
+promise D 5 - 0
+propose B 5 1 x BCD
+sign D 5 1 x
+stale C 3
+promise A 5 - 0
+stale D 3
+sign C 5 1 x
+hold B 1 x BCD
+propose B 5 2 z BCD
+sign A 5 1 x
+stale D 1
+sign D 5 2 z
+stale B 2
+sign C 5 2 z
+sign A 5 2 z
+hold D 2 z BCD
+stale B 2
+hold A 2 z BCD
+get B 2
+hold C 2 z ABD
+trace walk-48 ABC 1=A 2=B 3=A 4=A 5=A
+promise C 1 - 0
+promise A 2 - 0
+restart C
+promise A 5 - 0
+promise B 5 - 0
+stale B 1
+propose A 5 1 x AB
+promise C 3 - 0
+restart C
+promise C 4 - 0
+promise C 5 - 0
+stale C 2
+sign B 5 1 x
+sign C 5 1 x
+again C 5 1 x
+hold B 1 x BC
+hold A 1 x BC
+stale B 4
+get C 1
+propose A 5 2 x AC
+sign C 5 2 x
+stale C 5
+trace walk-49 ABCDE 1=D 2=A 3=A 4=A 5=C
+promise D 1 - 0
+promise B 1 - 0
+promise A 1 - 0
+promise B 5 - 0
+stale A 1
+propose D 1 1 x ABD
+restart C
+promise C 3 - 0
+sign A 1 1 x
+sign E 1 1 x
+promise A 5 1/1/x 0
+hold A 1 x ADE
+hold C 1 x ADE
+stale C 1
+promise E 5 1/1/x 0
+trace walk-50 ABC 1=A 2=C 3=B
+promise A 2 - 0
+promise A 3 - 0
+restart A
+promise C 1 - 0
+promise C 2 - 0
+promise B 3 - 0
+propose C 2 1 x AC
+refuse A 2 1 x
+promise C 3 1/2/x 0
+propose B 3 1 x AB
+restart B
+sign A 3 1 x
+restart C
+hold C 1 x AB
+hold A 1 x AB
+hold B 1 x AB
+trace walk-51 ABCDE 1=A 2=A 3=B 4=A 5=A
+promise C 2 - 0
+promise B 4 - 0
+stale B 4
+promise E 2 - 0
+promise A 3 - 0
+restart C
+promise E 4 - 0
+promise A 5 - 0
+promise E 5 - 0
+promise C 5 - 0
+propose A 5 1 x ACE
+sign E 5 1 x
+stale C 5
+sign C 5 1 x
+sign D 5 1 x
+sign B 5 1 x
+hold C 1 x ADE
+get E 1
+hold D 1 x ABE
+stale C 1
+hold A 1 x BCE
+stale C 3
+propose A 5 2 z ACE
+trace walk-52 ABC 1=A 2=A 3=C 4=A
+promise B 1 - 0
+promise A 3 - 0
+promise C 2 - 0
+promise B 3 - 0
+stale B 2
+promise A 4 - 0
+stale B 2
+promise B 4 - 0
+promise C 3 - 0
+propose A 4 1 x AB
+propose C 3 1 x AC
+sign C 4 1 x
+stale C 2
+sign B 4 1 x
+hold B 1 x AC
+stale C 2
+trace walk-53 ABC 1=A 2=A 3=A 4=A
+promise B 4 - 0
+promise C 2 - 0
+promise A 4 - 0
+promise C 4 - 0
+propose A 4 1 x AC
+stale C 2
+sign B 4 1 x
+sign C 4 1 x
+hold B 1 x AC
+stale B 2
+hold C 1 x AC
+stale B 3
+get A 1
+stale B 2
+trace walk-54 ABC 1=B 2=A 3=A 4=B
+promise C 4 - 0
+stale C 4
+promise B 4 - 0
+promise A 1 - 0
+stale C 1
+propose B 4 1 x BC
+sign A 4 1 x
+sign C 4 1 x
+restart A
+hold C 1 x BC
+get A 1
+hold B 1 x AB
+propose B 4 2 x BC
+sign C 4 2 x
+stale B 3
+sign A 4 2 x
+again C 4 2 x
+trace walk-55 ABC 1=A 2=A 3=B
+promise B 2 - 0
+promise A 2 - 0
+promise C 2 - 0
+stale C 1
+propose A 2 1 x AB
+sign B 2 1 x
+stale C 1
+sign C 2 1 x
+hold C 1 x AB
+restart C
+hold A 1 x AC
+propose A 2 2 x AB
+stale C 1
+hold B 1 x BC
+promise A 3 2/2/x 1
+sign C 2 2 x
+promise C 3 2/2/x 1
+sign B 2 2 x
+restart C
+promise B 3 2/2/x 1
+stale C 3
+hold A 2 x BC
+propose B 3 2 x BC
+sign C 3 2 x
+hold B 2 x AC
+get C 2
+trace walk-56 ABC 1=C 2=B 3=C 4=A 5=B
+promise A 2 - 0
+stale A 1
+promise A 5 - 0
+promise C 1 - 0
+promise B 1 - 0
+promise B 3 - 0
+stale B 3
+propose C 1 1 x BC
+promise B 4 - 0
+promise C 3 1/1/x 0
+stale B 3
+propose C 3 1 x BC
+refuse B 1 1 x
+promise C 4 1/3/x 0
+trace walk-57 ABCDE 1=A 2=C 3=D
+promise D 2 - 0
+promise B 1 - 0
+restart B
+promise A 2 - 0
+promise E 3 - 0
+promise A 3 - 0
+promise D 3 - 0
+propose D 3 1 x ADE
+promise C 2 - 0
+propose C 2 1 z ACD
+promise C 3 1/2/z 0
+sign B 2 1 z
+trace walk-58 ABC 1=A 2=A 3=B
+promise A 2 - 0
+restart C
+promise B 2 - 0
+propose A 2 1 x AB
+stale B 2
+promise B 3 - 0
+promise C 1 - 0
+sign C 2 1 x
+promise C 3 1/2/x 0
+restart A
+propose B 3 1 x BC
+hold C 1 x AC
+sign A 3 1 x
+hold B 1 x AC
+propose B 3 2 z BC
+trace walk-59 ABCD 1=A 2=B 3=C
+promise A 2 - 0
+restart A
+promise C 2 - 0
+promise C 3 - 0
+promise D 3 - 0
+promise B 1 - 0
+promise B 2 - 0
+propose B 2 1 x ABC
+sign A 2 1 x
+promise A 3 1/2/x 0
+stale D 3
+promise B 3 1/2/x 0

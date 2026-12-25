@@ -29,8 +29,9 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ChainHead, ChainId, Content, EntryId, FoundPrincipal, Grant, Holder, NodeId,
-    PrincipalId, PublicKey, Removed, Root, Sequence, Statement, Subject, TypeName, WallTime,
+    Access, ActsBy, ChainHead, ChainId, Change, Content, Decision, EntryId, FoundPrincipal, Grant,
+    Holder, NodeId, PrincipalId, PublicKey, RecordId, RecordVersion, Removed, Root, Sequence,
+    Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::Shelf;
 
@@ -119,6 +120,9 @@ struct Facts {
     /// The principals under each root whose statements permitted changes rest
     /// on.
     speakers: BTreeMap<Root, BTreeSet<PrincipalId>>,
+    /// The entries that carry each decided version of each strict record,
+    /// the lowest number first.
+    decided: BTreeMap<RecordId, BTreeMap<RecordVersion, BTreeSet<(Sequence, EntryId)>>>,
     /// The questions asked since tracing began, while it is on.
     asked: RefCell<Vec<Asked>>,
     tracing: Cell<bool>,
@@ -352,6 +356,14 @@ impl Facts {
                 self.permit_statement(id, root, &statement, &mut changed);
             }
             Content::Change(change) => {
+                if let Some(decision) = change.authority.decision() {
+                    self.decided
+                        .entry(RecordId::new(root, &change.ty, &change.subject))
+                        .or_default()
+                        .entry(decision.record)
+                        .or_default()
+                        .insert((number, id));
+                }
                 let stated = rests_on(change)
                     .and_then(|on| self.kept.get(on))
                     .and_then(Kept::statement);
@@ -507,6 +519,21 @@ impl View for Facts {
         let hidden = self.hidden.get(&(*root, *key))?;
         hidden.first().map(|(_, id)| *id)
     }
+
+    fn newest_version(&self, record: &RecordId) -> Option<RecordVersion> {
+        let (newest, _) = self.decided.get(record)?.last_key_value()?;
+        Some(*newest)
+    }
+
+    fn carriers(&self, record: &RecordId, version: RecordVersion) -> Vec<EntryId> {
+        self.decided
+            .get(record)
+            .and_then(|versions| versions.get(&version))
+            .into_iter()
+            .flatten()
+            .map(|(_, id)| *id)
+            .collect()
+    }
 }
 
 /// Which entries to judge again when the standing of one may have changed.
@@ -540,11 +567,17 @@ pub struct Engine {
     judgments: u64,
 }
 
-/// The shelf of each entry that an arrival or the clock put on a new one.
+/// The shelf of each entry that an arrival or the clock put on a new one, or
+/// that became an outdated copy where it lay.
 pub type Moves = Vec<(EntryId, Shelf)>;
 
-/// The shelf each touched entry lay on before, `None` for a new one.
-type Before = BTreeMap<EntryId, Option<Shelf>>;
+/// The shelf each touched entry lay on before and whether it was permitted.
+/// `None` for a new one.
+type Before = BTreeMap<EntryId, Option<(Shelf, bool)>>;
+
+const fn lies(standing: &Standing) -> (Shelf, bool) {
+    (standing.shelf(), standing.is_permitted())
+}
 
 /// What an arrival made new, in the order it did.
 #[derive(Default)]
@@ -603,6 +636,16 @@ impl Engine {
 
     pub(crate) fn fork_point(&self, chain: &ChainId) -> Option<Sequence> {
         self.facts.fork_point(chain)
+    }
+
+    /// The change that carries the newest finished version of `record`.
+    pub(crate) fn newest_decided(&self, record: &RecordId) -> Option<(&Change, &Decision)> {
+        let (_, carriers) = self.facts.decided.get(record)?.last_key_value()?;
+        let (_, first) = carriers.first()?;
+        match &self.facts.kept.get(first)?.body {
+            Body::Read(Content::Change(change)) => Some((change, change.authority.decision()?)),
+            _ => None,
+        }
     }
 
     /// Whether the founding of `root` is permitted.
@@ -839,8 +882,8 @@ impl Engine {
         before
             .into_iter()
             .filter_map(|(id, before)| {
-                let now = self.judged.get(&id)?.standing.shelf();
-                (before != Some(now)).then_some((id, now))
+                let now = lies(&self.judged.get(&id)?.standing);
+                (before != Some(now)).then_some((id, now.0))
             })
             .collect()
     }
@@ -1014,6 +1057,30 @@ impl Engine {
         dirty.insert(*id);
         let untouched = self.untouched_by(id);
         self.mark_reached(id, &untouched, dirty);
+        self.mark_copies(id, dirty);
+    }
+
+    /// Marks the entries that carry the version a newly permitted one does,
+    /// and those that carry the version below. Whatever is lower was judged
+    /// beside a later version before.
+    fn mark_copies(&self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
+        let Some(kept) = self.facts.kept.get(id) else {
+            return;
+        };
+        let Body::Read(Content::Change(change)) = &kept.body else {
+            return;
+        };
+        let Some(decision) = change.authority.decision() else {
+            return;
+        };
+        let record = RecordId::new(kept.root, &change.ty, &change.subject);
+        let versions = self.facts.decided.get(&record);
+        for (_, copies) in versions
+            .into_iter()
+            .flat_map(|versions| versions.range(..=decision.record).rev().take(2))
+        {
+            dirty.extend(copies.iter().map(|(_, copy)| *copy));
+        }
     }
 
     /// Marks what may change when an entry counts for the first time, or
@@ -1220,7 +1287,7 @@ impl Engine {
         let old = self.judged.get(&id);
         before
             .entry(id)
-            .or_insert_with(|| old.map(|old| old.standing.shelf()));
+            .or_insert_with(|| old.map(|old| lies(&old.standing)));
         for wake in old.into_iter().flat_map(|old| &old.reads.wakes) {
             if let Some(waking) = self.dependents.wakes.get_mut(wake) {
                 waking.remove(&id);

@@ -79,6 +79,21 @@ impl Writer {
         self
     }
 
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Goes back to the first `len` bytes, so that texts which start alike
+    /// are written in one buffer, one after another.
+    pub fn truncate(&mut self, len: usize) -> &mut Self {
+        self.0.truncate(len);
+        self
+    }
+
+    pub fn written(&self) -> &[u8] {
+        &self.0
+    }
+
     pub fn finish(self) -> Vec<u8> {
         self.0
     }
