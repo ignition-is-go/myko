@@ -598,9 +598,13 @@ impl Case {
         }
         // Nothing that the source invented is where a later walk starts.
         let notes: Vec<Note> = self.w.mesh.node(self.asker)?.journal().notes()?;
-        let is_place =
-            |note: &&Note| note.name.split(|byte| *byte == 0).nth(1).and_then(<[u8]>::first)
-                == Some(&b'b');
+        let is_place = |note: &&Note| {
+            note.name
+                .split(|byte| *byte == 0)
+                .nth(1)
+                .and_then(<[u8]>::first)
+                == Some(&b'b')
+        };
         for place in notes.iter().filter(is_place) {
             if place.value.len() > 4_000 {
                 return Err(format!("a place of {} bytes", place.value.len()).into());
@@ -638,10 +642,7 @@ impl Case {
             let ask = Ask::decode(&ask)?;
             let reply = self.lie(lie, &ask, Reply::decode(&reply)?)?;
             self.listen(&reply);
-            self.w
-                .mesh
-                .node_mut(asker)?
-                .take_reply(&mut walk, &reply)?;
+            self.w.mesh.node_mut(asker)?.take_reply(&mut walk, &reply)?;
             self.check()?;
         }
         tally.replies = tally.replies.saturating_add(replies);

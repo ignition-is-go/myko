@@ -2596,9 +2596,12 @@ fn a_header_is_not_placed_by_the_word_of_a_source_that_is_not_believed() -> Outc
     let source = w.mesh.node(a)?.key();
     let mut walk = w.mesh.node(asker)?.walk(w.project, source)?;
     // The headers come from a node of the owner, and nothing about them.
-    while !w.mesh.node(asker)?.ask(&mut walk, ROOM)?.is_some_and(|ask| {
-        matches!(Ask::decode(&ask), Ok(Ask::Named { .. }))
-    }) {
+    while !w
+        .mesh
+        .node(asker)?
+        .ask(&mut walk, ROOM)?
+        .is_some_and(|ask| matches!(Ask::decode(&ask), Ok(Ask::Named { .. })))
+    {
         w.mesh.step(&mut walk, a, asker, ROOM, |_| ())?;
     }
     let before = gaps(&w, asker, &part)?;

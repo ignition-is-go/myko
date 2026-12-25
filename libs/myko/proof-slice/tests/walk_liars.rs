@@ -219,13 +219,19 @@ fn many_walks_from_one_source_share_its_room() -> Outcome {
                 some.push(stray(&w, b, number)?);
             }
             some.sort_by_key(|entry| entry.header().chain());
-            let size = Delivery::Full(some.first().ok_or("one")?.clone()).encode().len();
+            let size = Delivery::Full(some.first().ok_or("one")?.clone())
+                .encode()
+                .len();
             let some = some.into_iter().map(|one| Delivery::Full(one).encode());
             let reply = page(some.collect(), Vec::new(), false);
             w.mesh.node_mut(b)?.take_reply(&mut walk, &reply.encode())?;
             w.mesh.restart(b)?;
             let most = (FEW.unproved / size).saturating_mul(times) / 2;
-            assert!(kept(&w)? <= most.saturating_add(2), "{} of {most}", kept(&w)?);
+            assert!(
+                kept(&w)? <= most.saturating_add(2),
+                "{} of {most}",
+                kept(&w)?
+            );
         }
         let now = kept(&w)?;
         assert!(now > first, "nothing of the source is kept");
@@ -246,7 +252,9 @@ fn an_entry_that_is_believed_later_gives_its_room_back() -> Outcome {
         writer.write(&mut w, &[a], "a")?;
         chains.push(writer.last.ok_or("written")?);
     }
-    let size = Delivery::Full(chains.first().ok_or("one")?.clone()).encode().len();
+    let size = Delivery::Full(chains.first().ok_or("one")?.clone())
+        .encode()
+        .len();
     let limits = Limits {
         idle: 10,
         unproved: size.saturating_mul(2).saturating_add(20),
@@ -304,7 +312,10 @@ fn counts_that_are_said_again_cost_nothing() -> Outcome {
     let mut walk = w.mesh.node(asker)?.walk(w.project, source)?;
     w.mesh.step(&mut walk, a, asker, 4 << 20, |_| ())?;
     let source = w.mesh.node(liar)?.key();
-    let head = w.mesh.node(a)?.head(&ChainId::of(&w.mesh.node(a)?.key(), &w.project))?;
+    let head = w
+        .mesh
+        .node(a)?
+        .head(&ChainId::of(&w.mesh.node(a)?.key(), &w.project))?;
     let myko_node::HeadReading::Current(head) = head else {
         return Err("no head".into());
     };

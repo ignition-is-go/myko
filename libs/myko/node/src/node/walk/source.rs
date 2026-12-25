@@ -137,9 +137,7 @@ impl<'a, J: Journal, S: Signer> Relevant<'a, J, S> {
                 first.is_some_and(|(of, _, _)| of == chain)
             })
             || self.is_named_past_a_fork(chain)
-            || listed
-                .iter()
-                .any(|id| self.node.holds(chain, id))
+            || listed.iter().any(|id| self.node.holds(chain, id))
             || self.hides(chain)
     }
 
@@ -493,7 +491,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// ask rests on nothing it holds elsewhere. A chain is of one root, so that
     /// need not be looked at too.
     fn holds(&self, chain: &ChainId, id: &EntryId) -> bool {
-        self.engine.is_linked(id) && self.engine.kept(id).is_some_and(|kept| kept.chain == *chain)
+        self.engine.is_linked(id)
+            && self
+                .engine
+                .kept(id)
+                .is_some_and(|kept| kept.chain == *chain)
     }
 
     /// Whether this node speaks of `chain` under `root`.

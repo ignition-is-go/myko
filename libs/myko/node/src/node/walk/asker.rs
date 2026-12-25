@@ -13,8 +13,8 @@ use myko_entry::{
 use myko_journal::{Journal, JournalError, NoteEdit};
 
 use super::{
-    BOOKMARK, CHARGED, EXTENT, End, Fault, GIVEN, Item, LABELS, Limits, Owed, Pass, Passed, Stage, Taken, WANTS,
-    Walk, at_major, change_of, facts::Labels, is_of, keep, merged, note_key, past,
+    BOOKMARK, CHARGED, EXTENT, End, Fault, GIVEN, Item, LABELS, Limits, Owed, Pass, Passed, Stage,
+    Taken, WANTS, Walk, at_major, change_of, facts::Labels, is_of, keep, merged, note_key, past,
 };
 use crate::{
     node::{Draft, Node, WriteError},
@@ -522,9 +522,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     fn is_owed(&self, walk: &Walk) -> bool {
         walk.owed.is_more
             || walk.owed.named.iter().any(|(id, is_whole)| {
-            !self.engine.is_linked(id)
-                || *is_whole && !self.engine.kept(id).is_some_and(Kept::is_full)
-        })
+                !self.engine.is_linked(id)
+                    || *is_whole && !self.engine.kept(id).is_some_and(Kept::is_full)
+            })
     }
 
     /// Has a new walk go on where the last one from its source was cut.
