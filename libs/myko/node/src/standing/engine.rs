@@ -36,9 +36,11 @@ use myko_entry::{
 use myko_journal::Shelf;
 
 use super::{
-    Admission, Awaiting, Body, Dating, Judged, Kept, Owner, Reads, Refusal, Standing, Verdict,
-    View, admit, answer, borrowed, judge, judge_force, link, owner, under,
+    Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Refusal, Rests, Standing,
+    Verdict, View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner, rests_on,
+    speaks_for, uncut, under,
 };
+use crate::verdict::{ChainStop, Fork, StoppedBy};
 
 /// A question linking and permission ask whose answer can change. An entry
 /// that is not permitted is tried again when the answer to one it asked
@@ -81,6 +83,8 @@ struct Facts {
     forks: BTreeMap<ChainId, Sequence>,
     /// The linked entries whose signer is named.
     in_chain: BTreeSet<EntryId>,
+    /// The kept entries of each chain that are not linked.
+    loose: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
     /// The entry of each chain with the highest number that is in it.
     tops: BTreeMap<ChainId, ChainHead>,
     /// The chains under each root whose key is named there.
@@ -101,9 +105,6 @@ struct Facts {
     removals: BTreeMap<EntryId, BTreeSet<EntryId>>,
     /// The receipts that name a head for a chain, by the head's number.
     receipts: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
-    /// The receipts in a signer's chain that name a head for a chain, by
-    /// their number in the signer's chain.
-    signed: BTreeMap<(ChainId, ChainId), BTreeMap<Sequence, BTreeSet<EntryId>>>,
     /// The chains under each root with a linked entry, named or not.
     rooted: BTreeMap<Root, BTreeSet<ChainId>>,
     /// The withheld entries of each chain, linked.
@@ -114,6 +115,24 @@ struct Facts {
     listed: BTreeMap<PublicKey, BTreeSet<PrincipalId>>,
     /// The highest head that a receipt under a root names for each chain.
     reported: BTreeMap<Root, BTreeMap<ChainId, ChainHead>>,
+    /// The receipts in a signer's chain that name a further head for a chain
+    /// than every earlier one: the number of the receipt, and the head. Both
+    /// numbers rise along the list.
+    words: BTreeMap<(ChainId, ChainId), Vec<(Sequence, ChainHead)>>,
+    /// The receipts in a signer's chain that name a removal.
+    namings: BTreeMap<(ChainId, EntryId), BTreeSet<EntryId>>,
+    /// The entries under a root that are removals, or that are for all this
+    /// node can tell, whether or not anything links or permits them.
+    doubtful: BTreeMap<Root, BTreeSet<EntryId>>,
+    /// Those of a key under a root that say nothing yet: a removal that is not
+    /// permitted, and an entry that is hidden and not in its chain.
+    waiting: BTreeMap<(Root, PublicKey), BTreeSet<EntryId>>,
+    /// The entries of each chain that are not permitted, but for those that
+    /// are known to be refused for good.
+    unjudged: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
+    /// The principals under each root whose statements permitted changes rest
+    /// on.
+    speakers: BTreeMap<Root, BTreeSet<PrincipalId>>,
     /// The entries that carry each decided version of each strict record,
     /// the lowest number first.
     decided: BTreeMap<RecordId, BTreeMap<RecordVersion, BTreeSet<(Sequence, EntryId)>>>,
@@ -144,6 +163,12 @@ impl Facts {
             return Reshaped::Nothing;
         };
         self.linked.insert(id);
+        if let Some(loose) = self.loose.get_mut(&kept.chain) {
+            loose.remove(&(kept.number, id));
+            if loose.is_empty() {
+                self.loose.remove(&kept.chain);
+            }
+        }
         let at = self
             .lines
             .entry(kept.chain)
@@ -194,11 +219,78 @@ impl Facts {
                 .insert(kept.chain);
         }
         if kept.is_hidden() {
+            let signer = (kept.root, kept.key);
             self.hidden
-                .entry((kept.root, kept.key))
+                .entry(signer)
                 .or_default()
                 .insert((kept.number, id));
+            self.end_wait(&id, signer);
         }
+    }
+
+    /// Notes whether this node can judge an entry that is in its chain.
+    fn note_judged(&mut self, id: &EntryId, judged: bool) {
+        let Some(kept) = self.kept.get(id) else {
+            return;
+        };
+        let place = (kept.number, *id);
+        if !judged {
+            self.unjudged.entry(kept.chain).or_default().insert(place);
+        } else if let Some(unjudged) = self.unjudged.get_mut(&kept.chain) {
+            unjudged.remove(&place);
+        }
+    }
+
+    /// Notes whether a newly kept entry is a removal, or may be.
+    fn doubt(&mut self, id: EntryId) {
+        let Some(kept) = self.kept.get(&id) else {
+            return;
+        };
+        let doubtful = self.doubtful.entry(kept.root).or_default();
+        let waiting = self.waiting.entry((kept.root, kept.key)).or_default();
+        if kept.removes().is_some() || kept.is_hidden() {
+            doubtful.insert(id);
+            waiting.insert(id);
+        } else {
+            doubtful.remove(&id);
+            waiting.remove(&id);
+        }
+    }
+
+    /// Notes that a removal, or an entry that may be one, waits no more.
+    fn end_wait(&mut self, id: &EntryId, signer: (Root, PublicKey)) {
+        if let Some(waiting) = self.waiting.get_mut(&signer) {
+            waiting.remove(id);
+        }
+    }
+
+    /// Takes the word of a receipt with `number` in its chain on the chain of
+    /// `head`. The receipts of a chain may be read in any order, since one
+    /// held as a header is read when its content arrives.
+    fn say(&mut self, signer: ChainId, number: Sequence, head: ChainHead) {
+        let words = self.words.entry((signer, head.chain)).or_default();
+        let after = words.partition_point(|(signed, _)| *signed < number);
+        let said = after
+            .checked_sub(1)
+            .and_then(|before| words.get(before))
+            .is_some_and(|(_, before)| before.number >= head.number);
+        if said {
+            return;
+        }
+        let further = words.partition_point(|(_, other)| other.number <= head.number);
+        words.splice(after..further.max(after), [(number, head)]);
+    }
+
+    /// The words of a signer on a chain that lie below the fork of its own.
+    fn words_of(&self, signer: &ChainId, chain: &ChainId) -> &[(Sequence, ChainHead)] {
+        let words = self
+            .words
+            .get(&(*signer, *chain))
+            .map_or(&[][..], Vec::as_slice);
+        let below = self.forks.get(signer).map_or(words.len(), |fork| {
+            words.partition_point(|(signed, _)| signed < fork)
+        });
+        words.get(..below).unwrap_or_default()
     }
 
     /// Notes that content is about to take the place of a header.
@@ -294,12 +386,13 @@ impl Facts {
                         .entry(head.chain)
                         .or_default()
                         .insert((head.number, id));
-                    self.signed
-                        .entry((chain, head.chain))
-                        .or_default()
-                        .entry(number)
-                        .or_default()
-                        .insert(id);
+                }
+                let (heads, removals) = (receipt.heads().to_vec(), receipt.removals().to_vec());
+                for head in heads {
+                    self.say(chain, number, head);
+                }
+                for removal in removals {
+                    self.namings.entry((chain, removal)).or_default().insert(id);
                 }
             }
             Content::Statement(statement) => {
@@ -314,6 +407,15 @@ impl Facts {
                         .entry(decision.record)
                         .or_default()
                         .insert((number, id));
+                }
+                let stated = rests_on(change)
+                    .and_then(|on| self.kept.get(on))
+                    .and_then(Kept::statement);
+                if let Some(statement) = stated
+                    && let Ok(owner) = owner(self, &root)
+                {
+                    let speaker = speaks_for(statement, owner.id);
+                    self.speakers.entry(root).or_default().insert(speaker);
                 }
             }
             Content::ChangeNodes(_) | Content::FinishedTransactions(_) => {}
@@ -368,6 +470,9 @@ impl Facts {
             Statement::Removal(removal) => {
                 let Removed::Statement(removed) = removal.removes;
                 self.removals.entry(removed).or_default().insert(id);
+                if let Some(key) = self.kept.get(&id).map(|kept| kept.key) {
+                    self.end_wait(&id, (root, key));
+                }
             }
             // A lending names nobody until the borrower accepts it.
             Statement::Lending(_) | Statement::NodeKey(_) => {}
@@ -430,18 +535,26 @@ impl View for Facts {
         Self::listed(self.removals.get(statement))
     }
 
-    fn counted_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
-        let receipts = self.signed.get(&(*signer, *chain))?;
-        let (_, latest) = match self.forks.get(signer) {
-            Some(fork) => receipts.range(..*fork).next_back()?,
-            None => receipts.iter().next_back()?,
-        };
-        let receipt = self.kept.get(latest.first()?)?.receipt()?;
-        receipt
-            .heads()
-            .iter()
-            .find(|head| head.chain == *chain)
-            .copied()
+    fn waiting(&self, root: &Root, key: &PublicKey) -> Vec<EntryId> {
+        Self::listed(self.waiting.get(&(*root, *key)))
+    }
+
+    fn words(
+        &self,
+        signer: &ChainId,
+        chain: &ChainId,
+        from: Sequence,
+        to: Sequence,
+    ) -> Vec<ChainHead> {
+        let words = self.words_of(signer, chain);
+        let first = words.partition_point(|(_, head)| head.number < from);
+        let last = words.partition_point(|(_, head)| head.number < to);
+        words
+            .get(first..words.len().min(last.saturating_add(1)))
+            .into_iter()
+            .flatten()
+            .map(|(_, head)| *head)
+            .collect()
     }
 
     fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
@@ -455,15 +568,8 @@ impl View for Facts {
             .collect()
     }
 
-    fn receipts_by(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
-        self.signed
-            .get(&(*signer, *chain))
-            .into_iter()
-            // The latest first, since it is the likeliest to have seen more.
-            .flat_map(|receipts| receipts.range(..=number).rev())
-            .flat_map(|(_, ids)| ids)
-            .copied()
-            .collect()
+    fn namings(&self, signer: &ChainId, removal: &EntryId) -> Vec<EntryId> {
+        Self::listed(self.namings.get(&(*signer, *removal)))
     }
 
     fn hidden_in(&self, root: &Root, key: &PublicKey) -> Option<EntryId> {
@@ -498,9 +604,9 @@ struct Dependents {
     dated: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
     /// Those of them that one more receipt can change.
     undecided: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
-    /// The entries whose judgment asked what a signer had seen of a chain,
-    /// by the signer's chain and that one, with the number it asked up to.
-    seen: BTreeMap<(ChainId, ChainId), BTreeSet<(Sequence, EntryId)>>,
+    /// The entries whose judgment asked whether a signer knew of a removal,
+    /// by the signer's chain and the removal, with the number it asked up to.
+    knew: BTreeMap<(ChainId, EntryId), BTreeSet<(Sequence, EntryId)>>,
     /// The entries whose judgment read the clock, by the moment at which
     /// their answer can change.
     wakes: BTreeMap<u64, BTreeSet<EntryId>>,
@@ -518,6 +624,10 @@ pub struct Engine {
     /// of another entry or of a build that reads them.
     unjudged: BTreeMap<ChainId, BTreeSet<EntryId>>,
     dependents: Dependents,
+    /// Since when this node holds each entry whose right it cannot judge, and
+    /// since when it knows the fork of each forked chain, as of its start.
+    since: BTreeMap<EntryId, WallTime>,
+    forked: BTreeMap<ChainId, WallTime>,
     judgments: u64,
 }
 
@@ -553,6 +663,8 @@ impl Engine {
             waiting: BTreeMap::new(),
             unjudged: BTreeMap::new(),
             dependents: Dependents::default(),
+            since: BTreeMap::new(),
+            forked: BTreeMap::new(),
             judgments: 0,
         }
     }
@@ -658,8 +770,190 @@ impl Engine {
             .is_some_and(|chains| chains.contains(chain))
     }
 
-    pub(crate) fn counted_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
-        self.facts.counted_head(signer, chain)
+    /// The furthest head of `chain` that `signer` named below the fork of its
+    /// own chain.
+    pub(crate) fn furthest_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
+        self.facts
+            .words_of(signer, chain)
+            .last()
+            .map(|(_, head)| *head)
+    }
+
+    /// The head of `chain` that the next receipt in the chain `own` names: the
+    /// last entry before a fork and before the first entry whose right this
+    /// node cannot judge. A receipt says that its signer knew of no removal but
+    /// those it names. Of an entry that the signer cannot judge it does not
+    /// know whose removals to name, so it covers none.
+    ///
+    /// A signer names one entry at one number, so for a forked chain it repeats
+    /// what it named before when that goes further.
+    pub(crate) fn head_to_name(&mut self, own: &ChainId, chain: &ChainId) -> Option<ChainHead> {
+        let judged = self.judged_head(chain);
+        if self.fork_point(chain).is_none() {
+            return judged;
+        }
+        judged
+            .into_iter()
+            .chain(self.furthest_head(own, chain))
+            .max_by_key(|head| head.number)
+    }
+
+    /// The last entry of `chain` before a fork and before the first entry that
+    /// this node cannot judge.
+    fn judged_head(&mut self, chain: &ChainId) -> Option<ChainHead> {
+        let mut end = None;
+        while let Some(first) = self
+            .facts
+            .unjudged
+            .get(chain)
+            .and_then(BTreeSet::first)
+            .copied()
+        {
+            let kept = self.facts.kept.get(&first.1)?;
+            if !is_judged(&self.facts, kept) {
+                end = Some(first);
+                break;
+            }
+            // It waited for a statement that is refused for good. That does
+            // not change, so it is asked once.
+            self.facts.note_judged(&first.1, true);
+        }
+        let fork = self.facts.forks.get(chain).and_then(|number| {
+            let at = self.facts.lines.get(chain)?.get(number)?;
+            Some((*number, *at.first()?))
+        });
+        match end.into_iter().chain(fork).min() {
+            Some((_, id)) => {
+                let before = self.facts.kept.get(&id)?.before?;
+                Some(self.facts.kept.get(&before)?.head())
+            }
+            None => self.tip(chain),
+        }
+    }
+
+    /// The chains under `root` that a receipt in the chain `own` does not cover
+    /// to their end, by the rule of [`Self::head_to_name`]. A chain of a key
+    /// that nothing names is there when an arrival could name it.
+    pub(crate) fn stops(&self, root: &Root, own: &ChainId) -> Vec<ChainStop> {
+        self.openings
+            .iter()
+            .filter(|(_, (_, under))| under == root)
+            .filter_map(|(chain, (key, _))| {
+                let is_named = self.facts.is_named(root, key);
+                let (number, entry, by, since) = self.stop(chain, key, is_named)?;
+                Some(ChainStop {
+                    chain: *chain,
+                    key: *key,
+                    is_named,
+                    entry,
+                    number,
+                    by,
+                    since,
+                    reached: self.reached(own, chain),
+                })
+            })
+            .collect()
+    }
+
+    fn stop(
+        &self,
+        chain: &ChainId,
+        key: &PublicKey,
+        is_named: bool,
+    ) -> Option<(Sequence, EntryId, StoppedBy, WallTime)> {
+        let line = self.facts.lines.get(chain);
+        let fork = self.facts.forks.get(chain).and_then(|number| {
+            let entry = *line?.get(number)?.first()?;
+            let fork = Fork {
+                key: *key,
+                chain: *chain,
+                number: *number,
+            };
+            let since = self.forked.get(chain).copied().unwrap_or(self.now);
+            Some((*number, entry, StoppedBy::Fork(fork), since))
+        });
+        let below = |number: &Sequence| fork.as_ref().is_none_or(|(fork, ..)| number < fork);
+        let unjudged = self
+            .facts
+            .unjudged
+            .get(chain)
+            .into_iter()
+            .flatten()
+            .copied();
+        // The entries of a key that nothing names are linked and in no chain.
+        let unnamed = line
+            .filter(|_| !is_named)
+            .into_iter()
+            .flatten()
+            .flat_map(|(number, at)| at.iter().map(|id| (*number, *id)))
+            .filter(|(_, id)| !self.facts.in_chain.contains(id));
+        // NOTE(ts): one that claims a number the chain has already is no reason
+        // to stop. It may be a second branch, or garbage.
+        let last = line.and_then(BTreeMap::last_key_value);
+        let loose = self.facts.loose.get(chain).into_iter().flatten().copied();
+        let loose = loose.filter(|(number, _)| last.is_none_or(|(last, _)| last < number));
+        let first = |entries: &mut dyn Iterator<Item = (Sequence, EntryId)>| {
+            entries
+                .take_while(|(number, _)| below(number))
+                .find_map(|(number, id)| {
+                    let by = obstacle(&self.facts, self.facts.kept.get(&id)?)?;
+                    Some((number, id, by))
+                })
+        };
+        first(&mut unjudged.into_iter())
+            .or_else(|| first(&mut unnamed.into_iter()))
+            .or_else(|| first(&mut loose.into_iter()))
+            .map(|(number, id, by)| {
+                let since = self.since.get(&id).copied().unwrap_or(self.now);
+                (number, id, by, since)
+            })
+            .or(fork)
+    }
+
+    /// The furthest head of `chain` that the receipts in the chain `own` name,
+    /// and the date of the first that did.
+    fn reached(&self, own: &ChainId, chain: &ChainId) -> Option<(ChainHead, WallTime)> {
+        let (number, head) = self.facts.words_of(own, chain).last()?;
+        let signed = self.facts.lines.get(own)?.get(number)?.first()?;
+        Some((*head, self.facts.kept.get(signed)?.receipt()?.time))
+    }
+
+    /// What the next receipt in the chain `own` under `root` names as the
+    /// removals its signer holds: those the chain has not named before.
+    ///
+    /// The node may hold a removal that waits for another entry, or its header
+    /// alone. Either is named too. A header is named when its key may remove
+    /// something here, since it may be a removal. A name that turns out to be
+    /// of something else says nothing.
+    ///
+    /// Any key can sign an entry under any root. So what a stranger signed is
+    /// left out. Only the voters of a principal that a statement speaks for
+    /// remove it, and the receipt covers no change whose statement this node
+    /// lacks ([`Self::head_to_name`]). So whoever may withdraw what it covers is
+    /// known here.
+    pub(crate) fn removals_to_name(&self, root: &Root, own: &ChainId) -> Vec<EntryId> {
+        let Some(doubtful) = self.facts.doubtful.get(root) else {
+            return Vec::new();
+        };
+        let Ok(owner) = self.owner(root).map(|owner| owner.id) else {
+            return Vec::new();
+        };
+        let removers: BTreeSet<PublicKey> = std::iter::once(&owner)
+            .chain(self.facts.speakers.get(root).into_iter().flatten())
+            .filter_map(|id| self.principal(id))
+            .flat_map(|founding| founding.nodes.members())
+            .filter(|member| member.roles.votes())
+            .map(|member| member.key)
+            .collect();
+        // NOTE(ts): a node whose own chain forked signs nothing more in it, so
+        // what one of its receipts names, every later one follows.
+        doubtful
+            .iter()
+            .filter(|id| !self.facts.namings.contains_key(&(*own, **id)))
+            .filter_map(|id| self.facts.kept.get(id))
+            .filter(|kept| removers.contains(&kept.key))
+            .map(|kept| kept.id)
+            .collect()
     }
 
     /// The grant that `key` names when it writes one more change of `ty` and
@@ -734,6 +1028,7 @@ impl Engine {
         // The entry is placed again, now with what it says.
         self.facts.in_chain.remove(&id);
         self.facts.kept.insert(id, kept);
+        self.facts.doubt(id);
         let mut queue = self.woken(&[Asked::Entry(id)]);
         queue.push(id);
         self.settle(queue)
@@ -820,11 +1115,18 @@ impl Engine {
         if !self.facts.linked.contains(&id) {
             let (linked, asked) = self.facts.trace(|facts| link(facts, kept));
             if let Err(verdict) = linked {
+                let loose = self.facts.loose.entry(kept.chain).or_default();
+                loose.insert((kept.number, id));
+                self.since.entry(id).or_insert(self.now);
                 self.wait(id, asked);
                 self.set(id, Judged::of(false, verdict), before);
                 return changed;
             }
+            let chain = kept.chain;
             let reshaped = self.facts.link(id);
+            if matches!(reshaped, Reshaped::Forked { .. }) {
+                self.forked.insert(chain, self.now);
+            }
             fresh.linked.push((id, reshaped));
             changed.push(Asked::Entry(id));
         }
@@ -832,21 +1134,35 @@ impl Engine {
             return changed;
         };
         let (admission, asked) = self.facts.trace(|facts| admit(facts, kept));
+        let is_judged = match &admission {
+            Admission::Permitted => true,
+            Admission::Not(verdict) | Admission::Unnamed(verdict) => {
+                matches!(verdict, Verdict::Refused(why) if why.is_for_good())
+            }
+        };
+        if is_judged {
+            self.since.remove(&id);
+        } else {
+            self.since.entry(id).or_insert(self.now);
+        }
         match admission {
             Admission::Permitted => {
                 self.wait(id, Vec::new());
                 self.facts.place(id);
+                self.facts.note_judged(&id, is_judged);
                 changed.extend(self.facts.permit(id));
                 fresh.permitted.push(id);
             }
             Admission::Not(Verdict::Withheld) => {
                 self.wait(id, Vec::new());
                 self.facts.place(id);
+                self.facts.note_judged(&id, is_judged);
                 fresh.withheld.push(id);
             }
             Admission::Not(verdict) => {
                 self.wait(id, asked);
                 self.facts.place(id);
+                self.facts.note_judged(&id, is_judged);
                 self.set(id, Judged::of(true, verdict), before);
             }
             Admission::Unnamed(verdict) => {
@@ -927,14 +1243,15 @@ impl Engine {
         // NOTE(ts): a receipt or a removal that named this entry before it
         // was linked reaches it only now.
         for naming in self.dependents.naming.get(id).into_iter().flatten() {
-            self.mark_reached(naming, dirty);
+            self.mark_reached(naming, &BTreeSet::new(), dirty);
         }
     }
 
     /// Marks what a newly permitted entry can change.
-    fn mark_permitted(&self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
+    fn mark_permitted(&mut self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
         dirty.insert(*id);
-        self.mark_reached(id, dirty);
+        let untouched = self.untouched_by(id);
+        self.mark_reached(id, &untouched, dirty);
         self.mark_copies(id, dirty);
     }
 
@@ -962,14 +1279,22 @@ impl Engine {
     }
 
     /// Marks what may change when an entry counts for the first time, or
-    /// reaches further than it did. A receipt then only adds to what receipts
+    /// reaches further than it did, but for the entries `untouched` by it. A
+    /// receipt then only adds to what receipts
     /// say of an entry's time, so an entry whose time is settled stays out.
-    /// It takes something back only when it shows that its signer had seen a
-    /// removal before a receipt that is held already.
-    fn mark_reached(&self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
+    /// It takes something back only when it names a removal, and a later
+    /// receipt of its signer is held already.
+    fn mark_reached(
+        &self,
+        id: &EntryId,
+        untouched: &BTreeSet<EntryId>,
+        dirty: &mut BTreeSet<EntryId>,
+    ) {
         let Some(receipt) = self.facts.kept.get(id).and_then(Kept::receipt) else {
             for dependent in self.resting_on(id) {
-                self.mark(dependent, dirty);
+                if !untouched.contains(&dependent) {
+                    self.mark(dependent, dirty);
+                }
             }
             return;
         };
@@ -978,9 +1303,9 @@ impl Engine {
             .kept
             .get(id)
             .map(|kept| (kept.chain, kept.number));
-        for head in receipt.heads() {
+        for removal in receipt.removals() {
             if let Some((signer, number)) = signed
-                && let Some(asked) = self.dependents.seen.get(&(signer, head.chain))
+                && let Some(asked) = self.dependents.knew.get(&(signer, *removal))
             {
                 dirty.extend(
                     asked
@@ -990,6 +1315,8 @@ impl Engine {
                         .map(|(_, id)| *id),
                 );
             }
+        }
+        for head in receipt.heads() {
             for past in self.past_fork(&head.chain) {
                 self.mark(past, dirty);
             }
@@ -1008,6 +1335,56 @@ impl Engine {
                 });
             dirty.extend(undecided);
         }
+    }
+
+    /// The entries that rest on what the new removal `id` withdraws and whose
+    /// answer it leaves as it is. So many removals of one statement cost each
+    /// entry one look at each, and no look at the earlier ones again.
+    fn untouched_by(&mut self, id: &EntryId) -> BTreeSet<EntryId> {
+        let mut untouched = BTreeSet::new();
+        for resting in self.resting_on(id) {
+            let Some(reads) = self.reads_beside(&resting, id) else {
+                continue;
+            };
+            untouched.insert(resting);
+            for (signer, removal, number) in &reads.knew {
+                self.dependents
+                    .knew
+                    .entry((*signer, *removal))
+                    .or_default()
+                    .insert((*number, resting));
+            }
+            if let Some(judged) = self.judged.get_mut(&resting) {
+                judged.reads.join(reads);
+            }
+        }
+        untouched
+    }
+
+    /// What the judgment of `resting` reads more once the removal `id` is
+    /// held. `None` when its answer has to be made again.
+    fn reads_beside(&mut self, resting: &EntryId, id: &EntryId) -> Option<Reads> {
+        let (judged, kept) = (self.judged.get(resting)?, self.facts.kept.get(resting)?);
+        let removing = self.facts.kept.get(id)?;
+        let Some(Statement::Removal(new)) = removing.statement() else {
+            return None;
+        };
+        let mut reads = Reads::default();
+        let same = match &judged.standing.verdict {
+            // A removal of the same statement with a lower id cuts it, and
+            // that one is the reason that is given.
+            Verdict::NotInForce(Lapse::Removed { statement, removal }) => {
+                removal < id
+                    && new.removes == Removed::Statement(*statement)
+                    && (judged.rests == Rests::NOBODY || new.last_in(&kept.chain).is_none())
+            }
+            Verdict::Accepted => {
+                self.judgments = self.judgments.saturating_add(1);
+                uncut(&self.facts, kept, &[(removing, new)], &mut reads).is_final()
+            }
+            _ => false,
+        };
+        same.then_some(reads)
     }
 
     fn past_fork(&self, chain: &ChainId) -> Vec<EntryId> {
@@ -1117,7 +1494,7 @@ impl Engine {
         for wake in &judged.reads.wakes {
             self.dependents.wakes.entry(*wake).or_default().insert(id);
         }
-        // NOTE(ts): an entry is never taken off this list. Listing one
+        // NOTE(ts): an entry is never taken off these two lists. Listing one
         // that no longer reads receipts costs a judgment that changes
         // nothing.
         if judged.reads.dating != Dating::Unread {
@@ -1127,10 +1504,10 @@ impl Engine {
                 .or_default()
                 .insert(place);
         }
-        for (signer, of, number) in &judged.reads.seen {
+        for (signer, removal, number) in &judged.reads.knew {
             self.dependents
-                .seen
-                .entry((*signer, *of))
+                .knew
+                .entry((*signer, *removal))
                 .or_default()
                 .insert((*number, id));
         }
@@ -1294,11 +1671,9 @@ impl Engine {
             return false;
         };
         let mut reads = Reads::default();
-        let mut force = under(&self.facts, &next, id, self.now, &mut reads);
-        if matches!(self.statement(id), Some(Statement::Lending(_))) {
-            force = force.and(borrowed(&self.facts, &next, id, &mut reads));
-        }
-        force.lapse.is_none()
+        under(&self.facts, &next, id, self.now, &mut reads)
+            .lapse
+            .is_none()
     }
 
     pub(crate) fn statement(&self, id: &EntryId) -> Option<&Statement> {

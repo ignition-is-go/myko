@@ -1,4 +1,4 @@
-//! What a signer had seen, what a duplicate acceptance keeps, and what a node
+//! What a signer had seen, what a removed acceptance ends, and what a node
 //! says when it holds an entry as a header alone.
 
 #![allow(clippy::panic_in_result_fn)]
@@ -118,6 +118,17 @@ impl Loan {
     }
 
     fn receipt(&self, by: Who, heads: Vec<ChainHead>, time: u64) -> Outcome<Entry> {
+        self.receipt_knowing(by, heads, &[], time)
+    }
+
+    /// A receipt whose signer says that it holds `removals`.
+    fn receipt_knowing(
+        &self,
+        by: Who,
+        heads: Vec<ChainHead>,
+        removals: &[&Entry],
+        time: u64,
+    ) -> Outcome<Entry> {
         let receipt = Receipt::new(
             self.borrower,
             ListVersion::FIRST,
@@ -125,7 +136,8 @@ impl Loan {
             heads,
             WallTime(time),
         )
-        .ok_or("a receipt names each chain once")?;
+        .ok_or("a receipt names each chain once")?
+        .naming(removals.iter().map(|entry| entry.header().id()).collect());
         self.w
             .mesh
             .forge_content(by, self.root(), &Content::Receipt(receipt))
@@ -177,124 +189,110 @@ const fn standing(verdict: Verdict, provisional: bool, lacks: Option<EntryId>) -
 
 const FINAL: Standing = standing(Verdict::Accepted, false, None);
 
-/// A signer that once named a removal has seen it. A later receipt that
+/// A signer that once named a removal knows of it. A later receipt that
 /// leaves it out finishes no work, and the receipts it signed before do.
 #[test]
-fn a_signer_that_named_a_removal_has_seen_it_in_every_later_receipt() -> Outcome {
+fn a_signer_that_named_a_removal_knows_of_it_in_every_later_receipt() -> Outcome {
+    for removal_last in [false, true] {
+        named_removal(removal_last)?;
+    }
+    Ok(())
+}
+
+fn named_removal(removal_last: bool) -> Outcome {
     let mut l = Loan::new(None)?;
+    let [granter, signer] = l.voters;
     let before = l.write(b"before")?;
-    let first = l.receipt(l.signer, vec![head_of(&before)?], 1)?;
+    let first = l.receipt(signer, vec![head_of(&before)?], 1)?;
     let removal = l.remove(l.lender, &l.lending, &[])?;
-    let honest = l.receipt(l.signer, vec![head_of(&removal)?], 2)?;
+    let honest = l.receipt_knowing(signer, vec![], &[&removal], 2)?;
     let after = l.write(b"after")?;
-    let forgetful = l.receipt(l.signer, vec![head_of(&after)?], 3)?;
+    let forgetful = l.receipt(signer, vec![head_of(&after)?], 3)?;
     let common = [
         l.lending.clone(),
         l.accepted.clone(),
         before.clone(),
         after.clone(),
-        removal.clone(),
         first,
     ];
     l.hand(&common.iter().collect::<Vec<_>>())?;
+    if !removal_last {
+        l.hand(&[&removal])?;
+    }
     // The receipt that named the removal is held as a header at first, so
-    // the later one seems to come from a signer that had not seen it.
+    // the later one seems to come from a signer that knew of none.
     l.w.mesh.deliver_header(l.reader, &honest)?;
-    l.hand(&[&forgetful])?;
+    l.hand(&[&forgetful, &removal])?;
     let beside = l.stands(&after)?;
     assert_eq!(beside.verdict, Verdict::Accepted);
     assert_eq!(beside.lacks, Some(honest.header().id()));
-    assert!(beside.provisional);
+    assert!(!beside.is_settled());
     l.hand(&[&honest])?;
     assert_eq!(
         l.stands(&after)?,
         standing(removed(&l.lending, &removal), false, None)
     );
     assert_eq!(l.stands(&before)?, FINAL);
-    // Another signer had not seen it.
-    let other = l.receipt(l.voters[1], vec![head_of(&after)?], 4)?;
+    // Another voter had not heard of it.
+    let other = l.receipt(granter, vec![head_of(&after)?], 4)?;
     l.hand(&[&other])?;
     assert_eq!(l.stands(&after)?, FINAL);
     Ok(())
 }
 
-/// A receipt that names a head this node does not hold may have been signed
-/// after the removal. It finishes work only once the head shows otherwise.
+/// What a signer knew is read from the removals it names and from nothing
+/// else. Its receipt names a head that links back to the removal, and says
+/// nothing of the removal. So the work counts as finished.
 #[test]
-fn a_receipt_that_names_a_head_not_held_may_have_seen_the_removal() -> Outcome {
+fn a_head_that_a_receipt_names_tells_nothing_of_a_removal() -> Outcome {
     let mut l = Loan::new(None)?;
     let write = l.write(b"1")?;
     let removal = l.remove(l.lender, &l.lending, &[])?;
-    let next = l.remove(l.lender, &l.lending, &[&write])?;
-    let ahead = l.receipt(l.signer, vec![head_of(&write)?, head_of(&next)?], 1)?;
-    let cut = standing(removed(&l.lending, &removal), false, None);
-    let common = [l.lending.clone(), l.accepted.clone(), write.clone(), ahead];
+    let next = l.data(l.lender)?;
+    let heads = vec![head_of(&write)?, head_of(&next)?];
+    let covers = l.receipt(l.voters[1], heads, 1)?;
+    let common = [
+        l.lending.clone(),
+        l.accepted.clone(),
+        write.clone(),
+        removal,
+        next,
+        covers,
+    ];
     l.hand(&common.iter().collect::<Vec<_>>())?;
-    l.hand(&[&removal])?;
-    assert_eq!(l.stands(&write)?, cut);
-    l.hand(&[&next])?;
-    assert_eq!(l.stands(&write)?, cut);
-    // The head names an entry of another chain, so it reaches no removal.
-    let mut elsewhere = head_of(&next)?;
-    let data = l.data(l.voters[1])?;
-    elsewhere.entry = data.header().id();
-    let unaware = l.receipt(l.signer, vec![], 2)?;
-    let named = l.receipt(l.voters[0], vec![head_of(&write)?, elsewhere], 3)?;
-    l.hand(&[&unaware, &named])?;
-    assert_eq!(l.stands(&write)?, cut);
-    l.hand(&[&data])?;
     assert_eq!(l.stands(&write)?, FINAL);
     Ok(())
 }
 
-/// A signer whose chain forked saw on one branch what it did not see on the
-/// other. A receipt answers for the entries it links back to.
+/// Only a voter of the borrower finishes work. A signer with no vote does not,
+/// whatever it knows.
 #[test]
-fn what_a_signer_saw_on_another_branch_says_nothing_of_this_one() -> Outcome {
+fn a_signer_with_no_vote_finishes_no_work() -> Outcome {
     let mut l = Loan::new(None)?;
     let write = l.write(b"1")?;
     let removal = l.remove(l.lender, &l.lending, &[])?;
-    let start = l.receipt(l.signer, vec![], 1)?;
-    let branch = |heads: Vec<ChainHead>| -> Outcome<Entry> {
-        let receipt = Receipt::new(
-            l.borrower,
-            ListVersion::FIRST,
-            l.w.mesh.node(l.signer)?.id(),
-            heads,
-            WallTime(2),
-        )
-        .ok_or("a receipt names each chain once")?;
-        let place = Place::Next(Link::after(&head_of(&start)?).ok_or("the chain is full")?);
-        l.w.mesh
-            .forge_at(l.signer, place, &Content::Receipt(receipt))
-    };
-    let saw = branch(vec![head_of(&removal)?])?;
-    let unaware = branch(vec![head_of(&write)?])?;
-    let covers = [
-        l.receipt(l.voters[0], vec![head_of(&unaware)?], 3)?,
-        l.receipt(l.voters[1], vec![head_of(&unaware)?], 3)?,
-    ];
+    let signed = l.receipt(l.signer, vec![head_of(&write)?], 1)?;
     let common = [
         l.lending.clone(),
         l.accepted.clone(),
         write.clone(),
         removal.clone(),
-        start.clone(),
-        saw,
-        unaware,
+        signed,
     ];
     l.hand(&common.iter().collect::<Vec<_>>())?;
     assert_eq!(l.stands(&write)?.verdict, removed(&l.lending, &removal));
-    l.hand(&covers.iter().collect::<Vec<_>>())?;
+    let voted = l.receipt(l.voters[1], vec![head_of(&write)?], 2)?;
+    l.hand(&[&voted])?;
     assert_eq!(l.stands(&write)?, FINAL);
     Ok(())
 }
 
-/// Receipts brought a removal past a fork in force, and a later one can end
-/// that. So a header that may be such a receipt is named by what the removal
-/// cut.
+/// Receipts cover the branch that holds a removal, and later ones name the
+/// other branch. The first word of each signer counts, so the branch keeps its
+/// cover. The write stays cut, and names a header that may say it was
+/// finished.
 #[test]
-fn a_write_cut_past_a_covered_fork_names_the_receipt_that_may_undo_it() -> Outcome {
+fn a_write_cut_past_a_fork_stays_cut_when_the_receipts_turn() -> Outcome {
     let (mut w, [granter, one, other, reader]) = World::of(["a", "b", "c", "d"])?;
     let guest = w.mesh.start("guest")?;
     w.join(guest)?;
@@ -340,42 +338,53 @@ fn a_write_cut_past_a_covered_fork_names_the_receipt_that_may_undo_it() -> Outco
     for entry in &turned {
         w.mesh.deliver_header(reader, entry)?;
     }
-    let lacks = stands(&w)?.ok_or("the write is kept")?;
-    assert_eq!(lacks.verdict, cut);
+    let beside = stands(&w)?.ok_or("the reader keeps it")?;
+    assert_eq!(beside.verdict, cut);
     assert!(
         turned
             .iter()
-            .any(|entry| Some(entry.header().id()) == lacks.lacks)
+            .any(|entry| beside.lacks == Some(entry.header().id()))
     );
     for entry in &turned {
         w.mesh.deliver(reader, entry)?;
     }
-    assert_eq!(stands(&w)?, Some(FINAL));
+    assert_eq!(
+        w.mesh
+            .node(reader)?
+            .standing_of(&removal.header().id())?
+            .map(|removal| removal.verdict),
+        Some(Verdict::Accepted)
+    );
+    assert_eq!(stands(&w)?, Some(standing(cut, false, None)));
     Ok(())
 }
 
-/// Removing one of two acceptances ends nothing. Removing both does.
+/// The removal of one of two acceptances ends the lending past the entry it
+/// names, in either order. Nothing tells an acceptance that was there all
+/// along from one that is signed to bring the lending back.
 #[test]
-fn the_removal_of_a_duplicate_acceptance_ends_no_lending() -> Outcome {
+fn the_removal_of_one_of_two_acceptances_ends_the_lending() -> Outcome {
     let mut l = Loan::new(None)?;
     let write = l.write(b"1")?;
+    let later = l.write(b"2")?;
     let duplicate = l.accept(l.voters[1])?;
-    let one = l.remove(l.voters[0], &l.accepted, &[])?;
+    let removal = l.remove(l.voters[0], &l.accepted, &[&write])?;
     let common = [
         l.lending.clone(),
         l.accepted.clone(),
-        duplicate.clone(),
         write.clone(),
-        one,
+        later.clone(),
+        removal.clone(),
     ];
     l.hand(&common.iter().collect::<Vec<_>>())?;
-    assert_eq!(l.stands(&write)?, FINAL);
-    let other = l.remove(l.voters[1], &duplicate, &[])?;
-    l.hand(&[&other])?;
-    assert!(matches!(
-        l.stands(&write)?.verdict,
-        Verdict::NotInForce(Lapse::Removed { .. })
-    ));
+    for entries in [&[][..], &[&duplicate]] {
+        l.hand(entries)?;
+        assert_eq!(l.stands(&write)?, FINAL);
+        assert_eq!(
+            l.stands(&later)?,
+            standing(removed(&l.accepted, &removal), false, None)
+        );
+    }
     Ok(())
 }
 
@@ -422,11 +431,11 @@ fn a_voters_receipt_ends_the_wait_beside_a_header() -> Outcome {
     let waits = standing(Verdict::Accepted, true, lacks);
     assert_eq!(l.stands(&write)?, waits);
     // A signer with no vote dates an entry and ends no wait.
-    let heads = vec![head_of(&write)?, head_of(&removal)?];
+    let heads = vec![head_of(&write)?];
     let dated = l.receipt(l.signer, heads.clone(), 1)?;
     l.hand(&[&dated])?;
     assert_eq!(l.stands(&write)?, waits);
-    let covered = l.receipt(l.voters[1], heads, 2)?;
+    let covered = l.receipt_knowing(l.voters[1], heads, &[&removal], 2)?;
     l.hand(&[&covered])?;
     assert_eq!(l.stands(&write)?, standing(Verdict::Accepted, false, lacks));
     assert!(!l.stands(&write)?.is_settled());
@@ -438,6 +447,65 @@ fn a_voters_receipt_ends_the_wait_beside_a_header() -> Outcome {
         l.stands(&write)?,
         standing(removed(&l.lending, &removal), false, None)
     );
+    Ok(())
+}
+
+/// A removal that waits for an entry cuts nothing yet, and leaves the write
+/// unsettled. The write names the entry that is missing, and the arrival of
+/// that one ends it.
+#[test]
+fn a_removal_that_waits_for_an_entry_leaves_the_write_unsettled() -> Outcome {
+    // By a voter of the lender or of the borrower, held whole or as a header.
+    // Then the removal of an acceptance that is not held, or waits itself.
+    for case in 0..6 {
+        let mut l = Loan::new(None)?;
+        let write = l.write(b"1")?;
+        let [first, second] = l.voters;
+        let mut held = vec![l.lending.clone(), l.accepted.clone(), write.clone()];
+        let (missing, removal) = match case {
+            0..4 => {
+                let (by, of) = if case < 2 {
+                    (l.lender, l.lending.clone())
+                } else {
+                    (first, l.accepted.clone())
+                };
+                (l.data(by)?, l.remove(by, &of, &[])?)
+            }
+            4 => {
+                let other = l.accept(second)?;
+                let removal = l.remove(first, &other, &[])?;
+                (other, removal)
+            }
+            _ => {
+                held.push(l.data(second)?);
+                let missing = l.data(second)?;
+                let other = l.accept(second)?;
+                held.push(other.clone());
+                (missing, l.remove(first, &other, &[])?)
+            }
+        };
+        l.hand(&held.iter().collect::<Vec<_>>())?;
+        let as_header = matches!(case, 1 | 3);
+        if case < 4 {
+            assert_eq!(l.stands(&write)?, FINAL, "case {case}");
+        }
+        if as_header {
+            l.w.mesh.deliver_header(l.reader, &removal)?;
+        } else {
+            l.hand(&[&removal])?;
+        }
+        let beside = l.stands(&write)?;
+        assert_eq!(beside.verdict, Verdict::Accepted, "case {case}");
+        assert_eq!(beside.lacks, Some(missing.header().id()), "case {case}");
+        l.hand(&[&missing, &removal])?;
+        assert!(
+            matches!(
+                l.stands(&write)?.verdict,
+                Verdict::NotInForce(Lapse::Removed { .. })
+            ),
+            "case {case}"
+        );
+    }
     Ok(())
 }
 
@@ -522,6 +590,38 @@ fn a_write_names_the_receipt_it_may_need() -> Outcome {
     assert_eq!(lacking.lacks, Some(other.header().id()));
     l.hand(&[&other])?;
     assert_eq!(l.stands(&write)?, FINAL);
+    Ok(())
+}
+
+/// An expired write whose acceptance is past a fork is held for the
+/// acceptance. A header that may only date it could not help, so it is not
+/// named. One that may cover the acceptance is.
+#[test]
+fn an_acceptance_past_a_fork_is_the_reason_before_the_time() -> Outcome {
+    let mut l = Loan::new(Some(100))?;
+    let write = l.write(b"1")?;
+    let [first, second] = l.voters;
+    let place = l.accepted.header().fields().place;
+    let own =
+        l.w.mesh
+            .change(first, l.borrower, relaxed("other", "title", b"twin")?)?;
+    let twin =
+        l.w.mesh
+            .forge_at(first, place, &Content::Change(Box::new(own)))?;
+    let dated = l.receipt(l.signer, vec![head_of(&write)?], 50)?;
+    let covers = l.receipt(second, vec![head_of(&l.accepted)?], 50)?;
+    l.w.mesh.set_now(500);
+    let common = [l.lending.clone(), l.accepted.clone(), twin, write.clone()];
+    l.hand(&common.iter().collect::<Vec<_>>())?;
+    let set_aside = Verdict::NotInForce(Lapse::SetAside {
+        statement: l.lending.header().id(),
+    });
+    assert_eq!(l.stands(&write)?, standing(set_aside.clone(), false, None));
+    l.w.mesh.deliver_header(l.reader, &dated)?;
+    assert_eq!(l.stands(&write)?, standing(set_aside.clone(), false, None));
+    l.w.mesh.deliver_header(l.reader, &covers)?;
+    let lacks = Some(covers.header().id());
+    assert_eq!(l.stands(&write)?, standing(set_aside, false, lacks));
     Ok(())
 }
 

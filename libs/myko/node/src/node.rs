@@ -28,7 +28,7 @@ use crate::{
     state::{Shown, State},
     strict::ProposalRefused,
     tree::Tree,
-    verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
+    verdict::{Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
 pub use deciding::{Outcome, Step, Waiting};
@@ -1265,8 +1265,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(self.state.subjects(root))
     }
 
-    /// Signs a receipt for every chain head this node holds under `root`. A
-    /// chain whose key nothing permitted names is left out.
+    /// Signs a receipt for every chain this node holds under `root`. A chain
+    /// whose key nothing permitted names is left out.
+    ///
+    /// The receipt covers what this node can judge. The head of a chain ends
+    /// before the first entry whose right it cannot judge yet, because it lacks
+    /// the content or something that the right rests on. A later receipt goes
+    /// on from there once that arrives.
+    ///
+    /// The receipt also names each removal under `root` that this node holds
+    /// and that no earlier receipt in its chain names, so that what it covers
+    /// from now on is not taken for work that was finished before.
     ///
     /// # Errors
     ///
@@ -1280,13 +1289,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .engine
             .chains_under(&root)
             .into_iter()
-            .filter_map(|chain| match self.read_head(&chain) {
-                HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => Some(head),
-                // NOTE(ts): a signer names one entry at one number, so for a
-                // forked chain it repeats what it named before the fork.
-                HeadReading::Forked(_) => self.engine.counted_head(&own, &chain),
-                HeadReading::Unknown => None,
-            })
+            .filter_map(|chain| self.engine.head_to_name(&own, &chain))
             .collect();
         let receipt = Receipt::new(
             owner,
@@ -1295,8 +1298,29 @@ impl<J: Journal, S: Signer> Node<J, S> {
             heads,
             self.env.clock.now(),
         )
-        .ok_or(WriteError::Unbuildable("a receipt names each chain once"))?;
+        .ok_or(WriteError::Unbuildable("a receipt names each chain once"))?
+        .naming(self.engine.removals_to_name(&root, &own));
         self.append(&Target::Under(root), &Content::Receipt(receipt))
+    }
+
+    /// The chains under `root` that a receipt of this node does not cover to
+    /// their end: at which entry each stops, since when, and what is missing.
+    /// Work past such an entry is never finished by this node's word. An
+    /// operator reads it. Nothing is logged for it. An entry that is refused for
+    /// good stops nothing, with or without its place in its chain.
+    ///
+    /// It says the same on a node that signs no receipts, of the receipts that
+    /// one would sign that holds what this node does. It looks at every chain
+    /// the node holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed. A stopped node holds
+    /// nothing, and an empty answer would read as nothing in the way.
+    pub fn receipt_stops(&self, root: &Root) -> Result<Vec<ChainStop>, JournalError> {
+        self.running()?;
+        let own = ChainId::of(&self.key(), root);
+        Ok(self.engine.stops(root, &own))
     }
 
     /// Takes an entry, or a withheld header, from another node.
@@ -1474,7 +1498,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 number,
             });
         }
-        // NOTE(ts): the latest head each receipt signer of the root's owner
+        // NOTE(ts): the furthest head each receipt signer of the root's owner
         // named, below the fork of the signer's own chain.
         let known = self.engine.owner(&root).ok().and_then(|owner| {
             owner
@@ -1483,7 +1507,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .iter()
                 .filter_map(|member| {
                     self.engine
-                        .counted_head(&ChainId::of(&member.key, &root), chain)
+                        .furthest_head(&ChainId::of(&member.key, &root), chain)
                 })
                 .max_by_key(|head| head.number)
         });

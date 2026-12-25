@@ -63,8 +63,9 @@ pub const FORMAT: &str = "myko-journal-redb";
 /// notes. Layouts 3 and 4 were given to forms that were built apart, and a
 /// node that opened one could miss what a voter or a walk kept there. Layout 5
 /// was given to notes that nothing removes, and to changes that do not name
-/// their transaction. None of them is read.
-pub const LAYOUT: u32 = 6;
+/// their transaction. Layout 6 was given to receipts that name removals and to
+/// the notes of walks apart from each other. None of them is read.
+pub const LAYOUT: u32 = 7;
 
 /// The environment variable that sets the bytes of page cache of a journal
 /// opened without [`Options::cache_size`].
