@@ -692,9 +692,14 @@ impl Life {
         self.busy.clear();
         self.server = None;
         let store = self.store.take().unwrap();
-        // A write that changed nothing left nothing for the disk to refuse.
-        let closed = store.close().is_ok();
-        assert!(closed == close || (closed && self.diary.log.len() == self.stored));
+        // The last write may have changed nothing, and the store may have
+        // stored those before it by itself. Then there was nothing left for
+        // the disk to refuse.
+        let closed = store.close();
+        assert!(closed.is_ok() || !close, "{closed:?}");
+        if closed.is_ok() {
+            assert_eq!(self.control.ids().len(), self.diary.log.len());
+        }
         drop(store);
     }
 
