@@ -868,7 +868,7 @@ fn a_stopped_store_never_answers_as_if_there_were_no_history() {
     let store = Arc::clone(&life.store);
     life.close();
 
-    let fed = match feed.poll(LIMIT) {
+    let update_after = match feed.poll(LIMIT) {
         Ok(HistoryUpdate::Reset(_)) => feed.poll(LIMIT),
         update => update,
     };
@@ -901,7 +901,7 @@ fn a_stopped_store_never_answers_as_if_there_were_no_history() {
                 .replay_to_store("2100-01-01T00:00:00Z", &HandlerRegistry::new())
                 .err(),
         ),
-        ("feed", fed.err()),
+        ("feed", update_after.err()),
         ("flush", store.flush().err()),
     ];
     for (what, answer) in answers {
