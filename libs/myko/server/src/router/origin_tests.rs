@@ -355,16 +355,12 @@ async fn a_session_that_expires_ends_its_connection() -> TestResult {
         "GET /myko HTTP/1.1\r\nHost: {DOTTED}\r\nOrigin: http://{DOTTED}\r\n{UPGRADE}{USER}\r\n"
     );
     client.write_all(request.as_bytes()).await?;
-    let serving = CAME_IN_ON.scope([192, 0, 2, 7].into(), async move {
+    let serving = tokio::spawn(CAME_IN_ON.scope([192, 0, 2, 7].into(), async move {
         route_connection_with_auth(stream, peer, ctx, info, GatewayAccess::Full, provider).await
-    });
-    let reading = async {
-        let mut answer = Vec::new();
-        client.read_to_end(&mut answer).await?;
-        Ok::<_, std::io::Error>(answer)
-    };
-    let both = async { tokio::join!(reading, serving) };
-    let (answer, _) = tokio::time::timeout(Duration::from_secs(10), both).await?;
-    assert!(answer?.starts_with(b"HTTP/1.1 101 "));
+    }));
+    let mut answer = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut answer)).await??;
+    serving.abort();
+    assert!(answer.starts_with(b"HTTP/1.1 101 "));
     Ok(())
 }

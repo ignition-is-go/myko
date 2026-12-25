@@ -77,14 +77,12 @@ impl fmt::Display for OriginRefusal {
             ),
             Self::Name { host, origin } => {
                 match origin {
-                    Some(origin) => {
-                        write!(f, "a page of origin {origin:?} asked for host {host:?}")?
-                    }
-                    None => write!(f, "a request asked for host {host:?}")?,
+                    Some(origin) => write!(f, "a page of origin {origin:?}")?,
+                    None => f.write_str("a request")?,
                 }
                 write!(
                     f,
-                    " and its caller has not signed in; such a caller is served only at an IP \
+                    " asked for host {host:?} and its caller has not signed in; such a caller is served only at an IP \
                      address, a name without a dot, a .local name or a listed origin; to serve \
                      it, add the origin people open, such as https://<that host>, to {list}"
                 )

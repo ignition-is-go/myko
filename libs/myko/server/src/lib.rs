@@ -1228,10 +1228,9 @@ impl MykoServer {
         Ok(())
     }
 
-    async fn run_ws_accept_loop(
-        &self,
-        listener: tokio::net::TcpListener,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    /// An operator who lists nothing learns once what that means, where the
+    /// server serves callers whom it does not know.
+    fn say_which_pages_are_refused(&self) {
         let serves_anybody = self
             .auth_provider
             .as_ref()
@@ -1245,6 +1244,13 @@ impl MykoServer {
                 AllowedOrigins::ENV
             );
         }
+    }
+
+    async fn run_ws_accept_loop(
+        &self,
+        listener: tokio::net::TcpListener,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.say_which_pages_are_refused();
         let ready = self.ready.clone();
         let sweep_ctx = self.ctx();
         // Bound tombstone retention even while the listener is otherwise idle.
