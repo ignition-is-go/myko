@@ -74,8 +74,9 @@ pub struct Lines {
     made: BTreeMap<DecisionId, Made>,
     /// The decisions under each list, by the roots that entries show them for.
     under: BTreeMap<DecisionId, BTreeMap<Root, BTreeSet<DecisionId>>>,
-    /// The decisions that a change of the list leads down to.
-    below: BTreeSet<DecisionId>,
+    /// The decisions that a change of a list leads down to, by that list. One
+    /// that turns out to name another list is not below.
+    below: BTreeSet<(DecisionId, DecisionId)>,
     /// For each list that ended, the way down through every decision, and
     /// through those of one root.
     ways: BTreeMap<(DecisionId, Option<Root>), Way>,
@@ -89,7 +90,7 @@ impl Lines {
             .map(|(list, next)| ((*list, None), Way::At(*next)))
             .collect();
         Self {
-            below: next.values().copied().collect(),
+            below: next.iter().map(|(list, next)| (*list, *next)).collect(),
             next,
             ways,
             ..Self::default()
@@ -130,7 +131,7 @@ impl Lines {
     /// Whether `decision` is below the change that ended `list`. `None` while
     /// that cannot be told.
     pub fn is_below_the_end(&self, list: &DecisionId, decision: &DecisionId) -> Option<bool> {
-        if self.next(list).is_none() || self.below.contains(decision) {
+        if self.next(list).is_none() || self.below.contains(&(*list, *decision)) {
             return Some(true);
         }
         (self.ways.get(&(*list, None)) == Some(&Way::Whole)).then_some(false)
@@ -164,7 +165,7 @@ impl Lines {
         let Some(next) = self.next(&made.list) else {
             return Place::InForce;
         };
-        if self.below.contains(decision) {
+        if self.below.contains(&(made.list, *decision)) {
             return Place::InForce;
         }
         let is_whole = std::iter::once(None)
@@ -262,13 +263,13 @@ impl Lines {
             moved.extend(self.choose(shows.owner, list, decision));
         }
         if self.next.contains_key(&list) {
-            if self.below.remove(&decision) {
+            if self.below.remove(&(list, decision)) {
                 moved.extend(self.lead_to(decision, list));
             }
             for way in [None, Some(root)] {
                 if self.go_down(list, way) {
                     let mut off = self.all_under(&list, way);
-                    off.retain(|other| !self.below.contains(other));
+                    off.retain(|other| !self.below.contains(&(list, *other)));
                     moved.extend(off);
                 }
             }
@@ -289,7 +290,7 @@ impl Lines {
         let mut new = BTreeSet::new();
         let mut stack = vec![decision];
         while let Some(at) = stack.pop() {
-            if at == list || !self.below.insert(at) {
+            if at == list || !self.below.insert((list, at)) {
                 continue;
             }
             // NOTE(ts): a decision that is not held is noted all the same. What
@@ -298,7 +299,7 @@ impl Lines {
                 continue;
             };
             if made.list != list {
-                self.below.remove(&at);
+                self.below.remove(&(list, at));
                 continue;
             }
             new.insert(at);

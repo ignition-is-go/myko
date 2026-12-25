@@ -1769,6 +1769,13 @@ impl<J: Disk> History<J> {
                 return Ok(());
             }
             tries += 1;
+            // A level can wait for an entry that is with somebody else. The
+            // nodes hand their entries on all the time.
+            if tries == 30 {
+                self.carries(live)?;
+                self.spread(live)?;
+                self.tally.one("tries that waited for entries");
+            }
             if tries > 60 {
                 return Err(format!("{what} is stuck{}", self.pages_of(live)).into());
             }

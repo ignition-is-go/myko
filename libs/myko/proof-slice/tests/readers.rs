@@ -1335,3 +1335,40 @@ fn a_voter_that_stays_accepts_again_after_it_was_put_back() -> Outcome {
     }
     Ok(())
 }
+
+/// Voters of a later list sign a change above a decision of an earlier list,
+/// which ended without it. That change says nothing of the earlier list, so the
+/// decision stays off the line, also when it is shown last.
+#[test]
+fn a_later_list_places_no_decision_of_an_earlier_one() -> Outcome {
+    for shown_last in [true, false] {
+        let (mut w, [a, b, c]) = World::trio()?;
+        let owner = w.owner;
+        let founding = DecisionId::founding(&owner);
+        let reader = newcomer(&mut w, "reader")?;
+        let first = signed(&w, founding, founding, vec![hands_over(&w, a)?], &[a, b])?;
+        let list = first.decision.id();
+        let late = signed(&w, founding, founding, vec![sets(&w, a, b"late")?], &[a, b])?;
+        let mut leaf = hands_over(&w, c)?;
+        leaf.last_in_root = list;
+        let second = signed(&w, list, late.decision.id(), vec![leaf], &[a])?;
+        let first = carried(&w, a, &first)?.pop().ok_or("one entry")?;
+        w.mesh.deliver(a, &first)?;
+        let second = carried(&w, a, &second)?.pop().ok_or("one entry")?;
+        let late = carried(&w, b, &late)?.pop().ok_or("one entry")?;
+        let order = if shown_last {
+            [&first, &second, &late]
+        } else {
+            [&first, &late, &second]
+        };
+        for entry in order {
+            w.mesh.deliver(reader, entry)?;
+        }
+        assert_eq!(
+            verdict(&w, reader, &late)?,
+            Verdict::Refused(Refusal::OffTheLine)
+        );
+        w.mesh.audited(reader)?;
+    }
+    Ok(())
+}

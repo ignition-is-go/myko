@@ -272,13 +272,13 @@ takeover below their list, so the claim is not the last change (1, 10) and they 
 again, and the silence is on disk (17).
 
 **It never sticks.** Suppose a majority of the voters after the newest decision that a node in reach holds is in reach
-too. If somebody signed a change of the list for the next place, suppose the same of that list. The holder hands on its
-decisions (1). A proposer in reach climbs to a round above all of theirs (4). No voter refuses a higher round (8). The
-vote that binds the proposer comes with all that makes it valid (6), and each voter judges that alike, also a change
-that it does not find in order (10). Each reads its form, because every voter in force did when it was proposed (11).
-They sign, and the place is finished. A voter that stopped its receipts proposes the place itself, so they go on (7,
-13). An added voter accepted, so it is not a typing error (12). Rivals can delay each other, so a refused proposer waits
-a random time.
+too. If somebody signed a change of the list for the next place, suppose the same of that list. A voter that was put
+back is not in reach in this sense until a list names its new admission (20). The holder hands on its decisions (1). A
+proposer in reach climbs to a round above all of theirs (4). No voter refuses a higher round (8). The vote that binds
+the proposer comes with all that makes it valid (6), and each voter judges that alike, also a change that it does not
+find in order (10). Each reads its form, because every voter in force did when it was proposed (11). They sign, and the
+place is finished. A voter that stopped its receipts proposes the place itself, so they go on (7, 13). An added voter
+accepted, so it is not a typing error (12). Rivals can delay each other, so a refused proposer waits a random time.
 
 **A removal is not delayed for long.** When a voter is asked for one, at most one place is open. It is finished without
 the removal, and at the next one the proposer is free and proposes it (7). Statements for a place that went elsewhere
