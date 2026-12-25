@@ -20,7 +20,8 @@ use myko_entry::{
 };
 use myko_journal::Journal as _;
 use myko_node::{
-    Awaiting, Draft, Lapse, Outcome as Decided, Refusal, Shown, Verdict, WriteError, standing,
+    Awaiting, Draft, Lapse, Outcome as Decided, Refusal, Shown, StoppedBy, Verdict, WriteError,
+    standing,
 };
 use myko_proof_slice::{
     EVERY_ROLE, Outcome, Who, World, head_of, note,
@@ -3717,4 +3718,244 @@ fn a_server_hides_the_end_of_a_chain_and_no_gap_in_it() -> Outcome {
     desk.hear(&two, &[a])?;
     assert_eq!(desk.verdict(a, &three)?, Verdict::Accepted);
     Ok(())
+}
+
+/// Every end that a signer holds, or that it cannot rule out: one that waits
+/// for the entry before it, the header of one, one whose proof no voter
+/// accepted, and a second statement of the session under withdrawn keys.
+#[test]
+fn a_receipt_names_an_end_in_any_state() -> Outcome {
+    type Hears = fn(&mut Desk, &Session, EntryId) -> Outcome<EntryId>;
+    let ends: [Hears; 5] = [
+        |desk, _, session| {
+            let first = Content::Statement(Box::new(Desk::removal(desk.login[0], &[])?));
+            let first = desk.said_by("tab", desk.home(), None, &first)?;
+            let out = Content::Statement(Box::new(Desk::removal(session, &[])?));
+            let out = desk.said_by("tab", desk.home(), Some(&first), &out)?;
+            let verdict = desk.w.mesh.deliver(desk.voters[0], &out)?;
+            assert!(matches!(verdict, Verdict::Pending(_)), "{verdict:?}");
+            Ok(out.header().id())
+        },
+        |desk, _, session| {
+            let out = Content::Statement(Box::new(Desk::removal(session, &[])?));
+            let out = desk.said_by("tab", desk.home(), None, &out)?;
+            desk.w.mesh.deliver_header(desk.voters[0], &out)?;
+            Ok(out.header().id())
+        },
+        |desk, _, session| {
+            let other = desk.session("other-tab")?;
+            let out = Desk::removal(session, &[])?;
+            let out = desk.through(("other-tab", other), (desk.home(), None), out, |_, _| {})?;
+            let verdict = desk.w.mesh.deliver(desk.voters[0], &out)?;
+            assert_eq!(verdict, awaits_a_voter(&out));
+            Ok(out.header().id())
+        },
+        // The owner withdraws the page through a session of their own.
+        |desk, _, _| {
+            let owners = owners_session(desk, "owner-tab")?;
+            let out = Desk::removal(desk.page[0], &[])?;
+            let place = (desk.home(), None);
+            let out = desk.through(("owner-tab", owners), place, out, |_, said| {
+                said.subject = "the owner".into();
+            })?;
+            let verdict = desk.w.mesh.deliver(desk.voters[0], &out)?;
+            assert_eq!(verdict, awaits_a_voter(&out));
+            Ok(out.header().id())
+        },
+        |desk, begun, session| {
+            let old = desk.issuer_keys(0, 0, 2_000_000)?;
+            desk.state(desk.home(), Desk::removal(old, &[])?)?;
+            let first = desk.w.mesh.node(desk.edge)?.journal().entry(&session)?;
+            let first = first.ok_or("the session")?;
+            let Delivery::Full(first) = first.delivery().clone() else {
+                return Err("the whole session".into());
+            };
+            let again = Session {
+                keys: old,
+                ..begun.clone()
+            };
+            let again = desk.forged_next(desk.edge, &first, Statement::Session(again))?;
+            desk.w.mesh.deliver(desk.voters[0], &again)?;
+            Ok(again.header().id())
+        },
+    ];
+    for hears in ends {
+        let mut desk = Desk::new()?;
+        let project = desk.w.project;
+        let [a, ..] = desk.voters;
+        let begun = desk.signed_in(desk.terms("tab"))?;
+        let stated = desk.state_at(desk.edge, desk.home(), Statement::Session(begun.clone()))?;
+        desk.hear(&stated, &desk.everybody())?;
+        let session = stated.header().id();
+        let write = desk.write("tab", session, None, "one")?;
+        desk.hear(&write, &[a])?;
+        let end = hears(&mut desk, &begun, session)?;
+        let receipt = desk.w.mesh.receipt(a, project)?;
+        let Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
+            return Err("a receipt".into());
+        };
+        assert!(receipt.removals().contains(&end), "{receipt:?}");
+    }
+    Ok(())
+}
+
+/// The write of an ended session stands by a voter's receipt. That voter's
+/// receipt before it is held as a header. It may name the end, so the answer
+/// is not final, and here the content takes the write away.
+#[test]
+fn a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header() -> Outcome {
+    let mut desk = Desk::new()?;
+    // The owner's own, so the write needs no grant that could be withdrawn.
+    let session = owners_session(&mut desk, "tab")?;
+    let (home, project) = (desk.home(), desk.w.project);
+    let [_, b, c] = desk.voters;
+    let zero = owners_write(&desk, "tab", session, None, "zero")?;
+    let one = owners_write(&desk, "tab", session, Some(&zero), "one")?;
+    let out = Content::Statement(Box::new(Desk::removal(session, &[])?));
+    let out = desk.said_by("tab", home, None, &out)?;
+    for entry in [&zero, &out] {
+        desk.w.mesh.deliver(b, entry)?;
+    }
+    let names = desk.w.mesh.receipt(b, project)?;
+    desk.w.mesh.deliver(b, &one)?;
+    let covers = desk.w.mesh.receipt(b, project)?;
+
+    for entry in [&zero, &one, &out] {
+        desk.w.mesh.deliver(c, entry)?;
+    }
+    desk.w.mesh.deliver_header(c, &names)?;
+    desk.w.mesh.deliver(c, &covers)?;
+    let standing = desk.w.mesh.node(c)?.standing_of(&one.header().id());
+    let standing = standing.ok_or("the write")?;
+    assert_eq!(standing.verdict, Verdict::Accepted);
+    assert!(!standing.is_settled());
+    assert_eq!(standing.lacks, Some(names.header().id()));
+    desk.w.mesh.deliver(c, &names)?;
+    assert_eq!(removed_statement(&desk, c, &one)?, session);
+
+    // The end is the last to arrive, at a node that was sure until then.
+    let c = desk.w.mesh.clone_machine(desk.edge)?;
+    for entry in [&zero, &one] {
+        desk.w.mesh.deliver(c, entry)?;
+    }
+    desk.w.mesh.deliver_header(c, &names)?;
+    desk.w.mesh.deliver(c, &covers)?;
+    assert_eq!(desk.verdict(c, &one)?, Verdict::Accepted);
+    desk.w.mesh.deliver(c, &out)?;
+    let standing = desk.w.mesh.node(c)?.standing_of(&one.header().id());
+    let standing = standing.ok_or("the write")?;
+    assert_eq!(standing.verdict, Verdict::Accepted);
+    assert_eq!(standing.lacks, Some(names.header().id()));
+    desk.w.mesh.deliver(c, &names)?;
+    assert_eq!(removed_statement(&desk, c, &one)?, session);
+    Ok(())
+}
+
+/// A statement whose proof no voter accepted waits for good. A receipt goes
+/// past it, so a later write of the session is dated and confirmed.
+#[test]
+fn a_proof_that_nobody_accepts_keeps_no_later_write_from_being_confirmed() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = owners_session(&mut desk, "tab")?;
+    let project = desk.w.project;
+    let [a, b, _] = desk.voters;
+    let waits = proven_grant(&mut desk, ("tab", session), |_| {})?;
+    let write = owners_write(&desk, "tab", session, Some(&waits), "one")?;
+    for who in [a, b] {
+        assert_eq!(desk.w.mesh.deliver(who, &waits)?, awaits_a_voter(&waits));
+        assert_eq!(desk.w.mesh.deliver(who, &write)?, Verdict::Accepted);
+    }
+    let receipt = desk.w.mesh.receipt(a, project)?;
+    desk.w.mesh.deliver(b, &receipt)?;
+    desk.w.mesh.set_now(NOW + 50_001);
+    desk.w.mesh.node_mut(b)?.expire()?;
+    assert_eq!(desk.verdict(b, &write)?, Verdict::Accepted);
+    Ok(())
+}
+
+/// The owner withdraws keys that this session did not name, and names an entry
+/// of its chain. The edge states the session again with those keys. The cut is
+/// the edge's work, so it takes nothing that a voter confirmed.
+#[test]
+fn a_session_stated_again_cuts_no_confirmed_work_whatever_the_withdrawal_names() -> Outcome {
+    let mut desk = Desk::new()?;
+    let (home, project, edge) = (desk.home(), desk.w.project, desk.edge);
+    let [a, _, c] = desk.voters;
+    let begun = desk.signed_in(desk.terms("tab"))?;
+    let first = desk.state_at(edge, home, Statement::Session(begun.clone()))?;
+    desk.hear(&first, &desk.everybody())?;
+    let session = first.header().id();
+    let zero = desk.write("tab", session, None, "zero")?;
+    let one = desk.write("tab", session, Some(&zero), "one")?;
+    let two = desk.write("tab", session, Some(&one), "two")?;
+    for entry in [&zero, &one] {
+        desk.hear(entry, &[a])?;
+    }
+    let confirms = desk.w.mesh.receipt(a, project)?;
+    let old = desk.issuer_keys(0, 0, 2_000_000)?;
+    desk.state(home, Desk::removal(old, &[&zero])?)?;
+    let again = Session { keys: old, ..begun };
+    let again = desk.forged_next(edge, &first, Statement::Session(again))?;
+    for entry in [&zero, &one, &two, &confirms, &again] {
+        desk.w.mesh.deliver(c, entry)?;
+    }
+    assert_eq!(desk.verdict(c, &one)?, Verdict::Accepted);
+    assert_eq!(removed_statement(&desk, c, &two)?, old);
+    Ok(())
+}
+
+/// A copy of a session's key signs two things under the owner's root. No
+/// receipt goes further in any chain of the key, and a node says why.
+#[test]
+fn a_stop_names_the_fork_in_another_chain_of_a_sessions_key() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let (home, project) = (desk.home(), desk.w.project);
+    let [a, ..] = desk.voters;
+    let one = desk.write("tab", session, None, "one")?;
+    let two = desk.write("tab", session, Some(&one), "two")?;
+    desk.w.mesh.deliver(a, &one)?;
+    desk.w.mesh.receipt(a, project)?;
+    for on in [desk.login[0], desk.page[0]] {
+        let out = Content::Statement(Box::new(Desk::removal(on, &[])?));
+        let out = desk.said_by("tab", home, None, &out)?;
+        desk.w.mesh.deliver(a, &out)?;
+    }
+    desk.w.mesh.deliver(a, &two)?;
+    let stops = desk.w.mesh.node(a)?.receipt_stops(&project)?;
+    let [stop] = stops.as_slice() else {
+        return Err(format!("one stop: {stops:?}").into());
+    };
+    assert_eq!(stop.entry, two.header().id());
+    assert!(
+        matches!(&stop.by, StoppedBy::Fork(fork) if fork.chain == ChainId::of(&browser("tab").public(), &home)),
+        "{stop:?}"
+    );
+    let receipt = desk.w.mesh.receipt(a, project)?;
+    let Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
+        return Err("a receipt".into());
+    };
+    let chain = one.header().chain();
+    let head = receipt.heads().iter().find(|head| head.chain == chain);
+    assert_eq!(head.map(|head| head.entry), Some(one.header().id()));
+    Ok(())
+}
+
+/// A write by the owner in person, who needs no grant.
+fn owners_write(
+    desk: &Desk,
+    name: &str,
+    session: EntryId,
+    last: Option<&Entry>,
+    field: &str,
+) -> Outcome<Entry> {
+    let mut change = desk.change(name, session, field)?;
+    change.made_for = desk.w.owner;
+    change.by = ActsBy::Session {
+        session,
+        grant: None,
+        proof: None,
+    };
+    let change = Content::Change(Box::new(change));
+    desk.said_by(name, desk.w.project, last, &change)
 }
