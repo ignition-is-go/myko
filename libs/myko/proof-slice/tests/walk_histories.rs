@@ -2287,10 +2287,15 @@ fn every_node_holds_and_answers_what_its_scope_covers() -> Outcome {
         ("entries handed over", tally.handed),
         ("lendings", tally.lent),
         ("replies that crossed others", tally.crossed),
-        ("replies that nobody asked for", tally.went_on),
         ("grants to who stayed unknown", tally.unknown),
     ] {
         assert!(count > 0 || histories < DEFAULT_HISTORIES, "no {name}");
     }
+    let goes_on = tally.went_on > 0;
+    assert!(
+        goes_on == (Way::set() != Way::Asks) || histories < DEFAULT_HISTORIES,
+        "{} replies that nobody asked for",
+        tally.went_on
+    );
     Ok(())
 }

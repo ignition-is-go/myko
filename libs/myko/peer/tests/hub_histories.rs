@@ -442,6 +442,15 @@ impl History {
     /// of it.
     fn check_claims(&self, at: usize) -> Outcome {
         let node = self.net.node(at)?;
+        let hub = self.net.seats.get(at).and_then(|seat| seat.hub.as_ref());
+        for root in [self.project, self.owner] {
+            let Some(front) = hub.and_then(|hub| hub.known_front(&root).ok()?) else {
+                continue;
+            };
+            if front.hash != node.newest_digest(&root)? {
+                return Err(format!("{at} tells of {root} as it was before").into());
+            }
+        }
         for part in node.wants(&self.project)? {
             if matches!(part, Part::Under(_)) || !node.gaps(&self.project, part)?.is_empty() {
                 continue;

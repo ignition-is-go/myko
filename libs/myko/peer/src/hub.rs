@@ -585,6 +585,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     fn heed(&mut self, stored: Stored) {
         self.noted.extend(stored.wants);
         self.noted.extend(stored.knows);
+        self.noted.extend(stored.doubts);
         let mut roots: BTreeMap<Root, Vec<Record>> = BTreeMap::new();
         for record in stored.records {
             match self.or_stop(self.node.root_of(&record.header().chain())) {

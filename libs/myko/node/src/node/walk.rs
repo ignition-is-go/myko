@@ -488,18 +488,24 @@ pub enum Learned {
     /// The node knows more of what the headers of the root hide, or how far
     /// its copy goes.
     Knows(Root),
+    /// The node left out more of the root, or believes something now that it
+    /// kept without that. It is somewhere else with the root then, by
+    /// [`Node::newest_digest`] and by [`Node::gaps`], and no walk got further by
+    /// it: a signer that lost its right can go on for ever.
+    Doubts(Root),
 }
 
 impl Learned {
     /// What a note with this name says. `None` for one that only this node
-    /// has a use for: where a walk goes on, what a source cost, what a voter
-    /// signed, and when a peer was seen.
+    /// has a use for: where a walk goes on, what a voter signed, and when a peer
+    /// was seen.
     #[must_use]
     pub fn of_note(name: &[u8]) -> Option<Self> {
         let (root, rest) = split_key(name)?;
         match *rest.first()? {
             WANTS => Some(Self::Wants(root)),
             GIVEN | EXTENT | LABELS => Some(Self::Knows(root)),
+            LEFT_OUT | CHARGED => Some(Self::Doubts(root)),
             _ => None,
         }
     }

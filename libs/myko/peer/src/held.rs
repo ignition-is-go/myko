@@ -63,6 +63,8 @@ pub struct Stored {
     pub wants: BTreeSet<Root>,
     /// The roots that it knows more of, though no entry need have come.
     pub knows: BTreeSet<Root>,
+    /// The roots of which it left something out, or believes more.
+    pub doubts: BTreeSet<Root>,
 }
 
 impl Stored {
@@ -71,6 +73,7 @@ impl Stored {
             match Learned::of_note(name_of(edit)) {
                 Some(Learned::Wants(root)) => self.wants.insert(root),
                 Some(Learned::Knows(root)) => self.knows.insert(root),
+                Some(Learned::Doubts(root)) => self.doubts.insert(root),
                 None => false,
             };
         }
