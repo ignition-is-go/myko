@@ -759,6 +759,7 @@ impl NodeStore {
                 }
             })
             .map_err(|error| StartError::Thread(error.to_string()))?;
+        let thread = Thread { handle, ended };
         let report = open
             .recv()
             .map_err(|_| StartError::Thread("it stopped before the node opened".to_owned()))??;
@@ -792,7 +793,6 @@ impl NodeStore {
             folder = %folder.path().display(),
             "node store open"
         );
-        let thread = Thread { handle, ended };
         let persister = Arc::new(NodePersister {
             requests,
             history: report.history.identity(),
