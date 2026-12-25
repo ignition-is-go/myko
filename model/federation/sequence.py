@@ -307,10 +307,6 @@ class Sequence:
             for k in range(len(v[LINE])):
                 if part(v[LINE][k], "R"):
                     out[v[LINE][:k + 1]] = "recovery key", ""
-        if "no-hash-below" in self.drop:
-            for v in s:         # what some node took for finished
-                for k in range(1, len(v[LINE]) + 1):
-                    out.setdefault(v[LINE][:k], ("held", ""))
         return out
 
     def inv(self, s):
@@ -318,7 +314,7 @@ class Sequence:
         if not self.safety:
             return None
         votes = tuple([v[VOTES] for v in s])
-        if self.reach or "no-hash-below" in self.drop:
+        if self.reach:
             votes += tuple([v[LINE] for v in s])
         if votes not in self._seen:
             lines = self.decided(s)
@@ -326,7 +322,10 @@ class Sequence:
         lines, msg = self._seen[votes]
         if msg:
             return msg
-        for v in s if not self.drop else ():
+        for a, b in itertools.combinations({v[LINE] for v in s}, 2) if self.reach else ():
+            if not self.beats(a, b) and not self.beats(b, a):
+                return f"PARTED: one node holds {show(a)} and one holds {show(b)}, and neither ever takes the other's"
+        for v in s if self.drop <= {"no-hash-below"} else ():
             if v[LINE] and v[LINE] not in lines:
                 return f"HOLE: a node took {show(v[LINE])} for finished, and nobody decided it"
         return self.receipted(s, lines) or self.unread(s, lines)
@@ -872,7 +871,7 @@ scenario("ABC to ADE, D and E never answered", "live", ("no-acceptance",), live=
          premise="new-lost", lost="DE", **TWO_NEW)
 scenario("ABC to ABD, D never answered", "live", ("no-acceptance", "added-by-majority"), live=True, V=2, K=2,
          accept=True, premise="old-majority", lost="D", **SWAP)
-scenario("ABC to CDE, C never answered", "live", ("only-added-accept",), live=True, V=2, K=2, accept=True,
+scenario("ABC to C, C never answered", "live", ("only-added-accept",), live=True, V=2, K=2, accept=True,
          premise="old-majority", lost="C", nodes="ABC", base="ABC", then={"ABC": ("C",)})
 scenario("ABC to ABD, D accepts and is lost, A and B stay", "live", live=True, V=2, K=2, accept=True, lost="D",
          can=("answer",), **SWAP)
@@ -895,9 +894,10 @@ scenario("ABC, 2 places, round 1", "removal", ("statement-ages",), V=2, K=1, **A
 scenario("ABC to BCD, 2 places, round 1", "removal", (
     "change-without-statements", "forgets-bound", "cut-ignores-bound", "receipts-add"), V=2, K=1, ordinary=(),
     extra=("K",), **SHIFT)
-scenario("AB to B, the list and the key in one decision", "removal", (
-    "change-without-statements", "forgets-bound", "cut-ignores-bound", "cut-ignores-statements"), V=2, K=2, nodes="AB",
-    base="AB", ordinary=(), extra=("K", "both"), then={"AB": ("B",)})
+scenario("AB to B, the list and the key in one decision", "removal", ("cut-ignores-statements",), V=2, K=2, nodes="AB",
+         base="AB", ordinary=(), extra=("K", "both"), then={"AB": ("B",)})
+scenario("ABC to BC, the list and the key in one decision", "removal", ("cut-ignores-statements",), V=2, K=1,
+         nodes="ABC", base="ABC", ordinary=(), extra=("K", "both"), then={"ABC": ("BC",)})
 scenario("A to B to C, 3 places, rounds 1-2", "removal", (
     "change-without-statements", "forgets-bound", "cut-ignores-bound"), V=3, K=2, nodes="ABC", base="A", ordinary=(),
     extra=("K",), then={"A": ("B",), "B": ("C",)})
@@ -905,7 +905,7 @@ scenario("A to B to C, R signs receipts only, then votes", "removal", ("count-no
          nodes="ABR", base="A", signers="R", ordinary=(), extra=("K",), then={"A": ("AB",), "AB": ("ABR", "R")})
 scenario("ABC to ACD to A, 3 places, round 1", "removal", V=3, K=1, nodes="ABCD", base="ABC", ordinary=(),
          extra=("K",), then={"ABC": ("ACD",), "ACD": ("A",)})
-scenario("live, ABC, 2 places, 2 rounds", "removal", ("refuse-at-vote",), live=True, V=2, K=3, ordinary=(),
+scenario("live, ABC, 1 place, 3 rounds", "removal", ("refuse-at-vote",), live=True, V=1, K=3, ordinary=(),
          extra=("K",), **ABC)
 scenario("live, AB to BC, 2 places, 2 rounds", "removal", live=True, V=2, K=2, **{**SMALL, **ONE_KEY})
 
@@ -918,8 +918,10 @@ scenario("live: ABC to BCD, raise", "level", live=True, V=2, K=2, ordinary=("x",
 scenario("ABC, B and C lost, A in reach, D new, 2 places", "recovery", (
     "recovery-hides-vote", "recovery-hides-finished", "recovery-no-promise"), V=2, K=2, nodes="ABCD", base="ABC",
     reach="AD", new="AD")
-scenario("ABC to BCD unseen, A recovers to AD, 3 places", "recovery", ("no-hash-below", "recovery-loses"), V=3, K=1,
+scenario("ABC to BCD unseen, A recovers to ACD, 2 places", "recovery", ("no-hash-below", "recovery-loses"), V=2, K=1,
          nodes="ABCD", base="ABC", reach="AD", new="ACD", then={"ABC": ("BCD",)})
+scenario("ABC to BCD unseen, A recovers to ACD, 3 places", "recovery", V=3, K=1, nodes="ABCD", base="ABC", reach="AD",
+         new="ACD", then={"ABC": ("BCD",)})
 scenario("sole voter A lost, D recovers", "recovery", V=3, K=2, nodes="AD", base="A", reach="D", new="D")
 scenario("two recovery keys, ranks 1 and 2", "recovery", V=2, K=1, nodes="ABCD", base="ABC", reach="AD", new="AD",
          ranks=(1, 2))
