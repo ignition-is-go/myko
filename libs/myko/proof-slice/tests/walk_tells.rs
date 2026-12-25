@@ -1,5 +1,6 @@
 //! What a walk tells the other side. An ask for a root names nothing of what
-//! the asker holds under another one, and no lie of a source changes that.
+//! the asker holds under another one, and no lie of a source changes that. An
+//! answer tells as little of what the source holds there.
 
 #![allow(clippy::panic_in_result_fn)]
 
@@ -9,7 +10,7 @@ use std::collections::BTreeSet;
 
 use myko_entry::{
     ActsBy, Ask, ChainHead, ChainId, Content, Delivery, Entry, EntryId, ListVersion, Part, Receipt,
-    Reply, Root, Sequence, WallTime,
+    Reply, Root, Sequence, Subject, WallTime,
 };
 use myko_node::End;
 use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
@@ -278,6 +279,78 @@ fn a_chain_that_was_left_out_is_named_to_nobody() -> Outcome {
         };
         while mesh.step(&mut walk, a, b, room, &mut check)?.is_some() {}
         assert_eq!(walk.end(), Some(End::Through));
+    }
+    Ok(())
+}
+
+/// An asker names what it knows of another root in every place that an ask has.
+/// A source that holds that root answers as one that does not, also when a
+/// receipt under this root names it.
+#[test]
+fn what_a_source_holds_of_another_root_changes_no_answer() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let narrow = w.mesh.start("narrow")?;
+    w.join(narrow)?;
+    w.mesh.grant(a, w.project, narrow, "a")?;
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    w.mesh.write(a, w.project, "b", "title", b"one")?;
+    w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+    w.mesh.walk(a, b, w.project)?;
+    let (twin, all) = twins(&mut w, b, a)?;
+    let last = head_of(all.last().ok_or("a last one")?)?;
+    let ids: Vec<_> = all.iter().map(|entry| entry.header().id()).collect();
+    let signer = w.mesh.node(a)?.id();
+    let receipt = Receipt::new(w.owner, ListVersion::FIRST, signer, vec![last], WallTime(1));
+    let receipt = receipt.ok_or("one head")?.naming(vec![last.entry]);
+    let receipt = w
+        .mesh
+        .forge_content(a, w.project, &Content::Receipt(receipt))?;
+    let one = Part::subject(&note(), &Subject::Entity("a".into()));
+    let places = [
+        (last.chain, Sequence::FIRST),
+        (
+            ChainId::of(&w.mesh.node(a)?.key(), &w.project),
+            Sequence::FIRST,
+        ),
+    ];
+    for is_named in [false, true] {
+        if is_named {
+            w.mesh.deliver(b, &receipt)?;
+            w.mesh.deliver(twin, &receipt)?;
+        }
+        for (asker, part) in [(a, Part::All), (narrow, one.clone())] {
+            let parts = vec![Part::Evidence, Part::Mine, part];
+            let mut asks = Vec::new();
+            for bare in [false, true] {
+                asks.push(Ask::Entries {
+                    root: w.project,
+                    bare,
+                    after: None,
+                    until: None,
+                    tips: ids.iter().map(|id| (last.chain, *id)).collect(),
+                    parts: parts.clone(),
+                });
+            }
+            for (chain, from) in places {
+                let far = Sequence::new(9).ok_or("a number")?;
+                asks.push(Ask::Named {
+                    root: w.project,
+                    parts: parts.clone(),
+                    places: true,
+                    runs: vec![(chain, vec![(from, far)])],
+                    lacks: ids.clone(),
+                    rests: ids.clone(),
+                });
+            }
+            let key = w.mesh.node(asker)?.key();
+            for ask in asks {
+                let ask = ask.encode();
+                let here = w.mesh.node_mut(b)?.serve(&key, &ask, ROOM)?;
+                let there = w.mesh.node_mut(twin)?.serve(&key, &ask, ROOM)?;
+                assert_ne!(Reply::decode(&here)?, Reply::Nothing);
+                assert_eq!(here, there, "{:?}", Ask::decode(&ask)?);
+            }
+        }
     }
     Ok(())
 }

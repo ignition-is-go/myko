@@ -1406,6 +1406,18 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 671 | myko-node | An entry that a receipt names as a removal, and that the asker does not hold, is asked for by its id | `an_entry_that_a_receipt_names_as_a_removal_is_asked_for` (`tests/walk_rights.rs`) | yes |
 | 672 | myko-node | Once a node of the owner says that such an entry is no evidence, it is no gap | `an_entry_that_a_receipt_names_as_a_removal_is_asked_for` (`tests/walk_rights.rs`) | yes |
 | 673 | myko-node | A version that no entry carries does not come by a walk, and it comes once a voter without a fork carries it | `a_version_that_no_entry_carries_comes_once_a_voter_carries_it` (`tests/walk_decisions.rs`) | yes |
+| 674 | myko-node | What an asker holds of another root is in none of its asks, whatever a source gives | `an_ask_names_no_chain_of_another_root` (`tests/walk_tells.rs`) | yes |
+| 675 | myko-node | The founding of the owner, which an honest source gives, has nothing of the owner's own root named | `the_founding_of_the_owner_has_nothing_of_its_root_named` (`tests/walk_tells.rs`) | yes |
+| 676 | myko-node | An asker that holds another root asks the same, to the byte, as one that does not | `what_is_held_of_another_root_changes_no_ask` (`tests/walk_tells.rs`) | yes |
+| 677 | myko-node | The same when a receipt under this root names a chain and a removal of the other | `a_receipt_that_names_another_root_brings_out_nothing_of_it` (`tests/walk_tells.rs`) | yes |
+| 678 | myko-node | A chain that was left out is named to no source | `a_chain_that_was_left_out_is_named_to_nobody` (`tests/walk_tells.rs`) | yes |
+| 679 | myko-node | A source answers the same, to the byte, whether or not it holds the other root that an ask names | `what_a_source_holds_of_another_root_changes_no_answer` (`tests/walk_tells.rs`) | yes |
+| 680 | myko-node | A source that goes through a long run a little at a time is not at fault, also over cuts, and the end names more replies | `a_slow_source_is_not_at_fault` (`tests/walk_liars.rs`) | yes |
+| 681 | myko-node | With the default limits only a source with about 200 bytes or less for a reply is too slow | `by_default_only_a_source_with_hardly_any_room_is_too_slow` (`tests/walk_liars.rs`) | yes |
+| 682 | myko-node | What had no room is remembered over a cut, so the end speaks of the room | `what_had_no_room_is_remembered_over_a_cut` (`tests/walk_liars.rs`) | yes |
+| 683 | myko-node | A source gets through no more than it was asked, whatever it says | `a_source_gets_through_no_more_than_it_was_asked` (`tests/walk_liars.rs`) | yes |
+| 684 | myko-node | A refused entry takes room, though its signer has a right to write | `what_a_writer_may_not_write_takes_room` (`tests/walk_rights.rs`) | yes |
+| 685 | myko-node | The note of what an entry took goes once the entry counts | `a_charge_goes_once_the_entry_counts` (`tests/walk_rights.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 

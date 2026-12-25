@@ -25,6 +25,44 @@
 //! from what it holds, and notes after each reply how far it came. So a walk
 //! that stops anywhere goes on from there, and one that is always cut still
 //! comes to every chain.
+//!
+//! # What a walk tells the other side
+//!
+//! An ask is of one root. Nothing that the asker holds of another root is in
+//! it, whatever a source gave or a receipt names, but for the two that the
+//! table calls open. An answer is of that root too, with the foundings that its
+//! entries rest on.
+//!
+//! What an asker says, to a source that may have fewer rights than it:
+//!
+//! | In an ask | What it tells | State |
+//! |---|---|---|
+//! | the root, and that it lacks the founding | that the asker copies the root | needed |
+//! | the parts | the names of the entities that it follows | needed |
+//! | `tips`, `until` | the chains of the root with an entry here, and the last entry of each | open: a source without the right to a chain learns its id and its last entry's id |
+//! | `after` | the same, or a chain that this source gave. After the walk of another source it is rounded down to a chain held here | closed |
+//! | `runs` | which numbers of a chain are held as headers, or are missing below what a receipt names | open, as `tips` |
+//! | `lacks` | headers held here, and removals that a receipt names | open, as `tips` |
+//! | `rests` | entries that wait for a statement or a founding | open: a founding that is held through another root ends the wait, which tells one bit for a principal that this root names |
+//! | the number, order and end of the asks | what was new to the asker | open: a source that gives an entry sees whether it is asked for again |
+//!
+//! What a source says, to an asker that may read some of the root:
+//!
+//! | In an answer | What it tells | State |
+//! |---|---|---|
+//! | no answer | nothing: an ask that cannot be read, a root that is not served and a missing right look the same | closed, but for the time that it takes |
+//! | headers | the length and the signers of each chain that has something for the asker | needed: a chain proves itself by all its headers |
+//! | `heads` | the last entries of a chain that the asker named | needed |
+//! | `by`, `done` | how far a named chain goes here | open: who has any right and knows the id of a chain learns this also of one that has nothing for it |
+//! | `outside` | that a header is of no part that the asker asked for and may read. For what names the asker, silence says that a grant to an unknown principal may be there | needed |
+//! | `labels` | the entity that a header changes, only to who may read them all | closed |
+//! | `walked`, `more` | which of the parts the source has, and that there is more | needed |
+//! | an entry that is not explained | that this source does not know, or cannot read it | needed: the asker has a gap there |
+//! | what an entry rests on | the statement and the foundings of its principals, for an entry that the asker may read | needed |
+//!
+//! To close `tips` for good an asker would have to know what its source may
+//! read. To close `by` a source would have to refuse a chain with a reason,
+//! which tells the same.
 
 mod asker;
 mod facts;
