@@ -2542,3 +2542,121 @@ fn a_header_may_be_a_grant_to_who_asks() -> Outcome {
     assert_eq!(whole(&w, holder, &grant)?, Some(true));
     Ok(())
 }
+
+/// An asker can name any entry for any chain. One that is in another chain,
+/// or under another root, tells the source nothing of what the asker has.
+#[test]
+fn an_entry_of_another_chain_says_nothing_of_the_one_it_is_listed_for() -> Outcome {
+    let (mut w, [a, b, asker]) = World::trio()?;
+    for id in ["a", "b"] {
+        w.mesh.write(b, w.project, id, "title", b"one")?;
+    }
+    walk_servers(&mut w, a, b)?;
+    let of_a = w.mesh.write(a, w.project, "a", "title", b"two")?;
+    let (other, _) = w.mesh.found_thing(a, w.owner, &note())?;
+    for id in ["a", "b", "c"] {
+        w.mesh.write(a, Root::Thing(other), id, "title", b"other")?;
+    }
+    let of_other = w.mesh.write(a, Root::Thing(other), "a", "title", b"last")?;
+    let chain = ChainId::of(&w.mesh.node(b)?.key(), &w.project);
+    let listing = |chain: ChainId, id: EntryId| {
+        let mut ask = entries(w.project, &[Part::All]);
+        if let Ask::Entries { tips, .. } = &mut ask {
+            tips.push((chain, id));
+        }
+        ask
+    };
+    let unknown = listing(chain, EntryId::LEAST);
+    let elsewhere = listing(of_other.header().chain(), of_other.header().id());
+    let wrong = [&of_a, &of_other].map(|entry| listing(chain, entry.header().id()));
+    let nothing = entries(w.project, &[Part::All]);
+    let nothing = reply(&mut w, a, asker, &nothing, ROOM)?;
+    assert_eq!(reply(&mut w, a, asker, &elsewhere, ROOM)?, nothing);
+    // The source names its own newest entry, as for one that it never saw.
+    let unknown = reply(&mut w, a, asker, &unknown, ROOM)?;
+    assert_ne!(unknown, nothing);
+    for wrong in wrong {
+        assert_eq!(reply(&mut w, a, asker, &wrong, ROOM)?, unknown);
+    }
+    Ok(())
+}
+
+/// What a source that is not believed says of a header serves to ask that
+/// source for more. It is not noted, and changes no answer.
+#[test]
+fn a_header_is_not_placed_by_the_word_of_a_source_that_is_not_believed() -> Outcome {
+    let (mut w, [a, b, asker]) = World::trio()?;
+    for (id, inside) in [("m", "x"), ("n", "y"), ("o", "y")] {
+        w.mesh.write_seen(a, w.project, &put(id, inside)?)?;
+    }
+    walk_servers(&mut w, a, b)?;
+    let liar = guest(&mut w, b, "liar", &["m"])?;
+    let part = Part::Under(at("x"));
+    want(&mut w, asker, std::slice::from_ref(&part))?;
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(asker)?.walk(w.project, source)?;
+    // The headers come from a node of the owner, and nothing about them.
+    while !w.mesh.node(asker)?.ask(&mut walk, ROOM)?.is_some_and(|ask| {
+        matches!(Ask::decode(&ask), Ok(Ask::Named { .. }))
+    }) {
+        w.mesh.step(&mut walk, a, asker, ROOM, |_| ())?;
+    }
+    let before = gaps(&w, asker, &part)?;
+    assert!(!before.is_empty());
+    let noted = |w: &World| -> Outcome<usize> {
+        let notes = w.mesh.node(asker)?.journal().notes()?;
+        let kinds = notes
+            .iter()
+            .filter_map(|note| note.name.split(|byte| *byte == 0).nth(1)?.first().copied());
+        Ok(kinds.filter(|kind| *kind == b'l').count())
+    };
+    assert_eq!(noted(&w)?, 0);
+    let source = w.mesh.node(liar)?.key();
+    let node = w.mesh.node_mut(asker)?;
+    let mut walk = node.walk(w.project, source)?;
+    let mut said = 0_u32;
+    while let Some(ask) = node.ask(&mut walk, ROOM)? {
+        let answer = match Ask::decode(&ask)? {
+            Ask::Entries { .. } => last_page(Vec::new(), &[0, 1, 2]),
+            Ask::Named { runs, .. } => {
+                said = said.saturating_add(1);
+                let by = runs
+                    .iter()
+                    .filter_map(|(chain, _)| match node.head(chain) {
+                        Ok(myko_node::HeadReading::Current(head)) => Some(head),
+                        _ => None,
+                    })
+                    .collect();
+                Reply::Named {
+                    entries: Vec::new(),
+                    by,
+                    outside: (0..3).map(|part| (part, vec![(0, 99)])).collect(),
+                    labels: vec![(None, vec![(0, 99)])],
+                    done: 100,
+                }
+                .encode()
+            }
+        };
+        node.take_reply(&mut walk, &answer)?;
+    }
+    assert!(said > 0);
+    assert_eq!(noted(&w)?, 0);
+    assert_eq!(gaps(&w, asker, &part)?, before);
+    walk_to_end(&mut w, a, asker)?;
+    assert!(noted(&w)? > 0);
+    assert_eq!(gaps(&w, asker, &part)?, []);
+    Ok(())
+}
+
+/// Walks until one began and ended by itself.
+fn walk_to_end(w: &mut World, from: Who, to: Who) -> Outcome {
+    let source = w.mesh.node(from)?.key();
+    loop {
+        let mut one = w.mesh.node(to)?.walk(w.project, source)?;
+        while w.mesh.step(&mut one, from, to, ROOM, |_| ())?.is_some() {}
+        if !one.is_resumed() {
+            assert_eq!(one.end(), Some(End::Through));
+            return Ok(());
+        }
+    }
+}

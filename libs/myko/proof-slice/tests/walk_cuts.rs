@@ -723,3 +723,50 @@ fn foundings_that_come_first_move_a_walk_past_no_chain() -> Outcome {
     }
     Ok(())
 }
+
+/// Every walk is cut after one reply, and the asker is stopped after each. The
+/// last pass is gone on with too, so one of them is through, after as many
+/// replies as two whole walks take.
+#[test]
+fn walks_that_are_always_cut_come_to_the_end() -> Outcome {
+    for (chains, parts) in [
+        (20, Part::All),
+        (80, Part::All),
+        (80, Part::subject(&note(), &Subject::Entity("a".into()))),
+    ] {
+        let mut s = setting(chains)?;
+        let (root, [one, two], to) = (s.w.project, s.sources, s.cut);
+        for who in [to, s.whole] {
+            s.w.mesh.node_mut(who)?.want(root, [parts.clone()])?;
+        }
+        let most = uncut(&mut s.w, one, s.whole)?;
+        let idle = uncut(&mut s.w, one, s.whole)?;
+        let source = s.w.mesh.node(one)?.key();
+        let mut windows = 0_u32;
+        let resumed = loop {
+            let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+            window(&mut s.w, &mut walk, one, to)?;
+            s.w.mesh.restart(to)?;
+            windows = windows.saturating_add(1);
+            assert!(windows < 1_000, "{chains} chains never end");
+            if let Some(end) = walk.end() {
+                assert_eq!(end, End::Through);
+                break walk.is_resumed();
+            }
+        };
+        println!("{chains} chains: {windows} replies, {most} uncut and {idle} idle");
+        assert!(resumed);
+        assert!(windows <= most.saturating_add(idle).saturating_add(4));
+        assert_eq!(s.w.mesh.node(to)?.missing(&root)?, []);
+        assert_eq!(disk(&s.w, to)?.0, disk(&s.w, s.whole)?.0);
+        if parts != Part::All {
+            continue;
+        }
+        // What came since that pass began needs one more.
+        let new = s.write_first(one)?;
+        uncut(&mut s.w, one, two)?;
+        uncut(&mut s.w, one, to)?;
+        assert!(s.holds(to, &new)?);
+    }
+    Ok(())
+}
