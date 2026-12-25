@@ -1,6 +1,7 @@
 //! One node and all of its connections.
 
 mod link;
+mod pace;
 mod meter;
 mod open;
 mod places;
@@ -1200,6 +1201,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 }
             }
             Frame::Enough(ask) => self.end_run(id, ask),
+            Frame::Took(ask) => {
+                let (now, most) = (self.now, self.options.run_wait_ms);
+                if let Some(open) = self.opened(id) {
+                    open.pace.took(ask, now, most);
+                }
+            }
             Frame::Hearing(_) | Frame::Unknown(_) => {}
         }
     }
@@ -1321,12 +1328,14 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         } else {
             Sent::Answer(ask)
         };
+        let bytes = frame.len();
         link.put(channel, kind::WALK, frame, what);
         if let Some(next) = next
             && let Some(open) = self.opened(id)
         {
             let run = Run { ask: next, channel };
             open.runs.insert(ask, run);
+            open.pace.gives(ask, bytes, now);
         }
     }
 
@@ -1337,14 +1346,16 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     #[must_use]
     pub fn goes_on(&self, id: LinkId) -> bool {
         let link = self.links.get(&id);
-        link.is_some_and(|link| link.next_run(self.options.ahead_bytes).is_some())
+        let (ahead, most) = (self.options.ahead_bytes, self.options.run_wait_ms);
+        link.is_some_and(|link| link.next_run(ahead, most).is_some())
     }
 
     /// Gives a peer the next reply of one of its runs, in turn.
     pub fn go_on_with(&mut self, id: LinkId, now: u64) {
         self.now = now;
-        let ahead = self.options.ahead_bytes;
-        let Some(ask) = self.links.get(&id).and_then(|link| link.next_run(ahead)) else {
+        let (ahead, most) = (self.options.ahead_bytes, self.options.run_wait_ms);
+        let link = self.links.get(&id);
+        let Some(ask) = link.and_then(|link| link.next_run(ahead, most)) else {
             return;
         };
         let Some(open) = self.opened(id) else {
@@ -1362,9 +1373,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.give_run(id, &peer, (ask, Some(run.channel)), &run.ask);
     }
 
-    /// The peer wants no more of a run.
+    /// The peer wants no more of a run, and says no more what it took of it.
     fn end_run(&mut self, id: LinkId, ask: u64) {
-        let run = self.opened(id).and_then(|open| open.runs.remove(&ask));
+        let run = self.opened(id).and_then(|open| {
+            open.pace.ends(ask);
+            open.runs.remove(&ask)
+        });
         if let Some(run) = run {
             self.put_last(id, ask, run.channel, Outcome::Over);
         }
@@ -1438,8 +1452,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             | None => return,
             Some(_) => return self.close(id, Closing::Garbage),
         };
+        // NOTE(ts): only of one that gets the walk on. A source could send
+        // others without end and read nothing of this.
         if self.take_walk(id, peer, root, Outcome::Body(reply), Some(next)) {
-            return;
+            return self.hand(id, &Frame::Took(ask));
         }
         let pending = self.opened(id).and_then(|open| open.pending.get_mut(&ask));
         if let Some(pending) = pending {

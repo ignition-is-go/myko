@@ -126,6 +126,7 @@ A source goes on with a walk by itself. The ask is of the kind `RUN`, and each r
 
 - **Turns:** each reply is one turn of the connection, and the runs of a connection take turns.
 - **Room:** the source makes no reply while `ahead_bytes` of the channel wait for the driver. So it holds that and one reply more, however much is missing, and a peer that does not read is given no more.
+- **The line:** the asker says of each reply that it `took` it. When that takes `run_wait_ms` longer than for a reply with nothing before it, there is a queue on the way, and the source has less on its way. So a slow line is full and what must not wait does not wait behind seconds of entries.
 - **Rights and limits:** each reply is judged by what the peer may read then, and counts in `limits` as an ask.
 - **Places:** a run counts as one of the `asks` until its last answer.
 - **Credit:** the asker takes each reply as it takes one it asked for, so one that brings nothing costs the walk the same.
@@ -203,7 +204,8 @@ All are fields of `Options`. Times are in milliseconds. 0 is no limit in every o
 | `whole_bytes` | 64 MiB | A message in parts of any other peer, and all of them together |
 | `ahead_bytes` | 256 KiB | What the driver has for one peer and channel at a time |
 | `short_bytes` | 16 KiB | An answer of a walk that goes on `Walk`. A longer one goes on `Bulk`. Without a limit all go on `Walk` |
-| `reply_bytes` | 120 KiB | The entries of one reply. A longer entry goes alone. One is taken and stored in each round, and what must not wait waits for that round. Longer ones copy faster and make votes wait longer. A reply that is cut off brings nothing, so give a line that breaks often a size it can carry in between |
+| `run_wait_ms` | 50 ms | How much longer a reply of a run may take, until the peer has it, than one with nothing before it |
+| `reply_bytes` | 80 KiB | The entries of one reply. A longer entry goes alone. One is taken and stored in each round, and what must not wait waits for that round. Longer ones copy faster and make votes wait longer. A reply that is cut off brings nothing, so give a line that breaks often a size it can carry in between |
 | `asks` | 8 | Open asks of each kind each way. One more closes the connection |
 | `tell_bytes` | 1 MiB | Waiting messages that want no answer, for each channel |
 | `answer_ms` | 30 s | How long an ask may come no nearer to its answer |

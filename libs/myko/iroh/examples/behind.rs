@@ -271,6 +271,7 @@ fn options(settings: &Settings) -> Outcome<Options> {
             *option = usize::try_from(*value)?;
         }
     }
+    options.peer.run_wait_ms = of(settings, "wait", options.peer.run_wait_ms);
     options.round_ms = of(settings, "round", options.round_ms);
     options.window_bytes = u32::try_from(of(settings, "window", options.window_bytes.into()))?;
     Ok(options)

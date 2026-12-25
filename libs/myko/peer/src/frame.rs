@@ -16,6 +16,7 @@ const TELL: &str = "myko/peer/tell/1";
 const PART: &str = "myko/peer/part/1";
 const HEARING: &str = "myko/peer/hearing/1";
 const ENOUGH: &str = "myko/peer/enough/1";
+const TOOK: &str = "myko/peer/took/1";
 
 /// The bytes an ask or an answer takes besides its kind and its body, at the
 /// most. A part of one likewise.
@@ -109,6 +110,9 @@ pub enum Frame {
     /// The asker wants no more of the run with this number than what is on
     /// its way.
     Enough(u64),
+    /// The asker took one more reply of the run with this number, and takes
+    /// what follows.
+    Took(u64),
     /// A frame of a kind this version does not know.
     Unknown(String),
 }
@@ -171,6 +175,10 @@ impl Frame {
             }
             Self::Enough(id) => {
                 writer = Writer::new(ENOUGH);
+                writer.u64(*id);
+            }
+            Self::Took(id) => {
+                writer = Writer::new(TOOK);
                 writer.u64(*id);
             }
             Self::Unknown(kind) => writer = Writer::new(kind),
@@ -245,6 +253,7 @@ impl Frame {
                 Self::Hearing(came)
             }
             ENOUGH => Self::Enough(reader.u64("the id")?),
+            TOOK => Self::Took(reader.u64("the id")?),
             kind => return Ok(Self::Unknown(kind.to_owned())),
         };
         reader.finish()?;

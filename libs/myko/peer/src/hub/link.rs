@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use myko_entry::{Ask, Part, PublicKey, Root};
 use myko_node::Walk;
 
-use super::{LinkId, Origin, Out};
+use super::{LinkId, Origin, Out, pace::Pace};
 use crate::{
     channel::{Channel, Each},
     frame::{Binding, End, Frame, Front, OVERHEAD, Outcome, Start, Terms},
@@ -176,6 +176,7 @@ pub(super) struct Open {
     /// the last turn.
     pub runs: BTreeMap<u64, Run>,
     pub ran: Option<u64>,
+    pub pace: Pace,
 }
 
 impl Open {
@@ -201,6 +202,7 @@ impl Open {
             served: now,
             runs: BTreeMap::new(),
             ran: None,
+            pace: Pace::default(),
         }
     }
 
@@ -612,6 +614,7 @@ impl Link {
         if kind == super::kind::WALK
             && let Stage::Open(open) = &mut self.stage
         {
+            open.pace.forget();
             for (id, run) in std::mem::take(&mut open.runs) {
                 let outcome = Outcome::Later(0);
                 let frame = Frame::Answer { id, outcome }.encode();
@@ -712,11 +715,15 @@ impl Link {
     }
 
     /// The run whose turn it is, among those whose channel has less than
-    /// `ahead` bytes that the driver did not take.
-    pub(super) fn next_run(&self, ahead: usize) -> Option<u64> {
+    /// `ahead` bytes that the driver did not take. None while the peer has not
+    /// taken what went before, as [`Pace`] has it.
+    pub(super) fn next_run(&self, ahead: usize, most: u64) -> Option<u64> {
         let Stage::Open(open) = &self.stage else {
             return None;
         };
+        if !open.pace.has_room(most) {
+            return None;
+        }
         let mut ready = open
             .runs
             .iter()

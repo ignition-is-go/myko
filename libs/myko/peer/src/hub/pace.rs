@@ -1,0 +1,197 @@
+//! How much of its runs a peer is given ahead of what it took.
+
+use std::collections::VecDeque;
+
+/// One reply of a run that the peer did not say it took.
+struct Given {
+    ask: u64,
+    bytes: usize,
+    at: u64,
+    /// Whether nothing else was on its way when it was given.
+    is_alone: bool,
+}
+
+/// A source that gives all that the line takes fills whatever queue there is
+/// on the line, and what must not wait then waits in that queue. So this looks
+/// at how long a reply takes until the peer has it. As long as that is not
+/// much more than one takes alone, more may be on its way.
+#[derive(Default)]
+pub(super) struct Pace {
+    given: VecDeque<Given>,
+    /// How long a reply takes when nothing is before it.
+    alone: Option<u64>,
+    /// How many bytes may be on their way.
+    room: usize,
+    /// When the room was last made smaller.
+    cut: Option<u64>,
+}
+
+impl Pace {
+    fn on_way(&self) -> usize {
+        let bytes = self.given.iter().map(|one| one.bytes);
+        bytes.fold(0, usize::saturating_add)
+    }
+
+    /// Whether one more reply may go. One always may when none is on its way.
+    pub(super) fn has_room(&self, most: u64) -> bool {
+        most == u64::MAX || self.given.is_empty() || self.on_way() < self.room
+    }
+
+    pub(super) fn gives(&mut self, ask: u64, bytes: usize, now: u64) {
+        self.given.push_back(Given {
+            ask,
+            bytes,
+            at: now,
+            is_alone: self.given.is_empty(),
+        });
+    }
+
+    /// The peer took the oldest reply of a run. It may take `most` longer than
+    /// one alone.
+    pub(super) fn took(&mut self, ask: u64, now: u64, most: u64) {
+        let on_way = self.on_way();
+        let place = self.given.iter().position(|one| one.ask == ask);
+        let Some(one) = place.and_then(|place| self.given.remove(place)) else {
+            return;
+        };
+        let took = now.saturating_sub(one.at);
+        let alone = match self.alone {
+            Some(alone) if !one.is_alone => alone.min(took),
+            _ => took,
+        };
+        self.alone = Some(alone);
+        let may = alone.saturating_add(most);
+        if took <= may {
+            // NOTE(ts): only when it was the room that held it up. Else the
+            // room would grow while something else is the limit.
+            if on_way.saturating_add(one.bytes) >= self.room {
+                // Twice as much each time around until it was too much once.
+                // Then one reply more each time around.
+                let more = match self.cut {
+                    None => one.bytes,
+                    Some(_) => one
+                        .bytes
+                        .saturating_mul(one.bytes)
+                        .checked_div(self.room)
+                        .map_or(one.bytes, |more| more.min(one.bytes)),
+                };
+                self.room = self.room.saturating_add(more);
+            }
+        } else if self.cut.is_none_or(|cut| one.at >= cut) {
+            // NOTE(ts): what was given before the last cut says nothing of the
+            // room there is now.
+            let part = u128::try_from(self.room)
+                .unwrap_or(u128::MAX)
+                .saturating_mul(u128::from(may))
+                .checked_div(u128::from(took));
+            let part = part.and_then(|part| usize::try_from(part).ok());
+            let half = self.room.checked_div(2).unwrap_or(0);
+            self.room = part.unwrap_or(0).max(half);
+            self.cut = Some(now);
+        }
+    }
+
+    /// The peer says nothing more of this run.
+    pub(super) fn ends(&mut self, ask: u64) {
+        self.given.retain(|one| one.ask != ask);
+    }
+
+    /// What was on its way does not come, so nobody will say that it was taken.
+    pub(super) fn forget(&mut self) {
+        self.given.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pace;
+
+    const REPLY: usize = 80_000;
+
+    /// Gives a peer replies for so long over a line with this lag there and
+    /// back, and this many bytes in a millisecond. Answers the bytes for each
+    /// millisecond, and the longest that a reply waited in the line's queue
+    /// in the second half.
+    fn line(lag: u64, rate: u64, most: u64, millis: u64) -> (u64, u64) {
+        let mut pace = Pace::default();
+        let bytes = u64::try_from(REPLY).unwrap_or(0);
+        let mut free = 0;
+        let mut back = std::collections::VecDeque::new();
+        let (mut all, mut longest) = (0_u64, 0);
+        for now in 0..millis {
+            while back.front().is_some_and(|at| *at <= now) {
+                back.pop_front();
+                pace.took(1, now, most);
+                all = all.saturating_add(bytes);
+            }
+            while pace.has_room(most) {
+                pace.gives(1, REPLY, now);
+                let starts = now.max(free);
+                if now > millis / 2 {
+                    longest = longest.max(starts.saturating_sub(now));
+                }
+                free = starts.saturating_add(bytes / rate);
+                back.push_back(free.saturating_add(lag));
+            }
+        }
+        (all / millis, longest)
+    }
+
+    #[test]
+    fn a_slow_line_is_full_and_its_queue_is_short() {
+        let (rate, waits) = line(2, 1000, 50, 60_000);
+        assert!(rate >= 950, "{rate} bytes in a millisecond");
+        assert!(waits <= 160, "a reply waited {waits} ms");
+    }
+
+    #[test]
+    fn a_long_line_is_filled() {
+        for lag in [100, 400] {
+            let (rate, waits) = line(lag, 5000, 50, 120_000);
+            assert!(rate >= 4000, "{rate} bytes in a millisecond, lag {lag}");
+            assert!(waits <= 160, "a reply waited {waits} ms, lag {lag}");
+        }
+    }
+
+    #[test]
+    fn a_peer_that_says_nothing_is_given_one_reply() {
+        let mut pace = Pace::default();
+        assert!(pace.has_room(50));
+        pace.gives(1, REPLY, 0);
+        assert!(!pace.has_room(50));
+        // Nor is it for one that nobody gave.
+        pace.took(2, 5, 50);
+        assert!(!pace.has_room(50));
+        pace.ends(2);
+        assert!(!pace.has_room(50));
+        pace.ends(1);
+        assert!(pace.has_room(50));
+        pace.gives(1, REPLY, 0);
+        pace.forget();
+        assert!(pace.has_room(50));
+    }
+
+    /// The peer's disk stood still once. The line has as much room as before.
+    #[test]
+    fn one_long_wait_does_not_last() {
+        let mut pace = Pace::default();
+        let mut now = 0;
+        for round in 0..40 {
+            let mut count = 0_u64;
+            while pace.has_room(50) {
+                pace.gives(1, REPLY, now);
+                count = count.saturating_add(1);
+                if count == 8 {
+                    break;
+                }
+            }
+            if round > 30 {
+                assert_eq!(count, 8);
+            }
+            now = now.saturating_add(if round == 20 { 2000 } else { 100 });
+            for _ in 0..count {
+                pace.took(1, now, 50);
+            }
+        }
+    }
+}

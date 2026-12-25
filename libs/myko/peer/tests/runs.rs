@@ -25,6 +25,8 @@ fn small() -> Options {
     Options {
         reply_bytes: 1500,
         ahead_bytes: ROOM,
+        // The peers here are played by hand and do not say what they took.
+        run_wait_ms: 0,
         ..options()
     }
 }
@@ -223,6 +225,51 @@ fn a_run_waits_for_room() -> Outcome {
     net.hub(0)?.sent(LINK, Channel::Walk);
     let more = turns(&mut net)?;
     assert!((1..=2).contains(&more.len()), "{}", more.len());
+    Ok(())
+}
+
+/// The driver writes all of it and the peer takes none of it, so it is on the
+/// line or waits at the peer. It is given one reply, and as many more as it
+/// takes in the time.
+#[test]
+fn a_run_waits_for_what_the_peer_took() -> Outcome {
+    let paced = Options {
+        run_wait_ms: 50,
+        ..small()
+    };
+    let (mut net, _, ask) = source(paced, 100)?;
+    let given = |net: &mut Net, frame: Frame, now: u64| -> Outcome<usize> {
+        let hub = net.hub(0)?;
+        hub.received(LINK, Channel::First, &frame.encode(), now);
+        let mut count = answers(&hub.release(now)).len();
+        loop {
+            for channel in Channel::ALL {
+                hub.sent(LINK, channel);
+            }
+            if !hub.goes_on(LINK) {
+                return Ok(count);
+            }
+            hub.go_on_with(LINK, now);
+            count = count.saturating_add(answers(&hub.release(now)).len());
+        }
+    };
+    assert_eq!(given(&mut net, run(1, &ask), 10)?, 1);
+    let mut most = 1_usize;
+    for round in 1..6_u64 {
+        let now = round.saturating_mul(100);
+        let mut more = 0;
+        for _ in 0..most {
+            more = usize::saturating_add(more, given(&mut net, Frame::Took(1), now)?);
+        }
+        assert!(more > most, "{more} after {most}");
+        most = more;
+    }
+    // Now it takes ten times as long, so less is given.
+    let mut more = 0;
+    for _ in 0..most {
+        more = usize::saturating_add(more, given(&mut net, Frame::Took(1), 1600)?);
+    }
+    assert!(more < most, "{more} after {most}");
     Ok(())
 }
 
