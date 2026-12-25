@@ -197,7 +197,7 @@ fn past_the_pending_limit_the_last_write_of_each_row_is_kept_and_no_write_waits(
     };
     wrote.recv_timeout(LIMIT).expect("a live value waited");
     assert_eq!(store.status().pending, 5, "two writes, and one of each row");
-    // One that a caller waits for is kept, behind what its row had before.
+    // One that a caller waits for is kept, behind all that was there before.
     let ((), stored) = Operation::run(|| {
         persister.persist(held::titled("live1", "asked")).unwrap();
         persister.persist(held::titled("n5", "asked")).unwrap();
@@ -210,7 +210,7 @@ fn past_the_pending_limit_the_last_write_of_each_row_is_kept_and_no_write_waits(
     store.flush().unwrap();
     assert_eq!(
         control.ids(),
-        ["n1", "n2", "live1", "live1", "n5", "live2", "live0"]
+        ["n1", "n2", "live1", "live2", "live0", "live1", "n5"]
     );
     assert_eq!(store.status().pending, 0);
     // With room again, every write is stored.

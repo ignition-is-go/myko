@@ -83,6 +83,16 @@
 //! is unhealthy too while writes are stored and one still waited that long,
 //! because then they arrive faster than they are stored.
 //!
+//! # One order
+//!
+//! The journal always holds a beginning of the order in which all writes were
+//! made in memory. An answer waits until everything written before its end is
+//! stored, so it waits for all that its command saw. A flush ends where no
+//! command is open, when there is such a place within [`GAP_ENV`], and else
+//! goes through the commands that run. An entry then names those, and another
+//! one says when they ended. After a crash, a command without an end is listed
+//! as interrupted. The README says what a person and an operator do then.
+//!
 //! # Undo, history and replay
 //!
 //! The entry of a write says which transaction it belongs to, and which
@@ -107,7 +117,11 @@
 //!
 //! # Closing
 //!
-//! [`NodeStore::close`] goes on for as long as writes reach the disk. When
+//! [`NodeStore::close`] lets the commands that run write until their end. One
+//! that has not ended after [`FLUSH_TIMEOUT_ENV`] is stored as far as it came,
+//! and the next start lists it as interrupted.
+//!
+//! A close goes on for as long as writes reach the disk. When
 //! none did for [`FLUSH_TIMEOUT_ENV`], it gives up and returns how many are
 //! lost. One commit that takes longer than that looks the same as a disk that
 //! hangs, because a commit says nothing until it returns. So the limit must be
@@ -154,8 +168,8 @@ pub use folder::{DataFolder, StartError};
 pub use grouped::{Grouped, Reopen};
 pub use levels::{Readers, Upgrade};
 pub use store::{
-    CLOSED, FLUSH_TIMEOUT_ENV, MAX_PENDING_ENV, NodeStore, RETRY_DELAY_ENV, STALL_TIMEOUT_ENV,
-    Status, StoreOptions,
+    CLOSED, FLUSH_TIMEOUT_ENV, GAP_ENV, MAX_PENDING_ENV, NodeStore, RETRY_DELAY_ENV,
+    STALL_TIMEOUT_ENV, Status, StoreOptions,
 };
 
 /// An empty folder for one test, under `MYKO_NODE_STORE_TEST_DIR` when that

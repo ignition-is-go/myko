@@ -2672,7 +2672,7 @@ impl GraphIndex {
         new: Option<&dyn AnyItem>,
         mode: EdgeApplyMode,
     ) -> Result<()> {
-        self.preflight_ignoring(old, new, mode, &HashSet::new())
+        self.preflight_ignoring(old, new, mode, &HashSet::new(), &HashSet::new())
     }
 
     fn preflight_ignoring(
@@ -2681,7 +2681,9 @@ impl GraphIndex {
         new: Option<&dyn AnyItem>,
         mode: EdgeApplyMode,
         ignored_pair_ids: &HashSet<Arc<str>>,
+        made_with_it: &HashSet<EntityRef>,
     ) -> Result<()> {
+        let exists = |entity: &EntityRef| made_with_it.contains(entity) || self.exists(entity);
         let item = new
             .or(old)
             .context("graph mutation has no canonical item")?;
@@ -2705,7 +2707,7 @@ impl GraphIndex {
                         endpoint.entity.entity_type
                     );
                 }
-                if !self.exists(&endpoint.entity) {
+                if !exists(&endpoint.entity) {
                     bail!(
                         "{} endpoint {:?} does not exist: {}:{}",
                         registration.edge_type,
@@ -2719,7 +2721,6 @@ impl GraphIndex {
                 bail!("{} rejects self-loops", registration.edge_type);
             }
             if let Some(validate) = registration.validate {
-                let exists = |entity: &EntityRef| self.exists(entity);
                 let context = EdgeValidationContext::new(&exists);
                 validate(&context, candidate)?;
             }
@@ -2769,7 +2770,8 @@ impl GraphIndex {
 
     /// Validate an atomic replacement against the final pair occupancy rather
     /// than rejecting desired edges whose conflicting predecessor is deleted
-    /// by the same batch.
+    /// by the same batch. An endpoint that the batch makes is there for its
+    /// edges, as when an undo brings a row back together with them.
     pub fn preflight_replace_batch(
         &self,
         upserts: &[Arc<dyn AnyItem>],
@@ -2788,9 +2790,17 @@ impl GraphIndex {
         );
         self.preflight_batch(upserts, mode)?;
         let empty = HashSet::new();
+        let has_edges = upserts
+            .iter()
+            .any(|item| self.registration(item.entity_type()).is_some());
+        let made: HashSet<_> = upserts
+            .iter()
+            .filter(|_| has_edges)
+            .map(|item| EntityRef::new(item.entity_type(), item.id()))
+            .collect();
         for item in upserts {
             let ignored = ignored_by_type.get(item.entity_type()).unwrap_or(&empty);
-            self.preflight_ignoring(None, Some(item.as_ref()), mode, ignored)?;
+            self.preflight_ignoring(None, Some(item.as_ref()), mode, ignored, &made)?;
         }
         Ok(())
     }

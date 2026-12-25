@@ -755,10 +755,17 @@ impl Gate {
         }
     }
 
-    /// Tells everybody who waits why nobody knows what is stored.
-    fn answer_all(&self, why: &str) {
-        let waits = std::mem::take(&mut self.lock().waits);
-        for waiting in waits.into_values() {
+    /// Tells everybody who waits why nobody knows what is stored, or only who
+    /// did so already at `before`.
+    fn answer_all(&self, before: Option<Instant>, why: &str) {
+        let mut state = self.lock();
+        let (told, wait) = std::mem::take(&mut state.waits)
+            .into_iter()
+            .partition(|(_, waiting)| before.is_none_or(|before| waiting.since <= before));
+        state.waits = wait;
+        drop(state);
+        let told: HashMap<_, _> = told;
+        for waiting in told.into_values() {
             waiting.tell(Err(NotStored::Unknown(why.to_owned())));
         }
     }
@@ -792,7 +799,7 @@ impl Gate {
     fn end(&self) {
         self.lock().ended = true;
         self.alarm.notify_all();
-        self.answer_all(&self.why_stopped());
+        self.answer_all(None, &self.why_stopped());
     }
 
     /// Takes nothing more in, for good, because a write that others can have
@@ -1981,13 +1988,18 @@ impl Persister for NodePersister {
     }
 
     fn end_interrupted(&self) -> Result<(), String> {
-        for command in self.history.interrupted()?.iter() {
+        let interrupted = self.history.interrupted()?;
+        for command in interrupted.iter() {
             if let Some(user) = &command.user_id {
                 let user = UserId::from(&**user);
                 self.complete_transaction(&command.transaction_id, &user)?;
             }
         }
-        Ok(())
+        if interrupted.iter().all(|command| command.seen) {
+            return Ok(());
+        }
+        // The list has what the start added from here on.
+        self.flush()
     }
 
     /// Queues the batch as one commit, and returns before it is on the disk.
@@ -2011,14 +2023,14 @@ impl Persister for NodePersister {
 
     fn flush(&self) -> Result<(), String> {
         let own = Operation::current().map(|operation| operation.id());
-        let mut state = self.gate.enter(own)?;
-        state.may_queue()?;
-        state.urgent = true;
-        drop(state);
+        self.gate.enter(own)?.may_queue()?;
         let (told, tell) = flume::bounded(1);
         let then: WhenStored = Box::new(move |stored| drop(told.send(stored)));
         self.operations
             .ended_without_a_write(OperationId::fresh(), then);
+        // After it waits, so the try that this wakes is one that answers it.
+        self.gate.lock().urgent = true;
+        self.gate.work.notify_one();
         match tell.recv() {
             Ok(Ok(())) => Ok(()),
             Ok(Err(NotStored::Before(why))) => Err(why),
@@ -2745,13 +2757,22 @@ impl<J: Journal + Send + 'static> Worker<J> {
         Ok(())
     }
 
-    /// Reads from the disk, so a journal that fails is opened again also when
-    /// nobody writes.
-    fn check(&self) -> Result<(), Fault> {
-        if let Some(head) = self.stored.head {
-            self.node.journal().entry(&head.entry)?;
+    /// Reads from the disk, and opens a journal that fails again, also when
+    /// nobody writes. Whoever writes next then hears what is wrong with the
+    /// disk, and not that an earlier call failed.
+    fn check(&mut self) -> Result<(), Fault> {
+        if let Some(head) = self.stored.head
+            && self.node.journal().entry(&head.entry).is_err()
+        {
+            self.open_again()?;
         }
         Ok(())
+    }
+
+    fn open_again(&mut self) -> Result<(), JournalError> {
+        let last = self.stored.head.map(|head| head.entry);
+        self.node.journal().reopen(last.as_ref())?;
+        self.reopen()
     }
 
     /// Whether what waits is enough for a commit of its own.
@@ -2856,6 +2877,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// committed once more, which changes nothing, since each is stored under
     /// its id. None is signed again, so no number gets a second entry.
     fn settle(&mut self) -> Answer {
+        let began = Instant::now();
         let why = match self.try_settle() {
             Ok(()) => {
                 if self.retry_at.take().is_some() {
@@ -2879,16 +2901,14 @@ impl<J: Journal + Send + 'static> Worker<J> {
             }
         };
         self.ended_with.clear();
-        self.gate.answer_all(&why);
+        // Who came after the try began waits for the next one.
+        self.gate.answer_all(Some(began), &why);
         Err(why)
     }
 
     fn try_settle(&mut self) -> Result<(), Fault> {
         if self.retry_at.is_some() {
-            self.node
-                .journal()
-                .reopen(self.stored.head.map(|head| head.entry).as_ref())?;
-            self.reopen()?;
+            self.open_again()?;
         }
         while self.target > 0 {
             let cut = self.build()?;
@@ -3297,8 +3317,8 @@ mod tests {
     use myko_journal_redb::{Options, RedbJournal};
 
     use super::{
-        Batch, EventRecord, Lost, NodeStore, NotStored, Operation, Persister as _, Readers, Request,
-        Step, StoreOptions, Write,
+        Batch, EventRecord, Lost, NodeStore, NotStored, Operation, Persister as _, Readers,
+        Request, Step, StoreOptions, Write,
     };
     use crate::{folder::DataFolder, grouped::Grouped};
 
@@ -3366,10 +3386,12 @@ mod tests {
         let status = store.status();
         assert_eq!(status.entries, before);
         assert!(status.failure.unwrap().contains("no text id"));
-        assert!(store.persister.health().trouble().is_some() || {
-            let health = store.persister.health();
-            health.consecutive_errors.load(Ordering::Relaxed) > 0
-        });
+        assert!(
+            store.persister.health().trouble().is_some() || {
+                let health = store.persister.health();
+                health.consecutive_errors.load(Ordering::Relaxed) > 0
+            }
+        );
         let why = store.close().unwrap_err();
         assert!(why.contains("no text id"), "{why}");
         drop(store);

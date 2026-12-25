@@ -453,7 +453,12 @@ impl Scene {
         drop(ctx);
         let ended = Instant::now();
         let stored = unstored.wait();
-        assert!(ended.elapsed() < FLUSH * 2, "{}: {:?}", by.tx, ended.elapsed());
+        assert!(
+            ended.elapsed() < FLUSH * 2,
+            "{}: {:?}",
+            by.tx,
+            ended.elapsed()
+        );
         stored?;
         self.answered(&by.tx);
         Ok(())
@@ -517,7 +522,9 @@ impl Scene {
                         // The disk can be late.
                         let answer = scene.command(number);
                         assert!(scene.control.is_some() || answer.is_ok(), "{answer:?}");
-                        scene.failed.fetch_add(u64::from(answer.is_err()), Ordering::SeqCst);
+                        scene
+                            .failed
+                            .fetch_add(u64::from(answer.is_err()), Ordering::SeqCst);
                     }
                     for _ in 0..scene.draws.below(3) {
                         scene.live();
@@ -723,7 +730,10 @@ fn check_order(all: &[(&[Event], HashMap<u64, usize>)], what: &str) {
             }
         }
     }
-    let mut made: Vec<_> = writes.iter().map(|(_, over, commit, n)| (*over, *commit, *n)).collect();
+    let mut made: Vec<_> = writes
+        .iter()
+        .map(|(_, over, commit, n)| (*over, *commit, *n))
+        .collect();
     made.sort_unstable();
     let mut made = made.into_iter().peekable();
     writes.sort_unstable();
@@ -804,7 +814,9 @@ fn check_all(events: &[Event], disk: &[Found], parts: &Parts, what: &str) {
         }
     }
     for tx in parts.listed.keys() {
-        assert!(undone.contains_key(tx.as_str()), "{what}: {tx} wrote nothing");
+        // An undo has a receipt, also when the rows are as they were.
+        let wrote = undone.contains_key(tx.as_str()) || undoes(events, tx);
+        assert!(wrote, "{what}: {tx} wrote nothing");
     }
 }
 
@@ -919,29 +931,17 @@ fn trouble(control: &Control, draws: &Draws, ended: &flume::Receiver<()>) {
     });
 }
 
-/// Starts a server on the first `commits` of `records`, and compares what it
-/// lists as interrupted with what the disk says.
+/// Starts a server on the disk as one of its commits left it, and compares what
+/// it lists as interrupted with what the disk says.
 fn start_on_a_part(
-    records: &myko_journal::MemoryJournal,
+    whole: &Control,
     (commits, end): (usize, usize),
     (disk, parts): (&[Found], &Parts),
     tried: &Tried,
     path: &Path,
 ) {
     let what = path.file_name().unwrap().to_string_lossy();
-    let mut cut = myko_journal::MemoryJournal::default();
-    let chain = records.chains().unwrap()[0];
-    let mut at = Some(Sequence::FIRST);
-    while let Some(number) = at.filter(|at| usize::try_from(at.get()).unwrap() <= end) {
-        cut.commit(records.at(&chain, number).unwrap()).unwrap();
-        at = number.next();
-    }
-    // The key of the node is the one of the folder, so the folder stays.
-    let control = Arc::new(Control::default());
-    control.put_journal(cut);
-    let folder = common::folder(&format!("any-cut-{what}"));
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::copy(path.join("node.key"), folder.join("node.key")).unwrap();
+    let (control, folder) = held::cut(whole, path, end, &format!("any-cut-{what}"));
     let store = held::open_again(&control, &folder, StoreOptions::default());
     let server = serve(Arc::clone(&store));
     let mut listed: Vec<_> = server
@@ -975,7 +975,9 @@ fn start_on_a_part(
         .collect();
     expected.sort();
     assert_eq!(listed, expected, "{what}: after {commits} commits");
-    let trouble = myko_server::DurableStore::persister(&*store).health().trouble();
+    let trouble = myko_server::DurableStore::persister(&*store)
+        .health()
+        .trouble();
     assert_eq!(trouble.is_some(), !listed.is_empty(), "{what}: {trouble:?}");
     tried.starts.fetch_add(1, Ordering::SeqCst);
     let count = u64::try_from(listed.len()).unwrap();
@@ -1048,7 +1050,7 @@ fn run(first: u64, tried: &Tried) {
         let commit = 1 + draws.below(u64::try_from(ends.len()).unwrap());
         let commit = usize::try_from(commit).unwrap();
         let cut = (commit, ends[commit - 1]);
-        start_on_a_part(&records, cut, (&disk, &parts), tried, &path);
+        start_on_a_part(&control, cut, (&disk, &parts), tried, &path);
     }
     let mut of: HashMap<String, (Vec<Found>, Parts)> = HashMap::new();
     let name = |id: &str| id.split('.').next().unwrap().to_owned();
@@ -1182,7 +1184,10 @@ fn check_kill(events: &[Event], disk: &[Found], parts: &Parts, round: u64) {
         all.entry(name).or_default().0.push(event.clone());
     }
     for found in disk {
-        all.entry(of(&found.row.1)).or_default().1.push(found.clone());
+        all.entry(of(&found.row.1))
+            .or_default()
+            .1
+            .push(found.clone());
     }
     for (tx, listed) in &parts.listed {
         let parts = &mut all.entry(of(tx)).or_default().2;
@@ -1260,7 +1265,10 @@ fn start_after_a_kill(
     for (_, part) in rows("Part").into_iter().flatten() {
         let part = part.as_any().downcast_ref::<Part>().unwrap();
         let whole = ("Whole".to_owned(), part.whole_id.0.to_string());
-        assert!(shown(&whole).is_some(), "kill {round}: {part:?} has no whole");
+        assert!(
+            shown(&whole).is_some(),
+            "kill {round}: {part:?} has no whole"
+        );
     }
     store.flush().unwrap();
     let health = myko_server::DurableStore::persister(&*store).health();
@@ -1337,7 +1345,9 @@ fn a_kill_at_any_time_leaves_what_the_model_allows() {
         interrupted += start_after_a_kill(&folder, &events, &disk, &parts, round);
     }
     std::fs::remove_dir_all(&folder).unwrap();
-    println!("{kills} kills, {answers} answers, {writes} writes on the disk, {interrupted} interrupted");
+    println!(
+        "{kills} kills, {answers} answers, {writes} writes on the disk, {interrupted} interrupted"
+    );
     assert!(kills < 20 || answers > 0 && writes > 0);
     assert!(kills < 100 || interrupted > 0);
 }

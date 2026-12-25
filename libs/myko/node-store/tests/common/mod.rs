@@ -868,6 +868,31 @@ pub mod held {
         Arc::new(store)
     }
 
+    /// The first `end` records of `control`, as a kill at that commit leaves
+    /// them, with the folder that belongs to them.
+    pub fn cut(
+        control: &Control,
+        path: &std::path::Path,
+        end: usize,
+        name: &str,
+    ) -> (Arc<Control>, PathBuf) {
+        let records = control.records();
+        let chain = records.chains().unwrap()[0];
+        let mut kept = MemoryJournal::default();
+        let mut at = Some(Sequence::FIRST);
+        while let Some(number) = at.filter(|at| usize::try_from(at.get()).unwrap() <= end) {
+            kept.commit(records.at(&chain, number).unwrap()).unwrap();
+            at = number.next();
+        }
+        let cut = Arc::new(Control::default());
+        cut.put_journal(kept);
+        // The key of the node is in its folder.
+        let folder = super::folder(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::copy(path.join("node.key"), folder.join("node.key")).unwrap();
+        (cut, folder)
+    }
+
     pub fn note(id: &str) -> MEvent {
         titled(id, id)
     }
