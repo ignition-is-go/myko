@@ -494,18 +494,19 @@ class Sequence:
                 if "torn-statement" in D and me[READ] is None:
                     go(f"{nm[i]} reads its receipts for a statement", 0, i, put(me, READ=("r", self.own(me))))
                 go(f"{nm[i]} states for place {len(line) + 1} that its receipts go to {shown}", 0, i,
-                   put(me, STMT=me[STMT] | {(line, shown)}, READ=None))
+                   put(me, STMT=me[STMT] | {(line, shown)}, READ=me[READ] if me[READ] and me[READ][0] != "r" else None))
 
             # Sentence 6: promise a round of the list in force.
             if "torn-promise" in D and me[READ] is None and me[W] is None:
                 go(f"{nm[i]} reads its kept vote for a promise", 0, i, put(me, READ=("p", me[W])))
             for n in self.rounds(phase):
                 if n > me[P]:
-                    w = me[READ][1] if me[READ] and me[READ][0] == "p" else me[W]
+                    torn = me[READ] and me[READ][0] == "p"
+                    w = me[READ][1] if torn else me[W]
                     held = at if "hides-finished" in D else line
                     go(f"{nm[i]} promises round {n} under list {show(at)}, showing {w and (w[1], show(w[2:]))} and "
                        f"finished {show(held)}", 0, i,
-                       put(me, P=n, PROM=me[PROM] | {(at, n, held, w)}, READ=None))
+                       put(me, P=n, PROM=me[PROM] | {(at, n, held, w)}, READ=None if torn else me[READ]))
 
             # Sentence 8: sign a proposal. It brings the finished decisions that the voter lacks.
             if me[READ] and me[READ][0] == "v":
@@ -816,9 +817,10 @@ scenario("1 voter, 3 places, rounds 1-2", "fixed", V=3, K=2, nodes="A", base="A"
 scenario("ABC to BCD, 2 places, rounds 1-2", "change", ("promises-outlive-list",), V=2, K=2,
          extra=("both",), **SHIFT)
 scenario("ABC to BCD, 3 places, round 1", "change", V=3, K=1, **SHIFT)
-scenario("AB to BC, 3 places, rounds 1-2", "change", ("promises-outlive-list",), V=3, K=2, **SMALL)
+scenario("AB to BC, 3 places, rounds 1-2", "change", V=3, K=2, **SMALL)
 scenario("ABC to C, 3 places, round 1", "change", V=3, K=1, nodes="ABC", base="ABC", then={"ABC": ("C",)})
-scenario("ABC to C, 2 places, rounds 1-2", "change", ("old-list-goes-on",), V=2, K=2, nodes="ABC", base="ABC", then={"ABC": ("C",)})
+scenario("ABC to C, 2 places, rounds 1-2", "change", ("old-list-goes-on",), V=2, K=2, nodes="ABC", base="ABC",
+         then={"ABC": ("C",)})
 scenario("ABC to D, 2 places, rounds 1-2", "change", V=2, K=2, nodes="ABCD", base="ABC", then={"ABC": ("D",)})
 scenario("A to ABC, 2 places, rounds 1-2", "change", ("sole-voter-skips",), V=2, K=2, nodes="ABC", base="A",
          then={"A": ("ABC",)})
@@ -928,10 +930,21 @@ for marked in (False, True):
              marked=marked, V=2, K=2)
 
 
+# The two checks of rounds.py that do not change: the step of a round number (4), and what a receiver checks (9, 10).
+scenario("3 voters, numbers to 9, 6 requests", "climb", ("any-number",), call=lambda m: rounds.climb(not m))
+scenario("finished decisions, every signer subset", "record", (
+    "mix-rounds", "mix-hashes", "other-list", "count-non-voter", "half-counts", "no-new-accept", "added-missing",
+    "new-minority", "accept-other-list"), call=lambda m: rounds.record_check(m or "intended"))
+
+
 def one(job):
     """Runs one job in a process of its own, so that its memory goes back."""
     group, name, mut = job
     cls, kw, _ = SCENARIOS[group, name]
+    if "call" in kw:
+        t = time.time()
+        n, msg, trace = kw["call"](mut)
+        return job, n, msg, trace, time.time() - t, 0, set()
     kw = dict(kw)
     search = bfs_live if kw.pop("live", False) else bfs_safe
     kw.pop("want", None)

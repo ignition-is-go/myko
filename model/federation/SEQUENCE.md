@@ -1,0 +1,189 @@
+# One sequence of decisions for each owner
+
+This is an alternative to [ROUNDS.md](ROUNDS.md), written to be compared with it. There each strict record has votes of
+its own. Here an owner has one sequence of decisions for all its strict records. Nothing in the product uses it. The
+checker is [sequence.py](sequence.py), and [rate.py](rate.py) computes the rates.
+
+`python3 model/federation/sequence.py [-v] [--filter=TEXT] [--jobs=N] [group ...]`
+
+## The rules
+
+1. **Sequence.** An owner's strict changes are one sequence of decisions with places 1, 2, 3 and so on. A decision holds
+   the hash of the one below it and one or more changes, at most one for each record. The founding is place 0. A node
+   keeps a finished decision only with every one below it.
+2. **List.** The newest change of the node list below a place says who votes on that place. The hash of the decision
+   that made the change is the name of the list.
+3. **Vote.** A vote is a voter's signature over the owner, the list, the place, the round and the hash of the decision.
+4. **Round.** A round belongs to one list. It is a number and the id of the one proposer that may use it, ordered by
+   number and then id. Numbers start at 1 under each list, and a voter promises a number at most one above its own.
+5. **Disk.** A voter keeps the finished decisions, its own round, which is the highest it promised or signed in under the
+   current list, and its last vote for a place that it does not hold finished. It reads, checks and writes in one
+   transaction, and sends only what is on disk.
+6. **Promise.** A promise is a voter's signed answer that it will sign nothing under this list in a lower round. It
+   shows the voter's newest finished decision and that vote. A vote is shown with the whole decision and all that makes
+   it valid.
+7. **Proposal.** A proposer first takes over every finished decision that it was shown. With promises for its round from
+   a majority of the current voters, itself included, it proposes the next place. The decision is the one of the highest
+   vote shown for that place, and is free only when none is shown. The promises serve for later places until the list
+   changes. A sole voter is no exception.
+8. **Signing.** A proposal travels with its promises and the finished decisions that the voter lacks. A voter signs it
+   when the promises bear out 7, it holds everything below and not that place, the round is not below its own, it signed
+   no other decision for that place in that round, and each change is valid judged only by the proposal and the
+   decisions below. The proposer is bound by this and signs first.
+9. **Finished.** A decision is finished when a majority of the voters of its list signed it for that place in one round.
+10. **Change of the list.** It is valid only with an acceptance from every added voter and from a majority of the new
+    voters, each naming the old and the new list, and with statements of receipts (11) from a majority of the current
+    voters. It names the receipts that these statements show.
+11. **Statement of receipts.** It names one place, and the last entry that the voter receipted on each branch, of one
+    key for a removal and of every key for a change of the list. From then on the voter signs no receipts for those
+    keys until it holds that place finished.
+12. **Receipts.** A receipt names the current list and counts only when its signer votes on that list. A branch of a
+    fork stands when a majority of one list's voters signed receipts for it. A voter signs for one branch only, and is
+    bound by the receipts that changes of the list name as by its own.
+13. **Removal of a key.** It names the last accepted entry of each branch, the cut. It is valid only with statements of
+    receipts from a majority of the current voters, and when the cut covers every receipt that they show or that a
+    change of the list below names. No receipts for the key follow it.
+14. **Level.** A raise of a package's level is valid only with statements from a majority of the current voters that
+    their builds read the major. A statement names the decision that set the level before and counts for the next change
+    of that level only.
+15. **Recovery.** When a majority is lost, a listed recovery key signs one decision without votes. Each old voter in
+    reach first promises to sign nothing more under the old list. The decision follows the newest finished one that
+    they hold, keeps the changes of the highest vote that they show for its place, and names new voters. At the first
+    place where two lines differ, a recovery stands over votes and a higher key over a lower one. What a node held on
+    the other line is void and shown to the owner.
+16. **Restored voter.** Each signature of a voter names a start id and a count, and a tool that restores a backup marks
+    the journal. A voter with a marked journal, or one that is shown a signature of its own that its journal lacks,
+    signs nothing but an acceptance under its new start id. It returns as an added voter by a decision made without it.
+
+### What it means in each case
+
+| case | what happens |
+| --- | --- |
+| One voter to two, to three and back | Each is one decision of the list before it. The next place belongs to the new list |
+| A lost voter | The others are a majority and go on. They remove it by a decision |
+| A removed voter returns after a year | Its promises and votes name an old list and count for nothing. It takes the decisions that it lacks. To vote it must be added |
+| Two changes at once | One wins the place. The other is proposed again for the next place, to the new voters, and judged again |
+| A removed node's entries | The change of the list and the removal with its cut may be one decision |
+| An older backup | Rule 16. A list of one or two voters needs a recovery key, as today |
+| The majority is lost | Rule 15 |
+
+### Against ROUNDS.md
+
+| sentence there | here |
+| --- | --- |
+| 1 to 8 | Stay in substance, for one line and not for each record. The list in force follows from the place |
+| 9 acceptance | Stays (10) |
+| 10 what a list vote carries, tables, the freeze | Goes. What is left is the statement of receipts (11) |
+| 11 the move, and the order of votes over lists | Goes. A node acts under a new list when it holds the decision |
+| 12 receipts | Stays, without the receipts that a voter took over (12) |
+| 13, 14 removal | One rule (13). A voter pauses its receipts for one place, not for good |
+| 15 old votes and newer receipts | Goes. No vote outlives its list |
+| 16 readiness | Stays (14), without the case of a raise carried to a new list |
+| Recovery, restored voter (outside the sentences) | 15 and 16 |
+
+## Why it holds
+
+**One decision for a place.** Take the first place n with two finished decisions. Everything below is one line, so by 2
+one list decides n, and by 9 only its voters count. Let v be finished in round r by a majority M. Take the lowest later
+round r' in which something else is proposed for n. Its promises come from a majority, so one promiser q is in M. After
+its promise for r' voter q signs nothing in round r (6, 8), so it signed v before. By 8 it held place n - 1 then. So it
+shows n finished, and then nobody proposes n on these promises (7), or it shows a vote for n in round r or later. The
+highest vote shown is then from a round between r and r', which is v because r' is the lowest exception, or because a
+round has one proposer that signs once (4, 8). So the proposal is v.
+
+**A change of the list carries no votes.** A vote for place n + 1 holds the hash of decision n. Nobody signs it before n
+is finished (8). So when the list changes at n there are no votes above n, and the votes for n are settled. Whoever
+votes above n holds n and knows the new list. A list is named by a decision and not by a number, so a list with the same
+voters again is another list, and old promises do not count for it.
+
+**Receipts.** Let a majority of list L have signed receipts for an entry e. A decision under L with statements of a
+majority shares a voter with them. That voter signed for e before its statement, and shows it, or it signs again only
+when it holds the decision (11). Then the key is removed or the list is another one, and it signs nothing more for e
+under L. So the cut covers e (13), or the change of the list names e, and every later voter and every later cut is bound
+by that (12, 13).
+
+**It never sticks.** Suppose a majority of the voters after the newest decision that a node in reach holds is in reach
+too. If somebody signed a change of the list for the next place, suppose the same of that list. The holder hands on its
+decisions (1). A proposer in reach climbs to a round above all of theirs. No voter refuses a higher round. The vote that
+binds the proposer comes with all that makes it valid, and each voter judges that alike (6, 8). They sign, the place is
+finished, and the same holds for the next one. Rivals can delay each other, so a refused proposer waits a random time.
+
+**Recovery.** The order in 15 compares two lines at one place, so all nodes with the same decisions choose the same line
+(argued). It cannot save what only lost voters knew.
+
+## The price
+
+Computed from measured parts, for one-way delays. A commit takes 0.7 ms, a signature 0.03 ms and a check 0.06 ms. One
+voter holds the round and proposes all that waits.
+
+| voters | one way | decisions a second | changes a second at 10 in each, at 100 | median, 95 % to finish at 100 changes a second |
+| --- | --- | --- | --- | --- |
+| 1 | none | 1,370 | 13,700, 137,000 | 1 ms, 1 ms |
+| 3 | 1 ms | 262 | 2,600, 26,000 | 6 ms, 9 ms |
+| 5 | 1 ms | 250 | 2,500, 25,000 | 6 ms, 9 ms |
+| 3 or 5 | 50 ms | 9.8 | 98, 980 | 0.25 s, 0.30 s |
+
+The large numbers leave out the size of the changes and the checks of what they carry, so they are upper bounds.
+
+- **The delay to the nearest majority sets the rate**, and changes in one decision make up for it. Two trips more are
+  needed when another voter takes the round. If each voter proposed its own changes they would take the round from each
+  other all the time (inferred). So a voter hands its changes to the one that holds the round.
+- **The code that landed is not faster.** A node does one commit at a time for all records (read), so records decided
+  side by side share the same disk. It can have several records on the way at once, which this cannot.
+- **What belongs in it:** the list, roles, grants, removals, levels, unique names, the start of a lease, a claim with its
+  generation, the accepted result.
+- **What does not:** renewals, heartbeats, progress, offers. 500 leases renewed every 5 seconds are 100 changes a
+  second. That fits, but each is kept for good, about 4 GB a day at 500 bytes (inferred). A renewal is a message to the
+  voters, kept in memory. A takeover is a decision, valid with statements from a majority that they heard no renewal for
+  the agreed time. That is the pattern of 11 and 14. It was not modeled.
+
+### A node that may read one root
+
+The hash of a decision is over a tree with one leaf for each change. A leaf is the hash of a random number, the root, the
+record, the place of the record's version below, and the change.
+
+- **What it needs:** the changes of its root, each with its path in the tree, the votes and the hash below, and every
+  change of the list from the founding with the same proof. The place of the version below shows a gap in a record.
+- **What it learns of other roots:** how many decisions there were, about how many changes one has, and when. Not which
+  root, record or change, because of the random number.
+- **Size** (computed from the byte form in the code): 826 bytes for three voters and one change, 1,050 with 100 changes
+  in the decision. A proof is 636 bytes today. With five voters each is 260 more.
+
+### A decision that nobody finishes
+
+It blocks every strict change of that owner, and nothing else. Any voter with a majority in reach finishes it in two
+round trips, by taking the next round and proposing what it is shown. Only a lost majority blocks for long, and that
+blocks each record under the present rules too, because the voters are the same. What is new is that one bad decision
+stops everything. If voters cannot take a decision, because of its size or a fault in a build, no other record goes on.
+So a voter checks form and size before it signs, and never needs to understand the type.
+
+## What changes in the code
+
+Line counts are read. The shares are estimates.
+
+| part | lines now | what happens |
+| --- | --- | --- |
+| `node/src/strict.rs` | 770 | Promise, check, choose and count stay. About 250 change |
+| `entry/src/rounds.rs` | 738 | One memory and one round for each owner. A proposal holds a decision with several changes. About 350 change |
+| `entry/src/strict.rs` | 714 | `Cast`, `Outgoing`, `Incoming` and `ListChange` go, about 280. About 100 change |
+| `node/src/node/deciding.rs` | 1,102 | One attempt in place of a map. About 500 change |
+| New | | Decisions by place in the journal, catching up, handing changes to the proposer, the tree. About 800 |
+| Tests | about 6,300 in `proof-slice`, 1,133 of the rules | About half is rewritten |
+
+Unit 6 under the present rules would add the tables, the carrying, the move, frozen voters and votes judged under an
+older list. None of that is needed here.
+
+| signed text | change |
+| --- | --- |
+| `myko/vote/3` | New version: owner, list by hash, place, round, hash of the decision |
+| `myko/promise/2` | New version: owner, list, round, the newest finished place and hash, the vote |
+| `myko/signed-reads/3` | New version: names the decision that set the level before |
+| `myko/motion/1` | Becomes the leaf. The decision, its tree and the acceptance are new |
+| `myko/list-change/old/1`, `new/1` | Go |
+| Statement of receipts, recovery | New |
+| Receipt | Names the list by hash and not by number |
+
+**A sole voter**, which is every store today, still decides with one signature, one commit and no message. A strict entry
+grows by about 190 bytes (computed). Several strict changes can share one commit and one signature, which they cannot today.
+
+RESULTS
