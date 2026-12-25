@@ -15,6 +15,7 @@ use iroh::{
 };
 use myko_entry::Signer;
 use myko_journal::{Journal, JournalError};
+use myko_node::Hands;
 use myko_peer::{Channel, Class, Closing, Each, Event, Hub, LinkId, Origin, Out, Turns};
 use tokio::sync::{mpsc, oneshot};
 
@@ -34,6 +35,8 @@ struct Line {
     /// had one last.
     was_first: bool,
     last: Option<Channel>,
+    /// Whether the last turn went to what the peer is given without asking.
+    was_run: bool,
 }
 
 /// Who waits to read the frame after a proof that was taken.
@@ -119,6 +122,31 @@ impl Comers {
     }
 }
 
+/// So many threads, which last as long as one piece of work.
+struct Crew(usize);
+
+impl Hands for Crew {
+    fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
+        let next = AtomicUsize::new(0);
+        let run = || {
+            loop {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                if at >= count {
+                    break;
+                }
+                work(at);
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..self.0.min(count) {
+                // NOTE(ts): without another thread this one does more of it.
+                std::thread::Builder::new().spawn_scoped(scope, run).ok();
+            }
+            run();
+        });
+    }
+}
+
 /// Says that the thread is done, however it ends.
 struct End<J: Journal, S: Signer>(Arc<Shared<J, S>>);
 
@@ -142,7 +170,10 @@ pub async fn start<J: Journal + 'static, S: Signer + 'static>(
             Err(error) => {
                 sender.send(Err(Error::Stopped(error))).ok();
             }
-            Ok(hub) => {
+            Ok(mut hub) => {
+                if shared.options.check_threads > 1 {
+                    hub.lend(Box::new(Crew(shared.options.check_threads)));
+                }
                 sender.send(Ok(())).ok();
                 let now = Instant::now();
                 let tick = Duration::from_millis(shared.options.tick_ms.max(1));
@@ -291,6 +322,9 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             }
         }
         if new.fresh.is_none() && !new.has_frame() && new.broke.is_none() && !new.closed {
+            if self.hub.goes_on(id) {
+                self.turns.wait(class, id);
+            }
             return;
         }
         let lane = self.lanes.entry(id).or_default();
@@ -328,9 +362,8 @@ impl<J: Journal, S: Signer> Owner<J, S> {
         while let Some((class, id)) = self.turns.take_turn() {
             let started = Instant::now();
             let before = self.hub.writes();
-            if let Some(lane) = self.lanes.remove(&id)
-                && self.serve(id, lane, read)
-            {
+            let lane = self.lanes.remove(&id).unwrap_or_default();
+            if self.serve(id, lane, read) {
                 has_more.push(id);
             }
             if self.hub.writes() != before {
@@ -351,8 +384,9 @@ impl<J: Journal, S: Signer> Owner<J, S> {
     }
 
     /// One turn of a connection: it is let in, and one frame of it is heard,
-    /// whichever channel that is on. It is let go when it is gone and all of
-    /// it was heard. Answers whether it has more to do.
+    /// whichever channel that is on, or it is given one more reply of what it
+    /// need not ask for. It is let go when it is gone and all of it was heard.
+    /// Answers whether it has more to do.
     fn serve(&mut self, id: LinkId, mut lane: Lane, read: &mut Taken) -> bool {
         let now = self.clock.now();
         if let Some(fresh) = lane.fresh.take() {
@@ -371,6 +405,7 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                     ready: Some(fresh.ready),
                     was_first: false,
                     last: None,
+                    was_run: false,
                     longest: fresh.longest,
                 },
             );
@@ -382,7 +417,20 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             return false;
         };
         let has_some = |channel| lane.frames.of(channel).is_some();
-        if let Some(channel) = Channel::next(open.was_first, open.last, has_some) {
+        let next = Channel::next(open.was_first, open.last, has_some);
+        // NOTE(ts): a run and the frames take turns, and what must not wait
+        // goes before both, though not twice in a row.
+        let is_run = self.hub.goes_on(id)
+            && match next {
+                None => true,
+                Some(Channel::First) => open.was_first,
+                Some(_) => !open.was_run,
+            };
+        open.was_run = is_run;
+        if is_run {
+            open.was_first = false;
+            self.hub.go_on_with(id, now);
+        } else if let Some(channel) = next {
             open.was_first = channel == Channel::First;
             if !open.was_first {
                 open.last = Some(channel);
@@ -402,7 +450,7 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             self.hub.closed(id, now);
             self.lines.remove(&id);
         }
-        false
+        self.hub.goes_on(id)
     }
 
     fn hear(&mut self, (id, channel): (LinkId, Channel), arrived: Arrived, read: &mut Taken) {

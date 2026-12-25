@@ -8,7 +8,7 @@ use std::{
 use myko_entry::{
     Ask, Bookmark, ChainHead, ChainId, Counts, Edit, EntityRef, EntryId, Extent, LookBack, Next,
     Part, Placing, PublicKey, Reply, Root, Scope, Seen, Sequence, Signer, Spots, Statement, Stop,
-    Subject, Unverified, encode_labels, newest_digest, note_name,
+    Subject, encode_labels, newest_digest, note_name,
 };
 use myko_journal::{Journal, JournalError, NoteEdit};
 
@@ -294,6 +294,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             strange: BTreeSet::new(),
             tips: BTreeMap::new(),
             parts: Vec::new(),
+            next: None,
             walked: None,
             spent: 0,
             room: 0,
@@ -759,8 +760,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
         walk.tips = tips;
         walk.parts = self.walks.asked_parts(&root);
         walk.bare = self.engine.owner(&root).is_err();
+        Self::last_ask(walk)
+    }
+
+    /// The last ask for the entries past the newest held.
+    fn last_ask(walk: &Walk) -> Ask {
         Ask::Entries {
-            root,
+            root: walk.root,
             bare: walk.bare,
             after: walk.after,
             until: walk.until,
@@ -774,7 +780,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The entries of `chain` that this node says it has.
-    fn to_list(&self, walk: &Walk, chain: &ChainId) -> BTreeSet<EntryId> {
+    pub(super) fn to_list(&self, walk: &Walk, chain: &ChainId) -> BTreeSet<EntryId> {
         let mut ids: BTreeSet<_> = walk
             .known
             .get(chain)
@@ -1031,6 +1037,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         more: bool,
     ) -> Result<Vec<Taken>, JournalError> {
         let brought = self.take_entries(walk, entries)?;
+        walk.next = more
+            .then(|| brought.given.iter().map(|(_, id)| *id).collect::<Vec<_>>())
+            .and_then(|given| self.following(&Self::last_ask(walk), &given));
         self.note_shared(walk, &brought.taken);
         // NOTE(ts): it can hold these and not have listed them, since nothing
         // it holds names their signer. Listed, they are not given again.
@@ -1194,15 +1203,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let root = walk.root;
         let mut brought = Brought::default();
         walk.recounted = false;
-        for bytes in entries {
-            let Ok(unverified) = Unverified::decode(bytes) else {
+        for (bytes, arrived) in entries.iter().zip(self.read_page(&root, entries)) {
+            let Some(arrived) = arrived else {
                 brought.is_bad = true;
                 continue;
             };
-            let header = unverified.header();
+            let header = arrived.header();
             let (entry, chain, number) = (header.id(), header.chain(), header.number());
             brought.given.push((chain, entry));
-            let is_whole = unverified.is_full();
+            let is_whole = arrived.is_full();
             if brought.unfit.contains(&chain) {
                 walk.owe(entry, is_whole);
                 continue;
@@ -1235,7 +1244,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
             let was = self.engine.kept(&entry).map(Kept::is_full);
             let left = walk.room;
-            let Some(verdict) = self.admit(unverified, |node, kept| {
+            let Some(verdict) = self.admit(arrived, |node, kept| {
                 node.makes_room(walk, kept, bytes.len())
             })?
             else {

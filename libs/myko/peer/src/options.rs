@@ -251,6 +251,15 @@ impl Options {
         self.channels.get(of).copied().unwrap_or_else(own)
     }
 
+    /// The same for an answer of so many bytes.
+    pub(crate) fn channel_of_answer(&self, of: &str, bytes: usize) -> Channel {
+        if of == kind::WALK && bytes > self.short_bytes {
+            Channel::Bulk
+        } else {
+            self.channel(of)
+        }
+    }
+
     pub(crate) const fn walk(&self) -> Limits {
         Limits {
             idle: self.walk_idle,

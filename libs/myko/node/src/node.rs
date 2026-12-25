@@ -1,3 +1,4 @@
+mod checks;
 mod deciding;
 mod seen;
 pub mod walk;
@@ -18,7 +19,7 @@ use myko_entry::{
 use myko_journal::{Journal, JournalError, NoteEdit, Record, Shelf};
 
 use crate::{
-    env::Env,
+    env::{Env, Hands},
     level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness},
     marks::Marks,
     standing::{
@@ -32,6 +33,7 @@ use crate::{
     verdict::{Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
+use checks::Arrived;
 pub use deciding::{Outcome, Step, Waiting};
 use walk::{Answer, Gap, Walks};
 
@@ -138,6 +140,8 @@ pub struct Node<J, S> {
     seen: BTreeMap<PublicKey, WallTime>,
     /// Why the journal failed, once it has. The node is stopped then.
     failure: Option<JournalError>,
+    /// Who checks signatures with it.
+    hands: Option<Box<dyn Hands>>,
 }
 
 /// A kept entry whose standing in the node, or whose shelf in the journal,
@@ -252,6 +256,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             forgotten: None,
             seen,
             failure: None,
+            hands: None,
         };
         node.reindex(&records);
         node.read_labels();
@@ -300,6 +305,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     #[must_use]
     pub fn close(self) -> J {
         self.journal
+    }
+
+    /// Has `hands` check the signatures of what a walk brings.
+    pub fn lend(&mut self, hands: Box<dyn Hands>) {
+        self.hands = Some(hands);
     }
 
     #[must_use]
@@ -1356,7 +1366,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.running()?;
         match Unverified::decode(bytes) {
             Ok(unverified) => {
-                let verdict = self.admit(unverified, |_, _| Ok(true))?;
+                let verdict = self.admit(unverified.into(), |_, _| Ok(true))?;
                 // Nothing is turned away here.
                 Ok(verdict.unwrap_or(Verdict::Duplicate))
             }
@@ -1369,11 +1379,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// when it says no, and then nothing is kept.
     fn admit(
         &mut self,
-        unverified: Unverified,
+        arrived: Arrived,
         is_wanted: impl FnOnce(&mut Self, &Kept) -> Result<bool, JournalError>,
     ) -> Result<Option<Verdict>, JournalError> {
         self.expire()?;
-        let header = unverified.header();
+        let header = arrived.header();
         let known = match header.opening() {
             Some(opening) => Some(opening),
             None => self.engine.opening(&header.chain()),
@@ -1392,7 +1402,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         {
             return Ok(Some(Verdict::NotCopied(root)));
         }
-        let verified = match unverified.verify(&opening.0) {
+        let verified = match arrived.verify(&opening.0) {
             Ok(verified) => verified,
             Err(unsound) => return Ok(Some(Verdict::Refused(Refusal::Unsound(unsound)))),
         };

@@ -46,6 +46,10 @@ pub struct Options {
     /// stored together. Without a limit it is all that had arrived when the
     /// round began.
     pub round_ms: u64,
+    /// How many threads check the signatures of what a walk brings, the node's
+    /// own among them. Nothing else of the node is done meanwhile. 0 is as many
+    /// as the machine has.
+    pub check_threads: usize,
     /// How many events are kept for a slow reader. As many are kept besides
     /// of those that tell of guests.
     pub events: usize,
@@ -65,6 +69,7 @@ impl Default for Options {
             tick_ms: 250,
             work_ms: 20,
             round_ms: 5,
+            check_threads: 4,
             events: 1024,
         }
     }
@@ -83,6 +88,10 @@ impl Options {
             if *time == 0 {
                 *time = u64::MAX;
             }
+        }
+        if self.check_threads == 0 {
+            self.check_threads =
+                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         }
         if self.events == 0 {
             self.events = usize::MAX;

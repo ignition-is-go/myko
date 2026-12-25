@@ -3,16 +3,16 @@
 use std::collections::BTreeSet;
 
 use myko_entry::{
-    Ask, Content, Delivery, Holder, NodeId, Opened, Part, PublicKey, Root, Signer, Statement,
+    Content, Delivery, Holder, NodeId, Opened, Part, PublicKey, Root, Signer, Statement,
 };
 use myko_journal::{Journal, JournalError, Record};
-use myko_node::End;
+use myko_node::{End, Walk};
 
 use super::{
     Closing, Event, Hub, LinkId, kind,
     link::{Awaited, Course, Link, Open, Running, Stage},
 };
-use crate::frame::{Front, News, OVERHEAD, Outcome};
+use crate::frame::{Frame, Front, News, OVERHEAD, Outcome};
 
 /// The bytes one piece of news takes at the most.
 const NEWS_BYTES: usize = 160;
@@ -339,17 +339,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     /// Notes what a peer was told by the answer to an ask of a walk.
-    pub(super) fn answered_walk(&mut self, id: LinkId, body: &[u8]) {
+    pub(super) fn answered_walk(&mut self, id: LinkId, root: Root) {
         let is_partial = self
             .opened(id)
             .is_some_and(|open| open.reads.values().any(|parts| !parts.contains(&Part::All)));
-        if !is_partial {
-            return;
+        if is_partial {
+            self.note_sure(id, root);
         }
-        let Ok(root) = Ask::decode(body).map(|ask| *ask.root()) else {
-            return;
-        };
-        self.note_sure(id, root);
     }
 
     fn note_sure(&mut self, id: LinkId, root: Root) {
@@ -476,12 +472,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         };
         let said = match outcome {
-            Outcome::Body(_) => {
+            Outcome::Body(_) | Outcome::Run { .. } => {
                 open.refused = 0;
                 return;
             }
             Outcome::Later(wait) => *wait,
-            Outcome::UnknownKind | Outcome::TooLong(_) => 0,
+            Outcome::UnknownKind | Outcome::TooLong(_) | Outcome::Over => 0,
         };
         open.refused = open.refused.saturating_add(1);
         open.quiet = now.saturating_add(patience.wait(open.refused, said));
@@ -535,9 +531,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             let Some(link) = self.links.get(&id) else {
                 return;
             };
-            if link.room(kind::WALK, most) == 0 || !link.knows(kind::WALK) {
+            if !link.knows(kind::WALK) {
                 return;
             }
+            let is_full = link.room(kind::WALK, most) == 0;
             let Some(root) = self.opened(id).and_then(|open| open.next_course(now)) else {
                 return;
             };
@@ -550,6 +547,15 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                     course.barred = true;
                 }
                 continue;
+            }
+            if is_full {
+                // NOTE(ts): a run keeps its place until it is over, so one that
+                // got something makes way.
+                let ending = self.opened(id).map(|open| open.to_end(now));
+                for ask in ending.unwrap_or_default() {
+                    self.hand(id, &Frame::Enough(ask));
+                }
+                return;
             }
             let (wants, limits) = (self.wants, self.options.walk());
             let Some(open) = self.opened(id) else {
@@ -604,12 +610,17 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return self.is_over(id, peer, root, &running);
         };
         let theirs = self.links.get(&id).map_or(0, Link::whole_bytes);
-        let size = ask.len().saturating_add(kind::WALK.len());
+        let size = ask.len().saturating_add(kind::RUN.len());
         if size.saturating_add(OVERHEAD) > theirs {
             return self.stuck(id, peer, root, ask.len(), theirs);
         }
+        let is_run = self
+            .links
+            .get(&id)
+            .is_some_and(|link| link.knows(kind::RUN));
+        let name = if is_run { kind::RUN } else { kind::WALK };
         if self
-            .put_ask(id, kind::WALK, ask, Awaited::Walk(root))
+            .put_ask_as(id, (kind::WALK, name), ask, Awaited::Walk(root))
             .is_some()
             && let Some(course) = self.course(id, &root)
         {
@@ -678,46 +689,76 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         });
     }
 
-    /// Takes the answer to an ask of a walk.
-    pub(super) fn take_walk(&mut self, id: LinkId, peer: &PublicKey, root: Root, outcome: Outcome) {
+    /// Has a walk ask on when its turn comes.
+    pub(super) fn ask_again(&mut self, id: LinkId, root: &Root) {
+        if let Some(running) = self.course(id, root).and_then(|one| one.running.as_mut()) {
+            running.again = true;
+        }
+    }
+
+    /// Whether a source that answers the ask with the hash `next` by itself
+    /// gives what this walk asks next. If so it was asked by this.
+    fn is_asked(&mut self, walk: &mut Walk, peer: &PublicKey, root: Root, next: [u8; 32]) -> bool {
+        // NOTE(ts): a run is judged at each reply, as an ask would be.
+        if self.or_stop(self.may_ask(&root, peer)) != Some(true) {
+            return false;
+        }
+        let ask = self.or_stop(self.node.ask_on(walk)).flatten();
+        ask.is_some_and(|ask| ask.digest() == next)
+    }
+
+    /// Takes the answer to an ask of a walk. `next` is the hash of what a
+    /// source answers next by itself. Answers whether this node takes that.
+    pub(super) fn take_walk(
+        &mut self,
+        id: LinkId,
+        peer: &PublicKey,
+        root: Root,
+        outcome: Outcome,
+        next: Option<[u8; 32]>,
+    ) -> bool {
         let (now, wants) = (self.now, self.wants);
         let patience = self.options.patience();
         let Some(course) = self.course(id, &root) else {
-            return;
+            return false;
         };
         let Some(mut running) = course.running.take() else {
-            return;
+            return false;
         };
         // NOTE(ts): what is wanted changed since the ask, and the reply
         // speaks of what was wanted then.
         if running.wants != wants {
             course.due = true;
-            return;
+            return false;
         }
         let body = match outcome {
-            Outcome::Body(body) => {
+            Outcome::Body(body) | Outcome::Run { reply: body, .. } => {
                 course.refused = 0;
                 body
             }
             // NOTE(ts): it said that it knows walks, so this is a fault of
             // its own.
-            Outcome::UnknownKind => return course.was_refused(now, 0, patience),
+            Outcome::UnknownKind | Outcome::Over => {
+                course.was_refused(now, 0, patience);
+                return false;
+            }
             Outcome::Later(wait) => {
                 course.was_refused(now, wait, patience);
                 running.again = true;
                 course.running = Some(running);
-                return;
+                return false;
             }
             Outcome::TooLong(bytes) => {
                 let limit = self.longest_whole(id);
                 let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-                return self.stuck(id, peer, root, bytes, limit);
+                self.stuck(id, peer, root, bytes, limit);
+                return false;
             }
         };
         let stored = self.journal.take_stored();
         let taken = self.node.take_reply(&mut running.walk, &body);
         let Some(taken) = self.or_stop(taken) else {
-            return;
+            return false;
         };
         let brought = self.journal.take_stored();
         // NOTE(ts): where the walk goes on is noted too, and that is nothing
@@ -734,9 +775,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         // NOTE(ts): it asks on when its turn comes, so that a long walk does
         // not keep its place in the window until it is over.
-        running.again = true;
+        let goes_on = next.is_some_and(|next| self.is_asked(&mut running.walk, peer, root, next));
+        running.again = !goes_on;
         if let Some(course) = self.course(id, &root) {
             course.running = Some(running);
         }
+        goes_on
     }
 }

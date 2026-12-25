@@ -97,11 +97,19 @@ pub async fn endpoint(number: u8, port: u16) -> Outcome<Endpoint> {
 /// With a port of its own it waits until the endpoint that had it before is
 /// gone. The system frees a port a moment after that one is closed.
 pub async fn endpoint_of(key: SecretKey, port: u16) -> Outcome<Endpoint> {
+    endpoint_for(key, port, &Options::default()).await
+}
+
+pub async fn endpoint_with(number: u8, port: u16, options: &Options) -> Outcome<Endpoint> {
+    endpoint_for(endpoint_key(number), port, options).await
+}
+
+async fn endpoint_for(key: SecretKey, port: u16, options: &Options) -> Outcome<Endpoint> {
     let since = std::time::Instant::now();
     loop {
         let bound = Endpoint::builder(presets::Minimal)
             .secret_key(key.clone())
-            .transport_config(Options::default().transport().build())
+            .transport_config(options.transport().build())
             .relay_mode(RelayMode::Disabled)
             .portmapper_config(PortmapperConfig::Disabled)
             .clear_ip_transports()

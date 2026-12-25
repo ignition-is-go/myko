@@ -18,7 +18,7 @@ mod strict;
 mod tree;
 mod verdict;
 
-pub use env::{Clock, Entropy, Env};
+pub use env::{Clock, Entropy, Env, Hands};
 pub use level::{Build, LevelReading, LevelRefused, Migration, ReadContainer, Readiness, Upgrade};
 pub use node::{
     Disagreement, Draft, Identity, Node, Outcome, Step, Waiting, WriteError,

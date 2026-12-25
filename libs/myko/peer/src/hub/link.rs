@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use myko_entry::{Part, PublicKey, Root};
+use myko_entry::{Ask, Part, PublicKey, Root};
 use myko_node::Walk;
 
 use super::{LinkId, Origin, Out};
@@ -23,6 +23,9 @@ pub(super) enum Stage {
 /// What an ask is about.
 pub(super) enum Awaited {
     Walk(Root),
+    /// A run that this node cannot take more of. What still comes of it is
+    /// passed over.
+    Nothing,
     /// The roots it told of.
     News(Vec<Root>),
     Program,
@@ -36,6 +39,17 @@ pub(super) struct Pending {
     pub at: u64,
     /// When all of it had gone to the driver.
     pub left: Option<Left>,
+    /// Whether it is a run of which a reply came.
+    pub is_run: bool,
+    /// Whether the peer was told that this is enough of the run.
+    pub is_ending: bool,
+}
+
+/// What this node gives a peer without being asked for each.
+pub(super) struct Run {
+    /// What it answers next.
+    pub ask: Ask,
+    pub channel: Channel,
 }
 
 /// Where an ask is among what this node sent.
@@ -158,6 +172,10 @@ pub(super) struct Open {
     pub last: Option<Root>,
     /// When it was last answered something, or when it came.
     pub served: u64,
+    /// The runs it is given, by the number of the ask, and the one that had
+    /// the last turn.
+    pub runs: BTreeMap<u64, Run>,
+    pub ran: Option<u64>,
 }
 
 impl Open {
@@ -181,6 +199,8 @@ impl Open {
             courses: BTreeMap::new(),
             last: None,
             served: now,
+            runs: BTreeMap::new(),
+            ran: None,
         }
     }
 
@@ -197,6 +217,8 @@ impl Open {
             channel,
             at,
             left: None,
+            is_run: false,
+            is_ending: false,
         };
         self.pending.insert(ask, pending);
         ask
@@ -233,12 +255,29 @@ impl Open {
 
     /// Takes an ask off the list. `None` when it was answered before, or
     /// never asked.
-    pub(super) fn take_ask(&mut self, ask: u64) -> Option<Awaited> {
-        let Pending { what, kind, .. } = self.pending.remove(&ask)?;
-        if let Some(count) = self.asked.get_mut(&kind) {
+    pub(super) fn take_ask(&mut self, ask: u64) -> Option<Pending> {
+        let pending = self.pending.remove(&ask)?;
+        if let Some(count) = self.asked.get_mut(&pending.kind) {
             *count = count.saturating_sub(1);
         }
-        Some(what)
+        Some(pending)
+    }
+
+    /// The runs that are to end so that others get their places: as many as
+    /// there are walks that wait for one, the oldest first. One that brought
+    /// nothing yet goes on.
+    pub(super) fn to_end(&mut self, now: u64) -> Vec<u64> {
+        let waiting = self.courses.values().filter(|course| course.is_ready(now));
+        let ending = self.pending.values().filter(|one| one.is_ending).count();
+        let most = waiting.count().saturating_sub(ending);
+        let runs = self.pending.iter_mut();
+        runs.filter(|(_, one)| one.is_run && !one.is_ending)
+            .take(most)
+            .map(|(ask, one)| {
+                one.is_ending = true;
+                *ask
+            })
+            .collect()
     }
 
     /// The next root to walk, after the last one in turn.
@@ -265,7 +304,10 @@ struct Message {
 #[derive(Clone, Copy)]
 pub(super) enum Sent {
     Ask(u64),
+    /// The last answer to an ask.
     Answer(u64),
+    /// One with more behind it.
+    Reply,
     /// It wants no answer, and counts so many bytes towards those that wait.
     Told(usize),
 }
@@ -274,7 +316,7 @@ impl Sent {
     const fn told(self) -> usize {
         match self {
             Self::Told(bytes) => bytes,
-            Self::Ask(_) | Self::Answer(_) => 0,
+            Self::Ask(_) | Self::Answer(_) | Self::Reply => 0,
         }
     }
 }
@@ -283,8 +325,9 @@ impl Sent {
 struct Handed {
     bytes: usize,
     told: usize,
-    /// The kind of the answer that is whole with it.
-    answered: Option<String>,
+    /// The kind of the answer that is whole with it, and whether that is the
+    /// last one to its ask.
+    answered: Option<(String, bool)>,
 }
 
 /// A frame for the driver.
@@ -470,7 +513,7 @@ impl Link {
         channel: Channel,
         bytes: Vec<u8>,
         told: usize,
-        answered: Option<String>,
+        answered: Option<(String, bool)>,
     ) {
         add(&mut self.sent, bytes.len());
         let lane = self.lanes.of_mut(channel);
@@ -502,7 +545,8 @@ impl Link {
         if let Some((kind, what)) = given.ends {
             told = what.told();
             match what {
-                Sent::Answer(_) => answered = Some(kind),
+                Sent::Answer(_) => answered = Some((kind, true)),
+                Sent::Reply => answered = Some((kind, false)),
                 Sent::Ask(ask) => {
                     let place = self.asks;
                     self.asks = place.saturating_add(1);
@@ -537,9 +581,10 @@ impl Link {
         });
     }
 
-    /// Puts `later` in place of every answer of a kind that waits, so that the
-    /// other end asks again. Answers false when the driver has one already, or
-    /// a part of one. Only the end of the connection stops those.
+    /// Puts `later` in place of every answer of a kind that waits, and at the
+    /// end of every run of it, so that the other end asks again. Answers false
+    /// when the driver has one already, or a part of one. Only the end of the
+    /// connection stops those.
     pub(super) fn recall(&mut self, kind: &str) -> bool {
         for channel in Channel::ALL {
             let lane = self.lanes.of_mut(channel);
@@ -547,7 +592,7 @@ impl Link {
                 || lane
                     .handed
                     .iter()
-                    .any(|frame| frame.answered.as_deref() == Some(kind))
+                    .any(|frame| frame.answered.as_ref().is_some_and(|(of, _)| of == kind))
             {
                 return false;
             }
@@ -556,6 +601,21 @@ impl Link {
                     let outcome = Outcome::Later(0);
                     message.bytes = Frame::Answer { id, outcome }.encode();
                 }
+            }
+            if let Some(queue) = lane.queues.get_mut(kind) {
+                queue.retain(|message| !matches!(message.what, Sent::Reply));
+                if queue.is_empty() {
+                    lane.queues.remove(kind);
+                }
+            }
+        }
+        if kind == super::kind::WALK
+            && let Stage::Open(open) = &mut self.stage
+        {
+            for (id, run) in std::mem::take(&mut open.runs) {
+                let outcome = Outcome::Later(0);
+                let frame = Frame::Answer { id, outcome }.encode();
+                self.put(run.channel, kind, frame, Sent::Answer(id));
             }
         }
         true
@@ -566,7 +626,9 @@ impl Link {
         let is_open = match &self.stage {
             Stage::Open(open) => {
                 let is_partial = |channel| open.partial.of(channel).is_some();
-                !open.pending.is_empty() || Channel::ALL.into_iter().any(is_partial)
+                !open.pending.is_empty()
+                    || !open.runs.is_empty()
+                    || Channel::ALL.into_iter().any(is_partial)
             }
             Stage::Listening | Stage::Dialed(_) => false,
         };
@@ -626,7 +688,7 @@ impl Link {
         if let Some(frame) = lane.handed.pop_front() {
             lane.handed_bytes = lane.handed_bytes.saturating_sub(frame.bytes);
             lane.told = lane.told.saturating_sub(frame.told);
-            if let Some(kind) = frame.answered
+            if let Some((kind, true)) = frame.answered
                 && let Some(count) = self.answers.get_mut(&kind)
             {
                 *count = count.saturating_sub(1);
@@ -638,9 +700,30 @@ impl Link {
         self.lanes.of(channel).told
     }
 
-    /// The answers of a kind that the driver has not taken yet.
+    /// The asks of a kind that are not answered to their end, as far as the
+    /// driver took the answers.
     pub(super) fn answers(&self, kind: &str) -> usize {
-        self.answers.get(kind).copied().unwrap_or(0)
+        let runs = match &self.stage {
+            Stage::Open(open) if kind == super::kind::WALK => open.runs.len(),
+            _ => 0,
+        };
+        let answers = self.answers.get(kind).copied().unwrap_or(0);
+        answers.saturating_add(runs)
+    }
+
+    /// The run whose turn it is, among those whose channel has less than
+    /// `ahead` bytes that the driver did not take.
+    pub(super) fn next_run(&self, ahead: usize) -> Option<u64> {
+        let Stage::Open(open) = &self.stage else {
+            return None;
+        };
+        let mut ready = open
+            .runs
+            .iter()
+            .filter(|(_, run)| self.lanes.of(run.channel).waiting() < ahead)
+            .map(|(id, _)| *id);
+        let first = ready.clone().next();
+        ready.find(|id| Some(*id) > open.ran).or(first)
     }
 
     pub(super) fn count(&mut self, bytes: usize) {
@@ -769,6 +852,14 @@ impl Lane {
     /// The oldest message of each kind.
     fn fronts(&self) -> impl Iterator<Item = &Message> {
         self.queues.values().filter_map(VecDeque::front)
+    }
+
+    /// The bytes that wait here and at the driver.
+    fn waiting(&self) -> usize {
+        let queued = self.queues.values().flatten();
+        queued.fold(self.handed_bytes, |sum, message| {
+            sum.saturating_add(message.bytes.len().saturating_sub(message.gone))
+        })
     }
 
     /// Whether something waits and the driver has less than `ahead` bytes.

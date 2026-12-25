@@ -20,6 +20,7 @@ use super::{
     Places, change_of,
     facts::{Facts, Label},
     is_of, may_read, merged,
+    run::Next,
 };
 use crate::{
     node::Node,
@@ -219,6 +220,8 @@ struct Known {
 struct Page {
     entries: Vec<Vec<u8>>,
     listed: BTreeSet<EntryId>,
+    /// The same in the order of the reply.
+    order: Vec<EntryId>,
     space: usize,
 }
 
@@ -227,6 +230,7 @@ impl Page {
         Self {
             entries: Vec::new(),
             listed: BTreeSet::new(),
+            order: Vec::new(),
             space,
         }
     }
@@ -247,6 +251,7 @@ impl Page {
     fn add(&mut self, id: EntryId, bytes: Vec<u8>) {
         self.space = self.space.saturating_sub(bytes.len());
         self.listed.insert(id);
+        self.order.push(id);
         self.entries.push(bytes);
     }
 
@@ -314,15 +319,45 @@ impl<J: Journal, S: Signer> Node<J, S> {
         ask: &[u8],
         space: usize,
     ) -> Result<Vec<u8>, JournalError> {
-        self.expire()?;
-        let reply = match Ask::decode(ask) {
-            Ok(ask) => self.reply_to(asker, &ask, space)?,
-            Err(_) => Reply::Nothing,
-        };
-        Ok(reply.encode())
+        Ok(match Ask::decode(ask) {
+            Ok(ask) => self.serve_on(asker, &ask, space)?.0,
+            Err(_) => {
+                self.expire()?;
+                Reply::Nothing.encode()
+            }
+        })
     }
 
-    fn reply_to(&self, asker: &PublicKey, ask: &Ask, space: usize) -> Result<Reply, JournalError> {
+    /// As [`Node::serve`], with the ask that the asker has for this node once
+    /// it took the reply. It may be answered at once, and is the same as
+    /// [`Node::ask_on`] gives there. `None` when this node cannot tell.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::serve`].
+    pub fn serve_on(
+        &mut self,
+        asker: &PublicKey,
+        ask: &Ask,
+        space: usize,
+    ) -> Result<(Vec<u8>, Option<Ask>), JournalError> {
+        self.expire()?;
+        let mut given = Vec::new();
+        let reply = self.reply_to(asker, ask, space, &mut given)?;
+        let next = matches!(reply, Reply::Entries { more: true, .. })
+            .then(|| self.following(ask, &given))
+            .flatten();
+        Ok((reply.encode(), next.map(Next::into_ask)))
+    }
+
+    /// `given` takes the entries of a page.
+    fn reply_to(
+        &self,
+        asker: &PublicKey,
+        ask: &Ask,
+        space: usize,
+        given: &mut Vec<EntryId>,
+    ) -> Result<Reply, JournalError> {
         let root = *ask.root();
         if !self.serves(&root)? {
             return Ok(Reply::Nothing);
@@ -366,7 +401,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     after: *after,
                     until: *until,
                 };
-                self.give(&root, &to, &window, tips, &served(parts), space)
+                let mut page = Page::new(space);
+                let reply = self.give(&root, &to, &window, tips, &served(parts), &mut page)?;
+                *given = page.order;
+                Ok(reply)
             }
             Ask::Named {
                 parts,
@@ -523,7 +561,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         window: &Window,
         tips: &[(ChainId, EntryId)],
         parts: &[Served],
-        space: usize,
+        page: &mut Page,
     ) -> Result<Reply, JournalError> {
         let is_asked = |chain: &ChainId| {
             Some(*chain) > window.after && window.until.is_none_or(|until| *chain <= until)
@@ -532,7 +570,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
         for (chain, entry) in tips.iter().filter(|(chain, _)| is_asked(chain)) {
             listed.entry(*chain).or_default().push(*entry);
         }
-        let mut page = Page::new(space);
         let mut heads = Vec::new();
         let mut more = false;
         if window.bare {
@@ -569,7 +606,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 continue;
             }
             let known = self.known(&chain, &known);
-            if !self.give_chain(asker, chain, &known, parts, &mut page)? {
+            if !self.give_chain(asker, chain, &known, parts, page)? {
                 more = true;
                 break;
             }
@@ -587,7 +624,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .map(|served| served.place)
             .collect();
         Ok(Reply::Entries {
-            entries: page.entries,
+            entries: std::mem::take(&mut page.entries),
             walked,
             heads,
             more,

@@ -28,6 +28,7 @@
 
 mod asker;
 mod facts;
+mod run;
 mod source;
 
 use std::{
@@ -221,6 +222,9 @@ pub struct Walk {
     tips: BTreeMap<ChainId, BTreeSet<EntryId>>,
     /// The parts that the last ask was for.
     parts: Vec<Part>,
+    /// What the source answers next if it goes on by itself after the last
+    /// reply.
+    next: Option<run::Next>,
     /// The parts that the source knows from the founding on, by every reply
     /// so far.
     walked: Option<BTreeSet<Part>>,

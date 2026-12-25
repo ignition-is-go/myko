@@ -866,6 +866,12 @@ impl Ask {
         }
     }
 
+    /// A hash that names this ask.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        *Digest::of(ENTRIES, &self.encode()).as_bytes()
+    }
+
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         match self {

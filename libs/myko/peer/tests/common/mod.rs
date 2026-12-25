@@ -380,8 +380,20 @@ impl Net {
     }
 
     /// Lets a hub give out what it has.
+    ///
+    /// Each of its connections has a turn for what the other end need not ask
+    /// for.
     pub fn release(&mut self, at: usize) -> Outcome {
         let now = self.clock.get();
+        let wires = self.wires.iter();
+        let mine = wires.filter(|(_, wire)| wire.ends.contains(&at));
+        let links: Vec<_> = mine.map(|(link, _)| *link).collect();
+        let hub = self.hub(at)?;
+        for link in links {
+            if hub.goes_on(link) {
+                hub.go_on_with(link, now);
+            }
+        }
         let Released { out, events } = self.hub(at)?.release(now);
         for event in &events {
             if let Event::Closed {
@@ -676,7 +688,7 @@ pub fn ids_in(bytes: &[u8]) -> Vec<EntryId> {
 /// The entries a frame carries in a reply of a walk.
 pub fn given_in(bytes: &[u8]) -> Vec<EntryId> {
     let Ok(Frame::Answer {
-        outcome: myko_peer::Outcome::Body(body),
+        outcome: myko_peer::Outcome::Body(body) | myko_peer::Outcome::Run { reply: body, .. },
         ..
     }) = Frame::decode(bytes)
     else {

@@ -15,6 +15,7 @@ const ANSWER: &str = "myko/peer/answer/1";
 const TELL: &str = "myko/peer/tell/1";
 const PART: &str = "myko/peer/part/1";
 const HEARING: &str = "myko/peer/hearing/1";
+const ENOUGH: &str = "myko/peer/enough/1";
 
 /// The bytes an ask or an answer takes besides its kind and its body, at the
 /// most. A part of one likewise.
@@ -63,6 +64,15 @@ pub enum Outcome {
     /// The asker sent more of this kind than it may. There is room for one
     /// after this many milliseconds. The asker decides how long it waits.
     Later(u64),
+    /// A reply of a run, with more to come that are not asked for: see
+    /// [`crate::kind::RUN`]. The next one answers the ask with the hash
+    /// `next`. The last answer of a run is one of the others.
+    Run {
+        reply: Vec<u8>,
+        next: [u8; 32],
+    },
+    /// The end of a run that has more to give. The asker can ask on.
+    Over,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +106,9 @@ pub enum Frame {
     /// is still on its way, and that a long message is no longer held here
     /// in parts.
     Hearing(Each<u64>),
+    /// The asker wants no more of the run with this number than what is on
+    /// its way.
+    Enough(u64),
     /// A frame of a kind this version does not know.
     Unknown(String),
 }
@@ -138,6 +151,8 @@ impl Frame {
                     Outcome::UnknownKind => writer.tag(2),
                     Outcome::TooLong(bytes) => writer.tag(3).u64(*bytes),
                     Outcome::Later(millis) => writer.tag(4).u64(*millis),
+                    Outcome::Run { reply, next } => writer.tag(5).bytes(next).bytes(reply),
+                    Outcome::Over => writer.tag(6),
                 };
             }
             Self::Tell { kind, body } => {
@@ -153,6 +168,10 @@ impl Frame {
                 for channel in Channel::ALL {
                     writer.u64(*came.of(channel));
                 }
+            }
+            Self::Enough(id) => {
+                writer = Writer::new(ENOUGH);
+                writer.u64(*id);
             }
             Self::Unknown(kind) => writer = Writer::new(kind),
         }
@@ -197,6 +216,11 @@ impl Frame {
                     2 => Outcome::UnknownKind,
                     3 => Outcome::TooLong(reader.u64("the size")?),
                     4 => Outcome::Later(reader.u64("the wait")?),
+                    5 => Outcome::Run {
+                        next: fixed(&mut reader, "the next ask")?,
+                        reply: reader.bytes("the reply")?.to_vec(),
+                    },
+                    6 => Outcome::Over,
                     tag => {
                         return Err(Malformed::UnknownTag {
                             what: "outcome",
@@ -220,6 +244,7 @@ impl Frame {
                 }
                 Self::Hearing(came)
             }
+            ENOUGH => Self::Enough(reader.u64("the id")?),
             kind => return Ok(Self::Unknown(kind.to_owned())),
         };
         reader.finish()?;
