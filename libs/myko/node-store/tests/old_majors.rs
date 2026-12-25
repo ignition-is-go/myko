@@ -580,6 +580,9 @@ struct Said {
     number: i64,
     /// The second value of a type, which some shapes do not have.
     more: Option<i64>,
+    /// Whether its shape had no field for that. The row reads as one that has
+    /// the default there, and is not the same.
+    is_short: bool,
 }
 
 /// A type and the id of a row.
@@ -755,7 +758,7 @@ impl Model {
 
 /// A row as `build` writes and reads it.
 fn row(build: Build, ty: &str, id: &str, said: &Said) -> Value {
-    let Said { number, more } = said;
+    let Said { number, more, .. } = said;
     match (ty, build) {
         ("Plain", _) => {
             json!({ "id": id, "title": number.to_string(), "place": { "x": number, "y": more } })
@@ -797,7 +800,15 @@ fn kept(build: Build, ty: &str, number: i64, more: Option<i64>) -> Said {
         ("Tag" | "Page", Build::Three | Build::Four) => Some(more.unwrap_or_default()),
         _ => None,
     };
-    Said { number, more }
+    let is_short = matches!(
+        (ty, build),
+        ("Draft", Build::One) | ("Tag", Build::One | Build::Two)
+    );
+    Said {
+        number,
+        more,
+        is_short,
+    }
 }
 
 fn history(seed: u64, running: &mut [Running; 4], tally: &mut BTreeMap<&'static str, u64>) {
@@ -970,7 +981,12 @@ fn late(folder: &Path, model: &mut Model, dice: &mut Dice) {
     let (quoted, text) = (format!("\"{id}\""), format!("\"{number}\""));
     common::write_over_row(folder, &ty, &id, &[("id", &quoted), (field, &text)]);
     let more = Some(0);
-    model.late.insert((old, now, id), Said { number, more });
+    let said = Said {
+        number,
+        more,
+        is_short: true,
+    };
+    model.late.insert((old, now, id), said);
 }
 
 #[test]
