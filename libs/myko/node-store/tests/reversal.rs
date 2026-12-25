@@ -23,10 +23,10 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, Change, Content, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finish,
+    ActsFor, Authority, Change, Content, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finish,
     FoundPrincipal, Keypair, Member, Millis, Motion, NodeList, Opened, Operation, Origin, Part,
-    Payload, RecordVersion, Roles, Root, Seen, Sequence, Signer as _, Signs, Subject, TypeName,
-    WallTime,
+    Payload, RecordVersion, Removal, Removed, Roles, Root, Seen, Sequence, Signer as _, Signs,
+    Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Outcome, Shown, Verdict};
@@ -127,6 +127,52 @@ impl Mesh {
         mesh.decide_level();
         mesh.share();
         mesh
+    }
+
+    /// One more node, which is on nobody's list.
+    fn guest(&mut self) -> usize {
+        let at = self.nodes.len();
+        let clock = Rc::new(Cell::new(1000));
+        let env = Env {
+            clock: Box::new(Hand(Rc::clone(&clock))),
+            entropy: Box::new(Counted(u64::MAX << 32)),
+        };
+        let identity = Identity::first(Keypair::from_seed(&[200; 32]));
+        let build = Build::opaque().reading(PACKAGE, 1);
+        let node = Node::open(identity, MemoryJournal::new(), build, env).unwrap();
+        self.nodes.push(node);
+        self.clocks.push(clock);
+        self.share();
+        at
+    }
+
+    /// Writes the field `a` of the row `r`, knowing every change of the row.
+    fn write_as_guest(&mut self, guest: usize, acts: EntryId, value: &str) {
+        let changes = self.records(guest).into_iter().filter(|record| {
+            matches!(record.delivery(), Delivery::Full(entry)
+                if matches!(entry.open(), Ok(Opened::Content(Content::Change(change)))
+                    if change.ty == row_type()))
+        });
+        let seen = Seen::new(changes.map(|record| record.header().id()).collect());
+        let field = FieldEdit {
+            field: "a".into(),
+            value: Some(Payload::new(value.as_bytes().to_vec())),
+            seen,
+        };
+        let draft = Draft {
+            ty: row_type(),
+            subject: entity("r"),
+            edit: Edit::Fields(FieldEdits::new(vec![field]).unwrap()),
+            authority: Authority::Relaxed,
+        };
+        self.nodes[guest]
+            .write_under(self.root, acts, draft)
+            .unwrap();
+    }
+
+    fn state(&mut self, at: usize, statement: Statement) -> EntryId {
+        let stated = self.nodes[at].state(self.root, statement).unwrap();
+        stated.header().id()
     }
 
     /// All nodes decide that the package is at major 1.
@@ -630,6 +676,96 @@ fn what_a_node_does_not_accept_is_not_there() {
     assert_eq!(of(None), Ok(()));
     for shelf in [Shelf::Quarantined, Shelf::Held] {
         assert_eq!(of(Some(shelf)), Err(Refusal::Unknown));
+    }
+}
+
+/// Two nodes of the owner, a guest that may act for the owner by a statement,
+/// and a row that the owner made.
+fn with_a_guest() -> (Mesh, usize, EntryId) {
+    let mut mesh = Mesh::new(2);
+    let guest = mesh.guest();
+    let Root::Principal(principal) = mesh.root else {
+        panic!("the root is the owner");
+    };
+    mesh.edit(0, &by("made", "ann"), "r", &[("a", "1")]);
+    let acts = ActsFor {
+        node: mesh.nodes[guest].id(),
+        principal,
+        not_before: None,
+        not_after: None,
+    };
+    let acts = mesh.state(0, Statement::ActsFor(acts));
+    mesh.share();
+    (mesh, guest, acts)
+}
+
+/// A guest writes under a statement for as long as nobody withdraws it, and its
+/// writes are part of no transaction. A transaction of the owner's writes over
+/// one of them.
+///
+/// Once the statement is withdrawn, the guest's write is not there. The
+/// owner's knew the value below it only through that write, so the two are a
+/// collision, and the undo is refused. An undo that was made before stands,
+/// and so does the guest's value, which it put back as a change of its own.
+/// The same collision shows beside it.
+#[test]
+fn an_undo_over_withdrawn_work_is_refused_and_one_made_before_stands() {
+    for withdrawn_first in [true, false] {
+        let (mut mesh, guest, acts) = with_a_guest();
+        mesh.write_as_guest(guest, acts, "2");
+        // A guest says of no transaction that it is at its end.
+        let finish = Finish {
+            transaction: "mine".into(),
+            user: "ann".into(),
+        };
+        let refused = mesh.nodes[guest].finish_transactions(mesh.root, vec![finish]);
+        assert!(refused.is_err());
+        mesh.share();
+        assert_eq!(mesh.shown(1, "r"), row(&[("a", "2")]));
+        mesh.edit(1, &by("mine", "ann"), "r", &[("a", "3")]);
+        mesh.share();
+
+        let removal = Removal::new(Removed::Statement(acts), Vec::new()).unwrap();
+        let left = if withdrawn_first { "3" } else { "2" };
+        if !withdrawn_first {
+            mesh.undo(1, "ann", "mine", "u").unwrap();
+            mesh.share();
+            assert_eq!(mesh.shown(0, "r"), row(&[("a", "2")]));
+        }
+        mesh.state(0, Statement::Removal(removal));
+        mesh.share();
+        for at in 0..2 {
+            let shown = mesh.shown(at, "r");
+            let Shown::Collision(sides) = &shown["a"] else {
+                panic!("a collision, and not {shown:?}");
+            };
+            let sides: Vec<_> = sides.iter().map(|side| side.value.as_deref()).collect();
+            assert_eq!(sides, [Some(left.as_bytes()), Some(b"1")]);
+            if withdrawn_first {
+                assert!(mesh.undo(at, "ann", "mine", "v").is_err());
+                assert_eq!(mesh.shown(at, "r"), shown);
+            }
+        }
+    }
+}
+
+/// A guest's write that nobody wrote over is in the way of an undo until the
+/// guest's right is withdrawn.
+#[test]
+fn withdrawn_work_is_in_the_way_of_no_undo() {
+    let (mut mesh, guest, acts) = with_a_guest();
+    mesh.edit(1, &by("mine", "ann"), "r", &[("a", "3")]);
+    mesh.share();
+    mesh.write_as_guest(guest, acts, "2");
+    mesh.share();
+    assert!(mesh.undo(1, "ann", "mine", "u").is_err());
+    let removal = Removal::new(Removed::Statement(acts), Vec::new()).unwrap();
+    mesh.state(0, Statement::Removal(removal));
+    mesh.share();
+    mesh.undo(1, "ann", "mine", "v").unwrap();
+    mesh.share();
+    for at in 0..2 {
+        assert_eq!(mesh.shown(at, "r"), row(&[("a", "1")]));
     }
 }
 

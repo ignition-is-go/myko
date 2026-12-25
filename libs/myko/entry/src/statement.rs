@@ -364,6 +364,19 @@ impl Statement {
         }
     }
 
+    /// Whether `kind` is a statement this build reads.
+    pub(crate) fn is_kind(kind: &str) -> bool {
+        [
+            NODE_KEY,
+            ACTS_FOR,
+            LENDING,
+            LENDING_ACCEPTED,
+            GRANT,
+            REMOVAL,
+        ]
+        .contains(&kind)
+    }
+
     /// Reads the fields of a statement of `kind`. `None` when `kind` is not
     /// a statement this build reads.
     pub(crate) fn read(kind: &str, reader: &mut Reader<'_>) -> Result<Option<Self>, Malformed> {

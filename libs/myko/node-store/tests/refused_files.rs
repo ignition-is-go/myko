@@ -126,7 +126,8 @@ fn a_journal_that_is_gone_is_not_replaced_by_an_empty_one() {
 }
 
 /// Layout 2 had no notes, layouts 3 to 5 were forms of them built apart, and
-/// the changes in some of those did not name their transaction.
+/// the changes in some of those did not name their transaction. Layout 6 was
+/// two forms again, with receipts that name removals and with notes of walks.
 #[test]
 fn a_journal_of_an_older_layout_is_refused_by_name_and_left_as_it_was() {
     let folder = written("older-layout");

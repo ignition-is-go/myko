@@ -177,6 +177,8 @@ impl Rng {
 /// The disk after one kill.
 struct Killed {
     platter: Platter,
+    /// The open after this kill takes the newer commit from the spare.
+    on_newer: bool,
     /// The tops before and after the batch the kill fell in.
     reported: u64,
     begun: u64,
@@ -210,8 +212,12 @@ fn run() -> Run {
     let mut film = |reported: u64, begun: u64| {
         for step in noted.steps().drain(..) {
             platter.take(&step);
+            let disk = Noted::of(platter.after_kill());
+            drop(opened(disk.clone()));
+            let on_newer = took_newer(&disk.steps()).is_some();
             kills.push(Killed {
                 platter: platter.clone(),
+                on_newer,
                 reported,
                 begun,
             });
@@ -285,11 +291,25 @@ fn took_newer(steps: &[Step]) -> Option<usize> {
 
 /// Runs `wanted` double crashes. With `skip_flush`, the flush that `open`
 /// makes before it writes the bit does nothing, which is `open` without it.
+///
+/// Few kills leave a newer commit in the spare slot, so a random kill seldom
+/// does. Every other kill is one of those, whatever the seed.
 fn crash_twice(run: &Run, wanted: usize, seed: u64, skip_flush: bool) -> Tally {
     let mut rng = Rng(seed);
     let mut tally = Tally::default();
-    while tally.crashes < wanted {
-        let at = rng.below(run.kills.len());
+    let on_newer: Vec<usize> = (0..run.kills.len())
+        .filter(|at| run.kills[*at].on_newer)
+        .collect();
+    assert!(!on_newer.is_empty(), "no kill leaves a newer commit");
+    for turn in 0_usize.. {
+        if tally.crashes >= wanted {
+            break;
+        }
+        let at = if skip_flush || turn.is_multiple_of(2) {
+            on_newer[rng.below(on_newer.len())]
+        } else {
+            rng.below(run.kills.len())
+        };
         let killed = &run.kills[at];
         let disk = Noted::of(killed.platter.after_kill());
         let journal = opened(disk.clone())
@@ -303,7 +323,7 @@ fn crash_twice(run: &Run, wanted: usize, seed: u64, skip_flush: bool) -> Tally {
         drop(journal);
         let bit = took_newer(&steps);
         if skip_flush {
-            let Some(bit) = bit else { continue };
+            let bit = bit.unwrap_or_else(|| panic!("the kill at step {at} left no newer commit"));
             let skipped = steps.remove(bit - 1);
             assert!(matches!(skipped, Step::Flush), "no flush before the bit");
         }
@@ -314,7 +334,10 @@ fn crash_twice(run: &Run, wanted: usize, seed: u64, skip_flush: bool) -> Tally {
             } else {
                 killed.reported
             };
-            for _ in 0..4 {
+            // Without its flush, the bit can reach the disk before what it
+            // stands for only while it is written and not flushed.
+            let exposed = skip_flush && bit == Some(done);
+            for _ in 0..if exposed { 24 } else { 4 } {
                 let bytes = platter.after_power_loss(&mut rng);
                 tally.crashes += 1;
                 tally.on_newer += usize::from(bit.is_some());
