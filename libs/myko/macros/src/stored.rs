@@ -2,11 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use proc_macro2::{Span, TokenStream};
+use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::quote;
 use serde_derive_internals::{Ctxt, Derive, ast, attr};
 use syn::{
-    DeriveInput, ExprPath, Ident, LitInt, LitStr, Result, Token, parenthesized,
+    DeriveInput, Expr, ExprPath, Ident, LitInt, LitStr, Result, Token, parenthesized,
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
 };
@@ -45,10 +45,60 @@ fn reads_tokens(reads: &[Reads], krate: &syn::Path) -> TokenStream {
     quote!(&[#(#reads),*])
 }
 
-/// `("Old")`, or `("other-crate/Type", until = 3, reads(2 = reader))`.
+/// `1 = reader` or `1..=3 = reader`, by majors of another crate.
+struct ReadsThere {
+    from: u32,
+    to: u32,
+    read: ExprPath,
+}
+
+impl Parse for ReadsThere {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let from: LitInt = input.parse()?;
+        let from: u32 = from.base10_parse()?;
+        let mut to = from;
+        if input.parse::<Option<Token![..=]>>()?.is_some() {
+            to = input.parse::<LitInt>()?.base10_parse()?;
+        }
+        input.parse::<Token![=]>()?;
+        Ok(Self {
+            from,
+            to,
+            read: input.parse()?,
+        })
+    }
+}
+
+/// Whether `reads` names each major from its first up to the last before
+/// `until` once, and in order.
+fn names_each(reads: &[ReadsThere], until: u32) -> std::result::Result<(), String> {
+    let mut next = reads.first().map(|one| one.from);
+    for one in reads {
+        if next != Some(one.from) || one.to < one.from {
+            return Err(format!(
+                "the readers do not follow each other: one ends before major {}, and the next \
+                 reads {} to {}",
+                next.unwrap_or_default(),
+                one.from,
+                one.to
+            ));
+        }
+        next = one.to.checked_add(1);
+    }
+    match next {
+        Some(next) if next == until => Ok(()),
+        next => Err(format!(
+            "the readers name the majors before {}, and the type was there until {until}. Name \
+             every major a reader reads, as in `reads(1..=2 = reader)`",
+            next.unwrap_or_default()
+        )),
+    }
+}
+
+/// `("Old")`, or `("other-crate/Type", until = 3, reads(1..=2 = reader))`.
 pub struct Was {
     name: LitStr,
-    moved: Option<(String, LitInt, Vec<Reads>)>,
+    moved: Option<(String, LitInt, Vec<ReadsThere>)>,
 }
 
 impl Parse for Was {
@@ -77,7 +127,11 @@ impl Parse for Was {
                 major.base10_parse::<u32>()?;
                 until = Some(major);
             } else if word == "reads" {
-                reads = parse_reads(&content)?;
+                let all;
+                parenthesized!(all in content);
+                reads = Punctuated::<ReadsThere, Token![,]>::parse_terminated(&all)?
+                    .into_iter()
+                    .collect();
             } else {
                 return Err(syn::Error::new(word.span(), "expected `until` or `reads`"));
             }
@@ -90,6 +144,7 @@ impl Parse for Was {
                  whether the shape is the same",
             ));
         };
+        names_each(&reads, until.base10_parse()?).map_err(|why| syn::Error::new(name.span(), why))?;
         Ok(Self {
             name: LitStr::new(bare, name.span()),
             moved: Some((package.to_owned(), until, reads)),
@@ -137,9 +192,11 @@ pub fn item(name: &Ident, reads: &[Reads], was: &[Was], krate: &syn::Path) -> To
         let moved = moved.as_ref().map_or_else(
             || quote!(::std::option::Option::None),
             |(package, until, reads)| {
-                let reads = reads_tokens(reads, krate);
+                let reads = reads.iter().map(|ReadsThere { from, to, read }| {
+                    quote!(#krate::stored::ReadsThere { from: #from, to: #to, read: #read })
+                });
                 quote!(::std::option::Option::Some(#krate::stored::MovedFrom {
-                    package: #package, until: #until, reads: #reads,
+                    package: #package, until: #until, reads: &[#(#reads),*],
                 }))
             },
         );
@@ -171,10 +228,12 @@ pub fn types(gone: &AllGone, krate: &syn::Path) -> Result<TokenStream> {
             path.display()
         ))
     })?;
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
-    // Who runs the command to repair the file must be able to build it.
-    if std::env::var_os("MYKO_STORED_TYPES").is_none() {
-        may_release(&text, &version).map_err(fail)?;
+    // Cargo writes this file into a package that it publishes.
+    let is_published = std::path::Path::new(&folder)
+        .join(".cargo_vcs_info.json")
+        .exists();
+    if is_published {
+        is_released(&text).map_err(fail)?;
     }
     let gone = gone.0.iter().map(|(name, reads)| {
         let reads = reads_tokens(reads, krate);
@@ -193,42 +252,100 @@ pub fn types(gone: &AllGone, krate: &syn::Path) -> Result<TokenStream> {
     })
 }
 
-/// Whether a crate at `version` may hold the newest major of its file, which
-/// was made on the version that the file names.
-fn may_release(text: &str, version: &str) -> std::result::Result<(), String> {
-    let line = |word: &str| text.lines().find_map(|line| line.strip_prefix(word));
-    let (Some(opened), Some(major)) = (line("opened on "), line("major ")) else {
-        return Ok(());
-    };
-    let numbers = |version: &str| {
-        let plain = version.split(['-', '+']).next().unwrap_or_default();
-        let mut parts = plain.split('.').map(|part| part.parse().unwrap_or(0_u32));
-        (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
-    };
-    let (was, now) = (numbers(opened), numbers(version));
-    let breaks = now.0 > was.0 || was.0 == 0 && now > was;
-    if opened == version || opened.contains('-') || breaks {
-        return Ok(());
+/// Whether the file of a published crate has no open major. A later change
+/// would be put into it, and the two builds would misread each other's rows.
+///
+/// The release checks this before it makes a tag. This is for a repository
+/// whose release does not.
+fn is_released(text: &str) -> std::result::Result<(), String> {
+    let is_open = text
+        .lines()
+        .any(|line| line.starts_with("not released, since "));
+    if is_open {
+        return Err(
+            "the newest major of stored-types.txt is not closed. Before a release makes its tag, \
+             it runs: MYKO_STORED_TYPES=release cargo test --workspace --test stored_types"
+                .to_owned(),
+        );
     }
-    Err(format!(
-        "a stored type changed since {opened}, and {version} is no breaking release. A build of \
-         {opened} would misread the rows of this one. Release it as a breaking change. If \
-         {version} went out without the change, run: MYKO_STORED_TYPES=write cargo test --test \
-         stored_types (stored-types.txt, major {major})"
-    ))
+    Ok(())
 }
 
-/// The text of `#[stored_as("...")]`.
-fn stated(attrs: &[syn::Attribute]) -> Result<Option<LitStr>> {
+/// `#[stored_as("...", sample = value)]`: a form in words, and values whose
+/// stored text shows it.
+struct Stated {
+    form: LitStr,
+    samples: Vec<Expr>,
+}
+
+impl Parse for Stated {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let form: LitStr = input.parse()?;
+        let mut samples = Vec::new();
+        while input.parse::<Option<Token![,]>>()?.is_some() && !input.is_empty() {
+            let word: Ident = input.parse()?;
+            if word != "sample" {
+                return Err(syn::Error::new(word.span(), "expected `sample = value`"));
+            }
+            input.parse::<Token![=]>()?;
+            samples.push(input.parse()?);
+        }
+        if samples.is_empty() {
+            return Err(syn::Error::new(
+                form.span(),
+                "nothing can tell when a form in words is no longer so. Give a value of each form \
+                 the type has, as in `#[stored_as(\"...\", sample = Span::new(1, 2))]`. The file \
+                 records its stored text",
+            ));
+        }
+        Ok(Self { form, samples })
+    }
+}
+
+fn attribute<T: Parse>(attrs: &[syn::Attribute], name: &str) -> Result<Option<T>> {
     attrs
         .iter()
-        .find(|attr| attr.path().is_ident("stored_as"))
+        .find(|attr| attr.path().is_ident(name))
         .map(syn::Attribute::parse_args)
         .transpose()
 }
 
-fn custom(form: &LitStr) -> TokenStream {
-    quote!(::std::format!("custom {:?}", #form))
+/// The form that `stated` gives a value of `ty`, which `with` writes when it
+/// is there.
+fn custom(
+    stated: &Stated,
+    ty: &TokenStream,
+    with: Option<&ExprPath>,
+    krate: &syn::Path,
+) -> TokenStream {
+    let Stated { form, samples } = stated;
+    let samples = samples
+        .iter()
+        .map(|sample| text(&quote!(#sample), ty, with, krate));
+    quote!(#krate::stored::Shapes::stated(#form, &[#(#samples),*]))
+}
+
+/// The stored text of `value`, of the type `ty`.
+fn text(
+    value: &TokenStream,
+    ty: &TokenStream,
+    with: Option<&ExprPath>,
+    krate: &syn::Path,
+) -> TokenStream {
+    let written = with.map_or_else(
+        || {
+            quote!({
+                use #krate::stored::ProbedValue as _;
+                (&&<#krate::stored::Probe<#ty> as ::std::default::Default>::default())
+                    .value(&value)
+            })
+        },
+        |with| quote!(#with(&value, #krate::serde_json::value::Serializer).ok()),
+    );
+    quote!(#krate::stored::Shapes::text(|| {
+        let value: #ty = #value;
+        #written
+    }))
 }
 
 fn unknown(what: &str, krate: &syn::Path) -> TokenStream {
@@ -251,6 +368,10 @@ pub fn derive(input: &DeriveInput, krate: &syn::Path) -> Result<TokenStream> {
             .bounds
             .push(syn::parse_quote!(#krate::stored::Stored));
     }
+    let known = with_text(input, krate);
+    if !known.is_empty() {
+        generics.make_where_clause().predicates.extend(known);
+    }
     let (impls, types, wheres) = generics.split_for_impl();
     let form = form(input, krate)?;
     Ok(quote! {
@@ -264,9 +385,78 @@ pub fn derive(input: &DeriveInput, krate: &syn::Path) -> Result<TokenStream> {
     })
 }
 
+/// What a generic type needs so that the text of its defaults can be taken.
+/// Serde needs the same of it.
+fn with_text(input: &DeriveInput, krate: &syn::Path) -> Vec<syn::WherePredicate> {
+    let parameters: BTreeSet<String> = input
+        .generics
+        .type_params()
+        .map(|one| one.ident.to_string())
+        .collect();
+    if parameters.is_empty() {
+        return Vec::new();
+    }
+    let has_default = |attrs: &[syn::Attribute]| {
+        attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident("serde"))
+            .any(|attr| {
+                attr.meta
+                    .require_list()
+                    .is_ok_and(|list| names(&list.tokens, &BTreeSet::from(["default".to_owned()])))
+            })
+    };
+    let mut types = Vec::new();
+    if has_default(&input.attrs) {
+        types.push(quote!(Self));
+    }
+    let fields: Vec<_> = match &input.data {
+        syn::Data::Struct(one) => one.fields.iter().collect(),
+        syn::Data::Enum(one) => one.variants.iter().flat_map(|one| &one.fields).collect(),
+        syn::Data::Union(_) => Vec::new(),
+    };
+    for field in fields.into_iter().filter(|field| has_default(&field.attrs)) {
+        let ty = &field.ty;
+        let ty = quote!(#ty);
+        if names(&ty, &parameters) {
+            types.push(ty);
+        }
+    }
+    types
+        .into_iter()
+        .map(|ty| syn::parse_quote!(#ty: #krate::serde::Serialize))
+        .collect()
+}
+
+/// Whether `tokens` hold one of the names in `any`.
+fn names(tokens: &TokenStream, any: &BTreeSet<String>) -> bool {
+    tokens.clone().into_iter().any(|token| match token {
+        TokenTree::Ident(ident) => any.contains(&ident.to_string()),
+        TokenTree::Group(group) => names(&group.stream(), any),
+        _ => false,
+    })
+}
+
+/// Tells two types of one path apart, such as those of two versions of a crate.
+fn place(part: &str) -> TokenStream {
+    quote!(::std::concat!(
+        ::std::env!("CARGO_PKG_NAME"),
+        "@",
+        ::std::env!("CARGO_PKG_VERSION"),
+        ":",
+        ::std::file!(),
+        ":",
+        ::std::line!(),
+        ":",
+        ::std::column!(),
+        " ",
+        #part
+    ))
+}
+
 fn form(input: &DeriveInput, krate: &syn::Path) -> Result<TokenStream> {
-    if let Some(form) = stated(&input.attrs)? {
-        let form = custom(&form);
+    if let Some(form) = attribute::<Stated>(&input.attrs, "stored_as")? {
+        let form = custom(&form, &quote!(Self), None, krate);
         return Ok(quote!({ let _ = shapes; #form }));
     }
     let context = Ctxt::new();
@@ -284,16 +474,18 @@ fn form(input: &DeriveInput, krate: &syn::Path) -> Result<TokenStream> {
         (None, None) if attrs.remote().is_none() => {}
         _ => {
             return Ok(unknown(
-                "serde converts it to one type and from another",
+                "serde converts it to one type and from another. State the form with \
+                 `#[stored_as(\"...\", sample = ...)]` on the type",
                 krate,
             ));
         }
     }
     let name = input.ident.to_string();
     let path = quote!(::std::any::type_name::<Self>());
-    let define = |head: &str, parts: TokenStream| {
+    let place = place("");
+    let define = |head: TokenStream, parts: TokenStream| {
         quote! {
-            shapes.define(#path, #name, |shapes| {
+            shapes.define(#path, #place, #name, |shapes| {
                 let _ = &shapes;
                 let mut body = #krate::stored::Body::new(#head);
                 #parts
@@ -311,21 +503,36 @@ fn form(input: &DeriveInput, krate: &syn::Path) -> Result<TokenStream> {
                 );
             }
             match (style, fields.as_slice()) {
-                (ast::Style::Newtype, [field]) => part(field, krate)?,
+                (ast::Style::Newtype, [field]) => {
+                    let form = part(field, krate)?;
+                    quote!(#krate::stored::Shapes::newtype(#form))
+                }
                 (ast::Style::Unit, _) => quote!("null".to_owned()),
                 (ast::Style::Struct, _) => {
-                    let mut head = String::new();
+                    let mut head = Vec::new();
                     if attrs.deny_unknown_fields() {
-                        head.push_str("no other fields");
+                        head.push(quote!("no other fields".to_owned()));
                     }
-                    if let Some(default) = defaulted(attrs.default()) {
-                        head.push_str(&default);
+                    let default = Default {
+                        serde: attrs.default(),
+                        attrs: &input.attrs,
+                        ty: &quote!(Self),
+                        with: None,
+                    };
+                    if let Some(default) = default.text(krate)? {
+                        head.push(quote!(::std::format!("or {}", #default)));
                     }
-                    define(head.trim(), named(fields, krate)?)
+                    let mut parts = named(fields, krate)?;
+                    if let attr::TagType::Internal { tag } = attrs.tag() {
+                        let written = attrs.name().serialize_name();
+                        parts.extend(quote!(body.tag(#tag, #written);));
+                    }
+                    let head = quote!(&<[::std::string::String]>::join(&[#(#head),*], " "));
+                    define(head, parts)
                 }
                 _ => {
                     let parts = positions(fields, krate)?;
-                    define("tuple", parts)
+                    define(quote!("tuple"), parts)
                 }
             }
         }
@@ -345,30 +552,64 @@ fn form(input: &DeriveInput, krate: &syn::Path) -> Result<TokenStream> {
                 .iter()
                 .map(|one| variant(one, krate))
                 .collect::<Result<Vec<_>>>()?;
-            define(&head, quote!(#ordered #(#variants)*))
+            define(quote!(#head), quote!(#ordered #(#variants)*))
         }
     })
 }
 
-/// What a value takes when it is missing.
-fn defaulted(default: &attr::Default) -> Option<String> {
-    match default {
-        attr::Default::None => None,
-        attr::Default::Default => Some(" or default".to_owned()),
-        attr::Default::Path(path) => Some(format!(
-            " or {:?}",
-            quote!(#path).to_string().replace(' ', "")
-        )),
+/// What a type or a field takes when a row lacks it.
+struct Default<'a> {
+    serde: &'a attr::Default,
+    attrs: &'a [syn::Attribute],
+    ty: &'a TokenStream,
+    /// What writes the field.
+    with: Option<&'a ExprPath>,
+}
+
+impl Default<'_> {
+    /// Gives the text of the value itself, so that another value is another
+    /// shape, whatever it is that changed it.
+    fn text(&self, krate: &syn::Path) -> Result<Option<TokenStream>> {
+        let ty = self.ty;
+        let value = match self.serde {
+            attr::Default::None => return Ok(None),
+            attr::Default::Default => quote!(<#ty as ::std::default::Default>::default()),
+            attr::Default::Path(path) => quote!(#path()),
+        };
+        if let Some(says) = attribute::<LitStr>(self.attrs, "stored_default")? {
+            return Ok(Some(quote!(::std::format!("varying {:?}", #says))));
+        }
+        Ok(Some(text(&value, ty, self.with, krate)))
     }
+}
+
+fn default_of(field: &ast::Field<'_>, krate: &syn::Path) -> Result<TokenStream> {
+    let ty = field.ty;
+    let default = Default {
+        serde: field.attrs.default(),
+        attrs: &field.original.attrs,
+        ty: &quote!(#ty),
+        with: field.attrs.serialize_with(),
+    };
+    Ok(default.text(krate)?.map_or_else(
+        || quote!(::std::option::Option::None),
+        |text| quote!(::std::option::Option::Some(#text)),
+    ))
 }
 
 /// The form of one field.
 fn part(field: &ast::Field<'_>, krate: &syn::Path) -> Result<TokenStream> {
-    if let Some(form) = stated(&field.original.attrs)? {
-        return Ok(custom(&form));
+    let with = field.attrs.serialize_with();
+    if let Some(form) = attribute::<Stated>(&field.original.attrs, "stored_as")? {
+        let ty = field.ty;
+        return Ok(custom(&form, &quote!(#ty), with, krate));
     }
-    if field.attrs.serialize_with().is_some() || field.attrs.deserialize_with().is_some() {
-        return Ok(unknown("a field with a serde function of its own", krate));
+    if with.is_some() || field.attrs.deserialize_with().is_some() {
+        return Ok(unknown(
+            "a serde function of its own writes or reads it. State the form with \
+             `#[stored_as(\"...\", sample = ...)]` on it",
+            krate,
+        ));
     }
     Ok(probe(field.ty, krate))
 }
@@ -400,7 +641,7 @@ fn named(fields: &[ast::Field<'_>], krate: &syn::Path) -> Result<TokenStream> {
         }
         let read = attrs.name().deserialize_name();
         let written = attrs.name().serialize_name();
-        let mut flags = defaulted(attrs.default()).unwrap_or_default();
+        let mut flags = String::new();
         if attrs.skip_serializing() {
             flags.push_str(", never written");
         }
@@ -410,7 +651,21 @@ fn named(fields: &[ast::Field<'_>], krate: &syn::Path) -> Result<TokenStream> {
         if read != written {
             flags.push_str(", written under another name");
         }
-        lines.push(quote!({ let form = #form; body.line(#read, &form, #flags); }));
+        let default = default_of(field, krate)?;
+        let left_out = attrs.skip_serializing_if().map_or_else(
+            || quote!(::std::option::Option::None),
+            |when| {
+                let when = quote!(#when).to_string().replace(' ', "");
+                quote!(::std::option::Option::Some(#when))
+            },
+        );
+        lines.push(quote!({
+            let form = #form;
+            let default: ::std::option::Option<::std::string::String> = #default;
+            body.field(&#krate::stored::Field {
+                name: #read, form: &form, default, left_out: #left_out, flags: #flags,
+            });
+        }));
         for alias in other_names(attrs.aliases(), read, written) {
             lines.push(quote!(body.alias(#alias, #read);));
         }
@@ -425,10 +680,24 @@ fn positions(fields: &[ast::Field<'_>], krate: &syn::Path) -> Result<TokenStream
         .filter(|field| !(field.attrs.skip_serializing() && field.attrs.skip_deserializing()))
         .enumerate()
         .map(|(at, field)| {
-            let form = part(field, krate)?;
+            let form = if field.attrs.skip_serializing_if().is_some() {
+                unknown(
+                    "it is left out of a row at times, and those after it then take its place",
+                    krate,
+                )
+            } else {
+                part(field, krate)?
+            };
             let at = at.to_string();
-            let default = defaulted(field.attrs.default()).unwrap_or_default();
-            Ok(quote!({ let form = #form; body.line(#at, &form, #default); }))
+            let default = default_of(field, krate)?;
+            Ok(quote!({
+                let form = #form;
+                let default: ::std::option::Option<::std::string::String> = #default;
+                body.field(&#krate::stored::Field {
+                    name: #at, form: &form, default, left_out: ::std::option::Option::None,
+                    flags: "",
+                });
+            }))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(quote!(#(#lines)*))
@@ -439,10 +708,14 @@ fn variant(variant: &ast::Variant<'_>, krate: &syn::Path) -> Result<TokenStream>
     if attrs.skip_serializing() && attrs.skip_deserializing() {
         return Ok(quote!());
     }
-    let form = if let Some(form) = stated(&variant.original.attrs)? {
-        custom(&form)
+    let form = if let Some(form) = attribute::<Stated>(&variant.original.attrs, "stored_as")? {
+        custom(&form, &quote!(Self), None, krate)
     } else if attrs.serialize_with().is_some() || attrs.deserialize_with().is_some() {
-        unknown("a variant with a serde function of its own", krate)
+        unknown(
+            "a serde function of its own writes or reads the variant. State the form with \
+             `#[stored_as(\"...\", sample = Self::...)]` on it",
+            krate,
+        )
     } else {
         match (&variant.style, variant.fields.as_slice()) {
             (ast::Style::Unit, _) => quote!("nothing".to_owned()),
@@ -453,11 +726,23 @@ fn variant(variant: &ast::Variant<'_>, krate: &syn::Path) -> Result<TokenStream>
                 } else {
                     positions(fields, krate)?
                 };
-                quote!({
-                    let mut body = #krate::stored::Body::default();
-                    #lines
-                    body.inline()
-                })
+                if fields.iter().any(|field| field.attrs.flatten()) {
+                    let name = variant.ident.to_string();
+                    let place = place(&name);
+                    quote!(shapes.define(
+                        ::std::any::type_name::<Self>(), #place, #name, |shapes| {
+                            let mut body = #krate::stored::Body::new("");
+                            #lines
+                            body
+                        }
+                    ))
+                } else {
+                    quote!({
+                        let mut body = #krate::stored::Body::new("");
+                        #lines
+                        body.inline()
+                    })
+                }
             }
         }
     };
@@ -484,29 +769,38 @@ fn variant(variant: &ast::Variant<'_>, krate: &syn::Path) -> Result<TokenStream>
 
 #[cfg(test)]
 mod tests {
-    use super::may_release;
+    use super::{ReadsThere, is_released, names_each};
 
     #[test]
-    fn a_changed_type_goes_out_in_a_breaking_release_only() {
-        for (opened, version, may) in [
-            ("6.2.0", "6.2.0", true),
-            ("6.2.0", "6.3.0", false),
-            ("6.2.0", "6.2.1", false),
-            ("6.2.0", "7.0.0", true),
-            ("6.2.0", "7.0.0-canary.1", true),
-            ("0.9.6", "0.9.7", false),
-            ("0.9.6", "0.10.0", true),
-            ("0.9.6", "1.0.0", true),
-            ("4.0.0-canary.175", "4.0.0-canary.176", true),
+    fn a_published_crate_has_no_open_major() {
+        assert!(is_released("major 2\n\nat 2\nnot released, since 6.2.0\n").is_err());
+        assert!(is_released("major 2\n\nat 2\nreleased in 7.0.0, sealed x\n").is_ok());
+        assert!(is_released("").is_ok());
+    }
+
+    #[test]
+    fn a_reader_of_a_moved_type_names_every_major_once() {
+        for (reads, until, may) in [
+            (&[(1, 1)][..], 2, true),
+            (&[(1, 1), (2, 4)], 5, true),
+            (&[(0, 3)], 4, true),
+            (&[(1, 1)], 3, false),
+            (&[(1, 3)], 3, false),
+            (&[(1, 1), (3, 3)], 4, false),
+            (&[(1, 2), (2, 3)], 4, false),
+            (&[(2, 2), (1, 1)], 2, false),
+            (&[(2, 1)], 2, false),
+            (&[], 1, false),
         ] {
-            let text = format!("# about\n\nmajor 7\nopened on {opened}\n\nat 7\n");
-            assert_eq!(
-                may_release(&text, version).is_ok(),
-                may,
-                "{opened} {version}"
-            );
+            let reads: Vec<_> = reads
+                .iter()
+                .map(|(from, to)| ReadsThere {
+                    from: *from,
+                    to: *to,
+                    read: syn::parse_quote!(reader),
+                })
+                .collect();
+            assert_eq!(names_each(&reads, until).is_ok(), may, "{until}");
         }
-        assert!(may_release("major 7\n\nat 7\n", "6.2.1").is_ok());
-        assert!(may_release("", "1.0.0").is_ok());
     }
 }

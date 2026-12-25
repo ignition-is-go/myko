@@ -187,10 +187,13 @@ fn take_marker_attr(input_struct: &mut syn::ItemStruct, attr_name: &str) -> bool
 /// Takes the stored form of a type from its definition, as serde writes it.
 ///
 /// `#[myko_item]` and `#[myko_subtype]` derive it. Derive it for any other
-/// type inside a stored one that derives serde. `#[stored_as("...")]` on a
-/// field, a variant or the type states the form of a part whose serde is
-/// written by hand. See `myko::stored`.
-#[proc_macro_derive(Stored, attributes(stored_as))]
+/// type inside a stored one that derives serde.
+///
+/// `#[stored_as("...", sample = value)]` on a field, a variant or the type
+/// states the form of a part whose serde is written by hand, and
+/// `#[stored_default("...")]` says what a default is that is another value each
+/// time. See `myko::stored`.
+#[proc_macro_derive(Stored, attributes(stored_as, stored_default))]
 pub fn derive_stored(input: TokenStream) -> TokenStream {
     stored::derive(&parse_macro_input!(input as syn::DeriveInput), &myko_path())
         .unwrap_or_else(syn::Error::into_compile_error)
@@ -201,8 +204,8 @@ pub fn derive_stored(input: TokenStream) -> TokenStream {
 /// crate root. `gone("Name")` names a type the crate defined and does not
 /// define any more, with `reads(...)` for the shapes it had.
 ///
-/// A build fails when the crate's version says that a changed type goes out in
-/// a release that is not a breaking one. See `myko::stored`.
+/// A published crate whose newest major no release closed does not build. See
+/// `myko::stored`.
 #[proc_macro]
 pub fn stored_types(input: TokenStream) -> TokenStream {
     let gone = parse_macro_input!(input as stored::AllGone);

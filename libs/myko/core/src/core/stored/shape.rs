@@ -5,6 +5,9 @@ use std::{
     marker::PhantomData,
 };
 
+use serde::Serialize;
+use serde_json::Value;
+
 /// A type whose stored form is known.
 ///
 /// Derive it for a type that derives serde. For one whose serde is written by
@@ -33,7 +36,11 @@ pub trait Probed {
 
 impl<T: ?Sized> Probed for &Probe<T> {
     fn probed(self, _: &mut Shapes) -> String {
-        Shapes::unknown(std::any::type_name::<T>())
+        Shapes::unknown(&format!(
+            "the stored form of {} is not known. Derive `myko::Stored` for it if it derives serde, \
+             or state the form with `#[stored_as(\"...\", sample = ...)]` on the field",
+            std::any::type_name::<T>()
+        ))
     }
 }
 
@@ -43,9 +50,89 @@ impl<T: Stored + ?Sized> Probed for &&Probe<T> {
     }
 }
 
-/// What a form that is not known starts with. No text in quotes can hold it,
-/// because a quote in there is escaped.
-pub(super) const UNKNOWN: &str = "unknown \"";
+/// Finds the stored text of a value, or that its type does not derive serde.
+/// It works as [`Probed`] does.
+pub trait ProbedValue<T: ?Sized> {
+    fn value(self, of: &T) -> Option<Value>;
+}
+
+impl<T: ?Sized> ProbedValue<T> for &Probe<T> {
+    fn value(self, _: &T) -> Option<Value> {
+        None
+    }
+}
+
+impl<T: Serialize + ?Sized> ProbedValue<T> for &&Probe<T> {
+    fn value(self, of: &T) -> Option<Value> {
+        serde_json::to_value(of).ok()
+    }
+}
+
+/// How a form that is not known is written. The file never has one.
+const UNKNOWN: &str = "unknown ";
+
+/// Where `needle` starts in `text`, outside of quotes.
+fn outside(text: &str, needle: &str) -> Option<usize> {
+    let mut is_quoted = false;
+    let mut is_escaped = false;
+    for (at, letter) in text.char_indices() {
+        if is_escaped {
+            is_escaped = false;
+        } else if is_quoted && letter == '\\' {
+            is_escaped = true;
+        } else {
+            if !is_quoted && text.get(at..).is_some_and(|rest| rest.starts_with(needle)) {
+                return Some(at);
+            }
+            if letter == '"' {
+                is_quoted = !is_quoted;
+            }
+        }
+    }
+    None
+}
+
+/// Whether a struct with this head takes what a row lacks from its default.
+fn has_default(head: &str) -> bool {
+    head.starts_with("or ") || outside(head, " or ").is_some()
+}
+
+/// Why nothing can compare the part that `line` describes.
+pub(super) fn unknown_in(line: &str) -> Option<String> {
+    let at = outside(line, "unknown \"")?;
+    let text = line.get(at.saturating_add(UNKNOWN.len())..)?;
+    serde_json::Deserializer::from_str(text)
+        .into_iter::<String>()
+        .next()?
+        .ok()
+}
+
+/// `value` as one text, whatever the order of its fields.
+fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(fields) => {
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_by_key(|(name, _)| *name);
+            let fields: Vec<_> = fields
+                .into_iter()
+                .map(|(name, value)| {
+                    format!("{}:{}", Value::from(name.as_str()), canonical(value))
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(all) => {
+            let all: Vec<_> = all.iter().map(canonical).collect();
+            format!("[{}]", all.join(","))
+        }
+        plain => plain.to_string(),
+    }
+}
+
+/// How often a value is made to see that it is always the same one. A set of
+/// two entries comes in either order, so this many agree by chance once in
+/// some ten thousand times.
+const MADE: usize = 16;
 
 /// A field name or a tag as a shape writes it. A plain name stands bare.
 fn named(name: &str) -> String {
@@ -93,6 +180,45 @@ impl Body {
         });
     }
 
+    /// A field, with what decides whether a row has it and what it is without.
+    pub fn field(&mut self, field: &Field<'_>) {
+        let Field {
+            name,
+            form,
+            default,
+            left_out,
+            flags,
+        } = field;
+        let is_optional = form.ends_with('?');
+        // Without a value an optional field is null already.
+        let default = default
+            .as_deref()
+            .filter(|default| !(is_optional && *default == "null"));
+        let mut text = default.map_or_else(String::new, |default| format!(" or {default}"));
+        if let Some(when) = left_out {
+            let has_value = is_optional || default.is_some() || has_default(&self.head);
+            if !has_value {
+                let why = format!(
+                    "it is left out of a row when {when} says so, and a row without it is not \
+                     read. Give it a default"
+                );
+                self.line(name, &Shapes::unknown(&why), "");
+                return;
+            }
+            let says_null = is_optional && when.rsplit("::").next() == Some("is_none");
+            if !says_null {
+                text.push_str(&format!(", left out when {when:?}"));
+            }
+        }
+        text.push_str(flags);
+        self.line(name, form, &text);
+    }
+
+    /// The field in which serde writes the name of a struct.
+    pub fn tag(&mut self, tag: &str, name: &str) {
+        self.line(tag, &format!("the name {name:?}"), "");
+    }
+
     /// Another name that `of` is read from.
     pub fn alias(&mut self, name: &str, of: &str) {
         self.line(name, &format!("alias of {}", named(of)), "");
@@ -103,55 +229,108 @@ impl Body {
         self.lines.push(format!("..: {form}"));
     }
 
-    fn sorted(mut self) -> Self {
-        if !self.is_ordered {
-            self.lines.sort();
-        }
-        self
-    }
-
-    /// This on one line, for the fields of a variant.
+    /// This on one line, for the fields of a variant. No part of another type
+    /// is among them, since the order of such parts would be that in which the
+    /// types were found.
     #[must_use]
-    pub fn inline(self) -> String {
-        format!("{{{}}}", self.sorted().lines.join(", "))
+    pub fn inline(mut self) -> String {
+        self.lines.sort();
+        format!("{{{}}}", self.lines.join(", "))
     }
 }
+
+/// A field as its definition states it.
+pub struct Field<'a> {
+    pub name: &'a str,
+    pub form: &'a str,
+    /// The text of the value it takes when a row does not have it.
+    pub default: Option<String>,
+    /// What says that a row is written without it.
+    pub left_out: Option<&'a str>,
+    pub flags: &'a str,
+}
+
+/// What tells one type from another: where it is defined, with the version of
+/// its crate, and its path. Two versions of a crate have types of one path.
+type Key = (&'static str, String);
 
 /// The types found while the form of a stored type is taken.
 #[derive(Default)]
 pub struct Shapes {
-    by_path: HashMap<&'static str, usize>,
-    found: Vec<(&'static str, &'static str, Body)>,
+    by_key: HashMap<Key, usize>,
+    found: Vec<(Key, &'static str, Body)>,
 }
 
 impl Shapes {
     /// Records the parts of a type once, and answers with a reference to it.
-    /// `path` tells types with one name apart.
+    /// `path` and the place of its definition tell types of one name apart.
     pub fn define(
         &mut self,
         path: &'static str,
+        place: impl Into<String>,
         name: &'static str,
         parts: impl FnOnce(&mut Self) -> Body,
     ) -> String {
-        if let Some(at) = self.by_path.get(path) {
+        let key = (path, place.into());
+        if let Some(at) = self.by_key.get(&key) {
             return format!("@{at}");
         }
         let at = self.found.len();
-        self.by_path.insert(path, at);
+        self.by_key.insert(key.clone(), at);
         // The place is taken before the parts are looked at, so a type that
         // holds itself ends here.
-        self.found.push((path, name, Body::default()));
-        let body = parts(self).sorted();
+        self.found.push((key, name, Body::default()));
+        let body = parts(self);
         if let Some((_, _, place)) = self.found.get_mut(at) {
             *place = body;
         }
         format!("@{at}")
     }
 
+    /// The form of a struct of one field without a name, which is written as
+    /// that field. An optional one is not null when a row does not have it, as
+    /// the field alone would be.
+    #[must_use]
+    pub fn newtype(form: String) -> String {
+        if form.ends_with('?') {
+            format!("only<{form}>")
+        } else {
+            form
+        }
+    }
+
+    /// The form that an author states in words, with the stored text of the
+    /// values that show it.
+    #[must_use]
+    pub fn stated(form: &str, samples: &[String]) -> String {
+        format!("custom {form:?} as {}", samples.join(", "))
+    }
+
+    /// The stored text of the value that `make` gives. `None` from it says
+    /// that the type of the value does not derive serde.
+    pub fn text(make: impl Fn() -> Option<Value>) -> String {
+        let mut text: Option<String> = None;
+        for _ in 0..MADE {
+            let Some(next) = make().as_ref().map(canonical) else {
+                return Self::unknown(
+                    "a value it states has no stored text, as its type does not derive serde's \
+                     Serialize. State it with `#[stored_default(\"...\")]`",
+                );
+            };
+            if text.replace(next.clone()).is_some_and(|text| text != next) {
+                return Self::unknown(
+                    "a value it states is another one each time. Say what it is with \
+                     `#[stored_default(\"...\")]`",
+                );
+            }
+        }
+        text.unwrap_or_default()
+    }
+
     /// The form of something whose serde says nothing of it.
     #[must_use]
     pub fn unknown(what: &str) -> String {
-        format!("unknown {what:?}")
+        format!("{UNKNOWN}{}", Value::from(what))
     }
 
     /// The definitions under names a person can read, and the name of each
@@ -163,11 +342,11 @@ impl Shapes {
             *count = count.saturating_add(1);
         }
         let mut order: Vec<usize> = (0..self.found.len()).collect();
-        order.sort_by_key(|at| self.found.get(*at).map(|(path, ..)| *path));
+        order.sort_by_key(|at| self.found.get(*at).map(|(key, ..)| key));
         let mut taken = BTreeSet::new();
         let mut names = BTreeMap::new();
         for at in order {
-            let Some((path, name, _)) = self.found.get(at) else {
+            let Some(((path, _), name, _)) = self.found.get(at) else {
                 continue;
             };
             let plain = if paths.get(name) == Some(&1) {
@@ -199,9 +378,15 @@ impl Shapes {
             .iter()
             .enumerate()
             .filter_map(|(at, (_, _, body))| {
+                let mut lines: Vec<_> = body.lines.iter().map(|line| renamed(line)).collect();
+                // By the names, and not by the order in which the types were
+                // found.
+                if !body.is_ordered {
+                    lines.sort();
+                }
                 let def = Def {
                     head: body.head.clone(),
-                    lines: body.lines.iter().map(|line| renamed(line)).collect(),
+                    lines,
                 };
                 Some((names.get(&at.to_string())?.clone(), def))
             })
@@ -309,20 +494,22 @@ impl Def {
 
     /// The fields that a value must have to be read.
     pub(super) fn needed(&self) -> impl Iterator<Item = &str> {
-        let all_default = self.head.contains(" or ") || self.head.starts_with("or ");
+        let all_default = has_default(&self.head);
         self.lines.iter().filter_map(move |line| {
             let (name, form) = line.split_once(": ")?;
-            let form = form
-                .strip_suffix(", written under another name")
+            let plain = [", left out when ", ", never written", ", written under "]
+                .into_iter()
+                .filter_map(|flag| outside(form, flag))
+                .min()
+                .and_then(|at| form.get(..at))
                 .unwrap_or(form);
-            let form = form.strip_suffix(", never written").unwrap_or(form);
             let may_lack = all_default
                 || name == ".."
-                || form.starts_with("alias of ")
-                || form.ends_with('?')
-                || form.ends_with(" or default")
-                || form.ends_with(", never read")
-                || (form.contains(" or \"") && form.ends_with('"'));
+                || plain.starts_with("alias of ")
+                || plain.starts_with("the name ")
+                || plain.ends_with('?')
+                || outside(plain, " or ").is_some()
+                || outside(plain, ", never read").is_some();
             (!may_lack).then_some(name)
         })
     }
@@ -335,43 +522,61 @@ pub(super) struct Shape<'a> {
     pub types: &'a Defs,
 }
 
+/// Pairs of types that are taken to be the same while their parts are looked
+/// at. Two types that hold themselves are equal when nothing that can be
+/// reached from both differs, so a pair is looked at once.
+type Paired = BTreeSet<(String, String)>;
+
 impl Shape<'_> {
     /// Whether the two describe the same values. The names of the types
     /// inside play no part.
     pub fn is_same_as(&self, other: &Shape<'_>) -> bool {
-        let mut left = vec![(self.def, other.def)];
-        // Two types that hold themselves are equal when nothing that can be
-        // reached from both differs. So a pair is looked at once.
-        let mut seen = BTreeSet::new();
-        while let Some((one, two)) = left.pop() {
-            if one.head != two.head || one.lines.len() != two.lines.len() {
-                return false;
-            }
-            for (one, two) in one.lines.iter().zip(&two.lines) {
-                let (one, two) = (pieces(one), pieces(two));
-                if one.len() != two.len() {
-                    return false;
-                }
-                for pair in one.into_iter().zip(two) {
-                    match pair {
-                        (Piece::Text(one), Piece::Text(two)) if one == two => {}
-                        (Piece::Type(one), Piece::Type(two)) => {
-                            if !seen.insert((one.to_owned(), two.to_owned())) {
-                                continue;
-                            }
-                            let (Some(one), Some(two)) =
-                                (self.types.get(one), other.types.get(two))
-                            else {
-                                return false;
-                            };
-                            left.push((one, two));
-                        }
-                        _ => return false,
+        self.is_def_same(self.def, other, other.def, &mut Paired::new())
+    }
+
+    fn is_def_same(&self, one: &Def, other: &Shape<'_>, two: &Def, paired: &mut Paired) -> bool {
+        if one.head != two.head || one.lines.len() != two.lines.len() {
+            return false;
+        }
+        // Whole types among the parts have no name of their own, so they are
+        // in the order of their types' names, which say nothing.
+        let is_part = |line: &&String| line.starts_with("..: ");
+        let (parts, lines): (Vec<_>, Vec<_>) = one.lines.iter().partition(is_part);
+        let (mut left, others): (Vec<_>, Vec<_>) = two.lines.iter().partition(is_part);
+        lines.len() == others.len()
+            && lines
+                .into_iter()
+                .zip(others)
+                .all(|(one, two)| self.is_line_same(one, other, two, paired))
+            && parts.into_iter().all(|one| {
+                let found = left.iter().position(|two| {
+                    let mut tried = paired.clone();
+                    let is_same = self.is_line_same(one, other, two, &mut tried);
+                    if is_same {
+                        *paired = tried;
+                    }
+                    is_same
+                });
+                found.map(|at| left.swap_remove(at)).is_some()
+            })
+    }
+
+    fn is_line_same(&self, one: &str, other: &Shape<'_>, two: &str, paired: &mut Paired) -> bool {
+        let (one, two) = (pieces(one), pieces(two));
+        one.len() == two.len()
+            && one.into_iter().zip(two).all(|pair| match pair {
+                (Piece::Text(one), Piece::Text(two)) => one == two,
+                (Piece::Type(one), Piece::Type(two)) => {
+                    if !paired.insert((one.to_owned(), two.to_owned())) {
+                        return true;
+                    }
+                    match (self.types.get(one), other.types.get(two)) {
+                        (Some(one), Some(two)) => self.is_def_same(one, other, two, paired),
+                        _ => false,
                     }
                 }
-            }
-        }
-        true
+                _ => false,
+            })
     }
 }
 
@@ -444,15 +649,33 @@ mod tests {
         let lines = [
             "..: @Inner",
             "a: string?",
-            "b: u32 or default",
+            "b: u32 or 0",
             "c: u32 or \"path::to\"",
-            "d: u32 or default, never written",
+            "d: u32 or 0, never written",
             "e: alias of f",
             "f: list<u32?>",
-            "g: custom \"x\"",
+            "g: custom \"this or that\" as \"x\"",
+            "h: string or \"a, never written\", left out when \"f\", written under another name",
+            "i: only<u32?>",
+            "j: the name \"S\"",
+            "k: u32, never read",
+            "l: u32, left out when \"this or that\"",
         ];
-        assert_eq!(def("", &lines).needed().collect::<Vec<_>>(), ["f", "g"]);
-        assert_eq!(def("or default", &lines).needed().count(), 0);
+        let needed = ["f", "g", "i", "l"];
+        assert_eq!(def("", &lines).needed().collect::<Vec<_>>(), needed);
+        assert_eq!(def("no other fields", &lines).needed().count(), 4);
+        assert_eq!(def("or {\"f\":1}", &lines).needed().count(), 0);
+        let both = def("no other fields or {}", &lines);
+        assert_eq!(both.needed().count(), 0);
+    }
+
+    #[test]
+    fn what_is_not_known_is_never_a_text_that_somebody_states() {
+        let line = format!("a: list<{}>", Shapes::unknown("why \"so\""));
+        assert_eq!(unknown_in(&line).as_deref(), Some("why \"so\""));
+        for stated in [r#"a: string or "unknown ""#, r#"a: custom "unknown \"x\"" as "y""#] {
+            assert_eq!(unknown_in(stated), None, "{stated}");
+        }
     }
 
     #[test]

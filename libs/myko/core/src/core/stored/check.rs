@@ -7,15 +7,17 @@ use std::{
 
 use super::{
     Gone, Shapes, StoredItem, StoredTypes,
-    file::{Entry, File, Section, moved},
+    file::{Entry, FIRST, File, Section, State, moved},
     lineage::{linked, unread},
-    shape::{Defs, Shape, UNKNOWN},
+    shape::{Defs, Shape, unknown_in},
 };
 
-/// Set to `write` to record what changed, as a new major when a release may
-/// have the newest one. Set to `amend` to change the newest major all the
-/// same. That is right only while no build that anyone keeps the data of has
-/// it.
+/// What the check does besides checking.
+///
+/// `write` records what changed: in the newest major while no release has it,
+/// and else in a new one. `release` closes the newest major, and refuses what
+/// must not be released. A release runs it on the version it is about to have,
+/// before it makes a tag.
 const ENV: &str = "MYKO_STORED_TYPES";
 
 const COMMAND: &str = "Run: MYKO_STORED_TYPES=write cargo test --test stored_types";
@@ -83,7 +85,8 @@ impl Code {
         }
     }
 
-    /// What nobody can compare, because its serde says nothing of its form.
+    /// What nobody can compare, because its definition does not say what is
+    /// stored.
     fn unknown(&self) -> Vec<String> {
         let stored = self.stored.iter().map(|(name, entry)| (name, &entry.def));
         stored
@@ -91,51 +94,107 @@ impl Code {
             .flat_map(|(name, def)| {
                 std::iter::once(&def.head)
                     .chain(&def.lines)
-                    .filter(|line| line.contains(UNKNOWN))
-                    .map(move |line| {
-                        format!(
-                            "{name} has a part whose stored form is not known: {line}. Derive \
-                             `myko::Stored` for its type if it derives serde, or state the form \
-                             with `#[stored_as(\"...\")]` on the field"
-                        )
+                    .filter_map(move |line| {
+                        let why = unknown_in(line)?;
+                        let part = line.split_once(": ").map_or("", |(part, _)| part);
+                        Some(format!("{name} {part}: {why}"))
                     })
             })
             .collect()
+    }
+
+    /// Every type that says it was `old`.
+    fn heirs(&self, old: &str) -> Vec<&str> {
+        self.stored
+            .iter()
+            .filter(|(_, entry)| entry.was.contains(old))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    /// Why `name`, which this crate defines, may not have the rows that are
+    /// stored under it. A name belongs to one type for good: a row that was
+    /// written for another one would be read as this one.
+    fn taken(&self, name: &str, entry: &Entry, base: &File) -> Option<String> {
+        if base.history(name).is_empty() || base.newest().contains_key(name) {
+            return None;
+        }
+        let last = base.latest(name);
+        let is_back =
+            entry.was.contains(last) && (last == name || !self.stored.contains_key(last));
+        let what = if last == name {
+            "a type that is gone".to_owned()
+        } else {
+            format!("a type that is now {last}")
+        };
+        (!is_back).then(|| {
+            format!(
+                "{name} was the name of {what}. A store may still have its rows, and would read \
+                 them as this type. Take another name. Only if this is the same type, and has its \
+                 name again, say `was(\"{last}\")`"
+            )
+        })
+    }
+
+    /// Whether `name` takes the rows of `old`, which `base` has the last word
+    /// on: `true` when that is recorded now, `false` when it is already.
+    fn takes(&self, name: &str, old: &str, base: &File) -> Result<bool, String> {
+        if old != name && self.stored.contains_key(old) {
+            return Err(format!(
+                "{name} says it was {old}, and {old} is still defined"
+            ));
+        }
+        if let [first, second, ..] = self.heirs(old).as_slice() {
+            return Err(format!(
+                "{first} and {second} both say they were {old}. Its rows can be of one of them"
+            ));
+        }
+        if base.history(old).is_empty() {
+            return Err(format!(
+                "{name} says it was {old}, and no major records {old}"
+            ));
+        }
+        let last = base.latest(old);
+        if last == old {
+            // Either it has the name still, or it is gone and comes back.
+            return Ok(old != name || !base.newest().contains_key(name));
+        }
+        let takes_last = || self.stored.get(name).is_some_and(|one| one.was.contains(last));
+        if last == name || takes_last() {
+            return Ok(false);
+        }
+        Err(format!(
+            "{name} says it was {old}, and {old} is now {last}"
+        ))
     }
 
     /// What changed since the newest major of `base`, or why that cannot be
     /// recorded.
     fn since(&self, base: &File) -> Result<Section, Vec<String>> {
         let newest = base.newest();
-        let renamed = base.renamed();
         let mut wrong = self.unknown();
         let mut section = Section::default();
         for (name, entry) in &self.stored {
-            if let Some(new) = renamed.get(name.as_str()) {
-                wrong.push(format!(
-                    "{name} was the name of a type that is now {new}. A store may still have its \
-                     rows, so take another name"
-                ));
-            }
-            let known = base.names_of(name);
+            wrong.extend(self.taken(name, entry, base));
             let before = newest.get(name.as_str());
             let moved = base.moved_to(name);
             let mut was = BTreeSet::new();
             for old in &entry.was {
-                if old.contains('/') {
-                    if !moved.contains_key(old.as_str()) {
-                        was.insert(old.clone());
+                let is_new = if old.contains('/') {
+                    match self.heirs(old).as_slice() {
+                        [first, second, ..] => Err(format!(
+                            "{first} and {second} both say they were {old}. Its rows can be of \
+                             one of them"
+                        )),
+                        _ => Ok(!moved.contains_key(old.as_str())),
                     }
-                } else if self.stored.contains_key(old) {
-                    wrong.push(format!(
-                        "{name} says it was {old}, and {old} is still defined"
-                    ));
-                } else if newest.contains_key(old.as_str()) {
-                    was.insert(old.clone());
-                } else if !known.contains(&old.as_str()) {
-                    wrong.push(format!(
-                        "{name} says it was {old}, and no major records {old}"
-                    ));
+                } else {
+                    self.takes(name, old, base)
+                };
+                match is_new {
+                    Ok(true) => drop(was.insert(old.clone())),
+                    Ok(false) => {}
+                    Err(why) => wrong.push(why),
                 }
             }
             for old in moved.keys().filter(|old| !entry.was.contains(**old)) {
@@ -221,48 +280,80 @@ impl Code {
     }
 
     /// `file` with what changed.
-    pub fn record(&self, file: &File, amends: bool) -> Result<File, Vec<String>> {
+    pub fn record(&self, file: &File) -> Result<File, Vec<String>> {
+        let version = Version::parse(&self.version);
         let Some(newest) = file.major() else {
-            let version = Version::parse(&self.version);
-            let mut first = File {
-                takes_zero: version.major == 0,
-                ..File::default()
+            // Builds from before the file may have written rows of these
+            // shapes, so the first major is never open.
+            let first = Section {
+                state: State::Released(FIRST.to_owned()),
+                ..self.since(file)?
             };
-            first
-                .sections
-                .insert(version.major.max(1), self.since(file)?);
-            return Ok(first);
+            let major = file.starts_at.unwrap_or_else(|| version.major.max(1));
+            return Ok(File {
+                starts_at: None,
+                takes_zero: file.starts_at.is_none() && version.major == 0,
+                sections: BTreeMap::from([(major, first)]),
+            });
         };
-        let is_open = file
-            .opened
-            .as_ref()
-            .is_some_and(|on| !Version::parse(on).may_have_been_followed_by(&self.version));
         let mut base = file.clone();
-        if amends || is_open {
+        let is_open = file.open_since().is_some();
+        if is_open {
             base.sections.remove(&newest);
-            if base.sections.is_empty() {
-                let mut first = file.clone();
-                first.sections.insert(newest, self.since(&base)?);
-                return Ok(first);
-            }
         }
         let section = self.since(&base)?;
-        if section.is_empty() {
-            if base.sections.len() < file.sections.len() {
-                base.opened = None;
-                return Ok(base);
-            }
-            return Ok(file.clone());
+        if !section.is_empty() {
+            let major = if is_open {
+                newest
+            } else {
+                version.major_after(newest)
+            };
+            let state = State::Open {
+                since: self.version.clone(),
+            };
+            base.sections.insert(major, Section { state, ..section });
         }
-        let version = Version::parse(&self.version);
-        let major = if amends || is_open {
-            newest
-        } else {
-            version.major_after(newest)
-        };
-        base.sections.insert(major, section);
-        base.opened = (!version.is_unset()).then(|| self.version.clone());
         Ok(base)
+    }
+
+    /// `file` as the release of this version has it: with the newest major
+    /// closed.
+    ///
+    /// # Errors
+    ///
+    /// Says what must be put right before there is a release.
+    pub fn release(&self, file: &File) -> Result<File, Vec<String>> {
+        let wrong = self.problems(file);
+        if !wrong.is_empty() {
+            return Err(wrong);
+        }
+        let mut released = file.clone();
+        let Some(mut newest) = released.sections.last_entry() else {
+            return Ok(released);
+        };
+        if let State::Open { since } = &newest.get().state {
+            if !Version::parse(since).may_break_as(&self.version) {
+                return Err(vec![format!(
+                    "a stored type changed since {since}, and {} is no breaking release. A build \
+                     of {since} holds the rows of this one. Release it as a breaking change, with \
+                     `!` in the header of a commit",
+                    self.version
+                )]);
+            }
+            newest.get_mut().state = State::Released(format!("in {}", self.version));
+        }
+        Ok(released)
+    }
+
+    /// Whether the version that the newest major was last changed on is still
+    /// this one. A release compares its version with that.
+    fn is_behind(&self, file: &File) -> Option<String> {
+        let since = file.open_since().filter(|since| *since != self.version)?;
+        Some(format!(
+            "the newest major of stored-types.txt is of a change since {since}, and the crate is \
+             at {} now. {COMMAND}",
+            self.version
+        ))
     }
 }
 
@@ -304,11 +395,15 @@ impl<'a> Version<'a> {
         next.max(newest.saturating_add(1))
     }
 
-    /// Whether `now` can be a release of a change that was made on this
-    /// version. `myko-macros` refuses to build one that cannot.
-    fn may_have_been_followed_by(&self, now: &str) -> bool {
+    /// Whether a release as `now` tells who takes it that a change since this
+    /// version is a breaking one. A crate that no release stamps tells nothing
+    /// by its version.
+    fn may_break_as(&self, now: &str) -> bool {
         let now = Version::parse(now);
-        if self.is_early || self.is_unset() {
+        if self.is_unset() || now.is_unset() {
+            return true;
+        }
+        if self.is_early {
             return self.text != now.text;
         }
         if self.major > 0 {
@@ -319,8 +414,9 @@ impl<'a> Version<'a> {
     }
 }
 
-/// Checks the file in `directory` against the types of `package`, and records
-/// what changed when `MYKO_STORED_TYPES` says so.
+/// Checks the file in `directory` against the types of `package`. With
+/// `MYKO_STORED_TYPES=write` it records what changed first, and with `release`
+/// it closes the newest major.
 ///
 /// # Errors
 ///
@@ -339,14 +435,26 @@ pub fn check_crate(package: &str, directory: &str) -> Result<(), String> {
     let text = std::fs::read_to_string(&path).map_err(failed)?;
     let mut file = File::parse(&text)?;
     let code = Code::of(linked);
-    let asked = std::env::var(ENV).unwrap_or_default();
-    if asked == "write" || asked == "amend" {
-        file = code
-            .record(&file, asked == "amend")
-            .map_err(|wrong| listed(package, &wrong))?;
-        let now = file.to_string();
-        if now != text {
-            std::fs::write(&path, now).map_err(failed)?;
+    let told = |wrong: Vec<String>| listed(package, &wrong);
+    match std::env::var(ENV).as_deref().unwrap_or_default() {
+        "" => {
+            if let Some(why) = code.is_behind(&file) {
+                return Err(told(vec![why]));
+            }
+        }
+        asked => {
+            file = match asked {
+                "write" => code.record(&file),
+                "release" => code.release(&file),
+                _ => Err(vec![format!(
+                    "{ENV} is {asked}, and it can be `write` or `release`"
+                )]),
+            }
+            .map_err(told)?;
+            let now = file.to_string();
+            if now != text {
+                std::fs::write(&path, now).map_err(failed)?;
+            }
         }
     }
     let wrong = code.problems(&file);

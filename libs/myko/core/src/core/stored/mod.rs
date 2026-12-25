@@ -47,7 +47,7 @@ mod shape;
 pub use check::{check_crate, problems, without_file};
 pub use lineage::{Linked, Source, Unread, linked, read_row, sources};
 use serde_json::Value;
-pub use shape::{Body, Probe, Probed, Shapes, Stored};
+pub use shape::{Body, Field, Probe, Probed, ProbedValue, Shapes, Stored};
 
 /// Reads the value of one field as the next recorded shape has it. `None`
 /// when it is not a value the older shape can hold.
@@ -88,9 +88,20 @@ pub struct MovedFrom {
     pub package: &'static str,
     /// The first major of that crate that no longer defines the type.
     pub until: u32,
-    /// Readers of the shapes it had there. The last one gives the first
-    /// shape the type has here.
-    pub reads: &'static [Reads],
+    /// Readers of the shapes it had there, by all the majors each reads. The
+    /// last one gives the first shape the type has here.
+    pub reads: &'static [ReadsThere],
+}
+
+/// A reader of a shape that a type had in another crate. The file here does
+/// not say which majors had that shape, so the reader names each. A row of one
+/// that none names is held.
+#[derive(Clone, Copy)]
+pub struct ReadsThere {
+    pub from: u32,
+    /// The last major with that shape.
+    pub to: u32,
+    pub read: ReadField,
 }
 
 /// A stored type as its definition states it. `#[myko_item]` submits one.
@@ -134,15 +145,28 @@ macro_rules! check_stored_types {
     };
 }
 
-/// States the stored form of a type whose serde is written by hand.
+/// States the stored form of a type whose serde is written by hand, with one
+/// or more values whose stored text the file records.
 ///
-/// Change the text whenever the form changes. Nothing else can tell.
+/// A change of the form that changes the text of one of these values shows by
+/// itself. Change the words for one that does not. So give a value of each
+/// form the type has.
+///
+/// ```ignore
+/// myko::stored_as!(Span, "from and to with a dash", Span::new(1, 2));
+/// ```
 #[macro_export]
 macro_rules! stored_as {
-    ($ty:ty, $form:literal) => {
+    ($ty:ty, $form:literal, $($sample:expr),+ $(,)?) => {
         impl $crate::stored::Stored for $ty {
             fn stored(_: &mut $crate::stored::Shapes) -> String {
-                format!("custom {:?}", $form)
+                use $crate::stored::ProbedValue as _;
+                $crate::stored::Shapes::stated($form, &[$({
+                    $crate::stored::Shapes::text(|| {
+                        let sample: $ty = $sample;
+                        (&&<$crate::stored::Probe<$ty> as Default>::default()).value(&sample)
+                    })
+                }),+])
             }
         }
     };

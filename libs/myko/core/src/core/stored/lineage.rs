@@ -9,29 +9,10 @@ use std::{
 use serde_json::{Map, Value};
 
 use super::{
-    Reads, StoredItem, StoredTypes, Was,
+    MovedFrom, ReadField, Reads, ReadsThere, StoredItem, StoredTypes, Was,
     check::Code,
     file::{File, Recorded, moved},
 };
-
-/// Every recorded shape of `name` and of the names it took later, the oldest
-/// first, each with the name it was recorded under.
-fn sequence<'a>(file: &'a File, name: &'a str) -> Vec<(&'a str, Recorded<'a>)> {
-    let renamed = file.renamed();
-    let mut found = Vec::new();
-    let mut names = BTreeSet::new();
-    let mut next = Some(name);
-    while let Some(name) = next.filter(|name| names.insert(*name)) {
-        found.extend(file.history(name).into_iter().map(|one| (name, one)));
-        next = renamed.get(name).copied();
-    }
-    found
-}
-
-/// The name that `name` has in the newest major.
-fn latest<'a>(file: &'a File, name: &'a str) -> &'a str {
-    sequence(file, name).last().map_or(name, |(name, _)| *name)
-}
 
 /// The readers of each name that rows of the crate can be under.
 fn readers(file: &File, code: &Code) -> BTreeMap<String, &'static [Reads]> {
@@ -49,7 +30,7 @@ fn readers(file: &File, code: &Code) -> BTreeMap<String, &'static [Reads]> {
         .values()
         .flat_map(|section| section.stored.keys())
         .filter_map(|name| {
-            let last = latest(file, name);
+            let last = file.latest(name);
             let reads = live.get(last).or_else(|| gone.get(last))?;
             Some((name.clone(), *reads))
         })
@@ -67,10 +48,13 @@ pub(super) fn unread(file: &File, code: &Code) -> Vec<String> {
         .flat_map(|section| section.stored.keys().map(String::as_str))
         .collect();
     for name in names {
-        let sequence = sequence(file, name);
-        // Each step is looked at under the name it starts from.
-        for ((from, before), (to, after)) in sequence.iter().zip(sequence.iter().skip(1)) {
-            if *from != name || before.shape().is_same_as(&after.shape()) {
+        for before in file.history(name) {
+            // Each step is looked at under the name it starts from.
+            let line = file.line(name, before.major);
+            let Some((to, after)) = line.get(1) else {
+                continue;
+            };
+            if before.shape().is_same_as(&after.shape()) {
                 continue;
             }
             for (alias, of) in before.entry.def.aliases() {
@@ -91,7 +75,7 @@ pub(super) fn unread(file: &File, code: &Code) -> Vec<String> {
                             .filter(|(_, of)| *of == field)
                             .map(|(alias, _)| alias),
                     )
-                    .any(|name| !lacks(before, name));
+                    .any(|name| !lacks(&before, name));
                 if !is_there {
                     wrong.push(format!(
                         "{to} has the field {field} since major {}, and the older rows have no \
@@ -100,7 +84,7 @@ pub(super) fn unread(file: &File, code: &Code) -> Vec<String> {
                     ));
                 }
             }
-            let last = latest(file, name);
+            let last = file.latest(name);
             let is_known = readers
                 .get(name)
                 .is_some_and(|reads| reads.iter().any(|one| one.from == before.major));
@@ -132,7 +116,7 @@ pub(super) fn unread(file: &File, code: &Code) -> Vec<String> {
                     )
                 };
                 wrong.push(format!(
-                    "{from} changed from major {} to {} ({to}), and nothing reads the older rows. \
+                    "{name} changed from major {} to {} ({to}), and nothing reads the older rows. \
                      Name a reader: {place}. `myko::stored::as_is` reads them as they are{without}",
                     before.major, after.major
                 ));
@@ -225,6 +209,13 @@ impl Linked {
         self.major
     }
 
+    /// Whether no release has the newest major yet. Its shapes can then still
+    /// change, and rows of a build like this one would be read wrong after.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.file.open_since().is_some()
+    }
+
     /// Why the file does not say how each row is read. A store writes no row
     /// of the crate while there is a reason, because it would put a wrong
     /// major on it.
@@ -241,37 +232,48 @@ impl Linked {
         }
     }
 
-    /// The reader for the step from `major` to the next, and the shape it
-    /// gives. `None` when the shape stays as it is.
+    /// What a row of `name` goes through from `major` to the next. It is
+    /// empty when the shape stays as it is. A type that had another name for a
+    /// time went through the shapes it had there.
     ///
     /// # Errors
     ///
     /// Returns an error when nothing says how the step is read.
-    fn step(&self, name: &str, major: u32) -> Result<Option<(Reads, Recorded<'_>)>, Unread> {
+    fn step(&self, name: &str, major: u32) -> Result<Vec<Hop<'_>>, Unread> {
         let first = self.file.first().ok_or(Unread)?;
         if major < first {
             return if major == 0 && self.file.takes_zero {
-                Ok(None)
+                Ok(Vec::new())
             } else {
                 Err(Unread)
             };
         }
-        let history = self.file.history(name);
-        let Some(at) = history
-            .iter()
-            .position(|one| one.major == major.saturating_add(1))
-        else {
-            return Ok(None);
-        };
-        let after = history.get(at).ok_or(Unread)?;
-        let before = at
-            .checked_sub(1)
-            .and_then(|at| history.get(at))
-            .ok_or(Unread)?;
-        if before.shape().is_same_as(&after.shape()) {
-            return Ok(None);
+        let to = major.saturating_add(1);
+        let is_recorded = |one: &Recorded<'_>| one.major == to;
+        if !self.file.history(name).iter().any(is_recorded) {
+            return Ok(Vec::new());
         }
-        Ok(Some((self.reader(name, before.major)?, *after)))
+        let mut line = self.file.line(name, major);
+        let end = line
+            .iter()
+            .position(|(now, one)| *now == name && one.major == to)
+            .ok_or(Unread)?;
+        line.truncate(end.saturating_add(1));
+        self.hops(&line)
+    }
+
+    /// The reader of each change along `line`.
+    fn hops<'a>(&self, line: &[(&str, Recorded<'a>)]) -> Result<Vec<Hop<'a>>, Unread> {
+        line.iter()
+            .zip(line.iter().skip(1))
+            .filter(|((_, before), (_, after))| !before.shape().is_same_as(&after.shape()))
+            .map(|((name, before), (_, after))| {
+                Ok(Hop {
+                    reads: self.reader(name, before.major)?,
+                    after: *after,
+                })
+            })
+            .collect()
     }
 
     fn reader(&self, name: &str, from: u32) -> Result<Reads, Unread> {
@@ -306,11 +308,38 @@ impl Linked {
         field: &str,
         value: &[u8],
     ) -> Result<Option<Vec<u8>>, Unread> {
-        match self.step(name, major)? {
-            None => Ok(Some(value.to_vec())),
-            Some((_, after)) if lacks(&after, field) => Ok(None),
-            Some((reads, _)) => apply(reads, field, value).map(Some).ok_or(Unread),
+        through(&self.step(name, major)?, field, value.to_vec()).ok_or(Unread)
+    }
+
+    /// Whether the rows of `name` were under another name, here or in another
+    /// crate, before this major. `None` when they never were. A change from
+    /// before it is under that other name.
+    #[must_use]
+    pub fn named_since(&self, name: &str) -> Option<u32> {
+        let renamed = self
+            .file
+            .sections
+            .iter()
+            .filter(|(_, section)| section.renamed().any(|(_, new)| new == name))
+            .map(|(major, _)| *major);
+        renamed.chain(self.file.moved_to(name).into_values()).max()
+    }
+
+    /// The major at which the type took the rows of `source`. A removal under
+    /// its name from then on is of a row that it had.
+    #[must_use]
+    pub fn took(&self, source: &Source) -> Option<u32> {
+        if let Some((was, from)) = source.was.and_then(|was| Some((was, was.moved.as_ref()?))) {
+            let text = moved(was.name, from);
+            return self.file.moved_to(source.now).get(text.as_str()).copied();
         }
+        let first = self.file.history(&source.name).first()?.major;
+        let line = self.file.line(&source.name, first);
+        line.iter()
+            .zip(line.iter().skip(1))
+            .filter(|((before, _), (after, _))| before != after)
+            .map(|(_, (_, record))| record.major)
+            .next_back()
     }
 
     /// A whole row of `name`, a type of this crate, written at `major`.
@@ -400,57 +429,62 @@ impl Linked {
             )
         };
         let mut value = value.to_vec();
-        let steps: Vec<(&str, Recorded<'_>)>;
-        if let Some((was, from)) = source.was.and_then(|was| Some((was, was.moved.as_ref()?))) {
-            let mut chain: Vec<Reads> = from.reads.to_vec();
-            chain.sort_by_key(|one| one.from);
-            let start = chain
+        let line = if let Some((was, from)) =
+            source.was.and_then(|was| Some((was, was.moved.as_ref()?)))
+        {
+            // A build that raised the package past the type wrote its rows
+            // again as they were.
+            let major = major.min(from.until.saturating_sub(1));
+            let start = from
+                .reads
                 .iter()
-                .rposition(|one| one.from <= major)
+                .position(|one| (one.from..=one.to).contains(&major))
                 .ok_or_else(|| unread(major))?;
-            for reads in chain.into_iter().skip(start) {
-                value = apply(reads, field, &value).ok_or_else(|| unread(reads.from))?;
+            for one in from.reads.iter().skip(start) {
+                value = apply(one.read, field, &value).ok_or_else(|| unread(one.from))?;
             }
             let text = moved(was.name, from);
-            let taken = self.file.moved_to(source.now).get(text.as_str()).copied();
-            let taken = taken.ok_or_else(|| unread(major))?;
-            steps = self
+            let taken = self.took(source).ok_or_else(|| unread(major))?;
+            let line = self
                 .file
                 .names_of(source.now)
                 .into_iter()
-                .map(|name| sequence(&self.file, name))
-                .find_map(|all| {
-                    let at = all.iter().position(|(_, one)| {
-                        one.major == taken && one.entry.was.contains(text.as_str())
-                    })?;
-                    Some(all.into_iter().skip(at).collect())
-                })
+                .filter_map(|name| Some((name, self.file.record_at(name, taken)?)))
+                .find(|(_, one)| one.major == taken && one.entry.was.contains(text.as_str()))
+                .map(|(name, _)| self.file.line(name, taken))
                 .ok_or_else(|| unread(major))?;
-            if steps.first().is_some_and(|(_, first)| lacks(first, field)) {
+            if line.first().is_some_and(|(_, first)| lacks(first, field)) {
                 return Ok(None);
             }
+            line
         } else {
-            let all = sequence(&self.file, &source.name);
-            let at = all
-                .iter()
-                .rposition(|(name, one)| *name == source.name && one.major <= self.counted(major))
-                .ok_or_else(|| unread(major))?;
-            steps = all.into_iter().skip(at).collect();
-        }
-        for ((name, before), (_, after)) in steps.iter().zip(steps.iter().skip(1)) {
-            if before.shape().is_same_as(&after.shape()) {
-                continue;
-            }
-            if lacks(after, field) {
-                return Ok(None);
-            }
-            let reads = self
-                .reader(name, before.major)
-                .map_err(|Unread| unread(before.major))?;
-            value = apply(reads, field, &value).ok_or_else(|| unread(before.major))?;
-        }
-        Ok(Some(value))
+            self.file.line(&source.name, self.counted(major))
+        };
+        let Some((_, first)) = line.first() else {
+            return Err(unread(major));
+        };
+        let hops = self.hops(&line).map_err(|Unread| unread(first.major))?;
+        through(&hops, field, value).ok_or_else(|| unread(first.major))
     }
+}
+
+/// One change of a shape: what reads the values before it, and the shape after.
+struct Hop<'a> {
+    reads: Reads,
+    after: Recorded<'a>,
+}
+
+/// `value` after each of `hops`. The inner `None` says that a shape on the way
+/// has no such field, and the outer one that a reader refused the value.
+#[allow(clippy::option_option, reason = "the two say different things")]
+fn through(hops: &[Hop<'_>], field: &str, mut value: Vec<u8>) -> Option<Option<Vec<u8>>> {
+    for Hop { reads, after } in hops {
+        if lacks(after, field) {
+            return Some(None);
+        }
+        value = apply(reads.read, field, &value)?;
+    }
+    Some(Some(value))
 }
 
 /// Whether a type has no field of this name in one shape. A type that takes
@@ -463,8 +497,8 @@ fn lacks(shape: &Recorded<'_>, field: &str) -> bool {
         .is_some_and(|fields| !fields.contains(field))
 }
 
-fn apply(reads: Reads, field: &str, value: &[u8]) -> Option<Vec<u8>> {
-    let read = (reads.read)(field, serde_json::from_slice(value).ok()?)?;
+fn apply(read: ReadField, field: &str, value: &[u8]) -> Option<Vec<u8>> {
+    let read = read(field, serde_json::from_slice(value).ok()?)?;
     serde_json::to_vec(&read).ok()
 }
 
@@ -546,6 +580,62 @@ pub fn linked() -> &'static BTreeMap<&'static str, Linked> {
             }
             linked.insert(text.package, one);
         }
+        for (package, why) in at_odds(&linked) {
+            if let Some(one) = linked.get_mut(package) {
+                one.problems.push(why);
+            }
+        }
         linked
     })
+}
+
+/// What linked crates say of types that moved between them and that cannot
+/// all be so, with the crate that says it.
+pub(super) fn at_odds(linked: &BTreeMap<&'static str, Linked>) -> Vec<(&'static str, String)> {
+    let mut wrong = Vec::new();
+    let mut heirs: BTreeMap<(String, String), (&'static str, &'static str)> = BTreeMap::new();
+    for (package, one) in linked {
+        for source in one.sources(package) {
+            let from = (source.package.clone(), source.name.clone());
+            if let Some((other, now)) = heirs.insert(from, (package, source.now)) {
+                let why = format!(
+                    "{package}/{} and {other}/{now} both take the rows of {}/{}",
+                    source.now, source.package, source.name
+                );
+                wrong.extend([(*package, why.clone()), (other, why)]);
+            }
+            let Some(moved) = source.was.and_then(|was| was.moved.as_ref()) else {
+                continue;
+            };
+            let there = linked.get(moved.package).map(|one| &one.file);
+            wrong.extend(
+                there
+                    .and_then(|file| unlike(moved, &source.name, file))
+                    .map(|why| (*package, why)),
+            );
+        }
+    }
+    wrong
+}
+
+/// Why the readers that `moved` names do not fit what the crate that had the
+/// type recorded.
+fn unlike(moved: &MovedFrom, name: &str, there: &File) -> Option<String> {
+    let history = there.history(name);
+    let mixed = moved.reads.iter().find_map(|reads| {
+        let ReadsThere { from, to, .. } = reads;
+        let before = there.record_at(name, *from)?;
+        history
+            .iter()
+            .find(|one| {
+                (*from..=*to).contains(&one.major) && !before.shape().is_same_as(&one.shape())
+            })
+            .map(|one| (from, to, one.major))
+    });
+    let (from, to, changed) = mixed?;
+    Some(format!(
+        "one reader takes majors {from} to {to} of {}/{name}, and the type changed there at \
+         {changed}. Name a reader from {changed} on",
+        moved.package
+    ))
 }
