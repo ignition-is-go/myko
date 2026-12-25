@@ -1,16 +1,14 @@
-//! The entry format as its users see it: ids, the one byte form, and the two
-//! proofs of agreement.
+//! The entry format as its users see it: ids, and the one byte form.
 
 #![allow(clippy::panic_in_result_fn)]
 
 use std::error::Error;
 
 use myko_entry::{
-    Content, Delivery, Durable, Entry, FoundPrincipal, FoundThing, KeylessId, Keypair, Link,
-    ListChangeRefused, ListProposal, ListVersion, MajorityRefused, Malformed, Member, Millis,
-    NodeId, NodeList, Opens, Place, Placed, PrincipalId, PublicKey, Roles, Root, RootKind, RuleSet,
-    Salt, Signer as _, Signs, Starts, TypeName, Unsigned, Unsound, Unverified, stored,
-    stored::StoredRefused,
+    Admission, Content, Delivery, Durable, Entry, FoundPrincipal, FoundThing, KeylessId, Keypair,
+    Link, Malformed, Member, NodeId, NodeList, Opens, Place, Placed, PrincipalId, PublicKey, Roles,
+    Root, RootKind, RuleSet, Salt, Signer as _, Signs, Starts, TypeName, Unsigned, Unsound,
+    Unverified, stored, stored::StoredRefused,
 };
 
 type Outcome = Result<(), Box<dyn Error>>;
@@ -29,6 +27,7 @@ fn member(seed: u8) -> Member {
         node: NodeId::of_first_key(&key(seed).public()),
         key: key(seed).public(),
         roles: VOTER,
+        admission: Admission([seed; 16]),
     }
 }
 
@@ -39,8 +38,6 @@ fn list(seeds: &[u8]) -> Result<NodeList, Box<dyn Error>> {
 fn found(founder: u8, salt: u8) -> Result<(PrincipalId, Entry), Box<dyn Error>> {
     let content = Content::FoundPrincipal(FoundPrincipal {
         nodes: list(&[founder])?,
-        recovery: Vec::new(),
-        undo_window: Millis(0),
     });
     let place = Place::First {
         key: key(founder).public(),
@@ -201,48 +198,6 @@ fn a_founding_is_the_content_of_a_founding_place_and_of_no_other() -> Outcome {
     .sign(&key(1));
     assert!(founding.open().is_ok());
     assert!(matches!(misplaced.open(), Err(Malformed::Invalid(_))));
-    Ok(())
-}
-
-#[test]
-fn a_node_list_changes_only_when_both_lists_agree() -> Outcome {
-    let (owner, _) = found(1, 1)?;
-    let old = list(&[1, 2, 3])?;
-    let proposal = ListProposal {
-        owner,
-        from: ListVersion::FIRST,
-        nodes: list(&[3, 4, 5])?,
-    };
-    let outgoing: Vec<_> = [1, 2]
-        .map(|seed| proposal.outgoing(member(seed).node, Vec::new(), &key(seed)))
-        .into();
-    let incoming: Vec<_> = [4, 5]
-        .map(|seed| proposal.incoming(member(seed).node, &outgoing, &key(seed)))
-        .into();
-
-    let both = proposal.clone().signed(outgoing.clone(), incoming.clone());
-    assert_eq!(both.verify(&old), Ok(()));
-    assert!(matches!(
-        proposal
-            .clone()
-            .signed(outgoing.clone(), Vec::new())
-            .verify(&old),
-        Err(ListChangeRefused::New(MajorityRefused::Minority { .. }))
-    ));
-    assert!(matches!(
-        proposal.clone().signed(Vec::new(), incoming).verify(&old),
-        Err(ListChangeRefused::Old(MajorityRefused::Minority { .. }))
-    ));
-
-    // A new voter that signed before it held what the old signers carried
-    // signed other bytes, and its vote does not count.
-    let early: Vec<_> = [4, 5]
-        .map(|seed| proposal.incoming(member(seed).node, &[], &key(seed)))
-        .into();
-    assert!(matches!(
-        proposal.signed(outgoing, early).verify(&old),
-        Err(ListChangeRefused::New(MajorityRefused::BadSignature(_)))
-    ));
     Ok(())
 }
 
