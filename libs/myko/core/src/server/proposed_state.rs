@@ -26,9 +26,7 @@ impl ProposedState<'_> {
                 {
                     return None;
                 }
-                self.registry
-                    .get(kind)
-                    .and_then(|store| store.get_value(id))
+                self.registry.one_row(kind, id)
             })
     }
 

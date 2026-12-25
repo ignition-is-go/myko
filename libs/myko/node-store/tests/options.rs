@@ -6,7 +6,6 @@ use std::{process::Command, time::Duration};
 
 use myko_node_store::{
     FLUSH_TIMEOUT_ENV, MAX_PENDING_ENV, RETRY_DELAY_ENV, STALL_TIMEOUT_ENV, StoreOptions,
-    TOGETHER_ENV,
 };
 
 #[test]
@@ -27,7 +26,6 @@ fn read(set: &[(&str, &str)]) -> String {
         MAX_PENDING_ENV,
         RETRY_DELAY_ENV,
         STALL_TIMEOUT_ENV,
-        TOGETHER_ENV,
     ] {
         child.env_remove(name);
     }
@@ -50,24 +48,14 @@ fn the_limits_come_from_the_environment_and_0_turns_each_off() {
         ..or
     };
     assert_eq!(read(&[(STALL_TIMEOUT_ENV, "3")]), format!("{three:?}"));
-    let half = StoreOptions {
-        together_limit: Some(Duration::from_millis(500)),
-        ..or
-    };
-    assert_eq!(read(&[(TOGETHER_ENV, "500")]), format!("{half:?}"));
     let off = StoreOptions {
         stall_limit: None,
         flush_limit: None,
-        together_limit: None,
         ..or
     };
-    let zero = [
-        (STALL_TIMEOUT_ENV, "0"),
-        (FLUSH_TIMEOUT_ENV, "0"),
-        (TOGETHER_ENV, "0"),
-    ];
+    let zero = [(STALL_TIMEOUT_ENV, "0"), (FLUSH_TIMEOUT_ENV, "0")];
     assert_eq!(read(&zero), format!("{off:?}"));
-    for name in [STALL_TIMEOUT_ENV, FLUSH_TIMEOUT_ENV, TOGETHER_ENV] {
+    for name in [STALL_TIMEOUT_ENV, FLUSH_TIMEOUT_ENV] {
         for text in ["-1", "ten", ""] {
             let refused = read(&[(name, text)]);
             assert!(refused.contains(name), "{name}={text}: {refused}");

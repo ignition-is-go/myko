@@ -353,7 +353,6 @@ const fn patient() -> StoreOptions {
         retry_delay: Duration::from_millis(1),
         flush_limit: Some(Duration::from_secs(5)),
         stall_limit: None,
-        together_limit: Some(Duration::from_secs(1)),
     }
 }
 

@@ -11,7 +11,8 @@ pub fn begin_undo_history(
     server: &Arc<crate::server::MykoServerContext>,
     id: &str,
 ) -> Result<bool, String> {
-    server.settle_history()?;
+    let boundaries = crate::store::RestsOn::of_type(UndoHistoryBoundary::ENTITY_NAME_STATIC);
+    server.settle_history(&boundaries, std::time::Instant::now())?;
     let provider = server
         .history_replay()
         .ok_or("durable undo history is unavailable")?;
@@ -39,6 +40,9 @@ pub fn begin_undo_history(
             .map(|()| true)
     })?;
     drop(ctx);
-    server.settle_history()?;
+    // Inside an operation its answer waits for it.
+    if crate::server::Operation::current().is_none() {
+        server.settle_history(&boundaries, std::time::Instant::now())?;
+    }
     Ok(begins)
 }

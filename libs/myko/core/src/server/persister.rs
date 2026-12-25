@@ -361,19 +361,31 @@ pub trait Persister: Send + Sync + 'static {
         Err("durable persistence acknowledgement is unsupported".into())
     }
 
-    /// Wait until the history holds every write made before this, and every
-    /// operation that wrote one is at its end. An operation is one commit, and
-    /// a flush can split it. The caller holds no lock that such an operation
-    /// needs. If it runs in one itself, that one can be split.
+    /// Wait until the history holds every write that `rests_on` names, also of
+    /// an operation that still runs, and every one that waits for nobody.
+    /// Returns what others wrote before this and the history still lacks.
+    /// Waits for no operation for longer than the time limit of the store
+    /// after `since`. The caller holds no lock that such an operation needs.
+    /// What the operation of this thread wrote itself is not waited for.
     /// # Errors
-    /// Returns an error when durable acknowledgement is unavailable or fails.
-    fn settle(&self) -> Result<(), String> {
-        self.flush()
+    /// Returns an error when durable acknowledgement is unavailable or fails,
+    /// when an operation it waits for does not end in time, or when `rests_on`
+    /// names a row that the operation of this thread wrote.
+    fn settle(
+        &self,
+        rests_on: &crate::store::RestsOn,
+        since: std::time::Instant,
+    ) -> Result<crate::store::RestsOn, String> {
+        let _ = (rests_on, since);
+        self.flush().map(|()| crate::store::RestsOn::default())
     }
 
-    /// Says that the operation of this thread is about to make a group for
-    /// [`Self::persist_whole`]. Others can see its rows before that is called.
-    fn announce_whole(&self) {}
+    /// The operation of this thread changes the row of `record` now, and hands
+    /// the change over later, as a part of a group. Whoever sees the row before
+    /// that rests on it.
+    fn announce(&self, record: &super::EventRecord) {
+        let _ = record;
+    }
 
     /// Take a group of records. Returns before they are durable: an operation
     /// waits for its store, and for a store that joins none the caller calls
@@ -550,24 +562,25 @@ impl PersisterRouter {
             })
     }
 
-    /// Waits until the history has every write made before this. A store that
-    /// keeps no provenance has no history to read, so nothing waits for it
-    /// here. The answer to a command waits for every store, see
+    /// As [`Persister::settle`], of every store that keeps a history. The
+    /// answer to a command waits for every store, see
     /// [`Operation`](super::Operation).
-    pub(crate) fn settle_all(&self) -> Result<(), String> {
-        self.histories()
-            .try_for_each(|persister| persister.settle())
+    pub(crate) fn settle_all(
+        &self,
+        rests_on: &crate::store::RestsOn,
+        since: std::time::Instant,
+    ) -> Result<crate::store::RestsOn, String> {
+        let mut lacks = crate::store::RestsOn::default();
+        for persister in self.histories() {
+            lacks.add(persister.settle(rests_on, since)?);
+        }
+        Ok(lacks)
     }
 
     pub(crate) fn flush_what_no_answer_waits_for(&self) -> Result<(), String> {
         self.histories()
             .filter(|persister| persister.operations().is_none())
             .try_for_each(|persister| persister.flush())
-    }
-
-    pub(crate) fn announce_whole(&self) {
-        self.histories()
-            .for_each(|persister| persister.announce_whole());
     }
 
     /// Get the shared health state from the default persister.

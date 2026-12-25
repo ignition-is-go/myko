@@ -271,10 +271,10 @@ fn the_rows_of_an_operation_are_in_one_commit_and_only_its_followers_wait() {
 #[test]
 fn an_operation_waits_for_one_that_runs_on_no_longer_than_the_limit() {
     let options = StoreOptions {
-        together_limit: Some(Duration::from_millis(400)),
+        flush_limit: Some(Duration::from_millis(600)),
         ..StoreOptions::default()
     };
-    let (store, control, path) = open("answered-together-limit", options);
+    let (store, control, path) = open("answered-behind", options);
     let persister = store.persister();
     let ((), unstored) = Operation::run(|| {
         persister.persist(titled("shared", "first")).unwrap();
@@ -283,15 +283,26 @@ fn an_operation_waits_for_one_that_runs_on_no_longer_than_the_limit() {
             spawn(move || operate(&store, vec![titled("shared", "second")]))
         };
         let follows = follows.recv_timeout(LIMIT).unwrap();
-        waits(&follows);
-        ok(&follows);
-        assert_eq!(control.ids(), ["shared", "shared"]);
-        // A flush does not wait for it either.
-        persister.persist(note("more")).unwrap();
-        store.flush().unwrap();
-        assert_eq!(control.ids().len(), 3);
+        // Others are stored all the time, and that gives it no more time.
+        let began = Instant::now();
+        let answer = loop {
+            let beside = Arc::clone(&store);
+            let beside = spawn(move || operate(&beside, vec![note("beside")]));
+            ok(&beside.recv_timeout(LIMIT).unwrap());
+            if let Ok(answer) = follows.try_recv() {
+                break answer;
+            }
+            assert!(began.elapsed() < LIMIT, "it has no answer");
+        };
+        let Err(NotStored::Unknown(why)) = answer else {
+            panic!("{answer:?}");
+        };
+        assert!(why.contains("has not ended"), "{why}");
+        assert!(!control.ids().contains(&"shared".to_owned()));
     });
     ok(&answer_of(unstored));
+    let ids = control.ids();
+    assert_eq!(ids.iter().filter(|id| *id == "shared").count(), 2);
     close(store, &path);
 }
 

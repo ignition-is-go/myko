@@ -817,6 +817,17 @@ impl RelationshipManager {
         ctx.registry.owner(lookup.local_type).relation_index()
     }
 
+    /// Notes that whoever writes `child` rests on the rows it belongs to. If
+    /// one of them is gone after a kill, the next start deletes the child.
+    pub(crate) fn note_parents(&self, child: &Arc<dyn AnyItem>) {
+        let lookups = self.belongs_to_by_local.get(child.entity_type());
+        for lookup in lookups.into_iter().flatten() {
+            if let Some(parent) = (lookup.extract_fk)(child.as_any()) {
+                crate::store::reads::note_row(lookup.foreign_type, &parent);
+            }
+        }
+    }
+
     /// Keep the reverse indexes current for rows that reached `ctx`'s stores,
     /// whatever their origin. An index not built yet is built from the store
     /// when it is first read, so it is left alone here.
@@ -1504,8 +1515,7 @@ impl RelationshipManager {
 
     /// Get an entity by ID
     fn get_by_id(ctx: &MykoServerContext, entity_type: &str, id: &str) -> Option<Arc<dyn AnyItem>> {
-        let store = ctx.registry.get_or_create(entity_type);
-        store.get_value(&id.into())
+        ctx.registry.one_row(entity_type, &id.into())
     }
 
     /// Get all entities of a type
@@ -1686,7 +1696,7 @@ impl RelationshipManager {
     ) -> Result<(), PersistError> {
         // Get the entity from the store
         let id_arc: Arc<str> = id.into();
-        if let Some(item) = ctx.registry.get_or_create(entity_type).get_value(&id_arc) {
+        if let Some(item) = ctx.registry.one_row(entity_type, &id_arc) {
             debug!(
                 "RelationshipManager: publish_del_cascade {} {} - entity found, deleting",
                 entity_type, id

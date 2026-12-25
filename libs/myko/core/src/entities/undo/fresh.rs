@@ -5,7 +5,7 @@
 //! whether anybody wrote what it read, and makes its own changes in memory.
 //! If somebody did, it starts again.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc, time::Instant};
 
 use super::{TransactionUndo, UndoHistoryBoundary, UndoReadContext, failure};
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
     identity::UserId,
     prelude::*,
     server::{HistoryEntityKey, MykoServerContext, TransactionHistory, aside},
-    store::transactions::Written,
+    store::{RestsOn, transactions::Written},
 };
 
 /// Runs `work`, which undoes something, and returns once that is stored.
@@ -36,12 +36,26 @@ pub(super) fn stored<T>(
     answer(result, unstored.wait(), ctx.tx(), &ctx.command_id)
 }
 
-/// Waits until the history holds all that was written before this, and every
-/// command that ran then is at its end. Nobody waits for this.
-pub(super) fn settle(ctx: &impl UndoReadContext) -> Result<(), CommandError> {
+/// Waits until the history holds all that `rests_on` names, also what a
+/// command wrote that still runs, but for no command longer than the store's
+/// time limit after `since`. Returns what others wrote and it still lacks.
+/// Nobody waits for this.
+pub(super) fn settle(
+    ctx: &impl UndoReadContext,
+    rests_on: &RestsOn,
+    since: Instant,
+) -> Result<RestsOn, CommandError> {
     ctx.__server_ctx()
-        .settle_history()
+        .settle_history(rests_on, since)
         .map_err(|error| failure(ctx, error))
+}
+
+/// All that `user` wrote.
+pub(super) fn all_of(user: &UserId) -> RestsOn {
+    RestsOn {
+        users: HashSet::from([Arc::from(user.as_ref())]),
+        ..RestsOn::default()
+    }
 }
 
 /// What a caller read and relies on.
@@ -52,6 +66,22 @@ pub(super) struct Relies<'a> {
 }
 
 impl Relies<'_> {
+    /// What must be in the history before it can be relied on.
+    fn rests_on(&self) -> RestsOn {
+        let mut all = RestsOn::of_type(UndoHistoryBoundary::ENTITY_NAME_STATIC);
+        for history in &self.histories {
+            let id = &history.transaction_id;
+            all.transactions.insert(Arc::clone(id));
+            all.rows
+                .insert((TransactionUndo::ENTITY_NAME_STATIC.into(), Arc::clone(id)));
+            all.rows.extend(history.changes.iter().map(|change| {
+                let key = &change.key;
+                (Arc::clone(&key.item_type), Arc::clone(&key.item_id))
+            }));
+        }
+        all
+    }
+
     /// Whether `written` can change what was read.
     fn is_outdated(&self, written: &Written) -> bool {
         // A later change of a row stays, and the undo says so.
@@ -86,20 +116,32 @@ impl Relies<'_> {
 /// Reads the history with `read`, and hands what it gave to `act` while nobody
 /// else writes. `relies` says what of it must still hold then. `may_go_on` is
 /// asked before each and must not wait.
+///
+/// The history lacks what a command wrote that still runs, and that can change
+/// what `read` found. So this waits for `first` and reads. When the history
+/// lacked a row that it relies on, it waits for whoever wrote that, and reads
+/// again. It waits for no other command.
 pub(super) fn act_on<H, T>(
     server: &Arc<MykoServerContext>,
     may_go_on: impl Fn() -> Result<(), CommandError>,
-    settle: impl Fn() -> Result<(), CommandError>,
+    settle: impl Fn(&RestsOn, Instant) -> Result<RestsOn, CommandError>,
+    first: &RestsOn,
     mut read: impl FnMut() -> Result<H, CommandError>,
     relies: impl Fn(&H) -> Relies<'_>,
     act: impl FnOnce(H) -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
     let mut act = Some(act);
+    let since = Instant::now();
     loop {
         may_go_on()?;
         let watch = server.registry.transactions.watch();
-        settle()?;
+        let lacks = settle(first, since)?;
         let found = aside(&mut read)?;
+        let rests_on = relies(&found).rests_on();
+        if rests_on.names(&lacks) {
+            settle(&rests_on, since)?;
+            continue;
+        }
         let done = server.registry.coordinate_exclusive(|| {
             may_go_on()?;
             if relies(&found).is_outdated(&watch.written()) {

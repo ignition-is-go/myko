@@ -90,6 +90,7 @@ impl SearchIndex {
     /// Honors the full three-tier ranking; legacy callers pass `limit` only.
     #[must_use]
     pub fn search(&self, entity_type: &str, query: &str, limit: usize) -> Vec<Arc<str>> {
+        crate::store::reads::note_type(entity_type);
         let opts = typed::SearchOptions {
             limit,
             ..typed::SearchOptions::default()

@@ -25,9 +25,11 @@
 //! - [`StoreRegistry`]: Central registry managing all entity stores
 
 mod entity_store;
+pub(crate) mod reads;
 mod registry;
 pub(crate) mod transactions;
 mod unloaded;
+pub use reads::{Reads, RestsOn};
 pub use transactions::CommandCausation;
 
 pub use entity_store::{EntityDiffCell, EntityEntriesCell, EntityStore};

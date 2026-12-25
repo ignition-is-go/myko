@@ -99,7 +99,11 @@ pub trait RegistryScoped: sealed::Sealed {
         since = "7.6.0",
         note = "bypasses row filtering; read through the context's queries, reports or graph reads"
     )]
+    ///
+    /// Nothing can tell what is read through it, so a command that asks for it
+    /// rests on every row.
     fn registry(&self) -> Arc<StoreRegistry> {
+        crate::store::reads::note_everything();
         self.__registry().clone()
     }
 }
@@ -250,6 +254,7 @@ pub trait Searching: ServerScoped {
     /// index. Only rows the request may read are matched.
     fn search(&self, entity_type: &str, query: &str, limit: usize) -> Vec<Arc<str>> {
         let ctx = self.__server_ctx();
+        ctx.reads_type(entity_type);
         let read = self.__request().read_access();
         if read.filtering(entity_type).is_none() {
             return ctx.search_index().search(entity_type, query, limit);

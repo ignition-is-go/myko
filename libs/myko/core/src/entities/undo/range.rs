@@ -136,8 +136,7 @@ fn extend(
         overlay.get(key).cloned().unwrap_or_else(|| {
             ctx.__server_ctx()
                 .registry
-                .get(&key.item_type)
-                .and_then(|store| store.get_value(&key.item_id))
+                .one_row(&key.item_type, &key.item_id)
         })
     })?;
     let count = upserts.len().saturating_add(deletes.len());
@@ -162,8 +161,7 @@ fn changes(ctx: &impl UndoReadContext, overlay: &Overlay) -> Changes {
                 if let Some(value) = ctx
                     .__server_ctx()
                     .registry
-                    .get(&key.item_type)
-                    .and_then(|store| store.get_value(&key.item_id))
+                    .one_row(&key.item_type, &key.item_id)
                 {
                     deletes.push(value);
                 }
@@ -252,8 +250,8 @@ pub fn undo_log_matching(
     limit: usize,
     mut matches: impl FnMut(&dyn HistoryReplayProvider, &TransactionHistory) -> Result<bool, String>,
 ) -> Result<UndoLogPage, CommandError> {
-    ctx.undo_actor()?;
-    fresh::settle(ctx)?;
+    let own = fresh::all_of(ctx.undo_actor()?);
+    fresh::settle(ctx, &own, std::time::Instant::now())?;
     let histories = crate::server::aside(|| candidates(ctx, limit, &mut matches))?;
     // Somebody can have written since. An entry whose rows changed then differs
     // from the rows as they are, and is shown as blocked.
@@ -361,7 +359,8 @@ pub fn undo_range_matching(
         fresh::act_on(
             ctx.__server_ctx(),
             || super::is_at_rest(ctx, &user),
-            || fresh::settle(ctx),
+            |rests_on, since| fresh::settle(ctx, rests_on, since),
+            &fresh::all_of(&user),
             select,
             |histories| fresh::Relies {
                 histories: histories.iter().map(|(_, history)| history).collect(),

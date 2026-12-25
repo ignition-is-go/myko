@@ -9,6 +9,7 @@ use crate::{
     item::AnyItem,
     prelude::*,
     server::TransactionHistory,
+    store::RestsOn,
     wire::MEventType,
 };
 
@@ -93,7 +94,11 @@ impl CommandHandler for UndoTransaction {
             fresh::act_on(
                 ctx.__server_ctx(),
                 || Ok(()),
-                || fresh::settle(&ctx),
+                |rests_on, since| fresh::settle(&ctx, rests_on, since),
+                &RestsOn {
+                    transactions: std::iter::once(self.transaction_id.as_str().into()).collect(),
+                    ..RestsOn::default()
+                },
                 || {
                     fresh_history(&ctx)?
                         .user_transaction_history(&user, &self.transaction_id, &[])
@@ -172,7 +177,8 @@ pub fn undo_latest_matching(
         fresh::act_on(
             ctx.__server_ctx(),
             || is_at_rest(&ctx, &user),
-            || fresh::settle(&ctx),
+            |rests_on, since| fresh::settle(&ctx, rests_on, since),
+            &fresh::all_of(&user),
             latest,
             |found| fresh::Relies {
                 histories: found.iter().collect(),
@@ -354,8 +360,7 @@ fn prepare_changes(
     prepare_changes_with(ctx, history, |key| {
         ctx.__server_ctx()
             .registry
-            .get(&key.item_type)
-            .and_then(|store| store.get_value(&key.item_id))
+            .one_row(&key.item_type, &key.item_id)
     })
 }
 

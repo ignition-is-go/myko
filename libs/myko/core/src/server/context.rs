@@ -45,6 +45,7 @@ const SERVER: WriteAuthority = WriteAuthority::System {
 pub const CASCADE: WriteAuthority = WriteAuthority::System {
     reason: "relationship cascade",
 };
+use crate::store::{Reads, reads};
 use crate::{
     cache::CacheKey,
     client::MykoClient,
@@ -341,20 +342,24 @@ type UnseenOwnRows = Mutex<HashMap<(Arc<str>, Arc<str>), UnseenOwn>>;
 /// and the next request recomputes.
 trait ReportCacheEntryDyn: Any + Send + Sync {
     fn as_any(&self) -> &dyn Any;
+    /// What the report reads.
+    fn reads(&self) -> &Arc<Reads>;
     fn is_alive(&self) -> bool;
 }
 
 struct ReportCacheEntry<T> {
     weak: hyphae::WeakCell<T, CellImmutable>,
+    reads: Arc<Reads>,
 }
 
 impl<T> ReportCacheEntry<T>
 where
     T: Clone + Send + Sync + 'static,
 {
-    fn new(cell: &Cell<T, CellImmutable>) -> Self {
+    fn new(cell: &Cell<T, CellImmutable>, reads: Arc<Reads>) -> Self {
         Self {
             weak: cell.downgrade(),
+            reads,
         }
     }
 
@@ -371,6 +376,10 @@ where
         self
     }
 
+    fn reads(&self) -> &Arc<Reads> {
+        &self.reads
+    }
+
     fn is_alive(&self) -> bool {
         self.weak.upgrade().is_some()
     }
@@ -378,6 +387,8 @@ where
 
 struct MapCacheEntry {
     weak: WeakCellMap<Arc<str>, AnyItemArc>,
+    /// What the map reads.
+    reads: Arc<Reads>,
     /// Lazily-created typed projections keyed by `TypeId` of the output
     /// `CellMap<K, V>`. Each value is a type-erased weak cell map that can be
     /// downcast back to the concrete `WeakCellMap<K, V>`.
@@ -404,9 +415,10 @@ impl BufferedIngestType {
 }
 
 impl MapCacheEntry {
-    fn new(map: &FilteredCellMap) -> Self {
+    fn new(map: &FilteredCellMap, reads: Arc<Reads>) -> Self {
         Self {
             weak: map.downgrade(),
+            reads,
             typed: Mutex::new(HashMap::new()),
         }
     }
@@ -516,6 +528,12 @@ pub struct MykoServerContext {
     unseen_own: Arc<UnseenOwnRows>,
     /// The web pages this server answers besides its own.
     allowed_origins: crate::server::AllowedOrigins,
+    /// What each command rests on before it reads anything: the rows that say
+    /// who may run it.
+    always_reads: Arc<Reads>,
+    /// Set on the context that a query, a view or a report keeps. What it
+    /// reads there, also later, is noted here.
+    reads: Option<Arc<Reads>>,
 }
 
 /// How a context names the server's partitions. The root context the
@@ -600,6 +618,44 @@ impl MykoServerContext {
             home: None,
             unseen_own: Arc::default(),
             allowed_origins: crate::server::AllowedOrigins::default(),
+            always_reads: Arc::default(),
+            reads: None,
+        }
+    }
+
+    /// This context for a query, a view or a report, with what notes its
+    /// reads.
+    fn reader(&self) -> (Arc<Reads>, Self) {
+        let reads = Arc::new(Reads::default());
+        let mut reader = self.clone();
+        reader.reads = Some(Arc::clone(&reads));
+        (reads, reader)
+    }
+
+    /// Runs `read` for the query, view or report that holds this context, and
+    /// for whom this thread reads when none does.
+    fn noting<R>(&self, read: impl FnOnce() -> R) -> R {
+        match &self.reads {
+            Some(reads) => reads::reading_for(Some(Arc::clone(reads)), read),
+            None => read(),
+        }
+    }
+
+    fn noting_in_domain<R>(&self, read: impl FnOnce() -> R) -> R {
+        self.noting(|| self.in_domain(read))
+    }
+
+    /// Notes that whoever reads through this context reads rows of
+    /// `entity_type`.
+    pub(crate) fn reads_type(&self, entity_type: &str) {
+        self.noting(|| reads::note_type(entity_type));
+    }
+
+    /// Has every command of this server rest on the rows of `entity_types`.
+    /// An authorizer calls this when it decides by rows of this server.
+    pub fn commands_rest_on(&self, entity_types: &[&str]) {
+        for entity_type in entity_types {
+            self.always_reads.note_type(entity_type);
         }
     }
 
@@ -1360,12 +1416,13 @@ impl MykoServerContext {
         T: Eventable + WithTypedId + Send + Sync + 'static,
         <T as WithTypedId>::Id: hyphae::IdFor<T, MapKey = Arc<str>>,
     {
+        let map_key = <<T as WithTypedId>::Id as hyphae::IdFor<T>>::map_key(id);
+        self.noting(|| reads::note_row(T::entity_name_static(), &map_key));
         let store = match self.one_shot_reader(T::entity_name_static()) {
-            OneShot::Here => self.registry.get_or_create(T::entity_name_static()),
-            OneShot::In(partition) => partition.registry.get_or_create(T::entity_name_static()),
+            OneShot::Here => self.registry.store_of(T::entity_name_static()),
+            OneShot::In(partition) => partition.registry.store_of(T::entity_name_static()),
             OneShot::NoRows => return None,
         };
-        let map_key = <<T as WithTypedId>::Id as hyphae::IdFor<T>>::map_key(id);
         let item = store.get_value(&map_key)?;
         downcast_any_item_arc::<T>(&item, "MykoServerContext::entity_snapshot")
     }
@@ -1769,15 +1826,18 @@ impl MykoServerContext {
     ) -> Result<(), PersistError> {
         let id_arc: Arc<str> = id.into();
 
-        let existing = self
-            .registry
-            .get(entity_type)
-            .and_then(|store| store.get(&id_arc).materialize().get());
+        let existing = self.registry.one_row(entity_type, &id_arc);
+        let first = origin.should_persist() && self.hands_over_first(entity_type);
+        let order = self.registry.in_order(existing.iter().filter(|_| first));
+        if first && let Some(item) = &existing {
+            self.persist_mutation(item, MEventType::DEL, Some(item))?;
+        }
 
         crate::server::entity_set_stats::record_del(entity_type);
 
         // Reduce: remove from store
-        self.registry.get_or_create(entity_type).remove(&id_arc);
+        self.registry.store_of(entity_type).remove(&id_arc);
+        drop(order);
 
         // Search: remove from index
         self.search_index.remove_entity(entity_type, id);
@@ -1785,7 +1845,11 @@ impl MykoServerContext {
         // Persist: produce unless this origin must not (e.g. a peer tombstone).
         if origin.should_produce() {
             if let Some(item) = &existing {
-                self.produce_del_dyn(item)?;
+                if first {
+                    self.send_del_to_sink(item);
+                } else {
+                    self.produce_del_dyn(item)?;
+                }
             } else {
                 tracing::warn!(
                     "del_by_id could not persist DEL without full entity: {}:{}",
@@ -2151,8 +2215,7 @@ impl MykoServerContext {
     /// Whether this context already stores `item` exactly.
     fn stores_equal(&self, item: &Arc<dyn AnyItem>) -> bool {
         self.registry
-            .get(item.entity_type())
-            .and_then(|store| store.get_value(&item.id()))
+            .one_row(item.entity_type(), &item.id())
             .is_some_and(|stored| stored.equals(item.as_ref()))
     }
 
@@ -2829,7 +2892,7 @@ impl MykoServerContext {
                 if let Some(id) = event.item.get("id").and_then(|id| id.as_str()) {
                     let registry = &self.registry;
                     registry.with_mutation(|| {
-                        registry.get_or_create(&event.item_type).remove(&id.into());
+                        registry.store_of(&event.item_type).remove(&id.into());
                     });
                 } else {
                     tracing::error!(entity_type = %event.item_type, "a logged delete names no id");
@@ -3460,9 +3523,23 @@ impl MykoServerContext {
     }
 
     fn canonical_item(&self, item: &dyn AnyItem) -> Option<Arc<dyn AnyItem>> {
+        // Whoever writes the row follows its last writer in any case.
         self.registry
-            .get(item.entity_type())
+            .existing(item.entity_type())
             .and_then(|store| store.get_value(&item.id()))
+    }
+
+    /// Whether the store of `entity_type` gets a write before others see it.
+    ///
+    /// A store that saves the operations of commands does. Whoever sees the
+    /// change and ends then ends after the store knows of it. It also gets the
+    /// writes of a row in the order that memory has them.
+    // NOTE(ts): a backend that tails its log does not. It could read a write
+    // of this host back before the row is in memory.
+    fn hands_over_first(&self, entity_type: &str) -> bool {
+        self.persisters
+            .resolve(entity_type)
+            .is_some_and(|backend| backend.operations().is_some())
     }
 
     /// Single authoritative mutation. Reduction, projection, and persistence
@@ -3498,15 +3575,25 @@ impl MykoServerContext {
                 .map_err(|error| Self::graph_error(item.as_ref(), error))?;
         }
 
-        hyphae::batch(|| -> Result<(), PersistError> {
-            self.reduce_one(&item, change);
+        reads::batch(|| -> Result<(), PersistError> {
+            let first = origin.should_persist() && self.hands_over_first(item.entity_type());
+            {
+                let row = first.then_some(&item).into_iter();
+                let _order = self.registry.in_order(row);
+                if first {
+                    self.persist_mutation(&item, change, old.as_ref())?;
+                }
+                self.reduce_one(&item, change);
+            }
             if let Some(graph) = coordinated_graph {
                 let new = (change == MEventType::SET).then_some(item.as_ref());
                 graph
                     .apply(old.as_deref(), new)
                     .map_err(|error| Self::graph_error(item.as_ref(), error))?;
             }
-            let persist_result = if origin.should_persist() {
+            let persist_result = if first {
+                Ok(())
+            } else if origin.should_persist() {
                 self.persist_mutation(&item, change, old.as_ref())
             } else {
                 if !matches!(origin, Origin::Admitted) {
@@ -3555,14 +3642,14 @@ impl MykoServerContext {
             MEventType::SET => {
                 crate::server::entity_set_stats::record_set(entity_type);
                 self.registry
-                    .get_or_create(entity_type)
+                    .store_of(entity_type)
                     .insert(item.id(), item.clone());
                 self.relationship_manager
                     .release_ensure_reservation_for_item(item.as_ref());
             }
             MEventType::DEL => {
                 crate::server::entity_set_stats::record_del(entity_type);
-                self.registry.get_or_create(entity_type).remove(&item.id());
+                self.registry.store_of(entity_type).remove(&item.id());
             }
         }
     }
@@ -3675,9 +3762,32 @@ impl MykoServerContext {
         // window — running effects outside the batch means that recursive call
         // opens its own fresh window instead of joining (and colliding with)
         // this one.
-        hyphae::batch(|| -> Result<(), PersistError> {
+        reads::batch(|| -> Result<(), PersistError> {
+            let first = |item: &Arc<dyn AnyItem>| {
+                origin.should_persist() && self.hands_over_first(item.entity_type())
+            };
+            let order = self
+                .registry
+                .in_order(items.iter().filter(|item| first(item)));
+            let mut handed_over = 0_usize;
+            let mut refused = Ok(());
+            for item in by_type.values().flatten() {
+                if first(item) {
+                    let old = old_by_key.get(&(item.entity_type(), item.id()));
+                    refused = self.persist_mutation(item, change, old.and_then(Option::as_ref));
+                    if refused.is_err() {
+                        break;
+                    }
+                }
+                handed_over = handed_over.saturating_add(1);
+            }
+            // Memory gets what the store took, and no more.
+            for group in by_type.values_mut() {
+                group.truncate(handed_over);
+                handed_over = handed_over.saturating_sub(group.len());
+            }
             for (entity_type, group) in &by_type {
-                let store = self.registry.get_or_create(entity_type);
+                let store = self.registry.store_of(entity_type);
                 for item in group {
                     self.registry.unloaded().written(entity_type, &item.id());
                 }
@@ -3701,6 +3811,7 @@ impl MykoServerContext {
                     }
                 }
             }
+            drop(order);
 
             // Canonical state is now locally visible inside the closed batch.
             // Keep projection and durability enqueue ahead of reactive drain.
@@ -3715,6 +3826,9 @@ impl MykoServerContext {
                             graph
                                 .apply(old, new)
                                 .map_err(|error| Self::graph_error(item.as_ref(), error))?;
+                        }
+                        if first(item) {
+                            continue;
                         }
                         if origin.should_persist() {
                             self.persist_mutation(
@@ -3741,7 +3855,8 @@ impl MykoServerContext {
                 Ok(())
             };
             mutation_result?;
-            watch_result
+            watch_result?;
+            refused
         })?;
 
         // Effects: search + cascade + produce, per same-type group.
@@ -3853,6 +3968,41 @@ impl MykoServerContext {
                     .collect()
             });
 
+        let prepersisted = if origin.should_persist()
+            && let Some(guard) = self.take_checked_guard()
+        {
+            self.persist_replace_checked(&effective_deletes, upserts, &guard)?;
+            true
+        } else {
+            false
+        };
+        let first = |item: &Arc<dyn AnyItem>| {
+            !prepersisted && origin.should_persist() && self.hands_over_first(item.entity_type())
+        };
+        let changed = effective_deletes.iter().chain(upserts);
+        let order = self.registry.in_order(changed.filter(|item| first(item)));
+        let mut handed_over = 0_usize;
+        let mut refused = Ok(());
+        let changes = effective_deletes
+            .iter()
+            .map(|item| (item, MEventType::DEL))
+            .chain(upserts.iter().map(|item| (item, MEventType::SET)));
+        for (item, change) in changes {
+            if first(item) {
+                let old = old_by_key.get(&(item.entity_type(), item.id()));
+                refused = self.persist_mutation(item, change, old.and_then(Option::as_ref));
+                if refused.is_err() {
+                    break;
+                }
+            }
+            handed_over = handed_over.saturating_add(1);
+        }
+        // Memory gets what the store took, and no more.
+        effective_deletes.truncate(handed_over);
+        let upserts = upserts
+            .get(..handed_over.saturating_sub(effective_deletes.len()))
+            .unwrap_or(upserts);
+
         let mut by_type = std::collections::BTreeMap::<
             &'static str,
             (Vec<Arc<dyn AnyItem>>, Vec<Arc<dyn AnyItem>>),
@@ -3872,18 +4022,9 @@ impl MykoServerContext {
                 .push(item.clone());
         }
 
-        let prepersisted = if origin.should_persist()
-            && let Some(guard) = self.take_checked_guard()
-        {
-            self.persist_replace_checked(&effective_deletes, upserts, &guard)?;
-            true
-        } else {
-            false
-        };
-
-        hyphae::batch(|| -> Result<(), PersistError> {
+        reads::batch(|| -> Result<(), PersistError> {
             for (entity_type, (type_deletes, type_upserts)) in &by_type {
-                let store = self.registry.get_or_create(entity_type);
+                let store = self.registry.store_of(entity_type);
                 let mut changes =
                     Vec::with_capacity(type_deletes.len().saturating_add(type_upserts.len()));
                 for item in type_deletes.iter().chain(type_upserts) {
@@ -3926,6 +4067,7 @@ impl MykoServerContext {
                 }
                 store.apply_batch(changes);
             }
+            drop(order);
 
             for item in &effective_deletes {
                 if let Some(graph) = coordinated_graph {
@@ -3936,7 +4078,7 @@ impl MykoServerContext {
                         .apply(old, None)
                         .map_err(|error| Self::graph_error(item.as_ref(), error))?;
                 }
-                if origin.should_persist() && !prepersisted {
+                if origin.should_persist() && !prepersisted && !first(item) {
                     self.persist_mutation(
                         item,
                         MEventType::DEL,
@@ -3955,7 +4097,7 @@ impl MykoServerContext {
                         .apply(old, Some(item.as_ref()))
                         .map_err(|error| Self::graph_error(item.as_ref(), error))?;
                 }
-                if origin.should_persist() && !prepersisted {
+                if origin.should_persist() && !prepersisted && !first(item) {
                     self.persist_mutation(
                         item,
                         MEventType::SET,
@@ -3972,7 +4114,7 @@ impl MykoServerContext {
                     .publish_watch_changes(graph_watch_changes)
                     .map_err(|error| Self::graph_error(first_item.as_ref(), error))?;
             }
-            Ok(())
+            refused
         })?;
 
         for (type_deletes, type_upserts) in by_type.values() {
@@ -4162,14 +4304,20 @@ impl MykoServerContext {
                     operation.rest_on(&store);
                 }
             }
+            reads::note_all_of(&self.always_reads);
             work()
         })
     }
 
-    /// Waits until the history has every write made before this. The caller
-    /// holds no lock, see [`Persister::settle`](super::Persister::settle).
-    pub(crate) fn settle_history(&self) -> Result<(), String> {
-        super::aside(|| self.persisters.settle_all())
+    /// Waits for what `rests_on` names, see
+    /// [`Persister::settle`](super::Persister::settle). The caller holds no
+    /// lock.
+    pub(crate) fn settle_history(
+        &self,
+        rests_on: &crate::store::RestsOn,
+        since: std::time::Instant,
+    ) -> Result<crate::store::RestsOn, String> {
+        super::aside(|| self.persisters.settle_all(rests_on, since))
     }
 
     /// Waits for the stores that keep a history and that no answer waits for.
@@ -4192,9 +4340,6 @@ impl MykoServerContext {
         emit: impl FnOnce() -> Result<T, E>,
         failed: impl Fn(String) -> E,
     ) -> Result<T, E> {
-        // Others see each row as soon as it is made, and an answer of theirs
-        // that rests on it must not come before the group is handed over.
-        self.persisters.announce_whole();
         let group = Group::begin();
         let emitted = emit();
         let mut backends: Vec<(Arc<dyn crate::server::Persister>, Vec<_>)> = Vec::new();
@@ -4238,6 +4383,9 @@ impl MykoServerContext {
             if let Some(group) = group.borrow_mut().as_mut()
                 && let Some(write) = write.take()
             {
+                // Others see the row before the group is handed over, and an
+                // answer of theirs that rests on it must wait for that.
+                backend.announce(&write.record);
                 group.push((Arc::clone(backend), write));
             }
         });
@@ -4329,6 +4477,9 @@ impl MykoServerContext {
                 after,
             ))
         });
+        if change == MEventType::SET && reads::is_noted() {
+            self.relationship_manager.note_parents(item);
+        }
         Self::hand_over(&backend, record.clone(), preview)?;
         self.note_unseen_own(&backend, &record);
         self.registry.transactions.recorded(&record, backend);
@@ -4518,7 +4669,7 @@ impl MykoServerContext {
         F: LiveFilterQuery,
         F::Item: WithTypedId,
     {
-        self.in_domain(|| {
+        self.noting_in_domain(|| {
             let untyped =
                 crate::query::query_live(self.registry.clone(), self.host_id, filter_cell);
             typed_map_from_any_item_with_typed_id(untyped, "MykoServerContext::query_live")
@@ -4535,7 +4686,7 @@ impl MykoServerContext {
         F: LiveFilterQuery,
         F::Item: WithTypedId,
     {
-        self.in_domain(|| {
+        self.noting_in_domain(|| {
             let untyped =
                 crate::query::query_live_in_context(self.registry.clone(), request, filter_cell);
             typed_map_from_any_item_with_typed_id(untyped, "MykoServerContext::query_live")
@@ -4588,14 +4739,14 @@ impl MykoServerContext {
         Q::Item: DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static,
     {
         let key = Self::cache_key("query", Q::query_id_static().as_ref(), &query, &request);
-        self.compute_or_cache(&key, &self.query_cache, || {
+        self.compute_or_cache(&key, &self.query_cache, |reader| {
             let query_req = QueryRequest::with_tx(query, request.tx.clone());
             let any_query: Arc<dyn crate::query::AnyQuery> = Arc::new(query_req);
             Q::cell_factory(
                 any_query,
                 self.registry.clone(),
                 request,
-                Some(Arc::new(self.clone())),
+                Some(Arc::new(reader.clone())),
             )
             .unwrap_or_else(|error| {
                 tracing::error!(
@@ -4629,6 +4780,7 @@ impl MykoServerContext {
     ) -> Option<FilteredCellMap> {
         let existing = cache.get(key)?;
         if let Some(shared) = existing.value().get() {
+            reads::note_all_of(&existing.value().reads);
             return Some(shared);
         }
         drop(existing);
@@ -4658,7 +4810,9 @@ impl MykoServerContext {
             return typed;
         }
         // Concurrent cache sweep may have evicted the entry — re-insert and retry
-        cache.insert(key.to_owned(), MapCacheEntry::new(untyped));
+        let reads = Arc::new(Reads::default());
+        reads.note_everything();
+        cache.insert(key.to_owned(), MapCacheEntry::new(untyped, reads));
         if let Some(entry) = cache.get(key)
             && let Some(typed) = entry.value().get_or_create_typed(&project)
         {
@@ -4680,7 +4834,16 @@ impl MykoServerContext {
         &self,
         key: &str,
         cache: &DashMap<String, MapCacheEntry, ahash::RandomState>,
-        compute: impl FnOnce() -> FilteredCellMap,
+        compute: impl FnOnce(&Self) -> FilteredCellMap,
+    ) -> FilteredCellMap {
+        self.noting(|| self.compute_or_cache_noted(key, cache, compute))
+    }
+
+    fn compute_or_cache_noted(
+        &self,
+        key: &str,
+        cache: &DashMap<String, MapCacheEntry, ahash::RandomState>,
+        compute: impl FnOnce(&Self) -> FilteredCellMap,
     ) -> FilteredCellMap {
         // Fast path
         if let Some(cell) = Self::try_get_cached(cache, key) {
@@ -4703,9 +4866,14 @@ impl MykoServerContext {
             return cell;
         }
 
-        let (computed, refused) = watch_root_reads(|| self.in_domain(compute));
+        let (reads, reader) = self.reader();
+        let ((computed, refused), reads) = reads::reading_for(Some(Arc::clone(&reads)), || {
+            let built = watch_root_reads(|| self.in_domain(|| compute(&reader)));
+            (built, reads)
+        });
+        reads::note_all_of(&reads);
         self.remember_refusal(key, refused);
-        cache.insert(key.to_string(), MapCacheEntry::new(&computed));
+        cache.insert(key.to_string(), MapCacheEntry::new(&computed, reads));
         // The gate's only job was deduping concurrent first-computation; once
         // the cache entry above is visible, any racing caller's re-check will
         // hit it directly, gate or no gate. Removing it here — rather than
@@ -4738,14 +4906,14 @@ impl MykoServerContext {
             &request,
             V::request_cache_scope(),
         );
-        self.compute_or_cache(&key, &self.view_cache, || {
+        self.compute_or_cache(&key, &self.view_cache, |reader| {
             let view_req = crate::view::ViewRequest::with_tx(view, request.tx.clone());
             let any_view: Arc<dyn crate::view::AnyView> = Arc::new(view_req);
             V::cell_factory(
                 any_view,
                 self.registry.clone(),
                 request,
-                Arc::new(self.clone()),
+                Arc::new(reader.clone()),
             )
             .unwrap_or_else(|error| {
                 tracing::error!(
@@ -4800,11 +4968,13 @@ impl MykoServerContext {
         Q: QueryHandler + QueryParams + Clone + Send + Sync + 'static,
         Q::Item: DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static,
     {
-        match self.one_shot_reader(&Q::query_item_type_static()) {
-            OneShot::Here => self.in_domain(|| self.query_snapshot_here(query, request)),
-            OneShot::In(partition) => partition.query_snapshot_here(query, request),
-            OneShot::NoRows => Vec::new(),
-        }
+        self.noting(
+            || match self.one_shot_reader(&Q::query_item_type_static()) {
+                OneShot::Here => self.in_domain(|| self.query_snapshot_here(query, request)),
+                OneShot::In(partition) => partition.query_snapshot_here(query, request),
+                OneShot::NoRows => Vec::new(),
+            },
+        )
     }
 
     /// Where a one-shot read of `entity_type` on this context runs.
@@ -4839,7 +5009,7 @@ impl MykoServerContext {
         Q::Item: DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static,
     {
         let query_item_type = Q::query_item_type_static();
-        let store = self.registry.get_or_create(&query_item_type);
+        let store = self.registry.store_of(&query_item_type);
 
         let read = request.read_access();
         let query_context = Arc::new(QueryContext { req: request });
@@ -4855,6 +5025,7 @@ impl MykoServerContext {
             query.as_ref(),
         );
         let all_rows = |store: &crate::store::EntityStore| -> Vec<Arc<dyn AnyItem>> {
+            reads::note_type(&query_item_type);
             store.snapshot().into_iter().map(|(_, item)| item).collect()
         };
         let candidates: Vec<Arc<dyn AnyItem>> = match (scoped, query.snapshot_route()) {
@@ -4865,7 +5036,12 @@ impl MykoServerContext {
                 .collect(),
             (None, Some(crate::query::QueryRoute::Ids(ids))) => {
                 let ids: HashSet<Arc<str>> = ids.into_iter().collect();
-                ids.iter().filter_map(|id| store.get_value(id)).collect()
+                ids.iter()
+                    .filter_map(|id| {
+                        reads::note_row(&query_item_type, id);
+                        store.get_value(id)
+                    })
+                    .collect()
             }
             (None, Some(crate::query::QueryRoute::BelongsTo(route))) => {
                 crate::query::belongs_to_route_snapshot(&self.registry, &query_item_type, &route)
@@ -4894,6 +5070,17 @@ impl MykoServerContext {
     }
 
     pub fn report<R>(
+        &self,
+        report: R,
+        request: Arc<RequestContext>,
+    ) -> Cell<Arc<R::Output>, CellImmutable>
+    where
+        R: ReportHandler + ReportId + CacheKey + Clone + serde::Serialize + 'static,
+    {
+        self.noting(|| self.report_noted(report, request))
+    }
+
+    fn report_noted<R>(
         &self,
         report: R,
         request: Arc<RequestContext>,
@@ -4967,16 +5154,19 @@ impl MykoServerContext {
         // cache-miss materialization, not a per-subscriber-update hot path.
         let _span = tracing::trace_span!("myko.report", report = report_id.as_ref()).entered();
         crate::server::dispatch_metrics::record_report(report_id.as_ref(), request.origin());
-        let nested_ctx = ReportContext::new(request, Arc::new(self.clone()));
+        let (reads, reader) = self.reader();
+        let nested_ctx = ReportContext::new(request, Arc::new(reader));
         // The trait returns `impl Pipeline<...>`; materialize once here so the
         // cache and downstream consumers get a concrete `Cell`. This is the only
         // materialization per report, regardless of how deep the inner chain is.
-        let (built, refused) =
-            watch_root_reads(|| self.in_domain(|| report.compute(nested_ctx).materialize()));
+        let (built, refused) = reads::reading_for(Some(Arc::clone(&reads)), || {
+            watch_root_reads(|| self.in_domain(|| report.compute(nested_ctx).materialize()))
+        });
+        reads::note_all_of(&reads);
         drop(report);
         self.remember_refusal(&key, refused);
         self.report_cache
-            .insert(key.clone(), Arc::new(ReportCacheEntry::new(&built)));
+            .insert(key.clone(), Arc::new(ReportCacheEntry::new(&built, reads)));
         // See the matching comment in `query_map_untyped` — the gate is only
         // needed to dedupe concurrent first-computation, not after the cache
         // entry above is visible.
@@ -4999,6 +5189,7 @@ impl MykoServerContext {
             .downcast_ref::<ReportCacheEntry<Arc<R::Output>>>()
             && let Some(shared) = entry.get()
         {
+            reads::note_all_of(existing.value().reads());
             return Some(shared);
         }
         // Dead entry — drop the ref before removing to avoid DashMap deadlock

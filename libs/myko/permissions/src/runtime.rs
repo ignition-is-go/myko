@@ -429,6 +429,8 @@ impl Permissions {
                 ));
             }
             entries.push((Arc::downgrade(&context.registry), Arc::downgrade(&self.0)));
+            // Whether a command may run depends on them.
+            context.commands_rest_on(&crate::ENTITY_TYPES);
             drop(entries);
             *attached = Some(context);
         }

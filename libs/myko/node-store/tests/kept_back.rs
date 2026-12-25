@@ -24,13 +24,12 @@ use myko::{
 use myko_node_store::StoreOptions;
 use myko_server::{DurableStore as _, MykoServer};
 
-/// An operation that still runs is never parted by a limit here.
-const TOGETHER: StoreOptions = StoreOptions {
+/// An operation that still runs is waited for as long as a test needs.
+const PATIENT: StoreOptions = StoreOptions {
     max_pending: None,
     retry_delay: Duration::from_millis(5),
     flush_limit: None,
     stall_limit: None,
-    together_limit: None,
 };
 
 /// `event` as a command of `user` in the transaction `tx` writes it.
@@ -47,48 +46,89 @@ fn made_by(user: &str, tx: &str, mut event: MEvent) -> EventRecord {
     EventRecord { event, provenance }
 }
 
+/// What a command wrote that still runs is stored as a whole or not at all,
+/// also by a flush, a load and a close.
 #[test]
-fn a_close_stores_what_an_operation_that_still_runs_wrote() {
-    let (store, control, path) = open("kept-close", TOGETHER);
+fn a_flush_a_load_and_a_close_wait_for_the_end_of_an_operation() {
+    let (store, control, path) = open("kept-whole", PATIENT);
+    let runs = |ids: [&'static str; 2], meanwhile: Box<dyn FnOnce() -> bool + Send>| {
+        let persister = store.persister();
+        let ((), unstored) = Operation::run(|| {
+            persister.persist(note(ids[0])).unwrap();
+            let before = control.ids();
+            let done = spawn(meanwhile);
+            assert!(done.recv_timeout(Duration::from_millis(300)).is_err());
+            assert_eq!(control.ids(), before);
+            persister.persist(note(ids[1])).unwrap();
+            drop(done);
+        });
+        unstored.wait().unwrap();
+    };
+    let flushes = Arc::clone(&store);
+    runs(["a1", "a2"], Box::new(move || flushes.flush().is_ok()));
+    let loads = Arc::clone(&store);
+    let (loaded, load) = flume::bounded(1);
+    let loading = move || {
+        let server = MykoServer::builder().with_store(loads).build();
+        server.load_store().unwrap();
+        let id = |id: &str| StoreNoteId::from(Arc::<str>::from(id));
+        let has = |note| {
+            let row = server.ctx().entity_snapshot::<StoreNote>(&id(note));
+            row.is_some()
+        };
+        loaded.send(has("b1") && has("b2")).unwrap();
+        true
+    };
+    runs(["b1", "b2"], Box::new(loading));
+    assert_eq!(load.recv_timeout(LIMIT), Ok(true));
+    let closes = Arc::clone(&store);
+    let (closed, close_is) = flume::bounded(1);
+    let closing = move || closed.send(closes.close()).is_ok();
+    runs(["c1", "c2"], Box::new(closing));
+    assert_eq!(close_is.recv_timeout(LIMIT), Ok(Ok(())));
+    assert_eq!(control.ids(), ["a1", "a2", "b1", "b2", "c1", "c2"]);
+    close(store, &path);
+}
+
+/// The command never ends. A flush says which one it is, and a close stores
+/// nothing of it and says so too.
+#[test]
+fn a_flush_and_a_close_give_up_on_an_operation_that_does_not_end() {
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_millis(400)),
+        ..PATIENT
+    };
+    let (store, control, path) = open("kept-given-up", options);
     let persister = store.persister();
     let ((), unstored) = Operation::run(|| {
-        persister.persist(note("n1")).unwrap();
+        persister.persist(note("half")).unwrap();
+        let own = store.flush().unwrap_err();
+        assert!(own.contains("wrote some of it itself"), "{own}");
+        let flushing = Arc::clone(&store);
+        let flushed = spawn(move || flushing.flush());
+        let why = flushed.recv_timeout(LIMIT).unwrap().unwrap_err();
+        assert!(why.contains(myko_node_store::FLUSH_TIMEOUT_ENV), "{why}");
+        // Nobody else is held up.
+        let beside = store.persister();
+        let ended = spawn(move || Operation::run(|| beside.persist(note("beside"))).1.wait());
+        assert_eq!(ended.recv_timeout(LIMIT), Ok(Ok(())));
         let closing = Arc::clone(&store);
         let closed = spawn(move || closing.close());
-        assert_eq!(closed.recv_timeout(LIMIT), Ok(Ok(())));
-        assert_eq!(control.ids(), ["n1"]);
+        let why = closed.recv_timeout(LIMIT).unwrap().unwrap_err();
+        assert!(why.contains("1 accepted write"), "{why}");
+        assert!(persister.persist(note("more")).is_err());
     });
-    // Its first write is there, and it ended after the close.
     let answer = spawn(move || unstored.wait());
-    answer.recv_timeout(LIMIT).expect("it was answered").ok();
-    drop(persister);
-    close(store, &path);
+    assert!(answer.recv_timeout(LIMIT).unwrap().is_err());
+    assert_eq!(control.ids(), ["beside"]);
+    drop((persister, store));
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
+/// A group that no command makes follows the last writer of its rows as well.
 #[test]
-fn a_server_that_loads_sees_what_an_operation_that_still_runs_wrote() {
-    let (store, _control, path) = open("kept-rows", TOGETHER);
-    let persister = store.persister();
-    let ((), unstored) = Operation::run(|| {
-        persister.persist(note("n1")).unwrap();
-        let loading = Arc::clone(&store);
-        let loaded = spawn(move || {
-            let server = MykoServer::builder().with_store(loading).build();
-            server.load_store().unwrap();
-            let id = StoreNoteId::from(Arc::<str>::from("n1"));
-            server.ctx().entity_snapshot::<StoreNote>(&id).is_some()
-        });
-        assert_eq!(loaded.recv_timeout(LIMIT), Ok(true));
-    });
-    unstored.wait().unwrap();
-    drop(persister);
-    close(store, &path);
-}
-
-/// The caller of a group can be what keeps the operation from its end.
-#[test]
-fn a_group_that_somebody_waits_for_does_not_wait_for_an_operation_that_still_runs() {
-    let (store, control, path) = open("kept-group", TOGETHER);
+fn a_group_of_nobody_waits_for_the_operation_that_wrote_a_row_of_it() {
+    let (store, control, path) = open("kept-group", PATIENT);
     let persister = store.persister();
     let ((), unstored) = Operation::run(|| {
         persister.persist(titled("shared", "first")).unwrap();
@@ -100,10 +140,12 @@ fn a_group_that_somebody_waits_for_does_not_wait_for_an_operation_that_still_run
             };
             persister.persist_whole(vec![write], Some(("group", &"ann".into())))
         });
-        assert_eq!(grouped.recv_timeout(LIMIT), Ok(Ok(())));
-        assert_eq!(control.ids(), ["shared", "shared"]);
+        assert!(grouped.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(control.ids().is_empty());
     });
     unstored.wait().unwrap();
+    store.flush().unwrap();
+    assert_eq!(control.ids(), ["shared", "shared"]);
     drop(persister);
     close(store, &path);
 }
@@ -113,7 +155,7 @@ fn a_group_that_somebody_waits_for_does_not_wait_for_an_operation_that_still_run
 fn only_values_that_no_user_made_and_nobody_waits_for_are_left_out() {
     let options = StoreOptions {
         max_pending: NonZeroU64::new(1),
-        ..TOGETHER
+        ..PATIENT
     };
     let (store, control, path) = open("kept-users", options);
     let release = Release(Arc::clone(&control));
@@ -152,7 +194,7 @@ fn only_values_that_no_user_made_and_nobody_waits_for_are_left_out() {
 fn the_last_value_of_a_row_is_stored_once_the_disk_is_back() {
     let options = StoreOptions {
         max_pending: NonZeroU64::new(1),
-        ..TOGETHER
+        ..PATIENT
     };
     let (store, control, path) = open("kept-last", options);
     let release = Release(Arc::clone(&control));
@@ -173,15 +215,19 @@ fn the_last_value_of_a_row_is_stored_once_the_disk_is_back() {
 /// rests on them waits for it.
 #[test]
 fn a_group_that_is_being_made_is_waited_for() {
-    let (store, _control, path) = open("kept-announced", TOGETHER);
+    let (store, _control, path) = open("kept-announced", PATIENT);
     let server = MykoServer::builder().with_store(store.clone()).build();
     server.load_store().unwrap();
     let context = Arc::new(server.ctx());
     let persister = store.persister();
     let (read, answer) = (Arc::clone(&context), flume::unbounded());
     let ((), unstored) = Operation::run(|| {
-        persister.announce_whole();
-        let reads = spawn(move || read.operate(|| ()).1);
+        let record = made_by("ann", "group", note("n1"));
+        persister.announce(&record);
+        let reads = spawn(move || {
+            let id = StoreNoteId::from(Arc::<str>::from("n1"));
+            read.operate(|| read.entity_snapshot::<StoreNote>(&id)).1
+        });
         let reads = reads.recv_timeout(LIMIT).unwrap();
         reads.when_stored(move |stored| answer.0.send(stored).unwrap());
         assert!(answer.1.recv_timeout(Duration::from_millis(300)).is_err());
@@ -203,7 +249,7 @@ fn a_group_that_is_being_made_is_waited_for() {
 /// when an operation that still runs wrote that.
 #[test]
 fn the_end_of_a_transaction_waits_for_the_writes_of_it() {
-    let (store, control, path) = open("kept-end", TOGETHER);
+    let (store, control, path) = open("kept-end", PATIENT);
     let server = MykoServer::builder().with_store(store.clone()).build();
     server.load_store().unwrap();
     let persister = store.persister();

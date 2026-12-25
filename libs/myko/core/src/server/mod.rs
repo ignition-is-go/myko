@@ -63,7 +63,7 @@ pub(crate) use aside::aside;
 pub use aside::{StepAside, set_step_aside};
 mod stored_answer;
 pub use stored_answer::{
-    NotStored, Operation, OperationId, StoresOperations, Unstored, WhenStored,
+    End, NotStored, Operation, OperationId, StoresOperations, Unstored, WhenStored,
 };
 
 pub use client_registry::{client_registry, init_client_registry, try_client_registry};

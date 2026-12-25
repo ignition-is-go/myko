@@ -347,7 +347,7 @@ pub trait RowLookup {
 
 impl RowLookup for StoreRegistry {
     fn row(&self, entity_type: &str, id: &str) -> Option<Arc<dyn AnyItem>> {
-        self.get(entity_type)?.get_value(&Arc::from(id))
+        self.one_row(entity_type, &Arc::from(id))
     }
 
     fn referencing(&self, entity_type: &str, fk: FkExtractor, id: &str) -> Vec<Arc<dyn AnyItem>> {

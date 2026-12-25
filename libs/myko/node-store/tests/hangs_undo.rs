@@ -45,7 +45,6 @@ impl Life {
     fn open(name: &str) -> Self {
         let options = StoreOptions {
             // A command that still runs is waited for as long as a test needs.
-            together_limit: None,
             flush_limit: None,
             ..StoreOptions::default()
         };

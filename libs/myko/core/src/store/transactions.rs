@@ -158,7 +158,7 @@ impl TransactionCoordinator {
             return action();
         }
         // Release authority before the reactive batch drains callbacks.
-        hyphae::batch(|| {
+        super::reads::batch(|| {
             if exclusive {
                 let _guard = self
                     .gate

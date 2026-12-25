@@ -35,6 +35,8 @@ pub struct CommandContext {
     _activity: Arc<crate::store::transactions::CommandActivity>,
     inherited_provenance: Option<crate::server::OperationProvenance>,
     undo_of_tx: Option<Arc<str>>,
+    /// Whether another command called this one.
+    called: bool,
 }
 
 impl CommandContext {
@@ -45,6 +47,30 @@ impl CommandContext {
     pub(crate) fn for_undo(mut self, transaction_id: Arc<str>) -> Self {
         self.undo_of_tx = Some(transaction_id);
         self
+    }
+
+    /// Says that what this command wrote so far is a whole of its own. A kill
+    /// from now on can leave it on the disk without what the command writes
+    /// next. A command that takes long by design calls it between its steps,
+    /// such as an import after each file. It waits for nothing.
+    ///
+    /// Until then nobody who read a row that the command wrote gets an answer.
+    /// The answer to the command itself still comes at its end, once all of it
+    /// is on the disk. In a command that another one called this does nothing,
+    /// because only the first one knows what is a whole.
+    pub fn what_i_wrote_stands(&self) {
+        if !self.called
+            && let Some(operation) = crate::server::Operation::current()
+        {
+            operation.stands();
+        }
+    }
+
+    /// Says that this command rests on every row there is. A command calls it
+    /// when it read rows in a way that the server cannot see, such as from a
+    /// cell that it did not ask this context for.
+    pub fn read_out_of_sight(&self) {
+        crate::store::reads::note_everything();
     }
 
     fn operation_provenance(&self) -> crate::server::OperationProvenance {
@@ -102,6 +128,7 @@ impl CommandContext {
             _activity: activity,
             inherited_provenance: None,
             undo_of_tx: None,
+            called: false,
         }
     }
 
@@ -486,7 +513,10 @@ impl crate::core::capability::EventPublishing for CommandContext {
 }
 impl crate::core::capability::CommandSending for CommandContext {
     fn __command_ctx(&self) -> CommandContext {
-        self.clone()
+        Self {
+            called: true,
+            ..self.clone()
+        }
     }
 }
 
@@ -582,7 +612,7 @@ impl<C: CommandHandler> DynCommandExecutor for CommandExecutorAdapter<C> {
     fn execute_from_value(
         &self,
         mut command: Value,
-        ctx: CommandContext,
+        mut ctx: CommandContext,
     ) -> Result<Value, CommandError> {
         // `tx` belongs to CommandRequest and is already represented by the
         // RequestContext. Leaving it in the flattened wire object makes a
@@ -612,7 +642,12 @@ impl<C: CommandHandler> DynCommandExecutor for CommandExecutorAdapter<C> {
         // `dispatch_metrics::record_command`.
         crate::server::dispatch_metrics::record_command(C::command_id_static(), "external");
         let server = Arc::clone(crate::core::capability::ServerScoped::__server_ctx(&ctx));
-        let (result, unstored) = server.operate(|| cmd.execute(ctx));
+        let (result, unstored) = server.operate(|| {
+            if let Some(operation) = crate::server::Operation::current() {
+                ctx.called |= !operation.set_name(&ctx.command_id);
+            }
+            cmd.execute(ctx)
+        });
         let result = answer(result, unstored.wait(), &tx, C::command_id_static())?;
 
         // Serialize the result

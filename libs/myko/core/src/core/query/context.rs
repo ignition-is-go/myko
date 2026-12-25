@@ -58,6 +58,21 @@ impl QueryBuildContext {
         }
     }
 
+    /// The store of `entity_type`, for a query that reads only the rows `ids`
+    /// of it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn store_for_ids(
+        &self,
+        entity_type: &str,
+        ids: &[Arc<str>],
+    ) -> Arc<crate::store::EntityStore> {
+        for id in ids {
+            crate::store::reads::note_row(entity_type, id);
+        }
+        self.registry.store_of(entity_type)
+    }
+
     /// Build a reactive `CellMap` for another query using the same request context.
     ///
     /// Delegates to `MykoServerContext::query_map_untyped`, which is the canonical
