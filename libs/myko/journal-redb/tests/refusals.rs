@@ -74,7 +74,7 @@ fn a_text_file_is_refused_unchanged() {
         b"plain text that a person wrote, and not a journal at all\n".repeat(200),
     )
     .unwrap_or_else(|error| panic!("{error}"));
-    refused_unchanged(&path, |error| matches!(error, OpenError::Unreadable(_)));
+    refused_unchanged(&path, |error| matches!(error, OpenError::NotRedb(_)));
 }
 
 #[test]
@@ -157,10 +157,10 @@ fn a_creation_left_behind_is_removed_at_the_next_open() {
 }
 
 /// A byte that changes under a stored record makes `open` refuse the file. If
-/// it changes while the journal is open, reads of that record fail, and every
-/// other record stays readable.
+/// it changes while the journal is open, the first read of it fails, and so
+/// does every later one, because redb takes no call after an error of the disk.
 #[test]
-fn a_record_damaged_on_disk_is_refused_and_the_rest_still_answers() {
+fn a_record_damaged_on_disk_is_refused_and_so_is_all_after_it() {
     let dir = common::scratch();
     let path = dir.path().join("journal.redb");
     let (chain, entries) = filled(&path);
@@ -194,27 +194,32 @@ fn a_record_damaged_on_disk_is_refused_and_the_rest_still_answers() {
     let journal = RedbJournal::open_backend(memory.clone(), no_cache)
         .unwrap_or_else(|error| panic!("{error}"));
     *memory.bytes() = bytes;
+    let mut refused = false;
     for (at, entry) in entries.iter().enumerate() {
         let number = myko_entry::Sequence::new(u64::try_from(at + 1).unwrap_or(0))
             .unwrap_or_else(|| panic!("number zero"));
         let by_id = journal.entry(&entry.header().id());
         let by_place = journal.at(&id, number);
-        if damaged.iter().any(|&(bad, _)| bad == at) {
-            let error = by_id
-                .err()
-                .unwrap_or_else(|| panic!("damaged entry {at} was served"));
-            assert!(error.0.contains("damaged on disk"), "{error}");
-            assert!(by_place.is_err(), "damaged entry {at} was served by place");
-        } else {
-            assert_eq!(
-                by_id,
-                Ok(Some(chain.record(entry, Shelf::Accepted))),
-                "entry {at}"
-            );
-            assert_eq!(by_place.map(|found| found.len()), Ok(1), "entry {at}");
+        assert!(
+            by_id.is_err() || !damaged.iter().any(|&(bad, _)| bad == at),
+            "damaged entry {at} was served"
+        );
+        match by_id {
+            // Other entries are in the page of a damaged one.
+            Err(error) => {
+                if !refused {
+                    assert!(error.0.contains("the file is damaged"), "{error}");
+                }
+                refused = true;
+                assert!(by_place.is_err(), "entry {at} was served by place");
+            }
+            Ok(found) => {
+                assert!(!refused, "entry {at} was served after an error");
+                assert_eq!(found, Some(chain.record(entry, Shelf::Accepted)));
+            }
         }
     }
-    assert_eq!(journal.chains(), Ok(vec![id]));
-    assert_eq!(journal.forks(), Ok(Vec::new()));
-    assert_eq!(journal.set_aside(), Ok(Vec::new()));
+    assert!(refused);
+    assert!(journal.chains().is_err());
+    assert!(journal.set_aside().is_err());
 }

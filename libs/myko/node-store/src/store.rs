@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
@@ -270,6 +270,10 @@ pub struct Status {
 /// [`Self::status`] and the health are read from memory, so they answer while
 /// the disk hangs.
 ///
+/// A journal that is damaged stops the node. The file is then read again and
+/// refused, and every later write, flush, read of the history and close says
+/// so. What waited is lost. The rows stay in the server's memory.
+///
 /// A store with [`StoreOptions::max_pending`] refuses a write at the limit
 /// while the disk fails or hangs, and blocks it there while the disk is only
 /// slow. The
@@ -346,7 +350,12 @@ struct Gate {
     closing: AtomicBool,
     state: Mutex<GateState>,
     moved: Condvar,
+    lost: Lost,
 }
+
+/// Why the journal's file is no journal any more, once an open of it said so.
+/// The disk works then, and trying again gives nothing back.
+type Lost = Arc<OnceLock<String>>;
 
 struct GateState {
     /// Writes handed over and not yet on the disk.
@@ -367,7 +376,7 @@ struct GateState {
     failure: Option<String>,
     /// Why nothing more is taken in. Requests are sent under this lock, so
     /// none is ever sent after this is set.
-    closed: Option<&'static str>,
+    closed: Option<Arc<str>>,
 }
 
 /// How far apart writes are marked, so a long backlog keeps few marks.
@@ -401,9 +410,10 @@ struct Stored {
 }
 
 impl Gate {
-    fn new(health: Arc<PersistHealth>) -> Self {
+    fn new(health: Arc<PersistHealth>, lost: Lost) -> Self {
         Self {
             health,
+            lost,
             closing: AtomicBool::new(false),
             state: Mutex::new(GateState {
                 pending: 0,
@@ -495,9 +505,23 @@ impl Gate {
         self.moved.notify_all();
     }
 
-    fn close(&self, why: &'static str) {
-        self.lock().closed.get_or_insert(why);
+    fn close(&self, why: &str) {
+        self.lock().closed.get_or_insert_with(|| why.into());
         self.moved.notify_all();
+    }
+
+    /// Why the node stopped, when it did because its journal is lost.
+    fn lost(&self) -> Option<String> {
+        self.lost.get().map(|why| {
+            format!(
+                "the node stopped, because its journal cannot be read any more. Restore the data \
+                 folder and start again: {why}"
+            )
+        })
+    }
+
+    fn why_stopped(&self) -> String {
+        self.lost().unwrap_or_else(|| STOPPED.to_owned())
     }
 }
 
@@ -584,16 +608,24 @@ impl NodeStore {
             path: path.clone(),
             error,
         })?;
+        let lost = Lost::default();
+        let found = Arc::clone(&lost);
         let reopen = move || {
             // An open makes a journal where none is. This one was there.
             match path.try_exists() {
-                Ok(true) => open(&path).map_err(|error| JournalError(error.to_string())),
+                Ok(true) => open(&path).map_err(|error| {
+                    let text = error.to_string();
+                    if error.is_of_the_file() {
+                        found.get_or_init(|| text.clone());
+                    }
+                    JournalError(text)
+                }),
                 Ok(false) => Err(JournalError(format!("{} is gone", path.display()))),
                 Err(error) => Err(JournalError(error.to_string())),
             }
         };
         let journal = Grouped::reopening(journal, Box::new(reopen));
-        Self::start_until(folder, journal, options, readers, Step::Marked)
+        Self::start_until(folder, journal, options, readers, Step::Marked, lost)
     }
 
     /// Starts the node of `folder` on `journal`.
@@ -613,7 +645,14 @@ impl NodeStore {
         options: StoreOptions,
     ) -> Result<Self, StartError> {
         let journal = Grouped::new(journal);
-        Self::start_until(folder, journal, options, Readers::default(), Step::Marked)
+        Self::start_until(
+            folder,
+            journal,
+            options,
+            Readers::default(),
+            Step::Marked,
+            Lost::default(),
+        )
     }
 
     /// As [`Self::start`], with a way to open the journal again. The store
@@ -629,7 +668,14 @@ impl NodeStore {
         reopen: Reopen<J>,
     ) -> Result<Self, StartError> {
         let journal = Grouped::reopening(journal, reopen);
-        Self::start_until(folder, journal, options, Readers::default(), Step::Marked)
+        Self::start_until(
+            folder,
+            journal,
+            options,
+            Readers::default(),
+            Step::Marked,
+            Lost::default(),
+        )
     }
 
     fn start_until<J: Journal + Send + 'static>(
@@ -638,6 +684,7 @@ impl NodeStore {
         options: StoreOptions,
         readers: Readers,
         until: Step,
+        lost: Lost,
     ) -> Result<Self, StartError> {
         if let Some((name, packages)) = item_origin_conflicts().into_iter().next() {
             return Err(StartError::TypeDefinedTwice {
@@ -651,7 +698,7 @@ impl NodeStore {
         getrandom::fill(&mut seed).map_err(|error| StartError::NoEntropy(error.to_string()))?;
 
         let health = Arc::new(PersistHealth::with_stall_limit(options.stall_limit));
-        let gate = Arc::new(Gate::new(Arc::clone(&health)));
+        let gate = Arc::new(Gate::new(Arc::clone(&health), lost));
         let (requests, waiting) = flume::unbounded();
         let intake = Intake {
             gate: Arc::clone(&gate),
@@ -849,7 +896,7 @@ impl NodeStore {
             .persister
             .hand_over(&state, Request::Stop(reply))
             .map_err(|_| Unanswered::Stopped);
-        state.closed.get_or_insert(CLOSED);
+        state.closed.get_or_insert_with(|| CLOSED.into());
         let backlog = state.pending;
         drop(state);
         self.persister.gate.moved.notify_all();
@@ -877,7 +924,15 @@ impl NodeStore {
                 Err(not_stored(lost, &why))
             }
             _ if worker.join().is_err() => Err("the node store's thread panicked".to_owned()),
-            Err(Unanswered::Stopped) => Err(STOPPED.to_owned()),
+            Err(Unanswered::Stopped) => {
+                let lost = self.persister.gate.lock().pending;
+                let why = self.persister.gate.why_stopped();
+                Err(if lost > 0 {
+                    not_stored(lost, &why)
+                } else {
+                    why
+                })
+            }
             Ok(answer) => answer,
         };
         *life = Life::Closed(last.clone());
@@ -1111,8 +1166,8 @@ impl NodePersister {
     /// Sends `request` to the node's thread, unless the store is closed. The
     /// caller holds the gate, so a close cannot begin in between.
     fn hand_over(&self, state: &GateState, request: Request) -> Result<(), String> {
-        if let Some(why) = state.closed {
-            return Err(why.to_owned());
+        if let Some(why) = &state.closed {
+            return Err(why.to_string());
         }
         self.requests.send(request).map_err(|_| STOPPED.to_owned())
     }
@@ -1211,7 +1266,7 @@ impl NodePersister {
         match self.wait(answer, None) {
             Ok(answer) => answer,
             Err(Unanswered::Late(why)) => Err(why),
-            Err(Unanswered::Stopped) => Err(STOPPED.to_owned()),
+            Err(Unanswered::Stopped) => Err(self.gate.why_stopped()),
         }
     }
 
@@ -1269,9 +1324,10 @@ impl NodePersister {
             Err(closed) => return Err(self.refuse(event, closed)),
         };
         loop {
-            if let Some(why) = state.closed {
+            if let Some(why) = &state.closed {
+                let why = why.to_string();
                 drop(state);
-                return Err(self.refuse(event, why.to_owned()));
+                return Err(self.refuse(event, why));
             }
             let Some(max) = self
                 .options
@@ -2194,6 +2250,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
             }
             Err(error) => self.stall(error.clone()),
         }
+        if let Some(why) = self.gate.lost() {
+            // Before anybody is answered, so no write is accepted after.
+            self.gate.close(&why);
+            return Err(why);
+        }
         outcome
     }
 
@@ -2295,6 +2356,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
 
     fn run(mut self, waiting: &flume::Receiver<Request>) {
         self.serve(waiting);
+        if let Some(why) = self.gate.lost() {
+            let writes = self.gate.lock().pending;
+            tracing::error!(writes, %why, "accepted writes are lost with the journal");
+            self.gate.failed(why.clone());
+            self.history.stop(&why);
+        }
         // Nobody reads the history of a closed store, and its files are free.
         self.history.close();
     }
@@ -2324,7 +2391,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
             let mut answer = self.settle();
             // Nothing more comes in, so a close tries a failed disk again
             // until it is reached or the close gives up.
-            while stop.is_some() && answer.is_err() && self.gate.rest(self.retry_delay) {
+            while stop.is_some()
+                && answer.is_err()
+                && self.gate.lost.get().is_none()
+                && self.gate.rest(self.retry_delay)
+            {
                 answer = self.settle();
             }
             self.tell(&answer);
@@ -2345,6 +2416,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
                     answer = answer.map_err(|error| not_stored(lost, &error));
                 }
                 drop(reply.send(answer));
+                return;
+            }
+            if self.gate.lost.get().is_some() {
                 return;
             }
         }
@@ -2637,7 +2711,7 @@ mod tests {
     use myko_entry::Signer as _;
     use myko_journal_redb::{Options, RedbJournal};
 
-    use super::{NodeStore, Readers, Step, StoreOptions};
+    use super::{Lost, NodeStore, Readers, Step, StoreOptions};
     use crate::{folder::DataFolder, grouped::Grouped};
 
     /// Runs a first start in `path` that stops at `until`, as a process
@@ -2652,6 +2726,7 @@ mod tests {
             StoreOptions::default(),
             Readers::default(),
             until,
+            Lost::default(),
         ) {
             Ok(store) => store.close().unwrap(),
             Err(error) => assert_eq!(until, Step::KeyFile, "{error}"),
