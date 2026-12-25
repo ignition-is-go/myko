@@ -1,8 +1,7 @@
 //! What the journal does with a file damaged after it was written. `open`
-//! refuses it. Damage that comes while the journal is open is met by the
-//! checks on each read: a record whose standing no longer agrees with the set-aside index is refused, a
-//! batch that fails on a damaged record leaves nothing, and damage that makes
-//! redb panic comes back as an error.
+//! refuses it. Damage that comes while the journal is open is an error in the
+//! first call that reads it, and in every later one until the journal is opened
+//! again. A batch that fails on it leaves nothing.
 
 // A test fails by panicking.
 #![allow(
@@ -96,7 +95,11 @@ fn refused_at_open(path: &Path, bytes: &[u8]) {
 /// page cache to hide the change. What a read does then is all that is left
 /// once the check at open is past.
 fn damaged_while_open(built: &Built, bytes: Vec<u8>) -> RedbJournal {
-    let memory = common::Memory::of(built.bytes.clone());
+    damaged_in(&common::Memory::of(built.bytes.clone()), bytes)
+}
+
+/// As [`damaged_while_open`], in storage that the caller keeps hold of.
+fn damaged_in(memory: &common::Memory, bytes: Vec<u8>) -> RedbJournal {
     let options = Options {
         cache_size: Some(0),
     };
@@ -132,17 +135,9 @@ fn a_flipped_shelf_byte_is_refused_not_served() {
                 read.is_err(),
                 "{shelf:?} with its shelf byte flipped by {mask:#x} was served: {read:?}"
             );
-            let byte = match shelf {
-                Shelf::Accepted => 0,
-                Shelf::Quarantined => 1,
-                Shelf::Held => 2,
-            } ^ mask;
-            if let Err(error) = read
-                && byte <= 2
-            {
-                // A byte past 2 names no shelf and is refused as such.
+            if let Err(error) = read {
                 assert!(
-                    error.0.contains("standing disagrees"),
+                    error.0.contains("the file is damaged"),
                     "{shelf:?} ^ {mask:#x}: {error}"
                 );
             }
@@ -182,23 +177,36 @@ fn a_batch_that_fails_on_a_damaged_record_leaves_nothing() {
         bytes[start + stored.len() - 3] ^= 1;
     }
     refused_at_open(&path, &bytes);
-    let mut journal = damaged_while_open(&built, bytes);
-    assert!(journal.entry(&victim.header().id()).is_err());
     let last = &built.entries[built.entries.len() - 1].0;
     let fresh = built.chain.after(last, 999_999);
     let fresh2 = built.chain.after(&fresh, 999_998);
+    let memory = common::Memory::of(built.bytes.clone());
+    let mut journal = damaged_in(&memory, bytes);
     let top = journal.top(&id_chain(&built));
-    let aside = journal.set_aside().map(|records| records.len());
+    assert!(matches!(top, Ok(Some(_))), "{top:?}");
     let result = journal.commit(vec![
         built.chain.record(&fresh, Shelf::Held),
         built.chain.withheld(victim, Shelf::Held),
         built.chain.record(&fresh2, Shelf::Accepted),
     ]);
     assert!(result.is_err(), "the batch over a damaged record committed");
+    assert!(journal.entry(&fresh.header().id()).is_err());
+    assert!(journal.top(&id_chain(&built)).is_err());
+    drop(journal);
+
+    for start in stored_at(&built, victim, *shelf) {
+        memory.bytes()[start + stored.len() - 3] ^= 1;
+    }
+    let journal = RedbJournal::open_backend(memory, Options::default())
+        .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(journal.entry(&fresh.header().id()), Ok(None));
     assert_eq!(journal.entry(&fresh2.header().id()), Ok(None));
     assert_eq!(journal.top(&id_chain(&built)), top);
-    assert_eq!(journal.set_aside().map(|records| records.len()), aside);
+    let aside = built.entries.iter();
+    assert_eq!(
+        journal.set_aside().map(|records| records.len()),
+        Ok(aside.filter(|(_, shelf)| *shelf != Shelf::Accepted).count())
+    );
 }
 
 /// Damage near the metadata that makes redb panic is refused at `open`. If it

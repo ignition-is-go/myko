@@ -22,17 +22,19 @@
 
 #![forbid(unsafe_code)]
 
+mod checked;
 mod header;
 mod probe;
 
 use std::{
     fs::{File, OpenOptions},
-    io::{ErrorKind, Read as _},
+    io::ErrorKind,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
+pub use checked::Checked;
 use header::{FLAGS_AT, Header};
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, Starts, stored};
 use myko_journal::{Journal, JournalError, Note, Record, Shelf};
@@ -61,8 +63,9 @@ pub const FORMAT: &str = "myko-journal-redb";
 ///
 /// Layout 1 kept each chain's key in its own table, and layout 2 had no notes. Layout 3 was
 /// given to two different tables of notes while they were built apart. Layout 4 holds changes
-/// that do not name their transaction. None of them is read.
-pub const LAYOUT: u32 = 5;
+/// that do not name their transaction, and layout 5 holds receipts that name no removal. None of
+/// them is read.
+pub const LAYOUT: u32 = 6;
 
 /// The environment variable that sets the bytes of page cache of a journal
 /// opened without [`Options::cache_size`].
@@ -107,9 +110,12 @@ pub enum OpenError {
     /// changed.
     #[error("the journal is in use: another process or handle holds it open")]
     Locked,
-    /// The file does not start as a redb file does, or could not be read.
-    #[error("the file is not a readable redb database, and was not changed: {0}")]
+    /// The file could not be read.
+    #[error("the file could not be read, and was not changed: {0}")]
     Unreadable(String),
+    /// The file does not start as a redb file does.
+    #[error("the file is not a redb database, and was not changed: {0}")]
+    NotRedb(String),
     /// The file is a redb database, and a checksum in it does not match. It is
     /// never repaired, because a repair would drop entries without a word, and
     /// the node would sign their numbers again.
@@ -139,6 +145,24 @@ pub enum OpenError {
     Storage(String),
 }
 
+impl OpenError {
+    /// Whether the file was read, and is not a whole journal of this build.
+    /// Trying again does not help then. Any other failure can pass.
+    #[must_use]
+    pub const fn is_of_the_file(&self) -> bool {
+        matches!(
+            self,
+            Self::NotRedb(_)
+                | Self::Damaged(_)
+                | Self::UnknownHeader(_)
+                | Self::Empty
+                | Self::Foreign
+                | Self::UnknownLayout { .. }
+                | Self::BadMeta(_)
+        )
+    }
+}
+
 /// A journal kept in one redb file or storage backend.
 #[derive(Debug)]
 pub struct RedbJournal(Arc<Opened>);
@@ -155,9 +179,22 @@ struct Opened {
         dead_code,
         reason = "held only so the lock lasts as long as the journal"
     )]
-    lock: OnceLock<File>,
+    lock: OnceLock<Lock>,
     /// Why every later call refuses, once one does.
     broken: OnceLock<&'static str>,
+}
+
+/// An exclusive lock on a file, let go of when this is dropped.
+#[derive(Debug)]
+struct Lock(File);
+
+impl Drop for Lock {
+    /// Closing the file is not enough. A program that this process starts at
+    /// that moment has a copy of every open file until it runs, and the lock
+    /// would stay with the copy.
+    fn drop(&mut self) {
+        drop(self.0.unlock());
+    }
 }
 
 const PANICKED: &str = "an earlier call panicked inside redb; the file is damaged";
@@ -305,9 +342,8 @@ impl RedbJournal {
             .write(true)
             .open(path)
             .map_err(open_failed)?;
-        read_ahead(&file).map_err(open_failed)?;
         let backend = redb::backends::FileBackend::new(file).map_err(database_error)?;
-        Self::open_shared(Arc::new(backend), options, false)?.ok_or(OpenError::Empty)
+        Self::open_shared(backend, options, false)?.ok_or(OpenError::Empty)
     }
 
     /// Makes an empty journal at `creating`, flushes it, links it in at
@@ -350,18 +386,25 @@ impl RedbJournal {
     ///
     /// As [`Self::open`], except that empty storage is made a journal.
     pub fn open_backend(backend: impl StorageBackend, options: Options) -> Result<Self, OpenError> {
-        Self::open_shared(Arc::new(backend), options, true)?
+        Self::open_shared(backend, options, true)?
             .ok_or_else(|| open_failed("empty storage was not made a journal"))
     }
 
     /// Checks the storage through a probe, which changes nothing, and opens it
     /// for real only if it holds this crate's journal undamaged, or is empty
     /// and `make_if_empty` is set. Returns `None` for empty storage otherwise.
-    fn open_shared<B: StorageBackend>(
-        backend: Arc<B>,
+    ///
+    /// Everything is read through a [`Checked`], so what the check at open saw
+    /// is what every later read gives. Making it reads the whole file in order,
+    /// so the operating system has it in memory when the check reads the same
+    /// pages one at a time and out of order. On a cold file that is most of the
+    /// time an open takes.
+    fn open_shared(
+        backend: impl StorageBackend,
         options: Options,
         make_if_empty: bool,
     ) -> Result<Option<Self>, OpenError> {
+        let backend = Arc::new(Checked::new(backend).map_err(open_failed)?);
         if backend.len().map_err(open_failed)? == 0 && !make_if_empty {
             return Ok(None);
         }
@@ -403,7 +446,7 @@ impl RedbJournal {
         let db = builder(options.cache()?)
             .create_with_backend(Shared(backend))
             .map_err(|error| match error {
-                DatabaseError::Storage(StorageError::Io(error)) => {
+                DatabaseError::Storage(StorageError::Io(error)) if !is_damage(&error) => {
                     OpenError::NotDurable(error.to_string())
                 }
                 error => database_error(error),
@@ -523,7 +566,7 @@ impl RedbJournal {
 
 /// Opens the lock file at `path` and takes an exclusive lock on it without
 /// waiting.
-fn lock(path: &Path) -> Result<File, OpenError> {
+fn lock(path: &Path) -> Result<Lock, OpenError> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -532,7 +575,7 @@ fn lock(path: &Path) -> Result<File, OpenError> {
         .open(path)
         .map_err(|error| open_failed(format!("the lock file {}: {error}", path.display())))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(Lock(file)),
         Err(std::fs::TryLockError::WouldBlock) => Err(OpenError::Locked),
         Err(std::fs::TryLockError::Error(error)) => Err(open_failed(format!(
             "the lock file {} cannot be locked, and a journal is never opened unlocked: {error}",
@@ -571,15 +614,6 @@ fn inspect<B: StorageBackend>(
             panic_text(panic.as_ref())
         )))
     })
-}
-
-/// Reads the whole file in order, so the operating system has it in memory
-/// when the check reads the same pages one at a time and out of order. On a
-/// cold file this is most of the time `open` takes.
-fn read_ahead(mut file: &File) -> std::io::Result<()> {
-    let mut buffer = vec![0; 1 << 20];
-    while file.read(&mut buffer)? > 0 {}
-    Ok(())
 }
 
 /// Writes the storage over itself, byte for byte.
@@ -660,14 +694,27 @@ fn decode_stored(id: &str, value: &[u8]) -> Result<(Shelf, Durable), JournalErro
     Ok((shelf, durable))
 }
 
+/// Whether the storage answered, and with less or with other bytes than it held.
+fn is_damage(error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::UnexpectedEof
+        || error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<checked::Changed>())
+            .is_some()
+}
+
 fn database_error(error: DatabaseError) -> OpenError {
     match error {
         DatabaseError::DatabaseAlreadyOpen => OpenError::Locked,
         DatabaseError::Storage(StorageError::Corrupted(why)) => OpenError::Damaged(why),
-        DatabaseError::Storage(StorageError::Io(error))
-            if error.kind() == ErrorKind::UnexpectedEof =>
-        {
+        DatabaseError::Storage(StorageError::Io(error)) if is_damage(&error) => {
             OpenError::Damaged(error.to_string())
+        }
+        // redb says so of a file that does not start as its files do.
+        DatabaseError::Storage(StorageError::Io(error))
+            if error.kind() == ErrorKind::InvalidData =>
+        {
+            OpenError::NotRedb(error.to_string())
         }
         DatabaseError::Storage(storage) => OpenError::Unreadable(storage.to_string()),
         DatabaseError::UpgradeRequired(version) => OpenError::Damaged(format!(

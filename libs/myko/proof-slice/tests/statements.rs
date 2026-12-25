@@ -1440,7 +1440,7 @@ fn a_lender_withdraws_its_offer_and_the_node_acts_no_further() -> Outcome {
 }
 
 #[test]
-fn a_removal_on_a_branch_that_does_not_stand_cuts_nothing() -> Outcome {
+fn a_removal_on_a_branch_that_does_not_stand_cuts_all_the_same() -> Outcome {
     let (mut w, [granter, peer, _], guest) = with_guest()?;
     let grant = w.mesh.grant(granter, w.project, guest, "note")?;
     let write = w
@@ -1466,13 +1466,20 @@ fn a_removal_on_a_branch_that_does_not_stand_cuts_nothing() -> Outcome {
         assert_eq!(w.mesh.deliver(peer, entry)?, Verdict::Accepted);
     }
     // The removal shares its number with an entry the node holds. No
-    // receipts cover it, so it is held, and a held removal cuts nothing.
+    // receipts cover it, so it is held, and a held removal cuts all the
+    // same. If it did not, a fork would undo any removal.
     assert!(matches!(
         w.mesh.deliver(peer, &removal)?,
         Verdict::Forked(_)
     ));
     assert_eq!(w.mesh.shelf(peer, &removal)?, Some(Shelf::Held));
     assert_eq!(w.mesh.shelf(peer, &grant)?, Some(Shelf::Accepted));
-    assert_eq!(w.mesh.deliver(peer, &write)?, Verdict::Accepted);
+    assert_eq!(
+        w.mesh.deliver(peer, &write)?,
+        Verdict::NotInForce(Lapse::Removed {
+            statement: grant.header().id(),
+            removal: removal.header().id(),
+        })
+    );
     Ok(())
 }

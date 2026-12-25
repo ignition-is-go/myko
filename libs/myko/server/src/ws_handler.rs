@@ -1812,11 +1812,19 @@ impl WsHandler {
         let Some(head) = router::read_request_head(&mut stream).await? else {
             return Ok(());
         };
-        let Some(head) = router::admit(&mut stream, addr, &ctx, head).await? else {
+        let Some(head) = router::admit(&mut stream, addr, &ctx, head, None).await? else {
             return Ok(());
         };
-        if !head.is_websocket_upgrade() {
-            router::write_status(&mut stream, 426, "Upgrade Required").await?;
+        // A client sends no frame before it has the answer to its handshake.
+        let refusal = if !head.is_websocket_upgrade() {
+            Some((426, "Upgrade Required"))
+        } else if !head.leftover_body.is_empty() {
+            Some((400, "Bad Request"))
+        } else {
+            None
+        };
+        if let Some((code, reason)) = refusal {
+            router::write_status(&mut stream, code, reason).await?;
             router::shutdown_cleanly(stream).await;
             return Ok(());
         }
@@ -1862,8 +1870,7 @@ impl WsHandler {
     #[allow(clippy::too_many_lines)]
     pub async fn handle_upgraded_with_access_and_auth(
         ws_stream: tokio_tungstenite::WebSocketStream<TcpStream>,
-        // Proof that the request was let in, for a caller with its own handshake.
-        _request: &AdmittedRequest,
+        request: &AdmittedRequest,
         addr: SocketAddr,
         ctx: Arc<MykoServerContext>,
         access: GatewayAccess,
@@ -1871,6 +1878,10 @@ impl WsHandler {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(session) = &auth {
             session.check()?;
+        }
+        // For a caller with its own handshake. It is too late for an answer.
+        if !request.serves(auth.as_ref()) {
+            return Ok(());
         }
         let (write, read) = ws_stream.split();
 

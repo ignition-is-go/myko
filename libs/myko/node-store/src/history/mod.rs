@@ -321,8 +321,9 @@ impl History {
         }));
         loop {
             let started = Instant::now();
-            let (made, _) = index::guarded(|| self.make_index());
-            let made = made.and_then(|index| self.put_in_place(index));
+            // Nobody else would begin again if this thread ended.
+            let (made, _) =
+                index::guarded(|| self.make_index().and_then(|index| self.put_in_place(index)));
             match made {
                 Ok(true) => break,
                 Ok(false) => {}
@@ -374,8 +375,7 @@ impl History {
                 return Ok(true);
             }
             drop(state);
-            let (stepped, _) = index::guarded(|| self.step(&mut index, head));
-            stepped?;
+            self.step(&mut index, head)?;
         }
     }
 
@@ -482,6 +482,11 @@ impl History {
             let last = self.view_of_own_chain()?.newest(ty, id, u64::MAX)?;
             Ok(last.map(|place| place.user))
         })
+    }
+
+    /// Has every later call refuse with `why`.
+    pub(crate) fn stop(&self, why: &str) {
+        self.lock().failure = Some(why.to_owned());
     }
 
     /// Flushes the index and lets go of both files.

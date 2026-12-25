@@ -54,6 +54,17 @@ A change of another user is in the way of an undo when it came after the
 transaction's first change of the row. A change of the same user is in the way
 when it came after the last one.
 
+When the right that a change was written under is withdrawn, the change is no
+part of the history. It is in the way of no undo, and no undo puts its value
+back. A transaction that wrote over it knew the value below only through it. So
+the two show as a collision, and the undo of that transaction is refused until
+somebody writes the field again. An undo that was made before the right was
+withdrawn stands, with the value it put back, since that is a change of the node
+that made the undo. A node that writes under a statement alone says of no
+transaction that it is at its end, so its changes are never undone (measured,
+`tests/reversal.rs`). The right of a node on the owner's list is no statement,
+and nothing withdraws it yet.
+
 A write that changes nothing leaves an entry when somebody else wrote the row
 last. That entry says that somebody relies on the row.
 
@@ -63,3 +74,18 @@ from the journal, and the log says so. When the index fails while the store
 runs, it is made again beside the running store. Writes go on, and history and
 undo refuse until it is there. Damage to a page that nobody reads shows at the
 next start.
+
+## A damaged journal
+
+A start refuses a damaged journal by name and leaves the file as it is. A page
+that the disk returns damaged while the store runs is an error of the call that
+reads it. The store then reads the whole file again. If the file is good, the
+store goes on. If not, the node stops: every write, flush, undo, read of the
+history and close returns that the journal cannot be read any more, the health
+report says so, and what waited for the disk is lost. The process and the rows
+in its memory stay. Restore the data folder and start again.
+
+## A process that starts programs
+
+A store that is dropped lets go of its locks at once, also while the process
+starts another program, so the same process can open the folder again.

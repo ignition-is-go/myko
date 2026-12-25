@@ -31,6 +31,7 @@
 use std::{
     cell::Cell,
     collections::BTreeMap,
+    fs::File,
     ops::Bound,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
@@ -41,9 +42,10 @@ use myko_entry::{
     Subject,
 };
 use myko_journal::Record;
+use myko_journal_redb::Checked;
 use redb::{
     Database, Durability, Key, ReadTransaction, ReadableDatabase, ReadableTable, Table,
-    TableDefinition, Value, WriteTransaction,
+    TableDefinition, Value, WriteTransaction, backends::FileBackend,
 };
 
 /// Raised when what a table holds changes. A file of another form is made
@@ -196,6 +198,12 @@ pub fn change_of(record: &Record) -> Option<Box<Change>> {
     }
 }
 
+/// `file` as the index uses it: a page that the disk returns damaged is an
+/// error, and never an answer.
+fn storage(file: File) -> Result<Checked<FileBackend>, Fault> {
+    Checked::new(FileBackend::new(file).map_err(fault)?).map_err(fault)
+}
+
 pub struct Index {
     db: Database,
     /// Entries indexed since the last flush.
@@ -211,10 +219,18 @@ impl Index {
         if !path.try_exists().map_err(fault)? {
             return Ok(None);
         }
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(fault)?;
+        if file.metadata().map_err(fault)?.len() == 0 {
+            return Err(fault("its file is empty"));
+        }
         let db = Database::builder()
             .set_cache_size(cache)
             .set_check_integrity_on_open(true)
-            .open(path)
+            .create_with_backend(storage(file)?)
             .map_err(fault)?;
         let index = Self { db, unflushed: 0 };
         let form = {
@@ -236,9 +252,15 @@ impl Index {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(fault(error)),
             _ => {}
         }
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(fault)?;
         let db = Database::builder()
             .set_cache_size(cache)
-            .create(path)
+            .create_with_backend(storage(file)?)
             .map_err(fault)?;
         let index = Self { db, unflushed: 0 };
         let txn = index.write(true)?;

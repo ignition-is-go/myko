@@ -84,12 +84,23 @@ repair. A batch is in the file whole when `commit` returns, or none of it is.
   continues after the failed entry if that is stored. If it is not stored, the
   number is free, so an entry must not leave the process before its commit
   returned Ok.
-- **A stored record damaged while the journal is open is refused, not
-  served.** Every read rebuilds the entry with `myko_entry::stored::read_own_committed`, which
-  checks that the header hashes to the entry id the record is stored under and
-  that the content matches the header. The rest of the journal still answers.
+- **Damage that comes while the journal is open is an error, not an answer.**
+  redb checks no page checksum on an ordinary read (read from redb 4.6.0
+  source). So the journal keeps a checksum of every 4 KiB of the file in memory,
+  taken as it opens and at each write, and checks what the disk returns against
+  it. A read that does not match fails with "the file is damaged", and every
+  later call refuses until the journal is opened again. That open checks the
+  whole file and names the damage. `Checked` is that storage, for other redb
+  files too.
+- **A stored record is checked against its id.** Every read rebuilds the entry
+  with `myko_entry::stored::read_own_committed`, which checks that the header
+  hashes to the entry id the record is stored under and that the content matches
+  the header.
 
 ## Memory
+
+The checksums take 8 bytes for each 4 KiB of the file, so 2 MiB for a journal of
+1 GiB. No setting turns them off.
 
 The page cache holds at most 64 MiB. `Options::cache_size` sets another size,
 and so does the environment variable `MYKO_JOURNAL_CACHE_BYTES`. A value that
@@ -158,18 +169,16 @@ half hit a file as a killed process leaves it. `flips` runs a sample of them.
   temporary file and a new journal there, and removes a stale temporary file.
   In a read-only folder it refuses unless the lock file is already there and
   nothing needs to be removed.
-- **Damage after the file is open.** The check runs at open only, and redb's
-  ordinary reads check no page checksum (read from redb 4.6.0 source). Damage
-  to a record's bytes or its standing is still refused on the read. Damage to
-  an index page that redb then reads from disk can make a call fail, miss an
-  entry, or hide a chain's top. The next open refuses the file, unless a commit
-  has rewritten the page and given the damage a fresh checksum (inferred).
-- **redb can panic on a page damaged while it is open.** Every journal call
-  catches a panic and returns an error. After that the journal refuses every
-  later call, because redb's state after a panic is not trusted. The panic
-  message still reaches the process's panic hook. A panic inside a drop during
-  another panic cannot be caught and ends the process, and so does any panic in
-  a build with `panic = "abort"` or on wasm32.
+- **Damage after the file is open that nobody reads.** It shows when the page is
+  read, or at the next open.
+- **redb can panic on a damaged page.** No damage of a file does that once it is
+  open, because the damaged page does not reach redb. The check at open reads
+  damaged pages. Every journal call and the open catch a panic and return an
+  error. After that the journal refuses every later call, because redb's state
+  after a panic is not trusted. The panic message still reaches the process's
+  panic hook. A panic inside a drop during another panic cannot be caught and
+  ends the process, and so does any panic in a build with `panic = "abort"` or
+  on wasm32.
 - **An older copy of the whole file.** A journal restored from a backup is
   undamaged, and a node that opens it signs used numbers again.
 - **Damage in several places at once.** The tests flip one bit at a time.

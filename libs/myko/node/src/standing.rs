@@ -26,15 +26,26 @@
 //! Force. An entry below the fork of its chain is judged as if there were no
 //! fork. An entry at or past it stands only while receipts from a majority
 //! of the owner's voters cover it, and only a receipt below the fork of its
-//! own signer's chain counts there. A statement, a removal or a receipt is
-//! in force when it is permitted and stands that way. A change stands when
-//! the statement it names is in force, no removal in force cuts it, and its
-//! time is inside the statement's span.
+//! own signer's chain counts there. A statement is in force when it is
+//! permitted and stands that way, and so is a receipt that dates an entry. A
+//! removal is in force once it is permitted, wherever its chain forks, so a
+//! fork takes away and never gives back. A change stands when the statement
+//! it names is in force, no removal cuts it, and its time is inside the
+//! statement's span.
+//!
+//! A removal that names the last entry of a chain cuts what comes after it.
+//! One that names none for a chain leaves the work there that was finished:
+//! a voter's receipt covers it, and that voter had named the removal neither
+//! in that receipt nor before it on its branch. What a signer knew is read
+//! from the names in its receipts and from nothing else, and a fork of its
+//! chain plays no part.
 //!
 //! A node that holds an entry as a header knows less, and says so. While the
 //! content of such an entry could change an answer, the answer names the
-//! entry in [`Standing::lacks`]. An accepted write is provisional as well
-//! until a receipt of a voter covers it.
+//! entry in [`Standing::lacks`]. It does so too for an entry it does not hold
+//! at all while a removal it does hold, or a header that may be one, waits for
+//! that entry. An accepted write
+//! is provisional as well until a receipt of a voter covers it.
 //!
 //! The rules are written once, over [`View`]. [`reference`] answers a view by
 //! reading the whole set each time. [`engine`] answers the same view from
@@ -44,6 +55,8 @@
 pub mod engine;
 pub mod reference;
 
+use std::collections::BTreeMap;
+
 use myko_entry::{
     Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Decision, Delivery,
     Durable, EntryId, Following, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId,
@@ -52,7 +65,7 @@ use myko_entry::{
 };
 use myko_journal::Shelf;
 
-use crate::verdict::{Awaiting, Fork, Lapse, Missing, Refusal, Verdict};
+use crate::verdict::{Awaiting, Fork, Lapse, Missing, Refusal, StoppedBy, Verdict};
 
 /// How one kept entry stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,8 +81,8 @@ pub struct Standing {
     pub provisional: bool,
     /// An entry whose content this node does not know, and that could change
     /// this answer: a removal, a receipt or an acceptance, for all the node
-    /// can tell. There may be more than one. The next is named when the
-    /// content of this one arrives.
+    /// can tell, or an entry that one of these waits for. There may be more
+    /// than one. The next is named when the content of this one arrives.
     ///
     /// A receipt ends the wait of a write that names it and says nothing of
     /// a removal. So an accepted write that a voter's receipt covers is not
@@ -96,9 +109,17 @@ impl Standing {
         }
     }
 
-    /// Whether the entry is accepted, and neither the clock nor the content
-    /// of an entry the node already holds can take that back. A node that
-    /// holds every entry whole then accepts it as well.
+    /// Whether the entry is accepted, and neither the clock, nor the content
+    /// of an entry the node already holds, nor a removal that waits here can
+    /// take that back. A node that holds every entry whole then accepts it as
+    /// well. A removal that is new to this node can take it back, and so can a
+    /// second entry with one number in its own chain, in that of a statement
+    /// it rests on, or in that of a signer whose receipt dates or covers it.
+    ///
+    /// A copy of a strict version is the exception. Once a later version is
+    /// known, only the copy that is lowest in its chain is accepted. So a
+    /// later version, or the content of an earlier copy, can take a settled
+    /// copy back. No value that is shown depends on which copy counts.
     #[must_use]
     pub const fn is_settled(&self) -> bool {
         matches!(self.verdict, Verdict::Accepted) && !self.provisional && self.lacks.is_none()
@@ -120,7 +141,7 @@ impl Standing {
 pub enum Body {
     /// The node holds the header alone.
     Withheld,
-    /// A kind this build does not read.
+    /// A kind, or a form of a kind, that this build does not read.
     Unread(String),
     Malformed(Malformed),
     Read(Content),
@@ -187,6 +208,17 @@ impl Kept {
         }
     }
 
+    /// The statement this entry removes, whether or not it may.
+    pub(crate) fn removes(&self) -> Option<EntryId> {
+        match self.statement()? {
+            Statement::Removal(removal) => {
+                let Removed::Statement(removed) = removal.removes;
+                Some(removed)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) const fn receipt(&self) -> Option<&Receipt> {
         match &self.body {
             Body::Read(Content::Receipt(receipt)) => Some(receipt),
@@ -232,16 +264,27 @@ pub trait View {
 
     fn removals_of(&self, statement: &EntryId) -> Vec<EntryId>;
 
-    /// The head that the latest receipt below the fork of `signer` names for
-    /// `chain`.
-    fn counted_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead>;
+    /// The entries of `key` under `root` that are removals and not permitted,
+    /// or that may be removals and are not in their chain.
+    fn waiting(&self, root: &Root, key: &PublicKey) -> Vec<EntryId>;
+
+    /// What `signer` said of `chain` from the number `from` on, as far as the
+    /// first head at `to` or later. These are the heads its receipts name in
+    /// turn, below the fork of its own chain, without those that go no further
+    /// than an earlier one.
+    fn words(
+        &self,
+        signer: &ChainId,
+        chain: &ChainId,
+        from: Sequence,
+        to: Sequence,
+    ) -> Vec<ChainHead>;
 
     /// The receipts that name a head for `chain` at `number` or later.
     fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId>;
 
-    /// The receipts in the chain of `signer`, up to `number` there, that name
-    /// a head for `chain`.
-    fn receipts_by(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Vec<EntryId>;
+    /// The receipts in the chain of `signer` that name `removal`.
+    fn namings(&self, signer: &ChainId, removal: &EntryId) -> Vec<EntryId>;
 
     /// The first entry in the chain of `key` under `root` whose content this
     /// node does not know.
@@ -570,18 +613,93 @@ fn named<'a, V: View>(view: &'a V, id: &EntryId, root: &Root) -> Result<&'a Stat
     }
 }
 
-/// The node list of the principal a statement speaks for. A lending speaks
-/// for its lender, and every other statement for the owner of its root.
+/// The principal a statement speaks for, under a root of `owner`. Its voters
+/// and nobody else remove the statement.
+///
+/// Permission asks this of a removal, and a receipt signer asks it to know
+/// whose removals to name. So a new kind of statement answers here for both.
+pub const fn speaks_for(statement: &Statement, owner: PrincipalId) -> PrincipalId {
+    match statement {
+        Statement::Lending(lending) => lending.lender,
+        Statement::Grant(_)
+        | Statement::ActsFor(_)
+        | Statement::LendingAccepted(_)
+        | Statement::Removal(_)
+        | Statement::NodeKey(_) => owner,
+    }
+}
+
+/// The node list of the principal a statement speaks for.
 fn speaker<'a, V: View>(
     view: &'a V,
     statement: &Statement,
     owner: Owner<'a>,
 ) -> Result<&'a NodeList, Awaiting> {
-    match statement {
-        Statement::Lending(lending) => principal(view, &lending.lender)
-            .map(|lender| &lender.nodes)
-            .ok_or(Awaiting::Founding(Root::Principal(lending.lender))),
-        _ => Ok(owner.nodes),
+    let id = speaks_for(statement, owner.id);
+    principal(view, &id)
+        .map(|founding| &founding.nodes)
+        .ok_or(Awaiting::Founding(Root::Principal(id)))
+}
+
+/// Whether this node can judge the right of `kept`: it is permitted, or no
+/// arrival can ever permit it. A receipt covers nothing else.
+///
+/// The answer is no unless the permission rules settled it. So it is no for an
+/// entry whose content the node lacks, for one that waits for anything its
+/// right rests on, and for one that this build does not judge. A new kind of
+/// right is asked for in those rules, and needs nothing here.
+pub fn is_judged<V: View>(view: &V, kept: &Kept) -> bool {
+    obstacle(view, kept).is_none()
+}
+
+/// What keeps this node from judging the right of `kept`. `None` when
+/// [`is_judged`].
+///
+/// Where the right rests on a statement that waits as well, the answer is what
+/// the last of them waits for, or the place in its chain that the first of
+/// them lacks. A statement that is refused for good settles the right whether
+/// or not those before it have their places.
+pub fn obstacle<V: View>(view: &V, kept: &Kept) -> Option<StoppedBy> {
+    if view.is_permitted(&kept.id) {
+        return None;
+    }
+    let mut at = kept;
+    let mut unlinked = None;
+    loop {
+        let verdict = match admit(view, at) {
+            Admission::Permitted => None,
+            Admission::Not(verdict) | Admission::Unnamed(verdict) => Some(verdict),
+        };
+        // A statement that is refused for good permits nothing.
+        if matches!(&verdict, Some(Verdict::Refused(refusal)) if refusal.is_for_good()) {
+            return None;
+        }
+        if unlinked.is_none()
+            && let Err(Verdict::Pending(awaiting)) = link(view, at)
+        {
+            unlinked = Some(StoppedBy::Awaiting(awaiting));
+        }
+        if let Some(Verdict::Pending(Awaiting::Statement(on))) = &verdict
+            && let Some(statement) = view.kept(on)
+        {
+            at = statement;
+            continue;
+        }
+        return Some(unlinked.unwrap_or_else(|| match verdict {
+            Some(Verdict::Pending(awaiting)) => StoppedBy::Awaiting(awaiting),
+            Some(Verdict::Unjudged(missing)) => StoppedBy::Unjudged(missing),
+            Some(Verdict::Refused(refusal)) => match (&refusal, &at.body) {
+                (Refusal::NoAcceptance, Body::Read(Content::Change(change))) => {
+                    rests_on(change).map_or(StoppedBy::Refused(refusal), |lending| {
+                        StoppedBy::Acceptance(*lending)
+                    })
+                }
+                _ => StoppedBy::Refused(refusal),
+            },
+            Some(Verdict::Withheld) => StoppedBy::Awaiting(Awaiting::Content(at.id)),
+            // It has no place in its chain, and no arrival gives it one.
+            _ => StoppedBy::Awaiting(Awaiting::Statement(at.id)),
+        }));
     }
 }
 
@@ -686,7 +804,7 @@ pub enum Dating {
     #[default]
     Unread,
     /// A receipt decided it. Only the loss of that receipt, by a fork of its
-    /// signer's chain, or an earlier word of its signer changes it.
+    /// signer's chain, or what its signer named before it changes that.
     Settled,
     /// Receipts dated after this end cover the entry. One dated no later can
     /// still save it.
@@ -698,10 +816,10 @@ pub enum Dating {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rests {
     /// The voters of the root's owner: by a removal, by an acceptance, or by
-    /// a receipt where receipts decide a fork.
+    /// a receipt that decides a fork, finishes work or names a removal.
     voters: bool,
     /// The receipt signers of the root's owner, by a receipt that dates the
-    /// entry or shows what its signer had seen.
+    /// entry.
     signers: bool,
     /// The voters of this lender, by a removal.
     lender: Option<PrincipalId>,
@@ -738,14 +856,21 @@ pub struct Reads {
     /// clock before one of them and a clock at or after it.
     pub wakes: Vec<u64>,
     pub dating: Dating,
-    /// Each time it asked what a signer had seen of a chain: the signer's
-    /// chain, that chain, and the number up to which the signer's was read.
-    pub seen: Vec<(ChainId, ChainId, Sequence)>,
+    /// Each time it asked whether a signer knew of a removal: the signer's
+    /// chain, the removal, and the number up to which the chain was read.
+    pub knew: Vec<(ChainId, EntryId, Sequence)>,
 }
 
 impl Reads {
     fn dated(&mut self, dating: Dating) {
         self.dating = self.dating.max(dating);
+    }
+
+    /// Adds what another part of the same judgment read.
+    pub(crate) fn join(&mut self, other: Self) {
+        self.dated(other.dating);
+        self.wakes.extend(other.wakes);
+        self.knew.extend(other.knew);
     }
 }
 
@@ -805,7 +930,17 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
     } else {
         None
     }
-    .or_else(|| hidden(&principal(view, &rests.lender?)?.nodes, Roles::votes));
+    .or_else(|| hidden(&principal(view, &rests.lender?)?.nodes, Roles::votes))
+    .or_else(|| match standing.verdict {
+        // NOTE(ts): past a fork an entry stands by the word of the voters,
+        // also when it rests on no statement.
+        Verdict::Accepted => awaited(view, kept, owner).or_else(|| {
+            waiting(view, &kept.root, owner.nodes)
+                .filter(|header| rests.voters && header.is_hidden())
+                .find_map(|header| before_it_links(view, header))
+        }),
+        _ => None,
+    });
     let Some(lacked) = standing.lacks else {
         return standing;
     };
@@ -813,11 +948,120 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
         Verdict::Refused(_) => standing.verdict = Verdict::Pending(Awaiting::Content(lacked)),
         Verdict::Accepted if !standing.provisional => {
             standing.provisional =
-                !covering(view, kept).any(|(signed, _)| votes(owner.nodes, &signed.key));
+                !in_force_over(view, kept).any(|(signed, _)| votes(owner.nodes, &signed.key));
         }
         _ => {}
     }
     standing
+}
+
+/// The entry that a removal held here waits for, when that removal could
+/// withdraw what `kept` rests on once the entry arrives. A header that waits
+/// may be such a removal.
+fn awaited<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> Option<EntryId> {
+    let Body::Read(Content::Change(change)) = &kept.body else {
+        return None;
+    };
+    let under = rests_on(change)?;
+    let statement = view.kept(under)?.statement()?;
+    // The voters that may remove the statement itself.
+    let speakers = speaker(view, statement, owner).ok()?;
+    let of_the_statement = waiting(view, &kept.root, speakers)
+        .filter(|removal| removal.is_hidden() || removal.removes().as_ref() == Some(under))
+        .find_map(|removal| before_it_links(view, removal));
+    if of_the_statement.is_some() || !matches!(statement, Statement::Lending(_)) {
+        return of_the_statement;
+    }
+    waiting(view, &kept.root, owner.nodes).find_map(|removal| {
+        if removal.is_hidden() {
+            before_it_links(view, removal)
+        } else {
+            before_it_ends(view, removal, under, owner)
+        }
+    })
+}
+
+/// The removals of the voters among `nodes` that wait for an entry, and the
+/// headers that do.
+fn waiting<'a, V: View>(
+    view: &'a V,
+    root: &'a Root,
+    nodes: &'a NodeList,
+) -> impl Iterator<Item = &'a Kept> {
+    nodes
+        .members()
+        .iter()
+        .filter(|member| member.roles.votes())
+        .flat_map(|member| view.waiting(root, &member.key))
+        .filter_map(|id| view.kept(&id))
+}
+
+/// The entry that `removal`, signed by a voter of the borrower, waits for,
+/// when it may remove an acceptance of `lending`.
+fn before_it_ends<V: View>(
+    view: &V,
+    removal: &Kept,
+    lending: &EntryId,
+    owner: Owner<'_>,
+) -> Option<EntryId> {
+    let removed = removal.removes()?;
+    let unlinked = |kept: &Kept| (!view.is_linked(&kept.id)).then(|| before_it_links(view, kept));
+    // It never links, so it never says anything.
+    let removal_waits = unlinked(removal);
+    if removal_waits == Some(None) {
+        return None;
+    }
+    let Some(half) = view.kept(&removed) else {
+        return removal_waits.flatten().or(Some(removed));
+    };
+    if half.root != removal.root || !votes(owner.nodes, &half.key) {
+        return None;
+    }
+    let accepts = matches!(
+        half.statement(),
+        Some(Statement::LendingAccepted(accepted)) if accepted.lending == *lending
+    );
+    if !accepts && !half.is_hidden() {
+        return None;
+    }
+    let half_waits = unlinked(half);
+    if half_waits == Some(None) {
+        return None;
+    }
+    removal_waits.or(half_waits).flatten()
+}
+
+/// The first entry that is missing before an unlinked `kept`. `None` when
+/// `kept` is linked, or when no arrival links it.
+fn before_it_links<V: View>(view: &V, kept: &Kept) -> Option<EntryId> {
+    if view.is_linked(&kept.id) {
+        return None;
+    }
+    let mut at = kept;
+    loop {
+        // NOTE(ts): an entry under rules this build does not apply. A later
+        // build may link it.
+        if at.rules != RuleSet::CURRENT {
+            return Some(at.id);
+        }
+        let before = at.before?;
+        let Some(previous) = view.kept(&before) else {
+            return Some(before);
+        };
+        if previous.chain != at.chain || previous.number.next() != Some(at.number) {
+            return None;
+        }
+        at = previous;
+    }
+}
+
+/// The statement a change is written under. `None` for a designated node of
+/// the root's owner, which rests on nothing.
+pub const fn rests_on(change: &Change) -> Option<&EntryId> {
+    match &change.by {
+        ActsBy::Designation(_) => None,
+        ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => Some(id),
+    }
 }
 
 /// Whether a statement allowed an entry at its point in its chain.
@@ -847,14 +1091,24 @@ impl Force {
         }
     }
 
+    /// Whether it did, and nothing changes that.
+    pub fn is_final(&self) -> bool {
+        self.lapse.is_none() && !self.provisional && self.rests == Rests::NOBODY
+    }
+
+    /// Whether it is a lapse that no arrival undoes.
+    fn is_cut_for_good(&self) -> bool {
+        self.lapse.is_some() && self.rests == Rests::NOBODY
+    }
+
     /// The force of an entry that needs both. Of two lapses, one that nothing
     /// could change is the answer.
     fn and(self, other: Self) -> Self {
         match (self.lapse, other.lapse) {
             (Some(_), None) => self,
             (None, Some(_)) => other,
-            (Some(_), Some(_)) if self.rests == Rests::NOBODY => self,
-            (Some(_), Some(_)) if other.rests == Rests::NOBODY => other,
+            (Some(_), Some(_)) if self.is_cut_for_good() => self,
+            (Some(_), Some(_)) if other.is_cut_for_good() => other,
             _ => Self {
                 lapse: self.lapse,
                 provisional: self.provisional || other.provisional,
@@ -919,8 +1173,8 @@ pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
     }
     judged.reads.wakes.sort_unstable();
     judged.reads.wakes.dedup();
-    judged.reads.seen.sort_unstable();
-    judged.reads.seen.dedup();
+    judged.reads.knew.sort_unstable();
+    judged.reads.knew.dedup();
     judged
 }
 
@@ -963,35 +1217,83 @@ fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
             .is_some_and(|fork| kept.number >= fork)
 }
 
-/// Whether a permitted entry is in force as evidence: it sits below the fork
-/// of its chain, or a majority covers it.
+/// Whether a permitted statement or receipt is in force: it sits below the
+/// fork of its chain, or a majority covers it.
 fn in_force<V: View>(view: &V, kept: &Kept) -> bool {
     !is_past_fork(view, kept) || covered(view, kept)
 }
 
 /// Whether receipts from a majority of the owner's voters cover this entry.
-/// Two majorities share a voter, and a signer names one entry at one number,
-/// so at most one branch of a fork is covered.
+///
+/// A voter speaks for one branch. That is the branch of the first head it
+/// names past the fork, as far as its later heads follow it. Two majorities
+/// share a voter, so at most one branch is covered, though every voter names
+/// both. A later receipt that names less, or another branch, takes nothing
+/// back.
 ///
 /// A receipt from a signer with no vote never counts here. If it did, adding
 /// a receipt signer would change which branch stands. A receipt at or past
 /// the fork of its own signer's chain never counts either, so this asks
 /// nothing about whether a receipt is covered.
 fn covered<V: View>(view: &V, kept: &Kept) -> bool {
-    let Ok(owner) = owner(view, &kept.root) else {
-        return false;
-    };
-    let covering = owner
+    owner(view, &kept.root)
+        .is_ok_and(|owner| is_majority(voters_for(view, kept, owner), owner.nodes.voters()))
+}
+
+/// How many voters of the owner speak for the branch of `kept` and name it, or
+/// an entry that links back to it.
+fn voters_for<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> usize {
+    let fork = view
+        .fork_point(&kept.chain)
+        .map_or(kept.number, |fork| fork.min(kept.number));
+    let line = line_from(view, kept, fork);
+    owner
         .nodes
         .members()
         .iter()
         .filter(|member| member.roles.votes())
         .filter(|member| {
-            view.counted_head(&ChainId::of(&member.key, &kept.root), &kept.chain)
-                .is_some_and(|head| reaches(view, &head, kept))
+            let signer = ChainId::of(&member.key, &kept.root);
+            let words = view.words(&signer, &kept.chain, fork, kept.number);
+            words.split_last().is_some_and(|(last, before)| {
+                before
+                    .iter()
+                    .all(|word| line.get(&word.number) == Some(&word.entry))
+                    && reaches(view, last, kept)
+            })
         })
-        .count();
-    is_majority(covering, owner.nodes.voters())
+        .count()
+}
+
+/// Whether the receipt `signed` dates what it covers: it is in force, or its
+/// signer has no vote and one voter speaks for the branch it lies on.
+///
+/// A signer with no vote is asked for nothing but the time. If a fork of its
+/// chain took its word back, it could expire the work of others whenever it
+/// liked. A voter that saw one branch first holds what that one said. A voter
+/// that forks its own chain may expire what it dated, since it may withdraw
+/// the statement as well.
+fn dates<V: View>(view: &V, signed: &Kept) -> bool {
+    if !is_past_fork(view, signed) {
+        return true;
+    }
+    owner(view, &signed.root).is_ok_and(|owner| {
+        let speaking = voters_for(view, signed, owner);
+        is_majority(speaking, owner.nodes.voters())
+            || speaking > 0 && !votes(owner.nodes, &signed.key)
+    })
+}
+
+/// The entries before `kept` in its chain that it links back to, from the
+/// number `from` on.
+fn line_from<V: View>(view: &V, kept: &Kept, from: Sequence) -> BTreeMap<Sequence, EntryId> {
+    std::iter::successors(kept.before.as_ref(), |before| {
+        view.kept(before)?.before.as_ref()
+    })
+    .map_while(|before| view.kept(before))
+    .take_while(|before| before.number >= from)
+    .map(|before| (before.number, before.id))
+    .collect()
 }
 
 /// Whether `target` is the entry `head` names or one it links back to. A
@@ -1066,76 +1368,29 @@ fn force_of<V: View>(
     now: WallTime,
     reads: &mut Reads,
 ) -> Force {
-    let id = match &change.by {
-        // A designated node of the root's owner rests on nothing.
-        ActsBy::Designation(_) => return Force::FINAL,
-        ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => id,
+    let Some(id) = rests_on(change) else {
+        return Force::FINAL;
     };
-    let force = under(view, kept, id, now, reads);
     // Whoever may withdraw the statement could have done so.
-    let withdrawn_by = |lender| Force {
+    let lender = match view.kept(id).and_then(Kept::statement) {
+        Some(Statement::Lending(lending)) => Some(lending.lender),
+        _ => None,
+    };
+    under(view, kept, id, now, reads).and(Force {
         rests: Rests {
             lender,
             ..Rests::VOTERS
         },
         ..Force::FINAL
-    };
-    match view.kept(id).and_then(Kept::statement) {
-        _ if force.lapse.is_some() => force,
-        Some(Statement::Lending(lending)) => force
-            .and(borrowed(view, kept, id, reads))
-            .and(withdrawn_by(Some(lending.lender))),
-        _ => force.and(withdrawn_by(None)),
-    }
-}
-
-/// Whether the borrower's half of a lending allowed `kept`.
-///
-/// One acceptance that stands is enough, so the removal of a duplicate ends
-/// nothing. An acceptance whose signer had seen the removal of another is no
-/// duplicate of it. It accepts again, and brings back nothing that removal
-/// cut, as a renewed grant does.
-fn borrowed<V: View>(view: &V, kept: &Kept, lending: &EntryId, reads: &mut Reads) -> Force {
-    let acceptances = view.acceptances_of(lending);
-    let removals: Vec<_> = acceptances
-        .iter()
-        .flat_map(|id| removals_in_force(view, id))
-        .collect();
-    let mut best: Option<Force> = None;
-    for id in &acceptances {
-        let Some(acceptance) = view.kept(id).filter(|half| in_force(view, half)) else {
-            continue;
-        };
-        let mut force = Force::FINAL;
-        for (removing, removal) in &removals {
-            if removal.removes == Removed::Statement(*id)
-                || had_seen(view, acceptance, removing, reads)
-            {
-                let reached = reach(view, removal.last_in(&kept.chain), kept);
-                force = force.and(left_by(view, removing, removal, reached));
-            }
-        }
-        let rank = |force: &Force| (force.lapse.is_some(), force.provisional);
-        if best.as_ref().is_none_or(|best| rank(&force) < rank(best)) {
-            best = Some(force);
-        }
-    }
-    let force = best.unwrap_or_else(|| {
-        Force::lapsed(
-            Lapse::SetAside {
-                statement: *lending,
-            },
-            Rests::VOTERS,
-        )
-    });
-    // Whatever ended these, another voter of the borrower may have accepted.
-    Force {
-        rests: force.rests.or(Rests::VOTERS),
-        ..force
-    }
+    })
 }
 
 /// Whether the statement `id` allowed `kept` at its point in its chain.
+///
+/// A lending needs both halves in force: the lender's and one acceptance. The
+/// removal of any acceptance withdraws the borrower's half, for good. If
+/// another acceptance stood in for it, whoever delivers one late would give
+/// back what was taken away.
 pub fn under<V: View>(
     view: &V,
     kept: &Kept,
@@ -1144,16 +1399,32 @@ pub fn under<V: View>(
     reads: &mut Reads,
 ) -> Force {
     let set_aside = Force::lapsed(Lapse::SetAside { statement: *id }, Rests::VOTERS);
-    let Some(stated) = view.kept(id) else {
+    let Some((stated, statement)) = view
+        .kept(id)
+        .and_then(|stated| Some((stated, stated.statement()?)))
+    else {
         return set_aside;
     };
-    let Some(statement) = stated.statement() else {
-        return set_aside;
+    let halves = match statement {
+        Statement::Lending(_) => Some(view.acceptances_of(id)),
+        _ => None,
     };
-    if !in_force(view, stated) {
-        return set_aside;
+    let removals: Vec<(&Kept, &Removal)> = std::iter::once(id)
+        .chain(halves.iter().flatten())
+        .flat_map(|id| removals(view, id))
+        .collect();
+    let mut force = uncut(view, kept, &removals, reads);
+    let accepted = halves.is_none_or(|halves| {
+        halves
+            .iter()
+            .filter_map(|id| view.kept(id))
+            .any(|half| in_force(view, half))
+    });
+    // NOTE(ts): asked after the removals, so of two lapses that receipts
+    // could undo, the removal is the reason that is given.
+    if !accepted || !in_force(view, stated) {
+        force = force.and(set_aside);
     }
-    let force = uncut(view, kept, id, reads);
     let span = statement.span();
     if !span.is_bounded() || force.lapse.is_some() {
         return force;
@@ -1161,8 +1432,12 @@ pub fn under<V: View>(
     force.and(in_span(view, kept, id, span, now, reads))
 }
 
-/// The removals of the statement `id` that are in force.
-fn removals_in_force<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &'a Removal)> {
+/// The permitted removals of the statement `id`, in the order of their ids.
+///
+/// NOTE(ts): a removal cuts wherever it lies in its signer's chain, past a
+/// fork and uncovered too. If a fork set it aside, any second entry with its
+/// number would give back what it took away.
+fn removals<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &'a Removal)> {
     view.removals_of(id)
         .iter()
         .filter_map(|removal| {
@@ -1172,76 +1447,66 @@ fn removals_in_force<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &
                 _ => None,
             }
         })
-        .filter(|(removing, _)| in_force(view, removing))
         .collect()
 }
 
-/// Whether every removal of the statement `id` leaves `kept` standing.
+/// Whether every one of `removals` leaves `kept` standing.
 ///
-/// Each removal in force decides alone. Past the entry it names for this
-/// chain nothing stands, whatever a receipt covers and whichever arrived
-/// first. Two removals leave what both leave.
-fn uncut<V: View>(view: &V, kept: &Kept, id: &EntryId, reads: &mut Reads) -> Force {
-    let lent = matches!(
-        view.kept(id).and_then(Kept::statement),
-        Some(Statement::Lending(_))
-    );
+/// Each removal decides alone, and two leave what both leave. One that names
+/// the last entry of this chain cuts everything past it, whatever a receipt
+/// covers. One that names none leaves the work that was finished.
+pub fn uncut<V: View>(
+    view: &V,
+    kept: &Kept,
+    removals: &[(&Kept, &Removal)],
+    reads: &mut Reads,
+) -> Force {
     let mut force = Force::FINAL;
-    for (removing, removal) in removals_in_force(view, id) {
-        let last = removal.last_in(&kept.chain);
-        force = force.and(if lent && last.is_none() {
-            finished(view, kept, removing, removal, reads)
-        } else {
-            left_by(view, removing, removal, reach(view, last, kept))
-        });
+    let mut finishing = None;
+    for (removing, removal) in removals {
+        let left = removal.last_in(&kept.chain).map_or_else(
+            || {
+                let receipts = finishing.get_or_insert_with(|| first_words(view, kept));
+                finished(view, receipts, removing, removal, reads)
+            },
+            |last| left_by(removing, removal, reach(view, Some(last), kept)),
+        );
+        force = force.and(left);
+        // Nothing undoes this one, so it is the answer whatever the others
+        // say.
+        if force.is_cut_for_good() {
+            break;
+        }
     }
     force
 }
 
-/// What one removal in force leaves of an entry that lies at `reached`
-/// against the last entry it names.
-fn left_by<V: View>(view: &V, removing: &Kept, removal: &Removal, reached: Reach) -> Force {
+/// What a removal that names the last entry of a chain leaves of an entry
+/// that lies at `reached` against it. Nothing gives back what it cuts.
+const fn left_by(removing: &Kept, removal: &Removal, reached: Reach) -> Force {
     match reached {
         Reach::On => Force::FINAL,
         Reach::Unknown => Force {
             provisional: true,
             ..Force::FINAL
         },
-        Reach::Off => {
-            let Removed::Statement(statement) = removal.removes;
-            let lapse = Lapse::Removed {
-                statement,
-                removal: removing.id,
-            };
-            // Receipts brought it in force there, and a later one can end that.
-            if is_past_fork(view, removing) {
-                Force::lapsed(lapse, Rests::VOTERS)
-            } else {
-                Force::lapsed(lapse, Rests::NOBODY)
-            }
-        }
+        Reach::Off => cut_by(removing, removal, Rests::NOBODY),
     }
 }
 
-/// Whether the signer of `by` had seen `what` when it signed `by`: its own
-/// chain up to there holds `what`, or a receipt that names a head reaching
-/// it. What a signer once named it has seen, whatever its later receipts
-/// leave out. A head the node has not linked may reach it, and counts.
-fn had_seen<V: View>(view: &V, by: &Kept, what: &Kept, reads: &mut Reads) -> bool {
-    let holds = |head: &ChainHead, of: &Kept| !matches!(reach(view, Some(head), of), Reach::Off);
-    reads.seen.push((by.chain, what.chain, by.number));
-    holds(&by.head(), what)
-        || view
-            .receipts_by(&by.chain, &what.chain, by.number)
-            .iter()
-            .filter_map(|id| view.kept(id))
-            .filter(|earlier| holds(&by.head(), earlier))
-            .filter_map(Kept::receipt)
-            .flat_map(Receipt::heads)
-            .any(|head| holds(head, what))
+const fn cut_by(removing: &Kept, removal: &Removal, rests: Rests) -> Force {
+    let Removed::Statement(statement) = removal.removes;
+    Force::lapsed(
+        Lapse::Removed {
+            statement,
+            removal: removing.id,
+        },
+        rests,
+    )
 }
 
-/// The receipts in force that cover `kept`, each with the entry it is.
+/// The receipts that cover `kept`, each with the entry it is, wherever their
+/// chains fork.
 ///
 /// A receipt under another root is signed by that root's signers, whom this
 /// root's owner never trusted, so it is left out.
@@ -1257,59 +1522,88 @@ fn covering<'a, V: View>(
         })
         .filter(|(signed, receipt)| {
             signed.root == kept.root
-                && in_force(view, signed)
                 && receipt
-                    .heads()
-                    .iter()
-                    .any(|head| head.chain == kept.chain && reaches(view, head, kept))
+                    .head_in(&kept.chain)
+                    .is_some_and(|head| reaches(view, head, kept))
         })
 }
 
-/// Whether work under a lending was finished before its lender withdrew it
-/// with a removal that names no entry of this chain.
+/// The receipts in force that cover `kept`.
+fn in_force_over<'a, V: View>(
+    view: &'a V,
+    kept: &'a Kept,
+) -> impl Iterator<Item = (&'a Kept, &'a Receipt)> {
+    covering(view, kept).filter(|(signed, _)| in_force(view, signed))
+}
+
+/// The first receipt on each branch of each voter's chain that covers `kept`.
+/// What a signer knew at one receipt it knew at every later one, so the first
+/// answers for the rest.
 ///
-/// It was when a receipt in force of the borrower covers it, and whoever
-/// signed that receipt had not seen the removal. No clock is read.
+/// A fork of the signer's chain plays no part. A voter that went back to an
+/// older copy of its disk is a voter that is behind, and the thief of its key
+/// could state a new grant.
+///
+/// Only a voter of the root's owner finishes work. For a lending that is the
+/// borrower, which answers for the data in its own root.
+fn first_words<'a, V: View>(view: &'a V, kept: &'a Kept) -> Vec<&'a Kept> {
+    let Ok(owner) = owner(view, &kept.root) else {
+        return Vec::new();
+    };
+    let mut receipts: Vec<&Kept> = covering(view, kept)
+        .map(|(signed, _)| signed)
+        .filter(|signed| votes(owner.nodes, &signed.key))
+        .collect();
+    receipts.sort_unstable_by_key(|signed| (signed.number, signed.id));
+    let mut first: Vec<&Kept> = Vec::new();
+    for signed in receipts {
+        if !first
+            .iter()
+            .any(|earlier| reaches(view, &signed.head(), earlier))
+        {
+            first.push(signed);
+        }
+    }
+    first
+}
+
+/// Whether the signer of the receipt `by` knew of `removal`: that receipt
+/// names it, or one before it on its own branch does. Where the removal lies,
+/// and which heads the signer names, say nothing.
+fn knew<V: View>(view: &V, by: &Kept, removal: &EntryId, reads: &mut Reads) -> bool {
+    reads.knew.push((by.chain, *removal, by.number));
+    view.namings(&by.chain, removal)
+        .iter()
+        .filter_map(|id| view.kept(id))
+        .any(|naming| reaches(view, &by.head(), naming))
+}
+
+/// What a removal that names no entry of a chain leaves there: the work that
+/// one of `receipts` covers and whose signer did not know of the removal. No
+/// clock is read.
 fn finished<V: View>(
     view: &V,
-    kept: &Kept,
+    receipts: &[&Kept],
     removing: &Kept,
     removal: &Removal,
     reads: &mut Reads,
 ) -> Force {
-    let mut receipts: Vec<&Kept> = covering(view, kept).map(|(signed, _)| signed).collect();
-    receipts.sort_unstable_by_key(|signed| (signed.number, signed.id));
-    // NOTE(ts): a signer that had seen the removal at one receipt had seen it
-    // at every later one, so the first of each branch answers for the rest.
-    let mut asked: Vec<&Kept> = Vec::new();
-    for signed in receipts {
-        if asked
-            .iter()
-            .any(|earlier| matches!(reach(view, Some(&signed.head()), earlier), Reach::On))
-        {
-            continue;
-        }
-        if !had_seen(view, signed, removing, reads) {
-            reads.dated(Dating::Settled);
-            return Force {
-                rests: Rests::SIGNERS,
-                ..Force::FINAL
-            };
-        }
-        asked.push(signed);
+    if receipts
+        .iter()
+        .any(|signed| !knew(view, signed, &removing.id, reads))
+    {
+        reads.dated(Dating::Settled);
+        return Force::FINAL;
     }
     reads.dated(Dating::Open);
-    Force {
-        rests: Rests::SIGNERS,
-        ..left_by(view, removing, removal, Reach::Off)
-    }
+    cut_by(removing, removal, Rests::VOTERS)
 }
 
 /// Whether an entry was written inside the span of the statement it rests
 /// on.
 ///
-/// A receipt in force, from a receipt signer of the root's owner, that
-/// covers the entry and is dated inside the span says it was. Failing that,
+/// A receipt that counts ([`dates`]), from a receipt signer of the root's owner,
+/// that covers the entry and is dated inside the span says it was. Failing that,
 /// one dated after the end says it was not. Failing both, the node's clock
 /// answers, and that answer is provisional. The writer's own date is never
 /// read.
@@ -1328,7 +1622,7 @@ fn in_span<V: View>(
         Rests::SIGNERS,
     );
     let mut late = false;
-    for (_, receipt) in covering(view, kept) {
+    for (_, receipt) in covering(view, kept).filter(|(signed, _)| dates(view, signed)) {
         if span.is_late(receipt.time) {
             late = true;
         } else if !span.is_early(receipt.time) {

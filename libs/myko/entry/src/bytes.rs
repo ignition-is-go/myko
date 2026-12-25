@@ -31,6 +31,46 @@ pub enum Malformed {
     Invalid(&'static str),
 }
 
+impl Malformed {
+    /// What this build does not know in bytes that a later one may read: a
+    /// tag, or an algorithm. `None` for bytes that no build reads.
+    ///
+    /// A published kind takes a new form in one of three ways: a new kind text,
+    /// a new tag, or a new algorithm. The bytes of the forms that exist never
+    /// change. So bytes that end early, that go on past the last field, that
+    /// are out of order, or that hold a value out of bounds are garbage to
+    /// every build.
+    #[must_use]
+    pub fn unknown_form(&self) -> Option<String> {
+        match self {
+            Self::UnknownTag { what, tag } => Some(format!("{what} tag {tag}")),
+            Self::UnknownAlgorithm(text) => {
+                let (algorithm, value) = text.split_once(':')?;
+                let is_name = !algorithm.is_empty()
+                    && algorithm
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+                let is_value = !value.is_empty()
+                    && value
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+                // NOTE(ts): an id of another kind, and a known algorithm with
+                // a value that is not its own, are no later form.
+                (is_name && is_value && !KNOWN_ALGORITHMS.contains(&algorithm))
+                    .then(|| format!("algorithm {algorithm}"))
+            }
+            Self::Truncated(_)
+            | Self::Trailing(_)
+            | Self::NotUtf8(_)
+            | Self::WrongKind { .. }
+            | Self::UnknownFormat(_)
+            | Self::Invalid(_) => None,
+        }
+    }
+}
+
+const KNOWN_ALGORITHMS: [&str; 2] = ["blake3", "ed25519"];
+
 // NOTE(ts): `usize` is at most 64 bits on every target Rust supports, so the
 // fallback is never taken. `as` is denied in this workspace.
 fn length(len: usize) -> u64 {
