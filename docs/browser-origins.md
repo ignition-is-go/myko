@@ -4,12 +4,29 @@ A web page that is open in a browser can send requests to any server that the
 browser can reach, also to one on the same machine. The browser names the page's
 origin on those requests. A Myko server answers a request that names an origin
 only when that is the server's own origin or one that the operator listed.
-Everything else gets `403 Forbidden`, and the log names the origin and the
-setting. A program names no origin and is served as before.
+Everything else gets `403 Forbidden`, and the log names the origin or the host
+and the setting.
 
-A request that comes in over loopback must also ask for a host that means
-loopback: `localhost`, a name under it, `127.0.0.0/8` or `[::1]`. The host of a
-listed origin is served too.
+Anybody can point a name of their own at any address, and a page opened by such
+a name looks like the server's own. So the name counts too:
+
+| Listener | Hosts at which a page is the server's own |
+| --- | --- |
+| with sign-in | any, since a page under a foreign name brings no session |
+| without sign-in | an IP address, a name without a dot such as `console`, a `.local` name, `localhost` and names under it, the host of a listed origin |
+
+A request that comes in over loopback must ask for an IP address, `localhost`, a
+name under it, or the host of a listed origin. This holds with sign-in too, and
+for programs.
+
+## Programs
+
+A program names no origin. Over the network it is served whatever host it asks
+for. Over loopback it is served at an IP address, `0.0.0.0` and `[::]` included,
+and at `localhost`. A program that reaches the server over loopback by the
+machine's own name, such as `ws://workstation:5155`, is refused until
+`http://workstation:5155` is listed. A program that does send an `Origin`
+follows the rules for pages.
 
 ## For an operator
 
@@ -22,6 +39,9 @@ There is no wildcard. A server does not start with an entry that is no origin.
 List an origin when:
 
 - the UI has another host or port than the server, such as a development server;
+- the server has no sign-in and people open it by a name with a dot;
+- a proxy signs people in and the server does not. The server cannot see that,
+  and other ways to it can lead past the proxy. List the origin people open;
 - a proxy does not pass on the `Host` that the browser sent, or leaves out its
   port. `Forwarded` and `X-Forwarded-Host` never make an origin the server's
   own, since a page can write them;
@@ -31,8 +51,9 @@ List an origin when:
   `tauri://localhost`. A page from a `file:` address or in a sandboxed frame has
   the origin `null`, which cannot be listed.
 
-A UI that the server's own host and port serves, directly or through a proxy
-that keeps `Host`, needs no entry.
+Any other UI that the server's own host and port serves, directly or through a
+proxy that keeps `Host`, needs no entry. A server that starts without sign-in
+and without a list logs once what it will refuse.
 
 `POST` to the MCP path needs `Content-Type: application/json`. The server
 answers no preflight request, so a page on another origin uses the WebSocket.
@@ -43,20 +64,30 @@ answers no preflight request, so a page on another origin uses the WebSocket.
 operator's list. There is nothing to call. A service that reads the list from
 its own configuration adds it with `MykoServerBuilder::with_allowed_origins`.
 
+A listener has sign-in when it has a `MykoAuthProvider`. One that admits
+anonymous callers counts, so what it opens to them has to be fit for any page.
+
 A service that reads requests from a listener of its own calls `router::admit`
-after `router::read_request_head`. It returns the `AdmittedRequest` that every
-handler takes, or answers 403 itself:
+after `router::read_request_head`, with the provider that will authenticate the
+request. It returns the `AdmittedRequest` that every handler takes, or answers
+403 itself:
 
 ```rust,ignore
 let Some(head) = router::read_request_head(&mut stream).await? else { return Ok(()) };
-let Some(head) = router::admit(&mut stream, peer, &ctx, head).await? else { return Ok(()) };
+let Some(head) = router::admit(&mut stream, peer, &ctx, head, None).await? else { return Ok(()) };
 mcp::ws::handle_myko_ws_upgrade_with_access(stream, peer, ctx, head, access).await
 ```
 
-For a route in another HTTP library, give the request's headers and the
-connection's local address to `ctx.allowed_origins().check(..)`.
+For a route in another HTTP library, give the request's headers, the
+connection's local address and whether there is sign-in to
+`ctx.allowed_origins().check(..)`. HTTP/2 carries the host in `:authority`, so
+pass that as `host`.
 
 ## What it does not cover
 
-A server without sign-in that listens on a network address answers a page whose
-own host name resolves to that address. Only sign-in protects such a server.
+A browser names no origin when a page reads from its own, so a plain `GET`
+passes under any name. On Myko's own paths such a `GET` answers with no rows:
+the MCP path gives its status or an event stream that carries only keepalives,
+and the documents about sign-in are public. A route of the service's own that
+answers a `GET` with something private and has no sign-in also calls
+`AllowedOrigins::check_host`.

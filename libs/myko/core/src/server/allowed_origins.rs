@@ -4,6 +4,10 @@
 //! use to change something, and names the host the page asked for on every
 //! request. A program sends no origin. So a server tells the pages it serves
 //! from the pages it does not without asking who the user is.
+//!
+//! Anybody can point a name of their own at any address. A page opened by such
+//! a name looks like the server's own, so a server that asks nobody to sign in
+//! also looks at the name.
 
 use std::{
     fmt,
@@ -17,14 +21,30 @@ use std::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AllowedOrigins(Arc<[WebOrigin]>);
 
+/// Whether a server learns who asks before it serves.
+///
+/// It is about the server's own check. A server cannot see that a proxy in
+/// front of it signs people in, and other ways to it can lead past the proxy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignIn {
+    /// An authentication provider admits each caller. A page under a foreign
+    /// name brings no session, since a browser keeps those by name.
+    Required,
+    /// Whoever reaches the server is served.
+    Absent,
+}
+
 /// Why a request is refused. Its text says what an operator sets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OriginRefusal {
     /// The page's origin is neither the server's own nor listed.
     Origin(String),
     /// The connection came in over loopback for a host that neither means
-    /// loopback nor is the host of a listed origin.
+    /// this machine nor is the host of a listed origin.
     Host(String),
+    /// The page's origin is the server's own by a name that anybody could have
+    /// pointed at it, and the server asks nobody to sign in.
+    Name(String),
     /// The request names more than one origin or host.
     Repeated(&'static str),
 }
@@ -45,6 +65,12 @@ impl fmt::Display for OriginRefusal {
                 f,
                 "a request over loopback asked for host {host:?}; to serve it, add the origin \
                  people open, such as https://<that host>, to {list}"
+            ),
+            Self::Name(host) => write!(
+                f,
+                "a page asked for host {host:?}, and without sign-in a server answers pages only \
+                 at an IP address, a name without a dot, a .local name or a listed origin; to \
+                 serve it, add the origin people open, such as https://<that host>, to {list}"
             ),
             Self::Repeated(header) => write!(f, "the request has more than one {header} header"),
         }
@@ -103,20 +129,21 @@ impl AllowedOrigins {
     }
 
     /// Whether to serve a request with these `headers` that came in on the
-    /// address `local` of this machine.
+    /// address `local` of this machine, at a listener with this `sign_in`.
     ///
-    /// - A request that names an origin is served when that is the origin the
-    ///   request itself went to, or a listed one.
+    /// - A request that names an origin is served when that is a listed one, or
+    ///   the origin the request itself went to.
+    /// - Without sign-in, the origin the request went to counts only under a
+    ///   host that nobody outside this network can point here: an IP address, a
+    ///   name without a dot, a `.local` name, or the host of a listed origin.
     /// - A request without an origin comes from a program and is served.
-    /// - A request over loopback must also name a host that means loopback, or
-    ///   the host of a listed origin. A foreign name can resolve to loopback,
-    ///   and its page would then pass as the server's own.
+    /// - A request over loopback must also name an IP address, `localhost`, a
+    ///   name under it, or the host of a listed origin.
     ///
-    /// `X-Forwarded-Host` can only refuse. A proxy on this machine that
-    /// replaces `Host` names there the host a page asked for, so over loopback
-    /// it must be a served one too. It never makes an origin the server's own,
-    /// since a page can write it. Behind a proxy that does not keep `Host`,
-    /// list the origin people open.
+    /// `X-Forwarded-Host` can only refuse. A proxy that replaces `Host` names
+    /// there the host a page asked for, so it must pass where `Host` must. It
+    /// never makes an origin the server's own, since a page can write it.
+    /// Behind a proxy that does not keep `Host`, list the origin people open.
     ///
     /// # Errors
     /// Returns why the request is refused.
@@ -124,19 +151,98 @@ impl AllowedOrigins {
         &self,
         headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
         local: IpAddr,
+        sign_in: SignIn,
     ) -> Result<(), OriginRefusal> {
-        let (mut origin, mut host) = (None, None);
-        let mut forwarded = Vec::new();
+        let asked = Asked::read(headers)?;
+        if local.to_canonical().is_loopback()
+            && let Some(host) = self.unknown_host(&asked, HostName::means_this_machine)
+        {
+            return Err(OriginRefusal::Host(host));
+        }
+        let Some(origin) = &asked.origin else {
+            return Ok(());
+        };
+        let page = WebOrigin::parse(origin);
+        if page.as_ref().is_some_and(|page| self.0.contains(page)) {
+            return Ok(());
+        }
+        let went_to = asked.host.as_deref().and_then(Authority::parse);
+        if !page
+            .zip(went_to)
+            .is_some_and(|(page, went_to)| page.is_at(&went_to))
+        {
+            return Err(OriginRefusal::Origin(origin.clone()));
+        }
+        match sign_in {
+            SignIn::Required => Ok(()),
+            SignIn::Absent => self.check_name(&asked),
+        }
+    }
+
+    /// Whether a request with these `headers` names only hosts that nobody
+    /// outside this network can point here, or listed ones.
+    ///
+    /// A browser names no origin when a page reads from its own, so
+    /// [`check`](Self::check) lets that through. A route without sign-in that
+    /// answers a plain `GET` with something private asks this as well. It then
+    /// refuses programs that use such a name too.
+    ///
+    /// # Errors
+    /// Returns why the request is refused.
+    pub fn check_host<'a>(
+        &self,
+        headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> Result<(), OriginRefusal> {
+        self.check_name(&Asked::read(headers)?)
+    }
+
+    fn check_name(&self, asked: &Asked) -> Result<(), OriginRefusal> {
+        self.unknown_host(asked, HostName::is_local)
+            .map_or(Ok(()), |host| Err(OriginRefusal::Name(host)))
+    }
+
+    /// The first host asked for that is neither `known` nor listed. Every
+    /// browser names a host, so a request without one is a program's.
+    fn unknown_host(&self, asked: &Asked, known: fn(&HostName) -> bool) -> Option<String> {
+        asked
+            .host
+            .iter()
+            .chain(&asked.forwarded)
+            .find(|host| {
+                !Authority::parse(host).is_some_and(|authority| {
+                    known(&authority.host)
+                        || self.0.iter().any(|listed| listed.at.host == authority.host)
+                })
+            })
+            .cloned()
+    }
+}
+
+/// What a request says of the page it comes from and the host it went to.
+#[derive(Default)]
+struct Asked {
+    origin: Option<String>,
+    host: Option<String>,
+    forwarded: Vec<String>,
+}
+
+impl Asked {
+    fn read<'a>(
+        headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> Result<Self, OriginRefusal> {
+        let mut asked = Self::default();
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("x-forwarded-host") {
                 let hosts = String::from_utf8_lossy(value);
-                forwarded.extend(hosts.split(',').map(|host| host.trim().to_owned()));
+                asked
+                    .forwarded
+                    .extend(hosts.split(',').map(|host| host.trim().to_owned()));
                 continue;
             }
             let (slot, header) = if name.eq_ignore_ascii_case("origin") {
-                (&mut origin, "Origin")
+                (&mut asked.origin, "Origin")
             } else if name.eq_ignore_ascii_case("host") {
-                (&mut host, "Host")
+                (&mut asked.host, "Host")
             } else {
                 continue;
             };
@@ -145,36 +251,7 @@ impl AllowedOrigins {
                 return Err(OriginRefusal::Repeated(header));
             }
         }
-        let authority = host.as_deref().and_then(Authority::parse);
-
-        // Every browser names a host, so a request without one is a program's.
-        if local.to_canonical().is_loopback()
-            && let Some(host) = host
-                .into_iter()
-                .chain(forwarded)
-                .find(|host| !self.serves_over_loopback(host))
-        {
-            return Err(OriginRefusal::Host(host));
-        }
-
-        let Some(origin) = origin else {
-            return Ok(());
-        };
-        let served = WebOrigin::parse(&origin).is_some_and(|page| {
-            self.0.contains(&page) || authority.is_some_and(|authority| page.is_at(&authority))
-        });
-        if served {
-            Ok(())
-        } else {
-            Err(OriginRefusal::Origin(origin))
-        }
-    }
-
-    fn serves_over_loopback(&self, host: &str) -> bool {
-        Authority::parse(host).is_some_and(|authority| {
-            authority.host.is_loopback()
-                || self.0.iter().any(|listed| listed.at.host == authority.host)
-        })
+        Ok(asked)
     }
 }
 
@@ -263,17 +340,27 @@ impl Authority {
 }
 
 impl HostName {
-    /// Whether every machine takes this host for itself. Browsers resolve
-    /// `localhost` and the names under it to loopback without asking a server.
-    fn is_loopback(&self) -> bool {
+    /// Whether a request over loopback for this host was meant for this
+    /// machine. No name was looked up for an address, and browsers resolve
+    /// `localhost` and the names under it without asking a server.
+    fn means_this_machine(&self) -> bool {
         match self {
-            Self::V4(address) => address.is_loopback(),
-            Self::V6(address) => IpAddr::V6(*address).to_canonical().is_loopback(),
+            Self::V4(_) | Self::V6(_) => true,
             Self::Name(name) => {
                 let name = name.strip_suffix('.').unwrap_or(name);
                 name == "localhost" || name.ends_with(".localhost")
             }
         }
+    }
+
+    /// Whether nobody outside this network can point this host at a server:
+    /// public DNS serves no name without a dot and none under `.local`.
+    fn is_local(&self) -> bool {
+        self.means_this_machine()
+            || matches!(self, Self::Name(name) if {
+                let name = name.strip_suffix('.').unwrap_or(name);
+                !name.is_empty() && (!name.contains('.') || name.ends_with(".local"))
+            })
     }
 }
 
@@ -291,12 +378,23 @@ mod tests {
         host: Option<&str>,
         origin: Option<&str>,
     ) -> Result<(), OriginRefusal> {
+        ask_with(SignIn::Required, list, local, host, origin)
+    }
+
+    fn ask_with(
+        sign_in: SignIn,
+        list: &str,
+        local: IpAddr,
+        host: Option<&str>,
+        origin: Option<&str>,
+    ) -> Result<(), OriginRefusal> {
         let headers = [("hOST", host), ("ORIGIN", origin)];
         AllowedOrigins::parse(list).unwrap().check(
             headers
                 .iter()
                 .filter_map(|(name, value)| Some((*name, (*value)?.as_bytes()))),
             local,
+            sign_in,
         )
     }
 
@@ -306,7 +404,10 @@ mod tests {
             assert_eq!(ask("", local, Some("127.0.0.1:5155"), None), Ok(()));
             assert_eq!(ask("", local, None, None), Ok(()));
         }
-        assert_eq!(ask("", NETWORK, Some("store.internal:5155"), None), Ok(()));
+        for sign_in in [SignIn::Required, SignIn::Absent] {
+            let program = ask_with(sign_in, "", NETWORK, Some("store.example.com:5155"), None);
+            assert_eq!(program, Ok(()));
+        }
     }
 
     #[test]
@@ -326,6 +427,100 @@ mod tests {
                 "{origin}"
             );
         }
+    }
+
+    #[test]
+    fn without_sign_in_a_page_is_served_only_where_no_stranger_can_name_the_server() {
+        let own = |list, host: &str| {
+            let origin = format!("http://{host}");
+            ask_with(SignIn::Absent, list, NETWORK, Some(host), Some(&origin))
+        };
+        for host in [
+            "192.0.2.7:5155",
+            "[2001:db8::7]:5155",
+            "store:5155",
+            "Store",
+            "store.",
+            "store.local:5155",
+            "a.store.LOCAL.",
+            "localhost:5155",
+            "store.localhost",
+        ] {
+            assert_eq!(own("", host), Ok(()), "{host}");
+        }
+        for host in [
+            "store.example.com:5155",
+            "store.example.com.",
+            "example.com",
+            "store.local.example.com",
+            "storelocal.test",
+            "192.0.2.7.example.com",
+            "1.2.3",
+            ".",
+            "..",
+        ] {
+            assert_eq!(own("", host), Err(OriginRefusal::Name(host.into())));
+            assert!(own("https://other.example.com", host).is_err());
+        }
+        // The operator vouches for a name, whatever port or scheme is listed.
+        let list = "https://store.example.com";
+        assert_eq!(own(list, "store.example.com:5155"), Ok(()));
+        assert!(own(list, "sub.store.example.com").is_err());
+        // A listed page may be served from a host that is not listed.
+        let listed = ask_with(
+            SignIn::Absent,
+            list,
+            NETWORK,
+            Some("api.example.com"),
+            Some(list),
+        );
+        assert_eq!(listed, Ok(()));
+        // An origin that is not the server's own says so.
+        let other = ask_with(
+            SignIn::Absent,
+            "",
+            NETWORK,
+            Some("store.example.com"),
+            Some("https://other.example.com"),
+        );
+        assert!(matches!(other, Err(OriginRefusal::Origin(_))));
+    }
+
+    #[test]
+    fn without_sign_in_a_forwarded_name_is_looked_at_too() {
+        let ask = |forwarded: &str, sign_in| {
+            let headers = [
+                ("Host", b"192.0.2.7".as_slice()),
+                ("Origin", b"http://192.0.2.7"),
+                ("X-Forwarded-Host", forwarded.as_bytes()),
+            ];
+            AllowedOrigins::default().check(headers, NETWORK, sign_in)
+        };
+        assert_eq!(ask("192.0.2.7", SignIn::Absent), Ok(()));
+        assert_eq!(ask("other.test", SignIn::Required), Ok(()));
+        assert_eq!(
+            ask("other.test", SignIn::Absent),
+            Err(OriginRefusal::Name("other.test".into()))
+        );
+    }
+
+    #[test]
+    fn a_route_can_ask_for_a_known_host_without_an_origin() {
+        let ask = |header: &str, host: &str| {
+            AllowedOrigins::parse("https://store.example.com")
+                .unwrap()
+                .check_host([(header, host.as_bytes())])
+        };
+        for host in ["192.0.2.7:5155", "store", "store.example.com:5155"] {
+            assert_eq!(ask("Host", host), Ok(()), "{host}");
+        }
+        for header in ["Host", "X-Forwarded-Host"] {
+            assert_eq!(
+                ask(header, "other.test"),
+                Err(OriginRefusal::Name("other.test".into()))
+            );
+        }
+        assert_eq!(ask("Accept", "other.test"), Ok(()));
     }
 
     #[test]
@@ -389,6 +584,9 @@ mod tests {
             "127.9.9.9",
             "[::1]:5155",
             "[::ffff:127.0.0.1]:5155",
+            "0.0.0.0:5155",
+            "[::]:5155",
+            "192.0.2.7:5155",
         ] {
             assert_eq!(ask("", LOOPBACK, Some(host), None), Ok(()), "{host}");
         }
@@ -397,7 +595,9 @@ mod tests {
             "localhost.other.test",
             "notlocalhost",
             "127.0.0.1.other.test",
-            "192.0.2.7:5155",
+            "0.0.0.0.other.test",
+            "store:5155",
+            "store.local:5155",
             "",
             "a b",
         ] {
@@ -430,7 +630,7 @@ mod tests {
             headers.extend(origin.map(|origin| ("Origin", origin.as_bytes())));
             AllowedOrigins::parse("https://store.example.com")
                 .unwrap()
-                .check(headers, local)
+                .check(headers, local, SignIn::Required)
         };
         for served in ["localhost:8080", "store.example.com", "localhost, [::1]:80"] {
             assert_eq!(ask(LOOPBACK, served, None), Ok(()), "{served}");
@@ -451,7 +651,7 @@ mod tests {
         for name in ["Origin", "Host"] {
             let headers = [(name, b"localhost".as_slice()), (name, b"localhost")];
             assert_eq!(
-                list.check(headers, LOOPBACK),
+                list.check(headers, LOOPBACK, SignIn::Required),
                 Err(OriginRefusal::Repeated(name))
             );
         }
@@ -487,6 +687,13 @@ mod tests {
         for refusal in [
             ask("", NETWORK, Some("a.test"), Some("https://b.test")),
             ask("", LOOPBACK, Some("b.test"), None),
+            ask_with(
+                SignIn::Absent,
+                "",
+                NETWORK,
+                Some("b.test"),
+                Some("http://b.test"),
+            ),
         ] {
             let text = refusal.unwrap_err().to_string();
             assert!(text.contains("b.test") && text.contains(AllowedOrigins::ENV));

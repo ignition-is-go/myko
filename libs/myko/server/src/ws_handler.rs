@@ -1765,7 +1765,7 @@ impl WsHandler {
         let Some(head) = router::read_request_head(&mut stream).await? else {
             return Ok(());
         };
-        let Some(head) = router::admit(&mut stream, addr, &ctx, head).await? else {
+        let Some(head) = router::admit(&mut stream, addr, &ctx, head, None).await? else {
             return Ok(());
         };
         if !head.is_websocket_upgrade() {

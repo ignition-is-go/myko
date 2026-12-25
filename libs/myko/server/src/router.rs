@@ -15,9 +15,13 @@
 
 use base64::Engine as _;
 use myko_auth::{AuthError, AuthSession, Credentials, MykoAuthProvider, OAuthResource};
-use std::{fmt::Write as _, net::SocketAddr, sync::Arc};
+use std::{
+    fmt::Write as _,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
-use myko::server::MykoServerContext;
+use myko::server::{AllowedOrigins, MykoServerContext, SignIn};
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 use crate::{GatewayAccess, mcp, mcp::dispatch::ServerInfo};
@@ -94,6 +98,11 @@ impl std::ops::Deref for AdmittedRequest {
 /// Let a request in when `ctx`'s server answers the page it comes from; see
 /// [`AllowedOrigins::check`](myko::server::AllowedOrigins::check).
 ///
+/// `provider` is the one that will authenticate this request. Without one,
+/// a page must also have opened the server by a name that no stranger can
+/// point at it. A provider that admits anonymous callers counts: what it opens
+/// to them is public.
+///
 /// Otherwise answers 403, logs why and what an operator can set, and returns
 /// `None`. The caller drops the stream then.
 ///
@@ -104,26 +113,42 @@ pub async fn admit(
     peer: SocketAddr,
     ctx: &MykoServerContext,
     head: HttpRequestHead,
+    provider: Option<&MykoAuthProvider>,
 ) -> std::io::Result<Option<AdmittedRequest>> {
     let headers = head
         .headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_bytes()));
-    let local = stream.local_addr()?.ip();
-    let Err(refusal) = ctx.allowed_origins().check(headers, local) else {
+    let local = came_in_on(stream)?;
+    let sign_in = provider.map_or(SignIn::Absent, |_| SignIn::Required);
+    let Err(refusal) = ctx.allowed_origins().check(headers, local, sign_in) else {
         return Ok(Some(AdmittedRequest(head)));
     };
     tracing::warn!("Refused a request from {peer}: {refusal}");
+    let body = format!(
+        "This server does not answer this page. Its log says why. The setting is {}.\n",
+        AllowedOrigins::ENV
+    );
     write_full(
         stream,
         403,
         "Forbidden",
         &[("Content-Type", "text/plain; charset=utf-8")],
-        b"This server does not answer this page. Its log names the setting.\n",
+        body.as_bytes(),
     )
     .await?;
     finish(stream).await;
     Ok(None)
+}
+
+/// The address of this machine that a connection came in on.
+fn came_in_on(stream: &TcpStream) -> std::io::Result<IpAddr> {
+    // A test connects over loopback and says here what else it stands for.
+    #[cfg(test)]
+    if let Ok(address) = tests::CAME_IN_ON.try_with(|address| *address) {
+        return Ok(address);
+    }
+    Ok(stream.local_addr()?.ip())
 }
 
 /// Read and parse one HTTP request head from the socket.
@@ -335,7 +360,7 @@ pub(crate) async fn route_connection_with_paths_and_auth(
         },
         Err(_) => return Ok(()),
     };
-    let Some(head) = admit(&mut stream, addr, &ctx, head).await? else {
+    let Some(head) = admit(&mut stream, addr, &ctx, head, provider.as_deref()).await? else {
         return Ok(());
     };
 
@@ -713,6 +738,89 @@ pub(crate) fn credentials_from_head(head: &HttpRequestHead) -> Result<Credential
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::future::BoxFuture;
+    use myko_auth::{AuthenticatedIdentity, Authenticator, AuthorizationRequest, Authorizer};
+    use tokio::io::AsyncReadExt as _;
+
+    tokio::task_local! {
+        pub(super) static CAME_IN_ON: IpAddr;
+    }
+
+    struct Policy;
+    impl Authenticator for Policy {
+        fn authenticate(
+            &self,
+            _: Credentials,
+        ) -> BoxFuture<'_, Result<AuthenticatedIdentity, AuthError>> {
+            Box::pin(async { Err(AuthError::Unauthenticated) })
+        }
+    }
+    impl Authorizer for Policy {
+        fn authorize(
+            &self,
+            _: &AuthenticatedIdentity,
+            _: AuthorizationRequest<'_>,
+        ) -> Result<(), AuthError> {
+            Err(AuthError::Forbidden)
+        }
+    }
+
+    /// The status of a page's upgrade request to a listener on the network.
+    async fn upgrade_over_network(
+        signed_in: bool,
+        own_handler: bool,
+        host: &str,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (stream, peer) = listener.accept().await?;
+        let server = crate::MykoServer::builder().build();
+        let (ctx, info) = (Arc::new(server.ctx()), server.server_info());
+        client
+            .write_all(
+                format!(
+                    "GET /myko HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
+                     Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let serving = CAME_IN_ON.scope([192, 0, 2, 7].into(), async move {
+            if own_handler {
+                crate::ws_handler::WsHandler::handle_connection(stream, peer, ctx).await
+            } else if signed_in {
+                let provider = MykoAuthProvider::new(Arc::new(Policy), Arc::new(Policy));
+                let access = GatewayAccess::Full;
+                route_connection_with_auth(stream, peer, ctx, info, access, provider.into()).await
+            } else {
+                route_connection(stream, peer, ctx, info).await
+            }
+        });
+        let asking = async move {
+            let mut status = [0; 12];
+            client.read_exact(&mut status).await?;
+            Ok::<_, std::io::Error>(String::from_utf8_lossy(&status).into_owned())
+        };
+        let (status, _) = tokio::join!(asking, serving);
+        Ok(status?)
+    }
+
+    #[tokio::test]
+    async fn only_a_listener_with_sign_in_answers_a_page_under_any_name()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        for (signed_in, own_handler, host, expected) in [
+            (true, false, "store.example.com", "HTTP/1.1 401"),
+            (false, false, "store.example.com", "HTTP/1.1 403"),
+            (false, false, "192.0.2.7", "HTTP/1.1 101"),
+            (false, true, "store.example.com", "HTTP/1.1 403"),
+            (false, true, "store", "HTTP/1.1 101"),
+        ] {
+            let status = upgrade_over_network(signed_in, own_handler, host).await?;
+            assert_eq!(status, expected, "{signed_in} {own_handler} {host}");
+        }
+        Ok(())
+    }
 
     fn make_head(headers: Vec<(&str, &str)>) -> HttpRequestHead {
         HttpRequestHead {

@@ -124,7 +124,7 @@ async fn fixture(auth: AuthSession) -> TestResult<Fixture> {
                     return Ok(());
                 };
                 let ctx = Arc::new(server.ctx());
-                let Some(head) = admit(&mut stream, peer, &ctx, head).await? else {
+                let Some(head) = admit(&mut stream, peer, &ctx, head, None).await? else {
                     return Ok(());
                 };
                 if head.is_websocket_upgrade() {

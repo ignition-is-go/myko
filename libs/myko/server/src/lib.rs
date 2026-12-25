@@ -1432,6 +1432,14 @@ impl MykoServer {
         &self,
         listener: tokio::net::TcpListener,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if self.auth_provider.is_none() && self.allowed_origins == AllowedOrigins::default() {
+            tracing::warn!(
+                "This server has no sign-in and {} is empty. It refuses pages of any other \
+                 origin, and pages that opened it by a name with a dot, except under .local. A \
+                 proxy that signs people in does not change that. List the origins people open.",
+                AllowedOrigins::ENV
+            );
+        }
         let ready = self.ready.clone();
         let sweep_ctx = self.ctx();
         // A server with no store leaves the signals as they are: the process

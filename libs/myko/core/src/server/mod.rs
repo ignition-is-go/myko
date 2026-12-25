@@ -34,7 +34,7 @@
 //! want `web_time::Instant`.
 
 mod allowed_origins;
-pub use allowed_origins::{AllowedOrigins, OriginRefusal};
+pub use allowed_origins::{AllowedOrigins, OriginRefusal, SignIn};
 mod auth_start;
 pub use auth_start::MykoServerAuth;
 pub mod client_registry;

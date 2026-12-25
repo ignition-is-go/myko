@@ -257,6 +257,46 @@ async fn a_public_document_names_the_page_that_may_read_it() -> TestResult {
     Ok(())
 }
 
+/// What a server logs is the process's, so this test runs itself again too.
+#[tokio::test]
+async fn a_server_without_sign_in_says_once_what_it_refuses() -> TestResult {
+    const CHILD: &str = "MYKO_ORIGIN_NOTICE_CHILD";
+    if let Ok(case) = std::env::var(CHILD) {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .init();
+        let mut builder = MykoServer::builder().with_bind_addr(([127, 0, 0, 1], 0).into());
+        if case == "signed in" {
+            builder = builder.with_auth_provider(Arc::new(MykoAuthProvider::new(
+                Arc::new(Policy),
+                Arc::new(Policy),
+            )));
+        }
+        let server = builder.build();
+        let ended = tokio::time::timeout(Duration::from_secs(1), server.run_ws_loop()).await;
+        assert!(ended.is_err());
+        return Ok(());
+    }
+    for (case, list, told) in [("open", "", 1), ("open", LISTED, 0), ("signed in", "", 0)] {
+        let child = tokio::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "--nocapture"])
+            .arg("a_server_without_sign_in_says_once_what_it_refuses")
+            .env(CHILD, case)
+            .env("NO_COLOR", "1")
+            .env(AllowedOrigins::ENV, list)
+            .kill_on_drop(true)
+            .output();
+        let child = tokio::time::timeout(Duration::from_secs(60), child).await??;
+        assert!(child.status.success(), "{case}");
+        let said = String::from_utf8(child.stderr)?;
+        let notices = said
+            .matches("no sign-in and MYKO_ALLOWED_ORIGINS is empty")
+            .count();
+        assert_eq!(notices, told, "{case} {list}: {said}");
+    }
+    Ok(())
+}
+
 /// The operator's list comes from the environment, which a test cannot change
 /// for itself alone. So this test runs itself again.
 #[tokio::test]
