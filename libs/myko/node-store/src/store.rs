@@ -2550,7 +2550,7 @@ fn reads_newest<J: Journal>(journal: &J, chain: &ChainId) -> Result<(), StartErr
     journal.at(chain, top)?.iter().try_for_each(readable)
 }
 
-/// Refuses an entry of a kind this build does not read.
+/// Refuses an entry of a kind, or in a form, that this build does not read.
 fn readable(record: &Record) -> Result<(), StartError> {
     if let Delivery::Full(entry) = record.delivery()
         && let Ok(Opened::UnknownKind(kind)) = entry.open()

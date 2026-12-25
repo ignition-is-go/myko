@@ -14,7 +14,7 @@ use myko_entry::{
     Access, ActsBy, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
     EntityRef, EntryId, Following, FoundPrincipal, Holder, ListVersion, Member, NodeId, NodeList,
     Opened, Place, PrincipalId, PublicKey, Receipt, RecordVersion, Removal, Removed, Root, RuleSet,
-    Statement, Subject, TypeName, WallTime,
+    Sequence, Statement, Subject, TypeName, WallTime,
 };
 use myko_node::{Standing, Verdict};
 
@@ -92,58 +92,310 @@ pub fn plain<'a>(
     kept: impl IntoIterator<Item = &'a Durable>,
     now: WallTime,
 ) -> BTreeMap<EntryId, Plain> {
-    let kept: Vec<&Durable> = kept.into_iter().collect();
-    let openings: BTreeMap<ChainId, (PublicKey, Root)> = kept
-        .iter()
-        .filter_map(|entry| Some((entry.header().chain(), entry.header().opening()?)))
-        .collect();
-    let all = kept
-        .iter()
-        .filter_map(|entry| {
-            let header = entry.header();
-            let (key, root) = *openings.get(&header.chain())?;
-            let (says, malformed) = match entry.delivery() {
-                Delivery::Withheld(_) => (None, false),
-                Delivery::Full(whole) => match whole.open() {
-                    Ok(Opened::Content(content)) => (Some(content), false),
-                    Ok(_) => (None, false),
-                    Err(_) => (None, true),
-                },
-            };
-            let one = One {
-                id: header.id(),
-                chain: header.chain(),
-                key,
-                root,
-                number: header.number()?.get(),
-                before: match &header.fields().place {
-                    Place::Next(link) => Some(link.previous()),
-                    _ => None,
-                },
-                founds: header.founds(),
-                current_rules: header.fields().rules == RuleSet::CURRENT,
-                says,
-                is_header: matches!(entry.delivery(), Delivery::Withheld(_)),
-                malformed,
-            };
-            Some((one.id, one))
-        })
-        .collect();
-    let mut set = Set {
-        now,
-        all,
-        linked: BTreeSet::new(),
-        in_chain: BTreeSet::new(),
-        permitted: BTreeSet::new(),
-    };
-    set.settle();
+    let set = Set::of(kept, now);
     set.all
         .values()
         .map(|one| (one.id, set.stands(one)))
         .collect()
 }
 
+/// What the next receipt of a signer says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Said {
+    /// The last entry it covers of each chain.
+    pub heads: BTreeSet<ChainHead>,
+    pub removals: BTreeSet<EntryId>,
+    /// The chains under the root whose key is named, though it covers nothing
+    /// of them or not all. Each with the first entry that it leaves out.
+    pub left_out: BTreeMap<ChainId, BTreeSet<EntryId>>,
+    /// The furthest head of each of those chains that the receipts of the
+    /// signer in the set name, and the date of the first that did. It can be
+    /// further than the next receipt says, when the signer went back to an
+    /// older disk and was handed its own later receipts.
+    pub reached: BTreeMap<ChainId, (ChainHead, WallTime)>,
+}
+
+/// What the next receipt of `signer` under `root` says when it holds `kept`.
+#[must_use]
+pub fn next_receipt<'a>(
+    kept: impl IntoIterator<Item = &'a Durable>,
+    signer: PublicKey,
+    root: Root,
+) -> Said {
+    // No clock is read.
+    Set::of(kept, WallTime(0)).next_receipt(signer, root)
+}
+
+/// What a set says of whether a signer may say what it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Right {
+    Yes,
+    /// Whatever arrives.
+    Never,
+    /// An entry that is lacking decides, or a rule that is not built.
+    Unknown,
+}
+
 impl Set {
+    fn of<'a>(kept: impl IntoIterator<Item = &'a Durable>, now: WallTime) -> Self {
+        let kept: Vec<&Durable> = kept.into_iter().collect();
+        let openings: BTreeMap<ChainId, (PublicKey, Root)> = kept
+            .iter()
+            .filter_map(|entry| Some((entry.header().chain(), entry.header().opening()?)))
+            .collect();
+        let all = kept
+            .iter()
+            .filter_map(|entry| {
+                let header = entry.header();
+                let (key, root) = *openings.get(&header.chain())?;
+                let (says, malformed) = match entry.delivery() {
+                    Delivery::Withheld(_) => (None, false),
+                    Delivery::Full(whole) => match whole.open() {
+                        Ok(Opened::Content(content)) => (Some(content), false),
+                        Ok(_) => (None, false),
+                        Err(_) => (None, true),
+                    },
+                };
+                let one = One {
+                    id: header.id(),
+                    chain: header.chain(),
+                    key,
+                    root,
+                    number: header.number()?.get(),
+                    before: match &header.fields().place {
+                        Place::Next(link) => Some(link.previous()),
+                        _ => None,
+                    },
+                    founds: header.founds(),
+                    current_rules: header.fields().rules == RuleSet::CURRENT,
+                    says,
+                    is_header: matches!(entry.delivery(), Delivery::Withheld(_)),
+                    malformed,
+                };
+                Some((one.id, one))
+            })
+            .collect();
+        let mut set = Self {
+            now,
+            all,
+            linked: BTreeSet::new(),
+            in_chain: BTreeSet::new(),
+            permitted: BTreeSet::new(),
+        };
+        set.settle();
+        set
+    }
+
+    // What a signer says.
+
+    fn next_receipt(&self, signer: PublicKey, root: Root) -> Said {
+        let mut said = Said::default();
+        let Some(owner) = self.owner(root) else {
+            return said;
+        };
+        let own = ChainId::of(&signer, &root);
+        let chains: BTreeSet<ChainId> = self
+            .all
+            .values()
+            .filter(|one| one.root == root && self.in_chain.contains(&one.id) && self.names(one))
+            .map(|one| one.chain)
+            .collect();
+        for chain in chains {
+            let (mut number, mut last) = (1, None);
+            loop {
+                let here: Vec<&One> = self
+                    .all
+                    .values()
+                    .filter(|one| one.chain == chain && one.number == number)
+                    .filter(|one| self.linked.contains(&one.id))
+                    .collect();
+                match here[..] {
+                    [] => break,
+                    [one] if self.right(one) != Right::Unknown => last = Some(one),
+                    _ => {
+                        let first = here.iter().map(|one| one.id).collect();
+                        said.left_out.insert(chain, first);
+                        break;
+                    }
+                }
+                number = number.saturating_add(1);
+            }
+            let judged = last.and_then(|one| {
+                Some(ChainHead {
+                    chain,
+                    number: Sequence::new(one.number)?,
+                    entry: one.id,
+                })
+            });
+            // Of a chain that forked it says again what it said before, when
+            // that is more.
+            let before = self
+                .receipts(root)
+                .filter(|(signed, _)| signed.chain == own && !self.past_a_fork(signed))
+                .filter_map(|(_, receipt)| Self::head_of(receipt, chain).copied())
+                .filter(|_| self.is_split_at(chain, u64::MAX));
+            said.heads
+                .extend(judged.into_iter().chain(before).max_by_key(|it| it.number));
+        }
+        for chain in said.left_out.keys() {
+            let furthest = self
+                .receipts(root)
+                .filter(|(signed, _)| signed.chain == own && !self.past_a_fork(signed))
+                .filter_map(|(signed, receipt)| {
+                    Some((signed.number, Self::head_of(receipt, *chain)?, receipt.time))
+                })
+                .max_by_key(|(signed, head, _)| (head.number, std::cmp::Reverse(*signed)));
+            if let Some((_, head, time)) = furthest {
+                said.reached.insert(*chain, (*head, time));
+            }
+        }
+        // Whoever may withdraw what a change it holds rests on.
+        let mut speakers = BTreeSet::from([owner]);
+        for (one, content) in self.said() {
+            if let Content::Change(change) = content
+                && one.root == root
+                && let ActsBy::Statement(on) | ActsBy::Grant { grant: on, .. } = change.by
+                && let Some(Statement::Lending(lending)) = self.statement(root, on)
+            {
+                speakers.insert(lending.lender);
+            }
+        }
+        let named: BTreeSet<EntryId> = self
+            .receipts(root)
+            .filter(|(signed, _)| signed.chain == own)
+            .flat_map(|(_, receipt)| receipt.removals().iter().copied())
+            .collect();
+        said.removals = self
+            .all
+            .values()
+            .filter(|one| one.root == root && !named.contains(&one.id))
+            .filter(|one| match &one.says {
+                Some(Content::Statement(statement)) => matches!(**statement, Statement::Removal(_)),
+                Some(_) => false,
+                None => !one.malformed,
+            })
+            .filter(|one| speakers.iter().any(|who| self.votes(*who, one.key)))
+            .map(|one| one.id)
+            .collect();
+        said
+    }
+
+    /// Whether the signer may say what the entry says, for all that is held.
+    fn right(&self, one: &One) -> Right {
+        if self.may_say(one) {
+            return Right::Yes;
+        }
+        let Some(says) = &one.says else {
+            return if one.malformed {
+                Right::Never
+            } else {
+                Right::Unknown
+            };
+        };
+        if matches!(says, Content::Change(change)
+            if !change.is_at_one_level() || Control::of(change).is_err())
+        {
+            return Right::Never;
+        }
+        let knows = |principal| self.principal(principal).is_some();
+        if let Content::FoundThing(founding) = says {
+            return if knows(founding.owner) {
+                Right::Never
+            } else {
+                Right::Unknown
+            };
+        }
+        let Some(owner) = self.owner(one.root) else {
+            return Right::Unknown;
+        };
+        match says {
+            Content::Receipt(receipt) if receipt.list == ListVersion::FIRST => Right::Never,
+            Content::Statement(statement) => match &**statement {
+                Statement::Grant(_) | Statement::ActsFor(_) => Right::Never,
+                Statement::Lending(lending)
+                    if lending.borrower != owner || knows(lending.lender) =>
+                {
+                    Right::Never
+                }
+                Statement::LendingAccepted(_) if !self.votes(owner, one.key) => Right::Never,
+                Statement::LendingAccepted(accepted) => {
+                    self.never_a_statement(one, accepted.lending)
+                }
+                Statement::Removal(removal) => {
+                    let Removed::Statement(removed) = removal.removes;
+                    if matches!(
+                        self.statement(one.root, removed),
+                        Some(Statement::NodeKey(_))
+                    ) {
+                        Right::Unknown
+                    } else {
+                        self.never_a_statement(one, removed)
+                    }
+                }
+                _ => Right::Unknown,
+            },
+            Content::Change(change) => self.right_to_change(one, change, owner),
+            _ => Right::Unknown,
+        }
+    }
+
+    /// The right of an entry that may not say what it says and that names the
+    /// entry `on`: unknown while `on` may still turn out to be a statement in
+    /// force here.
+    fn never_a_statement(&self, one: &One, on: EntryId) -> Right {
+        let Some(named) = self.all.get(&on) else {
+            return Right::Unknown;
+        };
+        if named.root != one.root || self.permitted.contains(&on) {
+            return Right::Never;
+        }
+        match self.right(named) {
+            Right::Never => Right::Never,
+            Right::Yes | Right::Unknown => Right::Unknown,
+        }
+    }
+
+    fn right_to_change(&self, one: &One, change: &Change, owner: PrincipalId) -> Right {
+        let its_first_key = NodeId::of_first_key(&one.key) == change.writer;
+        let listed = |principal| {
+            self.member(principal, one.key)
+                .is_some_and(|member| member.node == change.writer)
+        };
+        let decided = change
+            .authority
+            .decision()
+            .is_some_and(|decision| decision.list != ListVersion::FIRST);
+        if self.may_change(one, change, owner) {
+            // The votes are lacking, or are of a later list.
+            return if decided {
+                Right::Unknown
+            } else {
+                Right::Never
+            };
+        }
+        match change.by {
+            ActsBy::Designation(_) if change.made_for != owner => Right::Never,
+            ActsBy::Designation(list) if list != ListVersion::FIRST => Right::Unknown,
+            ActsBy::Designation(_) => Right::Never,
+            ActsBy::Grant { grant, list } => {
+                if list != ListVersion::FIRST || self.principal(change.made_for).is_none() {
+                    Right::Unknown
+                } else if listed(change.made_for) {
+                    self.never_a_statement(one, grant)
+                } else {
+                    Right::Never
+                }
+            }
+            ActsBy::Statement(on) => {
+                if !its_first_key && !listed(owner) || self.lacks_an_acceptance(one, owner) {
+                    Right::Unknown
+                } else {
+                    self.never_a_statement(one, on)
+                }
+            }
+        }
+    }
+
     /// Links, places and permits until nothing more changes.
     fn settle(&mut self) {
         loop {
@@ -190,11 +442,15 @@ impl Set {
     /// Whether two linked entries of the chain share this entry's number or
     /// a lower one.
     fn past_a_fork(&self, one: &One) -> bool {
+        self.is_split_at(one.chain, one.number)
+    }
+
+    fn is_split_at(&self, chain: ChainId, number: u64) -> bool {
         let line: Vec<&One> = self
             .linked
             .iter()
             .filter_map(|id| self.all.get(id))
-            .filter(|it| it.chain == one.chain && it.number <= one.number)
+            .filter(|it| it.chain == chain && it.number <= number)
             .collect();
         line.iter()
             .any(|a| line.iter().any(|b| a.id != b.id && a.number == b.number))
@@ -497,8 +753,8 @@ impl Set {
         receipt.heads().iter().find(|head| head.chain == chain)
     }
 
-    /// Below the fork of its chain, or covered by the last word on that
-    /// chain of a majority of the owner's voters.
+    /// Below the fork of its chain, or covered by a majority of the owner's
+    /// voters, each of which speaks for the first branch it named there.
     fn counts(&self, one: &One) -> bool {
         if !self.past_a_fork(one) {
             return true;
@@ -506,34 +762,70 @@ impl Set {
         let Some(owner) = self.owner(one.root).and_then(|owner| self.principal(owner)) else {
             return false;
         };
+        self.speaking_for(one, owner) > owner.nodes.voters() / 2
+    }
+
+    /// Whether what a receipt says of the time counts. The word of a signer
+    /// with no vote counts past a fork as soon as one voter spoke for it.
+    fn dates(&self, signed: &One) -> bool {
+        self.counts(signed)
+            || self.owner(signed.root).is_some_and(|id| {
+                !self.votes(id, signed.key)
+                    && self
+                        .principal(id)
+                        .is_some_and(|owner| self.speaking_for(signed, owner) > 0)
+            })
+    }
+
+    /// How many voters speak for the branch of the entry, past the fork of its
+    /// chain, and name it or a later one there.
+    fn speaking_for(&self, one: &One, owner: &FoundPrincipal) -> usize {
         let voters: Vec<&Member> = owner
             .nodes
             .members()
             .iter()
             .filter(|member| member.roles.votes())
             .collect();
-        let agree = voters
+        let line: Vec<EntryId> = self.back_from(one).iter().map(|before| before.id).collect();
+        voters
             .iter()
             .filter(|voter| {
-                self.receipts(one.root)
+                let mut named: Vec<(u64, &ChainHead)> = self
+                    .receipts(one.root)
                     .filter(|(signed, _)| signed.key == voter.key && !self.past_a_fork(signed))
                     .filter_map(|(signed, receipt)| {
                         Some((signed.number, Self::head_of(receipt, one.chain)?))
                     })
-                    .max_by_key(|(number, _)| *number)
-                    .is_some_and(|(_, head)| self.reaches(head, one) == Some(true))
+                    .collect();
+                named.sort_by_key(|(number, _)| *number);
+                let mut furthest = 0;
+                for (_, head) in named {
+                    let number = head.number.get();
+                    if number <= furthest {
+                        continue;
+                    }
+                    furthest = number;
+                    if number >= one.number {
+                        return self.reaches(head, one) == Some(true);
+                    }
+                    // What it named before lies past the fork, on another
+                    // branch than this entry.
+                    if self.is_split_at(one.chain, number) && !line.contains(&head.entry) {
+                        return false;
+                    }
+                }
+                false
             })
-            .count();
-        agree > voters.len() / 2
+            .count()
     }
 
-    /// The receipts that count and cover the entry, with the entry each is.
+    /// The receipts that cover the entry, with the entry each is, whether or
+    /// not they count.
     fn covering(&self, one: &One) -> Vec<(&One, &Receipt)> {
         self.receipts(one.root)
-            .filter(|(signed, receipt)| {
+            .filter(|(_, receipt)| {
                 Self::head_of(receipt, one.chain)
                     .is_some_and(|head| self.reaches(head, one) == Some(true))
-                    && self.counts(signed)
             })
             .collect()
     }
@@ -584,62 +876,62 @@ impl Set {
         if !self.counts(one) {
             return down(voters_hide);
         }
-        let mut unread = forked && voters_hide;
+        let mut unread = forked && (voters_hide || self.a_header_waits(one.root, owner));
         let mut for_now = false;
         if let Content::Change(change) = says
             && let ActsBy::Statement(under) | ActsBy::Grant { grant: under, .. } = change.by
         {
-            unread |= voters_hide;
+            unread |= voters_hide || self.a_removal_waits(one, under, owner);
             let signers_hide = self.hides(one.root, owner, signs);
-            if !self.all.get(&under).is_some_and(|under| self.counts(under)) {
-                return down(voters_hide);
-            }
-            let mut removals = self.removals(one.root, under);
-            removals.retain(|(signed, _)| self.counts(signed));
             let lending = match self.statement(one.root, under) {
                 Some(Statement::Lending(lending)) => Some(lending),
                 _ => None,
             };
-            // Which removals cut it, and whether each could come undone.
+            let halves = lending.map_or_else(Vec::new, |_| self.acceptances(one.root, under));
+            // Which removals cut it, and whether a receipt could still show
+            // that it was finished before.
             let mut cuts = Vec::new();
-            for (signed, removal) in &removals {
-                let named = removal.last().iter().find(|head| head.chain == one.chain);
-                match named {
-                    None if lending.is_some() => {
-                        unread |= signers_hide;
-                        if !self.was_finished(one, signed) {
-                            cuts.push(signers_hide);
+            for removed in std::iter::once(under).chain(halves.iter().map(|half| half.id)) {
+                for (signed, removal) in self.removals(one.root, removed) {
+                    let named = removal.last().iter().find(|head| head.chain == one.chain);
+                    match named {
+                        None => {
+                            if !self.was_finished(one, signed, owner) {
+                                cuts.push(voters_hide);
+                            }
                         }
+                        Some(head) => match self.reaches(head, one) {
+                            Some(true) => {}
+                            Some(false) => cuts.push(false),
+                            None => for_now = true,
+                        },
                     }
-                    None => cuts.push(self.past_a_fork(signed) && voters_hide),
-                    Some(head) => match self.reaches(head, one) {
-                        Some(true) => {}
-                        Some(false) => cuts.push(self.past_a_fork(signed) && voters_hide),
-                        None => for_now = true,
-                    },
                 }
             }
             if !cuts.is_empty() {
                 return down(cuts.iter().all(|undone| *undone));
+            }
+            if !self.all.get(&under).is_some_and(|under| self.counts(under)) {
+                return down(voters_hide);
+            }
+            // Without an acceptance that counts no date helps, so that is asked
+            // before the time.
+            if let Some(lending) = lending {
+                if !halves.iter().any(|half| self.counts(half)) {
+                    return down(voters_hide);
+                }
+                unread |= self.hides(one.root, lending.lender, votes);
             }
             match self.in_time(one, under) {
                 Some(true) => {}
                 Some(false) => return down(signers_hide),
                 None => for_now = true,
             }
-            if let Some(lending) = lending {
-                match self.is_borrowed(one, under) {
-                    Some(true) => {}
-                    Some(false) => return down(voters_hide),
-                    None => for_now = true,
-                }
-                unread |= self.hides(one.root, lending.lender, votes);
-            }
         }
         let a_voter_covers = || {
             self.covering(one)
                 .iter()
-                .any(|(signed, _)| self.votes(owner, signed.key))
+                .any(|(signed, _)| self.votes(owner, signed.key) && self.counts(signed))
         };
         match (for_now, unread) {
             (false, false) => Plain::Final,
@@ -670,43 +962,6 @@ impl Set {
             && self.acceptances(one.root, id).is_empty()
     }
 
-    /// Whether some acceptance of the lending that counts leaves the entry.
-    /// `None` when only one that rests on a missing entry does.
-    ///
-    /// An acceptance is cut by its own removals, and by those of another that
-    /// its signer had seen.
-    fn is_borrowed(&self, one: &One, lending: EntryId) -> Option<bool> {
-        let halves = self.acceptances(one.root, lending);
-        let left: Vec<Option<bool>> = halves
-            .iter()
-            .filter(|half| self.counts(half))
-            .map(|half| {
-                let mut left = Some(true);
-                for of in &halves {
-                    for (signed, removal) in self.removals(one.root, of.id) {
-                        if !self.counts(signed) || of.id != half.id && !self.saw(half, signed) {
-                            continue;
-                        }
-                        let named = removal.last().iter().find(|head| head.chain == one.chain);
-                        match named.map_or(Some(false), |head| self.reaches(head, one)) {
-                            Some(true) => {}
-                            Some(false) => return Some(false),
-                            None => left = None,
-                        }
-                    }
-                }
-                left
-            })
-            .collect();
-        if left.contains(&Some(true)) {
-            Some(true)
-        } else if left.contains(&None) {
-            None
-        } else {
-            Some(false)
-        }
-    }
-
     fn removals(&self, root: Root, statement: EntryId) -> Vec<(&One, &Removal)> {
         self.stated(root)
             .filter_map(|(one, stated)| match stated {
@@ -729,25 +984,96 @@ impl Set {
         line
     }
 
-    /// Whether the signer of `one` had seen `what`, for all this node can
-    /// tell: it is earlier in the same chain, or a receipt at or before `one`
-    /// names a head that reaches it, or may.
-    fn saw(&self, one: &One, what: &One) -> bool {
-        self.back_from(one).iter().any(|earlier| {
-            earlier.id == what.id
-                || self.permitted.contains(&earlier.id)
-                    && matches!(&earlier.says, Some(Content::Receipt(receipt))
-                        if Self::head_of(receipt, what.chain)
-                            .is_some_and(|head| self.reaches(head, what) != Some(false)))
+    /// Whether a voter's receipt covers the entry, and neither that receipt
+    /// nor one before it names the removal.
+    fn was_finished(&self, one: &One, removal: &One, owner: PrincipalId) -> bool {
+        self.covering(one).iter().any(|(signed, _)| {
+            self.votes(owner, signed.key)
+                && !self.back_from(signed).iter().any(|earlier| {
+                    self.permitted.contains(&earlier.id)
+                        && matches!(&earlier.says, Some(Content::Receipt(receipt))
+                            if receipt.removals().contains(&removal.id))
+                })
         })
     }
 
-    /// Whether a receipt covers the entry whose signer had not seen the
-    /// removal.
-    fn was_finished(&self, one: &One, removal: &One) -> bool {
-        self.covering(one)
-            .iter()
-            .any(|(signed, _)| !self.saw(signed, removal))
+    /// Whether an entry of a voter that the node cannot read waits for one that
+    /// it does not hold.
+    fn a_header_waits(&self, root: Root, owner: PrincipalId) -> bool {
+        self.all.values().any(|other| {
+            other.says.is_none()
+                && !other.malformed
+                && other.root == root
+                && self.votes(owner, other.key)
+                && !self.linked.contains(&other.id)
+                && self.may_yet_link(other)
+        })
+    }
+
+    /// Whether the node holds a removal that would withdraw the statement
+    /// `under`, or an acceptance of it, once entries arrive that it does not
+    /// hold. What it cannot read may be one.
+    fn a_removal_waits(&self, one: &One, under: EntryId, owner: PrincipalId) -> bool {
+        let lender = match self.statement(one.root, under) {
+            Some(Statement::Lending(lending)) => Some(lending.lender),
+            _ => None,
+        };
+        self.all.values().any(|removal| {
+            if removal.says.is_none() && !removal.malformed {
+                return removal.root == one.root
+                    && !self.linked.contains(&removal.id)
+                    && self.may_yet_link(removal)
+                    && (self.votes(owner, removal.key)
+                        || lender.is_some_and(|lender| self.votes(lender, removal.key)));
+            }
+            let Some(Content::Statement(says)) = &removal.says else {
+                return false;
+            };
+            let Statement::Removal(what) = &**says else {
+                return false;
+            };
+            let Removed::Statement(removed) = what.removes;
+            if removal.root != one.root
+                || self.permitted.contains(&removal.id)
+                || !self.may_yet_link(removal)
+            {
+                return false;
+            }
+            if removed == under {
+                return self.votes(lender.unwrap_or(owner), removal.key)
+                    && !self.linked.contains(&removal.id);
+            }
+            if lender.is_none() || !self.votes(owner, removal.key) {
+                return false;
+            }
+            let Some(half) = self.all.get(&removed) else {
+                return true;
+            };
+            let may_accept = match &half.says {
+                Some(Content::Statement(says)) => matches!(&**says,
+                    Statement::LendingAccepted(accepted) if accepted.lending == under),
+                Some(_) => false,
+                None => !half.malformed,
+            };
+            half.root == one.root
+                && self.votes(owner, half.key)
+                && may_accept
+                && self.may_yet_link(half)
+                && !(self.linked.contains(&removal.id) && self.linked.contains(&half.id))
+        })
+    }
+
+    /// Whether the entry is linked, or some arrival could link it.
+    fn may_yet_link(&self, one: &One) -> bool {
+        self.linked.contains(&one.id)
+            || !one.current_rules
+            || one.before.is_some_and(|before| {
+                self.all.get(&before).is_none_or(|it| {
+                    it.chain == one.chain
+                        && it.number.checked_add(1) == Some(one.number)
+                        && self.may_yet_link(it)
+                })
+            })
     }
 
     /// Whether the entry was written in the time of `statement`. `None` when
@@ -767,6 +1093,7 @@ impl Set {
         let times: Vec<WallTime> = self
             .covering(one)
             .iter()
+            .filter(|(signed, _)| self.dates(signed))
             .map(|(_, receipt)| receipt.time)
             .collect();
         if times.iter().any(|time| !early(*time) && !late(*time)) {

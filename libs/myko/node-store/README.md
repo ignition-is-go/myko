@@ -53,6 +53,17 @@ A change of another user is in the way of an undo when it came after the
 transaction's first change of the row. A change of the same user is in the way
 when it came after the last one.
 
+When the right that a change was written under is withdrawn, the change is no
+part of the history. It is in the way of no undo, and no undo puts its value
+back. A transaction that wrote over it knew the value below only through it. So
+the two show as a collision, and the undo of that transaction is refused until
+somebody writes the field again. An undo that was made before the right was
+withdrawn stands, with the value it put back, since that is a change of the node
+that made the undo. A node that writes under a statement alone says of no
+transaction that it is at its end, so its changes are never undone (measured,
+`tests/reversal.rs`). The right of a node on the owner's list is no statement,
+and nothing withdraws it yet.
+
 A write that changes nothing leaves an entry when somebody else wrote the row
 last. That entry says that somebody relies on the row.
 
