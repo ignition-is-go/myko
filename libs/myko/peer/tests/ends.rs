@@ -16,6 +16,7 @@ use myko_entry::{
     Access, Ask, EntryId, Grant, Holder, NodeId, Part, PublicKey, Removal, Removed, Reply, Root,
     Scope, Signer as _, Statement, Subject,
 };
+use myko_journal::Journal as _;
 use myko_node::Fault;
 use myko_peer::{
     About, Channel, Closing, Event, Frame, Options, Out, Outcome as Given, Released, kind,
@@ -185,6 +186,134 @@ fn a_peer_that_lost_data_in_a_crash_comes_back() -> Outcome {
     net.write(0, project, "after", b"1")?;
     net.settle()?;
     assert_eq!(net.stored(1)?, net.stored(0)?);
+    Ok(())
+}
+
+/// A walk that goes on where a cut one was goes only past the rest. What the
+/// source got before that place meanwhile is asked for by one more walk, though
+/// no news of it comes.
+#[test]
+fn what_a_source_got_while_a_walk_was_cut_is_not_missed() -> Outcome {
+    const WRITERS: usize = 24;
+    for cut in (81..).step_by(2) {
+        let mut net = Net::default();
+        let source = net.add("source", options())?;
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|number| net.add(&format!("writer {number}"), options()))
+            .collect::<Outcome<_>>()?;
+        let small = Options {
+            reply_bytes: 900,
+            ..options()
+        };
+        let asker = net.add("asker", small)?;
+        let all: Vec<_> = (0..=asker).collect();
+        let (_, project) = net.found(&all)?;
+        for other in all.into_iter().skip(1) {
+            net.name(source, other, About::Everything)?;
+            net.name(other, source, About::Everything)?;
+        }
+        for writer in &writers {
+            net.dial(*writer, source)?;
+        }
+        net.settle()?;
+        for writer in &writers {
+            net.write(*writer, project, &format!("of {writer}"), b"1")?;
+        }
+        net.settle()?;
+        let next = |net: &Net, own| net.ready().into_iter().find(|(link, _)| *link == own);
+        // One that was never cut goes past all of it once. The second cut is
+        // in the pass over all that follows the rest.
+        let mut is_over = false;
+        for most in [30, cut] {
+            let own = net.dial(asker, source)?;
+            let mut steps = 0;
+            while steps < most
+                && let Some((link, end)) = next(&net, own)
+            {
+                net.step(link, end)?;
+                steps += 1;
+            }
+            is_over = steps < most;
+            net.cut(own)?;
+        }
+        for writer in &writers {
+            net.write(*writer, project, "late", b"1")?;
+        }
+        net.settle()?;
+        let own = net.dial(asker, source)?;
+        while let Some((link, end)) = next(&net, own) {
+            let Some((to, frame)) = net.take(link, end)? else {
+                continue;
+            };
+            let is_news = matches!(
+                Frame::decode(&frame.1),
+                Ok(Frame::Ask { kind, .. }) if kind == kind::NEWS
+            );
+            if !is_news || to != asker {
+                net.hand(link, to, &frame)?;
+                net.release(to)?;
+            }
+        }
+        let is_same = net.stored(asker)? == net.stored(source)?;
+        assert!(is_same, "cut after {cut} frames");
+        if is_over {
+            assert!(cut > 100, "{cut}");
+            println!("{cut} frames");
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// A source gave an entry without the one before it, and never gives either
+/// again. Asking it once more gets this node nowhere, so nothing begins the
+/// next walk but news or time.
+#[test]
+fn a_walk_that_was_broken_off_and_brought_nothing_is_not_begun_again() -> Outcome {
+    let (mut net, project) = group(2)?;
+    let links: Vec<_> = net.wires.keys().copied().collect();
+    for link in links {
+        net.cut(link)?;
+    }
+    net.write(1, project, "a", b"1")?;
+    let second = net.write(1, project, "a", b"2")?;
+    let record = net.seat(1)?.disk.0.borrow().journal.entry(&second)?;
+    let second = record.ok_or("not stored")?.delivery().encode();
+    let hub = net.hub(0)?;
+    let liar = Hand::new("server 1");
+    hub.name(liar.keys.public(), About::Everything);
+    let mut open = asks(&liar.come(hub));
+    let (mut given, mut walks) = (Some(second), 0);
+    while let Some((id, kind, body)) = open.pop() {
+        let body = if kind == kind::WALK {
+            match Ask::decode(&body)? {
+                Ask::Entries { after, root, .. } if root == project => {
+                    walks += u32::from(after.is_none());
+                    let entries: Vec<_> = given.take().into_iter().collect();
+                    Reply::Entries {
+                        more: !entries.is_empty(),
+                        entries,
+                        walked: Vec::new(),
+                        heads: Vec::new(),
+                    }
+                }
+                Ask::Entries { .. } => Reply::Nothing,
+                Ask::Named { .. } => Reply::Named {
+                    entries: Vec::new(),
+                    by: Vec::new(),
+                    outside: Vec::new(),
+                    labels: Vec::new(),
+                    done: u64::MAX,
+                },
+            }
+            .encode()
+        } else {
+            Vec::new()
+        };
+        let outcome = Given::Body(body);
+        open.extend(asks(&liar.give(hub, &Frame::Answer { id, outcome })));
+    }
+    assert_eq!(walks, 1);
     Ok(())
 }
 

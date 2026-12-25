@@ -651,7 +651,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 }
             }
             // NOTE(ts): a later walk may do better. One that brought nothing
-            // waits for news or the refresh, or it would begin again for ever.
+            // waits for news or the refresh, or it would begin again and again.
             Some(End::BrokenOff) => course.due |= running.got,
             Some(End::Refused) | None => {}
         }
