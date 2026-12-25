@@ -276,6 +276,7 @@ fn narrow() -> Outcome<(Net, LinkId)> {
     let mut net = Net::default();
     let settings = || Options {
         whole_bytes: 300_000,
+        frame_bytes: 100_000,
         ahead_bytes: 10_000,
         channels: [("two".to_owned(), Channel::Walk)].into(),
         ..options()
