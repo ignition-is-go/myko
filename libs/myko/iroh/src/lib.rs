@@ -265,7 +265,17 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
     ///
     /// Returns an error if the node is closed.
     pub async fn name(&self, peer: PublicKey, about: About) -> Result<(), Error> {
-        self.hub(move |hub| hub.name(peer, about)).await
+        let shared = Arc::clone(&self.shared);
+        self.hub(move |hub| {
+            hub.name(peer, about);
+            // NOTE(ts): a guest that is connected already is not dialed, and
+            // nothing else says that it is no guest any more.
+            if hub.connected().any(|connected| connected == peer) {
+                let open = &shared.inbox.open;
+                open.send_if_modified(|open| open.insert(peer));
+            }
+        })
+        .await
     }
 
     /// Says which endpoint a named peer will dial from, so that strangers

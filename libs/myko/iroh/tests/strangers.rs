@@ -18,7 +18,7 @@ use common::{
 use iroh::protocol::Router;
 use myko_entry::{Access, Grant, Holder, NodeId, Removal, Removed, Scope, Signer as _, Statement};
 use myko_iroh::{ALPN, Options};
-use myko_peer::{About, Outcome as Given};
+use myko_peer::{About, Event, Outcome as Given};
 
 const MOST: Duration = Duration::from_secs(30);
 
@@ -159,6 +159,34 @@ async fn a_guest_that_is_named_sends_long_frames_at_once() -> Outcome {
     // On the connection that it had.
     let peers = two.handle.peers().await?;
     assert_eq!(peers.iter().filter(|peer| peer.link.is_some()).count(), 1);
+    two.stop().await?;
+    one.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_that_is_dialed_keeps_the_connection_it_has() -> Outcome {
+    let folder = scratch()?;
+    let one = station(folder.path(), 0, 0, quick()).await?;
+    let two = station(folder.path(), 1, 0, quick()).await?;
+    two.handle
+        .dial(one.key(), one.address()?, About::Everything)
+        .await?;
+    let links = async || {
+        let peers = one.handle.peers().await?;
+        Outcome::Ok(peers.iter().map(|peer| peer.link).collect::<Vec<_>>())
+    };
+    until("it is a guest", MOST, async || Ok(links().await?.len() == 1)).await?;
+    let before = links().await?;
+    let mut events = one.handle.events();
+    one.handle
+        .dial(two.key(), two.address()?, About::Everything)
+        .await?;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    while let Some(event) = events.try_recv() {
+        let is_new = matches!(event, Ok(Event::Opened { .. } | Event::Closed { .. }));
+        assert!(!is_new, "{event:?}");
+    }
+    assert_eq!(links().await?, before);
     two.stop().await?;
     one.stop().await
 }
