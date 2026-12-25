@@ -712,8 +712,13 @@ impl Story {
                     Verdict::Pending(myko_node::Awaiting::Statement(_)) => {
                         "its statement waits for one that is lost"
                     }
+                    Verdict::Withheld if !self.at.contains_key(id) => "its content is lost",
                     _ => "another reason",
                 });
+                if why == Some("another reason") {
+                    self.wrong
+                        .push(format!("{id} stops a chain though nothing is lost"));
+                }
                 let seen = tally
                     .stuck
                     .entry(why.unwrap_or("it is not kept"))

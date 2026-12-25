@@ -82,6 +82,9 @@ struct Tally {
     expired_by_a_fork: u64,
     /// The steps at which a voter's word kept one from doing so.
     kept_by_a_voter: u64,
+    /// The steps at which a write expired only until the rest of the forked
+    /// chain came, which a voter had named.
+    expired_for_now: u64,
 }
 
 struct Story {
@@ -249,8 +252,32 @@ impl Story {
         })
     }
 
+    /// Whether `held` has each entry in the chain of `by` that `word` or a
+    /// receipt before it in its chain names.
+    fn names_only_what_is_held(&self, held: &[&Made], word: &Made, by: usize) -> bool {
+        let is_held = |id: &EntryId| held.iter().any(|made| made.entry.header().id() == *id);
+        self.made
+            .iter()
+            .filter(|made| {
+                made.by == word.by
+                    && self.links_back(word.entry.header().id(), &made.entry.header().id())
+            })
+            .filter_map(|made| match &made.content {
+                Content::Receipt(receipt) => Some(receipt.heads()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|head| {
+                self.made
+                    .iter()
+                    .any(|made| made.by == by && made.entry.header().id() == head.entry)
+            })
+            .all(|head| is_held(&head.entry))
+    }
+
     /// Whether a voter whose chain has no fork named a receipt of `by` that
-    /// dates `write` in time.
+    /// dates `write` in time, and named nothing in that chain before it that is
+    /// not held. An entry that is not held may lie on another branch.
     fn a_voter_holds(&self, held: &[&Made], by: usize, write: &EntryId) -> bool {
         held.iter()
             .filter(|made| made.by == by && self.names(made, write))
@@ -262,6 +289,7 @@ impl Story {
                     VOTERS.contains(&word.by)
                         && !Self::forked(held, word.by)
                         && self.names(word, &dating.entry.header().id())
+                        && self.names_only_what_is_held(held, word, by)
                 })
             })
     }
@@ -340,6 +368,19 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
             );
             if expired && held_by_a_voter {
                 return Err(format!("{} expires {id}", arrival.entry.header().id()).into());
+            }
+            if expired {
+                let rest = story.made.iter().filter(|made| {
+                    made.by == arrival.by
+                        && !held
+                            .iter()
+                            .any(|it| it.entry.header().id() == made.entry.header().id())
+                });
+                let more: Vec<&Made> = held.iter().copied().chain(rest).collect();
+                let back = shown(&more)?
+                    .get(&id)
+                    .is_some_and(|stands| stands.verdict == Verdict::Accepted);
+                tally.expired_for_now = tally.expired_for_now.saturating_add(u64::from(back));
             }
             tally.expired_by_a_fork = tally.expired_by_a_fork.saturating_add(u64::from(expired));
             tally.kept_by_a_voter = tally
