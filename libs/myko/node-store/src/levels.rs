@@ -70,6 +70,16 @@ impl Readers {
             }
         }
         for (package, until) in moves::left_behind(packages) {
+            // Nothing is taken from it while the crate that takes it is held.
+            let is_held = stored::sources().any(|(to, source)| {
+                source.package == package
+                    && stored::linked()
+                        .get(to)
+                        .is_some_and(|linked| !linked.problems().is_empty())
+            });
+            if is_held {
+                continue;
+            }
             build = build.reading(package, until);
         }
         self.0

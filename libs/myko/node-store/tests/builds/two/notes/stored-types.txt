@@ -3,9 +3,9 @@
 # A major that was released is never edited.
 
 major 2
-opened on 1.0.0
 
 at 2
+released in 2.0.0, sealed 4c47af66-25d1-5cc2-acaa-e28f0085d139
 stored Draft
   body: string
   id: string
@@ -16,6 +16,7 @@ stored Ranked
   rank: string
 
 at 1
+released before this file, sealed f114c124-e5ed-5171-a566-1864cd962536
 stored Draft
   body: string
   id: string

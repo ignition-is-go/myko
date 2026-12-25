@@ -214,17 +214,20 @@ impl Reading<'_> {
     ) -> Result<Arc<StoreRegistry>, String> {
         let mut rows: HashMap<String, Vec<String>> = HashMap::new();
         self.view.rows(|ty, id| {
-            if handler_registry.item_parser(ty).is_some() {
-                rows.entry(ty.to_owned()).or_default().push(id.to_owned());
-            }
+            rows.entry(ty.to_owned()).or_default().push(id.to_owned());
             Ok(())
         })?;
+        // While a row goes to the new name of its type it is under both, and
+        // the new one counts. So those come last.
+        let mut rows: Vec<_> = rows.into_iter().collect();
+        rows.sort_by_key(|(name, _)| handler_registry.item_parser(name).is_some());
         let registry = StoreRegistry::new();
         for (name, ids) in rows {
-            let Some(parse) = handler_registry.item_parser(&name) else {
-                continue;
+            let ty = if handler_registry.item_parser(&name).is_some() {
+                Some(self.ty(&name)?)
+            } else {
+                None
             };
-            let ty = self.ty(&name)?;
             for id in ids {
                 let mut newest = None;
                 self.view.changes(&name, &id, 0, u64::MAX, |place| {
@@ -236,12 +239,21 @@ impl Reading<'_> {
                 let Some(place) = newest.filter(|place| !place.removal) else {
                     continue;
                 };
-                let Some(row) = self.row(&ty, &id, place.number)? else {
+                let found = match &ty {
+                    Some(ty) => self
+                        .row(ty, &id, place.number)?
+                        .map(|row| (&*name, row)),
+                    None => self.earlier_row(&name, &id, place.number)?,
+                };
+                let Some((name, row)) = found else {
+                    continue;
+                };
+                let Some(parse) = handler_registry.item_parser(name) else {
                     continue;
                 };
                 match parse(Value::Object(row)) {
                     Ok(item) => {
-                        registry.get_or_create(&name).insert(item.id(), item);
+                        registry.get_or_create(name).insert(item.id(), item);
                     }
                     Err(error) => {
                         tracing::warn!(r#type = %name, %id, %error, "a replayed row does not decode");

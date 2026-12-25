@@ -272,7 +272,7 @@ fn a_change_of_a_released_major_is_refused() -> Checked {
     assert_ne!(merged, branch);
     let wrong = File::parse(&merged).unwrap_err();
     assert!(wrong.contains("changed at major 2"), "{wrong}");
-    // So is one of an older major, and one in what the first says of 0.
+    // So is one of an older major, and one of what is said of 0.
     for (from, to) in [
         ("  rank: i64", "  rank: i32"),
         ("released before this file, ", ""),
@@ -282,6 +282,12 @@ fn a_change_of_a_released_major_is_refused() -> Checked {
         assert_ne!(edited, out, "{from}");
         assert!(File::parse(&edited).is_err(), "{edited}");
     }
+    let file = written(
+        &code("0.0.0-dev", vec![item::<One>("Note", &[], &[])], &[]),
+        &File::default(),
+    )?;
+    let edited = file.to_string().replace("0 is the first major\n", "");
+    assert!(File::parse(&edited).is_err(), "{edited}");
     Ok(())
 }
 

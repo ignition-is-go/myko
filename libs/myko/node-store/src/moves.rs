@@ -6,6 +6,10 @@
 //! then removed under the old one. An open that is stopped in between finds
 //! both, and the next one goes on.
 //!
+//! A row can still arrive under the old name later, from a build that knows no
+//! other. It is taken in as long as the row is not there. A deletion under the
+//! new name counts for it too.
+//!
 //! When no type of the old package is linked any more, its level still rises
 //! to the first major without the type. A build that knows the type under its
 //! old name then holds the package and says so. It would otherwise show the
@@ -33,6 +37,8 @@ pub struct Moved {
     from: TypeName,
     subject: Subject,
     row: Map<String, Value>,
+    /// The major at which the type took the rows of that name.
+    since: u32,
 }
 
 /// The type that rows of `package` and `name` are of now, and its package.
@@ -107,8 +113,10 @@ pub fn find<J: Journal, S: Signer>(
         if held.contains_key(package) {
             continue;
         }
+        let since = linked.took(source).unwrap_or_default();
         match brought(&shown, linked, source) {
             Ok(row) => found.push(Moved {
+                since,
                 package,
                 now: source.now,
                 from,
@@ -230,7 +238,20 @@ pub fn write<J: Journal, S: Signer>(
         let edit = there
             .set(&moved.row)
             .map_err(|error| StartError::Level(format!("{to}: {error}")))?;
-        if let Some(edit) = edit {
+        // The row was here, and somebody deleted it. An older build does not
+        // know of that, and what it wrote does not bring the row back.
+        let is_deleted = is_new
+            && node
+                .removed_at(root, &to, &moved.subject)?
+                .is_some_and(|major| major >= moved.since);
+        if is_deleted {
+            tracing::warn!(
+                from = %moved.from,
+                to = %to,
+                row = ?moved.subject,
+                "removed a row under the old name of its type; it was deleted under the new one"
+            );
+        } else if let Some(edit) = edit {
             if !is_new {
                 tracing::error!(
                     from = %moved.from,

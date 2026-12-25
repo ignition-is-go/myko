@@ -2,7 +2,7 @@
 
 use myko::prelude::*;
 
-#[myko_item]
+#[myko_item(undoable)]
 pub struct Early {
     pub count: u32,
 }

@@ -46,6 +46,7 @@ use myko::{
     identity::UserId,
     item::item_origin,
     server::{EventRecord, HistoryEntityKey, OperationProvenance},
+    stored,
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
@@ -56,10 +57,13 @@ use myko_node::{Build, Shown, shown_by};
 use serde_json::{Map, Value};
 
 pub use self::index::user_of;
-use self::index::{Index, Source, View, Whose, change_of};
+use self::index::{Index, Source, View, Whose, change_of, name_of};
 pub use self::list::{Live, Made};
 pub use self::provider::Provider;
-use crate::grouped::{Grouped, Stored};
+use crate::{
+    grouped::{Grouped, Stored},
+    moves,
+};
 
 /// The name of the index file in a data folder.
 const INDEX_FILE: &str = "history.redb";
@@ -557,8 +561,20 @@ impl Reading<'_> {
 
     /// The type `name` at the level its rows are at.
     fn ty(&self, name: &str) -> Result<TypeName, String> {
-        let origin = item_origin(name)
-            .ok_or_else(|| format!("this build does not define the type {name}"))?;
+        let origin = item_origin(name).ok_or_else(|| {
+            let now = name
+                .split_once('/')
+                .and_then(|(package, name)| moves::now(package, name));
+            now.map_or_else(
+                || format!("this build does not define the type {name}"),
+                |(package, now)| {
+                    format!(
+                        "{name} is {package}/{now} now, and a change from before that cannot be \
+                         undone"
+                    )
+                },
+            )
+        })?;
         let level = self.view.majors(origin.package)?.pop_last();
         let reads = self.history.packages.get(origin.package).copied();
         match (level, reads) {
@@ -599,20 +615,29 @@ impl Reading<'_> {
             .map_err(|error| format!("field {field} of {to} is not JSON: {error}"))
     }
 
-    /// The row as it was at entry `until`. `None` when it was not there.
-    fn row(
+    /// Each field that a row under `ty` had at entry `until`, with the value
+    /// and the major it is in. `ty` is at the level of its package there.
+    fn values(
         &mut self,
         ty: &TypeName,
         id: &str,
         until: u64,
-    ) -> Result<Option<Map<String, Value>>, String> {
-        let mut row = Map::new();
+    ) -> Result<Vec<(String, u32, Vec<u8>)>, String> {
+        let mut values = Vec::new();
         match self.view.source(&ty.package, &ty.name, id, until)? {
             Source::Fields(fields) => {
                 for (field, number) in fields {
-                    if let Some(value) = self.field_in(ty, &field, number)? {
-                        row.insert(field, value);
+                    let change = self.change(number)?;
+                    let value = match &change.edit {
+                        Edit::Fields(edits) => edits
+                            .edits()
+                            .iter()
+                            .find(|edit| *edit.field == *field)
+                            .and_then(|edit| edit.value.as_ref()),
+                        Edit::Remove(_) => None,
                     }
+                    .ok_or_else(|| format!("entry {number} does not set {field}"))?;
+                    values.push((field, change.ty.major, value.as_bytes().to_vec()));
                 }
             }
             Source::All(numbers) => {
@@ -640,34 +665,60 @@ impl Reading<'_> {
                         }
                         _ => continue,
                     };
-                    if let Some(value) = self.value(major, ty, &field, &value)? {
-                        row.insert(field.into(), value);
-                    }
+                    values.push((field.into(), major, value));
                 }
+            }
+        }
+        Ok(values)
+    }
+
+    /// The row as it was at entry `until`. `None` when it was not there.
+    fn row(
+        &mut self,
+        ty: &TypeName,
+        id: &str,
+        until: u64,
+    ) -> Result<Option<Map<String, Value>>, String> {
+        let mut row = Map::new();
+        for (field, major, value) in self.values(ty, id, until)? {
+            if let Some(value) = self.value(major, ty, &field, &value)? {
+                row.insert(field, value);
             }
         }
         Ok((!row.is_empty()).then_some(row))
     }
 
-    /// The value that entry `number` gives `field`, as `ty` has it.
-    /// `None` when `ty` has no such field any more.
-    fn field_in(
+    /// The row that was under an earlier name of its type at entry `until`, as
+    /// the type has it now, and the name of that. `None` when no type was
+    /// `name`, or the row was not there.
+    fn earlier_row(
         &mut self,
-        ty: &TypeName,
-        field: &str,
-        number: u64,
-    ) -> Result<Option<Value>, String> {
-        let change = self.change(number)?;
-        let value = match &change.edit {
-            Edit::Fields(edits) => edits
-                .edits()
-                .iter()
-                .find(|edit| *edit.field == *field)
-                .and_then(|edit| edit.value.as_ref()),
-            Edit::Remove(_) => None,
+        name: &str,
+        id: &str,
+        until: u64,
+    ) -> Result<Option<(&'static str, Map<String, Value>)>, String> {
+        let Some((package, plain)) = name.split_once('/') else {
+            return Ok(None);
         };
-        let value = value.ok_or_else(|| format!("entry {number} does not set {field}"))?;
-        self.value(change.ty.major, ty, field, value.as_bytes())
+        let taken = stored::sources()
+            .find(|(_, source)| source.package == package && source.name == plain);
+        let Some((linked, source)) = taken
+            .and_then(|(package, source)| Some((stored::linked().get(package)?, source)))
+        else {
+            return Ok(None);
+        };
+        let majors = self.view.majors(package)?;
+        let level = majors.iter().filter(|(_, by)| **by <= until).map(|(major, _)| *major);
+        let ty = TypeName::new(package, plain, level.max().unwrap_or_default());
+        let mut row = Map::new();
+        for (field, major, value) in self.values(&ty, id, until)? {
+            if let Some(value) = linked.bring(&source, major, &field, &value)? {
+                let value = serde_json::from_slice(&value)
+                    .map_err(|error| format!("field {field} of {ty} is not JSON: {error}"))?;
+                row.insert(field, value);
+            }
+        }
+        Ok((!row.is_empty()).then_some((source.now, row)))
     }
 
     /// Entry `number`, a change of the row `ty` `id`, as an event. A removal
@@ -687,6 +738,7 @@ impl Reading<'_> {
     ) -> Result<Event, String> {
         let change = self.change(number)?;
         if change.ty.name != ty.name
+            || change.ty.package != ty.package
             || !matches!(&change.subject, Subject::Entity(held) if **held == *id)
         {
             return Err(index::fault(format!("entry {number} is not of {ty} {id}")));

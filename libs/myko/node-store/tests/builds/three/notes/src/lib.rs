@@ -16,7 +16,7 @@ pub struct Position {
 pub mod plain {
     use super::*;
 
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct Plain {
         pub title: String,
         pub place: Position,
@@ -38,7 +38,7 @@ pub struct Rank {
 pub mod ranked {
     use super::*;
 
-    #[myko_item(reads(1 = rank_as_text, 2 = rank_with_unit))]
+    #[myko_item(undoable, reads(1 = rank_as_text, 2 = rank_with_unit))]
     pub struct Ranked {
         pub rank: Rank,
     }
@@ -64,7 +64,7 @@ fn rank_with_unit(field: &str, value: Value) -> Option<Value> {
 pub mod page {
     use super::*;
 
-    #[myko_item(was("Draft"), reads(1 = as_is, 2 = pinned_or_not))]
+    #[myko_item(undoable, was("Draft"), reads(1 = as_is, 2 = pinned_or_not))]
     pub struct Page {
         pub body: String,
         #[serde(default)]

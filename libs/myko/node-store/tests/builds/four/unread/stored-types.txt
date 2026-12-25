@@ -3,14 +3,15 @@
 # A major that was released is never edited.
 
 major 2
-opened on 1.0.0
 
 at 2
+released in 2.0.0, sealed d4527986-e4d3-5a23-9cbc-56b819e297ff
 stored Loose
   id: string
   size: string
 
 at 1
+released before this file, sealed 44d38872-1b2d-5105-9818-c429b3c6ccc1
 stored Loose
   id: string
   size: i64

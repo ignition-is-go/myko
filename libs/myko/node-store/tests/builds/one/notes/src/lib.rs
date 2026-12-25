@@ -13,7 +13,7 @@ pub struct Place {
 pub mod plain {
     use super::*;
 
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct Plain {
         pub title: String,
         pub place: Place,
@@ -23,7 +23,7 @@ pub mod plain {
 pub mod ranked {
     use super::*;
 
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct Ranked {
         pub rank: i64,
         pub note: String,
@@ -33,7 +33,7 @@ pub mod ranked {
 pub mod dropped {
     use super::*;
 
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct Dropped {
         pub text: String,
     }
@@ -42,7 +42,7 @@ pub mod dropped {
 pub mod draft {
     use super::*;
 
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct Draft {
         pub body: String,
     }
@@ -51,7 +51,7 @@ pub mod draft {
 pub mod tag {
     use super::*;
 
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct Tag {
         pub label: String,
     }

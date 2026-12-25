@@ -9,7 +9,7 @@ myko::stored_types!();
 pub mod tag {
     use super::*;
 
-    #[myko_item(was("fixture-notes/Tag", until = 3, reads(1 = as_is)))]
+    #[myko_item(undoable, was("fixture-notes/Tag", until = 3, reads(1..=2 = as_is)))]
     pub struct Tag {
         pub label: String,
         #[serde(default)]
@@ -20,7 +20,7 @@ pub mod tag {
 pub mod mark {
     use super::*;
 
-    #[myko_item(was("fixture-first/Mark", until = 2, reads(1 = at_as_text)))]
+    #[myko_item(undoable, was("fixture-first/Mark", until = 2, reads(1 = at_as_text)))]
     pub struct Mark {
         pub at: String,
     }

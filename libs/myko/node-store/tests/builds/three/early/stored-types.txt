@@ -6,6 +6,7 @@ major 1
 0 is the first major
 
 at 1
+released before this file, sealed 80e86d89-1e5d-59e5-8704-cd58e423577c
 stored Early
   count: u32
   id: string

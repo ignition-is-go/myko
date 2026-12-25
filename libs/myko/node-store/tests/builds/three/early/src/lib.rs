@@ -4,7 +4,7 @@ use myko::prelude::*;
 
 myko::stored_types!();
 
-#[myko_item]
+#[myko_item(undoable)]
 pub struct Early {
     pub count: u32,
 }

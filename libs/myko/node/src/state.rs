@@ -711,6 +711,16 @@ impl State {
             })
     }
 
+    /// The newest major at which a change removed the subject.
+    pub fn removed_at(&self, root: Root, ty: &TypeName, subject: &Subject) -> Option<u32> {
+        self.subjects
+            .get(&SubjectKey::new(root, ty, subject))?
+            .removals
+            .values()
+            .map(|removal| removal.major)
+            .max()
+    }
+
     /// Every subject the node holds an accepted change of under `root`,
     /// removed ones included, ordered by type. The major in a type is 0.
     pub fn subjects(&self, root: Root) -> impl Iterator<Item = (&TypeName, &Subject)> {

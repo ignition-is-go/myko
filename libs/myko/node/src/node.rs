@@ -1125,6 +1125,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .map(move |(field, shown)| (field, held.clone().unwrap_or(shown))))
     }
 
+    /// The newest major at which an accepted change removed the subject.
+    /// `None` when none did. The major in `ty` plays no part.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed, as for
+    /// [`Node::fields`].
+    pub fn removed_at(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+    ) -> Result<Option<u32>, JournalError> {
+        self.running()?;
+        Ok(self.state.removed_at(root, ty, subject))
+    }
+
     /// Every subject under `root` that this node holds an accepted change
     /// of, ordered by type. A removed subject is there. The major in a type
     /// is 0, since a subject is the same at every major.

@@ -12,7 +12,7 @@ use myko::server::{
 };
 use myko_entry::{CONTROL, Subject};
 
-use super::{CLOSED, Event, History, Reading, index::change_of, row_id, time};
+use super::{CLOSED, Event, History, Reading, index::change_of, name_of, row_id, time};
 
 /// The most entries one poll looks at, so a poll over a long history returns.
 const PAGE: u64 = 1000;
@@ -63,7 +63,7 @@ impl Feed {
             return Ok(None);
         }
         let event = reading
-            .ty(&change.ty.name)
+            .ty(&name_of(&change.ty))
             .and_then(|ty| reading.event(&ty, id, number))
             .map(history_event);
         Ok(Some(HistoryFeedRow {

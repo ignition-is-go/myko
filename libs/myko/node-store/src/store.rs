@@ -294,6 +294,8 @@ pub struct NodeStore {
     history: Arc<Provider>,
     life: Mutex<Life>,
     folder: DataFolder,
+    /// Why packages are held, as the health says it.
+    held_back: Option<String>,
 }
 
 /// One row the journal holds changes of.
@@ -697,7 +699,8 @@ impl NodeStore {
 
         // In the health for as long as the store is open: the log line of a
         // start scrolls away, and the rows stay out of sight.
-        health.set_limited(held_back(&report));
+        let held_back = held_back(&report);
+        health.set_limited(held_back.clone());
 
         let node = report.node;
         let host_id = host_id_of(&node);
@@ -742,6 +745,7 @@ impl NodeStore {
             history: Arc::new(Provider::new(report.history, report.live)),
             life: Mutex::new(Life::Running(worker)),
             folder,
+            held_back,
         })
     }
 
@@ -976,6 +980,15 @@ impl DurableStore for NodeStore {
             }
         }
         log_left(&kept, &unregistered, &undecodable, &collisions);
+        let why = self
+            .held_back
+            .clone()
+            .into_iter()
+            .chain(not_decoded(&undecodable));
+        let why: Vec<_> = why.collect();
+        self.persister
+            .health
+            .set_limited((!why.is_empty()).then(|| why.join(". ")));
         *self.left.lock().unwrap_or_else(PoisonError::into_inner) = Left {
             held: kept,
             unregistered,
@@ -1019,6 +1032,21 @@ struct Undecodable {
     ids: Vec<Arc<str>>,
     /// Why the first of them did not.
     error: String,
+}
+
+/// What the health says of rows that nobody reads and that are in no held
+/// package. Their values stay in the journal as they are.
+fn not_decoded(undecodable: &BTreeMap<String, Undecodable>) -> Option<String> {
+    let rows: Vec<_> = undecodable
+        .iter()
+        .map(|(ty, found)| format!("{} of {ty} ({})", found.count, found.error))
+        .collect();
+    (!rows.is_empty()).then(|| {
+        format!(
+            "rows do not decode as their type, and the server does not have them: {}",
+            rows.join(", ")
+        )
+    })
 }
 
 /// Logs what the server did not get, and what collides.
@@ -2404,6 +2432,16 @@ fn held_back(report: &Report) -> Option<String> {
             "the package defines stored types and has no stored-types.txt, so a build of its next \
              major cannot read these rows; see `myko::stored`"
         );
+    }
+    for (package, linked) in myko::stored::linked() {
+        if linked.is_open() {
+            tracing::warn!(
+                package,
+                major = linked.major(),
+                "no release has the newest major of this crate's stored types; when a type still \
+                 changes, a later build reads the rows that this one writes wrong"
+            );
+        }
     }
     if report.held.is_empty() {
         return None;

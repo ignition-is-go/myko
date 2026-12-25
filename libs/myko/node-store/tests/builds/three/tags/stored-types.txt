@@ -5,6 +5,7 @@
 major 1
 
 at 1
+released before this file, sealed 0211b622-9bad-585f-af82-916f45b4cd4c
 stored Mark
   was fixture-first/Mark until 2
   at: string
@@ -13,4 +14,4 @@ stored Tag
   was fixture-notes/Tag until 3
   id: string
   label: string
-  weight: u32 or default
+  weight: u32 or 0

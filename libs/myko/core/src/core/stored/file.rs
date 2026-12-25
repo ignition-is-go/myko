@@ -423,6 +423,9 @@ impl File {
     /// The seal of each major: a hash of its text and of all before it.
     fn seals(&self) -> impl Iterator<Item = (u32, String)> + '_ {
         let mut text = String::new();
+        if self.takes_zero {
+            text.push_str("0 is the first major\n");
+        }
         self.sections.iter().map(move |(major, section)| {
             text.push_str(&format!("at {major}\n{section}"));
             (*major, Uuid::new_v5(&SEALS, text.as_bytes()).to_string())

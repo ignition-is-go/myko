@@ -15,7 +15,7 @@ pub struct Place {
 pub mod plain {
     use super::*;
 
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct Plain {
         pub title: String,
         pub place: Place,
@@ -25,7 +25,7 @@ pub mod plain {
 pub mod ranked {
     use super::*;
 
-    #[myko_item(reads(1 = rank_as_text))]
+    #[myko_item(undoable, reads(1 = rank_as_text))]
     pub struct Ranked {
         pub rank: String,
         pub note: String,
@@ -42,7 +42,7 @@ fn rank_as_text(field: &str, value: Value) -> Option<Value> {
 pub mod dropped {
     use super::*;
 
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct Dropped {
         pub text: String,
     }
@@ -51,7 +51,7 @@ pub mod dropped {
 pub mod draft {
     use super::*;
 
-    #[myko_item(reads(1 = as_is))]
+    #[myko_item(undoable, reads(1 = as_is))]
     pub struct Draft {
         pub body: String,
         pub pinned: Option<bool>,
@@ -61,7 +61,7 @@ pub mod draft {
 pub mod tag {
     use super::*;
 
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct Tag {
         pub label: String,
     }
