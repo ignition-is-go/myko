@@ -861,7 +861,9 @@ fn a_head_that_is_held_in_another_place_says_nothing() -> Outcome {
             if let Reply::Named { by, .. } = reply
                 && is_moved
             {
-                by.iter_mut().for_each(|head| head.entry = held);
+                for head in by {
+                    head.entry = held;
+                }
             }
         };
         while w

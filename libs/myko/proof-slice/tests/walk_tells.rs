@@ -186,7 +186,7 @@ fn what_is_held_of_another_root_changes_no_ask() -> Outcome {
         };
         let pages = match lie {
             0 => vec![page(vec![first], Vec::new(), true)],
-            1 => vec![page(vec![later.clone()], Vec::new(), true)],
+            1 => vec![page(vec![later], Vec::new(), true)],
             2 => vec![page(vec![later], Vec::new(), false)],
             3 => vec![page(Vec::new(), vec![moved], false)],
             4 => vec![page(Vec::new(), vec![last], false)],
@@ -270,14 +270,14 @@ fn a_chain_that_was_left_out_is_named_to_nobody() -> Outcome {
     for room in [1, 300, 700] {
         let mut walk = w.mesh.node(b)?.walk(w.project, source)?;
         let mesh = &mut w.mesh;
-        let mut check = |ask: &mut Ask| {
+        let check = |ask: &mut Ask| {
             let named = names(ask).0;
             assert!(
                 left_out.iter().all(|chain| !named.contains(chain)),
                 "{ask:?}"
             );
         };
-        while mesh.step(&mut walk, a, b, room, &mut check)?.is_some() {}
+        while mesh.step(&mut walk, a, b, room, check)?.is_some() {}
         assert_eq!(walk.end(), Some(End::Through));
     }
     Ok(())

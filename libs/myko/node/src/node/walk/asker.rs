@@ -668,18 +668,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
             let mut upto = self.told_chains(root).into_iter().rev();
             upto.find(|chain| *chain <= after && self.engine.last(chain).is_some())
         });
-        match held {
+        let Some(held) = held else {
             // No chain was passed, so this walk says for itself which parts its
             // source knows.
-            None => Bookmark::START.place,
-            // NOTE(ts): two sources that each gave some of the chains from the
-            // founding on gave all of them between them.
-            Some(held) => Stop::Entries {
-                after: Some(held),
-                walked: walked.clone(),
-                known: BTreeMap::new(),
-                shared: BTreeMap::new(),
-            },
+            return Bookmark::START.place;
+        };
+        // NOTE(ts): two sources that each gave some of the chains from the
+        // founding on gave all of them between them.
+        Stop::Entries {
+            after: Some(held),
+            walked: walked.clone(),
+            known: BTreeMap::new(),
+            shared: BTreeMap::new(),
         }
     }
 
