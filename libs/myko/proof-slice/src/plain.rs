@@ -169,7 +169,7 @@ impl Set {
                 Some((one.id, one))
             })
             .collect();
-        let mut set = Set {
+        let mut set = Self {
             now,
             all,
             linked: BTreeSet::new(),

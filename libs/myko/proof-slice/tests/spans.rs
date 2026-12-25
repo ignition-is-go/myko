@@ -371,6 +371,39 @@ fn every_order<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
         .collect()
 }
 
+/// A new node stands the first of `entries` as `verdict` for good, whatever
+/// order they come in. Of more than five, each seventh order is tried.
+fn stands_in_each_order(
+    w: &mut World,
+    case: &str,
+    grant: &Entry,
+    entries: &[Entry],
+    verdict: &Verdict,
+) -> Outcome {
+    let write = entries.first().ok_or("the write")?.header().id();
+    for (turn, order) in every_order(entries).iter().enumerate() {
+        if entries.len() > 5 && turn % 7 != 0 {
+            continue;
+        }
+        let reader = w.mesh.start(&format!("reader of {case}, {turn}"))?;
+        w.join(reader)?;
+        w.mesh.deliver(reader, grant)?;
+        // Twice, since the start of a chain may come after the rest.
+        for entry in order.iter().chain(order) {
+            w.mesh.deliver(reader, entry)?;
+        }
+        let standing = w
+            .mesh
+            .node(reader)?
+            .standing_of(&write)
+            .ok_or("the write is kept")?;
+        assert_eq!(&standing.verdict, verdict, "{case}, order {turn}");
+        assert_eq!(standing.lacks, None);
+        assert!(!standing.provisional);
+    }
+    Ok(())
+}
+
 /// A signer with no vote dates a write and then forks its chain, below the
 /// receipt that dated it. As soon as one voter named that receipt, the fork
 /// takes nothing back, in any order. The word of a voter on its own fork still
@@ -472,26 +505,7 @@ fn a_signer_with_no_vote_expires_nothing_by_a_fork_once_a_voter_named_its_receip
     for (case, (dating, words, verdict)) in cases.iter().enumerate() {
         let mut entries = vec![write.clone()];
         entries.extend(dating.iter().chain(words).cloned());
-        for (turn, order) in every_order(&entries).iter().enumerate() {
-            if entries.len() > 5 && turn % 7 != 0 {
-                continue;
-            }
-            let reader = w.mesh.start(&format!("reader-{case}-{turn}"))?;
-            w.join(reader)?;
-            w.mesh.deliver(reader, &grant)?;
-            // Twice, since the start of a chain may come after the rest.
-            for entry in order.iter().chain(order) {
-                w.mesh.deliver(reader, entry)?;
-            }
-            let standing = w
-                .mesh
-                .node(reader)?
-                .standing_of(&write.header().id())
-                .ok_or("the write is kept")?;
-            assert_eq!(&standing.verdict, *verdict, "case {case}, order {turn}");
-            assert_eq!(standing.lacks, None);
-            assert!(!standing.provisional);
-        }
+        stands_in_each_order(&mut w, &format!("case {case}"), &grant, &entries, verdict)?;
     }
     Ok(())
 }

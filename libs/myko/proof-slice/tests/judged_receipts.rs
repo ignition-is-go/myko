@@ -449,13 +449,13 @@ impl Story {
                 WallTime(20),
             )
             .ok_or("each chain once")?;
-            let removals: Vec<EntryId> = self
+            let known = self
                 .made
                 .iter()
                 .filter(|made| made.removes().is_some())
                 .map(|made| made.entry.header().id())
+                .filter(|_| dice.chance(50))
                 .collect();
-            let known = removals.into_iter().filter(|_| dice.chance(50)).collect();
             let receipt = Content::Receipt(receipt.naming(known));
             self.sign(dice, by, &receipt, &format!("cover of {head:?}"))?;
         }
