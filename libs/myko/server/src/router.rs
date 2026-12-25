@@ -729,7 +729,7 @@ pub async fn shutdown_cleanly(mut stream: TcpStream) {
     finish(&mut stream).await;
 }
 
-async fn finish(stream: &mut TcpStream) {
+pub(crate) async fn finish(stream: &mut TcpStream) {
     use tokio::io::AsyncReadExt;
 
     let _ = stream.shutdown().await;

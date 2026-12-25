@@ -22,7 +22,7 @@ use super::{
     types::{LEGACY_PROTOCOL_VERSION, McpError, McpRequest, McpResponse, PROTOCOL_VERSION},
 };
 use crate::router::{
-    AdmittedRequest, HttpRequestHead, refuse, shutdown_cleanly, write_full, write_status,
+    AdmittedRequest, HttpRequestHead, finish, refuse, shutdown_cleanly, write_full, write_status,
 };
 
 /// Cap on incoming MCP JSON-RPC body size.
@@ -188,6 +188,28 @@ async fn refuse_media_type(
     Ok(())
 }
 
+/// The body of a `POST`. Answers the request when there is none to go on with.
+async fn post_body(stream: &mut TcpStream, head: &AdmittedRequest) -> Option<Vec<u8>> {
+    let content_length: usize = head
+        .header("Content-Length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let (code, reason) = if content_length > MAX_BODY_BYTES {
+        (413, "Payload Too Large")
+    } else {
+        match read_body(stream, head, content_length).await {
+            Ok(body) => return Some(body),
+            Err(error) => {
+                tracing::debug!("MCP POST body read error: {error}");
+                (400, "Bad Request")
+            }
+        }
+    };
+    let _ = write_status(stream, code, reason).await;
+    finish(stream).await;
+    None
+}
+
 async fn run_post(
     mut stream: TcpStream,
     ctx: Arc<MykoServerContext>,
@@ -205,25 +227,8 @@ async fn run_post(
     if !is_json(&head) {
         return refuse_media_type(stream).await;
     }
-    let content_length: usize = head
-        .header("Content-Length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-
-    if content_length > MAX_BODY_BYTES {
-        let _ = write_status(&mut stream, 413, "Payload Too Large").await;
-        shutdown_cleanly(stream).await;
+    let Some(body) = post_body(&mut stream, &head).await else {
         return Ok(());
-    }
-
-    let body = match read_body(&mut stream, &head, content_length).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::debug!("MCP POST body read error: {}", e);
-            let _ = write_status(&mut stream, 400, "Bad Request").await;
-            shutdown_cleanly(stream).await;
-            return Ok(());
-        }
     };
 
     let request = serde_json::from_slice::<McpRequest>(&body);
