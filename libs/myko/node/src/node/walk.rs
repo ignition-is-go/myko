@@ -138,7 +138,8 @@ pub enum End {
     Through,
     /// The source answers nothing of the root. It may do so later.
     Refused,
-    /// The node went past a chain that it did not take the entries of, or it
+    /// The node went past a chain that it did not take the entries of, or the
+    /// source did not give again what the node could not take at first, or it
     /// was told to copy nothing more of the root. No fault of the source
     /// shows. A later walk begins again.
     BrokenOff,
@@ -159,9 +160,26 @@ enum Pass {
     First,
     /// It began where another one was cut. A pass over all of it follows.
     Rest,
-    /// All of it, once more. It is the last one, also when a walk in it is
-    /// cut and the next one goes on.
+    /// All of it, once more. It is the last one.
     Again,
+    /// The same, begun by an earlier walk that was cut in it.
+    Resumed,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Owed {
+    /// Whether each was given whole.
+    named: BTreeMap<EntryId, bool>,
+    /// Whether there were more than there was room to name.
+    is_more: bool,
+}
+
+/// The entries of one chain that come before the ends of its branches.
+#[derive(Debug, Clone, Default)]
+struct Passed {
+    all: BTreeSet<EntryId>,
+    /// How far back that goes from each end.
+    upto: BTreeMap<EntryId, EntryId>,
 }
 
 /// One walk from one source, on the asker's side. A new one goes on where a
@@ -173,8 +191,6 @@ pub struct Walk {
     limits: Limits,
     stage: Stage,
     pass: Pass,
-    /// Whether an earlier walk began the pass.
-    resumed: bool,
     /// The source gave what it has of the chains up to this one.
     after: Option<ChainId>,
     /// The last chain of the current ask. `None` is up to the last there is.
@@ -196,6 +212,8 @@ pub struct Walk {
     /// The entries this source gave of a chain where it lacks some that this
     /// node listed. It knows these, so they are listed too.
     shared: BTreeMap<ChainId, BTreeSet<EntryId>>,
+    /// What comes before those, as far as it was looked at.
+    passed: BTreeMap<ChainId, Passed>,
     /// Chains whose signer nothing names, that the source gave all the same
     /// and this node holds an entry of.
     strange: BTreeSet<ChainId>,
@@ -211,7 +229,14 @@ pub struct Walk {
     /// The bytes that this node still keeps of the source without believing
     /// them.
     room: usize,
-    /// The bytes that are left for what the source says of headers.
+    /// Entries that the source gave and this node could not take, for want of
+    /// the one before them or of room. It has to give them again before the
+    /// walk is through.
+    owed: Owed,
+    /// Whether the room was counted anew for the current reply.
+    recounted: bool,
+    /// The bytes that are left for what the source says of headers, and for
+    /// what it still owes.
     says: usize,
     /// What is left to ask about.
     queue: VecDeque<Item>,
@@ -273,7 +298,7 @@ impl Walk {
     /// more walk says it of now.
     #[must_use]
     pub const fn is_resumed(&self) -> bool {
-        self.resumed
+        matches!(self.pass, Pass::Resumed)
     }
 }
 
