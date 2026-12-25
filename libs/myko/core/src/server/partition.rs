@@ -2617,7 +2617,7 @@ mod tests {
         let ((queued_by, ticket), _unstored) = Operation::run(|| {
             let job = move || {
                 let operation = Operation::current().map(|operation| operation.id());
-                drop(ran.send(operation));
+                assert!(ran.send(operation).is_ok());
             };
             let queued_by = Operation::current().map(|operation| operation.id());
             (queued_by, partition.sequence(job))

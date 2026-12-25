@@ -98,8 +98,7 @@ fn only_an_entry_signed_here_goes_without_a_check() {
     }
     // It wrote after it received, so from here it does not check its own.
     write(&mut other, root, "e");
-    let last = write(&mut other, root, "f");
-    let mut damaged = last.clone();
+    let mut damaged = write(&mut other, root, "f");
     *damaged.last_mut().unwrap() ^= 1;
     assert!(matches!(
         other.receive(&damaged).unwrap(),

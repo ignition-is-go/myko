@@ -123,6 +123,10 @@ impl CommandHandler for UndoLastTransaction {
 /// conflict is returned, never skipped.
 /// # Errors
 /// Returns authentication, history, policy or reversal errors without forcing conflicts.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "a command hands over its context"
+)]
 pub fn undo_latest_matching(
     ctx: CommandContext,
     mut matches: impl FnMut(

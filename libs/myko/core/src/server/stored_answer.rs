@@ -93,12 +93,22 @@ pub trait StoresOperations: Send + Sync {
 #[derive(Clone)]
 pub struct Operation(Arc<Shared>);
 
+type Stores = Mutex<Vec<Arc<dyn StoresOperations>>>;
+
 struct Shared {
     id: OperationId,
-    stores: Mutex<Vec<Arc<dyn StoresOperations>>>,
+    stores: Stores,
     /// The stores of the rows it can have read.
-    rests_on: Mutex<Vec<Arc<dyn StoresOperations>>>,
+    rests_on: Stores,
     then: Mutex<Option<WhenStored>>,
+}
+
+/// Adds `store` when it is not there yet.
+fn add(stores: &Stores, store: &Arc<dyn StoresOperations>) {
+    let mut stores = stores.lock().unwrap_or_else(PoisonError::into_inner);
+    if !holds(&stores, store) {
+        stores.push(Arc::clone(store));
+    }
 }
 
 impl Drop for Shared {
@@ -223,20 +233,13 @@ impl Operation {
     /// Adds `store` to those the operation waits for. A store calls this for
     /// each write it takes from the thread of an operation.
     pub fn join(&self, store: &Arc<dyn StoresOperations>) {
-        let mut stores = self.0.stores.lock().unwrap_or_else(PoisonError::into_inner);
-        if !holds(&stores, store) {
-            stores.push(Arc::clone(store));
-        }
+        add(&self.0.stores, store);
     }
 
     /// Adds `store` to those whose rows the operation can read. A server calls
     /// this for each of its stores.
     pub fn rest_on(&self, store: &Arc<dyn StoresOperations>) {
-        let stores = self.0.rests_on.lock();
-        let mut stores = stores.unwrap_or_else(PoisonError::into_inner);
-        if !holds(&stores, store) {
-            stores.push(Arc::clone(store));
-        }
+        add(&self.0.rests_on, store);
     }
 
     /// Runs `work` as one operation, and returns what it wrote and nobody has
@@ -276,10 +279,7 @@ impl Operation {
 pub struct Unstored(Option<Operation>);
 
 impl Unstored {
-    fn stores(
-        &self,
-        which: fn(&Shared) -> &Mutex<Vec<Arc<dyn StoresOperations>>>,
-    ) -> Vec<Arc<dyn StoresOperations>> {
+    fn stores(&self, which: fn(&Shared) -> &Stores) -> Vec<Arc<dyn StoresOperations>> {
         self.0.as_ref().map_or_else(Vec::new, |operation| {
             let stores = which(&operation.0).lock();
             stores.unwrap_or_else(PoisonError::into_inner).clone()

@@ -117,6 +117,7 @@ pub mod put {
     pub struct CountNotes {}
 
     #[myko::myko_subtype]
+    #[derive(Eq)]
     pub struct HowMany {
         pub rows: usize,
     }

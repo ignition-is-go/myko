@@ -87,7 +87,7 @@ fn values_that_nobody_waits_for_take_no_more_memory_the_longer_the_disk_hangs() 
     let edit = |tx: &str, id: &str, value: i64| {
         let ann = command(&context, "ann", tx);
         let id = id.into();
-        let (written, unstored) = Operation::run(|| ann.emit_set(&EditedRow { id, value }));
+        let (written, unstored) = Operation::run(|| ann.emit_set(&EditedRow { value, id }));
         written.unwrap();
         unstored
     };
@@ -167,7 +167,7 @@ fn values_that_nobody_waits_for_take_no_more_memory_the_longer_the_disk_hangs() 
         .collect();
     assert_eq!(values, (1..=edits).collect::<Vec<_>>());
     let undone = UndoTransaction {
-        transaction_id: format!("t{edits}").into(),
+        transaction_id: format!("t{edits}"),
     }
     .execute(command(&context, "ann", "u1"));
     undone.unwrap();

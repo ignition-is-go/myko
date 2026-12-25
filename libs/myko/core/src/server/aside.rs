@@ -18,16 +18,23 @@ pub fn set_step_aside(how: StepAside) {
 }
 
 /// Runs `work`, which can wait for a disk. It must hold no lock.
-pub(crate) fn aside<T>(work: impl FnOnce() -> T) -> T {
+pub fn aside<T>(work: impl FnOnce() -> T) -> T {
     let Some(step_aside) = STEP_ASIDE.get() else {
         return work();
     };
     let mut work = Some(work);
     let mut done = None;
-    step_aside(&mut || done = work.take().map(|work| work()));
-    match (done, work) {
-        (Some(done), _) => done,
-        (None, Some(work)) => work(),
-        (None, None) => unreachable!("the work ran and returned nothing"),
+    step_aside(&mut || {
+        if let Some(work) = work.take() {
+            done = Some(work());
+        }
+    });
+    if let Some(work) = work {
+        return work();
     }
+    #[allow(
+        clippy::unreachable,
+        reason = "the work was taken, so it returned something or its panic is on its way"
+    )]
+    done.unwrap_or_else(|| unreachable!("the work ran and returned nothing"))
 }

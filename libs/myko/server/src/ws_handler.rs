@@ -661,7 +661,7 @@ impl WsHandler {
         mut message: MykoMessage,
     ) -> bool {
         if !state.access.allows(&message) {
-            Self::reject_incoming(state, &message, "gateway is read-only".into());
+            Self::reject_incoming(state, &message, "gateway is read-only");
             return true;
         }
         // Every event is sanitized and normalized exactly once, before it is
@@ -689,7 +689,7 @@ impl WsHandler {
                 if matches!(message, MykoMessage::Command(_)) {
                     Self::reject_command(state, message, error);
                 } else {
-                    Self::reject_incoming(state, &message, error.to_string());
+                    Self::reject_incoming(state, &message, &error.to_string());
                 }
                 return true;
             }
@@ -717,7 +717,7 @@ impl WsHandler {
             _ => Ok(()),
         };
         if let Err(error) = mutability {
-            Self::reject_incoming(state, &message, error.to_string());
+            Self::reject_incoming(state, &message, &error.to_string());
             return true;
         }
         if let Some(auth) = state
@@ -735,7 +735,7 @@ impl WsHandler {
                 Self::reject_incoming(
                     state,
                     &message,
-                    "subscription transaction is no longer active; use a fresh transaction".into(),
+                    "subscription transaction is no longer active; use a fresh transaction",
                 );
                 return true;
             }
@@ -841,8 +841,8 @@ impl WsHandler {
         });
     }
 
-    fn reject_incoming(state: &ReadLoopState, message: &MykoMessage, reason: String) {
-        match Self::rejection(message, reason.clone()) {
+    fn reject_incoming(state: &ReadLoopState, message: &MykoMessage, reason: &str) {
+        match Self::rejection(message, reason.to_owned()) {
             Some(response) => {
                 if let Err(error) = state.priority_tx.try_send(response) {
                     state.drop_logger.on_drop("AuthorizationError", &error);

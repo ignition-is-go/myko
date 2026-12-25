@@ -327,10 +327,10 @@ impl Permissions {
                             std::panic::AssertUnwindSafe(|| policy.register_identity(&identity));
                         std::panic::catch_unwind(record).unwrap_or(Err(PermissionError::Detached))
                     };
-                    let (recorded, unstored) = match policy.context() {
-                        Some(server) => server.operate(record),
-                        None => myko::server::Operation::run(record),
-                    };
+                    let (recorded, unstored) = policy.context().map_or_else(
+                        || myko::server::Operation::run(record),
+                        |server| server.operate(record),
+                    );
                     unstored.when_stored(move |stored| {
                         let stored = stored.map_err(crate::storage::storage_error);
                         drop(told.send(recorded.and(stored)));

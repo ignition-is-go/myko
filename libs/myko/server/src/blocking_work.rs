@@ -288,16 +288,10 @@ mod tests {
     async fn a_job_that_steps_aside_gives_its_place_to_the_next() {
         let lane = Arc::new(BlockingLane::new("test", 1));
         let (go_on, waits) = std::sync::mpsc::channel::<()>();
-        let waits = std::sync::Mutex::new(waits);
         let first = {
             let lane = lane.clone();
             tokio::spawn(async move {
-                let wait = move || {
-                    step_aside(&mut || {
-                        let waits = waits.lock().map(|waits| waits.recv());
-                        assert!(waits.is_ok_and(|waited| waited.is_ok()));
-                    });
-                };
+                let wait = move || step_aside(&mut || assert!(waits.recv().is_ok()));
                 lane.run("waits", wait).await
             })
         };
@@ -462,10 +456,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_task_that_steps_aside_keeps_no_other_from_running() {
         let waits = tokio::spawn(async {
-            let (told, hears) = std::sync::mpsc::channel();
+            let (told, answer) = std::sync::mpsc::channel();
             tokio::spawn(async move { told.send(()) });
             let mut heard = false;
-            step_aside(&mut || heard = hears.recv_timeout(Duration::from_secs(5)).is_ok());
+            step_aside(&mut || heard = answer.recv_timeout(Duration::from_secs(5)).is_ok());
             heard
         });
         assert!(matches!(waits.await, Ok(true)));

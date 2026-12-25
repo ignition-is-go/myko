@@ -31,7 +31,7 @@ const QUIET: Duration = Duration::from_millis(300);
 
 fn set(context: &CommandContext, id: &str, value: i64) {
     let id = id.into();
-    context.emit_set(&EditedRow { id, value }).unwrap();
+    context.emit_set(&EditedRow { value, id }).unwrap();
 }
 
 struct Life {
@@ -264,7 +264,8 @@ fn a_command_that_undoes_something_itself_ends() {
                 .map(drop)
                 .map_err(|error| error.message)
         });
-        undone.and(unstored.wait().map_err(|error| error.to_string()))
+        let stored = unstored.wait().map_err(|error| error.to_string());
+        undone.and(stored)
     });
     done.recv_timeout(LIMIT).expect("it ended").unwrap();
     assert_eq!((life.value("r1"), life.value("r2")), (None, Some(1)));

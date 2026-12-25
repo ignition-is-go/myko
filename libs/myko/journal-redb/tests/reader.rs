@@ -1,7 +1,13 @@
 //! A second handle that only reads: a commit that the disk holds up does not
 //! hold it up, it never sees a commit that is not durable, and it refuses
 //! once a commit failed.
-#![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::arithmetic_side_effects,
+    clippy::significant_drop_tightening
+)]
 
 mod common;
 

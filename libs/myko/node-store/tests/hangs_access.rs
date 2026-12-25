@@ -156,24 +156,23 @@ fn users_who_sign_in_while_the_disk_hangs_wait_and_stop_nobody_else() {
     let release = Release(Arc::clone(&control));
     control.set(|disk| disk.hold = true);
     let (told, answers) = flume::unbounded();
-    let sign_in = |name: &str| {
+    let enter = |name: &str| {
         let (signs_in, told, name) = (Arc::clone(&signs_in), told.clone(), name.to_owned());
         runtime.spawn(async move {
             let credentials = Credentials {
                 bearer: Some(name.clone()),
-                ..Credentials::default()
             };
             let answer = signs_in.authenticate(credentials).await;
             told.send((name, answer.is_ok())).unwrap();
         });
     };
     for name in ["n1", "n2", "n3", "n4"] {
-        sign_in(name);
+        enter(name);
     }
     assert!(answers.recv_timeout(Duration::from_secs(2)).is_err());
     // Whoever is known already, and whose record is on the disk, needs no
     // record. What they may do can rest on one that is not, so they wait too.
-    sign_in("admin");
+    enter("admin");
     assert!(answers.recv_timeout(QUIET).is_err());
     // The permissions answer everybody else.
     let reads = common::held::spawn(move || permissions.snapshot().map(|found| found.is_some()));
