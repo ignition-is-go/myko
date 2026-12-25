@@ -1289,6 +1289,26 @@ fn a_type_names_one_that_the_other_crate_had() -> Checked {
     assert_eq!(asked(RIGHT, &others), "");
     assert!(asked(WRONG_NAME, &others).contains("before records no type Nte"));
     assert!(asked(WRONG_MAJOR, &others).contains("no Note from major 2 on"));
+    // The version of the crate that is linked has it still.
+    let there = releases(vec![(vec![item::<One>("Note", &[], &[])], &[])])?;
+    let still = BTreeMap::from([("before", there.clone())]);
+    assert_eq!(asked(RIGHT, &still), "");
+    const TOO_LOW: &[Was] = &[from("Note", 1)];
+    assert!(asked(TOO_LOW, &still).contains("still has Note at major 1"));
+    // It was gone once, and came back before it moved.
+    const LATER: &[Was] = &[from("Note", 4)];
+    const AGAIN: &[Was] = &[was("Note")];
+    let back = releases(vec![
+        (vec![item::<One>("Note", &[], &[])], &[]),
+        (label(), GONE_NOTE),
+        (
+            vec![label().remove(0), item::<One>("Note", &[], AGAIN)],
+            &[],
+        ),
+        (label(), GONE_NOTE),
+    ])?;
+    let back = BTreeMap::from([("before", back)]);
+    assert_eq!(asked(LATER, &back), "");
     let wrong = asked(RIGHT, &BTreeMap::new());
     assert!(wrong.contains("does not link before"), "{wrong}");
     // The file has it, so it was asked before.

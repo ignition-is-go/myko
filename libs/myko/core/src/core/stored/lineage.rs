@@ -661,11 +661,19 @@ pub(super) fn unlike(moved: &MovedFrom, name: &str, there: &File) -> Option<Stri
     let ended = there
         .sections
         .iter()
-        .find(|(_, section)| section.ended().any(|ended| ended == name))
+        .rfind(|(_, section)| section.ended().any(|ended| ended == name))
         .map(|(at, _)| at.major);
     if let Some(ended) = ended.filter(|ended| *ended != moved.until) {
         return Some(format!(
             "{} has no {name} from major {ended} on, and `until` says {}",
+            moved.package, moved.until
+        ));
+    }
+    let newest = there.major().filter(|_| ended.is_none());
+    if let Some(newest) = newest.filter(|newest| *newest >= moved.until) {
+        return Some(format!(
+            "{} still has {name} at major {newest}, and `until` says {}. It is the first major \
+             without the type",
             moved.package, moved.until
         ));
     }
