@@ -680,6 +680,10 @@ fn a_false_word_on_the_end_of_a_transaction_says_nothing() -> Outcome {
         ))
     };
     town.copy(theirs.node, mine.node)?;
+    let hidden = town.write(theirs, "x", vec![set(note(), "x", &[("title", "1")])?])?;
+    for entry in &hidden {
+        town.w.mesh.deliver_header(mine.node, entry)?;
+    }
     // Another session names its own key's transaction by that id.
     let own = town.forge(theirs, &finished(theirs.session)?)?;
     assert_eq!(town.w.mesh.deliver(mine.node, &own)?, Verdict::Accepted);
@@ -709,11 +713,16 @@ fn a_false_word_on_the_end_of_a_transaction_says_nothing() -> Outcome {
     let refused = town.undo(mine, &mine.did("edit"), "u")?;
     assert_eq!(refused, refusal(Refusal::Unfinished));
 
-    // The session ends it, and names an entry that nobody has and one of
-    // somebody else's. Nobody waits for them.
+    // The session ends it, and names an entry that nobody has and two of
+    // somebody else's, one of them here as a header alone. Nobody waits for
+    // them.
     let nobodys = EntryId::parse(&format!("entry-blake3:{}", "0".repeat(64)))?;
     let other = own.header().id();
-    town.finish(mine, "edit", &[&*named, &[nobodys, other]].concat())?;
+    town.finish(
+        mine,
+        "edit",
+        &[&*named, &[nobodys, other], &*ids(&hidden)].concat(),
+    )?;
     assert_eq!(town.open(mine.node, town.guest)?, ["edit"]);
     // More of it comes later, so it is not at its end, until it is again.
     let more = town.write(mine, "edit", vec![set(note(), "m", &[("title", "1")])?])?;
@@ -865,6 +874,21 @@ fn an_undo_needs_the_right_to_every_row_and_writes_all_or_nothing() -> Outcome {
     )?;
     town.copy(small.node, wide.node)?;
     town.finish(small, "claim", &ids(&parts))?;
+    // One that names nothing of its own row takes nothing back at all.
+    let elsewhere = Undoes::entries(ids(&parts));
+    let draft = set(note(), "another", &[("title", "0")])?;
+    town.w.mesh.node_mut(small.node)?.write_seen_in_session(
+        project,
+        small.session,
+        vec![(draft, origin("elsewhere", elsewhere))],
+    )?;
+    let list = town.list(small.node, town.guest)?;
+    let claims: Vec<_> = list
+        .iter()
+        .filter(|done| done.did.by == small.did("claim").by)
+        .map(|done| (&*done.did.transaction, done.is_undo))
+        .collect();
+    assert_eq!(claims, [("elsewhere", false), ("claim", true)]);
     assert_eq!(town.open(wide.node, town.guest)?, ["edit"]);
     let done = town.undo(wide, &wide.did("edit"), "rest")??;
     assert_eq!(done.changes.len(), 1);
@@ -880,6 +904,25 @@ fn an_undo_needs_the_right_to_every_row_and_writes_all_or_nothing() -> Outcome {
     town.w.mesh.deliver(wide.node, &withdrawn)?;
     let refused = town.undo(wide, &wide.did("more"), "u")?;
     assert!(refused.is_err(), "{refused:?}");
+    Ok(())
+}
+
+/// The same value again is a change all the same: whoever wrote it relies on
+/// the row, and its writer can take it back.
+#[test]
+fn a_change_that_shows_nothing_new_is_undone_and_is_in_the_way() -> Outcome {
+    let mut town = Town::new()?;
+    let mine = town.sign_in("mine", 0, 0)?;
+    let theirs = town.sign_in("theirs", 0, 2)?;
+    town.title(mine, "base", "1")?;
+    town.title(mine, "same", "1")?;
+    town.undo(mine, &mine.did("same"), "u")??;
+    assert_eq!(town.shown(mine.node, "n", "title")?.as_deref(), Some("1"));
+    town.copy(mine.node, theirs.node)?;
+    let since = town.title(theirs, "since", "1")?;
+    town.copy(theirs.node, mine.node)?;
+    let refused = town.undo(mine, &mine.did("base"), "v")?;
+    assert_eq!(in_the_way(&refused), ids(&since).first().copied());
     Ok(())
 }
 

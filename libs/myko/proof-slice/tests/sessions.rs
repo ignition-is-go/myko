@@ -756,12 +756,21 @@ fn a_header_from_anybody_who_may_end_a_session_keeps_open_what_no_voter_confirme
 
 /// Each of these is one entry of somebody who may not cut what a voter
 /// confirmed. None of them keeps such work open: the server where the session
-/// began names an entry that nobody has, or one of a chain that has a gap, and
+/// began names an entry that nobody has, or one of another chain, or it has a
+/// gap in its own chain, and
 /// a stranger ends the session at a node that does not know the person.
 #[test]
 fn no_word_that_waits_for_good_opens_what_a_voter_confirmed() -> Outcome {
     type Says = fn(&Desk, EntryId, &Entry) -> Outcome<Entry>;
-    let words: [Says; 3] = [
+    let words: [Says; 4] = [
+        |desk, session, write| {
+            let mut nobodys = head_of(write)?;
+            nobodys.number = nobodys.number.next().ok_or("a number")?;
+            nobodys.entry = EntryId::parse(&format!("entry-blake3:{}", "0".repeat(64)))?;
+            let removal = Removal::new(Removed::Statement(session), vec![nobodys]);
+            let removal = Statement::Removal(removal.ok_or("one head")?);
+            desk.forged(desk.edge, desk.home(), removal)
+        },
         |desk, session, write| {
             let mut nowhere = head_of(write)?;
             nowhere.number = nowhere.number.next().ok_or("a number")?;
@@ -4101,6 +4110,22 @@ fn a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header() -> Outcome {
     assert_eq!(standing.verdict, Verdict::Accepted);
     assert_eq!(standing.lacks, Some(names.header().id()));
     desk.w.mesh.deliver(c, &names)?;
+    assert_eq!(removed_statement(&desk, c, &one)?, session);
+
+    // The end and the receipt that names it are both here as headers.
+    let c = desk.w.mesh.clone_machine(desk.edge)?;
+    for entry in [&zero, &one] {
+        desk.w.mesh.deliver(c, entry)?;
+    }
+    desk.w.mesh.deliver_header(c, &out)?;
+    desk.w.mesh.deliver_header(c, &names)?;
+    desk.w.mesh.deliver(c, &covers)?;
+    let standing = desk.w.mesh.node(c)?.standing_of(&one.header().id());
+    let standing = standing.ok_or("the write")?;
+    assert_eq!(standing.verdict, Verdict::Accepted);
+    assert!(!standing.is_settled());
+    desk.w.mesh.deliver(c, &names)?;
+    desk.w.mesh.deliver(c, &out)?;
     assert_eq!(removed_statement(&desk, c, &one)?, session);
     Ok(())
 }

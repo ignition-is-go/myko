@@ -1510,6 +1510,38 @@ Rows S524 to S565 came when a removal was made final for sessions too, only a vo
 | S553 | myko-node | Withdrawal: waiting withdrawals block each other | `two_withdrawals_that_wait_do_not_stop_each_other` (`tests/sessions.rs`) |
 | S554 | myko-node | Withdrawal: a stranger counts | `a_withdrawal_by_a_stranger_stops_no_voter` (`tests/sessions.rs`) |
 | S555 | myko-node | Withdrawal: a withdrawal blocks itself | `a_withdrawal_is_not_listed_for_what_it_withdrew` (`tests/sessions.rs`) |
+| S556 | myko-entry | A session change may name a user | `a_change_in_a_session_that_names_a_user_is_kept_by_nobody` (`tests/undo.rs`) |
+| S557 | myko-entry | A session change may undo by a transaction id | `an_undo_in_a_session_names_its_entries_and_no_user` (entry `src/rules.rs`) |
+| S558 | myko-entry | A change of a user may name entries it undoes | `an_undo_in_a_session_names_its_entries_and_no_user` (entry `src/rules.rs`) |
+| S559 | myko-entry | An empty list of entries is read | `an_undo_in_a_session_names_its_entries_and_no_user` (entry `src/rules.rs`) |
+| S560 | myko-node | A finish counts under a root the terms do not list | `a_finish_is_signed_with_the_key_of_the_session_under_a_root_it_reaches` (`tests/undo.rs`) |
+| S561 | myko-node | Any receipt signer dates a session | `a_receipt_signer_with_no_vote_gives_an_ended_session_no_time` (`tests/sessions.rs`) |
+| S562 | myko-node | What a session of the owner hides counts unaccepted | `what_a_sessions_key_hides_keeps_nobody_elses_work_unsettled` (`tests/sessions.rs`) |
+| S563 | myko-node | A receipt spares an entry from a voter | `a_header_from_anybody_who_may_end_a_session_keeps_open_what_no_voter_confirmed` (`tests/sessions.rs`) |
+| S564 | myko-node | A receipt spares though an earlier one is unread | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` (`tests/sessions.rs`) |
+| S565 | myko-node | A receipt that names the end spares from it | `a_header_from_anybody_who_may_end_a_session_keeps_open_what_no_voter_confirmed` (`tests/sessions.rs`) |
+| S566 | myko-node | Finished work waits for an entry nobody has | `no_word_that_waits_for_good_opens_what_a_voter_confirmed` (`tests/sessions.rs`) |
+| S567 | myko-node | A list of rights may hold a control type | `a_session_lists_no_right_that_its_person_does_not_hold` (`tests/undo.rs`) |
+| S568 | myko-node | The owner holds no right by owning | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` (`tests/sessions.rs`) |
+| S569 | myko-node | A grant that ended gives a right | `a_session_lists_no_right_that_its_person_does_not_hold` (`tests/undo.rs`) |
+| S570 | myko-node | A node states a session beyond the grants | `a_session_lists_no_right_that_its_person_does_not_hold` (`tests/undo.rs`) |
+| S571 | myko-node | Parts are written before all are checked | `an_undo_needs_the_right_to_every_row_and_writes_all_or_nothing` (`tests/undo.rs`) |
+| S572 | myko-node-store | All people are one | `nobody_undoes_what_another_person_did` (`tests/undo.rs`) |
+| S573 | myko-node-store | An undo counts for any row | `an_undo_needs_the_right_to_every_row_and_writes_all_or_nothing` (`tests/undo.rs`) |
+| S574 | myko-node-store | An undo counts for what anybody did | `nobody_undoes_what_another_person_did` (`tests/undo.rs`) |
+| S575 | myko-node-store | A later part leaves a transaction at its end | `a_false_word_on_the_end_of_a_transaction_says_nothing` (`tests/undo.rs`) |
+| S576 | myko-node-store | A lost session leaves its transactions open | `a_transaction_that_a_lost_session_left_open_can_be_undone` (`tests/undo.rs`) |
+| S577 | myko-node-store | One of two like undos stands | `an_undo_made_in_two_sessions_at_once_is_one` (`tests/undo.rs`) |
+| S578 | myko-node-store | A missing part is not named | `a_node_that_lacks_a_part_says_which_and_undoes_the_rest_when_asked` (`tests/undo.rs`) |
+| S579 | myko-node-store | An open transaction is undone | `a_false_word_on_the_end_of_a_transaction_says_nothing` (`tests/undo.rs`) |
+| S580 | myko-node-store | Own concurrent work is in the way | `of_two_values_written_at_once_the_undo_of_one_leaves_the_other` (`tests/undo.rs`) |
+| S581 | myko-node-store | What was taken back shows again | `of_two_values_written_at_once_the_undo_of_one_leaves_the_other` (`tests/undo.rs`) |
+| S582 | myko-node-store | Anybody asks for the undo | `a_user_of_a_node_and_a_person_share_no_transaction` (`tests/undo.rs`) |
+| S583 | myko-node-store | An undo leaves out fields that look the same | `a_change_that_shows_nothing_new_is_undone_and_is_in_the_way` (`tests/undo.rs`) |
+| S584 | myko-node-store | An undo names nothing | `a_node_that_lacks_a_part_says_which_and_undoes_the_rest_when_asked` (`tests/undo.rs`) |
+| S585 | myko-node-store | An undo does not say that it is at its end | `a_node_that_lacks_a_part_says_which_and_undoes_the_rest_when_asked` (`tests/undo.rs`) |
+| S586 | myko-node-store | An undo goes over what came since | `a_change_that_shows_nothing_new_is_undone_and_is_in_the_way` (`tests/undo.rs`) |
+| S587 | myko-node-store | A stranger names a missing entry in a finish and it is a part | `a_false_word_on_the_end_of_a_transaction_says_nothing` (`tests/undo.rs`) |
 | S556 | myko-node | Withdrawal: the list has sign-outs | `a_sign_out_puts_nothing_on_the_list` (`tests/sessions.rs`) |
 | S557 | myko-node | Withdrawal: the list leaves the session out | `a_node_lists_what_was_accepted_on_a_sign_in_that_is_withdrawn` (`tests/sessions.rs`) |
 | S558 | myko-node | Withdrawal: the list leaves the proof out | `a_node_lists_what_was_accepted_on_a_sign_in_that_is_withdrawn` (`tests/sessions.rs`) |
@@ -1525,7 +1557,7 @@ Rows S524 to S565 came when a removal was made final for sessions too, only a vo
 
 Histories 0 to 59,999 ended with no disagreement (measured), in 35,413,610 deliveries, 353,955 restarts and 720,000 messages. 6,000 of them were on redb, where 17,443 commits failed. An earlier run of the same range had three disagreements. The one it printed was between the engine and the slow reference: of several hidden entries that could each change an answer, they named different ones. The verdicts agreed. The reference now asks a person's session keys in the same order, and `of_several_hidden_entries_every_node_names_the_same` holds it.
 
-The rows with an S and the counts beside them were measured before this branch took in rounds, undo and removals that are named.
+Rows S556 to S587 came with undo for a person. All 32 rules were broken alone, with the random histories switched off, and each made a test fail (measured). The other rows with an S and the counts beside them were measured before this branch took in rounds, undo and removals that are named.
 
 These 34 rules were broken alone against the code after that, and each made a rule test in `tests/sessions.rs` fail (measured). Eight passed at first, and a test was added for each. The last row was found by a random history and not by a test.
 
