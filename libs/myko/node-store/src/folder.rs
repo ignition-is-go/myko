@@ -137,6 +137,8 @@ pub enum StartError {
     },
     #[error("the store could not settle the levels of its packages: {0}")]
     Level(String),
+    #[error("the store could not read its history: {0}")]
+    History(String),
     #[error("{0}")]
     TimeLimit(String),
     #[error("{0}")]

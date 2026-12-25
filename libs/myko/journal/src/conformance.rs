@@ -26,6 +26,7 @@ fn change(writer: NodeId, owner: PrincipalId) -> Content {
         made_for: owner,
         by: ActsBy::Designation(ListVersion::FIRST),
         group: Group([0; 16]),
+        origin: None,
         ty: TypeName::new("journal-check", "Note", 1),
         subject: Subject::Entity("note".into()),
         edit: Edit::Remove(Seen::default()),

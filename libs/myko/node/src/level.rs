@@ -198,7 +198,8 @@ impl Build {
     }
 
     /// Whether this build has a reader from `major` of `package`.
-    pub(crate) fn upgrades(&self, package: &str, major: u32) -> bool {
+    #[must_use]
+    pub fn upgrades(&self, package: &str, major: u32) -> bool {
         self.upgrades.contains_key(&(package.into(), major))
     }
 
@@ -209,7 +210,7 @@ impl Build {
     ///
     /// Returns an error when a major on the way has no reader here, or a
     /// reader does not take the value.
-    pub(crate) fn upgrade(
+    pub fn upgrade(
         &self,
         ty: &TypeName,
         field: &str,

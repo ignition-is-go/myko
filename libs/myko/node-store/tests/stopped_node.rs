@@ -23,6 +23,7 @@ use common::{
 };
 use myko::{
     item::item_origin,
+    server::{EventRecord, GroupedWrite, OperationProvenance},
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
@@ -267,6 +268,67 @@ fn a_node_that_stops_in_a_write_is_opened_again_and_each_write_lands_once() {
                 "{id} after {reads_each_open} reads"
             );
         }
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+}
+
+/// The node stops in the middle of a group that is one commit. What it built
+/// of the group is taken back, and the next node builds all of it.
+#[test]
+fn a_node_that_stops_in_a_group_leaves_no_part_of_it() {
+    const COUNT: usize = 1500;
+    let ids: Vec<String> = (0..COUNT).map(|at| format!("n{at}")).collect();
+    for (early, reads_each_open) in [(0, None), (5, Some(0)), (15, Some(3)), (30, None)] {
+        let ends = WallTime(now().0 + 1500);
+        let (store, control, path) = with_a_grant("node-stops-in-group", ends);
+        let _release = Release(Arc::clone(&control));
+        let persister = store.persister();
+        control.set(|disk| {
+            disk.reads_left = Some(0);
+            disk.reads_each_open = reads_each_open;
+        });
+        assert!(now().0 + early < ends.0, "the grant ended before the test");
+        until("the time did not come", || now().0 + early >= ends.0);
+        let writes = ids.iter().map(|id| {
+            let mut event = note(id);
+            event.tx = "group".into();
+            let provenance = Some(OperationProvenance {
+                request_tx: "group".into(),
+                command_id: "Edit".into(),
+                actor_user_id: Some("ann".into()),
+                undo_of_tx: None,
+                unverified_client_id: None,
+                lineage: Vec::new(),
+            });
+            GroupedWrite {
+                record: EventRecord { event, provenance },
+                preview: None,
+            }
+        });
+        // The commit has every part, whether this says so or that it failed.
+        let answer = persister.persist_whole(writes.collect(), Some(("group", &"ann".into())));
+        if let Err(error) = &answer {
+            assert!(error.contains("an earlier call failed"), "{error}");
+            let held = common::changed_ids(&control.records());
+            assert!(
+                !held.iter().any(|id| id.starts_with('n')),
+                "a part is there"
+            );
+        }
+        control.set(|disk| disk.reads_each_open = None);
+        until("the store did not go on", || store.flush().is_ok());
+        // All of it and its end.
+        assert!(control.largest() > COUNT);
+        let held = common::changed_ids(&control.records());
+        let held: Vec<_> = held.into_iter().filter(|id| id.starts_with('n')).collect();
+        assert_eq!(held, ids);
+        let entries = numbers(&control.records(), &store.chain());
+        assert_eq!(
+            store.status().head.map(|head| head.entry),
+            entries.last().copied()
+        );
+        store.close().unwrap();
+        drop(store);
         std::fs::remove_dir_all(&path).unwrap();
     }
 }

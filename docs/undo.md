@@ -18,3 +18,10 @@ Applications that scope undo to a domain (for example, one editor's edits) use `
 ## Live history
 
 The undo log is maintained in memory as a bounded live list with field-level diffs cached from committed mutations, so read-only history previews update without replaying the event store. `UndoHistoryBoundary` marks where history becomes durable after startup migrations; transactions before the boundary are not offered for undo.
+
+## What a crash leaves
+
+An undo hands its events, its receipt and its end to the store as one group,
+with `Persister::persist_whole`. A store that can commit the group in one step
+leaves all of it or none after a crash. The default writes the events one by
+one, so there a crash can leave a part. The PostgreSQL store uses the default.

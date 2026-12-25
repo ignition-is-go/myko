@@ -304,6 +304,22 @@ pub trait HistoryReplayProvider: Send + Sync {
         }
     }
 
+    /// As [`Self::transaction_history_excluding`], for the transaction that
+    /// `user` made. Clients choose the ids, so two users can use the same one.
+    /// A backend that tells them apart gives this user's. When this user made
+    /// none, it can give the one of another user, and its author says whose it
+    /// is. `ignored` are transactions of the same user.
+    /// # Errors
+    /// Returns the errors of [`Self::transaction_history_excluding`].
+    fn user_transaction_history(
+        &self,
+        _user: &crate::identity::UserId,
+        tx: &str,
+        ignored: &[Arc<str>],
+    ) -> Result<super::TransactionHistory, String> {
+        self.transaction_history_excluding(tx, ignored)
+    }
+
     /// Select the latest original authored transaction not already reversed.
     /// # Errors
     /// Returns a backend error rather than an empty successful history.

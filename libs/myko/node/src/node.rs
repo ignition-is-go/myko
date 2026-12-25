@@ -7,10 +7,11 @@ use std::{
 
 use myko_entry::{
     ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    Edit, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link,
-    ListVersion, Majors, Mark, MigrationId, NodeId, NodeList, Opens, Payload, Place, Placed,
-    PrincipalId, PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence,
-    Signer, StartId, Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified,
+    Edit, Entry, EntryId, FieldEdit, FieldEdits, Finish, FinishedTransactions, FoundPrincipal,
+    FoundThing, Group, Link, ListVersion, Majors, Mark, MigrationId, NodeId, NodeList, Opens,
+    Origin, Payload, Place, Placed, PrincipalId, PublicKey, Receipt, RecordVersion, Root, RootKind,
+    RuleSet, Salt, Seen, Sequence, Signer, StartId, Starts, Statement, Subject, ThingId, TypeName,
+    Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
@@ -475,11 +476,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns an error if this node would not accept the entry from another,
     /// or could not make it durable. Nothing is written then.
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
+        self.write_from(root, draft, None)
+    }
+
+    fn write_from(
+        &mut self,
+        root: Root,
+        draft: Draft,
+        origin: Option<Origin>,
+    ) -> Result<Entry, WriteError> {
         self.running()?;
         self.at_level(&root, &draft.ty)?;
         let acting = self.for_owner(&root)?;
         let group = self.group();
-        self.change(root, acting, draft, group)
+        self.change(root, acting, draft, group, origin)
     }
 
     /// Writes one change under `root` for `made_for`, a principal that this
@@ -517,7 +527,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             },
         };
         let group = self.group();
-        self.change(root, acting, draft, group)
+        self.change(root, acting, draft, group, None)
     }
 
     /// Writes one change under `root` for the root's owner, resting on a
@@ -539,7 +549,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.at_level(&root, &draft.ty)?;
         let acting = self.under(&root, statement)?;
         let group = self.group();
-        self.change(root, acting, draft, group)
+        self.change(root, acting, draft, group, None)
     }
 
     /// Writes a statement under `root`.
@@ -590,7 +600,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The content of the change that `draft` is, as `acting` writes it.
-    fn content(&self, root: Root, acting: Acting, draft: Draft, group: Group) -> Content {
+    fn content(
+        &self,
+        root: Root,
+        acting: Acting,
+        draft: Draft,
+        group: Group,
+        origin: Option<Origin>,
+    ) -> Content {
         let edit = match draft.authority {
             // The votes cover the edit with its heights.
             Authority::Strict(_) | Authority::Level { .. } => draft.edit,
@@ -606,6 +623,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             made_for: acting.made_for,
             by: acting.by,
             group,
+            origin,
             ty: draft.ty,
             subject: draft.subject,
             edit,
@@ -621,8 +639,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         acting: Acting,
         draft: Draft,
         group: Group,
+        origin: Option<Origin>,
     ) -> Result<Entry, WriteError> {
-        let content = self.content(root, acting, draft, group);
+        let content = self.content(root, acting, draft, group, origin);
         self.append(&Target::Under(root), &content)
     }
 
@@ -633,7 +652,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// # Errors
     ///
     /// As [`Node::write`].
-    pub fn write_seen(&mut self, root: Root, mut draft: Draft) -> Result<Entry, WriteError> {
+    pub fn write_seen(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
+        self.write_seen_from(root, draft, None)
+    }
+
+    /// As [`Node::write_seen`], for a change that is part of the transaction
+    /// `origin` names. The node signs for what it says there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`].
+    pub fn write_seen_from(
+        &mut self,
+        root: Root,
+        mut draft: Draft,
+        origin: Option<Origin>,
+    ) -> Result<Entry, WriteError> {
         self.running()?;
         let Draft {
             ty, subject, edit, ..
@@ -651,7 +685,28 @@ impl<J: Journal, S: Signer> Node<J, S> {
             ),
             (None, Some(at)) => self.state.seen_by_removal(root, ty, subject, at),
         });
-        self.write(root, draft)
+        self.write_from(root, draft, origin)
+    }
+
+    /// States under `root` that `transactions` are at their end: every entry
+    /// of them before this one in this node's chain is all there is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`], and when `transactions` is empty or names one
+    /// twice.
+    pub fn finish_transactions(
+        &mut self,
+        root: Root,
+        transactions: Vec<Finish>,
+    ) -> Result<Entry, WriteError> {
+        let finished = FinishedTransactions::new(self.identity.node, transactions).ok_or(
+            WriteError::Unbuildable("a statement names each finished transaction once"),
+        )?;
+        self.append(
+            &Target::Under(root),
+            &Content::FinishedTransactions(finished),
+        )
     }
 
     /// What this node shows for one field of one subject under `root`, at
@@ -856,7 +911,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if to >= at.level {
             let acting = self.for_owner(&root)?;
             for (draft, group) in self.rewrites(root, &package, at, to)? {
-                self.change(root, acting, draft, group)?;
+                self.change(root, acting, draft, group, None)?;
             }
         }
         let mut values = Vec::new();

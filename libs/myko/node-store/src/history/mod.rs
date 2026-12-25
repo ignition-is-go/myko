@@ -1,0 +1,856 @@
+//! Undo, history and replay, read from the node's own chain.
+//!
+//! # The order
+//!
+//! The row id that [`HistoryReplayProvider`] speaks of is the number of an
+//! entry in this node's own chain. One node wrote all of them, one after the
+//! other, so of two entries the one with the greater number is the newer one.
+//! The clock orders nothing. It only answers what the rows were at a time.
+//!
+//! A journal that holds the chain of another node has no such order. Every
+//! call then refuses. [`crate::reversal`] has the rule for several chains.
+//!
+//! # What is durable
+//!
+//! Every answer is from entries on the disk. A write that was accepted and
+//! still waits is in none of them. myko's undo flushes the store before it
+//! reads, and refuses when the flush fails, so it never decides without a
+//! write it accepted.
+//!
+//! # When the index is damaged
+//!
+//! A start checks the whole index file and makes a bad one again before it
+//! ends. An index that fails while the store runs is made again on a thread of
+//! its own. Until that is done every call says so and answers nothing else.
+//! Writes go on.
+//!
+//! [`HistoryReplayProvider`]: myko::server::HistoryReplayProvider
+
+mod feed;
+pub mod index;
+mod list;
+mod provider;
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+        RwLockWriteGuard,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use myko::{
+    identity::UserId,
+    item::item_origin,
+    server::{EventRecord, HistoryEntityKey, OperationProvenance},
+    wire::{MEvent, MEventType},
+};
+use myko_entry::{
+    ChainHead, ChainId, Change, Edit, Operation, Origin, Root, Sequence, Subject, TypeName,
+};
+use myko_journal::{Journal, Record};
+use myko_node::{Build, Shown, shown_by};
+use serde_json::{Map, Value};
+
+pub use self::index::user_of;
+use self::index::{Index, Source, View, Whose, change_of};
+pub use self::list::{Live, Made};
+pub use self::provider::Provider;
+use crate::grouped::{Grouped, Stored};
+
+/// The name of the index file in a data folder.
+const INDEX_FILE: &str = "history.redb";
+
+/// The most memory the pages of the index take, in bytes. 64 MiB when unset.
+pub const CACHE_ENV: &str = "MYKO_NODE_STORE_HISTORY_CACHE_BYTES";
+const CACHE_DEFAULT: usize = 64 << 20;
+
+fn cache() -> Result<usize, String> {
+    match std::env::var(CACHE_ENV) {
+        Err(std::env::VarError::NotPresent) => Ok(CACHE_DEFAULT),
+        text => text
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .ok_or_else(|| format!("{CACHE_ENV} is not a number of bytes")),
+    }
+}
+
+/// Reads one entry of the node's own chain from the disk.
+trait Chain: Send + Sync {
+    fn at(&self, number: u64) -> Result<Record, String>;
+    /// The other chains the journal holds.
+    fn others(&self) -> Result<usize, String>;
+    fn close(&self);
+}
+
+struct Own<J> {
+    chain: ChainId,
+    journal: Stored<J>,
+}
+
+impl<J: Journal + Send> Chain for Own<J> {
+    fn at(&self, number: u64) -> Result<Record, String> {
+        let at = Sequence::new(number).ok_or("chain numbers start at 1")?;
+        self.journal
+            .at(&self.chain, at)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("the journal does not give entry {number} of the chain"))
+    }
+
+    fn others(&self) -> Result<usize, String> {
+        let chains = self.journal.chains().map_err(|error| error.to_string())?;
+        Ok(chains.iter().filter(|chain| **chain != self.chain).count())
+    }
+
+    fn close(&self) {
+        self.journal.close();
+    }
+}
+
+/// The history of one store: the index, and the chain it points into.
+///
+/// The node's thread writes the index. Any thread reads it.
+pub struct History {
+    index: RwLock<Option<Index>>,
+    path: PathBuf,
+    /// The bytes of page cache of the index.
+    cache: usize,
+    chain: Box<dyn Chain>,
+    id: ChainId,
+    root: Root,
+    build: Build,
+    /// The major this build defines each package at.
+    packages: BTreeMap<&'static str, u32>,
+    host: Arc<str>,
+    state: Mutex<State>,
+    /// Woken when more is in the index, and when the store closes.
+    moved: Condvar,
+    /// Called once the index is there again.
+    remade: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Called when the journal does not give an entry it holds.
+    unreadable: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The last entry in the index.
+    covered: u64,
+    /// The last entry of the chain in the journal.
+    head: u64,
+    /// Why this journal has no order that the index could follow. Nothing that
+    /// is written here changes that.
+    foreign: Option<String>,
+    /// Why the index does not hold what the journal holds.
+    failure: Option<String>,
+    /// Makes the index again. `None` when no thread does.
+    remaking: Option<JoinHandle<()>>,
+    closed: bool,
+}
+
+/// What a store knows when it opens its history.
+pub struct Opening {
+    pub folder: PathBuf,
+    pub chain: ChainId,
+    pub root: Root,
+    pub build: Build,
+    pub packages: BTreeMap<&'static str, u32>,
+    pub host: Arc<str>,
+}
+
+impl Opening {
+    /// Opens the history of the chain that `journal` holds up to `newest`.
+    pub fn open<J: Journal + Send + 'static>(
+        self,
+        journal: &Grouped<J>,
+        newest: Option<ChainHead>,
+    ) -> Result<Arc<History>, String> {
+        let head = newest.map_or(0, |head| head.number.get());
+        History::open(self, journal.stored(), head)
+    }
+}
+
+/// Entries read in one step while the index catches up.
+const STEP: usize = 2048;
+
+const CLOSED: &str = "the node store is closed, and its history with it";
+
+impl History {
+    /// Opens the index beside the journal, and reads into it what the journal
+    /// holds up to entry `head` and it does not. An index that is not whole or
+    /// not of this journal is made again.
+    fn open<J: Journal + Send + 'static>(
+        opening: Opening,
+        journal: Stored<J>,
+        head: u64,
+    ) -> Result<Arc<Self>, String> {
+        let chain = Own {
+            chain: opening.chain,
+            journal,
+        };
+        let others = chain.others()?;
+        let foreign = (others > 0).then(|| {
+            format!(
+                "the journal holds {others} chain(s) of other nodes, and undo, history and replay \
+                 read one chain"
+            )
+        });
+        let history = Arc::new(Self {
+            index: RwLock::new(None),
+            path: opening.folder.join(INDEX_FILE),
+            cache: cache()?,
+            chain: Box::new(chain),
+            id: opening.chain,
+            root: opening.root,
+            build: opening.build,
+            packages: opening.packages,
+            host: opening.host,
+            state: Mutex::new(State {
+                head,
+                foreign,
+                ..State::default()
+            }),
+            moved: Condvar::new(),
+            remade: OnceLock::new(),
+            unreadable: OnceLock::new(),
+        });
+        let (index, failed) = index::guarded(|| history.open_index(head));
+        let index = match index {
+            Ok(index) => index,
+            Err(error) if failed => {
+                tracing::warn!(%error, "making the history index again from the journal");
+                let (index, failed) = index::guarded(|| history.make_index());
+                match index {
+                    Ok(index) => index,
+                    // The rows are all there, so the store serves them.
+                    Err(error) if failed => {
+                        history.remake(&error);
+                        return Ok(history);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        *history.index_mut() = Some(index);
+        history.lock().covered = head;
+        Ok(history)
+    }
+
+    /// The index in its file, checked and up to entry `head`.
+    fn open_index(&self, head: u64) -> Result<Index, String> {
+        let Some(mut index) = Index::open(&self.path, self.cache)? else {
+            if head > 0 {
+                tracing::info!("making the history index from the journal: there is none");
+            }
+            return self.make_index();
+        };
+        if let Some((chain, covered, entry)) = index.head()? {
+            let is_ours = chain == self.id.to_string()
+                && covered <= head
+                && self.record(covered)?.header().id().to_string() == entry;
+            if !is_ours {
+                return Err(index::fault("it is not of this journal"));
+            }
+        }
+        while self.step(&mut index, head)? {}
+        Ok(index)
+    }
+
+    /// A new index of everything the journal holds.
+    fn make_index(&self) -> Result<Index, String> {
+        let mut index = Index::create(&self.path, self.cache)?;
+        loop {
+            let (head, closed) = {
+                let state = self.lock();
+                (state.head, state.closed)
+            };
+            if closed {
+                return Err(CLOSED.to_owned());
+            }
+            if !self.step(&mut index, head)? {
+                return Ok(index);
+            }
+        }
+    }
+
+    /// Reads into `index` some of what it lacks up to entry `head`. Returns
+    /// whether it lacked anything.
+    fn step(&self, index: &mut Index, head: u64) -> Result<bool, String> {
+        let covered = index.head()?.map_or(0, |(_, covered, _)| covered);
+        let records = (covered.saturating_add(1)..=head)
+            .take(STEP)
+            .map(|number| self.record(number))
+            .collect::<Result<Vec<_>, _>>()?;
+        index.take(&self.root, &records)?;
+        Ok(!records.is_empty())
+    }
+
+    /// Has the index made again on a thread of its own, unless one does. Every
+    /// call refuses until it is there.
+    fn remake(self: &Arc<Self>, why: &str) {
+        let mut state = self.lock();
+        if state.closed || state.remaking.is_some() {
+            return;
+        }
+        tracing::error!(
+            error = why,
+            "making the history index again from the journal"
+        );
+        state.failure = Some(format!("its index is made again: {why}"));
+        let history = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("myko-node-index".to_owned())
+            .spawn(move || history.make_again());
+        match spawned {
+            Ok(thread) => state.remaking = Some(thread),
+            Err(error) => {
+                tracing::error!(%error, "no thread makes the history index again");
+            }
+        }
+    }
+
+    fn make_again(&self) {
+        // A damaged file can make redb panic as it is closed.
+        let old = self.index_mut().take();
+        drop(index::guarded(|| {
+            drop(old);
+            Ok(())
+        }));
+        loop {
+            let started = Instant::now();
+            let (made, _) = index::guarded(|| self.make_index());
+            let made = made.and_then(|index| self.put_in_place(index));
+            match made {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => {
+                    // It takes at most a tenth of a processor while it cannot.
+                    let rest = started
+                        .elapsed()
+                        .saturating_mul(10)
+                        .max(Duration::from_secs(1));
+                    let mut state = self.lock();
+                    if state.closed {
+                        return;
+                    }
+                    tracing::error!(%error, retry_in = ?rest, "the history index was not made");
+                    state.failure = Some(error);
+                    drop(
+                        self.moved
+                            .wait_timeout_while(state, rest, |state| !state.closed)
+                            .unwrap_or_else(PoisonError::into_inner),
+                    );
+                }
+            }
+            if self.lock().closed {
+                return;
+            }
+        }
+        tracing::info!("the history index is there again");
+        self.moved.notify_all();
+        if let Some(remade) = self.remade.get() {
+            remade();
+        }
+    }
+
+    /// Puts a new index in use, once it holds everything that is stored. While
+    /// it is not in use, the store only says how far the journal is.
+    fn put_in_place(&self, mut index: Index) -> Result<bool, String> {
+        loop {
+            let mut state = self.lock();
+            if state.closed {
+                return Ok(false);
+            }
+            let head = state.head;
+            let covered = index.head()?.map_or(0, |(_, covered, _)| covered);
+            if covered == head {
+                *self.index_mut() = Some(index);
+                state.covered = head;
+                state.failure = None;
+                state.remaking = None;
+                return Ok(true);
+            }
+            drop(state);
+            let (stepped, _) = index::guarded(|| self.step(&mut index, head));
+            stepped?;
+        }
+    }
+
+    /// Calls `then` each time the journal does not give an entry it holds.
+    pub(crate) fn when_unreadable(&self, then: impl Fn() + Send + Sync + 'static) {
+        drop(self.unreadable.set(Box::new(then)));
+    }
+
+    /// Entry `number` of the chain.
+    fn record(&self, number: u64) -> Result<Record, String> {
+        self.chain.at(number).inspect_err(|_| {
+            if let Some(unreadable) = self.unreadable.get() {
+                unreadable();
+            }
+        })
+    }
+
+    /// Calls `then` each time the index was made again while the store runs.
+    fn when_remade(&self, then: impl Fn() + Send + Sync + 'static) {
+        drop(self.remade.set(Box::new(then)));
+    }
+
+    /// Runs `read`. When the index fails in it, nothing it found is trusted,
+    /// and the index is made again.
+    fn checked<T>(self: &Arc<Self>, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let (found, failed) = index::guarded(read);
+        if !failed {
+            return found;
+        }
+        let why = found
+            .err()
+            .unwrap_or_else(|| "a read of it failed".to_owned());
+        self.remake(&why);
+        Err(format!("history is not available: {why}"))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn index(&self) -> RwLockReadGuard<'_, Option<Index>> {
+        self.index.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn index_mut(&self) -> RwLockWriteGuard<'_, Option<Index>> {
+        self.index.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes in `records`, which the journal has just stored and which end at
+    /// entry `head`. When the index cannot, it is made again. A commit can hold
+    /// entries of other nodes too, and the index has none of those.
+    pub(crate) fn stored(self: &Arc<Self>, mut records: Vec<Record>, head: u64) {
+        records.retain(|record| record.header().chain() == self.id);
+        if records.is_empty() {
+            return;
+        }
+        let next = {
+            let mut state = self.lock();
+            state.head = head;
+            if state.failure.is_some() {
+                return;
+            }
+            state.covered.saturating_add(1)
+        };
+        let (taken, _) = index::guarded(|| {
+            if records
+                .first()
+                .is_none_or(|record| record.number().get() != next)
+            {
+                return Err(index::fault(format!("it ends before entry {next}")));
+            }
+            self.index_mut()
+                .as_mut()
+                .ok_or(CLOSED)?
+                .take(&self.root, &records)
+        });
+        match taken {
+            Ok(()) => self.lock().covered = head,
+            Err(error) => self.remake(&error),
+        }
+        self.moved.notify_all();
+    }
+
+    /// Whether an entry says that the transaction `transaction` of `user` is
+    /// at its end. `None` when no change of it is stored.
+    pub(crate) fn is_ended(
+        self: &Arc<Self>,
+        transaction: &str,
+        user: &str,
+    ) -> Result<Option<bool>, String> {
+        let whose = Whose { transaction, user };
+        let found = self.checked(|| self.view_of_own_chain()?.transaction(whose))?;
+        Ok(found.map(|(_, end)| end.is_some()))
+    }
+
+    /// Who made the last change of a row, with the empty name for no user.
+    /// `None` when nobody changed it.
+    pub(crate) fn last_writer(
+        self: &Arc<Self>,
+        ty: &str,
+        id: &str,
+    ) -> Result<Option<String>, String> {
+        self.checked(|| {
+            let last = self.view_of_own_chain()?.newest(ty, id, u64::MAX)?;
+            Ok(last.map(|place| place.user))
+        })
+    }
+
+    /// Flushes the index and lets go of both files.
+    pub(crate) fn close(&self) {
+        let remaking = {
+            let mut state = self.lock();
+            state.closed = true;
+            state.remaking.take()
+        };
+        self.moved.notify_all();
+        if let Some(thread) = remaking {
+            drop(thread.join());
+        }
+        let index = self.index_mut().take();
+        let (flushed, _) = index::guarded(|| index.map_or(Ok(()), |mut index| index.flush()));
+        if let Err(error) = flushed {
+            tracing::warn!(%error, "the next open reads part of the history index again");
+        }
+        self.chain.close();
+    }
+
+    fn view(&self) -> Result<View, String> {
+        if let Some(foreign) = &self.lock().foreign {
+            return Err(format!("history is not available: {foreign}"));
+        }
+        self.view_of_own_chain()
+    }
+
+    /// As [`Self::view`], for what the node's own chain alone decides.
+    fn view_of_own_chain(&self) -> Result<View, String> {
+        if let Some(failure) = &self.lock().failure {
+            return Err(format!("history is not available: {failure}"));
+        }
+        self.index().as_ref().ok_or(CLOSED)?.view()
+    }
+
+    /// One consistent read of the history. Use it inside [`Self::checked`].
+    fn read(&self) -> Result<Reading<'_>, String> {
+        Ok(Reading {
+            history: self,
+            view: self.view()?,
+            changes: HashMap::new(),
+        })
+    }
+}
+
+/// The history as one commit left it. It keeps the entries it has read.
+struct Reading<'h> {
+    history: &'h History,
+    view: View,
+    changes: HashMap<u64, Arc<Change>>,
+}
+
+/// One change as the server's events have it.
+struct Event {
+    number: u64,
+    time: u64,
+    record: EventRecord,
+}
+
+impl Reading<'_> {
+    fn change(&mut self, number: u64) -> Result<Arc<Change>, String> {
+        if let Some(change) = self.changes.get(&number) {
+            return Ok(Arc::clone(change));
+        }
+        let record = self.history.record(number)?;
+        let change: Arc<Change> = change_of(&record)
+            .ok_or_else(|| format!("entry {number} is not a change"))?
+            .into();
+        self.changes.insert(number, Arc::clone(&change));
+        Ok(change)
+    }
+
+    /// The type `name` at the level its rows are at.
+    fn ty(&self, name: &str) -> Result<TypeName, String> {
+        let origin = item_origin(name)
+            .ok_or_else(|| format!("this build does not define the type {name}"))?;
+        let level = self.view.majors(origin.package)?.pop_last();
+        let reads = self.history.packages.get(origin.package).copied();
+        match (level, reads) {
+            (Some((level, _)), Some(reads)) if level != reads => Err(format!(
+                "the rows of {} are at major {level}, and this build reads {reads}",
+                origin.package
+            )),
+            _ => Ok(TypeName::new(origin.package, name, origin.major)),
+        }
+    }
+
+    /// `value` of `field` as `to` has it, from the major it was written at.
+    /// `None` when a major since then removed the field.
+    fn value(
+        &self,
+        from: u32,
+        to: &TypeName,
+        field: &str,
+        value: &[u8],
+    ) -> Result<Option<Value>, String> {
+        let bytes = if from == to.major {
+            Some(value.to_vec())
+        } else {
+            let from = TypeName {
+                major: from,
+                ..to.clone()
+            };
+            self.history
+                .build
+                .upgrade(&from, field, value, to.major)
+                .map_err(|error| {
+                    format!("{from} cannot be brought to major {}: {error}", to.major)
+                })?
+        };
+        bytes
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()
+            .map_err(|error| format!("field {field} of {to} is not JSON: {error}"))
+    }
+
+    /// The row as it was at entry `until`. `None` when it was not there.
+    fn row(
+        &mut self,
+        ty: &TypeName,
+        id: &str,
+        until: u64,
+    ) -> Result<Option<Map<String, Value>>, String> {
+        let mut row = Map::new();
+        match self.view.source(&ty.package, &ty.name, id, until)? {
+            Source::Fields(fields) => {
+                for (field, number) in fields {
+                    if let Some(value) = self.field_in(ty, &field, number)? {
+                        row.insert(field, value);
+                    }
+                }
+            }
+            Source::All(numbers) => {
+                let records = numbers
+                    .into_iter()
+                    .map(|number| self.history.record(number))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let subject = Subject::Entity(id.into());
+                let majors = self.view.majors(&ty.package)?.into_keys().collect();
+                for (field, shown) in
+                    shown_by(self.history.root, ty, &subject, &records, ty.major, &majors)
+                {
+                    let (value, major) = match shown {
+                        Shown::Value(value) => (value, ty.major),
+                        Shown::Older { value, major } => (value, major),
+                        Shown::Collision(alternates) => {
+                            let Some((Some(value), major)) = alternates
+                                .into_iter()
+                                .next()
+                                .map(|first| (first.value, first.major))
+                            else {
+                                continue;
+                            };
+                            (value, major)
+                        }
+                        _ => continue,
+                    };
+                    if let Some(value) = self.value(major, ty, &field, &value)? {
+                        row.insert(field.into(), value);
+                    }
+                }
+            }
+        }
+        Ok((!row.is_empty()).then_some(row))
+    }
+
+    /// The value that entry `number` gives `field`, as `ty` has it.
+    /// `None` when `ty` has no such field any more.
+    fn field_in(
+        &mut self,
+        ty: &TypeName,
+        field: &str,
+        number: u64,
+    ) -> Result<Option<Value>, String> {
+        let change = self.change(number)?;
+        let value = match &change.edit {
+            Edit::Fields(edits) => edits
+                .edits()
+                .iter()
+                .find(|edit| *edit.field == *field)
+                .and_then(|edit| edit.value.as_ref()),
+            Edit::Remove(_) => None,
+        };
+        let value = value.ok_or_else(|| format!("entry {number} does not set {field}"))?;
+        self.value(change.ty.major, ty, field, value.as_bytes())
+    }
+
+    /// Entry `number`, a change of the row `ty` `id`, as an event. A removal
+    /// carries the row it removed, as the server's own events do.
+    fn event(&mut self, ty: &TypeName, id: &str, number: u64) -> Result<Event, String> {
+        let removal = matches!(self.change(number)?.edit, Edit::Remove(_));
+        self.event_showing(ty, id, number, number.saturating_sub(u64::from(removal)))
+    }
+
+    /// As [`Self::event`], with the row as it was at entry `until`.
+    fn event_showing(
+        &mut self,
+        ty: &TypeName,
+        id: &str,
+        number: u64,
+        until: u64,
+    ) -> Result<Event, String> {
+        let change = self.change(number)?;
+        if change.ty.name != ty.name
+            || !matches!(&change.subject, Subject::Entity(held) if **held == *id)
+        {
+            return Err(index::fault(format!("entry {number} is not of {ty} {id}")));
+        }
+        let change_type = match change.edit {
+            Edit::Fields(_) => MEventType::SET,
+            Edit::Remove(_) => MEventType::DEL,
+        };
+        let row = self
+            .row(ty, id, until)?
+            .unwrap_or_else(|| Map::from_iter([("id".to_owned(), Value::String(id.to_owned()))]));
+        let (tx, provenance) = change
+            .origin
+            .as_ref()
+            .map_or_else(|| (Arc::from(""), None), provenance_of);
+        Ok(Event {
+            number,
+            time: change.time.0,
+            record: EventRecord {
+                event: MEvent {
+                    item: Value::Object(row),
+                    change_type,
+                    item_type: Arc::clone(&ty.name),
+                    created_at: written_at(change.time.0),
+                    tx,
+                    source_id: Some(Arc::clone(&self.history.host)),
+                },
+                provenance,
+            },
+        })
+    }
+
+    /// For each package some of whose changes this build cannot read: the last
+    /// entry that they come before.
+    ///
+    /// A level's rewrite leaves the older values in the chain, and only their
+    /// reader brings them to the new major. A build that no longer has the
+    /// reader offers no undo of what came before the rewrite.
+    fn unread(&self) -> Result<BTreeMap<&'static str, u64>, String> {
+        let mut unread = BTreeMap::new();
+        for (package, reads) in &self.history.packages {
+            let majors = self.view.majors(package)?;
+            let Some(level) = majors.keys().next_back().copied() else {
+                continue;
+            };
+            if level != *reads {
+                unread.insert(*package, u64::MAX);
+                continue;
+            }
+            for (from, to) in majors.keys().zip(majors.keys().skip(1)) {
+                if (*from..*to).any(|major| !self.history.build.upgrades(package, major))
+                    && let Some(number) = majors.get(to)
+                {
+                    unread.insert(*package, *number);
+                }
+            }
+        }
+        Ok(unread)
+    }
+
+    /// What `user` can undo and this build can read, the newest first,
+    /// starting below `before`. It stops when `each` says so.
+    fn open(
+        &self,
+        user: &str,
+        before: u64,
+        mut each: impl FnMut(u64, Whose<'_>) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let unread = self.unread()?;
+        self.view.open(user, before, |first, transaction| {
+            let whose = Whose { transaction, user };
+            for (_, ty, _) in self.view.parts(whose)? {
+                let package = item_origin(&ty).map(|origin| origin.package);
+                let reads = package.is_some_and(|package| {
+                    unread.get(package).is_none_or(|before| first > *before)
+                });
+                if !reads {
+                    return Ok(true);
+                }
+            }
+            each(first, whose)
+        })
+    }
+
+    /// Forgets the entries read so far, so a long read holds few of them.
+    fn forget(&mut self) {
+        self.changes.clear();
+    }
+}
+
+fn key(ty: &str, id: &str) -> HistoryEntityKey {
+    HistoryEntityKey::new(ty, id)
+}
+
+/// A writer's clock as an event states it.
+pub fn written_at(millis: u64) -> Arc<str> {
+    time(millis)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        .into()
+}
+
+fn time(millis: u64) -> chrono::DateTime<chrono::Utc> {
+    i64::try_from(millis)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .unwrap_or_default()
+}
+
+/// A row id of the server's interface. Chain numbers count from 1, so one
+/// that does not fit cannot be reached.
+fn row_id(number: u64) -> i64 {
+    i64::try_from(number).unwrap_or(i64::MAX)
+}
+
+/// What an entry says of where `record` came from. `None` when the server
+/// says nothing of it.
+///
+/// # Errors
+///
+/// Refuses a record whose command names another transaction than its event.
+pub fn origin_of(record: &EventRecord) -> Result<Option<Origin>, String> {
+    let transaction = Arc::clone(&record.event.tx);
+    let Some(provenance) = &record.provenance else {
+        return Ok((!transaction.is_empty()).then_some(Origin {
+            transaction,
+            operation: None,
+        }));
+    };
+    if provenance.request_tx != transaction || transaction.is_empty() {
+        return Err(format!(
+            "the write names the transaction {transaction:?}, and its command {:?}",
+            provenance.request_tx
+        ));
+    }
+    Ok(Some(Origin {
+        transaction,
+        operation: Some(Operation {
+            command: Arc::clone(&provenance.command_id),
+            user: provenance
+                .actor_user_id
+                .as_ref()
+                .map(|user| Arc::from(user.as_ref())),
+            undoes: provenance.undo_of_tx.clone(),
+            client: provenance.unverified_client_id.clone(),
+            lineage: provenance.lineage.clone(),
+        }),
+    }))
+}
+
+fn provenance_of(origin: &Origin) -> (Arc<str>, Option<OperationProvenance>) {
+    let provenance = origin
+        .operation
+        .as_ref()
+        .map(|operation| OperationProvenance {
+            request_tx: Arc::clone(&origin.transaction),
+            actor_user_id: operation.user.as_deref().map(user_id),
+            undo_of_tx: operation.undoes.clone(),
+            unverified_client_id: operation.client.clone(),
+            command_id: Arc::clone(&operation.command),
+            lineage: operation.lineage.clone(),
+        });
+    (Arc::clone(&origin.transaction), provenance)
+}
+
+fn user_id(user: &str) -> UserId {
+    UserId::from(user)
+}

@@ -288,6 +288,33 @@ thread_local! {
     /// The guard of the checked write this thread is running, and, after it,
     /// the log revision that refused it.
     static CHECKED_WRITE: RefCell<CheckedWrite> = const { RefCell::new(CheckedWrite::Idle) };
+    /// What this thread wrote since it began a group, with the backend of
+    /// each write. `None` when it is in no group.
+    static GROUP: RefCell<Option<Vec<HeldWrite>>> = const { RefCell::new(None) };
+}
+
+type HeldWrite = (Arc<dyn crate::server::Persister>, super::GroupedWrite);
+
+/// Ends the group of this thread, also when what ran in it panics.
+struct Group;
+
+impl Group {
+    fn begin() -> Self {
+        GROUP.with(|group| *group.borrow_mut() = Some(Vec::new()));
+        Self
+    }
+
+    fn take() -> Vec<HeldWrite> {
+        GROUP
+            .with(|group| group.borrow_mut().take())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        Self::take();
+    }
 }
 
 enum CheckedWrite {
@@ -4129,6 +4156,70 @@ impl MykoServerContext {
         self.persisters.flush_all()
     }
 
+    /// Runs `emit`, and stores everything it writes on this thread as one
+    /// group, on the disk before this returns. The group is all of the
+    /// transaction `tx` of `user`, and says that it is at its end.
+    ///
+    /// Each backend that can stores its group in one step, so a crash leaves
+    /// all of it or none. When `emit` fails, what it wrote until then is in
+    /// memory, so it is stored all the same, and the transaction is not at its
+    /// end.
+    pub(crate) fn persist_whole<T, E>(
+        (tx, user): (&str, &crate::identity::UserId),
+        emit: impl FnOnce() -> Result<T, E>,
+        failed: impl Fn(String) -> E,
+    ) -> Result<T, E> {
+        let group = Group::begin();
+        let emitted = emit();
+        let mut backends: Vec<(Arc<dyn crate::server::Persister>, Vec<_>)> = Vec::new();
+        for (backend, write) in Group::take() {
+            match backends
+                .iter_mut()
+                .find(|(held, _)| Arc::ptr_eq(held, &backend))
+            {
+                Some((_, writes)) => writes.push(write),
+                None => backends.push((backend, vec![write])),
+            }
+        }
+        drop(group);
+        let mut stored = Ok(());
+        for (backend, writes) in backends {
+            let written = if backend.supports_provenance() {
+                backend.persist_whole(writes, emitted.is_ok().then_some((tx, user)))
+            } else {
+                // It promises nothing, so there is nothing to wait for.
+                writes.into_iter().try_for_each(|write| {
+                    backend
+                        .persist_record_with_preview(write.record, write.preview)
+                        .map_err(|error| error.to_string())
+                })
+            };
+            stored = stored.and(written);
+        }
+        let value = emitted?;
+        stored.map_err(failed)?;
+        Ok(value)
+    }
+
+    /// Hands one write to `backend`, or to the group this thread is in.
+    fn hand_over(
+        backend: &Arc<dyn crate::server::Persister>,
+        record: super::EventRecord,
+        preview: Option<Arc<crate::entities::undo::UndoPreviewInput>>,
+    ) -> Result<(), PersistError> {
+        let mut write = Some(super::GroupedWrite { record, preview });
+        GROUP.with(|group| {
+            if let Some(group) = group.borrow_mut().as_mut()
+                && let Some(write) = write.take()
+            {
+                group.push((Arc::clone(backend), write));
+            }
+        });
+        write.map_or(Ok(()), |write| {
+            backend.persist_record_with_preview(write.record, write.preview)
+        })
+    }
+
     /// Whether the backend of `entity_type` was closed on purpose, so a write
     /// it refuses now is part of the stop.
     #[must_use]
@@ -4174,7 +4265,7 @@ impl MykoServerContext {
         backend: Arc<dyn crate::server::Persister>,
         record: &super::EventRecord,
     ) -> Result<(), PersistError> {
-        backend.persist_record(record.clone())?;
+        Self::hand_over(&backend, record.clone(), None)?;
         self.note_unseen_own(&backend, record);
         self.registry.transactions.recorded(record, backend);
         Ok(())
@@ -4212,7 +4303,7 @@ impl MykoServerContext {
                 after,
             ))
         });
-        backend.persist_record_with_preview(record.clone(), preview)?;
+        Self::hand_over(&backend, record.clone(), preview)?;
         self.note_unseen_own(&backend, &record);
         self.registry.transactions.recorded(&record, backend);
         self.remember_partition_row(item, change);
