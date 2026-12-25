@@ -603,6 +603,9 @@ impl Set {
             Content::FinishedTransactions(finished) => self
                 .member(owner, one.key)
                 .is_some_and(|member| member.node == finished.writer),
+            Content::Commands(commands) => self
+                .member(owner, one.key)
+                .is_some_and(|member| member.node == commands.writer),
             Content::Change(change) => {
                 change.is_at_one_level()
                     && Control::of(change).is_ok()

@@ -85,6 +85,7 @@ impl Reading<'_> {
             changes,
             already_undone: self.view.is_undone(whose)?,
             complete: end.is_some(),
+            interrupted: self.is_interrupted(whose)?,
             predates_undo_boundary: first <= self.view.boundary()?,
         })
     }

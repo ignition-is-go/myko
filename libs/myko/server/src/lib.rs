@@ -1081,6 +1081,7 @@ impl MykoServer {
             .collect();
         entity_types.sort_unstable();
         self.persisters.check_types(&entity_types)?;
+        self.persisters.check_one_journal()?;
         let mut loading = self.ctx().load_log();
         start.store.load(&mut loading)?;
         let summary = loading.finish().map_err(|error| error.to_string())?;

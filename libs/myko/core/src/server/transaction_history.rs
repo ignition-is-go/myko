@@ -29,6 +29,8 @@ pub struct TransactionHistory {
     pub changes: Vec<TransactionChange>,
     pub already_undone: bool,
     pub complete: bool,
+    /// Whether a crash interrupted it, so the records are a part of it.
+    pub interrupted: bool,
     pub predates_undo_boundary: bool,
 }
 

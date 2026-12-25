@@ -523,6 +523,10 @@ fn permit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(
             designated_as(owner.nodes, &finished.writer, key),
             Refusal::NotDesignated,
         ),
+        Content::Commands(commands) => allowed(
+            designated_as(owner.nodes, &commands.writer, key),
+            Refusal::NotDesignated,
+        ),
         Content::Change(change) => {
             permit_change(view, kept, change, owner)?;
             agreed(change, owner, &kept.root)

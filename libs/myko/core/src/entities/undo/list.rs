@@ -232,6 +232,7 @@ impl Accumulator {
                 created_at: self.first.created_at,
                 entity_types: kinds,
                 entities_changed: self.keys.len(),
+                interrupted: false,
                 blocked_reason: None,
                 conflicts: Vec::new(),
                 entity_diffs: Arc::new(entity_diffs),

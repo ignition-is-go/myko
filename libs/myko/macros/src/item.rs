@@ -135,7 +135,8 @@ fn generate_get_all_query(
                 // the raw map avoids installing a no-op `select(|_| true)` runtime.
                 Some(
                     ctx.query_context
-                        .store(<#name as #krate::prelude::Eventable>::ENTITY_NAME_STATIC)
+                        .registry()
+                        .get_or_create(<#name as #krate::prelude::Eventable>::ENTITY_NAME_STATIC)
                         .as_ref()
                         .clone()
                         .lock(),
@@ -183,7 +184,7 @@ fn generate_get_by_ids_query(
                 let ids: Vec<std::sync::Arc<str>> = ctx.query.ids.iter()
                     .map(|id| std::sync::Arc::<str>::from(id.clone()))
                     .collect();
-                let store = ctx.query_context.store_for_ids(#name_str, &ids);
+                let store = ctx.query_context.registry().get_or_create(#name_str);
                 Some(#krate::query::build_ids_source_map(&store, &ids))
             }
         }
@@ -423,12 +424,12 @@ fn generate_filter_query(
                         // id filter has nothing left to reject. Testing it
                         // again would scan the id list for every changed row.
                         std::sync::Arc::make_mut(&mut residual).0.id = None;
-                        let store = ctx.query_context.store_for_ids(#name_str, &ids);
+                        let store = ctx.query_context.registry().get_or_create(#name_str);
                         #krate::query::build_ids_source_map(&store, &ids)
                     }
                     #krate::query::QueryRoute::BelongsTo(route) => {
                         #krate::query::build_index_union_source_map(
-                            ctx.query_context.__registry(),
+                            ctx.query_context.registry(),
                             #name_str, route,
                         )
                     }
@@ -521,7 +522,7 @@ fn generate_get_by_id_report(
             {
                 use #krate::prelude::{Eventable, MapExt};
                 let id: std::sync::Arc<str> = self.id.clone().into();
-                let store = ctx.entity_row_source(#name::ENTITY_NAME_STATIC, &id, self);
+                let store = ctx.entity_query_source(#name::ENTITY_NAME_STATIC, self);
                 // The row is handed on as the store holds it. Cloning it
                 // would copy the whole entity for every write and subscriber.
                 store.get(&id).map(move |item| std::sync::Arc::new(

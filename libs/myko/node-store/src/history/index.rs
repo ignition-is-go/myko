@@ -23,6 +23,12 @@
 //! in the way of its undo. No change of a user moves a field that was decided
 //! before, so the undo of such a change leaves the field as it was decided.
 //!
+//! # Commands that are stored in part
+//!
+//! A command that one commit holds whole is not named here. One that a commit
+//! went through is, with its entries, until a statement says that it is at its
+//! end. So the ones that are here when a store opens were interrupted.
+//!
 //! The journal's commit comes first and the index follows it, so the index
 //! never names an entry that is not on the disk. Most of its own commits are
 //! not flushed. A crash takes it back to an earlier number, and the next open
@@ -38,8 +44,8 @@ use std::{
 };
 
 use myko_entry::{
-    CONTROL, Change, Content, Control, Delivery, Edit, FinishedTransactions, Opened, Origin, Root,
-    Subject,
+    CONTROL, Change, Commands, Content, Control, Delivery, Edit, FinishedTransactions, Group,
+    Opened, Origin, Root, Subject,
 };
 use myko_journal::Record;
 use myko_journal_redb::Checked;
@@ -50,7 +56,7 @@ use redb::{
 
 /// Raised when what a table holds changes. A file of another form is made
 /// again.
-const FORM: u64 = 3;
+const FORM: u64 = 4;
 
 /// Entries indexed between two flushes of the index. It bounds what a crash
 /// makes the next open read again.
@@ -93,6 +99,14 @@ const BOUNDARIES: TableDefinition<&str, u64> = TableDefinition::new("boundaries"
 /// Every major that a counted decision named for a package, and the entry
 /// that first did.
 const LEVELS: TableDefinition<(&str, u32), u64> = TableDefinition::new("levels");
+
+/// Each command without an end: the entry that names it, whether an operator
+/// has seen it, its name, its transaction and its user, empty for none.
+const COMMANDS: TableDefinition<[u8; 16], (u64, bool, &str, &str, &str)> =
+    TableDefinition::new("commands");
+/// The entries of each of them, as ranges: its first and its last.
+const COMMAND_ENTRIES: TableDefinition<([u8; 16], u64), u64> =
+    TableDefinition::new("command entries");
 
 const MIGRATED: u8 = 1;
 const REMOVED: u8 = 2;
@@ -141,6 +155,19 @@ impl Place {
     pub fn is_part_of(&self, whose: Whose<'_>) -> bool {
         !self.again && self.whose() == whose
     }
+}
+
+/// A command that is stored in part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unended {
+    pub command: Group,
+    /// The entry that names it.
+    pub began: u64,
+    /// Whether an operator has seen it.
+    pub seen: bool,
+    pub name: std::sync::Arc<str>,
+    pub transaction: std::sync::Arc<str>,
+    pub user: Option<std::sync::Arc<str>>,
 }
 
 /// Where a row's state comes from at one number.
@@ -367,6 +394,8 @@ struct Tables<'t> {
     open: Table<'t, (&'static str, u64), &'static str>,
     boundaries: Table<'t, &'static str, u64>,
     levels: Table<'t, (&'static str, u32), u64>,
+    commands: Table<'t, [u8; 16], (u64, bool, &'static str, &'static str, &'static str)>,
+    command_entries: Table<'t, ([u8; 16], u64), u64>,
     /// The id of each entry, to check what a change names.
     ids: Table<'t, u64, [u8; 32]>,
 }
@@ -387,6 +416,8 @@ impl<'t> Tables<'t> {
             open: txn.open_table(OPEN).map_err(fault)?,
             boundaries: txn.open_table(BOUNDARIES).map_err(fault)?,
             levels: txn.open_table(LEVELS).map_err(fault)?,
+            commands: txn.open_table(COMMANDS).map_err(fault)?,
+            command_entries: txn.open_table(COMMAND_ENTRIES).map_err(fault)?,
             ids: txn.open_table(IDS).map_err(fault)?,
         })
     }
@@ -409,8 +440,49 @@ impl<'t> Tables<'t> {
             Opened::Content(Content::FinishedTransactions(finished)) => {
                 self.finish(number, &finished)
             }
+            Opened::Content(Content::Commands(commands)) => self.commands(number, &commands),
             _ => Ok(()),
         }
+    }
+
+    fn commands(&mut self, number: u64, commands: &Commands) -> Result<(), Fault> {
+        for began in commands.began() {
+            let user = began.user.as_deref().unwrap_or_default();
+            self.commands
+                .insert(
+                    began.command.0,
+                    (number, false, &*began.name, &*began.transaction, user),
+                )
+                .map_err(fault)?;
+            for (first, last) in &began.entries {
+                self.command_entries
+                    .insert((began.command.0, *first), *last)
+                    .map_err(fault)?;
+            }
+        }
+        for Group(ended) in commands.ended() {
+            self.commands.remove(*ended).map_err(fault)?;
+            self.command_entries
+                .retain_in((*ended, 0)..=(*ended, u64::MAX), |_, _| false)
+                .map_err(fault)?;
+        }
+        for Group(seen) in commands.seen() {
+            let held = self.commands.get(*seen).map_err(fault)?.map(|held| {
+                let (began, _, name, transaction, user) = held.value();
+                (
+                    began,
+                    name.to_owned(),
+                    transaction.to_owned(),
+                    user.to_owned(),
+                )
+            });
+            if let Some((began, name, transaction, user)) = held {
+                self.commands
+                    .insert(*seen, (began, true, &*name, &*transaction, &*user))
+                    .map_err(fault)?;
+            }
+        }
+        Ok(())
     }
 
     fn level(&mut self, number: u64, change: &Change) -> Result<(), Fault> {
@@ -432,6 +504,11 @@ impl<'t> Tables<'t> {
             return Ok(());
         };
         let (ty, id) = (&*change.ty.name, &**id);
+        if self.commands.get(change.group.0).map_err(fault)?.is_some() {
+            self.command_entries
+                .insert((change.group.0, number), number)
+                .map_err(fault)?;
+        }
         let migrated = change.migration(root).is_some();
         let removal = matches!(change.edit, Edit::Remove(_));
         let is_decided = change.authority.decision().is_some();
@@ -798,7 +875,45 @@ impl View {
         self.table(BOUNDARIES)?;
         self.table(LEVELS)?;
         self.table(IDS)?;
+        self.table(COMMANDS)?;
+        self.table(COMMAND_ENTRIES)?;
         Ok(())
+    }
+
+    /// Every command without an end that an entry up to `until` names, the
+    /// oldest first.
+    pub fn commands(&self, until: u64) -> Result<Vec<Unended>, Fault> {
+        let mut found = Vec::new();
+        for command in self.table(COMMANDS)?.iter().map_err(fault)? {
+            let (command, held) = command.map_err(fault)?;
+            let (began, seen, name, transaction, user) = held.value();
+            if began <= until {
+                found.push(Unended {
+                    command: Group(command.value()),
+                    began,
+                    seen,
+                    name: name.into(),
+                    transaction: transaction.into(),
+                    user: Some(user).filter(|user| !user.is_empty()).map(Into::into),
+                });
+            }
+        }
+        found.sort_by_key(|found| found.began);
+        Ok(found)
+    }
+
+    /// The number of each entry of `command`, which has no end.
+    pub fn entries_of(&self, command: Group) -> Result<Vec<u64>, Fault> {
+        let mut numbers = Vec::new();
+        for range in self
+            .table(COMMAND_ENTRIES)?
+            .range((command.0, 0)..=(command.0, u64::MAX))
+            .map_err(fault)?
+        {
+            let (key, last) = range.map_err(fault)?;
+            numbers.extend(key.value().1..=last.value());
+        }
+        Ok(numbers)
     }
 
     /// The first entry of `whose`, and the one that says it is at its end.

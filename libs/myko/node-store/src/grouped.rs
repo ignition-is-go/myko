@@ -145,24 +145,6 @@ impl<J: Journal> Grouped<J> {
         self.waiting.borrow().batch.len()
     }
 
-    /// Takes back every record after the first `count` that wait, so none of
-    /// them reaches the disk. They must have been in no flush, not in one that
-    /// failed either, because its records can be stored all the same.
-    ///
-    /// A node that wrote them has them in its state, so its owner opens
-    /// another one.
-    ///
-    /// NOTE(ts): no reply of a walk may be taken in between the count and this.
-    /// It writes notes, and those take all that waits to the disk with them.
-    pub(crate) fn take_back(&self, count: usize) -> Result<(), JournalError> {
-        let mut batch = std::mem::take(&mut *self.waiting.borrow_mut()).batch;
-        batch.truncate(count);
-        let mut index = MemoryJournal::default();
-        index.commit(batch.clone())?;
-        *self.waiting.borrow_mut() = Waiting { batch, index };
-        Ok(())
-    }
-
     /// The place of the newest record that waits for a flush. It is not on
     /// the disk, so it is for this crate alone.
     pub(crate) fn newest(&self) -> Option<ChainHead> {

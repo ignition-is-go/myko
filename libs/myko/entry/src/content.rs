@@ -24,6 +24,7 @@ const CHANGE: &str = "myko/change/5";
 const RECEIPT: &str = "myko/receipt/2";
 const CHANGE_NODES: &str = "myko/change-nodes/1";
 const FINISHED: &str = "myko/finished/1";
+const COMMANDS: &str = "myko/commands/1";
 
 /// A random value hashed with the content, so a holder of the header cannot
 /// confirm a guess at the content. It also keeps two foundings with equal
@@ -41,7 +42,7 @@ pub struct Millis(pub u64);
 pub struct WallTime(pub u64);
 
 /// The command that produced an entry. Entries of one group apply together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Group(pub [u8; 16]);
 
 /// Content as written: the salt and the bytes the header's hash covers.
@@ -103,7 +104,7 @@ impl Sealed {
         match Reader::any(&self.bytes) {
             Ok((FOUND_PRINCIPAL, _)) => founds == Some(RootKind::Principal),
             Ok((FOUND_THING, _)) => founds == Some(RootKind::Thing),
-            Ok((CHANGE | RECEIPT | CHANGE_NODES | FINISHED, _)) => founds.is_none(),
+            Ok((CHANGE | RECEIPT | CHANGE_NODES | FINISHED | COMMANDS, _)) => founds.is_none(),
             Ok((other, _)) => founds.is_none() || !Statement::is_kind(other),
             Err(_) => false,
         }
@@ -134,6 +135,7 @@ pub enum Content {
     Receipt(Receipt),
     ChangeNodes(ListChange),
     FinishedTransactions(FinishedTransactions),
+    Commands(Commands),
     Statement(Box<Statement>),
 }
 
@@ -150,6 +152,7 @@ impl Content {
             RECEIPT => Self::Receipt(Receipt::read(reader)?),
             CHANGE_NODES => Self::ChangeNodes(ListChange::read(reader)?),
             FINISHED => Self::FinishedTransactions(FinishedTransactions::read(reader)?),
+            COMMANDS => Self::Commands(Commands::read(reader)?),
             other => {
                 return Ok(Statement::read(other, reader)?
                     .map(|statement| Self::Statement(Box::new(statement))));
@@ -192,6 +195,11 @@ impl Content {
             Self::FinishedTransactions(finished) => {
                 let mut writer = Writer::new(FINISHED);
                 finished.write(&mut writer);
+                writer.finish()
+            }
+            Self::Commands(commands) => {
+                let mut writer = Writer::new(COMMANDS);
+                commands.write(&mut writer);
                 writer.finish()
             }
             Self::Statement(statement) => statement.encode(),
@@ -682,6 +690,154 @@ impl FinishedTransactions {
     }
 }
 
+/// A node's statement about commands of its own that reached its journal in
+/// parts.
+///
+/// A journal can be cut between two entries of one command. So the commit that
+/// holds the first part of a command, and not its end, names the command here.
+/// A later statement names it once more when it is at its end. A command that
+/// was named and has no end when the node starts again was interrupted. A
+/// command that is stored in one commit is never named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commands {
+    pub writer: NodeId,
+    began: Vec<Began>,
+    ended: Vec<Group>,
+    seen: Vec<Group>,
+}
+
+/// A command whose end is not stored yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Began {
+    pub command: Group,
+    pub name: Arc<str>,
+    pub transaction: Arc<str>,
+    /// `None` when no person ran it.
+    pub user: Option<Arc<str>>,
+    /// Its entries before this statement, as ranges of numbers in this chain,
+    /// each with its first and its last.
+    pub entries: Vec<(u64, u64)>,
+}
+
+impl Commands {
+    /// `None` when no command is named, or one is named twice in one list.
+    /// `seen` are the interrupted commands that an operator has dealt with.
+    #[must_use]
+    pub fn new(
+        writer: NodeId,
+        mut began: Vec<Began>,
+        mut ended: Vec<Group>,
+        mut seen: Vec<Group>,
+    ) -> Option<Self> {
+        began.sort_by_key(|began| began.command);
+        ended.sort_unstable();
+        seen.sort_unstable();
+        let commands = Self {
+            writer,
+            began,
+            ended,
+            seen,
+        };
+        commands.checked().ok()
+    }
+
+    #[must_use]
+    pub fn began(&self) -> &[Began] {
+        &self.began
+    }
+
+    #[must_use]
+    pub fn ended(&self) -> &[Group] {
+        &self.ended
+    }
+
+    #[must_use]
+    pub fn seen(&self) -> &[Group] {
+        &self.seen
+    }
+
+    fn checked(self) -> Result<Self, Malformed> {
+        const ORDERED: &str = "commands are named once and in order";
+        strictly_ascending(&self.began, |began| began.command, ORDERED)?;
+        strictly_ascending(&self.ended, |ended| *ended, ORDERED)?;
+        strictly_ascending(&self.seen, |seen| *seen, ORDERED)?;
+        if self.began.is_empty() && self.ended.is_empty() && self.seen.is_empty() {
+            return Err(Malformed::Invalid("a statement names at least one command"));
+        }
+        let ordered = |began: &Began| {
+            began.entries.iter().all(|(first, last)| first <= last)
+                && began
+                    .entries
+                    .windows(2)
+                    .all(|pair| matches!(pair, [left, right] if left.1 < right.0))
+        };
+        if !self.began.iter().all(ordered) {
+            return Err(Malformed::Invalid(
+                "the entries of a command are ranges in order",
+            ));
+        }
+        Ok(self)
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        let group = |writer: &mut Writer, group: &Group| {
+            writer.bytes(&group.0);
+        };
+        writer.text(&self.writer.to_string());
+        writer.list(&self.began, |writer, began| {
+            writer
+                .bytes(&began.command.0)
+                .text(&began.name)
+                .text(&began.transaction);
+            match &began.user {
+                None => writer.tag(0),
+                Some(user) => writer.tag(1).text(user),
+            };
+            writer.list(&began.entries, |writer, (first, last)| {
+                writer.u64(*first).u64(*last);
+            });
+        });
+        writer.list(&self.ended, group).list(&self.seen, group);
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Self {
+            writer: NodeId::parse(reader.text("the writer")?)?,
+            began: reader.list("the commands that began", |reader| {
+                Ok(Began {
+                    command: read_group(reader)?,
+                    name: reader.text("a command's name")?.into(),
+                    transaction: reader.text("its transaction")?.into(),
+                    user: match reader.tag("its user")? {
+                        0 => None,
+                        1 => Some(reader.text("its user")?.into()),
+                        tag => {
+                            return Err(Malformed::UnknownTag {
+                                what: "command user",
+                                tag,
+                            });
+                        }
+                    },
+                    entries: reader.list("its entries", |reader| {
+                        Ok((reader.u64("a first entry")?, reader.u64("a last entry")?))
+                    })?,
+                })
+            })?,
+            ended: reader.list("the commands that ended", read_group)?,
+            seen: reader.list("the commands that were seen", read_group)?,
+        }
+        .checked()
+    }
+}
+
+fn read_group(reader: &mut Reader<'_>) -> Result<Group, Malformed> {
+    reader
+        .bytes("the group")?
+        .try_into()
+        .map(Group)
+        .map_err(|_| Malformed::Invalid("a group is 16 bytes"))
+}
+
 /// One change to one entity or edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -777,11 +933,7 @@ impl Change {
                     });
                 }
             },
-            group: reader
-                .bytes("the group")?
-                .try_into()
-                .map(Group)
-                .map_err(|_| Malformed::Invalid("a group is 16 bytes"))?,
+            group: read_group(reader)?,
             origin: match reader.tag("the origin")? {
                 0 => None,
                 1 => Some(Origin::read(reader)?),

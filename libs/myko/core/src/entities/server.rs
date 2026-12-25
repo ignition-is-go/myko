@@ -42,7 +42,10 @@ impl QueryHandler for GetConnectedServer {
             .host_id
             .to_string()
             .into();
-        let store = ctx.query_context.store(Server::ENTITY_NAME_STATIC);
+        let store = ctx
+            .query_context
+            .registry()
+            .get_or_create(Server::ENTITY_NAME_STATIC);
         Some(crate::query::build_ids_source_map(&store, &[host_id]))
     }
 }
@@ -67,7 +70,8 @@ impl QueryHandler for GetPeerServers {
         let host_id = ctx.query_context.query_context.req.host_id.to_string();
         let store = ctx
             .query_context
-            .store(Server::ENTITY_NAME_STATIC)
+            .registry()
+            .get_or_create(Server::ENTITY_NAME_STATIC)
             .as_ref()
             .clone()
             .lock();

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use dashmap::DashMap;
 
-use super::{EntityStore, reads};
+use super::EntityStore;
 
 /// Central registry holding all entity stores.
 ///
@@ -42,7 +42,7 @@ pub struct StoreRegistry {
     /// Indexes derived from these stores, by what they index. They are
     /// costly to rebuild, so they live as long as the stores do, and they
     /// index this registry's stores only.
-    indexes: DashMap<String, Index, ahash::RandomState>,
+    indexes: DashMap<String, Arc<dyn std::any::Any + Send + Sync>, ahash::RandomState>,
     /// The relationship index over the stores this registry owns.
     relations: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// Read through [`Self::in_order`]: a partition registry uses root's.
@@ -50,9 +50,6 @@ pub struct StoreRegistry {
     /// Read through [`Self::unloaded`]: a partition registry uses root's.
     unloaded: Arc<super::unloaded::Unloaded>,
 }
-
-/// An index, and what it reads.
-type Index = (Arc<dyn std::any::Any + Send + Sync>, Arc<reads::Reads>);
 
 /// What makes a registry the registry of one partition: the stores of
 /// partitioned entity types live here, in the partition's scheduling domain,
@@ -180,7 +177,7 @@ impl StoreRegistry {
     pub(crate) fn declare_partitioned(&self, is_partitioned: IsPartitioned) {
         for entity_type in crate::item::registered_entity_types() {
             if !is_partitioned(entity_type) {
-                drop(self.store_of(entity_type));
+                drop(self.get_or_create(entity_type));
             }
         }
         drop(self.partitioned.set(is_partitioned));
@@ -226,30 +223,20 @@ impl StoreRegistry {
         build: impl FnOnce(&Self) -> Arc<T>,
     ) -> Arc<T> {
         if let Some(index) = self.indexes.get(&key)
-            && let (index, reads) = index.value()
-            && let Ok(index) = Arc::clone(index).downcast::<T>()
+            && let Ok(index) = Arc::clone(index.value()).downcast::<T>()
         {
-            reads::note_all_of(reads);
             return index;
         }
         let owner = self.owner(entity_type);
         // Built in this registry's domain whichever thread asks first: a
         // root index asked for while a partition's domain is ambient would
         // otherwise join that partition and write root's buckets from it.
-        let reads = Arc::new(reads::Reads::default());
-        reads.note_type(entity_type);
-        let index =
-            reads::reading_for(Some(Arc::clone(&reads)), || self.born_here(|| build(owner)));
+        let index = self.born_here(|| build(owner));
         let erased: Arc<dyn std::any::Any + Send + Sync> = index.clone();
         // A racing build loses to the first one stored.
-        let (stored, reads) = self
-            .indexes
-            .entry(key)
-            .or_insert((erased, reads))
-            .value()
-            .clone();
-        reads::note_all_of(&reads);
-        stored.downcast::<T>().unwrap_or(index)
+        Arc::clone(self.indexes.entry(key).or_insert(erased).value())
+            .downcast::<T>()
+            .unwrap_or(index)
     }
 
     /// Run `build` with this registry's domain ambient: a partition's
@@ -267,7 +254,7 @@ impl StoreRegistry {
     pub(crate) fn indexes_of<T: Send + Sync + 'static>(&self) -> Vec<Arc<T>> {
         self.indexes
             .iter()
-            .filter_map(|entry| Arc::clone(&entry.value().0).downcast::<T>().ok())
+            .filter_map(|entry| Arc::clone(entry.value()).downcast::<T>().ok())
             .collect()
     }
 
@@ -284,6 +271,16 @@ impl StoreRegistry {
         self.partition
             .as_ref()
             .map_or(&self.unloaded, |partition| partition.root.unloaded())
+    }
+
+    /// One row, as it is now.
+    #[must_use]
+    pub fn one_row(
+        &self,
+        entity_type: &str,
+        id: &Arc<str>,
+    ) -> Option<Arc<dyn crate::item::AnyItem>> {
+        self.get(entity_type)?.get_value(id)
     }
 
     /// Keeps others from writing `rows` until the guards are dropped, so that
@@ -328,19 +325,10 @@ impl StoreRegistry {
     /// Get or create an entity store for the given type.
     ///
     /// Creates a new store if one doesn't exist for this type.
-    ///
-    /// An operation that calls this rests on every row of the type.
     #[must_use]
     pub fn get_or_create(&self, entity_type: &str) -> Arc<EntityStore> {
-        reads::note_type(entity_type);
-        self.store_of(entity_type)
-    }
-
-    /// As [`Self::get_or_create`], for a caller that reads nothing of it that
-    /// an answer rests on, or notes itself what it reads.
-    pub(crate) fn store_of(&self, entity_type: &str) -> Arc<EntityStore> {
         if let Some(root) = self.shared(entity_type) {
-            return root.store_of(entity_type);
+            return root.get_or_create(entity_type);
         }
         if self
             .partitioned
@@ -376,31 +364,12 @@ impl StoreRegistry {
     }
 
     /// Get an entity store if it exists.
-    ///
-    /// An operation that calls this rests on every row of the type.
     #[must_use]
     pub fn get(&self, entity_type: &str) -> Option<Arc<EntityStore>> {
-        reads::note_type(entity_type);
-        self.existing(entity_type)
-    }
-
-    /// As [`Self::get`], for a caller as in [`Self::store_of`].
-    pub(crate) fn existing(&self, entity_type: &str) -> Option<Arc<EntityStore>> {
         if let Some(root) = self.shared(entity_type) {
-            return root.existing(entity_type);
+            return root.get(entity_type);
         }
         self.stores.get(entity_type).map(|r| r.clone())
-    }
-
-    /// One row. An operation that calls this rests on that row.
-    #[must_use]
-    pub fn one_row(
-        &self,
-        entity_type: &str,
-        id: &Arc<str>,
-    ) -> Option<Arc<dyn crate::item::AnyItem>> {
-        reads::note_row(entity_type, id);
-        self.existing(entity_type)?.get_value(id)
     }
 
     /// Fork stores touched by a proposal while sharing untouched, read-only stores.
@@ -422,7 +391,7 @@ impl StoreRegistry {
             .collect();
         for kind in types {
             let copy = Arc::new(crate::store::EntityStore::new());
-            if let Some(original) = self.existing(kind) {
+            if let Some(original) = self.get(kind) {
                 copy.insert_many(original.snapshot());
             }
             for item in deletes.iter().filter(|item| item.entity_type() == kind) {

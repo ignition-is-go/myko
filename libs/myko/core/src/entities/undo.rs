@@ -9,7 +9,6 @@ use crate::{
     item::AnyItem,
     prelude::*,
     server::TransactionHistory,
-    store::RestsOn,
     wire::MEventType,
 };
 
@@ -94,11 +93,7 @@ impl CommandHandler for UndoTransaction {
             fresh::act_on(
                 ctx.__server_ctx(),
                 || Ok(()),
-                |rests_on, since| fresh::settle(&ctx, rests_on, since),
-                &RestsOn {
-                    transactions: std::iter::once(self.transaction_id.as_str().into()).collect(),
-                    ..RestsOn::default()
-                },
+                || fresh::settle(&ctx),
                 || {
                     fresh_history(&ctx)?
                         .user_transaction_history(&user, &self.transaction_id, &[])
@@ -177,8 +172,7 @@ pub fn undo_latest_matching(
         fresh::act_on(
             ctx.__server_ctx(),
             || is_at_rest(&ctx, &user),
-            |rests_on, since| fresh::settle(&ctx, rests_on, since),
-            &fresh::all_of(&user),
+            || fresh::settle(&ctx),
             latest,
             |found| fresh::Relies {
                 histories: found.iter().collect(),
@@ -270,7 +264,7 @@ fn reverse(
     let undo = ctx.clone().for_undo(target);
     // The reversal, its receipt and its end are stored as one, so a crash
     // cannot leave a part that nobody could undo or finish.
-    crate::server::MykoServerContext::persist_whole(
+    ctx.__server_ctx().persist_whole(
         (undo.tx(), user),
         || undo.emit_replace_any_batch(upserts, deletes),
         |error| failure(&undo, error),
@@ -360,7 +354,8 @@ fn prepare_changes(
     prepare_changes_with(ctx, history, |key| {
         ctx.__server_ctx()
             .registry
-            .one_row(&key.item_type, &key.item_id)
+            .get(&key.item_type)
+            .and_then(|store| store.get_value(&key.item_id))
     })
 }
 

@@ -41,15 +41,6 @@ impl ReportContext {
         entity_type: &str,
         query: &dyn std::any::Any,
     ) -> crate::query::FilteredCellMap {
-        self.server_ctx
-            .noting(|| self.entity_query_source_noted(entity_type, query))
-    }
-
-    fn entity_query_source_noted(
-        &self,
-        entity_type: &str,
-        query: &dyn std::any::Any,
-    ) -> crate::query::FilteredCellMap {
         let context = crate::query::QueryBuildContext::new(
             Arc::new(crate::query::QueryContext {
                 req: self.__request().clone(),
@@ -72,34 +63,6 @@ impl ReportContext {
             &self.store_registry,
         )
     }
-
-    /// As [`Self::entity_query_source`], for a report of the one row `id`.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn entity_row_source(
-        &self,
-        entity_type: &str,
-        id: &Arc<str>,
-        query: &dyn std::any::Any,
-    ) -> crate::query::FilteredCellMap {
-        if crate::query::has_entity_source(entity_type)
-            || self
-                .__request()
-                .read_access()
-                .filtering(entity_type)
-                .is_some()
-        {
-            return self.entity_query_source(entity_type, query);
-        }
-        self.server_ctx
-            .noting(|| crate::store::reads::note_row(entity_type, id));
-        self.store_registry
-            .store_of(entity_type)
-            .as_ref()
-            .clone()
-            .lock()
-    }
-
     #[must_use]
     pub fn new(req: Arc<RequestContext>, server_ctx: Arc<MykoServerContext>) -> Self {
         let store_registry = server_ctx.registry.clone();

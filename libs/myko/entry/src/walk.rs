@@ -130,7 +130,7 @@ impl Content {
             // NOTE(ts): it names users and their transactions, which one who
             // reads a part only may not know. They are told that its header is
             // no change, as they are of a grant.
-            Self::FinishedTransactions(_) => false,
+            Self::FinishedTransactions(_) | Self::Commands(_) => false,
         }
     }
 }

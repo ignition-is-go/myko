@@ -6,12 +6,10 @@
 //! store that takes a write in that time joins the operation, and tells it
 //! later what became of its writes. The thread itself waits for nothing.
 //!
-//! A command also rests on what it read. Others see a change as soon as it is
-//! in memory, and a kill can take it back until it is on the disk. So the
-//! operation notes what it reads, see [`Reads`], and tells the stores at its
-//! end. Each saves the operation with, or after, every change that it can have
-//! seen. A command that wrote nothing has an answer too, such as "not found"
-//! or "none deleted", and waits for the same.
+//! A command that wrote nothing has an answer too, such as "not found" or
+//! "none deleted". It can rest on a change that is in memory and not yet on
+//! the disk. So it waits until all that waited when it ended is stored. With
+//! nothing waiting it is answered at once.
 //!
 //! A store that never joins makes nobody wait. The Postgres persister is one.
 
@@ -23,8 +21,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-
-use crate::store::{Reads, RestsOn, reads};
 
 /// Whether this process has a store that joins operations.
 static JOINED: AtomicBool = AtomicBool::new(false);
@@ -38,7 +34,8 @@ thread_local! {
 pub struct OperationId(u64);
 
 impl OperationId {
-    /// One that no other has.
+    /// An id that no operation has. A store takes one for somebody who waits
+    /// and is no operation.
     #[must_use]
     pub fn fresh() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -53,9 +50,9 @@ pub enum NotStored {
     Refused(String),
     /// Nothing says that it is stored, and the store may still store it.
     Unknown(String),
-    /// The operation wrote nothing. What it read can hold changes of others
-    /// that a kill takes back, and nothing says that they are stored.
-    RestsOn(String),
+    /// The operation wrote nothing. What was written before its end is not
+    /// known to be stored, and a kill can take it back.
+    Before(String),
 }
 
 impl fmt::Display for NotStored {
@@ -66,9 +63,9 @@ impl fmt::Display for NotStored {
                 formatter,
                 "the change is not known to be on the disk, and may still be stored: {why}"
             ),
-            Self::RestsOn(why) => write!(
+            Self::Before(why) => write!(
                 formatter,
-                "the answer rests on changes that are not known to be on the disk: {why}"
+                "what was written before this answer is not known to be on the disk: {why}"
             ),
         }
     }
@@ -79,27 +76,15 @@ impl std::error::Error for NotStored {}
 /// What runs once a store knows what became of an operation.
 pub type WhenStored = Box<dyn FnOnce(Result<(), NotStored>) + Send>;
 
-/// How an operation, or a part of it, is at its end.
-#[derive(Clone, Debug)]
-pub struct End {
-    /// Whether it wrote something here.
-    pub wrote: bool,
-    /// What it read, or changed after it had seen it.
-    pub rests_on: Arc<RestsOn>,
-}
-
 /// A store whose writes an answer waits for.
 pub trait StoresOperations: Send + Sync {
-    /// The operation `id` writes nothing more here. All it wrote is stored
-    /// with, or after, every change of another operation that `end` says it
-    /// rests on. Calls `then` once both are on the disk, or with why that is
-    /// not so. It must not block.
-    fn ended(&self, id: OperationId, end: End, then: WhenStored);
+    /// The operation `id` writes nothing more here. Calls `then` once all it
+    /// wrote is on the disk, or with why that is not so. It must not block.
+    fn ended(&self, id: OperationId, then: WhenStored);
 
-    /// What the operation wrote so far is a whole of its own. The store saves
-    /// it as if the operation were at its end, and what it writes later after
-    /// it.
-    fn stands(&self, id: OperationId, end: End);
+    /// Calls `then` once all that waits now is on the disk, or with why that
+    /// is not so. The operation wrote nothing here. It must not block.
+    fn ended_without_a_write(&self, id: OperationId, then: WhenStored);
 
     /// Whether nothing waits for the disk.
     fn is_settled(&self) -> bool;
@@ -122,10 +107,8 @@ type Stores = Mutex<Vec<Arc<dyn StoresOperations>>>;
 
 struct Shared {
     id: OperationId,
-    /// What to call it, for those who wait for it.
+    /// What to call it.
     name: OnceLock<Arc<str>>,
-    /// What it read so far.
-    reads: Arc<Reads>,
     stores: Stores,
     /// The stores of the rows it can have read.
     rests_on: Stores,
@@ -152,19 +135,17 @@ impl Drop for Shared {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        // One that wrote nothing and that nobody hears of is done.
-        if then.is_none() && wrote_to.is_empty() {
+        // Nobody hears an answer, so nobody has to know what it rests on.
+        if then.is_none() {
             read_from.clear();
         }
         read_from.retain(|store| !holds(&wrote_to, store));
-        if wrote_to.is_empty() && read_from.is_empty() {
-            if let Some(then) = then {
-                then(Ok(()));
-            }
-            return;
-        }
-        let rests_on = Arc::new(self.reads.rests_on());
-        end(self.id, wrote_to, read_from, &rests_on, then);
+        let ends = wrote_to
+            .into_iter()
+            .map(|store| (store, true))
+            .chain(read_from.into_iter().map(|store| (store, false)));
+        let then = then.unwrap_or_else(|| Box::new(drop));
+        end(self.id, ends.collect(), then);
     }
 }
 
@@ -172,110 +153,63 @@ fn holds(stores: &[Arc<dyn StoresOperations>], store: &Arc<dyn StoresOperations>
     stores.iter().any(|held| Arc::ptr_eq(held, store))
 }
 
-/// Tells each store that the operation is at its end, and calls `then` once
-/// all of them answered.
-///
-/// Those it only read from are first. Its writes in one store must not be on
-/// the disk before the changes in another that they rest on.
-fn end(
-    id: OperationId,
-    wrote_to: Vec<Arc<dyn StoresOperations>>,
-    read_from: Vec<Arc<dyn StoresOperations>>,
-    rests_on: &Arc<RestsOn>,
-    then: Option<WhenStored>,
-) {
-    let then = then.unwrap_or_else(|| Box::new(drop));
-    let read = End {
-        wrote: false,
-        rests_on: Arc::clone(rests_on),
-    };
-    let wrote = End {
-        wrote: true,
-        rests_on: Arc::clone(rests_on),
-    };
-    if wrote_to.is_empty() || read_from.is_empty() {
-        let (stores, end) = if wrote_to.is_empty() {
-            (read_from, read)
-        } else {
-            (wrote_to, wrote)
-        };
-        tell(id, stores, &end, then);
-        return;
-    }
-    tell(
-        id,
-        read_from,
-        &read,
-        Box::new(move |rests| {
-            tell(
-                id,
-                wrote_to,
-                &wrote,
-                Box::new(move |own| then(both(own, rests))),
-            );
-        }),
-    );
-}
-
-/// Tells `stores` how the operation is at its end, and calls `then` once all
-/// of them answered.
-fn tell(id: OperationId, mut stores: Vec<Arc<dyn StoresOperations>>, end: &End, then: WhenStored) {
+/// Tells each store that the operation is at its end and whether it wrote
+/// there, and calls `then` once all of them answered.
+fn end(id: OperationId, mut stores: Vec<(Arc<dyn StoresOperations>, bool)>, then: WhenStored) {
     struct Left {
         then: Option<WhenStored>,
         stores: usize,
-        outcome: Option<Result<(), NotStored>>,
+        outcome: Result<(), NotStored>,
     }
-    if stores.len() == 1
-        && let Some(store) = stores.pop()
-    {
-        store.ended(id, end.clone(), then);
+    let tell = |(store, wrote): (Arc<dyn StoresOperations>, bool), then| {
+        if wrote {
+            store.ended(id, then);
+        } else {
+            store.ended_without_a_write(id, then);
+        }
+    };
+    if stores.len() <= 1 {
+        match stores.pop() {
+            Some(store) => tell(store, then),
+            None => then(Ok(())),
+        }
         return;
     }
     let left = Arc::new(Mutex::new(Left {
         then: Some(then),
         stores: stores.len(),
-        outcome: None,
+        outcome: Ok(()),
     }));
     for store in stores {
         let left = Arc::clone(&left);
-        store.ended(
-            id,
-            end.clone(),
+        tell(
+            store,
             Box::new(move |outcome: Result<(), NotStored>| {
                 let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
                 left.stores = left.stores.saturating_sub(1);
-                let outcome = match left.outcome.take() {
-                    Some(earlier) => both(earlier, outcome),
-                    None => outcome,
+                left.outcome = match (std::mem::replace(&mut left.outcome, Ok(())), outcome) {
+                    (Err(NotStored::Before(why)), Ok(()))
+                    | (Ok(()), Err(NotStored::Before(why))) => Err(NotStored::Before(why)),
+                    // One store refused its part and another may have the
+                    // rest, so nobody can say that nothing is stored.
+                    (Err(first), Ok(())) | (Ok(()), Err(first)) => {
+                        Err(NotStored::Unknown(first.to_string()))
+                    }
+                    // What it says of its own writes comes first.
+                    (Err(NotStored::Before(_)), Err(own)) => Err(own),
+                    (Err(first), Err(_)) => Err(first),
+                    (Ok(()), Ok(())) => Ok(()),
                 };
-                let then = if left.stores == 0 {
-                    left.then.take()
-                } else {
-                    None
-                };
-                left.outcome = Some(outcome.clone());
+                if left.stores > 0 {
+                    return;
+                }
+                let done = left.then.take().map(|then| (then, left.outcome.clone()));
                 drop(left);
-                if let Some(then) = then {
+                if let Some((then, outcome)) = done {
                     then(outcome);
                 }
             }),
         );
-    }
-}
-
-/// What two stores say of one operation, in one.
-fn both(first: Result<(), NotStored>, second: Result<(), NotStored>) -> Result<(), NotStored> {
-    match (first, second) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(NotStored::RestsOn(why)), Ok(())) | (Ok(()), Err(NotStored::RestsOn(why))) => {
-            Err(NotStored::RestsOn(why))
-        }
-        // One store refused its part and another may have the rest, so nobody
-        // can say that nothing is stored.
-        (Err(why), Ok(())) | (Ok(()), Err(why)) => Err(NotStored::Unknown(why.to_string())),
-        // What it says of its own writes comes first.
-        (Err(NotStored::RestsOn(_)), Err(own)) => Err(own),
-        (Err(first), Err(_)) => Err(first),
     }
 }
 
@@ -284,7 +218,6 @@ impl Operation {
         Self(Arc::new(Shared {
             id: OperationId::fresh(),
             name: OnceLock::new(),
-            reads: Arc::default(),
             stores: Mutex::default(),
             rests_on: Mutex::default(),
             then: Mutex::default(),
@@ -316,36 +249,9 @@ impl Operation {
         self.0.name.get().cloned()
     }
 
-    /// Names it, and says whether it had no name before.
-    pub(crate) fn set_name(&self, name: &Arc<str>) -> bool {
-        self.0.name.set(Arc::clone(name)).is_ok()
-    }
-
-    /// Whether `store` has writes of the operation.
-    #[must_use]
-    pub fn wrote_to(&self, store: &Arc<dyn StoresOperations>) -> bool {
-        let stores = self.0.stores.lock().unwrap_or_else(PoisonError::into_inner);
-        holds(&stores, store)
-    }
-
-    /// Says that what the operation wrote so far is a whole of its own.
-    pub(crate) fn stands(&self) {
-        let stores = self
-            .0
-            .stores
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if stores.is_empty() {
-            return;
-        }
-        let end = End {
-            wrote: true,
-            rests_on: Arc::new(self.0.reads.rests_on()),
-        };
-        for store in stores {
-            store.stands(self.0.id, end.clone());
-        }
+    /// Names it, unless it has a name.
+    pub(crate) fn set_name(&self, name: &Arc<str>) {
+        self.0.name.get_or_init(|| Arc::clone(name));
     }
 
     /// Adds `store` to those the operation waits for. A store calls this for
@@ -364,11 +270,8 @@ impl Operation {
     /// waited for. Inside another operation it is a part of that one, which
     /// then has all to wait for.
     pub fn run<R>(work: impl FnOnce() -> R) -> (R, Unstored) {
-        if let Some(operation) = Self::current() {
-            // Also when it is called by what a write set off.
-            let reads = Arc::clone(&operation.0.reads);
-            drop(operation);
-            return (reads::reading_for(Some(reads), work), Unstored(None));
+        if CURRENT.with(|current| current.borrow().is_some()) {
+            return (work(), Unstored(None));
         }
         let operation = Self::new();
         let done = Self::within(Some(operation.clone()), work);
@@ -389,9 +292,8 @@ impl Operation {
                 drop(inner);
             }
         }
-        let reads = operation.as_ref().map(|it| Arc::clone(&it.0.reads));
         let _restore = Restore(CURRENT.with(|current| current.replace(operation)));
-        reads::reading_for(reads, work)
+        work()
     }
 }
 
@@ -479,11 +381,13 @@ mod tests {
     struct Held(Mutex<Vec<(OperationId, WhenStored)>>, AtomicBool);
 
     impl StoresOperations for Held {
-        fn ended(&self, id: OperationId, _: End, then: WhenStored) {
+        fn ended(&self, id: OperationId, then: WhenStored) {
             self.0.lock().unwrap().push((id, then));
         }
 
-        fn stands(&self, _: OperationId, _: End) {}
+        fn ended_without_a_write(&self, id: OperationId, then: WhenStored) {
+            self.ended(id, then);
+        }
 
         fn is_settled(&self) -> bool {
             !self.1.load(Ordering::Relaxed)
@@ -540,10 +444,9 @@ mod tests {
         let told = heard(Operation::run(reads).1);
         two.answer(Ok(()));
         assert!(told.try_recv().is_err());
-        one.answer(Err(NotStored::RestsOn("late".into())));
-        assert_eq!(told.try_recv(), Ok(Err(NotStored::RestsOn("late".into()))));
-        // A store it wrote to is asked once, and after those it read from. What
-        // it says of its own writes comes first.
+        one.answer(Err(NotStored::Before("late".into())));
+        assert_eq!(told.try_recv(), Ok(Err(NotStored::Before("late".into()))));
+        // A store it wrote to is asked once, and its own writes come first.
         let told = heard(
             Operation::run(|| {
                 reads();
@@ -551,9 +454,8 @@ mod tests {
             })
             .1,
         );
-        assert_eq!((one.count(), two.count()), (0, 1));
-        two.answer(Err(NotStored::RestsOn("late".into())));
-        assert_eq!(one.count(), 1);
+        assert_eq!((one.count(), two.count()), (1, 1));
+        two.answer(Err(NotStored::Before("late".into())));
         one.answer(Err(NotStored::Unknown("own".into())));
         assert_eq!(told.try_recv(), Ok(Err(NotStored::Unknown("own".into()))));
     }

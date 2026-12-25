@@ -2357,7 +2357,8 @@ impl GraphIndex {
     /// Whether the entity exists, also where this server did not load it.
     fn exists(&self, entity: &EntityRef) -> bool {
         self.registry
-            .one_row(&entity.entity_type, &entity.id)
+            .get(&entity.entity_type)
+            .and_then(|store| store.get_value(&entity.id))
             .is_some()
             || self
                 .registry
@@ -2723,7 +2724,6 @@ impl GraphIndex {
                 validate(&context, candidate)?;
             }
             if registration.pair_policy == PairPolicy::Unique {
-                crate::store::reads::note_type(registration.edge_type);
                 let scope = (registration.extract_scope)(candidate)?;
                 let key = Self::pair_key(registration, &endpoints, scope);
                 let state = self
@@ -3110,19 +3110,6 @@ impl GraphIndex {
                 let Some(edges) = state.edge_types.get(edge_type) else {
                     continue;
                 };
-                // Also when there is none: one that is deleted and not on the
-                // disk yet would be back after a kill.
-                if [
-                    (&registration.endpoints[0], registration.a_delete),
-                    (&registration.endpoints[1], registration.b_delete),
-                ]
-                .into_iter()
-                .any(|(at, policy)| {
-                    policy != EndpointDeletePolicy::RetainDangling
-                        && self.requirement_accepts(&(at.requirement)(), &endpoint.entity_type)
-                }) {
-                    crate::store::reads::note_type(edge_type);
-                }
                 for (position, ids, policy) in [
                     (
                         EndPosition::B,
@@ -3233,7 +3220,6 @@ impl GraphIndex {
         position: EndPosition,
         endpoint: &EndpointValue,
     ) -> Vec<Arc<str>> {
-        crate::store::reads::note_type(edge_type);
         let Some(registration) = self.registration(edge_type) else {
             return Vec::new();
         };
@@ -3859,7 +3845,6 @@ impl GraphIndex {
         position: EndPosition,
         endpoint: &EndpointValue,
     ) -> Result<hyphae::CellMap<Arc<str>, Arc<dyn AnyItem>, hyphae::CellImmutable>> {
-        crate::store::reads::note_type(edge_type);
         let endpoint_for_seed = endpoint.clone();
         let endpoint_for_diffs = endpoint.clone();
         self.watch_matching(
@@ -3892,7 +3877,6 @@ impl GraphIndex {
         position: EndPosition,
         endpoints: &[EndpointValue],
     ) -> Result<hyphae::CellMap<Arc<str>, Arc<dyn AnyItem>, hyphae::CellImmutable>> {
-        crate::store::reads::note_type(edge_type);
         let endpoints = endpoints.iter().cloned().collect::<HashSet<_>>();
         let routes = endpoints
             .iter()
@@ -3925,7 +3909,6 @@ impl GraphIndex {
         position: EndPosition,
         endpoint: &EndpointValue,
     ) -> Result<hyphae::Cell<usize, hyphae::CellImmutable>> {
-        crate::store::reads::note_type(edge_type);
         let endpoint_for_seed = endpoint.clone();
         let endpoint_for_diffs = endpoint.clone();
         self.watch_count_matching(
@@ -3953,7 +3936,6 @@ impl GraphIndex {
         endpoint: &EndpointValue,
         window: crate::wire::QueryWindow,
     ) -> Result<Option<crate::query::WindowedQuerySource>> {
-        crate::store::reads::note_type(edge_type);
         if !self.projects_endpoint(edge_type, position) {
             return Ok(None);
         }
@@ -3988,7 +3970,6 @@ impl GraphIndex {
         endpoints: &[EndpointValue],
         window: crate::wire::QueryWindow,
     ) -> Result<Option<crate::query::WindowedQuerySource>> {
-        crate::store::reads::note_type(edge_type);
         if !self.projects_endpoint(edge_type, position) {
             return Ok(None);
         }
@@ -4029,7 +4010,6 @@ impl GraphIndex {
         a: &EndpointValue,
         b: &EndpointValue,
     ) -> Result<hyphae::CellMap<Arc<str>, Arc<dyn AnyItem>, hyphae::CellImmutable>> {
-        crate::store::reads::note_type(edge_type);
         let a_for_seed = a.clone();
         let b_for_seed = b.clone();
         let a_for_diffs = a.clone();
@@ -4053,7 +4033,6 @@ impl GraphIndex {
         a: &EndpointValue,
         b: &EndpointValue,
     ) -> Result<hyphae::Cell<usize, hyphae::CellImmutable>> {
-        crate::store::reads::note_type(edge_type);
         let a_for_seed = a.clone();
         let b_for_seed = b.clone();
         let a_for_diffs = a.clone();
@@ -4078,7 +4057,6 @@ impl GraphIndex {
         b: &EndpointValue,
         window: crate::wire::QueryWindow,
     ) -> Result<Option<crate::query::WindowedQuerySource>> {
-        crate::store::reads::note_type(edge_type);
         let registration = self
             .registration(edge_type)
             .context("edge type is not registered")?;
@@ -4109,7 +4087,6 @@ impl GraphIndex {
         edge_type: &'static str,
         endpoint: &EndpointValue,
     ) -> Result<hyphae::CellMap<Arc<str>, Arc<dyn AnyItem>, hyphae::CellImmutable>> {
-        crate::store::reads::note_type(edge_type);
         let endpoint_for_seed = endpoint.clone();
         let endpoint_for_diffs = endpoint.clone();
         self.watch_matching(
@@ -4136,7 +4113,6 @@ impl GraphIndex {
         a: &EndpointValue,
         b: &EndpointValue,
     ) -> Vec<Arc<str>> {
-        crate::store::reads::note_type(edge_type);
         let Some(registration) = self.registration(edge_type) else {
             return Vec::new();
         };
@@ -4181,7 +4157,6 @@ impl GraphIndex {
         position: EndPosition,
         endpoint: &EndpointValue,
     ) -> usize {
-        crate::store::reads::note_type(edge_type);
         let Some(registration) = self.registration(edge_type) else {
             return 0;
         };
@@ -4223,7 +4198,6 @@ impl GraphIndex {
         position: EndPosition,
         endpoint: &EndpointValue,
     ) -> bool {
-        crate::store::reads::note_type(edge_type);
         let Some(registration) = self.registration(edge_type) else {
             return false;
         };
@@ -4260,7 +4234,6 @@ impl GraphIndex {
         a: &EndpointValue,
         b: &EndpointValue,
     ) -> usize {
-        crate::store::reads::note_type(edge_type);
         let Some(registration) = self.registration(edge_type) else {
             return 0;
         };
@@ -4281,7 +4254,6 @@ impl GraphIndex {
 
     #[must_use]
     pub fn has_edge_between(&self, edge_type: &str, a: &EndpointValue, b: &EndpointValue) -> bool {
-        crate::store::reads::note_type(edge_type);
         let Some(registration) = self.registration(edge_type) else {
             return false;
         };
@@ -4308,7 +4280,6 @@ impl GraphIndex {
         b: &EndpointValue,
         scope: &IndexValue,
     ) -> Vec<Arc<str>> {
-        crate::store::reads::note_type(edge_type);
         let Some(registration) = self.registration(edge_type) else {
             return Vec::new();
         };
@@ -4357,7 +4328,6 @@ impl GraphIndex {
         b: &EndpointValue,
         scope: &IndexValue,
     ) -> usize {
-        crate::store::reads::note_type(edge_type);
         let Some(registration) = self.registration(edge_type) else {
             return 0;
         };
@@ -4384,7 +4354,6 @@ impl GraphIndex {
         b: &EndpointValue,
         scope: &IndexValue,
     ) -> bool {
-        crate::store::reads::note_type(edge_type);
         let Some(registration) = self.registration(edge_type) else {
             return false;
         };
@@ -5497,23 +5466,21 @@ where
 impl crate::server::MykoServerContext {
     /// Select a registered graph edge type for typed one-hop operations.
     #[must_use]
-    pub fn edges<E>(&self) -> EdgeQuery<'_, E>
+    pub const fn edges<E>(&self) -> EdgeQuery<'_, E>
     where
         E: GraphEdge,
         E::Ends: TypedEdgeEnds,
     {
-        self.reads_type(E::ENTITY_NAME_STATIC);
         EdgeQuery::new(self)
     }
 
     /// Start a bounded traversal over one registered edge type.
     #[must_use]
-    pub fn traverse<E>(&self) -> TraversalBuilder<'_, E>
+    pub const fn traverse<E>(&self) -> TraversalBuilder<'_, E>
     where
         E: GraphEdge,
         E::Ends: TypedEdgeEnds,
     {
-        self.reads_type(E::ENTITY_NAME_STATIC);
         TraversalBuilder::new(self)
     }
 }

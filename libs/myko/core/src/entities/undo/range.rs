@@ -33,6 +33,10 @@ pub struct UndoLogEntry {
     pub created_at: Arc<str>,
     pub entity_types: Vec<Arc<str>>,
     pub entities_changed: usize,
+    /// Whether a crash interrupted it. Then this is what it wrote until then,
+    /// and nobody was told that it was done.
+    #[serde(default)]
+    pub interrupted: bool,
     #[serde(default)]
     pub entity_diffs: Arc<Vec<super::UndoEntityDiff>>,
     #[serde(default)]
@@ -136,7 +140,8 @@ fn extend(
         overlay.get(key).cloned().unwrap_or_else(|| {
             ctx.__server_ctx()
                 .registry
-                .one_row(&key.item_type, &key.item_id)
+                .get(&key.item_type)
+                .and_then(|store| store.get_value(&key.item_id))
         })
     })?;
     let count = upserts.len().saturating_add(deletes.len());
@@ -161,7 +166,8 @@ fn changes(ctx: &impl UndoReadContext, overlay: &Overlay) -> Changes {
                 if let Some(value) = ctx
                     .__server_ctx()
                     .registry
-                    .one_row(&key.item_type, &key.item_id)
+                    .get(&key.item_type)
+                    .and_then(|store| store.get_value(&key.item_id))
                 {
                     deletes.push(value);
                 }
@@ -232,6 +238,7 @@ fn log_entry(
             .unwrap_or_default(),
         entity_types: kinds,
         entities_changed: history.changes.len(),
+        interrupted: history.interrupted,
         entity_diffs: Arc::new(Vec::new()),
         diffs_complete: false,
         validation_deferred: false,
@@ -250,8 +257,8 @@ pub fn undo_log_matching(
     limit: usize,
     mut matches: impl FnMut(&dyn HistoryReplayProvider, &TransactionHistory) -> Result<bool, String>,
 ) -> Result<UndoLogPage, CommandError> {
-    let own = fresh::all_of(ctx.undo_actor()?);
-    fresh::settle(ctx, &own, std::time::Instant::now())?;
+    ctx.undo_actor()?;
+    fresh::settle(ctx)?;
     let histories = crate::server::aside(|| candidates(ctx, limit, &mut matches))?;
     // Somebody can have written since. An entry whose rows changed then differs
     // from the rows as they are, and is shown as blocked.
@@ -333,7 +340,7 @@ pub fn undo_range_matching(
             .ok_or_else(|| failure(ctx, "select at least one transaction"))?;
         let undo = ctx.clone().for_undo(primary.clone());
         // One group, as in `reverse`.
-        crate::server::MykoServerContext::persist_whole(
+        ctx.__server_ctx().persist_whole(
             (ctx.tx(), &user),
             || {
                 undo.emit_replace_any_batch(upserts, deletes)?;
@@ -359,8 +366,7 @@ pub fn undo_range_matching(
         fresh::act_on(
             ctx.__server_ctx(),
             || super::is_at_rest(ctx, &user),
-            |rests_on, since| fresh::settle(ctx, rests_on, since),
-            &fresh::all_of(&user),
+            || fresh::settle(ctx),
             select,
             |histories| fresh::Relies {
                 histories: histories.iter().map(|(_, history)| history).collect(),

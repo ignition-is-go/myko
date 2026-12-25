@@ -64,8 +64,6 @@ impl<C> CausedSagaCommand<C> {
 
 impl<C: SagaCommand> SagaCommand for CausedSagaCommand<C> {
     fn execute_boxed(self: Box<Self>, mut ctx: CommandContext) -> Result<(), CommandError> {
-        // It rests on the event, which others wrote.
-        crate::store::reads::note_transaction(&self.tx);
         // The stream may outlive its event handler and run on another thread.
         Arc::make_mut(&mut ctx.req).tx = self.tx;
         if let Some(causation) = &self.causation {

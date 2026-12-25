@@ -28,6 +28,7 @@
 
 mod feed;
 pub mod index;
+mod interrupted;
 mod list;
 mod provider;
 
@@ -57,6 +58,7 @@ use serde_json::{Map, Value};
 
 pub use self::index::user_of;
 use self::index::{Index, Source, View, Whose, change_of};
+use self::interrupted::Interrupted;
 pub use self::list::{Live, Made};
 pub use self::provider::Provider;
 use crate::grouped::{Grouped, Stored};
@@ -126,10 +128,11 @@ pub struct History {
     packages: BTreeMap<&'static str, u32>,
     host: Arc<str>,
     state: Mutex<State>,
+    interrupted: Interrupted,
     /// Woken when more is in the index, and when the store closes.
     moved: Condvar,
-    /// Called once the index is there again.
-    remade: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Each is called once the index is there again.
+    remade: RwLock<Vec<Box<dyn Fn() + Send + Sync>>>,
     /// Called when the journal does not give an entry it holds.
     unreadable: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
@@ -213,7 +216,8 @@ impl History {
                 ..State::default()
             }),
             moved: Condvar::new(),
-            remade: OnceLock::new(),
+            interrupted: Interrupted::until(head),
+            remade: RwLock::default(),
             unreadable: OnceLock::new(),
         });
         let (index, failed) = index::guarded(|| history.open_index(head));
@@ -352,9 +356,9 @@ impl History {
         }
         tracing::info!("the history index is there again");
         self.moved.notify_all();
-        if let Some(remade) = self.remade.get() {
-            remade();
-        }
+        let remade = self.remade.read().unwrap_or_else(PoisonError::into_inner);
+        remade.iter().for_each(|remade| remade());
+        drop(remade);
     }
 
     /// Puts a new index in use, once it holds everything that is stored. While
@@ -394,8 +398,9 @@ impl History {
     }
 
     /// Calls `then` each time the index was made again while the store runs.
-    fn when_remade(&self, then: impl Fn() + Send + Sync + 'static) {
-        drop(self.remade.set(Box::new(then)));
+    pub(crate) fn when_remade(&self, then: impl Fn() + Send + Sync + 'static) {
+        let mut remade = self.remade.write().unwrap_or_else(PoisonError::into_inner);
+        remade.push(Box::new(then));
     }
 
     /// Runs `read`. When the index fails in it, nothing it found is trusted,
