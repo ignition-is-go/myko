@@ -231,12 +231,16 @@ impl Open {
     /// Something came of the answer to an ask. That brings the ask nearer to
     /// its end, and those that left after it, since the peer sends what is
     /// older first. One that left before gains nothing by it, or new asks
-    /// could put off the end of an old one for ever.
-    pub(super) fn is_answered(&mut self, ask: u64, now: u64) {
+    /// could put off the end of an old one for ever. Nor does one that this
+    /// node wants nothing of any more, unless this `is_last`: the peer could go
+    /// on with it for ever.
+    pub(super) fn is_answered(&mut self, ask: u64, now: u64, is_last: bool) {
         let Some(answered) = self.pending.get_mut(&ask) else {
             return;
         };
-        answered.at = now;
+        if is_last || !matches!(answered.what, Awaited::Nothing) {
+            answered.at = now;
+        }
         let Some(before) = answered.left else {
             return;
         };

@@ -1160,7 +1160,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             if !open.pending.contains_key(&ask) {
                 return self.close(id, Closing::Unasked);
             }
-            open.is_answered(ask, now);
+            open.is_answered(ask, now, false);
         }
         if left > 0 {
             *open.partial.of_mut(channel) = Some(partial);
@@ -1422,7 +1422,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Some(open) = self.opened(id) else {
             return;
         };
-        open.is_answered(ask, now);
+        open.is_answered(ask, now, !matches!(outcome, Outcome::Run { .. }));
         if let Outcome::Run { reply, next } = outcome {
             return self.take_run(id, peer, ask, (reply, next));
         }

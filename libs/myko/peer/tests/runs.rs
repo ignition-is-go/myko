@@ -686,6 +686,52 @@ fn a_run_that_repeats_itself_is_not_taken_for_ever() -> Outcome {
     Err("it is taken for ever".into())
 }
 
+/// A source that was told to stop, and goes on all the same. Its replies are
+/// nothing to this node, so they do not put off the end of the ask.
+#[test]
+fn a_run_that_was_left_does_not_go_on_for_ever() -> Outcome {
+    let (mut net, hand, key, _, (id, ask)) = asker(60)?;
+    let (reply, _) = net
+        .hub(0)?
+        .local(|node| node.serve_on(&key, &ask, 1500))??;
+    let hub = net.hub(1)?;
+    let run = Frame::Answer {
+        id,
+        outcome: Given::Run {
+            reply,
+            next: [0; 32],
+        },
+    };
+    let mut own = asks(&hand.give(hub, &run));
+    // Those that the peer left open before this one.
+    own.extend((0..id).map(|id| (id, String::new(), Vec::new())));
+    let limit = options().answer_ms;
+    let held = net.stored(1)?;
+    let hub = net.hub(1)?;
+    for now in (1..2 * limit).step_by(1000) {
+        // All else is answered as it should be.
+        while let Some((id, kind, _)) = own.pop() {
+            let outcome = match kind.as_str() {
+                kind::NEWS => Given::Body(Vec::new()),
+                _ => Given::Later(1000),
+            };
+            let answer = Frame::Answer { id, outcome };
+            own.extend(asks(&hand.give_at(hub, &answer, now)));
+        }
+        own.extend(asks(&hand.give_at(hub, &run, now)));
+        hub.tick(now);
+        let released = hub.release(now);
+        own.extend(asks(&released));
+        if let [why] = closed(&released).as_slice() {
+            assert_eq!(*why, Closing::Silent);
+            assert!(now >= limit, "too early, at {now}");
+            assert_eq!(net.stored(1)?, held, "it kept what it passed over");
+            return Ok(());
+        }
+    }
+    Err("it goes on for ever".into())
+}
+
 #[test]
 fn only_a_walk_is_answered_with_a_run() -> Outcome {
     let (mut net, project) = behind(small(), 1)?;
