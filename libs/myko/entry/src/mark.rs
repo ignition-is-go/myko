@@ -8,11 +8,21 @@
 //!
 //! A signature that is an entry needs no mark. Its number in the chain and
 //! the hash of the entry before say the same.
+//!
+//! The mark tells how many decisions there were, so only voters see it. What
+//! is signed is its hash, and a reader of one root holds no more than that.
+//! The id of a start is random and only voters are told it, so nobody else
+//! finds the count by trying.
+//!
+//! Two texts that one node signed under one mark prove that it was put back to
+//! an older copy of its disk, or that two nodes run with its key. A node never
+//! gives a mark twice, and stores it before the signature leaves.
 
 use std::num::NonZeroU64;
 
 use crate::{
-    bytes::{Malformed, Reader, Writer},
+    bytes::{Malformed, Reader, Writer, read_option, write_option},
+    hash::Digest,
     rounds::{seal, unseal},
 };
 
@@ -23,6 +33,20 @@ const COUNTED: &str = "myko/strict-counted/1";
 /// starts would not do, since a disk that is put back counts one again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StartId(pub [u8; 16]);
+
+impl StartId {
+    /// Another id, always the same one for this id. A start that drew the id
+    /// of an earlier one takes it.
+    #[must_use]
+    pub fn other(self) -> Self {
+        let hashed = Digest::of("myko/start-id-again/1", &self.0);
+        let mut other = [0; 16];
+        for (byte, hashed) in other.iter_mut().zip(hashed.as_bytes()) {
+            *byte = *hashed;
+        }
+        Self(other)
+    }
+}
 
 /// The place of a signature among those of its voter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,6 +72,13 @@ impl Mark {
             count: NonZeroU64::new(reader.u64("the count of a signature")?)
                 .ok_or(Malformed::Invalid("signatures are counted from 1"))?,
         })
+    }
+
+    /// What a signature covers of this mark.
+    fn hash(&self) -> Digest {
+        let mut writer = Writer::new("myko/mark/1");
+        self.write(&mut writer);
+        Digest::of("myko/mark-hash/1", &writer.finish())
     }
 
     /// The name a node stores the last mark of this start under.
@@ -81,5 +112,58 @@ impl Mark {
         let mark = Self::read(&mut reader)?;
         reader.finish()?;
         Ok(mark)
+    }
+}
+
+/// The mark of a signature as its holder has it: the hash that the signature
+/// covers, and for a voter the mark itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Marked {
+    hash: Digest,
+    mark: Option<Mark>,
+}
+
+impl From<Mark> for Marked {
+    fn from(mark: Mark) -> Self {
+        Self {
+            hash: mark.hash(),
+            mark: Some(mark),
+        }
+    }
+}
+
+impl Marked {
+    #[must_use]
+    pub const fn mark(&self) -> Option<Mark> {
+        self.mark
+    }
+
+    /// This, as anybody but a voter gets it.
+    #[must_use]
+    pub const fn sealed(self) -> Self {
+        Self { mark: None, ..self }
+    }
+
+    #[must_use]
+    pub const fn is_sealed(&self) -> bool {
+        self.mark.is_none()
+    }
+
+    pub(crate) fn write_signed(&self, writer: &mut Writer) {
+        writer.text(&self.hash.to_string());
+    }
+
+    pub(crate) fn write(&self, writer: &mut Writer) {
+        self.write_signed(writer);
+        write_option(writer, self.mark.as_ref(), Mark::write);
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let hash = Digest::parse(reader.text("the hash of a mark")?)?;
+        let mark = read_option(reader, "a mark", Mark::read)?;
+        if mark.is_some_and(|mark| mark.hash() != hash) {
+            return Err(Malformed::Invalid("a mark matches its hash"));
+        }
+        Ok(Self { hash, mark })
     }
 }

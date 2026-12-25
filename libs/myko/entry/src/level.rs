@@ -232,20 +232,6 @@ fn levels(ty: &TypeName, edit: &Edit) -> Option<Majors> {
 }
 
 impl Change {
-    /// As [`Motion::verify_ready`].
-    ///
-    /// # Errors
-    ///
-    /// As [`Motion::verify_ready`].
-    pub fn verify_ready(
-        &self,
-        following: &Following,
-        nodes: &NodeList,
-    ) -> Result<(), MajorityRefused> {
-        let levels = levels(&self.ty, &self.edit);
-        verify_ready(levels.as_ref(), self.authority.ready(), following, nodes)
-    }
-
     /// Whether every type this change names is in one shape for each package.
     /// An edge names its own type and the types of its two ends.
     #[must_use]

@@ -126,6 +126,28 @@ pub struct ChainHead {
     pub entry: EntryId,
 }
 
+impl ChainHead {
+    pub(crate) fn write_all(heads: &[Self], writer: &mut Writer) {
+        writer.list(heads, |writer, head| {
+            writer
+                .text(&head.chain.to_string())
+                .u64(head.number.get())
+                .text(&head.entry.to_string());
+        });
+    }
+
+    pub(crate) fn read_all(reader: &mut Reader<'_>) -> Result<Vec<Self>, Malformed> {
+        reader.list("the heads", |reader| {
+            Ok(Self {
+                chain: ChainId::parse(reader.text("a head's chain")?)?,
+                number: Sequence::new(reader.u64("a head's number")?)
+                    .ok_or(Malformed::Invalid("chain numbers start at 1"))?,
+                entry: EntryId::parse(reader.text("a head's entry")?)?,
+            })
+        })
+    }
+}
+
 /// A link to the entry before this one in the same chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Link {

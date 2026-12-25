@@ -55,6 +55,15 @@ hash_id!(
     "principal"
 );
 hash_id!(
+    /// Names one decision of an owner's sequence. It is the hash of the
+    /// decision, so it covers every decision below. The founding stands below
+    /// the first one, and [`DecisionId::founding`] is its name there.
+    ///
+    /// A list of nodes is named by the decision that made it.
+    DecisionId,
+    "decision"
+);
+hash_id!(
     /// Names a top-level thing. It is the hash of the thing's founding header.
     ThingId,
     "thing"
@@ -112,6 +121,15 @@ impl KeylessId {
         let mut stated = format!("{machine_id}\n{service_id}\n").into_bytes();
         stated.extend_from_slice(extra);
         Ok(Self(Digest::of("myko/keyless-id/1", &stated)))
+    }
+}
+
+impl DecisionId {
+    /// What stands below the first decision of `owner`. It is also the name of
+    /// the first list, which the founding holds.
+    #[must_use]
+    pub const fn founding(owner: &PrincipalId) -> Self {
+        Self(owner.0)
     }
 }
 

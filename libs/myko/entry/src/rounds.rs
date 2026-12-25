@@ -1,27 +1,27 @@
-//! What voters say to each other while they decide one version of a strict
-//! record, and what each of them keeps.
+//! What voters say to each other while they decide the next place of an
+//! owner's sequence, and what each of them keeps.
 //!
 //! These are the byte forms and the checks a form carries in itself. Which
 //! message a voter answers, and how, is decided in `myko-node`.
 
-use std::sync::Arc;
-
-use crate::{
-    bytes::{Malformed, Reader, Writer, strictly_ascending},
-    content::{Change, Edit, WallTime},
-    hash::Digest,
-    id::{NodeId, PrincipalId, Root},
-    key::{PublicKey, Signature, Signer},
-    mark::Mark,
-    reads::{Following, SignedReads, read_ready, write_ready},
-    strict::{
-        Ballot, Decision, ListVersion, MajorityRefused, NodeList, RecordVersion, Round, Vote,
-    },
-    subject::{Subject, TypeName},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
-const MEMORY_NAME: &str = "myko/strict-record/1";
-const ROUND_NAME: &str = "myko/strict-record-round/1";
+use crate::{
+    bytes::{Malformed, Reader, Writer, read_option, strictly_ascending, write_option},
+    content::{Change, Edit, WallTime},
+    decision::{Decision, Finished},
+    hash::Digest,
+    id::{DecisionId, NodeId, PrincipalId, Root},
+    key::{PublicKey, Signature, Signer},
+    list_change::{Acceptance, ReceiptStatement, StatedReceipts},
+    mark::{Mark, Marked},
+    reads::{SignedReads, read_ready, write_ready},
+    strict::{Ballot, MajorityRefused, NodeList, Round, Vote},
+    subject::{Subject, TypeName},
+};
 
 /// One strict record: a subject with one line of versions, whatever major a
 /// change names its type at.
@@ -58,62 +58,18 @@ impl RecordId {
         &self.subject
     }
 
-    /// The name a node stores its [`Memory`] of this record under.
+    /// The bytes that name this record in a decision.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.named(MEMORY_NAME)
-    }
-
-    /// # Errors
-    ///
-    /// Refuses bytes that [`RecordId::to_bytes`] did not give.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Malformed> {
-        Self::of_name(bytes, MEMORY_NAME)
-    }
-
-    /// The name a node stores its [`OwnRound`] of this record under.
-    #[must_use]
-    pub fn round_to_bytes(&self) -> Vec<u8> {
-        self.named(ROUND_NAME)
-    }
-
-    /// # Errors
-    ///
-    /// Refuses bytes that [`RecordId::round_to_bytes`] did not give.
-    pub fn round_from_bytes(bytes: &[u8]) -> Result<Self, Malformed> {
-        Self::of_name(bytes, ROUND_NAME)
-    }
-
-    fn named(&self, kind: &'static str) -> Vec<u8> {
-        let mut writer = Writer::new(kind);
+        let mut writer = Writer::new("myko/strict-record/1");
         self.write(&mut writer);
         writer.finish()
-    }
-
-    fn of_name(bytes: &[u8], kind: &'static str) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(bytes, kind)?;
-        let id = Self::read(&mut reader)?;
-        reader.finish()?;
-        Ok(id)
     }
 
     fn write(&self, writer: &mut Writer) {
         writer.text(&self.root.to_string());
         self.ty.write(writer);
         self.subject.write(writer);
-    }
-
-    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
-        let read = Self {
-            root: Root::parse(reader.text("the record's root")?)?,
-            ty: TypeName::read(reader)?,
-            subject: Subject::read(reader)?,
-        };
-        if Self::new(read.root, &read.ty, &read.subject) == read {
-            Ok(read)
-        } else {
-            Err(Malformed::Invalid("a record is named at no major"))
-        }
     }
 }
 
@@ -125,8 +81,7 @@ pub struct Motion {
     pub subject: Subject,
     pub edit: Edit,
     /// For a change of a level, what a majority of the voters said they read,
-    /// by voter. Empty for any other. The hash leaves it out, as it does the
-    /// votes.
+    /// by voter. Empty for any other.
     pub ready: Vec<SignedReads>,
 }
 
@@ -141,7 +96,7 @@ impl Motion {
         }
     }
 
-    /// The hash a vote for this motion covers.
+    /// The hash of what this changes and how, without what the voters read.
     #[must_use]
     pub fn hash(&self) -> Digest {
         self.edit.hash(&self.ty, &self.subject)
@@ -152,26 +107,14 @@ impl Motion {
         RecordId::new(root, &self.ty, &self.subject)
     }
 
-    #[must_use]
-    pub fn ballot(
-        &self,
-        owner: PrincipalId,
-        root: Root,
-        record: RecordVersion,
-        list: ListVersion,
-    ) -> Ballot {
-        self.edit
-            .ballot(owner, root, &self.ty, &self.subject, record, list)
-    }
-
-    fn write(&self, writer: &mut Writer) {
+    pub(crate) fn write(&self, writer: &mut Writer) {
         self.ty.write(writer);
         self.subject.write(writer);
         self.edit.write(writer);
         write_ready(writer, &self.ready);
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         Ok(Self {
             ty: TypeName::read(reader)?,
             subject: Subject::read(reader)?,
@@ -181,103 +124,56 @@ impl Motion {
     }
 }
 
-/// A finished record: a decided motion with the votes that decided it. A node
-/// that holds the voter list it names checks it alone.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Finished {
-    pub motion: Motion,
-    pub decision: Decision,
-}
-
-impl Finished {
-    #[must_use]
-    pub const fn version(&self) -> RecordVersion {
-        self.decision.record
-    }
-
-    /// # Errors
-    ///
-    /// Refuses votes cast under another list than `list`, whose voters are
-    /// `nodes`, and votes that are not a majority of them for this motion in
-    /// this one round. Refuses a level that a majority did not say it reads.
-    pub fn verify(
-        &self,
-        owner: PrincipalId,
-        root: Root,
-        nodes: &NodeList,
-        list: ListVersion,
-    ) -> Result<(), MajorityRefused> {
-        let Decision { record, round, .. } = &self.decision;
-        if self.decision.list != list {
-            return Err(MajorityRefused::OtherList(self.decision.list));
-        }
-        let ballot = self.motion.ballot(owner, root, *record, list);
-        nodes.verify_majority(&ballot, round, self.decision.votes())?;
-        self.motion
-            .verify_ready(&Following::below(owner, root, *record), nodes)
-    }
-
-    fn write(&self, writer: &mut Writer) {
-        self.motion.write(writer);
-        self.decision.write(writer);
-    }
-
-    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
-        Ok(Self {
-            motion: Motion::read(reader)?,
-            decision: Decision::read(reader)?,
-        })
-    }
-}
-
-/// One proposer's round on one record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One proposer's round under one list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Term {
     pub owner: PrincipalId,
-    pub record: RecordId,
-    pub list: ListVersion,
+    pub list: DecisionId,
     pub round: Round,
 }
 
 impl Term {
     /// What every promise for this term starts with.
     fn promise_text(&self) -> Writer {
-        let mut writer = Writer::new("myko/promise/2");
+        let mut writer = Writer::new("myko/promise/3");
         self.write(&mut writer);
         writer
     }
 
-    /// The promise of `voter` to sign nothing for this record in a lower
-    /// round, beside the latest vote it cast.
+    /// The promise of `voter` to sign nothing under this list in a lower
+    /// round, beside its newest finished decision and its kept vote.
     #[must_use]
     pub fn promise(
         &self,
         voter: NodeId,
-        latest: Option<LatestVote>,
+        finished: DecisionId,
+        kept: Option<Kept>,
         mark: Mark,
         signer: &impl Signer,
     ) -> Promise {
+        let mark = Marked::from(mark);
         let mut text = self.promise_text();
-        Promise::write_signed(&mut text, voter, latest.as_ref(), &mark);
+        Promise::write_signed(&mut text, voter, finished, kept.as_ref());
+        mark.write_signed(&mut text);
         Promise {
             voter,
-            latest,
+            finished,
+            kept,
             mark,
             signature: signer.sign(text.written()),
         }
     }
 
+    fn is_promised_in(text: &mut Writer, promise: &Promise, key: &PublicKey) -> bool {
+        Promise::write_signed(text, promise.voter, promise.finished, promise.kept.as_ref());
+        promise.mark.write_signed(text);
+        key.verify(text.written(), &promise.signature).is_ok()
+    }
+
     /// Whether `promise` was signed with `key` for this term.
     #[must_use]
     pub fn is_promised(&self, promise: &Promise, key: &PublicKey) -> bool {
-        let mut text = self.promise_text();
-        Promise::write_signed(
-            &mut text,
-            promise.voter,
-            promise.latest.as_ref(),
-            &promise.mark,
-        );
-        key.verify(text.written(), &promise.signature).is_ok()
+        Self::is_promised_in(&mut self.promise_text(), promise, key)
     }
 
     /// Checks that a majority of the voters of `nodes` promised this term.
@@ -290,8 +186,6 @@ impl Term {
         nodes: &NodeList,
         promises: &[Promise],
     ) -> Result<(), MajorityRefused> {
-        // NOTE(ts): the text holds the record's name, which may be as long as
-        // the message. It is written once, and not for each promise.
         let mut text = self.promise_text();
         let term = text.len();
         nodes.tally(
@@ -299,227 +193,349 @@ impl Term {
             |promise| promise.voter,
             |promise, key| {
                 text.truncate(term);
-                Promise::write_signed(
-                    &mut text,
-                    promise.voter,
-                    promise.latest.as_ref(),
-                    &promise.mark,
-                );
-                key.verify(text.written(), &promise.signature).is_ok()
+                Self::is_promised_in(&mut text, promise, key)
             },
         )
     }
 
+    /// What a vote for `decision` in this round signs.
+    #[must_use]
+    pub const fn ballot(&self, decision: DecisionId) -> Ballot {
+        Ballot {
+            owner: self.owner,
+            list: self.list,
+            round: self.round,
+            decision,
+        }
+    }
+
     fn write(&self, writer: &mut Writer) {
-        writer.text(&self.owner.to_string());
-        self.record.write(writer);
-        writer.u64(self.list.get());
+        writer
+            .text(&self.owner.to_string())
+            .text(&self.list.to_string());
         self.round.write(writer);
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         Ok(Self {
             owner: PrincipalId::parse(reader.text("the owner")?)?,
-            record: RecordId::read(reader)?,
-            list: ListVersion::read(reader)?,
+            list: DecisionId::parse(reader.text("the list")?)?,
             round: Round::read(reader)?,
         })
     }
 }
 
-/// The latest vote a voter cast on one record. A later version is a later
-/// vote, then a later list, then a higher round.
+/// The vote that a promise shows: the last one, for a place that the voter
+/// does not hold finished. The higher round is the higher vote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct LatestVote {
-    pub record: RecordVersion,
-    pub list: ListVersion,
+pub struct Kept {
     pub round: Round,
-    pub change: Digest,
+    pub decision: DecisionId,
 }
 
-impl LatestVote {
+impl Kept {
     fn write(&self, writer: &mut Writer) {
-        writer.u64(self.record.0).u64(self.list.get());
         self.round.write(writer);
-        writer.text(&self.change.to_string());
+        writer.text(&self.decision.to_string());
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         Ok(Self {
-            record: RecordVersion(reader.u64("a record version")?),
-            list: ListVersion::read(reader)?,
             round: Round::read(reader)?,
-            change: Digest::parse(reader.text("a change hash")?)?,
+            decision: DecisionId::parse(reader.text("a decision")?)?,
         })
     }
 }
 
-/// A voter's signature over a [`Term`] and its latest vote.
+/// A voter's signature over a [`Term`], its newest finished decision and its
+/// kept vote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Promise {
     pub voter: NodeId,
-    pub latest: Option<LatestVote>,
-    pub mark: Mark,
+    pub finished: DecisionId,
+    pub kept: Option<Kept>,
+    pub mark: Marked,
     pub signature: Signature,
 }
 
 impl Promise {
-    /// What a promise signs after its term.
-    fn write_signed(text: &mut Writer, voter: NodeId, latest: Option<&LatestVote>, mark: &Mark) {
-        write_option(text, latest, LatestVote::write);
+    /// What a promise signs after its term and before its mark.
+    fn write_signed(text: &mut Writer, voter: NodeId, finished: DecisionId, kept: Option<&Kept>) {
+        text.text(&finished.to_string());
+        write_option(text, kept, Kept::write);
         text.text(&voter.to_string());
-        mark.write(text);
     }
 
     fn write(&self, writer: &mut Writer) {
-        writer.text(&self.voter.to_string());
-        write_option(writer, self.latest.as_ref(), LatestVote::write);
+        Self::write_signed(writer, self.voter, self.finished, self.kept.as_ref());
         self.mark.write(writer);
         writer.text(&self.signature.to_string());
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         Ok(Self {
+            finished: DecisionId::parse(reader.text("the newest finished decision")?)?,
+            kept: read_option(reader, "a kept vote", Kept::read)?,
             voter: NodeId::parse(reader.text("a voter")?)?,
-            latest: read_option(reader, "a latest vote", LatestVote::read)?,
-            mark: Mark::read(reader)?,
+            mark: Marked::read(reader)?,
             signature: Signature::parse(reader.text("a promise")?)?,
         })
     }
 }
 
-/// A promise with what the voter keeps beside its latest vote, since a hash
-/// alone cannot be proposed again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Promised {
-    pub promise: Promise,
-    /// The motion of the latest vote.
-    pub motion: Option<Motion>,
-    /// The newest version the voter knows to be finished.
-    pub finished: Option<Finished>,
-}
-
-/// The proposer's own vote for one version, with all a voter needs to check
-/// that it may be proposed.
+/// The proposer's own vote for one decision, with the promises that let it
+/// propose that one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proposal {
     pub term: Term,
-    pub record: RecordVersion,
-    pub motion: Motion,
-    /// The version below. `None` for version 1.
-    pub below: Option<Finished>,
+    pub decision: Decision,
     pub promises: Vec<Promise>,
     pub vote: Vote,
 }
 
-/// Why a voter did not do what a proposer asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Declined {
-    /// Its own round for this record is this one, or none yet under this
-    /// list. It signs nothing below it, and promises only a round above it
-    /// whose number is at most one more.
-    At(Option<Round>),
-    /// The version asked about is finished. This is the newest one.
-    Finished(Box<Finished>),
+/// What a proposer asks the voters for, beside their promises and votes. All
+/// of it is for the place right above one decision.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Wants {
+    /// The voter's receipts. It signs none from then until that place is
+    /// finished. The roots are those that the voter must speak of, also when
+    /// it signed no receipt there.
+    pub receipts: Option<BTreeSet<Root>>,
+    /// The packages, by root, whose level is to rise.
+    pub reads: BTreeMap<Root, Vec<Arc<str>>>,
+    /// The new list that the voter is asked to accept its place on.
+    pub accepts: Option<NodeList>,
+}
+
+impl Wants {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        write_option(writer, self.receipts.as_ref(), |roots, writer| {
+            let roots: Vec<_> = roots.iter().collect();
+            writer.list(&roots, |writer, root| {
+                writer.text(&root.to_string());
+            });
+        });
+        let reads: Vec<_> = self.reads.iter().collect();
+        writer.list(&reads, |writer, (root, packages)| {
+            writer
+                .text(&root.to_string())
+                .list(packages, |writer, package| {
+                    writer.text(package);
+                });
+        });
+        write_option(writer, self.accepts.as_ref(), NodeList::write);
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let root = |reader: &mut Reader<'_>| Root::parse(reader.text("a root")?);
+        let receipts = read_option(reader, "the receipts wanted", |reader| {
+            let roots = reader.list("the roots", root)?;
+            strictly_ascending(&roots, |root| *root, "roots are ordered")?;
+            Ok(roots.into_iter().collect())
+        })?;
+        let reads = reader.list("the levels", |reader| {
+            let root = root(reader)?;
+            let packages: Vec<Arc<str>> = reader.list("the packages", |reader| {
+                Ok(Arc::from(reader.text("a package")?))
+            })?;
+            strictly_ascending(&packages, Arc::clone, "packages are ordered")?;
+            Ok((root, packages))
+        })?;
+        strictly_ascending(&reads, |(root, _)| *root, "levels are ordered by root")?;
+        Ok(Self {
+            receipts,
+            reads: reads.into_iter().collect(),
+            accepts: read_option(reader, "the new list", NodeList::read)?,
+        })
+    }
+}
+
+/// What a voter states for one place. It leaves out what it cannot say.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Said {
+    pub receipts: Option<(ReceiptStatement, Vec<StatedReceipts>)>,
+    pub reads: Vec<(Root, SignedReads)>,
+    pub acceptance: Option<Acceptance>,
+}
+
+impl Said {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        write_option(
+            writer,
+            self.receipts.as_ref(),
+            |(statement, parts), writer| {
+                statement.write(writer);
+                writer.list(parts, |writer, part| part.write(writer));
+            },
+        );
+        writer.list(&self.reads, |writer, (root, stated)| {
+            writer.text(&root.to_string());
+            stated.write(writer);
+        });
+        write_option(writer, self.acceptance.as_ref(), Acceptance::write);
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
+            receipts: read_option(reader, "the receipts stated", |reader| {
+                Ok((
+                    ReceiptStatement::read(reader)?,
+                    reader.list("the parts", StatedReceipts::read)?,
+                ))
+            })?,
+            reads: reader.list("what it reads", |reader| {
+                Ok((
+                    Root::parse(reader.text("a root")?)?,
+                    SignedReads::read(reader)?,
+                ))
+            })?,
+            acceptance: read_option(reader, "an acceptance", Acceptance::read)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    /// Asks for a promise.
+    /// Asks for a promise. `finished` is the newest decision that the proposer
+    /// holds.
     Prepare {
         term: Term,
+        finished: DecisionId,
     },
+    /// A promise, with the decision of the vote that it shows.
     Promised {
         term: Term,
-        promised: Box<Promised>,
+        promise: Promise,
+        kept: Option<Box<Decision>>,
     },
     Propose(Box<Proposal>),
+    /// A vote for the proposal of this term.
     Voted {
         term: Term,
+        decision: DecisionId,
         vote: Vote,
     },
-    Declined {
+    /// The voter signs nothing below its own round under this list, which is
+    /// this one, and promises only a round above it whose number is at most
+    /// one more.
+    Outranked {
         term: Term,
-        why: Declined,
+        own: Option<Round>,
     },
-    /// Asks which major of these packages the voter's build reads. The
-    /// proposer wants to change their level.
-    AskReads {
-        term: Term,
-        packages: Vec<Arc<str>>,
-        /// The version that the change follows. `None` for the first change.
-        /// A voter may not know yet that it is finished, and says nothing of
-        /// a change that follows an open one.
-        below: Option<Box<Finished>>,
+    /// Finished decisions that the receiver lacks, each above the one before.
+    Decisions {
+        owner: PrincipalId,
+        above: Vec<Finished>,
     },
-    /// What the voter's build reads of the packages asked about, but for
-    /// those it does not know. `None` when it knows none.
-    Reads {
-        term: Term,
-        stated: Option<SignedReads>,
+    /// Asks for every decision above this one, the newest that the sender
+    /// holds.
+    Behind {
+        owner: PrincipalId,
+        finished: DecisionId,
+    },
+    /// Asks for statements for the place right above `finished`.
+    Ask {
+        owner: PrincipalId,
+        finished: DecisionId,
+        wants: Wants,
+    },
+    Stated {
+        owner: PrincipalId,
+        finished: DecisionId,
+        said: Said,
     },
 }
 
+const MESSAGE: &str = "myko/strict-message/5";
+
 impl Message {
+    /// The owner whose sequence this is about.
     #[must_use]
-    pub const fn term(&self) -> &Term {
+    pub const fn owner(&self) -> PrincipalId {
         match self {
-            Self::Prepare { term }
+            Self::Prepare { term, .. }
             | Self::Promised { term, .. }
             | Self::Voted { term, .. }
-            | Self::Declined { term, .. }
-            | Self::AskReads { term, .. }
-            | Self::Reads { term, .. } => term,
-            Self::Propose(proposal) => &proposal.term,
+            | Self::Outranked { term, .. } => term.owner,
+            Self::Propose(proposal) => proposal.term.owner,
+            Self::Decisions { owner, .. }
+            | Self::Behind { owner, .. }
+            | Self::Ask { owner, .. }
+            | Self::Stated { owner, .. } => *owner,
         }
     }
 
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/strict-message/4");
+        let mut writer = Writer::new(MESSAGE);
+        let named = |writer: &mut Writer, owner: &PrincipalId, finished: &DecisionId| {
+            writer.text(&owner.to_string()).text(&finished.to_string());
+        };
         match self {
-            Self::Prepare { term } => term.write(writer.tag(1)),
-            Self::Promised { term, promised } => {
+            Self::Prepare { term, finished } => {
+                term.write(writer.tag(1));
+                writer.text(&finished.to_string());
+            }
+            Self::Promised {
+                term,
+                promise,
+                kept,
+            } => {
                 term.write(writer.tag(2));
-                promised.promise.write(&mut writer);
-                write_option(&mut writer, promised.motion.as_ref(), Motion::write);
-                write_option(&mut writer, promised.finished.as_ref(), Finished::write);
+                promise.write(&mut writer);
+                write_option(&mut writer, kept.as_deref(), Decision::write);
             }
             Self::Propose(proposal) => {
                 proposal.term.write(writer.tag(3));
-                writer.u64(proposal.record.0);
-                proposal.motion.write(&mut writer);
-                write_option(&mut writer, proposal.below.as_ref(), Finished::write);
+                proposal.decision.write(&mut writer);
                 writer.list(&proposal.promises, |writer, promise| promise.write(writer));
                 proposal.vote.write(&mut writer);
             }
-            Self::Voted { term, vote } => {
+            Self::Voted {
+                term,
+                decision,
+                vote,
+            } => {
                 term.write(writer.tag(4));
+                writer.text(&decision.to_string());
                 vote.write(&mut writer);
             }
-            Self::Declined { term, why } => {
+            Self::Outranked { term, own } => {
                 term.write(writer.tag(5));
-                match why {
-                    Declined::At(round) => {
-                        write_option(writer.tag(1), round.as_ref(), Round::write);
-                    }
-                    Declined::Finished(finished) => finished.write(writer.tag(2)),
-                }
+                write_option(&mut writer, own.as_ref(), Round::write);
             }
-            Self::AskReads {
-                term,
-                packages,
-                below,
+            Self::Decisions { owner, above } => {
+                writer
+                    .tag(6)
+                    .text(&owner.to_string())
+                    .list(above, |writer, finished| finished.write(writer));
+            }
+            Self::Behind { owner, finished } => named(writer.tag(7), owner, finished),
+            Self::Ask {
+                owner,
+                finished,
+                wants,
             } => {
-                term.write(writer.tag(6));
-                writer.list(packages, |writer, package| {
-                    writer.text(package);
-                });
-                write_option(&mut writer, below.as_deref(), Finished::write);
+                named(writer.tag(8), owner, finished);
+                wants.write(&mut writer);
             }
-            Self::Reads { term, stated } => {
-                term.write(writer.tag(7));
-                write_option(&mut writer, stated.as_ref(), SignedReads::write);
+            Self::Stated {
+                owner,
+                finished,
+                said,
+            } => {
+                named(writer.tag(9), owner, finished);
+                said.write(&mut writer);
             }
         }
         writer.finish()
@@ -529,59 +545,52 @@ impl Message {
     ///
     /// Refuses bytes that are not in the one form of a message.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(bytes, "myko/strict-message/4")?;
-        let tag = reader.tag("the message")?;
-        let term = Term::read(&mut reader)?;
-        let message = match tag {
-            1 => Self::Prepare { term },
+        let mut opened = Reader::new(bytes, MESSAGE)?;
+        let reader = &mut opened;
+        let owner = |reader: &mut Reader<'_>| PrincipalId::parse(reader.text("the owner")?);
+        let decision = |reader: &mut Reader<'_>| DecisionId::parse(reader.text("a decision")?);
+        let message = match reader.tag("the message")? {
+            1 => Self::Prepare {
+                term: Term::read(reader)?,
+                finished: decision(reader)?,
+            },
             2 => Self::Promised {
-                term,
-                promised: Box::new(Promised {
-                    promise: Promise::read(&mut reader)?,
-                    motion: read_option(&mut reader, "a motion", Motion::read)?,
-                    finished: read_option(&mut reader, "a finished version", Finished::read)?,
-                }),
+                term: Term::read(reader)?,
+                promise: Promise::read(reader)?,
+                kept: read_option(reader, "a kept decision", Decision::read)?.map(Box::new),
             },
             3 => Self::Propose(Box::new(Proposal {
-                term,
-                record: RecordVersion(reader.u64("the record version")?),
-                motion: Motion::read(&mut reader)?,
-                below: read_option(&mut reader, "the version below", Finished::read)?,
+                term: Term::read(reader)?,
+                decision: Decision::read(reader)?,
                 promises: reader.list("the promises", Promise::read)?,
-                vote: Vote::read(&mut reader)?,
+                vote: Vote::read(reader)?,
             })),
             4 => Self::Voted {
-                term,
-                vote: Vote::read(&mut reader)?,
+                term: Term::read(reader)?,
+                decision: decision(reader)?,
+                vote: Vote::read(reader)?,
             },
-            5 => Self::Declined {
-                term,
-                why: match reader.tag("why it was declined")? {
-                    1 => Declined::At(read_option(&mut reader, "its own round", Round::read)?),
-                    2 => Declined::Finished(Box::new(Finished::read(&mut reader)?)),
-                    tag => {
-                        return Err(Malformed::UnknownTag {
-                            what: "reason",
-                            tag,
-                        });
-                    }
-                },
+            5 => Self::Outranked {
+                term: Term::read(reader)?,
+                own: read_option(reader, "its own round", Round::read)?,
             },
-            6 => {
-                let packages = reader.list("the packages", |reader| {
-                    Ok(Arc::from(reader.text("a package")?))
-                })?;
-                strictly_ascending(&packages, Arc::clone, "packages are ordered")?;
-                Self::AskReads {
-                    term,
-                    packages,
-                    below: read_option(&mut reader, "the version below", Finished::read)?
-                        .map(Box::new),
-                }
-            }
-            7 => Self::Reads {
-                term,
-                stated: read_option(&mut reader, "what it reads", SignedReads::read)?,
+            6 => Self::Decisions {
+                owner: owner(reader)?,
+                above: reader.list("the decisions", Finished::read)?,
+            },
+            7 => Self::Behind {
+                owner: owner(reader)?,
+                finished: decision(reader)?,
+            },
+            8 => Self::Ask {
+                owner: owner(reader)?,
+                finished: decision(reader)?,
+                wants: Wants::read(reader)?,
+            },
+            9 => Self::Stated {
+                owner: owner(reader)?,
+                finished: decision(reader)?,
+                said: Said::read(reader)?,
             },
             tag => {
                 return Err(Malformed::UnknownTag {
@@ -590,84 +599,70 @@ impl Message {
                 });
             }
         };
-        reader.finish()?;
+        opened.finish()?;
         Ok(message)
     }
 }
 
-/// What a voter keeps on disk of one record, written before it answers.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Memory {
-    /// Its own round: the highest it promised or signed in, under this version
-    /// of the node list. Round numbers start again under the next one. A later
-    /// one may stand beside this memory in an [`OwnRound`].
-    pub promised: Option<OwnRound>,
-    /// Its latest vote, which is the one of the highest round, with its
-    /// motion, and when the node first voted for that version, by its own
-    /// clock. The time is for an operator.
-    pub latest: Option<(LatestVote, Motion, WallTime)>,
-    /// The newest version it learned from a message to be finished. The node
-    /// may hold a newer one as an entry.
-    pub finished: Option<Finished>,
+/// What a voter keeps on disk of one owner beside the finished decisions,
+/// each under its own name and written before it answers.
+///
+/// All of it is about one list or one place, which it names. So nothing has to
+/// be taken off the disk: once the list changes, or the place is finished, it
+/// says nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Keeps {
+    /// An [`OwnRound`].
+    Round,
+    /// A [`KeptVote`].
+    Vote,
+    /// The decision that the voter's last statement of receipts names.
+    Statement,
 }
 
-impl Memory {
-    /// The bytes a journal stores. They end in their own hash, since a
-    /// damaged round would let a voter contradict itself.
+impl Keeps {
+    const ALL: [(Self, &'static str); 3] = [
+        (Self::Round, "myko/line-round/1"),
+        (Self::Vote, "myko/line-vote/1"),
+        (Self::Statement, "myko/line-statement/1"),
+    ];
+
+    /// The name that a node stores this under for `owner`.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/strict-memory/3");
-        write_option(&mut writer, self.promised.as_ref(), |own, writer| {
-            writer.u64(own.list.get());
-            own.round.write(writer);
-        });
-        write_option(
-            &mut writer,
-            self.latest.as_ref(),
-            |(vote, motion, since), writer| {
-                vote.write(writer);
-                motion.write(writer);
-                writer.u64(since.0);
-            },
-        );
-        write_option(&mut writer, self.finished.as_ref(), Finished::write);
-        seal(&writer.finish())
+    pub fn name(self, owner: PrincipalId) -> Vec<u8> {
+        let kind = Self::ALL
+            .into_iter()
+            .find_map(|(what, kind)| (what == self).then_some(kind));
+        let mut writer = Writer::new(kind.unwrap_or_default());
+        writer.text(&owner.to_string());
+        writer.finish()
     }
 
+    /// What `name` is for. `None` when it is another kind of name.
+    ///
     /// # Errors
     ///
-    /// Refuses bytes that do not match their hash.
-    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(unseal(bytes)?, "myko/strict-memory/3")?;
-        let memory = Self {
-            promised: read_option(&mut reader, "a promised round", |reader| {
-                Ok(OwnRound {
-                    list: ListVersion::read(reader)?,
-                    round: Round::read(reader)?,
-                })
-            })?,
-            latest: read_option(&mut reader, "a latest vote", |reader| {
-                Ok((
-                    LatestVote::read(reader)?,
-                    Motion::read(reader)?,
-                    WallTime(reader.u64("since when")?),
-                ))
-            })?,
-            finished: read_option(&mut reader, "a finished version", Finished::read)?,
-        };
-        reader.finish()?;
-        Ok(memory)
+    /// Refuses a name of this kind that [`Keeps::name`] did not give.
+    pub fn of_name(name: &[u8]) -> Result<Option<(Self, PrincipalId)>, Malformed> {
+        for (what, kind) in Self::ALL {
+            if let Ok(mut reader) = Reader::new(name, kind) {
+                let owner = PrincipalId::parse(reader.text("the owner")?)?;
+                reader.finish()?;
+                return Ok(Some((what, owner)));
+            }
+        }
+        Ok(None)
     }
 }
 
-/// A voter's own round of one record, kept apart from its [`Memory`].
+/// A voter's own round: the highest it promised or signed in under this list.
 ///
 /// A voter is asked for a promise far more often than for a vote, and a
 /// promise moves nothing else. So it writes these few bytes, and not the
-/// change it holds.
+/// decision that it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OwnRound {
-    pub list: ListVersion,
+    pub list: DecisionId,
     pub round: Round,
 }
 
@@ -675,8 +670,8 @@ impl OwnRound {
     /// The bytes a journal stores, which end in their own hash.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/strict-own-round/1");
-        writer.u64(self.list.get());
+        let mut writer = Writer::new("myko/own-round/1");
+        writer.text(&self.list.to_string());
         self.round.write(&mut writer);
         seal(&writer.finish())
     }
@@ -685,13 +680,73 @@ impl OwnRound {
     ///
     /// Refuses bytes that do not match their hash.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(unseal(bytes)?, "myko/strict-own-round/1")?;
+        let mut reader = Reader::new(unseal(bytes)?, "myko/own-round/1")?;
         let own = Self {
-            list: ListVersion::read(&mut reader)?,
+            list: DecisionId::parse(reader.text("the list")?)?,
             round: Round::read(&mut reader)?,
         };
         reader.finish()?;
         Ok(own)
+    }
+}
+
+/// A voter's last vote, with the whole decision, and when the node first voted
+/// for something at that place by its own clock. The time is for an operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptVote {
+    pub list: DecisionId,
+    pub round: Round,
+    pub decision: Decision,
+    pub since: WallTime,
+}
+
+impl KeptVote {
+    /// The bytes a journal stores. They end in their own hash, since a
+    /// damaged vote would let a voter contradict itself.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer::new("myko/kept-vote/1");
+        writer.text(&self.list.to_string());
+        self.round.write(&mut writer);
+        self.decision.write(&mut writer);
+        writer.u64(self.since.0);
+        seal(&writer.finish())
+    }
+
+    /// # Errors
+    ///
+    /// Refuses bytes that do not match their hash.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let mut reader = Reader::new(unseal(bytes)?, "myko/kept-vote/1")?;
+        let kept = Self {
+            list: DecisionId::parse(reader.text("the list")?)?,
+            round: Round::read(&mut reader)?,
+            decision: Decision::read(&mut reader)?,
+            since: WallTime(reader.u64("since when")?),
+        };
+        reader.finish()?;
+        Ok(kept)
+    }
+}
+
+impl DecisionId {
+    /// The bytes a journal stores of a decision that a voter's statement
+    /// names, which end in their own hash.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer::new("myko/kept-decision-id/1");
+        writer.text(&self.to_string());
+        seal(&writer.finish())
+    }
+
+    /// # Errors
+    ///
+    /// Refuses bytes that do not match their hash.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let mut reader = Reader::new(unseal(bytes)?, "myko/kept-decision-id/1")?;
+        let id = Self::parse(reader.text("a decision")?)?;
+        reader.finish()?;
+        Ok(id)
     }
 }
 
@@ -714,25 +769,4 @@ pub fn unseal(bytes: &[u8]) -> Result<&[u8], Malformed> {
 
 fn memory_hash(kept: &[u8]) -> Digest {
     Digest::of("myko/strict-memory-hash/1", kept)
-}
-
-fn write_option<T>(writer: &mut Writer, value: Option<&T>, write: impl FnOnce(&T, &mut Writer)) {
-    match value {
-        Some(value) => write(value, writer.tag(1)),
-        None => {
-            writer.tag(0);
-        }
-    }
-}
-
-fn read_option<'a, T>(
-    reader: &mut Reader<'a>,
-    what: &'static str,
-    read: impl FnOnce(&mut Reader<'a>) -> Result<T, Malformed>,
-) -> Result<Option<T>, Malformed> {
-    match reader.tag(what)? {
-        0 => Ok(None),
-        1 => read(reader).map(Some),
-        tag => Err(Malformed::UnknownTag { what, tag }),
-    }
 }

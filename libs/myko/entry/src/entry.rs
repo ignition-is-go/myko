@@ -389,6 +389,12 @@ impl Unverified {
         self.0.header()
     }
 
+    /// The delivery, still not checked.
+    #[must_use]
+    pub fn delivery(self) -> Delivery {
+        self.0
+    }
+
     /// Checks the signature against the key of the entry's chain, and the
     /// content against the header's hash.
     ///

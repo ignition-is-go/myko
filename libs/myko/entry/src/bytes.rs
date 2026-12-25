@@ -238,6 +238,32 @@ pub fn strictly_ascending<T, K: Ord>(
     }
 }
 
+/// Writes a value that may be absent, after a tag that says so.
+pub fn write_option<T>(
+    writer: &mut Writer,
+    value: Option<&T>,
+    write: impl FnOnce(&T, &mut Writer),
+) {
+    match value {
+        Some(value) => write(value, writer.tag(1)),
+        None => {
+            writer.tag(0);
+        }
+    }
+}
+
+pub fn read_option<'a, T>(
+    reader: &mut Reader<'a>,
+    what: &'static str,
+    read: impl FnOnce(&mut Reader<'a>) -> Result<T, Malformed>,
+) -> Result<Option<T>, Malformed> {
+    match reader.tag(what)? {
+        0 => Ok(None),
+        1 => read(reader).map(Some),
+        tag => Err(Malformed::UnknownTag { what, tag }),
+    }
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut text, byte| {
         let _infallible = write!(text, "{byte:02x}");

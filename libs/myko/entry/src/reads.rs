@@ -6,19 +6,20 @@
 //! once the change is made.
 //!
 //! A statement is for one change of the level: the one that follows the
-//! finished version it names. Once another version is finished it is for
-//! nothing, and the voters are asked again. So a build that is gone since
-//! then never speaks for a later level.
+//! decision it names. Once another decision sets the level it is for nothing,
+//! and the voters are asked again. So a build that is gone since then never
+//! speaks for a later level.
 
 use std::collections::BTreeMap;
 
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
-    id::{NodeId, PrincipalId, Root},
+    id::{DecisionId, NodeId, PrincipalId, Root},
     key::{Signature, Signer},
     level::Majors,
-    mark::Mark,
-    strict::{MajorityRefused, NodeList, RecordVersion},
+    list_change::all_sealed,
+    mark::{Mark, Marked},
+    strict::{MajorityRefused, NodeList},
 };
 
 /// The one change of a root's level that a statement is for.
@@ -26,21 +27,8 @@ use crate::{
 pub struct Following {
     pub owner: PrincipalId,
     pub root: Root,
-    /// The finished version of the level record that the change follows. 0
-    /// for the first change.
-    pub version: RecordVersion,
-}
-
-impl Following {
-    /// What the change that is version `record` follows.
-    #[must_use]
-    pub const fn below(owner: PrincipalId, root: Root, record: RecordVersion) -> Self {
-        Self {
-            owner,
-            root,
-            version: RecordVersion(record.0.saturating_sub(1)),
-        }
-    }
+    /// The decision that set the level before. The founding when none did.
+    pub last: DecisionId,
 }
 
 /// A voter's signature over the greatest major of some packages that the
@@ -53,7 +41,7 @@ impl Following {
 pub struct SignedReads {
     pub voter: NodeId,
     pub reads: Majors,
-    pub mark: Mark,
+    pub mark: Marked,
     pub signature: Signature,
 }
 
@@ -92,18 +80,18 @@ impl Majors {
 
 impl SignedReads {
     fn text(following: &Following) -> Writer {
-        let mut writer = Writer::new("myko/signed-reads/3");
+        let mut writer = Writer::new("myko/signed-reads/4");
         writer
             .text(&following.owner.to_string())
-            .text(&following.root.to_string())
-            .u64(following.version.0);
+            .text(&following.last.to_string())
+            .text(&following.root.to_string());
         writer
     }
 
-    fn write_signed(writer: &mut Writer, voter: NodeId, reads: &Majors, mark: &Mark) {
+    fn write_signed(writer: &mut Writer, voter: NodeId, reads: &Majors, mark: &Marked) {
         writer.text(&voter.to_string());
         reads.write(writer);
-        mark.write(writer);
+        mark.write_signed(writer);
     }
 
     /// States for the change `following` names that the build of `voter`
@@ -116,6 +104,7 @@ impl SignedReads {
         mark: Mark,
         signer: &impl Signer,
     ) -> Self {
+        let mark = Marked::from(mark);
         let mut text = Self::text(following);
         Self::write_signed(&mut text, voter, &reads, &mark);
         let signature = signer.sign(text.written());
@@ -138,8 +127,17 @@ impl SignedReads {
         })
     }
 
+    /// This, as a decision holds it.
+    #[must_use]
+    pub const fn sealed(mut self) -> Self {
+        self.mark = self.mark.sealed();
+        self
+    }
+
     pub(crate) fn write(&self, writer: &mut Writer) {
-        Self::write_signed(writer, self.voter, &self.reads, &self.mark);
+        writer.text(&self.voter.to_string());
+        self.reads.write(writer);
+        self.mark.write(writer);
         writer.text(&self.signature.to_string());
     }
 
@@ -147,7 +145,7 @@ impl SignedReads {
         Ok(Self {
             voter: NodeId::parse(reader.text("a voter")?)?,
             reads: Majors::read_list(reader)?,
-            mark: Mark::read(reader)?,
+            mark: Marked::read(reader)?,
             signature: Signature::parse(reader.text("what a voter reads")?)?,
         })
     }
@@ -165,6 +163,7 @@ pub fn read_ready(reader: &mut Reader<'_>) -> Result<Vec<SignedReads>, Malformed
         |stated| stated.voter,
         "what the voters read is ordered by voter",
     )?;
+    all_sealed(ready.iter().map(|stated| &stated.mark))?;
     Ok(ready)
 }
 

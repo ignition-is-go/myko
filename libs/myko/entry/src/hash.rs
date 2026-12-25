@@ -30,6 +30,13 @@ impl Digest {
             .ok_or_else(|| Malformed::UnknownAlgorithm(text.to_owned()))
     }
 
+    pub(crate) fn of_bytes(bytes: &[u8]) -> Result<Self, Malformed> {
+        bytes
+            .try_into()
+            .map(Self)
+            .map_err(|_| Malformed::Invalid("a hash is 32 bytes"))
+    }
+
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0

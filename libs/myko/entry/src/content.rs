@@ -4,25 +4,25 @@
 //! went into the hash. A node can store and pass on content of a kind it does
 //! not read.
 
-use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
+use std::{num::NonZeroU64, sync::Arc};
 
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
+    decision::{Decided, Strict},
     hash::Digest,
-    header::{ChainHead, ContentHash, RootKind, Sequence},
-    id::{ChainId, EntryId, NodeId, PrincipalId, Root},
-    key::PublicKey,
+    header::{ChainHead, ContentHash, RootKind},
+    id::{ChainId, DecisionId, EntryId, NodeId, PrincipalId},
     reads::{SignedReads, read_ready, write_ready},
     statement::Statement,
-    strict::{Ballot, Decision, ListChange, ListVersion, NodeList, RecordVersion},
+    strict::NodeList,
     subject::{Payload, Subject, TypeName},
 };
 
-const FOUND_PRINCIPAL: &str = "myko/found-principal/1";
+const FOUND_PRINCIPAL: &str = "myko/found-principal/2";
 const FOUND_THING: &str = "myko/found-thing/1";
-const CHANGE: &str = "myko/change/5";
-const RECEIPT: &str = "myko/receipt/2";
-const CHANGE_NODES: &str = "myko/change-nodes/1";
+const CHANGE: &str = "myko/change/6";
+const RECEIPT: &str = "myko/receipt/3";
+const DECIDED: &str = "myko/decided/1";
 const FINISHED: &str = "myko/finished/1";
 
 /// A random value hashed with the content, so a holder of the header cannot
@@ -30,6 +30,16 @@ const FINISHED: &str = "myko/finished/1";
 /// content apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Salt(pub [u8; 32]);
+
+impl Salt {
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        reader
+            .bytes("the salt")?
+            .try_into()
+            .map(Self)
+            .map_err(|_| Malformed::Invalid("a salt is 32 bytes"))
+    }
+}
 
 /// Whole milliseconds. As a limit, 0 disables it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,7 +113,7 @@ impl Sealed {
         match Reader::any(&self.bytes) {
             Ok((FOUND_PRINCIPAL, _)) => founds == Some(RootKind::Principal),
             Ok((FOUND_THING, _)) => founds == Some(RootKind::Thing),
-            Ok((CHANGE | RECEIPT | CHANGE_NODES | FINISHED, _)) => founds.is_none(),
+            Ok((CHANGE | RECEIPT | DECIDED | FINISHED, _)) => founds.is_none(),
             Ok((other, _)) => founds.is_none() || !Statement::is_kind(other),
             Err(_) => false,
         }
@@ -114,13 +124,8 @@ impl Sealed {
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
-        let salt = reader
-            .bytes("the salt")?
-            .try_into()
-            .map(Salt)
-            .map_err(|_| Malformed::Invalid("a salt is 32 bytes"))?;
         Ok(Self {
-            salt,
+            salt: Salt::read(reader)?,
             bytes: reader.bytes("the content")?.into(),
         })
     }
@@ -132,7 +137,7 @@ pub enum Content {
     FoundThing(FoundThing),
     Change(Box<Change>),
     Receipt(Receipt),
-    ChangeNodes(ListChange),
+    Decided(Box<Decided>),
     FinishedTransactions(FinishedTransactions),
     Statement(Box<Statement>),
 }
@@ -141,14 +146,16 @@ impl Content {
     /// Reads the fields of `kind`. `None` when this build does not read it.
     fn read(kind: &str, reader: &mut Reader<'_>) -> Result<Option<Self>, Malformed> {
         Ok(Some(match kind {
-            FOUND_PRINCIPAL => Self::FoundPrincipal(FoundPrincipal::read(reader)?),
+            FOUND_PRINCIPAL => Self::FoundPrincipal(FoundPrincipal {
+                nodes: NodeList::read(reader)?,
+            }),
             FOUND_THING => Self::FoundThing(FoundThing {
                 owner: PrincipalId::parse(reader.text("the owner")?)?,
                 ty: TypeName::read(reader)?,
             }),
             CHANGE => Self::Change(Box::new(Change::read(reader)?)),
             RECEIPT => Self::Receipt(Receipt::read(reader)?),
-            CHANGE_NODES => Self::ChangeNodes(ListChange::read(reader)?),
+            DECIDED => Self::Decided(Box::new(Decided::read(reader)?)),
             FINISHED => Self::FinishedTransactions(FinishedTransactions::read(reader)?),
             other => {
                 return Ok(Statement::read(other, reader)?
@@ -162,10 +169,6 @@ impl Content {
             Self::FoundPrincipal(founding) => {
                 let mut writer = Writer::new(FOUND_PRINCIPAL);
                 founding.nodes.write(&mut writer);
-                writer.list(&founding.recovery, |writer, key| {
-                    writer.text(&key.to_string());
-                });
-                writer.u64(founding.undo_window.0);
                 writer.finish()
             }
             Self::FoundThing(founding) => {
@@ -184,9 +187,9 @@ impl Content {
                 receipt.write(&mut writer);
                 writer.finish()
             }
-            Self::ChangeNodes(change) => {
-                let mut writer = Writer::new(CHANGE_NODES);
-                change.write(&mut writer);
+            Self::Decided(decided) => {
+                let mut writer = Writer::new(DECIDED);
+                decided.write(&mut writer);
                 writer.finish()
             }
             Self::FinishedTransactions(finished) => {
@@ -199,33 +202,11 @@ impl Content {
     }
 }
 
-/// The first entry of a principal. It names the first designated nodes, which
-/// are version 1 of the node list, and the recovery keys in order of rank.
+/// The first entry of a principal. It names the first list: the designated
+/// nodes and the recovery keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundPrincipal {
     pub nodes: NodeList,
-    pub recovery: Vec<PublicKey>,
-    pub undo_window: Millis,
-}
-
-impl FoundPrincipal {
-    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
-        let nodes = NodeList::read(reader)?;
-        let recovery = reader.list("the recovery keys", |reader| {
-            PublicKey::parse(reader.text("a recovery key")?)
-        })?;
-        // NOTE(ts): the keys are ranked, so they are not sorted. A key named
-        // twice would hold two ranks.
-        let distinct: BTreeSet<_> = recovery.iter().collect();
-        if distinct.len() != recovery.len() {
-            return Err(Malformed::Invalid("a recovery key is named once"));
-        }
-        Ok(Self {
-            nodes,
-            recovery,
-            undo_window: Millis(reader.u64("the undo window")?),
-        })
-    }
 }
 
 /// The first entry of a top-level thing. It names the owner, whose designated
@@ -241,15 +222,15 @@ pub struct FoundThing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActsBy {
     /// The change is made for the root's owner, and the writer is on the
-    /// owner's node list at this version. The list is the owner's own
+    /// owner's node list with this name. The list is the owner's own
     /// statement, so nothing else is named.
-    Designation(ListVersion),
+    Designation(DecisionId),
     /// The entry that lets the writer's node act for the root's owner: an
     /// acts-for statement, a grant to the node, or a lending.
     Statement(EntryId),
     /// The change is made for a principal that holds this grant, and the
-    /// writer is on that principal's node list at this version.
-    Grant { grant: EntryId, list: ListVersion },
+    /// writer is on that principal's node list with this name.
+    Grant { grant: EntryId, list: DecisionId },
 }
 
 /// How far a change sits above the changes it names: one more than the
@@ -453,32 +434,8 @@ impl Edit {
         }
     }
 
-    /// What a voter signs to agree to this edit as `record` of `subject`.
-    /// The votes are not part of it, so they can be gathered before the
-    /// entry that carries them is built.
-    #[must_use]
-    pub fn ballot(
-        &self,
-        owner: PrincipalId,
-        root: Root,
-        ty: &TypeName,
-        subject: &Subject,
-        record: RecordVersion,
-        list: ListVersion,
-    ) -> Ballot {
-        Ballot {
-            owner,
-            root,
-            ty: ty.clone(),
-            subject: subject.clone(),
-            record,
-            list,
-            change: self.hash(ty, subject),
-        }
-    }
-
     /// The hash of this edit of `subject`. It covers the type and the subject
-    /// as well: a promise shows the hash alone, and it must name one change.
+    /// as well. It tells one wish from another, and nobody signs it.
     pub(crate) fn hash(&self, ty: &TypeName, subject: &Subject) -> Digest {
         let mut writer = Writer::new("myko/motion/1");
         ty.write(&mut writer);
@@ -492,11 +449,10 @@ impl Edit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Authority {
     Relaxed,
-    Strict(Decision),
-    /// A decision of a root's level, with what the voters said they read. The
-    /// votes cover the change and not the statements, which prove themselves.
+    Strict(Box<Strict>),
+    /// A decision of a root's level, with what the voters said they read.
     Level {
-        decision: Decision,
+        decision: Box<Strict>,
         ready: Vec<SignedReads>,
     },
 }
@@ -504,7 +460,7 @@ pub enum Authority {
 impl Authority {
     /// What the voters decided. `None` for a relaxed change.
     #[must_use]
-    pub const fn decision(&self) -> Option<&Decision> {
+    pub const fn decision(&self) -> Option<&Strict> {
         match self {
             Self::Relaxed => None,
             Self::Strict(decision) | Self::Level { decision, .. } => Some(decision),
@@ -700,23 +656,10 @@ pub struct Change {
 }
 
 impl Change {
-    /// The hash a vote for this change covers.
+    /// The hash of what this changes and how, whoever writes it.
     #[must_use]
     pub fn motion_hash(&self) -> Digest {
         self.edit.hash(&self.ty, &self.subject)
-    }
-
-    /// What a voter signs to agree to this change as `record` of its subject.
-    #[must_use]
-    pub fn ballot(
-        &self,
-        owner: PrincipalId,
-        root: Root,
-        record: RecordVersion,
-        list: ListVersion,
-    ) -> Ballot {
-        self.edit
-            .ballot(owner, root, &self.ty, &self.subject, record, list)
     }
 
     fn write(&self, writer: &mut Writer) {
@@ -724,9 +667,12 @@ impl Change {
             .text(&self.writer.to_string())
             .text(&self.made_for.to_string());
         match &self.by {
-            ActsBy::Designation(list) => writer.tag(1).u64(list.get()),
+            ActsBy::Designation(list) => writer.tag(1).text(&list.to_string()),
             ActsBy::Statement(entry) => writer.tag(2).text(&entry.to_string()),
-            ActsBy::Grant { grant, list } => writer.tag(3).text(&grant.to_string()).u64(list.get()),
+            ActsBy::Grant { grant, list } => writer
+                .tag(3)
+                .text(&grant.to_string())
+                .text(&list.to_string()),
         };
         writer.bytes(&self.group.0);
         match &self.origin {
@@ -764,11 +710,11 @@ impl Change {
             writer: NodeId::parse(reader.text("the writer")?)?,
             made_for: PrincipalId::parse(reader.text("whom it was made for")?)?,
             by: match reader.tag("the acting evidence")? {
-                1 => ActsBy::Designation(ListVersion::read(reader)?),
+                1 => ActsBy::Designation(DecisionId::parse(reader.text("the list")?)?),
                 2 => ActsBy::Statement(EntryId::parse(reader.text("the statement")?)?),
                 3 => ActsBy::Grant {
                     grant: EntryId::parse(reader.text("the grant")?)?,
-                    list: ListVersion::read(reader)?,
+                    list: DecisionId::parse(reader.text("the list")?)?,
                 },
                 tag => {
                     return Err(Malformed::UnknownTag {
@@ -797,9 +743,9 @@ impl Change {
             edit: Edit::read(reader)?,
             authority: match reader.tag("the authority")? {
                 0 => Authority::Relaxed,
-                1 => Authority::Strict(Decision::read(reader)?),
+                1 => Authority::Strict(Box::new(Strict::read(reader)?)),
                 2 => Authority::Level {
-                    decision: Decision::read(reader)?,
+                    decision: Box::new(Strict::read(reader)?),
                     ready: read_ready(reader)?,
                 },
                 tag => {
@@ -839,7 +785,7 @@ impl Change {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     pub owner: PrincipalId,
-    pub list: ListVersion,
+    pub list: DecisionId,
     pub signer: NodeId,
     heads: Vec<ChainHead>,
     removals: Vec<EntryId>,
@@ -851,7 +797,7 @@ impl Receipt {
     #[must_use]
     pub fn new(
         owner: PrincipalId,
-        list: ListVersion,
+        list: DecisionId,
         signer: NodeId,
         mut heads: Vec<ChainHead>,
         time: WallTime,
@@ -902,14 +848,9 @@ impl Receipt {
     fn write(&self, writer: &mut Writer) {
         writer
             .text(&self.owner.to_string())
-            .u64(self.list.get())
+            .text(&self.list.to_string())
             .text(&self.signer.to_string());
-        writer.list(&self.heads, |writer, head| {
-            writer
-                .text(&head.chain.to_string())
-                .u64(head.number.get())
-                .text(&head.entry.to_string());
-        });
+        ChainHead::write_all(&self.heads, writer);
         writer.list(&self.removals, |writer, removal| {
             writer.text(&removal.to_string());
         });
@@ -918,16 +859,9 @@ impl Receipt {
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         let owner = PrincipalId::parse(reader.text("the owner")?)?;
-        let list = ListVersion::read(reader)?;
+        let list = DecisionId::parse(reader.text("the list")?)?;
         let signer = NodeId::parse(reader.text("the signer")?)?;
-        let heads = reader.list("the heads", |reader| {
-            Ok(ChainHead {
-                chain: ChainId::parse(reader.text("a head's chain")?)?,
-                number: Sequence::new(reader.u64("a head's number")?)
-                    .ok_or(Malformed::Invalid("chain numbers start at 1"))?,
-                entry: EntryId::parse(reader.text("a head's entry")?)?,
-            })
-        })?;
+        let heads = ChainHead::read_all(reader)?;
         strictly_ascending(&heads, |head| head.chain, "heads are ordered by chain")?;
         let removals = reader.list("the removals", |reader| {
             EntryId::parse(reader.text("a removal")?)

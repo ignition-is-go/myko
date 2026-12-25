@@ -9,12 +9,15 @@
 
 mod bytes;
 mod content;
+mod decision;
 mod entry;
 mod hash;
 mod header;
 mod id;
 mod key;
+mod key_removal;
 mod level;
+mod list_change;
 mod mark;
 mod reads;
 mod rounds;
@@ -32,6 +35,9 @@ pub use content::{
     FoundPrincipal, FoundThing, FreshProof, Group, Height, Millis, Opened, Operation, Origin,
     Receipt, Salt, Sealed, Seen, WallTime,
 };
+pub use decision::{
+    Act, Backing, Decided, Decision, Finished, Leaf, RecordChange, Strict, Unknown,
+};
 pub use entry::{
     Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified, stored,
 };
@@ -40,22 +46,27 @@ pub use header::{
     ChainHead, ContentHash, Header, Lifetime, Link, Opens, Place, RootKind, RuleSet, Sequence,
     SignedHeader, Starts,
 };
-pub use id::{ChainId, EntryId, KeylessId, MigrationId, NodeId, PrincipalId, Root, ThingId};
+pub use id::{
+    ChainId, DecisionId, EntryId, KeylessId, MigrationId, NodeId, PrincipalId, Root, ThingId,
+};
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
+pub use key_removal::{Cut, KeyRemoval, RemovalRefused};
 pub use level::{CONTROL, Control, Majors};
-pub use mark::{Mark, StartId};
+pub use list_change::{
+    Acceptance, Beside, ListChange, ListRefused, ReceiptStatement, StatedReceipts,
+};
+pub use mark::{Mark, Marked, StartId};
 pub use reads::{Following, SignedReads};
 pub use rounds::{
-    Declined, Finished, LatestVote, Memory, Message, Motion, OwnRound, Promise, Promised, Proposal,
-    RecordId, Term,
+    Keeps, Kept, KeptVote, Message, Motion, OwnRound, Promise, Proposal, RecordId, Said, Term,
+    Wants,
 };
 pub use statement::{
     Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,
     Span, Statement,
 };
 pub use strict::{
-    Ballot, Cast, Decision, Incoming, InvalidList, ListChange, ListChangeRefused, ListProposal,
-    ListVersion, MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Round, Signs,
-    Vote, is_majority,
+    Admission, Ballot, InvalidList, MajorityRefused, Member, NodeList, Proof, RecordVersion, Roles,
+    Round, Signs, Vote, is_majority,
 };
 pub use subject::{EntityRef, Payload, Subject, TypeName};
