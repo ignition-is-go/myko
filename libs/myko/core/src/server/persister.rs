@@ -131,7 +131,7 @@ impl PersistHealth {
             .oldest_since
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner))?;
-        (since.elapsed() > limit).then(|| {
+        (since.elapsed() >= limit).then(|| {
             format!(
                 "{} write(s) wait, one of them for more than {limit:?}: they arrive faster than \
                  they are stored",
@@ -407,6 +407,12 @@ pub trait Persister: Send + Sync + 'static {
         Ok(())
     }
 
+    /// The store that answers wait for, see [`Operation`](super::Operation).
+    /// `None` for a backend that makes nobody wait.
+    fn operations(&self) -> Option<Arc<dyn super::StoresOperations>> {
+        None
+    }
+
     /// Whether the host later reads back, as logged events, the rows it
     /// writes here. The host then tracks its own unseen rows so a row written
     /// out of order by another host cannot leave the two hosts disagreeing.
@@ -508,6 +514,14 @@ impl PersisterRouter {
             .get(entity_type)
             .cloned()
             .or_else(|| self.default.clone())
+    }
+
+    /// The stores that an answer waits for.
+    pub(crate) fn operations(&self) -> impl Iterator<Item = Arc<dyn super::StoresOperations>> {
+        self.default
+            .iter()
+            .chain(self.overrides.values())
+            .filter_map(|persister| persister.operations())
     }
 
     /// Waits until the history has every write made before this. A store that

@@ -809,6 +809,14 @@ impl StoresOperations for Told {
         drop(waiting);
         then(Ok(()));
     }
+
+    fn ended_without_a_write(&self, id: OperationId, then: WhenStored) {
+        self.ended(id, then);
+    }
+
+    fn is_settled(&self) -> bool {
+        self.waiting().is_none()
+    }
 }
 
 impl Persister for Slow {

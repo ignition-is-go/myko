@@ -6,6 +6,11 @@
 //! store that takes a write in that time joins the operation, and tells it
 //! later what became of its writes. The thread itself waits for nothing.
 //!
+//! A command that wrote nothing has an answer too, such as "not found" or
+//! "none deleted". It can rest on a change that is in memory and not yet on
+//! the disk. So it waits until all that waited when it ended is stored. With
+//! nothing waiting it is answered at once.
+//!
 //! A store that never joins makes nobody wait. The Postgres persister is one.
 
 use std::{
@@ -35,6 +40,9 @@ pub enum NotStored {
     Refused(String),
     /// Nothing says that it is stored, and the store may still store it.
     Unknown(String),
+    /// The operation wrote nothing. What it read can hold changes of others
+    /// that a kill takes back, and nothing says that they are stored.
+    RestsOn(String),
 }
 
 impl fmt::Display for NotStored {
@@ -44,6 +52,10 @@ impl fmt::Display for NotStored {
             Self::Unknown(why) => write!(
                 formatter,
                 "the change is not known to be on the disk, and may still be stored: {why}"
+            ),
+            Self::RestsOn(why) => write!(
+                formatter,
+                "the answer rests on changes that are not known to be on the disk: {why}"
             ),
         }
     }
@@ -59,6 +71,13 @@ pub trait StoresOperations: Send + Sync {
     /// The operation `id` writes nothing more here. Calls `then` once all it
     /// wrote is on the disk, or with why that is not so. It must not block.
     fn ended(&self, id: OperationId, then: WhenStored);
+
+    /// Calls `then` once all that waits now is on the disk, or with why that
+    /// is not so. The operation wrote nothing here. It must not block.
+    fn ended_without_a_write(&self, id: OperationId, then: WhenStored);
+
+    /// Whether nothing waits for the disk.
+    fn is_settled(&self) -> bool;
 
     /// Whether so many writes wait that a caller should see its last operation
     /// stored before it begins another.
@@ -77,36 +96,59 @@ pub struct Operation(Arc<Shared>);
 struct Shared {
     id: OperationId,
     stores: Mutex<Vec<Arc<dyn StoresOperations>>>,
+    /// The stores of the rows it can have read.
+    rests_on: Mutex<Vec<Arc<dyn StoresOperations>>>,
     then: Mutex<Option<WhenStored>>,
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        let stores = std::mem::take(
-            self.stores
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        let take = |stores: &mut Mutex<Vec<_>>| {
+            std::mem::take(stores.get_mut().unwrap_or_else(PoisonError::into_inner))
+        };
+        let wrote_to = take(&mut self.stores);
+        let mut read_from = take(&mut self.rests_on);
         let then = self
             .then
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        end(self.id, stores, then.unwrap_or_else(|| Box::new(drop)));
+        // Nobody hears an answer, so nobody has to know what it rests on.
+        if then.is_none() {
+            read_from.clear();
+        }
+        read_from.retain(|store| !holds(&wrote_to, store));
+        let ends = wrote_to
+            .into_iter()
+            .map(|store| (store, true))
+            .chain(read_from.into_iter().map(|store| (store, false)));
+        let then = then.unwrap_or_else(|| Box::new(drop));
+        end(self.id, ends.collect(), then);
     }
 }
 
-/// Tells each store that the operation is at its end, and calls `then` once
-/// all of them answered.
-fn end(id: OperationId, stores: Vec<Arc<dyn StoresOperations>>, then: WhenStored) {
+fn holds(stores: &[Arc<dyn StoresOperations>], store: &Arc<dyn StoresOperations>) -> bool {
+    stores.iter().any(|held| Arc::ptr_eq(held, store))
+}
+
+/// Tells each store that the operation is at its end and whether it wrote
+/// there, and calls `then` once all of them answered.
+fn end(id: OperationId, mut stores: Vec<(Arc<dyn StoresOperations>, bool)>, then: WhenStored) {
     struct Left {
         then: Option<WhenStored>,
         stores: usize,
         outcome: Result<(), NotStored>,
     }
+    let tell = |(store, wrote): (Arc<dyn StoresOperations>, bool), then| {
+        if wrote {
+            store.ended(id, then);
+        } else {
+            store.ended_without_a_write(id, then);
+        }
+    };
     if stores.len() <= 1 {
-        match stores.first() {
-            Some(store) => store.ended(id, then),
+        match stores.pop() {
+            Some(store) => tell(store, then),
             None => then(Ok(())),
         }
         return;
@@ -118,17 +160,21 @@ fn end(id: OperationId, stores: Vec<Arc<dyn StoresOperations>>, then: WhenStored
     }));
     for store in stores {
         let left = Arc::clone(&left);
-        store.ended(
-            id,
-            Box::new(move |outcome| {
+        tell(
+            store,
+            Box::new(move |outcome: Result<(), NotStored>| {
                 let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
                 left.stores = left.stores.saturating_sub(1);
                 left.outcome = match (std::mem::replace(&mut left.outcome, Ok(())), outcome) {
+                    (Err(NotStored::RestsOn(why)), Ok(()))
+                    | (Ok(()), Err(NotStored::RestsOn(why))) => Err(NotStored::RestsOn(why)),
                     // One store refused its part and another may have the
                     // rest, so nobody can say that nothing is stored.
                     (Err(first), Ok(())) | (Ok(()), Err(first)) => {
                         Err(NotStored::Unknown(first.to_string()))
                     }
+                    // What it says of its own writes comes first.
+                    (Err(NotStored::RestsOn(_)), Err(own)) => Err(own),
                     (Err(first), Err(_)) => Err(first),
                     (Ok(()), Ok(())) => Ok(()),
                 };
@@ -151,6 +197,7 @@ impl Operation {
         Self(Arc::new(Shared {
             id: OperationId(NEXT.fetch_add(1, Ordering::Relaxed)),
             stores: Mutex::default(),
+            rests_on: Mutex::default(),
             then: Mutex::default(),
         }))
     }
@@ -177,7 +224,17 @@ impl Operation {
     /// each write it takes from the thread of an operation.
     pub fn join(&self, store: &Arc<dyn StoresOperations>) {
         let mut stores = self.0.stores.lock().unwrap_or_else(PoisonError::into_inner);
-        if !stores.iter().any(|joined| Arc::ptr_eq(joined, store)) {
+        if !holds(&stores, store) {
+            stores.push(Arc::clone(store));
+        }
+    }
+
+    /// Adds `store` to those whose rows the operation can read. A server calls
+    /// this for each of its stores.
+    pub fn rest_on(&self, store: &Arc<dyn StoresOperations>) {
+        let stores = self.0.rests_on.lock();
+        let mut stores = stores.unwrap_or_else(PoisonError::into_inner);
+        if !holds(&stores, store) {
             stores.push(Arc::clone(store));
         }
     }
@@ -219,12 +276,14 @@ impl Operation {
 pub struct Unstored(Option<Operation>);
 
 impl Unstored {
-    fn stores<R>(&self, read: impl FnOnce(&[Arc<dyn StoresOperations>]) -> R) -> R {
-        let stores = self.0.as_ref().map(|operation| {
-            let stores = operation.0.stores.lock();
+    fn stores(
+        &self,
+        which: fn(&Shared) -> &Mutex<Vec<Arc<dyn StoresOperations>>>,
+    ) -> Vec<Arc<dyn StoresOperations>> {
+        self.0.as_ref().map_or_else(Vec::new, |operation| {
+            let stores = which(&operation.0).lock();
             stores.unwrap_or_else(PoisonError::into_inner).clone()
-        });
-        read(&stores.unwrap_or_default())
+        })
     }
 
     /// Whether there is nothing to wait for.
@@ -235,13 +294,20 @@ impl Unstored {
             .0
             .as_ref()
             .is_some_and(|operation| Arc::strong_count(&operation.0) > 1);
-        self.stores(<[_]>::is_empty) && !(works_on && JOINED.load(Ordering::Acquire))
+        self.stores(|shared| &shared.stores).is_empty()
+            && !(works_on && JOINED.load(Ordering::Acquire))
+            && self
+                .stores(|shared| &shared.rests_on)
+                .iter()
+                .all(|store| store.is_settled())
     }
 
     /// Whether the caller should see this stored before it does more.
     #[must_use]
     pub fn is_crowded(&self) -> bool {
-        self.stores(|stores| stores.iter().any(|store| store.is_crowded()))
+        self.stores(|shared| &shared.stores)
+            .iter()
+            .any(|store| store.is_crowded())
     }
 
     /// Calls `then` once all is stored, or with why it is not. It runs at once
@@ -288,11 +354,19 @@ mod tests {
 
     /// Keeps each end until the test says what became of it.
     #[derive(Default)]
-    struct Held(Mutex<Vec<(OperationId, WhenStored)>>);
+    struct Held(Mutex<Vec<(OperationId, WhenStored)>>, AtomicBool);
 
     impl StoresOperations for Held {
         fn ended(&self, id: OperationId, then: WhenStored) {
             self.0.lock().unwrap().push((id, then));
+        }
+
+        fn ended_without_a_write(&self, id: OperationId, then: WhenStored) {
+            self.ended(id, then);
+        }
+
+        fn is_settled(&self) -> bool {
+            !self.1.load(Ordering::Relaxed)
         }
     }
 
@@ -328,6 +402,38 @@ mod tests {
         assert!(unstored.is_empty());
         assert_eq!(heard(unstored).try_recv(), Ok(Ok(())));
         assert!(Operation::current().is_none());
+    }
+
+    #[test]
+    fn an_answer_that_rests_on_what_waits_does_so_too_and_only_then() {
+        let ((one, first), (two, second)) = (store(), store());
+        let reads = || {
+            let operation = Operation::current().unwrap();
+            operation.rest_on(&first);
+            operation.rest_on(&second);
+        };
+        assert_eq!(heard(Operation::run(reads).1).try_recv(), Ok(Ok(())));
+        one.1.store(true, Ordering::Relaxed);
+        // Nobody asks.
+        drop(Operation::run(reads));
+        assert_eq!((one.count(), two.count()), (0, 0));
+        let told = heard(Operation::run(reads).1);
+        two.answer(Ok(()));
+        assert!(told.try_recv().is_err());
+        one.answer(Err(NotStored::RestsOn("late".into())));
+        assert_eq!(told.try_recv(), Ok(Err(NotStored::RestsOn("late".into()))));
+        // A store it wrote to is asked once, and its own writes come first.
+        let told = heard(
+            Operation::run(|| {
+                reads();
+                join(&first);
+            })
+            .1,
+        );
+        assert_eq!((one.count(), two.count()), (1, 1));
+        two.answer(Err(NotStored::RestsOn("late".into())));
+        one.answer(Err(NotStored::Unknown("own".into())));
+        assert_eq!(told.try_recv(), Ok(Err(NotStored::Unknown("own".into()))));
     }
 
     #[test]

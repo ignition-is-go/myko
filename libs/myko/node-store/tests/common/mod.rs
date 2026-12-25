@@ -60,7 +60,7 @@ pub mod put {
         prelude::EventPublishing as _,
     };
 
-    use super::note::{GetStoreNotesByIds, StoreNote, StoreNoteId};
+    use super::note::{GetAllStoreNotes, GetStoreNotesByIds, StoreNote, StoreNoteId};
 
     /// Writes one row, as an application's command does.
     #[myko_command]
@@ -98,6 +98,45 @@ pub mod put {
                 })?;
             }
             Ok(())
+        }
+    }
+
+    /// Says how many rows there are.
+    #[myko_command(HowMany)]
+    pub struct CountNotes {}
+
+    #[myko::myko_subtype]
+    pub struct HowMany {
+        pub rows: usize,
+    }
+
+    impl CommandHandler for CountNotes {
+        fn execute(self, ctx: CommandContext) -> Result<HowMany, CommandError> {
+            let rows = ctx.exec_query(GetAllStoreNotes {})?.len();
+            Ok(HowMany { rows })
+        }
+    }
+
+    /// Writes a row, unless it is there.
+    #[myko_command]
+    pub struct PutNew {
+        pub id: String,
+    }
+
+    impl CommandHandler for PutNew {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            let key = StoreNoteId::from(Arc::<str>::from(self.id.as_str()));
+            if ctx
+                .exec_query_first(GetStoreNotesByIds { ids: vec![key] })?
+                .is_some()
+            {
+                return Err(CommandError::new("", "PutNew", "the row exists"));
+            }
+            PutNote {
+                id: self.id,
+                title: "new".into(),
+            }
+            .execute(ctx)
         }
     }
 

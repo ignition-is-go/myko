@@ -195,6 +195,9 @@ enum Request {
     /// The operation writes nothing more, and is answered through
     /// [`GateState::waits`].
     End(OperationId),
+    /// The operation is at its end and wrote nothing. It is answered once all
+    /// that was sent before this is durable.
+    EndWithoutWrite(OperationId),
     /// The rows as they are now, for a server that loads them.
     Rows(flume::Sender<Result<Vec<Found>, String>>),
     /// Answered once everything sent before it is durable.
@@ -211,6 +214,9 @@ enum Work {
     Finish(Finish),
     /// Writes that reach the disk in one commit, or not at all.
     Whole(Box<Whole>),
+    /// The operation will write a group, and what the group changes is seen
+    /// before it is handed over.
+    Announced,
     /// What operations wrote, which reaches the disk in one commit. Those that
     /// are at their end with it are answered after that.
     Unit(Unit<OperationId, Self>),
@@ -223,6 +229,7 @@ impl Work {
             Self::Write(write) => write.keys().collect(),
             Self::Finish(finish) => vec![UnitKey::Transaction(Arc::clone(&finish.transaction))],
             Self::Whole(whole) => whole.writes.iter().flat_map(Write::keys).collect(),
+            Self::Announced => Vec::new(),
             Self::Unit(unit) => unit.items.iter().flat_map(Self::keys).collect(),
         }
     }
@@ -231,7 +238,7 @@ impl Work {
     fn writes(&self) -> u64 {
         match self {
             Self::Write(_) => 1,
-            Self::Finish(_) => 0,
+            Self::Finish(_) | Self::Announced => 0,
             Self::Whole(whole) => u64::try_from(whole.writes.len()).unwrap_or(u64::MAX),
             Self::Unit(unit) => unit.items.iter().map(Self::writes).sum(),
         }
@@ -472,13 +479,30 @@ struct Gate {
     /// because the node's thread has the gate and ends with the last sender.
     requests: flume::WeakSender<Request>,
     max_pending: Option<NonZeroU64>,
+    /// How long the disk takes in nothing before it is late.
+    late_after: Duration,
 }
 
 /// Who waits for an operation to be on the disk.
 struct Waiting {
     /// When it was at its end.
     since: Instant,
+    /// Whether it wrote something here. If not, it waits for others.
+    wrote: bool,
     then: WhenStored,
+}
+
+impl Waiting {
+    /// Answers it. What became of the writes it waited for is not about its
+    /// own when it has none.
+    fn tell(self, outcome: Result<(), NotStored>) {
+        (self.then)(outcome.map_err(|error| match error {
+            NotStored::Refused(why) | NotStored::Unknown(why) if !self.wrote => {
+                NotStored::RestsOn(why)
+            }
+            error => error,
+        }));
+    }
 }
 
 struct GateState {
@@ -496,6 +520,10 @@ struct GateState {
     latest: HashMap<RowName, (u64, Box<Write>)>,
     /// Writes that were ever kept so.
     kept: u64,
+    /// What to hand over once none is kept so. It must come after them.
+    after_latest: Vec<Request>,
+    /// Operations that announced a group and are not at their end.
+    announced: HashSet<OperationId>,
     /// The operations that are at their end and not answered.
     waits: HashMap<OperationId, Waiting>,
     /// Whether the thread that watches the disk sleeps until something waits.
@@ -538,6 +566,11 @@ impl GateState {
         self.marks.front().map(|(_, at)| *at)
     }
 
+    /// Whether all that a reader can see is on the disk.
+    fn is_settled(&self) -> bool {
+        self.pending == 0 && self.latest.is_empty() && self.announced.is_empty()
+    }
+
     /// Writes that wait for the disk.
     const fn waiting(&self) -> u64 {
         self.pending.saturating_sub(self.parked)
@@ -558,12 +591,13 @@ impl Gate {
     fn new(
         health: Arc<PersistHealth>,
         requests: flume::WeakSender<Request>,
-        max_pending: Option<NonZeroU64>,
+        options: &StoreOptions,
     ) -> Self {
         Self {
             health,
             requests,
-            max_pending,
+            max_pending: options.max_pending,
+            late_after: options.flush_limit.unwrap_or(FLUSH_LIMIT_DEFAULT),
             alarm: Condvar::new(),
             closing: AtomicBool::new(false),
             state: Mutex::new(GateState {
@@ -573,6 +607,8 @@ impl Gate {
                 accepted: 0,
                 latest: HashMap::new(),
                 kept: 0,
+                after_latest: Vec::new(),
+                announced: HashSet::new(),
                 waits: HashMap::new(),
                 asleep: false,
                 ended: false,
@@ -636,20 +672,54 @@ impl Gate {
             .is_some_and(|max| state.pending >= max.get())
     }
 
+    /// Whether only what must be kept is. That is so while too many writes
+    /// wait, and while the disk is late.
+    fn keeps_the_last(&self, state: &GateState, now: Instant) -> bool {
+        self.is_crowded(state)
+            || state
+                .waiting_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= self.late_after)
+    }
+
+    /// Hands `request` over once no write is kept as the last of its row. A
+    /// disk that is late gets those later, all at once, so what follows them
+    /// does not make it take them now.
+    fn hand_over_after_latest(
+        &self,
+        state: &mut GateState,
+        request: Request,
+    ) -> Result<(), String> {
+        if let Some(why) = state.closed {
+            return Err(why.to_owned());
+        }
+        if state.latest.is_empty() {
+            let requests = self.requests.upgrade().ok_or(STOPPED)?;
+            requests.send(request).map_err(|_| STOPPED)?;
+        } else {
+            state.after_latest.push(request);
+        }
+        Ok(())
+    }
+
     /// Hands over the kept write of the row `of`, or every one.
     fn go_on_with_latest(&self, state: &mut GateState, of: Option<&RowName>) {
         let mut kept: Vec<_> = match of {
             Some(row) => state.latest.remove(row).into_iter().collect(),
             None => std::mem::take(&mut state.latest).into_values().collect(),
         };
-        if kept.is_empty() {
+        kept.sort_by_key(|(place, _)| *place);
+        let after = if state.latest.is_empty() {
+            std::mem::take(&mut state.after_latest)
+        } else {
+            Vec::new()
+        };
+        if kept.is_empty() && after.is_empty() {
             return;
         }
         // Without a sender the store is gone.
         let Some(requests) = self.requests.upgrade() else {
             return;
         };
-        kept.sort_by_key(|(place, _)| *place);
         for (_, write) in kept {
             if requests
                 .send(Request::Work(None, Work::Write(write)))
@@ -657,6 +727,9 @@ impl Gate {
             {
                 self.accepted(state);
             }
+        }
+        for request in after {
+            drop(requests.send(request));
         }
     }
 
@@ -705,7 +778,9 @@ impl Gate {
         }
         let last = state.stored_at;
         self.wait_or_rest(&mut state, last);
-        if !state.latest.is_empty() && !self.is_crowded(&state) {
+        // Whoever follows them would wait for as long as too many come.
+        if !state.latest.is_empty() && (!self.is_crowded(&state) || !state.after_latest.is_empty())
+        {
             self.go_on_with_latest(&mut state, None);
         }
         drop(state);
@@ -726,7 +801,7 @@ impl Gate {
             .collect();
         drop(state);
         for waiting in answered {
-            (waiting.then)(outcome.clone());
+            waiting.tell(outcome.clone());
         }
     }
 
@@ -763,7 +838,7 @@ impl Gate {
         drop(state);
         self.alarm.notify_all();
         for waiting in waits.into_values() {
-            (waiting.then)(Err(NotStored::Unknown(STOPPED.to_owned())));
+            waiting.tell(Err(NotStored::Unknown(STOPPED.to_owned())));
         }
     }
 
@@ -822,7 +897,11 @@ impl Gate {
                 state = self.lock();
                 continue;
             }
-            let stored_at = state.stored_at;
+            // As the health counts it, so that no error comes before that says
+            // the same.
+            let stored_at = state
+                .stored_at
+                .max(state.waiting_since.unwrap_or(state.stored_at));
             let until = |waiting: &Waiting| waiting.since.max(stored_at).checked_add(limit?);
             let late: Vec<_> = state
                 .waits
@@ -835,7 +914,7 @@ impl Gate {
             {
                 let why = if state.waiting() == 0 {
                     format!(
-                        "it follows another command that wrote the same row and has not ended \
+                        "it follows another command that wrote before it and has not ended \
                          for {limit:?} ({FLUSH_TIMEOUT_ENV} sets this limit)"
                     )
                 } else {
@@ -887,21 +966,49 @@ struct Operations {
     gate: Arc<Gate>,
 }
 
-impl StoresOperations for Operations {
-    fn ended(&self, id: OperationId, then: WhenStored) {
+impl Operations {
+    fn end(&self, id: OperationId, wrote: bool, then: WhenStored) {
         let mut state = self.gate.lock();
-        let closed = state
-            .closed
-            .or_else(|| self.requests.send(Request::End(id)).err().map(|_| STOPPED));
-        if let Some(why) = closed {
+        state.announced.remove(&id);
+        let since = Instant::now();
+        let waiting = Waiting { since, wrote, then };
+        if !wrote && state.is_settled() {
             drop(state);
-            then(Err(NotStored::Unknown(why.to_owned())));
+            waiting.tell(Ok(()));
             return;
         }
-        let since = Instant::now();
-        state.waits.insert(id, Waiting { since, then });
+        let sent = match state.closed {
+            Some(why) => Err(why.to_owned()),
+            None if wrote => {
+                let sent = self.requests.send(Request::End(id));
+                sent.map_err(|_| STOPPED.to_owned())
+            }
+            None => self
+                .gate
+                .hand_over_after_latest(&mut state, Request::EndWithoutWrite(id)),
+        };
+        if let Err(why) = sent {
+            drop(state);
+            waiting.tell(Err(NotStored::Unknown(why)));
+            return;
+        }
+        state.waits.insert(id, waiting);
         self.gate.wake(&mut state);
         drop(state);
+    }
+}
+
+impl StoresOperations for Operations {
+    fn ended(&self, id: OperationId, then: WhenStored) {
+        self.end(id, true, then);
+    }
+
+    fn ended_without_a_write(&self, id: OperationId, then: WhenStored) {
+        self.end(id, false, then);
+    }
+
+    fn is_settled(&self) -> bool {
+        self.gate.lock().is_settled()
     }
 
     fn is_crowded(&self) -> bool {
@@ -1067,7 +1174,7 @@ impl NodeStore {
         let gate = Arc::new(Gate::new(
             Arc::clone(&health),
             requests.downgrade(),
-            options.max_pending,
+            &options,
         ));
         let intake = Intake {
             gate: Arc::clone(&gate),
@@ -1742,7 +1849,7 @@ impl Persister for NodePersister {
             drop(state);
             return Err(self.refuse(&write.record.event, why.to_owned()));
         }
-        let crowded = self.gate.is_crowded(&state);
+        let crowded = self.gate.keeps_the_last(&state, Instant::now());
         if crowded || !state.latest.is_empty() {
             let row = write.row();
             if operation.is_some() || is_users {
@@ -1824,6 +1931,10 @@ impl Persister for NodePersister {
         self.hand_over(&state, Request::Barrier(reply))?;
         drop(state);
         self.answer(&answer)
+    }
+
+    fn operations(&self) -> Option<Arc<dyn StoresOperations>> {
+        Some(Arc::clone(&self.operations))
     }
 
     fn closed(&self) -> bool {
@@ -2456,6 +2567,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                     self.end(finish.clone());
                     Ok(())
                 }
+                Work::Announced => Ok(()),
                 Work::Unit(unit) => self.write_unit(unit),
             }
         });
@@ -2580,6 +2692,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 self.end(finish.clone());
                 return Ok(());
             }
+            Work::Announced => return Ok(()),
         };
         self.writing = self.writing.saturating_add(started.elapsed());
         let reply = match work {
@@ -2761,6 +2874,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// committed once more, which changes nothing, since each is stored under
     /// its id. None is signed again, so no number gets a second entry.
     fn settle(&mut self) -> Answer {
+        // Before the disk is used, which can hang: what no longer waits for an
+        // operation waits for the disk.
+        self.gate.parked(self.parked);
         let outcome = self.try_settle();
         match &outcome {
             Ok(()) => {
@@ -2900,6 +3016,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
                     Request::Work(operation, work) => self.arrive(operation, work),
                     Request::End(operation) => {
                         if let Some(unit) = self.units.end(operation) {
+                            self.go_on(unit);
+                        }
+                    }
+                    Request::EndWithoutWrite(operation) => {
+                        if let Some(unit) = self.units.follow(Some(operation), Vec::new(), true) {
                             self.go_on(unit);
                         }
                     }

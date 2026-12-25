@@ -9,33 +9,28 @@
 
 mod common;
 
-use std::{
-    net::TcpListener,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, Instant, SystemTime},
-};
+use std::{net::TcpListener, sync::Arc, time::Duration};
 
 use common::{
     caller::Caller,
-    held::{LIMIT, Release, note, open},
-    note::DeleteStoreNotes,
+    held::{Control, LIMIT, Release, note, open},
+    note::{DeleteStoreNote, DeleteStoreNotes},
+    put::{CountNotes, Glance, PutNew, PutNote},
 };
 use myko::server::{NotStored, Operation};
-use myko_auth::{
-    AuthError, AuthenticatedIdentity, Authenticator, Credentials, Principal, PrincipalKind,
-};
 use myko_node_store::{FLUSH_TIMEOUT_ENV, StoreOptions};
-use myko_permissions::{
-    CredentialScopeMode, MemoryPermissionStorage, OperatorPrincipal, PermissionAuthenticator,
-    PermissionPrincipalKind, Permissions, bootstrap,
-};
 use myko_server::{DurableStore as _, MykoServer};
 
 /// How long a test waits to be sure something did not happen.
 const QUIET: Duration = Duration::from_millis(300);
+
+/// The rows of these tests that the disk holds a change of. A connection
+/// makes rows of its own.
+fn rows(control: &Control) -> Vec<String> {
+    let mut ids = control.ids();
+    ids.retain(|id| id.len() <= 4);
+    ids
+}
 
 /// A command that found nothing to delete says so only once nothing can bring
 /// the row back.
@@ -66,119 +61,88 @@ fn a_delete_that_is_tried_again_while_the_disk_hangs_does_not_say_that_it_is_don
     for _ in 0..2 {
         let error = caller.call(&delete)(LIMIT).unwrap().unwrap_err();
         assert!(error.contains("not known to be on the disk"), "{error}");
-        assert_eq!(control.ids(), ["n0"], "a kill now brings the row back");
+        assert_eq!(rows(&control), ["n0"], "a kill now brings the row back");
     }
     drop(release);
     assert_eq!(caller.call(&delete)(LIMIT), Some(Ok(())));
-    assert_eq!(control.ids(), ["n0", "n0"]);
+    assert_eq!(rows(&control), ["n0", "n0"]);
     store.close().unwrap();
     runtime.shutdown_background();
     drop(store);
     std::fs::remove_dir_all(&path).unwrap();
 }
 
-/// Says that whoever asks is the user their token names.
-struct Named;
-
-impl Authenticator for Named {
-    fn authenticate(
-        &self,
-        credentials: Credentials,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<AuthenticatedIdentity, AuthError>> + Send + '_>,
-    > {
-        Box::pin(async move {
-            Ok(AuthenticatedIdentity {
-                user_id: None,
-                principal: Principal {
-                    issuer: "test".into(),
-                    subject: credentials.bearer.unwrap_or_default(),
-                    kind: PrincipalKind::User,
-                },
-                client_id: None,
-                scopes: vec![],
-                delegation: vec![],
-                claims: serde_json::Value::Null,
-                expires_at: SystemTime::now() + Duration::from_mins(5),
-            })
-        })
-    }
-
-    fn validate_identity(&self, _: &AuthenticatedIdentity) -> Result<(), AuthError> {
-        Ok(())
-    }
-}
-
+/// Every answer of a command that wrote nothing, over a connection.
 #[test]
-fn users_who_sign_in_while_the_disk_hangs_wait_and_stop_nobody_else() {
-    let (store, control, path) = open("hangs-sign-in", StoreOptions::default());
-    let server = MykoServer::builder().with_store(store.clone()).build();
-    server.load_store().unwrap();
-    let permissions = Permissions::from_entities(CredentialScopeMode::LocalGrants);
-    permissions.attach(Arc::new(server.ctx())).unwrap();
-    let seed = MemoryPermissionStorage::new();
-    let admin = OperatorPrincipal {
-        issuer: "test".into(),
-        subject: "admin".into(),
-        kind: PermissionPrincipalKind::User,
-        name: "admin".into(),
-    };
-    bootstrap(&seed, admin, "test", "first administrator").unwrap();
-    assert!(permissions.import_from(&seed).unwrap());
-    let signs_in = Arc::new(
-        PermissionAuthenticator::new(Arc::new(Named), permissions.clone()).with_user_discovery(),
-    );
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
+fn each_answer_that_rests_on_a_change_waits_until_the_change_is_stored() {
+    let (store, control, path) = open("hangs-kinds", StoreOptions::default());
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
         .unwrap();
-    let beats = Arc::new(AtomicU64::new(0));
-    let beating = Arc::clone(&beats);
-    runtime.spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            beating.fetch_add(1, Ordering::Relaxed);
-        }
-    });
+    store.persister().persist(note("gone")).unwrap();
+    let server = MykoServer::builder()
+        .with_bind_addr(address)
+        .with_store(store.clone())
+        .build();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.spawn(async move { server.run().await });
+    let caller = Caller::connect(address);
+    store.flush().unwrap();
+    let glance = |id: &str| caller.ask(&Glance { id: id.into() });
+    let count = || caller.ask(&CountNotes {});
+    let put_new = |id: &str| caller.ask(&PutNew { id: id.into() });
+    let delete = |id: &str| caller.ask(&DeleteStoreNote { id: id.into() });
+    let delete_many = |id: &str| {
+        caller.ask(&DeleteStoreNotes {
+            ids: vec![id.into()],
+        })
+    };
     let release = Release(Arc::clone(&control));
     control.set(|disk| disk.hold = true);
-    let (told, answers) = flume::unbounded();
-    let sign_in = |name: &str| {
-        let (signs_in, told, name) = (Arc::clone(&signs_in), told.clone(), name.to_owned());
-        runtime.spawn(async move {
-            let credentials = Credentials {
-                bearer: Some(name.clone()),
-                ..Credentials::default()
-            };
-            let answer = signs_in.authenticate(credentials).await;
-            told.send((name, answer.is_ok())).unwrap();
-        });
-    };
-    for name in ["n1", "n2", "n3", "n4"] {
-        sign_in(name);
-    }
-    assert!(answers.recv_timeout(Duration::from_secs(2)).is_err());
-    // Whoever is known already, and whose record is on the disk, needs no
-    // record. What they may do can rest on one that is not, so they wait too.
-    sign_in("admin");
-    assert!(answers.recv_timeout(QUIET).is_err());
-    // The permissions answer everybody else.
-    let reads = common::held::spawn(move || permissions.snapshot().map(|found| found.is_some()));
-    assert_eq!(reads.recv_timeout(LIMIT).unwrap(), Ok(true));
-    let before = beats.load(Ordering::Relaxed);
+
+    // Nothing waits, so the disk is not asked.
+    assert!(glance("gone")(LIMIT).unwrap().is_ok());
+    assert!(glance("n1")(LIMIT).unwrap().is_err());
+    assert_eq!(count()(LIMIT).unwrap().unwrap()["rows"], 1);
+    assert!(delete("n1")(LIMIT).unwrap().is_err());
+    assert_eq!(
+        delete_many("n1")(LIMIT).unwrap().unwrap()["deletedCount"],
+        0
+    );
+    assert_eq!(rows(&control), ["gone"]);
+
+    let put = caller.ask(&PutNote {
+        id: "n1".into(),
+        title: "t".into(),
+    });
+    let deleted = delete("gone");
+    control.until_holds(1);
+    let seen = [glance("n1"), count(), put_new("n1")];
+    let missed = [glance("gone"), delete("gone")];
+    let none = delete_many("gone");
     std::thread::sleep(QUIET);
-    assert!(beats.load(Ordering::Relaxed) > before, "the server stopped");
+    let answers = seen.iter().chain(&missed);
+    assert!(
+        answers
+            .into_iter()
+            .all(|answer| answer(QUIET / 10).is_none())
+    );
+    assert_eq!(none(QUIET), None, "it said that nothing is there to delete");
     drop(release);
-    let mut signed_in: Vec<_> = (0..5)
-        .map(|_| answers.recv_timeout(LIMIT).unwrap())
-        .collect();
-    signed_in.sort();
-    let names = ["admin", "n1", "n2", "n3", "n4"];
-    assert_eq!(signed_in, names.map(|name| (name.to_owned(), true)));
-    runtime.shutdown_background();
-    drop(server);
+    assert!(put(LIMIT).unwrap().is_ok());
+    assert!(deleted(LIMIT).unwrap().is_ok());
+    let [looked, counted, refused] = seen.map(|answer| answer(LIMIT).unwrap());
+    assert!(looked.is_ok(), "{looked:?}");
+    assert_eq!(counted.unwrap()["rows"], 1);
+    assert!(refused.unwrap_err().contains("the row exists"));
+    for answer in missed {
+        let error = answer(LIMIT).unwrap().unwrap_err();
+        assert!(!error.contains("the disk"), "{error}");
+    }
+    assert_eq!(none(LIMIT).unwrap().unwrap()["deletedCount"], 0);
     store.close().unwrap();
+    runtime.shutdown_background();
     drop(store);
     std::fs::remove_dir_all(&path).unwrap();
 }

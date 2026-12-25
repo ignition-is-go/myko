@@ -13,6 +13,9 @@
 //! A transaction counts as a row here. What says that it is at its end must
 //! come after what it wrote.
 //!
+//! An operation that wrote nothing is held as well when it ends. What it read
+//! can be of any other, so it follows all that is held then.
+//!
 //! What waits for an operation that does not end goes on without it once
 //! [`Units::release_due`] says so. That operation can then be in two commits.
 
@@ -148,15 +151,60 @@ impl<O: Copy + Eq + Hash, K: Clone + Eq + Hash, T> Units<O, K, T> {
         if held.before.is_empty() && held.after.is_empty() {
             return Some(self.take(&BTreeSet::from([id])));
         }
-        let running = self.held.iter().filter(|(_, held)| held.running);
-        let blocked = self.reached(running.map(|(id, _)| *id).collect(), |held| &held.after);
-        let free: BTreeSet<u64> = self
-            .held
-            .keys()
-            .filter(|id| !blocked.contains(id))
-            .copied()
-            .collect();
+        let free = self.with_freed(BTreeSet::new());
         (!free.is_empty()).then(|| self.take(&free))
+    }
+
+    /// Holds `items` until all that is held now has gone on, and `operation`
+    /// with them, which is at its end and wrote nothing. Gives them back when
+    /// nothing is held. `hurries` says whether they are ever due.
+    pub fn follow(
+        &mut self,
+        operation: Option<O>,
+        items: Vec<T>,
+        hurries: bool,
+    ) -> Option<Unit<O, T>> {
+        // Those that only follow wrote nothing themselves.
+        let before: BTreeSet<u64> = self
+            .held
+            .iter()
+            .filter(|(_, held)| held.running || !held.keys.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        if before.is_empty() {
+            return Some(Unit {
+                ended: operation.into_iter().collect(),
+                running: Vec::new(),
+                items,
+            });
+        }
+        let into = self.begin(None);
+        for earlier in &before {
+            if let Some(held) = self.held.get_mut(earlier) {
+                held.after.insert(into);
+            }
+        }
+        if let Some(held) = self.held.get_mut(&into) {
+            held.operation = operation;
+            held.before = before;
+            held.waits_since = hurries.then(Instant::now);
+            for item in items {
+                held.items.push((self.arrived, item));
+                self.arrived = self.arrived.wrapping_add(1);
+            }
+        }
+        None
+    }
+
+    /// `ids`, and all that waits for nothing else once they are gone.
+    fn with_freed(&self, mut ids: BTreeSet<u64>) -> BTreeSet<u64> {
+        let running = self
+            .held
+            .iter()
+            .filter(|(id, held)| held.running && !ids.contains(id));
+        let blocked = self.reached(running.map(|(id, _)| *id).collect(), |held| &held.after);
+        ids.extend(self.held.keys().filter(|id| !blocked.contains(id)));
+        ids
     }
 
     /// `from`, and all that `next` leads to from there.
@@ -217,7 +265,14 @@ impl<O: Copy + Eq + Hash, K: Clone + Eq + Hash, T> Units<O, K, T> {
     pub fn release_of(&mut self, keys: &[K]) -> Option<Unit<O, T>> {
         let holders = keys.iter().filter_map(|key| self.by_key.get(key).copied());
         let ids = self.reached(holders.collect(), |held| &held.before);
-        (!ids.is_empty()).then(|| self.take(&ids))
+        (!ids.is_empty()).then(|| self.take(&self.with_freed(ids)))
+    }
+
+    /// Gives what `operation` wrote, which still runs, with all it follows.
+    pub fn release_operation(&mut self, operation: O) -> Option<Unit<O, T>> {
+        let id = *self.by_operation.get(&operation)?;
+        let ids = self.reached(vec![id], |held| &held.before);
+        Some(self.take(&self.with_freed(ids)))
     }
 
     /// Gives everything, also when an operation of it runs.
@@ -242,7 +297,7 @@ impl<O: Copy + Eq + Hash, K: Clone + Eq + Hash, T> Units<O, K, T> {
             until.is_some_and(|until| until <= now)
         });
         let ids = self.reached(due.map(|(id, _)| *id).collect(), |held| &held.before);
-        (!ids.is_empty()).then(|| self.take(&ids))
+        (!ids.is_empty()).then(|| self.take(&self.with_freed(ids)))
     }
 }
 
@@ -343,6 +398,45 @@ mod tests {
         units.add(None, vec!['c'], vec![4]);
         assert_eq!(items(units.release_due(limit, late)), (vec![], vec![3, 4]));
         assert!(units.is_empty() && units.by_key.is_empty());
+    }
+
+    #[test]
+    fn one_that_wrote_nothing_goes_after_all_that_is_held_and_no_later() {
+        let mut units = Test::new();
+        assert_eq!(
+            items(units.follow(Some(9), vec![], true)),
+            (vec![9], vec![])
+        );
+        units.add(Some(1), vec!['a'], vec![1]);
+        units.add(Some(2), vec!['b'], vec![2]);
+        assert!(units.follow(Some(3), vec![], true).is_none());
+        assert!(units.follow(None, vec![90], false).is_none());
+        units.add(Some(4), vec!['c'], vec![4]);
+        assert_eq!(items(units.end(2)), (vec![2], vec![2]));
+        assert_eq!(items(units.end(1)), (vec![1, 3], vec![1, 90]));
+        assert_eq!(items(units.end(4)), (vec![4], vec![4]));
+        assert!(units.is_empty() && units.by_key.is_empty() && units.by_operation.is_empty());
+
+        // One that hurries has the others go on without their end, and one
+        // that does not goes with them.
+        let limit = Duration::from_secs(5);
+        let late = Instant::now() + Duration::from_secs(60);
+        units.add(Some(1), vec!['a'], vec![1]);
+        assert!(units.follow(None, vec![90], false).is_none());
+        assert!(units.due(limit).is_none());
+        assert!(units.follow(Some(3), vec![], true).is_none());
+        assert_eq!(
+            items(units.release_due(limit, late)),
+            (vec![3], vec![1, 90])
+        );
+        assert!(units.is_empty());
+        units.add(Some(5), vec!['a'], vec![5]);
+        units.add(Some(6), vec!['b'], vec![6]);
+        assert!(units.follow(Some(7), vec![], true).is_none());
+        assert_eq!(items(units.release_operation(5)), (vec![], vec![5]));
+        assert!(units.release_operation(5).is_none());
+        assert_eq!(items(units.end(6)), (vec![6, 7], vec![6]));
+        assert!(units.is_empty());
     }
 
     /// Whatever arrives, each write goes on once, those of a row in their

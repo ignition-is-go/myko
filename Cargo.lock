@@ -5229,6 +5229,7 @@ name = "myko-permissions"
 version = "8.1.0"
 dependencies = [
  "ciborium",
+ "flume 0.11.1",
  "futures-util",
  "hyphae",
  "inventory",

@@ -19,7 +19,7 @@ use myko::{
     query::QueryRegistration,
     report::ReportRegistration,
     request::RequestContext,
-    server::{MykoServerContext, NotStored, Operation, QueryPlacement},
+    server::{MykoServerContext, NotStored, QueryPlacement},
     view::{ErasedViewMap, ViewRegistration},
     wire::{WrappedCommand, WrappedQuery, WrappedReport, WrappedView},
 };
@@ -306,13 +306,6 @@ impl Executor {
             Self::Client(client) => client_execute_command(client.clone(), command_id, args).await,
             Self::InProcess(ctx) => in_process_execute_command(ctx, command_id, args, None).await,
             Self::External { ctx, session } => {
-                session
-                    .authorize(AuthorizationRequest::Execute {
-                        kind: OperationKind::Command,
-                        operation: command_id,
-                        arguments: &args,
-                    })
-                    .map_err(|error| operation_auth_error(error, "command", command_id))?;
                 let result = in_process_execute_command(ctx, command_id, args, Some(session)).await;
                 session
                     .check()
@@ -806,7 +799,18 @@ async fn in_process_execute_command(
     arguments: Value,
     session: Option<&AuthSession>,
 ) -> Result<Value, String> {
-    let (result, unstored) = Operation::run(|| run_in_process(ctx, command_id, arguments, session));
+    let (result, unstored) = ctx.operate(|| {
+        if let Some(session) = session {
+            session
+                .authorize(AuthorizationRequest::Execute {
+                    kind: OperationKind::Command,
+                    operation: command_id,
+                    arguments: &arguments,
+                })
+                .map_err(|error| operation_auth_error(error, "command", command_id))?;
+        }
+        run_in_process(ctx, command_id, arguments, session)
+    });
     let (tell, told) = tokio::sync::oneshot::channel();
     unstored.when_stored(move |outcome| drop(tell.send(outcome)));
     let stored = told.await.unwrap_or_else(|_| {

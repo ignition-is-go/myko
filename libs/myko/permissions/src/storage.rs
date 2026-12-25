@@ -348,14 +348,24 @@ fn sync_directory_chain(path: &Path) -> PermissionResult<()> {
 
 /// Runs `change`, and returns once all it wrote is on the disk. Inside a
 /// command it does not wait: the command is answered after that.
-pub(crate) fn once_stored<T>(change: impl FnOnce() -> PermissionResult<T>) -> PermissionResult<T> {
-    let (changed, unstored) = myko::server::Operation::run(change);
+///
+/// With `server` it also waits when it wrote nothing. What it found there, or
+/// what refused it, can be a change that is not on the disk yet.
+pub(crate) fn once_stored<T>(
+    server: Option<&myko::server::MykoServerContext>,
+    change: impl FnOnce() -> PermissionResult<T>,
+) -> PermissionResult<T> {
+    let (changed, unstored) = match server {
+        Some(server) => server.operate(change),
+        None => myko::server::Operation::run(change),
+    };
+    let stored = unstored.wait();
     let changed = changed?;
-    unstored.wait().map_err(storage_error)?;
+    stored.map_err(storage_error)?;
     Ok(changed)
 }
 
-fn storage_error(error: impl std::fmt::Display) -> PermissionError {
+pub(crate) fn storage_error(error: impl std::fmt::Display) -> PermissionError {
     PermissionError::Storage(error.to_string())
 }
 

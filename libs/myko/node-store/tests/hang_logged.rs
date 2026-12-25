@@ -16,7 +16,7 @@ use std::{
 
 use common::{
     Log,
-    held::{LIMIT, Release, close, note, open},
+    held::{LIMIT, Release, close, note, open, spawn},
 };
 use myko::server::Operation;
 use myko_node_store::StoreOptions;
@@ -44,13 +44,14 @@ fn a_disk_that_hangs_is_logged_for_as_long_as_it_does() {
     // One command, and nobody behind it.
     let persister = store.persister();
     let ((), stored) = Operation::run(|| persister.persist(note("n1")).unwrap());
+    let stored = spawn(move || stored.wait());
     let deadline = Instant::now() + LIMIT;
     while hangs() < 2 {
         assert!(Instant::now() < deadline, "{:#?}", lines());
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(release);
-    stored.wait().unwrap();
+    stored.recv_timeout(LIMIT).unwrap().unwrap();
     let logged = hangs();
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(hangs(), logged);

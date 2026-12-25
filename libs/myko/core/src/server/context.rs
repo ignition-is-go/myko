@@ -4152,6 +4152,20 @@ impl MykoServerContext {
         }
     }
 
+    /// Runs `work` as one [`Operation`](super::Operation) of this server. What
+    /// it returns is told to somebody, so it can rest on any row of the
+    /// server's stores.
+    pub fn operate<R>(&self, work: impl FnOnce() -> R) -> (R, super::Unstored) {
+        super::Operation::run(|| {
+            if let Some(operation) = super::Operation::current() {
+                for store in self.persisters.operations() {
+                    operation.rest_on(&store);
+                }
+            }
+            work()
+        })
+    }
+
     pub(crate) fn flush_history_writes(&self) -> Result<(), String> {
         self.persisters.flush_all()
     }

@@ -144,7 +144,9 @@ impl Permissions {
         allow: &[String],
         reason: &str,
     ) -> PermissionResult<PermissionChangeResult> {
-        crate::storage::once_stored(|| self.set_host_grant(resource, subject, allow, reason))
+        crate::storage::once_stored(self.context().as_deref(), || {
+            self.set_host_grant(resource, subject, allow, reason)
+        })
     }
 
     fn set_host_grant(

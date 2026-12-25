@@ -85,8 +85,6 @@ fn an_operation_is_answered_after_its_commit_and_one_commit_answers_all_that_wai
         .collect();
     let first = answers.first().unwrap();
     waits(first);
-    // One that wrote nothing waits for nothing.
-    ok(&operate(&store, Vec::new()));
     // The held commit, and one more.
     control.set(|disk| disk.passes = 1);
     control.until_holds(2);
@@ -362,7 +360,7 @@ fn a_command_run_by_its_name_returns_once_it_is_stored() {
 }
 
 #[test]
-fn over_a_connection_only_the_command_that_wrote_waits_for_the_disk() {
+fn over_a_connection_a_command_waits_for_the_disk_and_holds_up_no_other() {
     let options = StoreOptions {
         flush_limit: Some(Duration::from_secs(3)),
         ..StoreOptions::default()
@@ -399,16 +397,16 @@ fn over_a_connection_only_the_command_that_wrote_waits_for_the_disk() {
     });
     assert_eq!(wrote(QUIET), None, "a command was answered too early");
     assert_eq!(deleted(QUIET), None, "a delete was answered too early");
-    // The same connection and another one go on, and see the change.
-    for caller in [&one, &other] {
-        assert_eq!(
-            caller.call(&Glance { id: "n2".into() })(LIMIT),
-            Some(Ok(()))
-        );
-    }
+    // The same connection and another one go on, and see the change. What they
+    // saw is not on the disk, so they have no answer either.
+    let n2 = StoreNoteId::from(Arc::<str>::from("n2"));
+    let glances = [&one, &other].map(|caller| caller.call(&Glance { id: "n2".into() }));
+    assert!(ctx.entity_snapshot::<StoreNote>(&n2).is_some());
+    assert!(glances.iter().all(|glance| glance(QUIET).is_none()));
     control.set(|disk| disk.hold = false);
     assert_eq!(wrote(LIMIT), Some(Ok(())));
     assert_eq!(deleted(LIMIT), Some(Ok(())));
+    assert!(glances.iter().all(|glance| glance(LIMIT) == Some(Ok(()))));
     let mut ids = control.ids();
     ids.retain(|id| id.starts_with('n') && id.len() == 2);
     ids.sort_unstable();

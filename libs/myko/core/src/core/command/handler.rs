@@ -611,7 +611,8 @@ impl<C: CommandHandler> DynCommandExecutor for CommandExecutorAdapter<C> {
         // command dispatch and MCP HTTP/WS in-process tool calls — see
         // `dispatch_metrics::record_command`.
         crate::server::dispatch_metrics::record_command(C::command_id_static(), "external");
-        let (result, unstored) = crate::server::Operation::run(|| cmd.execute(ctx));
+        let server = Arc::clone(crate::core::capability::ServerScoped::__server_ctx(&ctx));
+        let (result, unstored) = server.operate(|| cmd.execute(ctx));
         let result = answer(result, unstored.wait(), &tx, C::command_id_static())?;
 
         // Serialize the result

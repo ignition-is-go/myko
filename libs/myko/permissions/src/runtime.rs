@@ -45,6 +45,18 @@ pub enum CredentialScopeMode {
     TokenScopes,
 }
 
+/// Someone who signed in and is not recorded, and who waits for that.
+struct Discovery {
+    identity: AuthenticatedIdentity,
+    told: flume::Sender<PermissionResult<()>>,
+}
+
+/// Whether an identity is recorded when it signs in. Services and those who
+/// act for another are not.
+fn is_discovered(identity: &AuthenticatedIdentity) -> bool {
+    identity.principal.kind == PrincipalKind::User && identity.delegation.is_empty()
+}
+
 #[derive(Clone)]
 pub struct Permissions(Arc<Inner>);
 struct Inner {
@@ -56,6 +68,7 @@ struct Inner {
     watcher_started: AtomicBool,
     access: Mutex<AccessMemo>,
     superadmin_email: RwLock<Option<crate::AdminEmail>>,
+    discoveries: OnceLock<flume::Sender<Discovery>>,
 }
 /// Compiled access per caller, valid for one accepted policy. Under
 /// `TokenScopes` two sessions of one principal can hold different tokens,
@@ -141,7 +154,7 @@ impl Permissions {
     /// # Errors
     /// Rejects invalid source grants, a missing administrator, or persistence failures.
     pub fn import_from(&self, source: &dyn PermissionStorage) -> PermissionResult<bool> {
-        crate::storage::once_stored(|| self.import(source))
+        crate::storage::once_stored(self.context().as_deref(), || self.import(source))
     }
 
     fn import(&self, source: &dyn PermissionStorage) -> PermissionResult<bool> {
@@ -187,6 +200,7 @@ impl Permissions {
             watcher_started: AtomicBool::new(false),
             access: Mutex::new(AccessMemo::default()),
             superadmin_email: RwLock::new(None),
+            discoveries: OnceLock::new(),
         }))
     }
 
@@ -241,11 +255,95 @@ impl Permissions {
         })
     }
 
-    pub(crate) fn register_identity(
-        &self,
-        identity: &AuthenticatedIdentity,
-    ) -> PermissionResult<()> {
-        if identity.principal.kind != PrincipalKind::User || !identity.delegation.is_empty() {
+    /// The server this policy is attached to.
+    fn context(&self) -> Option<Arc<MykoServerContext>> {
+        self.0
+            .context
+            .lock()
+            .map_or(None, |context| context.clone())
+    }
+
+    /// Records who signed in, and returns once that is on the disk. The caller
+    /// runs on a thread that others need, so nothing here blocks it: whoever
+    /// is recorded already is found in memory, and a record is made on a
+    /// thread of its own, one after the other.
+    pub(crate) async fn discover(&self, identity: AuthenticatedIdentity) -> PermissionResult<()> {
+        let (told, stored) = flume::bounded(1);
+        if self.is_recorded(&identity) {
+            // Their record can still be on its way to the disk.
+            if let Some(server) = self.context() {
+                let ((), unstored) = server.operate(|| ());
+                unstored.when_stored(move |stored| {
+                    drop(told.send(stored.map_err(crate::storage::storage_error)));
+                });
+            } else {
+                drop(told.send(Ok(())));
+            }
+        } else {
+            self.discoveries()?
+                .send(Discovery { identity, told })
+                .map_err(|_| PermissionError::Detached)?;
+        }
+        stored
+            .recv_async()
+            .await
+            .unwrap_or(Err(PermissionError::Detached))
+    }
+
+    /// Whether signing in would record nothing new.
+    fn is_recorded(&self, identity: &AuthenticatedIdentity) -> bool {
+        if !is_discovered(identity) {
+            return true;
+        }
+        let Ok(Some(snapshot)) = self.snapshot() else {
+            return false;
+        };
+        let email = crate::engine::verified_email(&identity.claims);
+        snapshot.document.principals.iter().any(|principal| {
+            principal.issuer == identity.principal.issuer
+                && principal.subject == identity.principal.subject
+                && (email.is_none() || principal.email == email)
+        })
+    }
+
+    /// Where the thread that records identities takes them from. It is started
+    /// by the first one, and ends with this policy.
+    fn discoveries(&self) -> PermissionResult<&flume::Sender<Discovery>> {
+        if let Some(discoveries) = self.0.discoveries.get() {
+            return Ok(discoveries);
+        }
+        let (discoveries, waiting) = flume::unbounded::<Discovery>();
+        let policy = Arc::downgrade(&self.0);
+        std::thread::Builder::new()
+            .name("myko-discovery".into())
+            .spawn(move || {
+                while let Ok(Discovery { identity, told }) = waiting.recv() {
+                    let Some(policy) = policy.upgrade().map(Self) else {
+                        break;
+                    };
+                    // One that panics must not leave the others without an answer.
+                    let record = || {
+                        let record =
+                            std::panic::AssertUnwindSafe(|| policy.register_identity(&identity));
+                        std::panic::catch_unwind(record).unwrap_or(Err(PermissionError::Detached))
+                    };
+                    let (recorded, unstored) = match policy.context() {
+                        Some(server) => server.operate(record),
+                        None => myko::server::Operation::run(record),
+                    };
+                    unstored.when_stored(move |stored| {
+                        let stored = stored.map_err(crate::storage::storage_error);
+                        drop(told.send(recorded.and(stored)));
+                    });
+                }
+            })
+            .map_err(|error| PermissionError::Storage(error.to_string()))?;
+        // The thread of one that came second ends at once.
+        Ok(self.0.discoveries.get_or_init(|| discoveries))
+    }
+
+    fn register_identity(&self, identity: &AuthenticatedIdentity) -> PermissionResult<()> {
+        if !is_discovered(identity) {
             return Ok(());
         }
         let _gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;

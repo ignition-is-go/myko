@@ -79,14 +79,18 @@ impl PermissionAuthenticator {
 }
 impl PermissionAuthenticator {
     /// Check liveness of an identity `inner` produced, then reconcile it.
-    fn admit(&self, identity: AuthenticatedIdentity) -> Result<AuthenticatedIdentity, AuthError> {
+    async fn admit(
+        &self,
+        identity: AuthenticatedIdentity,
+    ) -> Result<AuthenticatedIdentity, AuthError> {
         if identity.expires_at <= std::time::SystemTime::now() {
             return Err(AuthError::Expired);
         }
         self.inner.validate_identity(&identity)?;
         if self.discover_users {
             self.permissions
-                .register_identity(&identity)
+                .discover(identity.clone())
+                .await
                 .map_err(|_| AuthError::Unavailable)?;
         }
         Ok(identity)
@@ -97,16 +101,20 @@ impl Authenticator for PermissionAuthenticator {
         &self,
         credentials: Credentials,
     ) -> Pin<Box<dyn Future<Output = Result<AuthenticatedIdentity, AuthError>> + Send + '_>> {
-        Box::pin(async move { self.admit(self.inner.authenticate(credentials).await?) })
+        Box::pin(async move {
+            self.admit(self.inner.authenticate(credentials).await?)
+                .await
+        })
     }
     fn authenticate_for<'a>(
         &'a self,
         credentials: Credentials,
         audience: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<AuthenticatedIdentity, AuthError>> + Send + 'a>> {
-        Box::pin(
-            async move { self.admit(self.inner.authenticate_for(credentials, audience).await?) },
-        )
+        Box::pin(async move {
+            self.admit(self.inner.authenticate_for(credentials, audience).await?)
+                .await
+        })
     }
     fn validate_identity(&self, identity: &AuthenticatedIdentity) -> Result<(), AuthError> {
         self.inner.validate_identity(identity)
