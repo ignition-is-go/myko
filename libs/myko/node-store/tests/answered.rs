@@ -204,6 +204,27 @@ fn a_store_that_closes_answers_everybody_who_waits() {
     std::fs::remove_dir_all(&path).unwrap();
 }
 
+#[test]
+fn a_node_whose_thread_is_gone_answers_everybody_who_waits() {
+    let options = StoreOptions {
+        flush_limit: None,
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = busy("answered-broken", options);
+    let answer = operate(&store, vec![note("n1")]);
+    control.set(|disk| {
+        disk.breaks = true;
+        disk.hold = false;
+    });
+    let answered = answer.recv_timeout(LIMIT);
+    assert!(
+        matches!(answered, Ok(Err(NotStored::Unknown(_)))),
+        "{answered:?}"
+    );
+    assert!(store.close().is_err());
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
 /// One command, one commit. The first one writes a row and still runs when
 /// others end.
 #[test]

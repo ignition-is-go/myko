@@ -12,10 +12,15 @@ use tokio_tungstenite::tungstenite::Message;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+const LIMIT: Duration = Duration::from_secs(30);
+
 #[test]
 fn a_request_for_a_history_that_is_not_there_gets_an_error() -> TestResult {
     let runtime = tokio::runtime::Runtime::new()?;
-    let asked = runtime.block_on(ask());
+    // The socket hears a ping now and then, so the limit is on the whole.
+    let asked = runtime
+        .block_on(async { timeout(LIMIT, ask()).await })
+        .map_err(|_| "no answer")?;
     // A connection that is cut off can leave a thread that still ends.
     runtime.shutdown_background();
     asked
@@ -64,10 +69,7 @@ async fn ask() -> TestResult {
             .send(Message::Text(message.to_string().into()))
             .await?;
         let error = loop {
-            let frame = timeout(Duration::from_secs(20), socket.next())
-                .await
-                .map_err(|_| format!("{tx}: no answer"))?
-                .ok_or("the socket closed")??;
+            let frame = socket.next().await.ok_or("the socket closed")??;
             let Message::Text(text) = frame else {
                 continue;
             };
@@ -86,10 +88,7 @@ async fn ask() -> TestResult {
         .send(Message::Text(message.to_string().into()))
         .await?;
     let error = loop {
-        let frame = timeout(Duration::from_secs(20), socket.next())
-            .await
-            .map_err(|_| "report: no answer")?
-            .ok_or("the socket closed")??;
+        let frame = socket.next().await.ok_or("the socket closed")??;
         let Message::Text(text) = frame else {
             continue;
         };

@@ -529,6 +529,8 @@ pub mod held {
         /// Times a commit began to wait on the hold.
         holds: u64,
         pub fail: bool,
+        /// The next commit takes the thread down that asked for it.
+        pub breaks: bool,
         /// The next commit is stored, and says that it failed.
         pub lands_and_fails: bool,
         /// Commits that failed.
@@ -695,6 +697,10 @@ pub mod held {
             }
             if disk.hold {
                 disk.passes -= 1;
+            }
+            if disk.breaks {
+                drop(disk);
+                panic!("the journal broke");
             }
             if disk.fail || disk.latched {
                 disk.latched = true;
