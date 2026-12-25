@@ -25,10 +25,18 @@
 //! # A major is open until a release has it
 //!
 //! A change opens a major, and more changes go into it. The release closes it
-//! with `MYKO_STORED_TYPES=release`, which runs before the tag is made. A
-//! closed major has a seal over its text and that of all before it, so what a
-//! merge puts into one is refused. The version of the crate decides nothing
-//! here. It only gives a new major its number, and a release its name.
+//! with `MYKO_STORED_TYPES=release`, which runs before the version is stamped.
+//! A closed major has a seal over its text and that of all before it, so what
+//! a merge puts into one is refused.
+//!
+//! The release does not rest on that seal, since its commit need not come back
+//! to the branch. It takes the file that the release before it has, from its
+//! tag, and refuses one that does not go on from there. A canary goes through
+//! the same comparison and closes nothing.
+//!
+//! A type that is new needs no major. It is added to the one that is out, as
+//! `at 2, added 1`, and a build that does not have it leaves its rows as they
+//! are.
 //!
 //! # A name is of one type for good
 //!
@@ -67,9 +75,11 @@
 //! | a type or a field with its own serde functions, or `from` and `into` two types | refused, until its form is stated |
 //! | a name that another type had | refused |
 //! | two types that say they were the same one | refused, across the crates that a program links |
-//! | an edit of a major that a release has | refused |
-//! | a published crate with an open major | does not compile |
-//! | one reader for a moved type that had two shapes there | refused when the program links the old crate, else silent |
+//! | an edit of a major that a release has | refused by the next release, and before that when the branch has the seal |
+//! | a published release with an open major | does not compile |
+//! | a reader whose values the type does not take | refused by the test, for the values it makes of each old shape |
+//! | a `was` that names no type | refused |
+//! | one reader for a moved type that had two shapes there | refused when the program links the old crate, and the test asks for that when the move is recorded |
 //! | the unit or the meaning of a value | silent, state it with `stored_as` |
 //! | a form that is stated by hand changes for values that are not its samples | silent |
 //! | a hand-written `impl Stored` that says what is not so | silent |
@@ -80,7 +90,7 @@
 //! | a reader that a release has gives another value | silent, and rows that were raised keep the old one |
 //! | the serde of a type of another crate that this one has a form for | silent, the tests of `kinds.rs` pin those of today |
 //! | the file and its release are both taken back | silent |
-//! | rows of a build of an open major, whose types change again | silent, the store warns at its start |
+//! | rows of a build of an open major, whose types change again | a store takes none, until it is said to be for such builds |
 //! | a type that only some builds define, as with a feature | refused, until `optional("...")` says so |
 //! | a field that only some builds have | refused, the builds without it hold the crate |
 //! | the crate has another name | its rows are of no type that is known, which the store counts and logs |

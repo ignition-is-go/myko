@@ -86,7 +86,7 @@ fn open(folder: &str) -> Result<(Open, Value), String> {
     let mut rows: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
     for ty in [
         "Plain", "Ranked", "Dropped", "Draft", "Page", "Tag", "Loose", "Early", "Mark",
-        "Slip", "Badge", "Stamp",
+        "Slip", "Badge", "Stamp", "Extra",
     ] {
         for (id, item) in registry.get(ty).into_iter().flat_map(|all| all.snapshot()) {
             rows.entry(ty.to_owned())

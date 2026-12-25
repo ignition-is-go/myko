@@ -11,3 +11,7 @@ path = "../../three/notes/src/lib.rs"
 myko.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[features]
+default = ["extra"]
+extra = []

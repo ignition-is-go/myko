@@ -516,12 +516,14 @@ pub fn check_crate(package: &str, directory: &str) -> Result<(), String> {
     };
     if let Some(made) = made.map_err(told)? {
         file = made;
-        let now = file.to_string();
-        if now != text {
-            std::fs::write(&path, now).map_err(failed)?;
-        }
     }
     let wrong = code.wrong(package, &file);
+    // What an author wrote is there while they add the readers. A release that
+    // is refused leaves the file as it was.
+    let now = file.to_string();
+    if now != text && (asked == "write" || asked == "release" && wrong.is_empty()) {
+        std::fs::write(&path, now).map_err(failed)?;
+    }
     if wrong.is_empty() {
         Ok(())
     } else {

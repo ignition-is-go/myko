@@ -360,6 +360,7 @@ const fn options() -> StoreOptions {
         retry_delay: Duration::from_millis(1),
         flush_limit: Some(Duration::from_millis(600)),
         stall_limit: None,
+        takes_unreleased: false,
     }
 }
 

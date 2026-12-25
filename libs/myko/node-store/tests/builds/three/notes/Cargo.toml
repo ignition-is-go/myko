@@ -11,3 +11,6 @@ path = "src/lib.rs"
 myko.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[features]
+extra = []

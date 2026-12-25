@@ -4,6 +4,12 @@
 
 major 3
 
+at 3, added 1
+released in 4.0.0, sealed 60524fc5-fded-5983-b884-cc85f7b9977e
+stored Extra
+  id: string
+  text: string
+
 at 3
 released in 3.0.0, sealed de5803ae-e62e-55aa-9134-156394718099
 gone Dropped

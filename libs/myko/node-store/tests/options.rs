@@ -6,6 +6,7 @@ use std::{process::Command, time::Duration};
 
 use myko_node_store::{
     FLUSH_TIMEOUT_ENV, MAX_PENDING_ENV, RETRY_DELAY_ENV, STALL_TIMEOUT_ENV, StoreOptions,
+    UNRELEASED_ENV,
 };
 
 #[test]
@@ -26,6 +27,7 @@ fn read(set: &[(&str, &str)]) -> String {
         MAX_PENDING_ENV,
         RETRY_DELAY_ENV,
         STALL_TIMEOUT_ENV,
+        UNRELEASED_ENV,
     ] {
         child.env_remove(name);
     }
@@ -60,5 +62,21 @@ fn the_limits_come_from_the_environment_and_0_turns_each_off() {
             let refused = read(&[(name, text)]);
             assert!(refused.contains(name), "{name}={text}: {refused}");
         }
+    }
+}
+
+#[test]
+fn a_store_takes_what_no_release_has_only_when_it_is_said() {
+    let or = StoreOptions::default();
+    assert!(!or.takes_unreleased);
+    let takes = StoreOptions {
+        takes_unreleased: true,
+        ..or
+    };
+    assert_eq!(read(&[(UNRELEASED_ENV, "1")]), format!("{takes:?}"));
+    assert_eq!(read(&[(UNRELEASED_ENV, "0")]), format!("{or:?}"));
+    for text in ["2", "yes", ""] {
+        let refused = read(&[(UNRELEASED_ENV, text)]);
+        assert!(refused.contains(UNRELEASED_ENV), "{refused}");
     }
 }

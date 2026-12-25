@@ -61,6 +61,17 @@ fn rank_with_unit(field: &str, value: Value) -> Option<Value> {
     }
 }
 
+/// Only the fourth build has it.
+#[cfg(feature = "extra")]
+pub mod extra {
+    use super::*;
+
+    #[myko_item(undoable)]
+    pub struct Extra {
+        pub text: String,
+    }
+}
+
 pub mod page {
     use super::*;
 

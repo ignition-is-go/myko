@@ -17,8 +17,10 @@ use std::{
 };
 
 use builds::{BUILDS, Build, Running};
-use myko_entry::TypeName;
-use myko_node::Build as Reads;
+use myko_entry::{Keypair, Sequence, Subject, TypeName};
+use myko_journal::{Journal, MemoryJournal};
+use myko_journal_redb::{Options, RedbJournal};
+use myko_node::{Build as Reads, Identity, Node, Shown, Verdict};
 use serde_json::{Value, json};
 
 /// How many random histories to run.
@@ -154,7 +156,7 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
         let ty = TypeName::new("fixture-notes", "Ranked", 3);
         let subject = myko_entry::Subject::Entity("a".into());
         let shown = node.shown(root, &ty, &subject, "note");
-        assert_eq!(shown, myko_node::Shown::Absent);
+        assert_eq!(shown, Shown::Absent);
     }
     // The crate that `Mark` left is not linked any more, and a build that
     // knows it there says so all the same.
@@ -166,6 +168,178 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
     );
     one.close();
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// `Extra` is new in the fourth build, and the major is the same.
+#[test]
+fn rows_of_a_type_that_a_newer_build_added_stay_as_they_are() {
+    let folder = folder("added");
+    let extra = |text: &str| json!({ "id": "a", "text": text });
+    let ranked = |rank: i64| json!({ "id": "a", "rank": { "value": rank, "unit": "Steps" } });
+    let mut four = Running::start(Build::Four);
+    four.open(&folder);
+    four.edit("e1", "Extra", &extra("one"), false).unwrap();
+    four.edit("e2", "Extra", &extra("two"), false).unwrap();
+    four.edit("r1", "Ranked", &ranked(1), false).unwrap();
+    four.close();
+
+    let mut three = Running::start(Build::Three);
+    let entries = common::entries_on_disk(&folder);
+    for _ in 0..2 {
+        // The types it has are as always.
+        let found = three.open(&folder);
+        assert_eq!(found["rows"], json!({ "Ranked": { "a": ranked(1) } }));
+        assert_eq!(found["held"], json!({}));
+        let count = json!({ "fixture-notes/Extra@3": 1 });
+        assert_eq!(found["unregistered"], count);
+        let health = found["health"].as_str().unwrap();
+        assert!(
+            health.contains("a newer build wrote rows of types")
+                && health.contains("1 of fixture-notes/Extra@3"),
+            "{health}"
+        );
+        // It neither offers nor does what it cannot show.
+        let offered = three.ask(&json!({ "do": "offered" }));
+        assert_eq!(offered, Ok(json!(["r1"])));
+        let why = three.undo("e2", "u-e2").unwrap_err();
+        assert!(why.contains("does not define"), "{why}");
+        assert!(three.set("Extra", &extra("three")).is_err());
+        three.close();
+    }
+    let after = common::entries_on_disk(&folder);
+    let more = after.len() - entries.len();
+    assert_eq!(after[..entries.len()], entries[..], "and {more} more");
+    three.open(&folder);
+    three.edit("r2", "Ranked", &ranked(2), false).unwrap();
+    three.undo("r2", "u-r2").unwrap();
+    three.close();
+
+    let found = four.open(&folder);
+    assert_eq!(found["rows"]["Extra"], json!({ "a": extra("two") }));
+    assert_eq!(found["health"], "None");
+    four.undo("e2", "u-e2").unwrap();
+    four.close();
+    let found = four.open(&folder);
+    assert_eq!(found["rows"]["Extra"], json!({ "a": extra("one") }));
+    four.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The build that raises has never heard of the type.
+#[test]
+fn a_raise_leaves_rows_of_a_type_that_the_build_does_not_know() {
+    let folder = folder("added-raise");
+    let mut one = Running::start(Build::One);
+    one.open(&folder);
+    let row = json!({ "id": "a", "rank": 7, "note": "n" });
+    one.set("Ranked", &row).unwrap();
+    one.close();
+    let ty = TypeName::new("fixture-notes", "Extra", 1);
+    let fields = [("id", "\"a\""), ("text", "\"kept\"")];
+    common::write_row(&folder, &ty, "a", &fields);
+
+    let mut three = Running::start(Build::Three);
+    let found = three.open(&folder);
+    assert_eq!(found["held"], json!({}));
+    assert_eq!(found["rows"]["Ranked"]["a"]["rank"]["value"], json!(7));
+    let count = json!({ "fixture-notes/Extra@3": 1 });
+    assert_eq!(found["unregistered"], count);
+    three.close();
+    let mut four = Running::start(Build::Four);
+    let kept = json!({ "a": { "id": "a", "text": "kept" } });
+    assert_eq!(four.open(&folder)["rows"]["Extra"], kept);
+    four.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Everything a node holds, chain by chain, as it hands it to another.
+fn all_of(journal: &impl Journal) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    for chain in journal.chains().unwrap() {
+        let mut number = Some(Sequence::FIRST);
+        while let Some(at) = number {
+            let found = journal.at(&chain, at).unwrap();
+            if found.is_empty() {
+                break;
+            }
+            all.extend(found.iter().map(|record| record.delivery().encode()));
+            number = at.next();
+        }
+    }
+    all
+}
+
+fn take(node: &mut Node<impl Journal, Keypair>, all: &[Vec<u8>]) {
+    for bytes in all {
+        let verdict = node.receive(bytes).unwrap();
+        assert!(
+            matches!(verdict, Verdict::Accepted | Verdict::Duplicate),
+            "{verdict:?}"
+        );
+    }
+}
+
+/// The node in the middle is of the third build. It takes what the fourth
+/// wrote and serves it to one that has nothing else, over a restart and over a
+/// major that it does not read.
+#[test]
+fn a_node_serves_on_rows_of_a_type_that_its_build_does_not_know() {
+    const PACKAGE: &str = "fixture-notes";
+    let source = folder("served");
+    let mut four = Running::start(Build::Four);
+    four.open(&source);
+    for text in ["one", "two"] {
+        four.set("Extra", &json!({ "id": "a", "text": text }))
+            .unwrap();
+    }
+    four.close();
+
+    let relay = folder("relay");
+    std::fs::create_dir_all(&relay).unwrap();
+    let open = || {
+        let journal = RedbJournal::open(relay.join("journal.redb"), Options::default()).unwrap();
+        let key = Identity::first(Keypair::from_seed(&[7; 32]));
+        let reads = Reads::opaque().reading(PACKAGE, 3);
+        Node::open(key, journal, reads, common::fixed_env()).unwrap()
+    };
+    let subject = Subject::Entity("a".into());
+    for major in [3, 4] {
+        let sent = {
+            let reads = Reads::opaque().reading(PACKAGE, major);
+            let (mut node, root) = common::node_of(&source, reads);
+            if major == 4 {
+                common::raise(&mut node, root, PACKAGE, major);
+            }
+            all_of(node.journal())
+        };
+        let mut node = open();
+        take(&mut node, &sent);
+        drop(node);
+        let served = all_of(open().journal());
+        for bytes in &sent {
+            assert!(served.contains(bytes), "at major {major}");
+        }
+
+        let key = Identity::first(Keypair::from_seed(&[8; 32]));
+        let reads = Reads::opaque().reading(PACKAGE, major);
+        let journal = MemoryJournal::new();
+        let mut third = Node::open(key, journal, reads, common::fixed_env()).unwrap();
+        take(&mut third, &served);
+        assert_eq!(all_of(third.journal()), served);
+        let (_, root) = common::node_of(&source, Reads::opaque());
+        let ty = TypeName::new(PACKAGE, "Extra", major);
+        let shown = third.shown(root, &ty, &subject, "text");
+        let value = b"\"two\"".to_vec();
+        // The raise here rewrote nothing, so the row is of major 3 after it.
+        let expected = match major {
+            3 => Shown::Value(value),
+            _ => Shown::Older { value, major: 3 },
+        };
+        assert_eq!(shown, expected);
+    }
+    for folder in [source, relay] {
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }
 
 /// Another node can write what this one never would.
@@ -618,7 +792,10 @@ fn of_three(ty: &str, said: &mut Said) {
     }
 }
 
-const NOTES: [&str; 5] = ["Plain", "Ranked", "Dropped", "Draft", "Tag"];
+/// Every type of the four builds.
+const TYPES: [&str; 10] = [
+    "Plain", "Ranked", "Dropped", "Draft", "Page", "Tag", "Loose", "Early", "Mark", "Extra",
+];
 
 /// The package of a type, and its major in `build`.
 fn home(build: Build, ty: &str) -> Option<(&'static str, u32)> {
@@ -634,6 +811,7 @@ fn home(build: Build, ty: &str) -> Option<(&'static str, u32)> {
         "Mark" if notes < 3 => Some(("fixture-first", 1)),
         "Tag" | "Mark" if notes == 3 => Some(("fixture-tags", 1)),
         "Draft" | "Dropped" if notes == 3 => None,
+        "Extra" if build != Build::Four => None,
         _ => Some(("fixture-notes", notes)),
     }
 }
@@ -642,7 +820,7 @@ impl Model {
     /// The packages `build` holds.
     fn held(&self, build: Build) -> BTreeSet<&'static str> {
         let mut held = BTreeSet::new();
-        for ty in NOTES.into_iter().chain(["Page", "Loose", "Early", "Mark"]) {
+        for ty in TYPES {
             if let Some((package, major)) = home(build, ty)
                 && (self.levels.get(package).is_some_and(|level| *level > major)
                     || (build, package) == (Build::Two, "fixture-unread"))
@@ -656,7 +834,7 @@ impl Model {
     /// What an open by `build` makes of the store.
     fn open(&mut self, build: Build) {
         let held = self.held(build);
-        for ty in NOTES.into_iter().chain(["Page", "Loose", "Early", "Mark"]) {
+        for ty in TYPES {
             let Some((package, major)) = home(build, ty).filter(|(home, _)| !held.contains(home))
             else {
                 continue;
@@ -749,7 +927,13 @@ impl Model {
         assert_eq!(found["unregistered"], json!(unregistered));
         assert_eq!(found["undecodable"], json!({}));
         let health = found["health"].as_str().unwrap();
-        assert_eq!(health == "None", held.is_empty(), "{health}");
+        let extra = unregistered.iter().find(|(ty, _)| ty.contains("/Extra@"));
+        let is_well = held.is_empty() && extra.is_none();
+        assert_eq!(health == "None", is_well, "{health}");
+        if let Some((ty, count)) = extra {
+            assert!(health.contains("a newer build wrote"), "{health}");
+            assert!(health.contains(&format!("{count} of {ty}")), "{health}");
+        }
         for (ty, count) in kept {
             assert!(health.contains(&format!("{count} of {ty}")), "{health}");
         }
@@ -772,7 +956,7 @@ fn row(build: Build, ty: &str, id: &str, said: &Said) -> Value {
         ("Ranked", _) => {
             json!({ "id": id, "rank": { "value": number, "unit": "Steps" } })
         }
-        ("Dropped", _) => json!({ "id": id, "text": number.to_string() }),
+        ("Dropped" | "Extra", _) => json!({ "id": id, "text": number.to_string() }),
         ("Draft", Build::One) => json!({ "id": id, "body": number.to_string() }),
         ("Draft", _) => {
             json!({ "id": id, "body": number.to_string(), "pinned": more.map(|more| more == 1) })
@@ -844,10 +1028,7 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut BTreeMap<&'static 
             *tally.entry("opens that held").or_default() += 1;
         }
         for _ in 0..dice.below(8) {
-            let types = [
-                "Plain", "Ranked", "Dropped", "Draft", "Page", "Tag", "Loose", "Early", "Mark",
-            ];
-            let ty = types[usize::try_from(dice.below(9)).unwrap()];
+            let ty = TYPES[usize::try_from(dice.below(10)).unwrap()];
             if dice.below(3) == 0 {
                 step += 1;
                 if let Some(key) = changed(build, &model, &held, &mut dice) {

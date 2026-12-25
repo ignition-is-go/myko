@@ -10,6 +10,7 @@
 //! | `Tag` | | same | of `fixture-tags`, and changed | same |
 //! | `Mark` | of `fixture-first` | same | of `fixture-tags`, and changed | same |
 //! | `Loose` | | changed without a reader | with the reader | same |
+//! | `Extra` | | | | new, in the major that `three` has |
 //! | `Early` | not linked | in a crate at 0 without a file | with one | same |
 //!
 //! `mixed` is no release. It links `fixture-first` with `Mark`, a crate that
