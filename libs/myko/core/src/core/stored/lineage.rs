@@ -12,6 +12,7 @@ use super::{
     MovedFrom, ReadField, Reads, ReadsThere, StoredItem, StoredTypes, Was,
     check::Code,
     file::{File, Recorded, moved},
+    form::Form,
 };
 
 /// The readers of each name that rows of the crate can be under.
@@ -232,21 +233,21 @@ impl Linked {
         self.major
     }
 
-    /// Whether no release has the newest major yet. Its shapes can then still
-    /// change, and rows of a build like this one would be read wrong after.
+    /// The form of `name` that rows at `major` have, as the file states it. For
+    /// a type that is first recorded after `major` it is that one: only a build
+    /// that no release has can have written such a row.
     #[must_use]
-    pub fn is_open(&self) -> bool {
-        self.file.open().is_some_and(|(at, _)| at.is_major())
+    pub fn form(&self, name: &str, major: u32) -> Option<Form> {
+        let recorded = self
+            .file
+            .record_at(name, self.counted(major))
+            .or_else(|| self.file.history(name).into_iter().next())?;
+        Some(Form::of(name, &recorded))
     }
 
-    /// The types that were added to a released major and that no release has.
-    /// They can still change, as those of an open major can.
-    pub fn open_types(&self) -> impl Iterator<Item = &str> {
-        self.file
-            .open()
-            .filter(|(at, _)| !at.is_major())
-            .into_iter()
-            .flat_map(|(_, section)| section.stored.keys().map(String::as_str))
+    /// The types that this program defines of the crate.
+    pub fn types(&self) -> impl Iterator<Item = &'static str> {
+        self.items.iter().map(|item| item.entity_type)
     }
 
     /// Whether any major records a type of this name. One that none does is of
@@ -294,6 +295,10 @@ impl Linked {
             return Ok(Vec::new());
         }
         let mut line = self.file.line(name, major);
+        if line.is_empty() {
+            // The type is recorded from here on, so nothing changed yet.
+            return Ok(Vec::new());
+        }
         let end = line
             .iter()
             .position(|(_, one)| one.major == to)

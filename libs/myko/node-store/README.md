@@ -10,7 +10,6 @@ in a data folder, and no database is needed. The crate documentation in
 | `MYKO_NODE_STORE_STALL_TIMEOUT_SECS` | 10 | The health report turns unhealthy when writes wait and none was stored for this long, or when one write waited this long while others were stored. 0 never reports it. |
 | `MYKO_NODE_STORE_RETRY_DELAY_MS` | 1000 | The wait between tries to reach a disk that failed. |
 | `MYKO_NODE_STORE_MAX_PENDING` | no limit | Writes that may wait for the disk before a write blocks. |
-| `MYKO_NODE_STORE_UNRELEASED` | 0 | 1 lets the store take rows of types whose shape no release has. Set it only for a store that no release opens later, as in development. See `docs/stored-types.md`. |
 | `MYKO_NODE_STORE_HISTORY_CACHE_BYTES` | 67108864 | Memory for pages of the history index. |
 
 A supervisor must give the process longer to stop than the store needs to

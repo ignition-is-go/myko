@@ -14,12 +14,9 @@
 //! | above that major | holds the package |
 //!
 //! It also holds a package whose file does not describe its types as they
-//! are, since the rows it would write name a major they are not of. And it
-//! holds one whose newest major no release has. A later build can give that
-//! major another shape, and would read the rows of this one wrong. Only a
-//! store that is said to be for such builds takes them, by
-//! [`UNRELEASED_ENV`](crate::UNRELEASED_ENV). A type that was added since the
-//! last release is held in the same way, and the others of its package go on.
+//! are, since the rows it would write name a major they are not of. Whether a
+//! release has the major plays no part. What two builds can disagree on then
+//! is in [`crate::forms`].
 //!
 //! To hold a package is to keep its rows in the journal, hand none of them to
 //! the server, and refuse every write of its types. Other packages go on.
@@ -86,12 +83,8 @@ impl Readers {
     ///
     /// A package with problems is not stated, so this node signs no level of
     /// it and tells nobody that it reads one.
-    pub(crate) fn build(
-        self,
-        packages: &BTreeMap<&'static str, u32>,
-        takes_unreleased: bool,
-    ) -> Build {
-        let has_problems = |package: &str| unfit(package, takes_unreleased).is_some();
+    pub(crate) fn build(self, packages: &BTreeMap<&'static str, u32>) -> Build {
+        let has_problems = |package: &str| unfit(package).is_some();
         let left = moves::left_behind(packages)
             .into_iter()
             .map(|(package, until)| {
@@ -151,68 +144,15 @@ pub fn packages() -> Result<BTreeMap<&'static str, u32>, StartError> {
 /// Why each held package is held.
 pub type HeldPackages = BTreeMap<&'static str, String>;
 
-/// What the store holds, and why.
-#[derive(Debug, Default)]
-pub struct Holding {
-    pub packages: HeldPackages,
-    /// Types of packages that are not held, by package and name.
-    pub types: BTreeMap<&'static str, BTreeMap<&'static str, String>>,
-}
-
-impl Holding {
-    /// Why no row of the type `name` of `package` is written.
-    pub fn why(&self, package: &str, name: &str) -> Option<&str> {
-        self.packages
-            .get(package)
-            .or_else(|| self.types.get(package)?.get(name))
-            .map(String::as_str)
-    }
-
-    /// Every reason, each once.
-    pub fn reasons(&self) -> impl Iterator<Item = &str> {
-        self.packages
-            .values()
-            .chain(self.types.values().flat_map(BTreeMap::values))
-            .map(String::as_str)
-    }
-}
-
-/// `packages`, and each type that was added since the last release.
-pub fn holding(packages: HeldPackages, takes_unreleased: bool) -> Holding {
-    let mut types = BTreeMap::new();
-    for (package, linked) in stored::linked() {
-        if takes_unreleased || packages.contains_key(package) {
-            continue;
-        }
-        let open = linked.open_types();
-        let open: BTreeMap<_, _> = open
-            .map(|name| (name, unreleased(&format!("{package}/{name}"))))
-            .collect();
-        types.insert(*package, open);
-    }
-    Holding { packages, types }
-}
-
-fn unreleased(what: &str) -> String {
-    format!(
-        "no release has {what} yet, so a later build can store it in another shape. Set {}=1 for \
-         a store that only builds before a release open, as in development",
-        crate::UNRELEASED_ENV
-    )
-}
-
 /// Why this build writes no row of `package`, whatever the store has.
-fn unfit(package: &str, takes_unreleased: bool) -> Option<String> {
-    let linked = stored::linked().get(package)?;
-    let problems = linked.problems();
-    if !problems.is_empty() {
-        return Some(format!(
+fn unfit(package: &str) -> Option<String> {
+    let problems = stored::linked().get(package)?.problems();
+    (!problems.is_empty()).then(|| {
+        format!(
             "this build's stored-types.txt of {package} does not say how to write its rows: {}",
             problems.join("; ")
-        ));
-    }
-    let major = linked.major().filter(|_| linked.is_open())?;
-    (!takes_unreleased).then(|| unreleased(&format!("major {major} of {package}")))
+        )
+    })
 }
 
 /// Brings the level of each package to the major this build writes it at,
@@ -229,9 +169,8 @@ pub fn settle<J: Journal, S: Signer>(
     node: &mut Node<Shared<J>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
-    takes_unreleased: bool,
 ) -> Result<HeldPackages, StartError> {
-    let mut held = in_the_way(node, root, packages, takes_unreleased)?;
+    let mut held = in_the_way(node, root, packages)?;
     // Found out before anything is written, so that a package whose rows
     // cannot all come along keeps the level it has.
     moves::find(node, root, packages, &mut held)?;
@@ -333,11 +272,10 @@ fn in_the_way<J: Journal, S: Signer>(
     node: &Node<Shared<J>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
-    takes_unreleased: bool,
 ) -> Result<HeldPackages, StartError> {
     let mut held = BTreeMap::new();
     for (package, writes) in packages {
-        if let Some(why) = unfit(package, takes_unreleased) {
+        if let Some(why) = unfit(package) {
             held.insert(*package, why);
             continue;
         }

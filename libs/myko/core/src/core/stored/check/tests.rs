@@ -1147,9 +1147,7 @@ fn a_new_type_is_added_to_the_major_that_is_out() -> Checked {
     );
     let linked = Linked::new(file, &with(vec![other(FIRST)]), Vec::new());
     assert_eq!(linked.read("Label", 1, "rank", b"3"), Ok(None));
-    assert!(linked.is_open() && linked.open_types().next().is_none());
     let linked = Linked::new(twice, &with(more()), Vec::new());
-    assert!(!linked.is_open() && linked.open_types().eq(["More"]));
     assert!(linked.knows("Label") && !linked.knows("Other"));
 
     // One that comes with a change is part of its major, and so is one that

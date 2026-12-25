@@ -1,0 +1,380 @@
+//! The form that one type has at one major, and whether a row in one form is
+//! read as another.
+//!
+//! Until a release has a major, two builds can give it two forms. A store
+//! notes the form that its rows were written in, and asks here before a build
+//! with another one reads them.
+//!
+//! # What is read exactly
+//!
+//! A row is read exactly when the type, having read it, writes every stored
+//! value back as it was, and adds only fields that the form of the row does
+//! not have.
+//!
+//! A field that both forms declare alike needs no look at its value. So what
+//! is asked of each row is only the rest.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
+
+use serde_json::{Map, Value};
+
+use super::{
+    file::{Entry, File, Recorded, Section, State},
+    shape::{Def, Shape},
+};
+use crate::item::ItemRegistration;
+
+/// One stored type at one major, with every type inside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    name: String,
+    section: Section,
+}
+
+impl Form {
+    pub(super) fn of(name: &str, recorded: &Recorded<'_>) -> Self {
+        let def = recorded.entry.def.clone();
+        let reached = def.reached(recorded.types);
+        let types = recorded
+            .types
+            .iter()
+            .filter(|(name, _)| reached.contains(name.as_str()))
+            .map(|(name, def)| (name.clone(), def.clone()))
+            .collect();
+        let entry = Entry {
+            was: BTreeSet::new(),
+            def,
+        };
+        Self {
+            name: name.to_owned(),
+            section: Section {
+                state: State::Open,
+                stored: BTreeMap::from([(name.to_owned(), entry)]),
+                gone: BTreeSet::new(),
+                types,
+            },
+        }
+    }
+
+    /// Reads what [`fmt::Display`] writes.
+    ///
+    /// # Errors
+    ///
+    /// Says why the text is no form.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let file = File::parse(&format!("major 1\n\nat 1\nnot released\n{text}"))?;
+        let mut sections = file.sections.into_values();
+        let section = sections.next().ok_or("it is empty")?;
+        let mut names = section.stored.keys();
+        match (names.next(), names.next()) {
+            (Some(name), None) => Ok(Self {
+                name: name.clone(),
+                section,
+            }),
+            _ => Err("it is not of one type".to_owned()),
+        }
+    }
+
+    fn shape(&self) -> Option<Shape<'_>> {
+        Some(Shape {
+            def: &self.section.stored.get(&self.name)?.def,
+            types: &self.section.types,
+        })
+    }
+
+    /// Whether both describe the same rows.
+    #[must_use]
+    pub fn is_same_as(&self, other: &Self) -> bool {
+        self.shape()
+            .zip(other.shape())
+            .is_some_and(|(one, two)| one.is_same_as(&two))
+    }
+}
+
+impl fmt::Display for Form {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.section.fmt(formatter)
+    }
+}
+
+type Row = Map<String, Value>;
+
+/// The parts of a type by the names that a row has them under.
+struct Parts<'a> {
+    shape: Shape<'a>,
+    fields: BTreeMap<String, &'a str>,
+    /// Another name that a field is read from, with that field.
+    aliases: BTreeMap<&'a str, &'a str>,
+    /// Whether the fields of a type inside are among those of this one.
+    has_rest: bool,
+}
+
+impl<'a> Parts<'a> {
+    fn of(shape: Shape<'a>) -> Self {
+        let mut fields = BTreeMap::new();
+        let mut has_rest = false;
+        for line in &shape.def.lines {
+            match Def::name_of(line) {
+                Some(name) => drop(fields.insert(name, line.as_str())),
+                None => has_rest = true,
+            }
+        }
+        Self {
+            aliases: shape.def.aliases().collect(),
+            shape,
+            fields,
+            has_rest,
+        }
+    }
+
+    /// The field that is read from `name`.
+    fn target<'n>(&self, name: &'n str) -> &'n str
+    where
+        'a: 'n,
+    {
+        self.aliases.get(name).copied().unwrap_or(name)
+    }
+
+    /// Each field that `row` does not have, under any name.
+    fn absent<'s>(&'s self, row: &'s Row) -> impl Iterator<Item = &'s str> {
+        let names = self.fields.keys().map(String::as_str);
+        names.filter(|name| {
+            !self.aliases.contains_key(name)
+                && !row.contains_key(*name)
+                && !self
+                    .aliases
+                    .iter()
+                    .any(|(alias, of)| of == name && row.contains_key(*alias))
+        })
+    }
+}
+
+/// What tells the form that rows were written in from the one of this build.
+pub struct Between<'a> {
+    then: Parts<'a>,
+    now: Parts<'a>,
+    /// The fields that both declare alike.
+    alike: BTreeSet<String>,
+    /// The fields whose form was stated by hand in other words. Their values
+    /// can look the same and mean something else.
+    restated: BTreeSet<String>,
+    /// Whether a type gives the same to all that a row lacks, and does the
+    /// same with what it does not know.
+    is_head_alike: bool,
+    /// Whether the types inside whose fields are among these are alike.
+    is_rest_alike: bool,
+}
+
+impl<'a> Between<'a> {
+    /// `None` when both describe the same rows.
+    #[must_use]
+    pub fn new(then: &'a Form, now: &'a Form) -> Option<Self> {
+        if then.is_same_as(now) {
+            return None;
+        }
+        let (then, now) = (Parts::of(then.shape()?), Parts::of(now.shape()?));
+        let mut alike = BTreeSet::new();
+        let mut restated = BTreeSet::new();
+        for (name, one) in &then.fields {
+            let two = now.fields.get(name);
+            if two.is_some_and(|two| then.shape.has_line_as(one, &now.shape, two)) {
+                alike.insert(name.clone());
+                continue;
+            }
+            // Its words are at the field that it is read as now.
+            let two = now.fields.get(now.target(name));
+            if two.is_some_and(|two| then.shape.words_in(one) != now.shape.words_in(two)) {
+                restated.insert(name.clone());
+            }
+        }
+        Some(Self {
+            is_head_alike: then.shape.def.head == now.shape.def.head,
+            is_rest_alike: then.shape.has_rest_as(&now.shape),
+            alike,
+            restated,
+            then,
+            now,
+        })
+    }
+
+    /// Whether what `row` lacks is nothing that the form it was written in
+    /// says of it, or is alike in both.
+    fn lacks_nothing(&self, row: &Row) -> bool {
+        (self.is_rest_alike || !self.then.has_rest)
+            && self
+                .then
+                .absent(row)
+                .all(|name| self.is_head_alike && self.alike.contains(name))
+    }
+
+    /// Whether the value of `row` under `name` is read without a look at it.
+    fn is_alike(&self, name: &str) -> bool {
+        let is_known = |parts: &Parts<'_>| parts.fields.contains_key(name);
+        if is_known(&self.then) || is_known(&self.now) {
+            self.alike.contains(name) && self.alike.contains(self.then.target(name))
+        } else {
+            self.then.has_rest && self.is_rest_alike
+        }
+    }
+
+    /// Whether `row` is in both forms, as far as they alone say. It is asked
+    /// where the program does not have the type as it is `now`, such as for a
+    /// major before its own.
+    #[must_use]
+    pub fn is_in_both(&self, row: &Row) -> bool {
+        let needed: BTreeSet<_> = self.now.shape.def.needed().collect();
+        self.is_head_alike
+            && row.keys().all(|name| self.is_alike(name))
+            && self.lacks_nothing(row)
+            && self
+                .now
+                .absent(row)
+                .all(|name| self.alike.contains(name) || !needed.contains(name))
+    }
+
+    /// Whether the type reads `row` exactly. `again` is what it writes once it
+    /// has read it.
+    #[must_use]
+    pub fn is_read_exactly(&self, row: &Row, again: &Row) -> bool {
+        self.lacks_nothing(row)
+            && row.iter().all(|(name, value)| {
+                self.is_alike(name)
+                    || !self.restated.contains(name)
+                        && again
+                            .get(self.now.target(name))
+                            .is_some_and(|again| is_same_value(value, again))
+            })
+            // Fields of a type inside have no names here.
+            && (!self.then.has_rest || again.keys().all(|name| row.contains_key(name)))
+    }
+}
+
+/// Each part that the two declare otherwise, as it was and as it is now.
+impl fmt::Display for Between<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (then, now) = (self.then.shape, self.now.shape);
+        let names = then
+            .types
+            .keys()
+            .filter(|name| now.types.contains_key(*name));
+        let inside = names.filter_map(|name| {
+            let (one, two) = (then.types.get(name)?, now.types.get(name)?);
+            Some((format!("{name}."), one, two))
+        });
+        let mut told = Vec::new();
+        for (within, one, two) in std::iter::once((String::new(), then.def, now.def)).chain(inside)
+        {
+            let of = |def: &Def| {
+                std::iter::once(def.head.clone())
+                    .filter(|head| !head.is_empty())
+                    .chain(def.lines.iter().cloned())
+                    .collect::<BTreeSet<_>>()
+            };
+            let (one, two) = (of(one), of(two));
+            let only = |one: &BTreeSet<String>, two: &BTreeSet<String>| {
+                let lines: Vec<_> = one
+                    .difference(two)
+                    .map(|line| format!("`{within}{line}`"))
+                    .collect();
+                if lines.is_empty() {
+                    "nothing".to_owned()
+                } else {
+                    lines.join(", ")
+                }
+            };
+            if one != two {
+                told.push(format!(
+                    "stored with {}, read with {}",
+                    only(&one, &two),
+                    only(&two, &one)
+                ));
+            }
+        }
+        if told.is_empty() {
+            // Types inside that have other names and other parts.
+            let whole = |shape: Shape<'_>| shape.def.lines.join(", ");
+            told.push(format!("stored as {}, read as {}", whole(then), whole(now)));
+        }
+        formatter.write_str(&told.join("; "))
+    }
+}
+
+/// Whether two values are equal, whatever the order of a list: a set comes
+/// back in any.
+fn is_same_value(one: &Value, two: &Value) -> bool {
+    match (one, two) {
+        (Value::Array(one), Value::Array(two)) => {
+            let mut left: Vec<_> = two.iter().collect();
+            one.len() == two.len()
+                && one.iter().all(|one| {
+                    let found = left.iter().position(|two| is_same_value(one, two));
+                    found.map(|at| left.remove(at)).is_some()
+                })
+        }
+        (Value::Object(one), Value::Object(two)) => {
+            one.len() == two.len()
+                && one
+                    .iter()
+                    .all(|(name, one)| two.get(name).is_some_and(|two| is_same_value(one, two)))
+        }
+        _ => one == two,
+    }
+}
+
+/// The first field with a value in `stored` that `again` does not have, at any
+/// depth. It is asked of a row whose form nobody states, as of one that another
+/// node wrote.
+#[must_use]
+pub fn dropped(stored: &Value, again: &Value) -> Option<String> {
+    match (stored, again) {
+        (Value::Object(stored), Value::Object(again)) => {
+            stored
+                .iter()
+                .find_map(|(name, value)| match again.get(name) {
+                    Some(again) => dropped(value, again).map(|inner| format!("{name}.{inner}")),
+                    None => (!value.is_null()).then(|| name.clone()),
+                })
+        }
+        (Value::Array(stored), Value::Array(again)) => {
+            stored.iter().enumerate().find_map(|(at, one)| {
+                let is_kept = |again: &Value| dropped(one, again).is_none();
+                if again.get(at).is_some_and(is_kept) || again.iter().any(is_kept) {
+                    return None;
+                }
+                Some(at.to_string())
+            })
+        }
+        _ => None,
+    }
+}
+
+/// What a type of this program writes once it has read a row.
+#[derive(Clone, Copy)]
+pub struct Again(&'static ItemRegistration);
+
+impl Again {
+    /// `None` when `package` defines no type `name` here.
+    #[must_use]
+    pub fn of(package: &str, name: &str) -> Option<Self> {
+        let package = package.replace('-', "_");
+        let mut all = inventory::iter::<ItemRegistration>.into_iter();
+        all.find(|one| {
+            one.entity_type == name && one.crate_name.split("::").next() == Some(&*package)
+        })
+        .map(Self)
+    }
+
+    /// The row, read and written again.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the type does not read it.
+    pub fn row(self, row: &Row) -> Result<Row, String> {
+        let item = (self.0.parse)(Value::Object(row.clone())).map_err(|error| error.to_string())?;
+        let text = (self.0.serialize_json)(item.as_ref()).map_err(|error| error.to_string())?;
+        serde_json::from_str(text.get()).map_err(|error| error.to_string())
+    }
+}

@@ -467,18 +467,19 @@ impl Def {
     /// The names a value of this type may have a field under. `None` when
     /// some are those of a type inside, which is not looked into.
     pub(super) fn fields(&self) -> Option<BTreeSet<String>> {
-        self.lines
-            .iter()
-            .map(|line| {
-                if line.starts_with('"') {
-                    // A name in quotes can hold a colon.
-                    let mut names = serde_json::Deserializer::from_str(line).into_iter::<String>();
-                    return names.next()?.ok();
-                }
-                let (name, _) = line.split_once(':')?;
-                (name != "..").then(|| name.to_owned())
-            })
-            .collect()
+        self.lines.iter().map(|line| Self::name_of(line)).collect()
+    }
+
+    /// The name of the part that `line` describes. `None` when it is a whole
+    /// type among the parts.
+    pub(super) fn name_of(line: &str) -> Option<String> {
+        if line.starts_with('"') {
+            // A name in quotes can hold a colon.
+            let mut names = serde_json::Deserializer::from_str(line).into_iter::<String>();
+            return names.next()?.ok();
+        }
+        let (name, _) = line.split_once(':')?;
+        (name != "..").then(|| name.to_owned())
     }
 }
 
@@ -526,6 +527,47 @@ pub(super) struct Shape<'a> {
 type Paired = BTreeSet<(String, String)>;
 
 impl Shape<'_> {
+    /// Whether `one` of this describes the same as `two` of `other`.
+    pub fn has_line_as(&self, one: &str, other: &Shape<'_>, two: &str) -> bool {
+        self.is_line_same(one, other, two, &mut Paired::new())
+    }
+
+    /// Whether the whole types among the parts are the same in both.
+    pub fn has_rest_as(&self, other: &Shape<'_>) -> bool {
+        let rest = |def: &Def| Def {
+            head: String::new(),
+            lines: def
+                .lines
+                .iter()
+                .filter(|line| line.starts_with("..: "))
+                .cloned()
+                .collect(),
+        };
+        self.is_def_same(&rest(self.def), other, &rest(other.def), &mut Paired::new())
+    }
+
+    /// Every form that `line` or a type it names has in the words of its
+    /// author.
+    pub fn words_in(&self, line: &str) -> BTreeSet<String> {
+        let one = Def {
+            head: String::new(),
+            lines: vec![line.to_owned()],
+        };
+        let reached = one.reached(self.types);
+        let inside = reached.iter().filter_map(|name| self.types.get(*name));
+        std::iter::once(&one)
+            .chain(inside)
+            .flat_map(|def| &def.lines)
+            .flat_map(|line| {
+                line.match_indices("custom \"").filter_map(|(at, _)| {
+                    let text = line.get(at.saturating_add("custom ".len())..)?;
+                    let mut words = serde_json::Deserializer::from_str(text).into_iter::<String>();
+                    words.next()?.ok()
+                })
+            })
+            .collect()
+    }
+
     /// Whether the two describe the same values. The names of the types
     /// inside play no part.
     pub fn is_same_as(&self, other: &Shape<'_>) -> bool {

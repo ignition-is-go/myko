@@ -445,6 +445,14 @@ impl Contribution {
     }
 }
 
+/// What a program makes of a value of a type and a field at another major. The
+/// inner `None` says that it has no such field there, and the outer one that
+/// it does not read the value.
+pub type Remake<'a> = &'a dyn Fn(&TypeName, &str, &[u8]) -> Option<Option<Vec<u8>>>;
+
+/// Subjects by the package and the name of their type.
+pub type Subjects = BTreeMap<(Arc<str>, Arc<str>), BTreeSet<Subject>>;
+
 /// The merged state of every subject a node holds accepted changes of.
 #[derive(Debug, Default, Clone)]
 pub struct State {
@@ -797,6 +805,25 @@ impl State {
             .map(|(key, _)| (&key.ty, &key.subject))
     }
 
+    /// Whether a chain other than `own` has an accepted change of the subject.
+    pub fn has_from_others(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+        own: &ChainId,
+    ) -> bool {
+        self.subjects
+            .get(&SubjectKey::new(root, ty, subject))
+            .is_some_and(|state| {
+                let writes = state.fields.values().flat_map(|held| held.writes.keys());
+                writes
+                    .chain(state.removals.keys())
+                    .filter_map(|entry| self.by_entry.get(entry))
+                    .any(|by| by.at.0 != *own)
+            })
+    }
+
     /// The names of the fields this node holds of a subject.
     pub fn fields_of(
         &self,
@@ -846,21 +873,32 @@ impl State {
     ///
     /// When `to` is the level itself, what is left is each value in an older
     /// shape in a field that has none in the shape of the level.
+    ///
+    /// `remake` gives what this program makes of a value at `to`, and `None`
+    /// when it reads it not. A migration that stopped can be of a program that
+    /// made something else of it. That value is outdated too.
+    ///
+    /// The subjects in `left` stay as they are, so nothing is left of them.
     pub fn unmigrated(
         &self,
-        root: Root,
-        package: &str,
+        (root, package): (Root, &str),
         at: At<'_>,
         to: u32,
+        left: &Subjects,
+        remake: Remake<'_>,
     ) -> Vec<(TypeName, Subject, Vec<Rewrite>)> {
         self.subjects
             .iter()
             .filter(|(key, _)| key.root == root && &*key.ty.package == package)
+            .filter(|(key, _)| {
+                let of_type = left.get(&(Arc::clone(&key.ty.package), Arc::clone(&key.ty.name)));
+                of_type.is_none_or(|left| !left.contains(&key.subject))
+            })
             .map(|(key, state)| {
                 let rewrites = state
                     .fields
                     .keys()
-                    .flat_map(|field| self.unmigrated_in(key, state, field, at, to))
+                    .flat_map(|field| self.unmigrated_in(key, state, field, (at, to), remake))
                     .collect::<Vec<_>>();
                 (key.ty.clone(), key.subject.clone(), rewrites)
             })
@@ -873,8 +911,8 @@ impl State {
         key: &SubjectKey,
         state: &SubjectState,
         field: &str,
-        at: At<'_>,
-        to: u32,
+        (at, to): (At<'_>, u32),
+        remake: Remake<'_>,
     ) -> Vec<Rewrite> {
         // NOTE(ts): only the voters replace what they decided. It is shown as
         // it was written, and holds no level back.
@@ -901,9 +939,18 @@ impl State {
             let mut is_current = false;
             let mut is_known = false;
             for named in by.names_in(field) {
-                if sources.iter().any(|source| source.entry == named) {
-                    is_current = true;
-                    migrated.insert(named);
+                if let Some(source) = sources.iter().find(|source| source.entry == named) {
+                    let is_made_here = source.value.as_ref().is_none_or(|value| {
+                        let ty = TypeName {
+                            major: source.major,
+                            ..key.ty.clone()
+                        };
+                        remake(&ty, field, value).is_some_and(|made| made == ahead.value)
+                    });
+                    if is_made_here {
+                        is_current = true;
+                        migrated.insert(named);
+                    }
                 }
                 // The source is at the level or below. Every other name is of
                 // a migrated value above it.

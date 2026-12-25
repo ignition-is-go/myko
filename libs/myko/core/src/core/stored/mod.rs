@@ -90,7 +90,7 @@
 //! | a reader that a release has gives another value | silent, and rows that were raised keep the old one |
 //! | the serde of a type of another crate that this one has a form for | silent, the tests of `kinds.rs` pin those of today |
 //! | the file and its release are both taken back | silent |
-//! | rows of a build of an open major, whose types change again | a store takes none, until it is said to be for such builds |
+//! | rows of a build of an open major, whose types change again | a store notes the form it was given, and keeps back each row that is not read exactly |
 //! | a type that only some builds define, as with a feature | refused, until `optional("...")` says so |
 //! | a field that only some builds have | refused, the builds without it hold the crate |
 //! | the crate has another name | its rows are of no type that is known, which the store counts and logs |
@@ -99,12 +99,14 @@
 mod check;
 mod file;
 mod fit;
+mod form;
 mod kinds;
 mod lineage;
 mod release;
 mod shape;
 
 pub use check::{check_crate, problems, without_file};
+pub use form::{Again, Between, Form, dropped};
 pub use lineage::{Linked, Source, Unread, linked, read_row, sources};
 use serde_json::Value;
 pub use shape::{Body, Field, Probe, Probed, ProbedValue, Shapes, Stored};

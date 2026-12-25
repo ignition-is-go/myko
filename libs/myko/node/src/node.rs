@@ -18,14 +18,14 @@ use myko_journal::{Journal, JournalError, NoteEdit, Record, Shelf};
 
 use crate::{
     env::Env,
-    level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness},
+    level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness, Rewrite},
     marks::Marks,
     standing::{
         Body, Kept, Standing,
         engine::{Engine, Moves},
         reference::standing,
     },
-    state::{Shown, State},
+    state::{Shown, State, Subjects},
     strict::ProposalRefused,
     tree::Tree,
     verdict::{Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
@@ -33,6 +33,10 @@ use crate::{
 
 pub use deciding::{Outcome, Step, Waiting};
 use walk::{Answer, Gap, Walks};
+
+/// The first byte in the name of a note that is not the node's own. Whoever
+/// holds the node keeps such notes in its journal, and the node reads none.
+pub const OWNER_NOTE: u8 = 0xff;
 
 /// Who a node is: its id and the key it signs with now.
 ///
@@ -115,6 +119,8 @@ pub struct Node<J, S> {
     state: State,
     /// What this program reads.
     build: Build,
+    /// The subjects that no migration of this node writes again.
+    left: Subjects,
     /// The level of each package, rebuilt from the journal at open. It
     /// reads the answer the standing function gave each entry, and judges
     /// nothing itself.
@@ -206,6 +212,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut start = [0; 16];
         env.entropy.fill(&mut start);
         let mut notes = journal.notes()?;
+        notes.retain(|note| note.name.first() != Some(&OWNER_NOTE));
         let walks = Walks::take_from(&mut notes)?;
         let marks = Marks::new(StartId(start), Marks::take_from(&mut notes)?);
         let deciding = deciding::Deciding::load(notes)?;
@@ -239,6 +246,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             engine,
             state: State::default(),
             build,
+            left: Subjects::new(),
             levels: Levels::default(),
             refused: BTreeSet::new(),
             tree: Tree::default(),
@@ -1079,6 +1087,47 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(self.rewrites(root, &package, at, to)?.len())
     }
 
+    fn unmigrated(
+        &self,
+        root: Root,
+        package: &str,
+        at: At<'_>,
+        to: u32,
+    ) -> Vec<(TypeName, Subject, Vec<Rewrite>)> {
+        let remake = |ty: &TypeName, field: &str, value: &[u8]| {
+            self.build.upgrade(ty, field, value, to).ok()
+        };
+        self.state
+            .unmigrated((root, package), at, to, &self.left, &remake)
+    }
+
+    /// Has every migration of this node leave these subjects as they are, by
+    /// the package and the name of their type. Their values stay at the major
+    /// they were written at, also when the level rises past it.
+    ///
+    /// It is for values that this program knows to be in another form than its
+    /// readers take. A node that is opened again is told again.
+    pub fn leave_as_they_are(&mut self, subjects: Subjects) {
+        self.left = subjects;
+    }
+
+    /// Whether another node wrote an accepted change of the subject.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed, as for
+    /// [`Node::fields`].
+    pub fn is_from_others(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+    ) -> Result<bool, JournalError> {
+        self.running()?;
+        let own = ChainId::of(&self.key(), &root);
+        Ok(self.state.has_from_others(root, ty, subject, &own))
+    }
+
     /// The changes a migration has left to write, each with its id. One change
     /// holds one value for each field of a subject. A field with several
     /// concurrent values takes several.
@@ -1091,7 +1140,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ) -> Result<Vec<(Draft, Group)>, LevelRefused> {
         let id = MigrationId::of(&root, package, to);
         let mut drafts = Vec::new();
-        for (ty, subject, rewrites) in self.state.unmigrated(root, package, at, to) {
+        for (ty, subject, rewrites) in self.unmigrated(root, package, at, to) {
             let subject = self.subject_at(&root, subject, package, to);
             let mut rounds: Vec<(BTreeSet<Box<str>>, Vec<FieldEdit>)> = Vec::new();
             for rewrite in rewrites {
@@ -1208,7 +1257,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 }
                 let migrates = self.build.upgrades(package, at.level)
                     || !self.state.of_migration(root, package, *to).is_empty();
-                if migrates && !self.state.unmigrated(root, package, at, *to).is_empty() {
+                if migrates && !self.unmigrated(root, package, at, *to).is_empty() {
                     return Err(LevelRefused::Unmigrated {
                         package: Arc::clone(package),
                         to: *to,

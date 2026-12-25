@@ -40,7 +40,7 @@ use crate::{
     folder::{Born, DataFolder, StartError},
     grouped::{Grouped, Reopen, Shared},
     history::{self, History, Live, Made, Opening, Provider},
-    levels::{self, Holding, Readers},
+    levels::{self, HeldPackages, Readers},
     moves,
     rows::{Collided, Row},
 };
@@ -74,14 +74,6 @@ const RETRY_DELAY_DEFAULT: Duration = Duration::from_secs(1);
 pub const STALL_TIMEOUT_ENV: &str = "MYKO_NODE_STORE_STALL_TIMEOUT_SECS";
 const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(10);
 
-/// Set to 1 for a store that only builds before a release open, as in
-/// development or for a canary with a store of its own. Without it, no row is
-/// written of a type whose shape no release has.
-///
-/// Such a store can be of no use to a later build. Nothing holds a type to
-/// the shape it had between two releases.
-pub const UNRELEASED_ENV: &str = "MYKO_NODE_STORE_UNRELEASED";
-
 /// How long a close that gave up waits for a try that is under way.
 const LAST_WAIT: Duration = Duration::from_secs(1);
 
@@ -102,9 +94,6 @@ pub struct StoreOptions {
     /// How long writes may wait, with none stored or behind others, before the
     /// store is not healthy. `None` sets no limit.
     pub stall_limit: Option<Duration>,
-    /// Whether the store takes rows of types whose shape no release has. See
-    /// [`UNRELEASED_ENV`].
-    pub takes_unreleased: bool,
 }
 
 impl Default for StoreOptions {
@@ -114,15 +103,13 @@ impl Default for StoreOptions {
             retry_delay: RETRY_DELAY_DEFAULT,
             flush_limit: Some(FLUSH_LIMIT_DEFAULT),
             stall_limit: Some(STALL_LIMIT_DEFAULT),
-            takes_unreleased: false,
         }
     }
 }
 
 impl StoreOptions {
     /// The options [`MAX_PENDING_ENV`], [`RETRY_DELAY_ENV`],
-    /// [`FLUSH_TIMEOUT_ENV`], [`STALL_TIMEOUT_ENV`] and [`UNRELEASED_ENV`]
-    /// state.
+    /// [`FLUSH_TIMEOUT_ENV`] and [`STALL_TIMEOUT_ENV`] state.
     ///
     /// # Errors
     ///
@@ -145,21 +132,11 @@ impl StoreOptions {
                 )));
             }
         };
-        let takes_unreleased = match number(UNRELEASED_ENV) {
-            Ok(None | Some(0)) => false,
-            Ok(Some(1)) => true,
-            _ => {
-                return Err(StartError::Option(format!(
-                    "{UNRELEASED_ENV} must be 1 for a store that takes types no release has, or 0"
-                )));
-            }
-        };
         Ok(Self {
             max_pending,
             retry_delay,
             flush_limit: time_limit(FLUSH_TIMEOUT_ENV, FLUSH_LIMIT_DEFAULT)?,
             stall_limit: time_limit(STALL_TIMEOUT_ENV, STALL_LIMIT_DEFAULT)?,
-            takes_unreleased,
         })
     }
 }
@@ -359,8 +336,8 @@ struct NodePersister {
     health: Arc<PersistHealth>,
     options: StoreOptions,
     gate: Arc<Gate>,
-    /// Why each held type takes no write.
-    held: Holding,
+    /// Why each held package takes no write.
+    held: HeldPackages,
 }
 
 /// What the persister and the node's thread share about the disk. Its lock is
@@ -571,7 +548,7 @@ struct Report {
     chain: ChainId,
     /// Whether the key file already records the chain.
     marked: bool,
-    held: Holding,
+    held: HeldPackages,
     rows: Vec<Found>,
     history: Arc<History>,
     live: Arc<Live>,
@@ -742,9 +719,8 @@ impl NodeStore {
                     key,
                     born,
                     seed,
-                    readers.build(&packages, options.takes_unreleased),
+                    readers.build(&packages),
                     &packages,
-                    options.takes_unreleased,
                     worker_health,
                     gate,
                     options.retry_delay,
@@ -1058,9 +1034,7 @@ impl DurableStore for NodeStore {
             }
         }
         for ty in registered_entity_types() {
-            if item_origin(ty)
-                .is_some_and(|here| self.persister.held.why(here.package, ty).is_some())
-            {
+            if item_origin(ty).is_some_and(|here| self.persister.held.contains_key(here.package)) {
                 load.hold_type(ty);
             }
         }
@@ -1353,8 +1327,8 @@ impl NodePersister {
                     .to_owned(),
             ));
         };
-        if let Some(why) = self.held.why(origin.package, &event.item_type) {
-            return Err(self.refuse(event, why.to_owned()));
+        if let Some(why) = self.held.get(origin.package) {
+            return Err(self.refuse(event, why.clone()));
         }
         if event.item.get("id").and_then(Value::as_str).is_none() {
             return Err(self.refuse(event, "the row has no text id".to_owned()));
@@ -1780,7 +1754,6 @@ impl<J: Journal + Send + 'static> Worker<J> {
         seed: [u8; 32],
         build: Build,
         packages: &BTreeMap<&'static str, u32>,
-        takes_unreleased: bool,
         health: Arc<PersistHealth>,
         gate: Arc<Gate>,
         retry_delay: Duration,
@@ -1807,8 +1780,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let (id, key) = (node.id(), node.key());
         let root = Root::Principal(owner);
         node.journal().spill_at(Some(GROUP));
-        let held = levels::settle(&mut node, root, packages, takes_unreleased)?;
-        let held = levels::holding(held, takes_unreleased);
+        let held = levels::settle(&mut node, root, packages)?;
         node.journal().spill_at(None);
         let newest = head_of(&node, &chain)?;
         let rows = rows(&node, root, &held)?;
@@ -2495,7 +2467,7 @@ fn same_id(id: &str) -> Result<Edit, String> {
 fn rows<J: Journal>(
     node: &StoreNode<J>,
     root: Root,
-    held: &Holding,
+    held: &HeldPackages,
 ) -> Result<Vec<Found>, StartError> {
     let mut rows = Vec::new();
     for (plain, subject) in node.subjects(root)? {
@@ -2519,8 +2491,8 @@ fn rows<J: Journal>(
         let shown = Row::of(node.fields(root, &ty, subject)?, ty.major);
         let is_here = item_origin(&ty.name).is_some_and(|here| here.package == &*ty.package);
         let now = moves::now(&ty.package, &ty.name);
-        let is_held = held.why(&ty.package, &ty.name).is_some()
-            || now.is_some_and(|(package, name)| held.why(package, name).is_some());
+        let is_held = held.contains_key(&*ty.package)
+            || now.is_some_and(|(package, _)| held.contains_key(package));
         let row = shown.value().map(|row| {
             if is_held {
                 Err(NotLoaded::Held)
@@ -2556,17 +2528,7 @@ fn held_back(report: &Report) -> Option<String> {
              major cannot read these rows; see `myko::stored`"
         );
     }
-    for (package, linked) in myko::stored::linked() {
-        if linked.is_open() || linked.open_types().next().is_some() {
-            tracing::warn!(
-                package,
-                major = linked.major(),
-                "no release has the newest stored types of this crate; when one still changes, a \
-                 later build reads the rows that this one writes wrong"
-            );
-        }
-    }
-    let why: Vec<_> = report.held.reasons().collect();
+    let why: Vec<_> = report.held.values().map(String::as_str).collect();
     if why.is_empty() {
         return None;
     }
