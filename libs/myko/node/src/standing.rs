@@ -65,7 +65,7 @@ use myko_entry::{
 };
 use myko_journal::Shelf;
 
-use crate::verdict::{Awaiting, Fork, Lapse, Missing, Refusal, Verdict};
+use crate::verdict::{Awaiting, Fork, Lapse, Missing, Refusal, StoppedBy, Verdict};
 
 /// How one kept entry stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +115,11 @@ impl Standing {
     /// well. A removal that is new to this node can take it back, and so can a
     /// second entry with one number in its own chain, in that of a statement
     /// it rests on, or in that of a signer whose receipt dates or covers it.
+    ///
+    /// A copy of a strict version is the exception. Once a later version is
+    /// known, only the copy that is lowest in its chain is accepted. So a
+    /// later version, or the content of an earlier copy, can take a settled
+    /// copy back. No value that is shown depends on which copy counts.
     #[must_use]
     pub const fn is_settled(&self) -> bool {
         matches!(self.verdict, Verdict::Accepted) && !self.provisional && self.lacks.is_none()
@@ -136,7 +141,7 @@ impl Standing {
 pub enum Body {
     /// The node holds the header alone.
     Withheld,
-    /// A kind this build does not read.
+    /// A kind, or a form of a kind, that this build does not read.
     Unread(String),
     Malformed(Malformed),
     Read(Content),
@@ -640,20 +645,52 @@ fn speaker<'a, V: View>(
 /// right rests on, and for one that this build does not judge. A new kind of
 /// right is asked for in those rules, and needs nothing here.
 pub fn is_judged<V: View>(view: &V, kept: &Kept) -> bool {
+    obstacle(view, kept).is_none()
+}
+
+/// What keeps this node from judging the right of `kept`. `None` when
+/// [`is_judged`].
+///
+/// Where the right rests on a statement that waits as well, the answer is what
+/// the last of them waits for.
+pub fn obstacle<V: View>(view: &V, kept: &Kept) -> Option<StoppedBy> {
     if view.is_permitted(&kept.id) {
-        return true;
+        return None;
     }
     let mut at = kept;
     loop {
-        match permit(view, at) {
-            Err(Verdict::Refused(refusal)) => return refusal.is_for_good(),
-            // A statement that is refused for good permits nothing.
-            Err(Verdict::Pending(Awaiting::Statement(on))) => match view.kept(&on) {
-                Some(statement) => at = statement,
-                None => return false,
-            },
-            _ => return false,
+        let verdict = match admit(view, at) {
+            Admission::Permitted => None,
+            Admission::Not(verdict) | Admission::Unnamed(verdict) => Some(verdict),
+        };
+        // A statement that is refused for good permits nothing.
+        if matches!(&verdict, Some(Verdict::Refused(refusal)) if refusal.is_for_good()) {
+            return None;
         }
+        if let Err(Verdict::Pending(awaiting)) = link(view, at) {
+            return Some(StoppedBy::Awaiting(awaiting));
+        }
+        return Some(match verdict {
+            Some(Verdict::Pending(Awaiting::Statement(on))) => {
+                if let Some(statement) = view.kept(&on) {
+                    at = statement;
+                    continue;
+                }
+                StoppedBy::Awaiting(Awaiting::Statement(on))
+            }
+            Some(Verdict::Pending(awaiting)) => StoppedBy::Awaiting(awaiting),
+            Some(Verdict::Unjudged(missing)) => StoppedBy::Unjudged(missing),
+            Some(Verdict::Refused(refusal)) => match (&refusal, &at.body) {
+                (Refusal::NoAcceptance, Body::Read(Content::Change(change))) => rests_on(change)
+                    .map_or(StoppedBy::Refused(refusal), |lending| {
+                        StoppedBy::Acceptance(*lending)
+                    }),
+                _ => StoppedBy::Refused(refusal),
+            },
+            Some(Verdict::Withheld) => StoppedBy::Awaiting(Awaiting::Content(at.id)),
+            // It has no place in its chain, and no arrival gives it one.
+            _ => StoppedBy::Awaiting(Awaiting::Statement(at.id)),
+        });
     }
 }
 

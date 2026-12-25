@@ -9,9 +9,10 @@
 //! Three voters of the borrower and a signer with no vote sign their receipts
 //! through real nodes. Each holds whatever part of the history it was handed,
 //! in any order, whole or as headers. Each restarts now and then, and goes back
-//! to an older disk.
+//! to an older disk. The voters decide versions of a strict record as well, by
+//! promises and votes, and say them again.
 //!
-//! Three things are checked.
+//! Four things are checked.
 //!
 //! - Each receipt says what [`next_receipt`] says of the disk of its signer.
 //!   That function is the rule written plainly and shares no code with the node.
@@ -19,6 +20,8 @@
 //!   no rule reads. Work that a removal withdrew is shown only when a voter
 //!   covered it that did not hold the removal, in any form. This check knows
 //!   nothing of how a signer or a reader finds that out.
+//! - What such a signer says stops its receipts (`Node::receipt_stops`), and
+//!   that no version of the record has two values.
 //! - What a reader answers, against [`mod@plain`] and as the set grows.
 //!
 //! `MYKO_JUDGED` sets how many histories run, `MYKO_HISTORY_FROM` the first,
@@ -29,19 +32,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, ChainHead, ChainId, Content, Delivery, Durable, Entry, EntryId, Grant,
-    Holder, Lending, LendingAccepted, Link, ListVersion, Opened, Opens, Place, Placed, PrincipalId,
-    Receipt, Removal, Removed, Roles, Root, Scope, Signer as _, Signs, Statement, Subject,
-    Unverified, WallTime,
+    Access, ActsBy, ActsFor, ChainHead, ChainId, Content, Delivery, Durable, Edit, Entry, EntryId,
+    Grant, Holder, Lending, LendingAccepted, Link, ListVersion, Opened, Opens, Place, Placed,
+    PrincipalId, Receipt, RecordId, RecordVersion, Removal, Removed, Roles, Root, Scope,
+    Signer as _, Signs, Statement, Subject, Unverified, WallTime,
 };
 use myko_journal::MemoryJournal;
-use myko_node::{Standing, Verdict, standing};
+use myko_node::{Awaiting, Refusal, Standing, StoppedBy, Verdict, WriteError, standing};
 use myko_proof_slice::{
-    EVERY_ROLE, Mesh, Outcome, Who,
+    EVERY_ROLE, Mesh, Outcome, Who, edited,
     finality::grow,
-    head_of, note,
-    plain::{Plain, next_receipt, plain},
-    relaxed,
+    garble, head_of, note,
+    plain::{Plain, Said, next_receipt, plain},
+    relaxed, renew,
 };
 
 const DEFAULT_HISTORIES: u64 = 300;
@@ -121,7 +124,16 @@ struct Story {
     lendings: Vec<EntryId>,
     /// Older disks of the real signers.
     disks: Vec<(usize, MemoryJournal)>,
+    /// The one value of each strict version that the voters decided.
+    versions: BTreeMap<RecordVersion, Edit>,
     wrong: Vec<String>,
+}
+
+fn read(entry: &Entry) -> Outcome<Content> {
+    match entry.open()? {
+        Opened::Content(content) => Ok(content),
+        Opened::UnknownKind(kind) => Err(format!("this build does not read {kind}").into()),
+    }
 }
 
 fn boxed(statement: Statement) -> Content {
@@ -171,16 +183,28 @@ impl Story {
             stated: Vec::new(),
             lendings: Vec::new(),
             disks: Vec::new(),
+            versions: BTreeMap::new(),
             wrong: Vec::new(),
         };
         for (by, founding) in [(0, first), (OTHER_LENDER, second), (5, third.clone())] {
-            story.keep(by, founding, "founding", BTreeSet::new())?;
+            let content = read(&founding)?;
+            story.keep(by, founding, content, "founding", BTreeSet::new())?;
         }
         story.lines.insert(5, vec![vec![third.clone()]]);
         for by in VOTERS.into_iter().chain([SIGNER]) {
             let who = story.who(by)?;
             story.mesh.deliver(who, &third)?;
         }
+        // A strict record of the borrower needs a level.
+        let [by, ..] = VOTERS;
+        let who = story.who(by)?;
+        let level = story.mesh.raise(who, story.root, &[(&note().package, 1)])?;
+        for voter in VOTERS.into_iter().chain([SIGNER]) {
+            let who = story.who(voter)?;
+            story.mesh.deliver(who, &level)?;
+        }
+        let content = read(&level)?;
+        story.keep(by, level, content, "level", BTreeSet::new())?;
         Ok(story)
     }
 
@@ -188,10 +212,15 @@ impl Story {
         Ok(*self.cast.get(at).ok_or("no such member of the cast")?)
     }
 
-    fn keep(&mut self, by: usize, entry: Entry, name: &str, held: BTreeSet<EntryId>) -> Outcome {
-        let Opened::Content(content) = entry.open()? else {
-            return Err("a kind this build reads".into());
-        };
+    /// Keeps `entry`, which was signed to say `content`.
+    fn keep(
+        &mut self,
+        by: usize,
+        entry: Entry,
+        content: Content,
+        name: &str,
+        held: BTreeSet<EntryId>,
+    ) -> Outcome {
         let id = entry.header().id();
         let before = match &entry.header().fields().place {
             Place::Next(link) => Some(link.previous()),
@@ -241,7 +270,17 @@ impl Story {
             },
             Some(last) => Place::Next(Link::after(&head_of(last)?).ok_or("the chain is full")?),
         };
-        let entry = self.mesh.forge_at(who, place, content)?;
+        let mut entry = self.mesh.forge_at(who, place, content)?;
+        // Now and then a later build writes it in a form of its own, or it is
+        // garbage.
+        let (edit, name): (Option<fn(&mut Vec<u8>)>, _) = match dice.below(100) {
+            0..=1 => (Some(renew), format!("{name}, in a later form")),
+            2..=3 => (Some(garble), format!("{name}, as garbage")),
+            _ => (None, name.to_owned()),
+        };
+        if let Some(edit) = edit {
+            entry = edited(&entry, &self.mesh.key(who)?, edit)?;
+        }
         branch.push(entry.clone());
         let id = entry.header().id();
         // What a forged receipt names is what its signer held.
@@ -249,7 +288,7 @@ impl Story {
             Content::Receipt(receipt) => receipt.removals().iter().copied().collect(),
             _ => BTreeSet::new(),
         };
-        self.keep(by, entry, name, held)?;
+        self.keep(by, entry, content.clone(), &name, held)?;
         Ok(id)
     }
 
@@ -516,6 +555,7 @@ impl Story {
         let key = self.mesh.key(who)?.public();
         let expected = next_receipt(&disk, key, self.root);
         let own = ChainId::of(&key, &self.root);
+        self.check_stops(who, &own, &expected)?;
         let entry = match self.mesh.receipt(who, self.root) {
             Ok(entry) => entry,
             // A node whose own chain forked signs nothing more.
@@ -523,7 +563,8 @@ impl Story {
             Err(error) => return Err(error),
         };
         let held: BTreeSet<EntryId> = disk.iter().map(|entry| entry.header().id()).collect();
-        self.keep(by, entry, "receipt", held)?;
+        let content = read(&entry)?;
+        self.keep(by, entry, content, "receipt", held)?;
         let made = self.made.last().ok_or("a receipt")?;
         let Content::Receipt(receipt) = &made.content else {
             return Err("a receipt".into());
@@ -545,6 +586,94 @@ impl Story {
         add(&mut tally.chains, u64::try_from(heads.len())?);
         add(&mut tally.named, u64::try_from(removals.len())?);
         Ok(())
+    }
+
+    /// What the node of a signer says stops its receipts, against the rule. It
+    /// names the chains that the rule leaves short, at the same entries. It may
+    /// also name what no chain links yet.
+    fn check_stops(&mut self, who: Who, own: &ChainId, expected: &Said) -> Outcome {
+        let node = self.mesh.node(who)?;
+        let stops = node.receipt_stops(&self.root)?;
+        for (chain, first) in &expected.left_out {
+            let stop = stops.iter().find(|stop| stop.chain == *chain);
+            let said = expected.heads.iter().find(|head| head.chain == *chain);
+            let reached = stop.and_then(|stop| stop.reached);
+            if !stop.is_some_and(|stop| stop.is_named && first.contains(&stop.entry))
+                || chain != own
+                    && reached.map_or(0, |(head, _)| head.number.get())
+                        > said.map_or(0, |head| head.number.get())
+            {
+                self.wrong.push(format!(
+                    "{chain} stops at {first:?} with {said:?}, and {stop:?}"
+                ));
+            }
+        }
+        for stop in &stops {
+            let waits = matches!(
+                stop.by,
+                StoppedBy::Awaiting(Awaiting::Predecessor { .. } | Awaiting::Rules(_))
+            );
+            if stop.is_named && !waits && !expected.left_out.contains_key(&stop.chain) {
+                self.wrong.push(format!("nothing stops {stop:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// A real voter has the next version of a record decided by those it
+    /// reaches, or says again the newest version that it knows.
+    fn decide(&mut self, dice: &mut Dice, tally: &mut Tally) -> Outcome {
+        let by = dice.pick(&VOTERS).ok_or("a voter")?;
+        let who = self.who(by)?;
+        let value = u64::try_from(self.made.len())?.to_be_bytes();
+        let draft = relaxed("strict", "f", &value)?;
+        let record = RecordId::new(self.root, &draft.ty, &draft.subject);
+        let newest = self.mesh.node(who)?.newest(&record)?;
+        let next = newest
+            .as_ref()
+            .map_or(Some(RecordVersion(1)), |newest| newest.version().next())
+            .ok_or("the last version")?;
+        let entry = match newest {
+            Some(newest) if dice.chance(35) => {
+                match self.mesh.node_mut(who)?.carry(self.root, &newest) {
+                    Ok(entry) => entry,
+                    // Its chain forked, or it holds a copy that counts.
+                    Err(WriteError::Journal(error)) => return Err(error.into()),
+                    Err(_) => return Ok(()),
+                }
+            }
+            _ => {
+                let mut up = Vec::new();
+                for voter in VOTERS {
+                    if voter == by || dice.chance(90) {
+                        up.push(self.who(voter)?);
+                    }
+                }
+                let decided = self.mesh.commit_strict(who, self.root, &draft, next, &up)?;
+                let Some(entry) = decided.entry else {
+                    return Ok(());
+                };
+                add(&mut tally.decided, 1);
+                entry
+            }
+        };
+        let content = read(&entry)?;
+        if let Content::Change(change) = &content
+            && let Some(decision) = change.authority.decision()
+        {
+            let version = decision.record;
+            let value = self
+                .versions
+                .entry(version)
+                .or_insert_with(|| change.edit.clone());
+            if *value != change.edit {
+                self.wrong
+                    .push(format!("two values were decided as version {}", version.0));
+            }
+        }
+        let disk = self.on_disk(who)?;
+        let held = disk.iter().map(|entry| entry.header().id()).collect();
+        self.keep(by, entry, content, "a strict version", held)
     }
 
     fn act(&mut self, dice: &mut Dice, tally: &mut Tally) -> Outcome {
@@ -572,7 +701,8 @@ impl Story {
                 14..=27 => self.write(dice)?,
                 28..=35 => self.remove(dice)?,
                 36..=38 => self.cover(dice)?,
-                39..=40 => self.mesh.set_now(dice.pick(&CLOCKS).ok_or("a clock")?),
+                39..=43 => self.decide(dice, tally)?,
+                44..=45 => self.mesh.set_now(dice.pick(&CLOCKS).ok_or("a clock")?),
                 _ => self.act(dice, tally)?,
             }
         }
@@ -700,18 +830,15 @@ impl Story {
             for (_, first) in left_out.iter().filter(|(_, first)| first.len() == 1) {
                 let id = first.first().ok_or("an entry")?;
                 let why = stands.get(id).map(|stands| match &stands.verdict {
-                    Verdict::Pending(myko_node::Awaiting::Statement(on))
-                        if !self.at.contains_key(on) =>
-                    {
+                    Verdict::Pending(Awaiting::Statement(on)) if !self.at.contains_key(on) => {
                         "its statement is lost"
                     }
-                    Verdict::Pending(myko_node::Awaiting::Content(_))
-                    | Verdict::Refused(myko_node::Refusal::NoAcceptance) => {
-                        "nobody accepted the lending"
-                    }
-                    Verdict::Pending(myko_node::Awaiting::Statement(_)) => {
+                    Verdict::Pending(Awaiting::Content(_))
+                    | Verdict::Refused(Refusal::NoAcceptance) => "nobody accepted the lending",
+                    Verdict::Pending(Awaiting::Statement(_)) => {
                         "its statement waits for one that is lost"
                     }
+                    Verdict::Pending(Awaiting::Reader(_)) => "it is in a later form",
                     Verdict::Withheld if !self.at.contains_key(id) => "its content is lost",
                     _ => "another reason",
                 });
@@ -761,6 +888,8 @@ struct Tally {
     /// for an entry that the signer could not judge.
     cut_short: u64,
     named: u64,
+    /// The strict versions that real voters decided.
+    decided: u64,
     /// The pairs of a removal that names no entry and a write that rests on
     /// what it removes: shown as finished, and not shown.
     finished: u64,
@@ -781,6 +910,7 @@ impl Tally {
             (&mut self.chains, other.chains),
             (&mut self.cut_short, other.cut_short),
             (&mut self.named, other.named),
+            (&mut self.decided, other.decided),
             (&mut self.finished, other.finished),
             (&mut self.withdrawn, other.withdrawn),
             (&mut self.vouched_by_silence, other.vouched_by_silence),
@@ -805,7 +935,7 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
     story.grow(&mut dice, tally)?;
     // Sometimes an entry that others name reaches nobody any more.
     let lost = dice.chance(20).then(|| dice.below(story.made.len()));
-    if let Some(lost) = lost.filter(|lost| *lost > 2) {
+    if let Some(lost) = lost.filter(|lost| *lost > 3) {
         story.made.remove(lost);
         story.at = (0_usize..)
             .zip(&story.made)
@@ -860,7 +990,14 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
             ));
         }
         if less.is_some_and(|less| less.is_settled())
-            && expected.is_none_or(|stands| stands.verdict != Verdict::Accepted)
+            && expected.is_none_or(|stands| {
+                !matches!(
+                    stands.verdict,
+                    // A copy of a strict version, beside an earlier copy that
+                    // this node holds as a header.
+                    Verdict::Accepted | Verdict::Refused(Refusal::StaleRecordVersion)
+                )
+            })
         {
             wrong.push(format!(
                 "{} is settled beside headers, and {expected:?}",
@@ -938,6 +1075,7 @@ fn a_signer_that_lacks_things_vouches_for_nothing_by_silence() -> Outcome {
         for seen in [
             total.cut_short,
             total.named,
+            total.decided,
             total.finished,
             total.withdrawn,
         ] {

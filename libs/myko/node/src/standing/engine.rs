@@ -37,9 +37,10 @@ use myko_journal::Shelf;
 
 use super::{
     Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Rests, Standing, Verdict,
-    View, admit, answer, is_judged, judge, judge_force, link, owner, rests_on, speaks_for, uncut,
-    under,
+    View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner, rests_on,
+    speaks_for, uncut, under,
 };
+use crate::verdict::{ChainStop, Fork, StoppedBy};
 
 /// A question linking and permission ask whose answer can change. An entry
 /// that is not permitted is tried again when the answer to one it asked
@@ -82,6 +83,8 @@ struct Facts {
     forks: BTreeMap<ChainId, Sequence>,
     /// The linked entries whose signer is named.
     in_chain: BTreeSet<EntryId>,
+    /// The kept entries of each chain that are not linked.
+    loose: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
     /// The entry of each chain with the highest number that is in it.
     tops: BTreeMap<ChainId, ChainHead>,
     /// The chains under each root whose key is named there.
@@ -150,6 +153,12 @@ impl Facts {
             return Reshaped::Nothing;
         };
         self.linked.insert(id);
+        if let Some(loose) = self.loose.get_mut(&kept.chain) {
+            loose.remove(&(kept.number, id));
+            if loose.is_empty() {
+                self.loose.remove(&kept.chain);
+            }
+        }
         let at = self
             .lines
             .entry(kept.chain)
@@ -564,6 +573,10 @@ pub struct Engine {
     waits: BTreeMap<Asked, BTreeSet<EntryId>>,
     waiting: BTreeMap<EntryId, Vec<Asked>>,
     dependents: Dependents,
+    /// Since when this node holds each entry whose right it cannot judge, and
+    /// since when it knows the fork of each forked chain, as of its start.
+    since: BTreeMap<EntryId, WallTime>,
+    forked: BTreeMap<ChainId, WallTime>,
     judgments: u64,
 }
 
@@ -598,6 +611,8 @@ impl Engine {
             waits: BTreeMap::new(),
             waiting: BTreeMap::new(),
             dependents: Dependents::default(),
+            since: BTreeMap::new(),
+            forked: BTreeMap::new(),
             judgments: 0,
         }
     }
@@ -739,6 +754,90 @@ impl Engine {
             }
             None => self.tip(chain),
         }
+    }
+
+    /// The chains under `root` that a receipt in the chain `own` does not cover
+    /// to their end, by the rule of [`Self::head_to_name`]. A chain of a key
+    /// that nothing names is there when an arrival could name it.
+    pub(crate) fn stops(&self, root: &Root, own: &ChainId) -> Vec<ChainStop> {
+        self.openings
+            .iter()
+            .filter(|(_, (_, under))| under == root)
+            .filter_map(|(chain, (key, _))| {
+                let (number, entry, by, since) = self.stop(chain, key)?;
+                Some(ChainStop {
+                    chain: *chain,
+                    key: *key,
+                    is_named: self.facts.is_named(root, key),
+                    entry,
+                    number,
+                    by,
+                    since,
+                    reached: self.reached(own, chain),
+                })
+            })
+            .collect()
+    }
+
+    fn stop(
+        &self,
+        chain: &ChainId,
+        key: &PublicKey,
+    ) -> Option<(Sequence, EntryId, StoppedBy, WallTime)> {
+        let line = self.facts.lines.get(chain);
+        let fork = self.facts.forks.get(chain).and_then(|number| {
+            let entry = *line?.get(number)?.first()?;
+            let fork = Fork {
+                key: *key,
+                chain: *chain,
+                number: *number,
+            };
+            let since = self.forked.get(chain).copied().unwrap_or(self.now);
+            Some((*number, entry, StoppedBy::Fork(fork), since))
+        });
+        let below = |number: &Sequence| fork.as_ref().is_none_or(|(fork, ..)| number < fork);
+        let unjudged = self
+            .facts
+            .unjudged
+            .get(chain)
+            .into_iter()
+            .flatten()
+            .copied();
+        // The entries of a key that nothing names are linked and in no chain.
+        let unnamed = line
+            .into_iter()
+            .flatten()
+            .flat_map(|(number, at)| at.iter().map(|id| (*number, *id)))
+            .filter(|(_, id)| !self.facts.in_chain.contains(id));
+        // NOTE(ts): one that claims a number the chain has already is no reason
+        // to stop. It may be a second branch, or garbage.
+        let last = line.and_then(BTreeMap::last_key_value);
+        let loose = self.facts.loose.get(chain).into_iter().flatten().copied();
+        let loose = loose.filter(|(number, _)| last.is_none_or(|(last, _)| last < number));
+        let first = |entries: &mut dyn Iterator<Item = (Sequence, EntryId)>| {
+            entries
+                .take_while(|(number, _)| below(number))
+                .find_map(|(number, id)| {
+                    let by = obstacle(&self.facts, self.facts.kept.get(&id)?)?;
+                    Some((number, id, by))
+                })
+        };
+        first(&mut unjudged.into_iter())
+            .or_else(|| first(&mut unnamed.into_iter()))
+            .or_else(|| first(&mut loose.into_iter()))
+            .map(|(number, id, by)| {
+                let since = self.since.get(&id).copied().unwrap_or(self.now);
+                (number, id, by, since)
+            })
+            .or(fork)
+    }
+
+    /// The furthest head of `chain` that the receipts in the chain `own` name,
+    /// and the date of the first that did.
+    fn reached(&self, own: &ChainId, chain: &ChainId) -> Option<(ChainHead, WallTime)> {
+        let (number, head) = self.facts.words_of(own, chain).last()?;
+        let signed = self.facts.lines.get(own)?.get(number)?.first()?;
+        Some((*head, self.facts.kept.get(signed)?.receipt()?.time))
     }
 
     /// What the next receipt in the chain `own` under `root` names as the
@@ -937,11 +1036,18 @@ impl Engine {
         if !self.facts.linked.contains(&id) {
             let (linked, asked) = self.facts.trace(|facts| link(facts, kept));
             if let Err(verdict) = linked {
+                let loose = self.facts.loose.entry(kept.chain).or_default();
+                loose.insert((kept.number, id));
+                self.since.entry(id).or_insert(self.now);
                 self.wait(id, asked);
                 self.set(id, Judged::of(false, verdict), before);
                 return changed;
             }
+            let chain = kept.chain;
             let reshaped = self.facts.link(id);
+            if matches!(reshaped, Reshaped::Forked { .. }) {
+                self.forked.insert(chain, self.now);
+            }
             fresh.linked.push((id, reshaped));
             changed.push(Asked::Entry(id));
         }
@@ -949,25 +1055,35 @@ impl Engine {
             return changed;
         };
         let (admission, asked) = self.facts.trace(|facts| admit(facts, kept));
+        let is_judged = match &admission {
+            Admission::Permitted => true,
+            Admission::Not(verdict) | Admission::Unnamed(verdict) => {
+                matches!(verdict, Verdict::Refused(why) if why.is_for_good())
+            }
+        };
+        if is_judged {
+            self.since.remove(&id);
+        } else {
+            self.since.entry(id).or_insert(self.now);
+        }
         match admission {
             Admission::Permitted => {
                 self.wait(id, Vec::new());
                 self.facts.place(id);
-                self.facts.note_judged(&id, true);
+                self.facts.note_judged(&id, is_judged);
                 changed.extend(self.facts.permit(id));
                 fresh.permitted.push(id);
             }
             Admission::Not(Verdict::Withheld) => {
                 self.wait(id, Vec::new());
                 self.facts.place(id);
-                self.facts.note_judged(&id, false);
+                self.facts.note_judged(&id, is_judged);
                 fresh.withheld.push(id);
             }
             Admission::Not(verdict) => {
                 self.wait(id, asked);
                 self.facts.place(id);
-                let refused = matches!(&verdict, Verdict::Refused(why) if why.is_for_good());
-                self.facts.note_judged(&id, refused);
+                self.facts.note_judged(&id, is_judged);
                 self.set(id, Judged::of(true, verdict), before);
             }
             Admission::Unnamed(verdict) => {

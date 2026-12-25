@@ -9,7 +9,7 @@ use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
     hash::Digest,
-    header::{ChainHead, ContentHash, Sequence},
+    header::{ChainHead, ContentHash, RootKind, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId, Root},
     key::PublicKey,
     reads::{SignedReads, read_ready, write_ready},
@@ -54,8 +54,10 @@ pub struct Sealed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opened {
     Content(Content),
-    /// A kind this build does not read. The entry is still stored and passed
-    /// on as written.
+    /// A kind this build does not read, or a form of one that it does: bytes
+    /// in order as far as a tag or an algorithm it does not know. The text says
+    /// which, such as `myko/removal/1 with removal tag 9`. The entry is still
+    /// stored and passed on as written, and a later build may read it.
     UnknownKind(String),
 }
 
@@ -77,25 +79,32 @@ impl Sealed {
 
     /// # Errors
     ///
-    /// Refuses content of a known kind that is not in that kind's one form.
+    /// Refuses content of a known kind that no build reads. See
+    /// [`Malformed::unknown_form`].
     pub fn open(&self) -> Result<Opened, Malformed> {
         let (kind, mut reader) = Reader::any(&self.bytes)?;
-        let content = match kind {
-            FOUND_PRINCIPAL => Content::FoundPrincipal(FoundPrincipal::read(&mut reader)?),
-            FOUND_THING => Content::FoundThing(FoundThing {
-                owner: PrincipalId::parse(reader.text("the owner")?)?,
-                ty: TypeName::read(&mut reader)?,
-            }),
-            CHANGE => Content::Change(Box::new(Change::read(&mut reader)?)),
-            RECEIPT => Content::Receipt(Receipt::read(&mut reader)?),
-            CHANGE_NODES => Content::ChangeNodes(ListChange::read(&mut reader)?),
-            other => match Statement::read(other, &mut reader)? {
-                Some(statement) => Content::Statement(Box::new(statement)),
-                None => return Ok(Opened::UnknownKind(other.to_owned())),
+        match Content::read(kind, &mut reader) {
+            Ok(Some(content)) => {
+                reader.finish()?;
+                Ok(Opened::Content(content))
+            }
+            Ok(None) => Ok(Opened::UnknownKind(kind.to_owned())),
+            Err(malformed) => match malformed.unknown_form() {
+                Some(form) => Ok(Opened::UnknownKind(format!("{kind} with {form}"))),
+                None => Err(malformed),
             },
-        };
-        reader.finish()?;
-        Ok(Opened::Content(content))
+        }
+    }
+
+    /// What a kind founds. `None` when this build does not read the kind.
+    pub(crate) fn founds(&self) -> Option<Option<RootKind>> {
+        let (kind, _) = Reader::any(&self.bytes).ok()?;
+        match kind {
+            FOUND_PRINCIPAL => Some(Some(RootKind::Principal)),
+            FOUND_THING => Some(Some(RootKind::Thing)),
+            CHANGE | RECEIPT | CHANGE_NODES => Some(None),
+            other => Statement::is_kind(other).then_some(None),
+        }
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) {
@@ -126,6 +135,24 @@ pub enum Content {
 }
 
 impl Content {
+    /// Reads the fields of `kind`. `None` when this build does not read it.
+    fn read(kind: &str, reader: &mut Reader<'_>) -> Result<Option<Self>, Malformed> {
+        Ok(Some(match kind {
+            FOUND_PRINCIPAL => Self::FoundPrincipal(FoundPrincipal::read(reader)?),
+            FOUND_THING => Self::FoundThing(FoundThing {
+                owner: PrincipalId::parse(reader.text("the owner")?)?,
+                ty: TypeName::read(reader)?,
+            }),
+            CHANGE => Self::Change(Box::new(Change::read(reader)?)),
+            RECEIPT => Self::Receipt(Receipt::read(reader)?),
+            CHANGE_NODES => Self::ChangeNodes(ListChange::read(reader)?),
+            other => {
+                return Ok(Statement::read(other, reader)?
+                    .map(|statement| Self::Statement(Box::new(statement))));
+            }
+        }))
+    }
+
     fn encode(&self) -> Vec<u8> {
         match self {
             Self::FoundPrincipal(founding) => {

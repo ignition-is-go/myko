@@ -25,7 +25,7 @@ use crate::{
     },
     state::{Shown, State},
     strict::ProposalRefused,
-    verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
+    verdict::{Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
 pub use deciding::{Outcome, Step, Waiting};
@@ -1105,6 +1105,25 @@ impl<J: Journal, S: Signer> Node<J, S> {
         .ok_or(WriteError::Unbuildable("a receipt names each chain once"))?
         .naming(self.engine.removals_to_name(&root, &own));
         self.append(&Target::Under(root), &Content::Receipt(receipt))
+    }
+
+    /// The chains under `root` that a receipt of this node does not cover to
+    /// their end: at which entry each stops, since when, and what is missing.
+    /// Work past such an entry is never finished by this node's word. An
+    /// operator reads it. Nothing is logged for it.
+    ///
+    /// It says the same on a node that signs no receipts, of the receipts that
+    /// one would sign that holds what this node does. It looks at every chain
+    /// the node holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed. A stopped node holds
+    /// nothing, and an empty answer would read as nothing in the way.
+    pub fn receipt_stops(&self, root: &Root) -> Result<Vec<ChainStop>, JournalError> {
+        self.running()?;
+        let own = ChainId::of(&self.key(), root);
+        Ok(self.engine.stops(root, &own))
     }
 
     /// Takes an entry, or a withheld header, from another node.

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use myko_entry::{
     ActsBy, ChainId, Content, Delivery, Durable, EntryId, Opened, Place, Statement, WallTime,
 };
-use myko_node::{Lapse, Standing, Verdict, standing};
+use myko_node::{Lapse, Refusal, Standing, Verdict, standing};
 
 type Set<'a> = BTreeMap<EntryId, &'a Durable>;
 
@@ -118,6 +118,11 @@ fn reason(
     {
         return Some("a removal");
     }
+    // Another copy of the version shows the same value, and only until the
+    // later version does.
+    if now.verdict == Verdict::Refused(Refusal::StaleRecordVersion) {
+        return Some("a later version, beside an earlier copy of this one");
+    }
     if !forks {
         return None;
     }
@@ -170,9 +175,10 @@ fn signed_a_receipt(set: &Set<'_>, chain: &ChainId) -> bool {
 
 /// Why a settled entry that is still shown may be less sure after an arrival.
 fn doubt(arrival: &Durable) -> Option<&'static str> {
+    let is_garbage = matches!(arrival.delivery(), Delivery::Full(entry) if entry.open().is_err());
     match (arrival.delivery(), content(arrival)) {
         (Delivery::Withheld(_), _) => Some("still shown, beside a header"),
-        (_, None) => Some("still shown, beside content this build does not read"),
+        (_, None) if !is_garbage => Some("still shown, beside content this build does not read"),
         (_, Some(Content::Statement(statement))) if matches!(*statement, Statement::Removal(_)) => {
             Some("still shown, beside a removal that lacks an entry")
         }
@@ -237,7 +243,9 @@ fn past_a_gap(set: &Set<'_>, stands: &BTreeMap<EntryId, Standing>) -> Vec<EntryI
 ///
 /// A settled entry is taken back only when a removal arrives, or a second
 /// entry with one number in a chain that it rests on: its own, that of a
-/// statement it needs, or that of a signer whose receipt it needs.
+/// statement it needs, or that of a signer whose receipt it needs. A copy of a
+/// strict version is taken back as well, once a later version and an earlier
+/// copy are known.
 #[must_use]
 pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
     let mut set = Set::new();

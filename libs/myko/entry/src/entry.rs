@@ -3,7 +3,7 @@
 use crate::{
     bytes::{Malformed, Reader, Writer},
     content::{Content, Opened, Salt, Sealed},
-    header::{Header, Lifetime, Opens, Place, RootKind, RuleSet, Sequence, SignedHeader, Starts},
+    header::{Header, Lifetime, Opens, Place, RuleSet, Sequence, SignedHeader, Starts},
     key::{PublicKey, Signature, Signer},
 };
 
@@ -42,18 +42,13 @@ impl Entry {
             } => Some(*kind),
             _ => None,
         };
-        let content_founds = match &opened {
-            Opened::Content(Content::FoundPrincipal(_)) => Some(RootKind::Principal),
-            Opened::Content(Content::FoundThing(_)) => Some(RootKind::Thing),
-            Opened::Content(
-                Content::Change(_)
-                | Content::Receipt(_)
-                | Content::ChangeNodes(_)
-                | Content::Statement(_),
-            )
-            | Opened::UnknownKind(_) => None,
-        };
-        if founds == content_founds {
+        // NOTE(ts): a kind this build does not read may be a later founding,
+        // so nothing is said of where it belongs.
+        if self
+            .content
+            .founds()
+            .is_none_or(|content_founds| content_founds == founds)
+        {
             Ok(opened)
         } else {
             Err(Malformed::Invalid(

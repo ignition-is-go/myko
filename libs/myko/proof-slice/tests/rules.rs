@@ -7,82 +7,18 @@
 use myko_entry::{
     ActsBy, Authority, ChainHead, Change, Content, Decision, Delivery, Entry, Keypair, Lifetime,
     Link, ListVersion, Opened, Place, Receipt, RecordVersion, Roles, Root, Round, Sequence,
-    SignedHeader, Signer as _, Signs, Unverified,
+    SignedHeader, Signs, Unverified,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
-use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
+use myko_proof_slice::{
+    EVERY_ROLE, Outcome, Who, World, garble, head_of, note, relaxed, renew, tamper,
+};
 
 const RECEIPTS_ONLY: Roles = Roles {
     signs: Signs::Receipts,
     hosts_proof_page: false,
 };
-
-fn be(bytes: &[u8], at: usize) -> Outcome<(usize, usize)> {
-    let len: [u8; 8] = bytes
-        .get(at..at.saturating_add(8))
-        .ok_or("short")?
-        .try_into()?;
-    let start = at.saturating_add(8);
-    Ok((
-        start,
-        start.saturating_add(usize::try_from(u64::from_be_bytes(len))?),
-    ))
-}
-
-fn field(out: &mut Vec<u8>, bytes: &[u8]) -> Outcome {
-    out.extend_from_slice(&u64::try_from(bytes.len())?.to_be_bytes());
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
-/// The delivery of `entry` after an attacker who holds the writer's key
-/// edits its header and its content, hashes the content again and signs the
-/// header again.
-fn tamper(
-    entry: &Entry,
-    key: &Keypair,
-    header: impl FnOnce(&mut Vec<u8>),
-    content: impl FnOnce(&mut Vec<u8>),
-) -> Outcome<Vec<u8>> {
-    let bytes = Delivery::Full(entry.clone()).encode();
-    let (_, kind_end) = be(&bytes, 0)?;
-    let header_at = kind_end.saturating_add(1);
-    let (header_start, header_end) = be(&bytes, header_at)?;
-    let (_, signature_end) = be(&bytes, header_end)?;
-    let (salt_start, salt_end) = be(&bytes, signature_end)?;
-    let (content_start, content_end) = be(&bytes, salt_end)?;
-    let salt = bytes.get(salt_start..salt_end).ok_or("short")?;
-    let mut new_content = bytes
-        .get(content_start..content_end)
-        .ok_or("short")?
-        .to_vec();
-    let hash = |content: &[u8]| {
-        let mut hasher = blake3::Hasher::new();
-        hasher
-            .update(b"myko/content/1\n")
-            .update(salt)
-            .update(content);
-        format!("blake3:{}", hasher.finalize().to_hex())
-    };
-    let old_hash = hash(&new_content);
-    content(&mut new_content);
-    let new_hash = hash(&new_content);
-    let mut new_header = bytes.get(header_start..header_end).ok_or("short")?.to_vec();
-    header(&mut new_header);
-    let at = new_header
-        .windows(old_hash.len())
-        .position(|window| window == old_hash.as_bytes())
-        .ok_or("the header does not hold the content hash")?;
-    new_header.splice(at..at.saturating_add(old_hash.len()), new_hash.bytes());
-
-    let mut out = bytes.get(..header_at).ok_or("short")?.to_vec();
-    field(&mut out, &new_header)?;
-    field(&mut out, key.sign(&new_header).to_string().as_bytes())?;
-    field(&mut out, salt)?;
-    field(&mut out, &new_content)?;
-    Ok(out)
-}
 
 #[test]
 fn a_transient_entry_is_answered_and_never_journaled() -> Outcome {
@@ -617,6 +553,8 @@ fn a_receipt_ends_before_what_its_signer_cannot_judge() -> Outcome {
     };
     let unread = tamper(&good, &key, |_| {}, rename)?;
     let malformed = tamper(&good, &key, |_| {}, |content| content.push(0))?;
+    let later_form = tamper(&good, &key, |_| {}, renew)?;
+    let garbled = tamper(&good, &key, |_| {}, garble)?;
     let whole = |entry: Entry| Delivery::Full(entry).encode();
     let mut on_a_later_list = own(&w, b"later")?;
     let later = ListVersion::FIRST.next().ok_or("a second list")?;
@@ -635,6 +573,8 @@ fn a_receipt_ends_before_what_its_signer_cannot_judge() -> Outcome {
         ("a good write", whole(good), true),
         ("a kind this build does not read", unread, false),
         ("malformed content", malformed, true),
+        ("a form this build does not read", later_form, false),
+        ("an id of no form", garbled, true),
         ("a later list", on_a_later_list, false),
         ("a write outside its grant", outside, true),
         ("a write for another principal", for_another, true),

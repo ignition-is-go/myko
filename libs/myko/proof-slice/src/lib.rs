@@ -10,12 +10,14 @@
 #![allow(clippy::missing_errors_doc, clippy::must_use_candidate)]
 
 pub mod finality;
+mod forged;
 mod mesh;
 pub mod plain;
 pub mod plain_rounds;
 pub mod reference;
 mod unbuilt;
 
+pub use forged::{edited, garble, renew, tamper};
 pub use mesh::{
     Disk, EVERY_ROLE, Mesh, Outcome, TestNode, UNSEEN, Who, World, draft, head_of, named, note,
     relaxed, removal,
