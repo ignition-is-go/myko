@@ -18,7 +18,7 @@ use myko_entry::{
 };
 use myko_node::{Awaiting, Draft, Lapse, Refusal as Refused, Shown, Verdict, WriteError};
 use myko_node_store::reversal::{
-    Asked, Did, Doer, Done, Histories, Parts, Refusal, UndoRefused, Undone, done_by, undo,
+    Asked, Did, Doer, Done, Histories, Older, Parts, Refusal, UndoRefused, Undone, done_by, undo,
 };
 use myko_proof_slice::{
     EVERY_ROLE, Outcome, Who, World, note,
@@ -381,6 +381,7 @@ impl Town {
             transaction: transaction.into(),
             command: "Undo".into(),
             parts,
+            older: Older::Refuse,
         };
         let node = self.w.mesh.node_mut(tab.node)?;
         Ok(undo(node, project, tab.session, &asked))
@@ -1259,6 +1260,97 @@ fn an_undo_reaches_no_row_of_the_same_name_in_another_package() -> Outcome {
     }
     town.undo(wide, &wide.did("edit"), "u")??;
     assert_eq!(town.shown(wide.node, "n", "title")?, None);
+    Ok(())
+}
+
+/// What a session's key writes in the note `n` at another major, with `undoes`.
+fn at_major(town: &mut Town, tab: Tab, major: u32, undoes: Option<Undoes>) -> Outcome<Entry> {
+    let ty = TypeName { major, ..note() };
+    let draft = set(ty, "n", &[("title", "x")])?;
+    let change = town.change(tab, draft, Some(origin("claim", undoes)))?;
+    let entry = town.forge(tab, &Content::Change(Box::new(change)))?;
+    assert_eq!(town.w.mesh.deliver(tab.node, &entry)?, Verdict::Accepted);
+    Ok(entry)
+}
+
+/// A change of a major above the level shows nothing, and one of an older major
+/// replaces nothing at the level. So neither takes back what it names, and
+/// neither is in the way.
+#[test]
+fn an_undo_at_a_major_that_replaces_nothing_takes_nothing_back() -> Outcome {
+    for major in [0, 2, u32::MAX] {
+        let mut town = Town::new()?;
+        let tab = town.sign_in("tab", 0, 0)?;
+        let edit = town.title(tab, "edit", "one")?;
+        let undoes = Undoes::entries(ids(&edit));
+        let claim = at_major(&mut town, tab, major, undoes)?;
+        town.finish(tab, "claim", &ids(&[claim]))?;
+        let list = town.list(tab.node, town.guest)?;
+        let of = |name: &str| list.iter().find(|done| done.did == tab.did(name));
+        assert_eq!(of("edit").ok_or("the edit")?.refused, None, "{major}");
+        if major > 1 {
+            let claim = of("claim").ok_or("the claim")?;
+            assert_eq!(claim.refused, Some(Refusal::AboveLevel));
+            assert_eq!(town.shown(tab.node, "n", "title")?.as_deref(), Some("one"));
+        } else {
+            town.undo(tab, &tab.did("claim"), "u1")??;
+        }
+        town.undo(tab, &tab.did("edit"), "u2")??;
+        assert_eq!(town.shown(tab.node, "n", "title")?, None);
+    }
+    Ok(())
+}
+
+/// The value to put back is of an older major. The person is told, and may
+/// leave the field empty.
+#[test]
+fn an_older_value_below_a_change_keeps_nobody_from_undoing_it() -> Outcome {
+    let mut town = Town::new()?;
+    let project = town.w.project;
+    let tab = town.sign_in("tab", 0, 0)?;
+    at_major(&mut town, tab, 0, None)?;
+    town.title(tab, "edit", "one")?;
+    let refused = town.undo(tab, &tab.did("edit"), "u")?;
+    assert!(matches!(refused, Err(UndoRefused::OlderMajor(_))));
+    let asked = Asked {
+        undoes: tab.did("edit"),
+        transaction: "u".into(),
+        command: "Undo".into(),
+        parts: Parts::All,
+        older: Older::Empty,
+    };
+    let node = town.w.mesh.node_mut(tab.node)?;
+    undo(node, project, tab.session, &asked)?;
+    assert_eq!(town.shown(tab.node, "n", "title")?, None);
+    Ok(())
+}
+
+/// An undo that wrote more than it took back changed the row. The refusal
+/// names it, and the person undoes it first.
+#[test]
+fn an_undo_that_wrote_more_than_it_took_back_is_named_when_it_is_in_the_way() -> Outcome {
+    let mut town = Town::new()?;
+    let tab = town.sign_in("tab", 0, 0)?;
+    let first = town.edit(tab, "first", vec![set(note(), "n", &[("on", "1")])?])?;
+    town.title(tab, "edit", "one")?;
+    let project = town.w.project;
+    let node = town.w.mesh.node_mut(tab.node)?;
+    let undoes = Undoes::entries(ids(&first));
+    let draft = set(note(), "n", &[("title", "x")])?;
+    let made = node.write_seen_in_session(
+        project,
+        tab.session,
+        vec![(draft, origin("claim", undoes))],
+    )?;
+    town.finish(tab, "claim", &ids(&made))?;
+    let refused = town.undo(tab, &tab.did("edit"), "u")?;
+    let Err(UndoRefused::InTheWay(blocked)) = refused else {
+        return Err(format!("{refused:?}").into());
+    };
+    assert_eq!(blocked.by, ids(&made).first().copied());
+    town.undo(tab, &tab.did("claim"), "u1")??;
+    town.undo(tab, &tab.did("edit"), "u2")??;
+    assert_eq!(town.shown(tab.node, "n", "title")?, None);
     Ok(())
 }
 

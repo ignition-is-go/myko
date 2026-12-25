@@ -45,7 +45,7 @@ use myko_auth::{
 use myko_entry::{
     Authority, Edit, FieldEdit, FieldEdits, Finish, FoundPrincipal, Keypair, Member, Millis,
     NodeList, Operation, Origin, Payload, Roles, Seen, Sequence, Signer as _, Signs, Subject,
-    TypeName,
+    TypeName, Undoes,
 };
 use myko_journal::Journal as _;
 use myko_journal_redb::{Options, RedbJournal};
@@ -337,6 +337,79 @@ fn readers() -> Readers {
 
 fn open_reading(folder: &Path, readers: Readers) -> (Arc<NodeStore>, MykoServer) {
     serve(NodeStore::open_reading(folder, StoreOptions::default(), readers).unwrap())
+}
+
+/// Another package has types of the same names, and wrote rows with the same
+/// ids. They are other rows, and its receipt is no receipt.
+#[test]
+fn a_row_of_another_package_with_the_same_name_is_another_row() {
+    const OTHER: &str = "another-package";
+    let folder = common::founded_at("undo-packages", here());
+    let build = Build::opaque().reading(PACKAGE, here()).reading(OTHER, 1);
+    let (mut node, root) = common::node_of(&folder, build);
+    common::raise(&mut node, root, OTHER, 1);
+    let mut write = |tx: &str, user: &str, ty: TypeName, id: &str, undoes: Option<&str>| {
+        let fields = [
+            ("id", format!("\"{id}\"")),
+            ("title", format!("\"{tx}\"")),
+            ("rank", "1".into()),
+        ];
+        let edits = fields.into_iter().map(|(field, value)| FieldEdit {
+            field: field.into(),
+            value: Some(Payload::new(value.into_bytes())),
+            seen: Seen::default(),
+        });
+        let draft = Draft {
+            ty,
+            subject: Subject::Entity(id.into()),
+            edit: Edit::Fields(FieldEdits::new(edits.collect()).unwrap()),
+            authority: Authority::Relaxed,
+        };
+        let origin = Origin {
+            transaction: tx.into(),
+            operation: Some(Operation {
+                command: "Edit".into(),
+                user: Some(user.into()),
+                undoes: undoes.map(|tx| Undoes::Transaction(tx.into())),
+                client: None,
+                lineage: Vec::new(),
+            }),
+        };
+        node.write_seen_from(root, draft, Some(origin)).unwrap();
+        let finish = Finish {
+            transaction: tx.into(),
+            user: user.into(),
+        };
+        node.finish_transactions(root, vec![finish]).unwrap();
+    };
+    let ours = TypeName::new(PACKAGE, "UndoNote", here());
+    let theirs = |name: &str| TypeName::new(OTHER, name, 1);
+    write("made", "ann", ours, "a", None);
+    write("beside", "ben", theirs("UndoNote"), "a", None);
+    write("claim", "ann", theirs("TransactionUndo"), "made", Some("made"));
+    drop(node);
+
+    let (store, server) = serve(NodeStore::open(&folder).unwrap());
+    let history = store.history().unwrap();
+    let made = history.transaction_history("made").unwrap();
+    assert!(!made.already_undone);
+    assert!(made.changes.iter().all(|change| !change.has_conflict));
+    let key = HistoryEntityKey::new("UndoNote", "a");
+    let window = QueryWindow {
+        offset: 0,
+        limit: 10,
+    };
+    let page = history.entity_history_page(&key, &window).unwrap();
+    assert_eq!(page.total_count, 1);
+    assert_eq!(read(&server, "a"), Some(note("a", "made", 1)));
+    assert_eq!(pages(&*history, "ann"), ["made"]);
+    assert_eq!(pages(&*history, "ben"), Vec::<String>::new());
+    undo(&server, "ann", "made", "u").unwrap();
+    assert_eq!(read(&server, "a"), None);
+    drop(history);
+    drop(server);
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

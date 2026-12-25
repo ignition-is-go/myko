@@ -170,7 +170,7 @@ So `provisional` says whether to wait for more, and `Standing::is_settled` says 
 - **A fork.** An entry below the fork of its chain is judged as if there were no fork, whenever its grant arrives. An entry at or past it stands only when receipts from a majority of the owner's voters cover it. Otherwise it is held. Key replacement (unit 4) decides the branches.
 - **Two reasons at once.** An entry may lapse for two reasons that different people could undo. It names a header that could give it back only while somebody of each kind hides one.
 - **A voter speaks for one branch.** That is the branch of the first head it names past the fork, as far as its later heads follow it. So at most one branch stands, though a voter names both, and a later receipt that names less or another branch takes nothing back.
-- **Evidence past a fork.** A statement at or past an uncovered fork of its own chain is in force for nothing. A write under such a statement is held with `Lapse::SetAside`. A receipt past the fork of its signer's chain counts toward no branch. What it says of finished work still counts, as told below.
+- **Evidence past a fork.** A statement at or past an uncovered fork of its own chain is in force for nothing. What a person said themselves is not asked where it lies. That is the start of a session, which carries their sign-in, and a statement made through one, which stands while the acceptance of its proof does. The key that signed those lies with a server, and the server could fork its chain at any time it likes. A write under such a statement is held with `Lapse::SetAside`. A receipt past the fork of its signer's chain counts toward no branch. What it says of finished work still counts, as told below.
 - **What a fork does to a date.** A receipt of a voter past the fork of the voter's chain dates nothing unless a majority of the voters covers it. So a voter can expire by a fork what it dated, as it can withdraw the statement. A receipt of a signer with no vote dates as soon as one voter speaks for its branch. So such a signer expires nothing by a fork once a voter has named its receipt. When the voter named a later entry of that chain, the write shows as expired until that entry arrives. Before that it still can, since nobody else says which branch came first.
 - **A removal is final.** A permitted removal that a node holds cuts, wherever it lies in its signer's chain. Whether its signer may remove is read from the owner's node list and from the statement it names, and never from the fork. So a fork can take away more than was meant, and it gives nothing back. The thief of a voter's key can withdraw every statement of that principal for good, with all the work that rests on it, and each new statement as well until the key is retired (unit 4). What designated nodes wrote for the owner rests on no statement and stays.
 - **A removal names an entry by id.** For each chain a removal names, the entries that stand are the named entry and those it links back to. While the node does not hold the named entry, entries at or below its number stand for now, and the answer is provisional. When the named entry arrives, its branch decides. A name whose id belongs to another number or another chain covers nothing in that chain. It cuts everything after that entry, whatever receipts say. Every removal of a statement cuts, so two removals leave what both leave.
@@ -181,9 +181,9 @@ So `provisional` says whether to wait for more, and `Standing::is_settled` says 
 - **How late that makes receipts.** Two voters of three followed a guest whose grant was renewed after every ten writes. When entries arrived in the order they were made, no write was covered later than it was held. When each entry took up to 3 rounds on its own, 12 of 240 writes were covered later, by at most 2 rounds. With up to 10 rounds it was 19 of 240, by at most 4 (measured, `an_ordinary_history_is_covered_as_it_arrives`).
 - **A signer names what it holds.** `Node::sign_receipt` names each removal under the root that no earlier receipt in its chain names. It names one on either branch of a forked chain, one that waits for another entry, and the header of an entry whose key may remove something there, since it may be a removal. The keys that may are those of the voters of the owner, and of each principal that a statement speaks for on which a permitted write rests. A receipt covers no other write, so nobody else can withdraw what it covers. It leaves out what a stranger signed. A name costs 85 bytes, once in a signer's chain. A receipt that names 1,000 removals is 85,000 bytes longer, and the next one is not (measured, `a_removal_is_named_once_in_a_signers_chain`).
 - **The window.** A voter that has not heard of a removal that names no last entry can still finish work until it hears. So can a voter that was restored from a backup, until it is handed the removal again. Whoever needs an end with no window names the last entry of each chain. A chain from which nothing should stand has no such form yet, since a removal can name no entry before the first.
-- **A start and an end.** A write under a statement with a start or an end stands for good when a receipt in force covers it and is dated from the start through the end. The receipt is from a receipt signer of the root's owner, under the same root. Such a receipt counts past the fork of its signer's chain as told above. Failing that, the write is held as expired when such a receipt is dated after the end. Failing both, the node's clock answers: held before the start, held after the end, accepted for now between them. A receipt dated before the start decides nothing. The writer's own date is never read. For the time of a session only the receipt of a voter counts. Its key lies with a server, and a receipt that dates a late write back would keep it for good.
+- **A start and an end.** A write under a statement with a start or an end stands for good when a receipt in force covers it and is dated from the start through the end. The receipt is from a receipt signer of the root's owner, under the same root. Such a receipt counts past the fork of its signer's chain as told above. Failing that, the write is held as expired when such a receipt is dated after the end. Failing both, the node's clock answers: held before the start, held after the end, accepted for now between them. A receipt dated before the start decides nothing. The writer's own date is never read. For what is signed in a session only the receipt of a voter counts, against the time of the session and against the time of the person's grant alike. Its key lies with a server, and a receipt that dates a late write back would keep it for good.
 - **Whose removal binds.** The two rules above hold for a removal by a voter of the root's owner, and for one by which the voters of a lender withdraw what they lent. Anybody else who ends something ends a session: the browser, the node that began it, the person from a node of theirs, or anybody through a session. One key is all that takes. So such an end leaves finished work whatever last entry it names.
-- **What a receipt says of sessions.** A change made in a session rests on what lies under its owner's own root. So a receipt under any root names every end that its signer holds of the sessions used there. It names an end that waits for an entry or for a voter to accept its proof, and the header of an entry whose key may end the session. An end can also be made by stating a session again under keys that the owner withdrew. Then the receipt names that statement too.
+- **What a receipt says of sessions.** A change made in a session rests on what lies under its owner's own root. So a receipt under any root names the ends of the sessions used there, in a list of its own. It names an end only once the end counts. An end can also be made by stating a session again under keys that the owner withdrew. Then the receipt names that statement too. The removals of grants and lendings are named in whatever state the signer holds them, as told above, and a name in one list says nothing in the other.
 - **What a session hides.** The key of a session speaks for more than its own session only by a proof that a voter accepted. So an entry of such a key that a node cannot read, or that waits, keeps no answer of another person open until a voter accepted it. What could end the session a change was made in (a header or a waiting removal by its own key, its server or a node of the person) keeps that change open until one voter covers it and does not name the header. A removal by one of these signers that names an entry nobody has leaves finished work settled. The owner's own voters can still keep an answer open, and so can a lender for what it lent.
 - **What does not stop a receipt.** A change or a statement that waits only for a voter to accept its proof is covered. Its signer knows whose word ends the session. If it stopped the chain, one proof that no voter accepts would keep every later write of the session from being dated, and all of them would lapse when the session ends.
 - **A fork of a session's key.** After a fork in any chain of the key, a receipt goes no further in any of them than its signer went before. `Node::receipt_stops` names the fork.
@@ -254,13 +254,19 @@ One voter is enough, as for any statement until strict commit (unit 5). A voter 
 | The person | A removal by a voter of the person's own list, or through another session with a proof | When the removal arrives |
 | A copy of its key | Two entries with one number in any chain of the key | When the second arrives |
 
-**Ending is final.** A session is its terms, not the entry that states them. An end counts as soon as its signer may make it. It counts past a fork of its signer's chain, as every removal does. It ends every statement of the same terms, held already or stated later, with the same keys of the provider or with others. A person who comes back signs in for new terms.
+**Ending is final.** A session is its terms, not the entry that states them. An end counts as soon as its signer may make it. It counts past a fork of its signer's chain, as every removal does. So does the entry that states a session. The server signs that entry, and if a fork set it aside, the server could take back every session it ever stated. It ends every statement of the same terms, held already or stated later, with the same keys of the provider or with others. A person who comes back signs in for new terms.
 
 **What stays.** Each end names the last entry of each chain it leaves, and what those reach stands. Every end cuts, so two leave what both leave. An end by a voter of the owner cuts everything after the entry it names, and in a chain that it does not name it leaves finished work. An end by the session's key, by the edge or by the person leaves finished work whatever it names. Work is finished when a receipt of a voter covers it, and neither that receipt nor one before it on its own branch names the end. An edge can state the same terms again with keys of the provider that the owner withdrew before. That ends the session, and it counts as an end by the edge.
 
 A fork names nothing. After one, a write of the key below the fork of its chain stands when a receipt of one voter covers it, under every root. A write from the fork up needs a majority, as in any chain. A voter that knows of the fork names no later head for any chain of that key, once the key has written in a session. Terms can name any key without a word of its holder, so naming alone changes nothing for a key.
 
-**A voter says which ends it knows.** An end lies under the owner's root and the writes under others. So nobody can read from a receipt which of the two its signer heard of first, and the receipt says it by name. Then the voter goes on covering the chain. What it covers after it named the end is not finished by its word. A name binds nobody. An end that waits for a voter to accept its proof is named too, and cuts nothing until one voter accepts it. So old keys of a provider, which can prove such an end, stop no voter from confirming the session's work.
+**An end counts from where a voter learned of it.** An end lies under the owner's root and the writes under others. So nobody can read from a receipt which of the two its signer heard of first, and the receipt says it by name. A voter names an end in its first receipt after the end counts at that voter. It then holds the end whole, with all that the end needs, and whoever may end the session signed it. The voter goes on covering the chain. What it covers after it named the end is not finished by its word.
+
+A header is not an end yet. Neither is an end that waits for another entry, or for a voter to accept its proof. If a voter named those, a server could show voters a header early and the content much later, and take away all that they confirmed between. The date in an end is never read.
+
+**Which voter counts.** A write stays when one voter of the owner confirmed it, and neither that receipt nor one before it on its own branch names the end. So when one voter knew of the end and two did not, the write stays, by the word of either of the two. When only the one that knew covers it, the write goes. It is asked of the set of entries and of no arrival. So two nodes that learn of the end in different order agree as soon as they hold the same entries (measured, `a_write_stays_when_one_voter_confirmed_it_before_it_learned_of_the_end`).
+
+**What is still open to a server that holds an end back.** It keeps the session writing until a voter hears of the end, and no longer than the session's time. It takes nothing away.
 
 Until an offline node hears of an end it shows what a stolen session writes, and no longer than the session's time.
 
@@ -280,6 +286,9 @@ Each row is held by a test in `tests/sessions.rs`.
 | Says for another session that its transaction is at its end | Never | `a_false_word_on_the_end_of_a_transaction_says_nothing` (`tests/undo.rs`) |
 | Is believed after the end by a node that has not heard of it | Can, until the session's time | `an_offline_node_shows_a_stolen_sessions_writes_until_it_hears_of_the_end` |
 | Has a voter confirm such a write | Can, until that voter names the end | `a_receipt_counts_until_its_signer_names_the_end` |
+| Takes back what voters confirmed, by showing an end late or as a header first | Never | `a_receipt_names_an_end_once_it_counts` |
+| Takes back the sessions it stated, by forking its own chain | Never | `a_server_that_forks_its_chain_takes_back_no_session` |
+| Hides a write by the group of a migration | Never | `a_change_in_a_session_with_the_group_of_a_migration_is_refused` (`tests/undo.rs`) |
 | Takes back what no voter confirmed, by ending the session early | Can | `only_a_voter_of_the_owner_ends_what_a_voter_confirmed` |
 | Begins a session while the provider remembers the person | Can, on its own page | `a_silent_sign_in_begins_a_session_and_proves_nothing` |
 | Keeps the newest writes to itself | Can | `a_server_hides_the_end_of_a_chain_and_no_gap_in_it` |
@@ -302,18 +311,66 @@ An owner with one node is let off the rule about the proof page. Then the same m
 
 **A decision and a session.** The voters of a strict change decide a motion, and a motion names no person. So the end of a session does not stop a decision that was asked for in it. A server asks `Node::session` before it proposes.
 
-**Undo.** A person sees and undoes what they did in any session, at any node that holds the entries and in which they are signed in, also when the session it was done in is over (`node-store/src/reversal/in_session.rs`). Nobody sees it as theirs but that person. The rules are in the module `reversal` of `node-store`, and a user of a node that runs alone goes by the same reader with the older names.
+**Undo.** A person sees and undoes what they did in any session, at any node that holds the entries and in which they are signed in, also when the session it was done in is over (`node-store/src/reversal/in_session.rs`). Nobody sees it as theirs but that person. The list has every accepted change that was made in their name, whatever its writer put in it. The rules are in the module `reversal` of `node-store`, and a user of a node that runs alone goes by the same reader with the older names.
 
 - A transaction of a person is its session and its id, so no session joins or ends one of another.
 - It is at its end when its session said so after its last part (`FinishedInSession`), or when the session is over. A change that names no transaction is one of its own.
+- A row is a type with its package, and a subject, at whatever major the change names them. So work in a type of the same name in another package is another row.
+- What a session carried and no undo takes back is in the list on its own, with the reason `Refusal::Fixed`. That is what voters decided, and a control change. It never keeps other work from being undone.
 - An undo writes one change for each row. Each names the entries that it takes back, and counts only for entries of the same person in the same row. So a session undoes what it could write, and a small stolen session hides nothing else.
-- Two sessions that write one field are undone from the last one back. Of two values written at once, the undo of one leaves the other.
+- Two sessions that write one field are undone from the last one back. Of two values written at once, the undo of one leaves the other. Two rows that one person made at once are never in each other's way.
 - An undo is a transaction, so any session of the person undoes it.
 - What somebody else wrote in the row since is in the way, and the refusal names an entry of theirs.
 - A node that holds a part as a header alone names it (`Refusal::Lacks`). The person may undo what is here (`Parts::Held`), and the rest when it arrives. A node that holds neither the part nor the statement that ends the transaction cannot tell, and shows the transaction as not at its end, or without that part once the session is over.
 - Work that no voter confirmed before the session's time ran out does not stand, so there is nothing to undo.
 
 An undo is of one root. It covers no statement and no change of a control type, which the person withdraws or writes again with a proof. Each call reads every entry under the root (read from code). There is no index for it yet.
+
+**What the holder of a session's key chooses.** Each field of a signed change that no other statement fixes, and what it can do to the person's list and undo.
+
+| Field | What it could do | What holds |
+| --- | --- | --- |
+| Group | Pass as the work of a migration, which is nobody's | Every node refuses it (`MigrationInSession`), and undo reads a session's change as its person's anyway |
+| Name of the transaction | Join a finished transaction, or one the person made in another session | A transaction is its session and its name, so it reaches no other session. A late part leaves the transaction open until the session is over, and the person can end it |
+| Name that is the id of another entry | Join a change that names no transaction | It is no name. The change is on its own |
+| No name, or an empty one | Be in no list | The change is on its own under its id, or in the transaction with the empty name |
+| Time | Hide at the end of the list | It orders the list and nothing else. A change never stands before one that it knew |
+| Seen, and height | Order, and show a collision that is none | It changes what is displayed, as any write does. The undo takes the change away |
+| User | Look like the work of a user of a node | Nobody keeps a change in a session that names a user |
+| Command, client, lineage | Draw the line that undo does not cross, or pass as the receipt of an undo | They are shown and read for nothing. No session draws a boundary |
+| Entries it undoes | Mark work as undone | Only work of the same person in the same row, which the session may write. The change is in the list and can be undone |
+| Decision it carries | Hide a change, or stand in the way with a copy of an old one | It is listed on its own as `Fixed`. A copy stands where the first one does, and knows what the decision names |
+| Package of the type, major of the ends of an edge | Undo in one row what was done in another | One row whatever the major, and never another package's |
+| A major above the level of the root | Mark work as undone that everybody still shows, or stand in the way of an undo | It takes nothing back and is in nobody's way. The list says `Refusal::AboveLevel`, and it can be undone once the level is there |
+| A major below the level | Mark newer work as undone, or leave a value that no undo can put back | It takes back nothing newer. The undo of a later change is refused with `OlderMajor`, and the person may ask for one that leaves the field empty (`Older::Empty`) |
+| An undo that writes more than it takes back | Change the row under an earlier change, so that its undo fails with no reason | The refusal names that undo, and the person undoes it first |
+| Person and writer | Speak for somebody else | Every node checks both |
+| Content held back | Be in no list | Nobody can show what is not here. A finish that names the header makes the list say that a part is missing |
+
+**Whose date counts.** Every place that takes a time from a receipt.
+
+| Place | Whose receipt |
+| --- | --- |
+| The time of a session, for a change and for the end of a transaction | A voter of the owner's |
+| The person's grant, for what is signed in a session | A voter of the owner's |
+| A grant, an acts-for or a lending, for what a node signs with its own key | Any receipt signer of the owner's |
+| `Node::receipt_stops`, since when a chain is covered | The node's own. It is shown and decides nothing |
+
+No other rule reads the time of a receipt. The date of a sign-in is the provider's, and the age of a proof is read from the clock of the voter that accepts it.
+
+**What a server can hold back and show late.** What that takes away of work that a voter confirmed.
+
+| Statement | What a late showing takes away, and from whom |
+| --- | --- |
+| An end by the session's key, the server or the person | Nothing |
+| The withdrawal of a page, a login or a provider's keys, that names no last entry | Nothing |
+| The same, or an end by a voter of the owner's, that names a last entry | Everything after that entry. It is a removal and says "cut here" |
+| The session stated again under withdrawn keys | Nothing |
+| The founding of a person whose node ends the session | Nothing, since the end counts only when the founding is held |
+| The withdrawal of a grant or a lending, shown first as a header | What voters confirmed after they named the header, from the person or the lent node. Only a voter of the owner or of the lender signs such a header, or a session of theirs whose proof a voter accepted |
+| A second entry with a number, in a chain of the session's own key | What less than a majority of the voters confirmed, from that number on, from the person of that session |
+| A second entry in the chain of the server or of another session | Nothing |
+| A page, a login, a founding or a session that is only stated late | Nothing. A receipt stops before what its signer cannot judge, so nobody confirmed what rests on it |
 
 **What the token shows.** An entry is kept for good, and a token cannot be cut without breaking its signature. So the token is kept as the provider signed it. A page cannot put hashes in place of `sid` and `jti`, since every holder checks the provider's signature over them (measured for `sid`, `a_token_with_a_hash_for_an_id_is_no_word_of_the_provider`). So the page asks the provider for `openid` alone, and a token holds the claims in this table and no other. A list of the claims that name a person would never be whole, since a provider may call a name whatever it likes.
 
@@ -341,6 +398,8 @@ The head of a token holds `alg`, `kid`, `x5t`, `x5t#S256` and `typ` (RFC 7515). 
 
 What is left open:
 
+- Whoever holds the key of a session can sign a second entry with an old number and show it late. From that number on the session keeps what a majority of the voters covered, and loses what fewer did. The rule about forks needs a majority, or two branches could stand.
+- A voter of the owner or of a lender that shows the withdrawal of a grant as a header first, and its content late, takes away what was confirmed between. It could withdraw with a last entry and take more.
 - A server that shows the header of an entry and not its content keeps the sessions that began there open where no voter confirmed the work. It can end those sessions anyway.
 - An undo reads every entry under its root, and there is no index for what a person did.
 - A login should be unique for each account. Two voters can each state one until strict commit. `begin` lets nobody in by an account that names two people.
@@ -361,7 +420,7 @@ What is left open:
 
 A `Link` names the chain, the entry's number and the id of the entry before it. A `ChainHead` is a chain, a number and an entry id. Two nodes compare heads by entry id, because equal numbers do not show a fork.
 
-A `Receipt` is an entry in its signer's own chain under the same root. So it travels beside the entries it covers. It names its signer, the list version it was signed under, one head for each chain, the removals its signer holds, and a time. It is kind `myko/receipt/2`, and a build reads no `myko/receipt/1`. The removals are a count and then each entry id as text, in id order, between the heads and the time.
+A `Receipt` is an entry in its signer's own chain under the same root. So it travels beside the entries it covers. It names its signer, the list version it was signed under, one head for each chain, the removals its signer holds, the ends of sessions that count at its signer, and a time. It is kind `myko/receipt/3`, and a build reads no earlier one. The removals are a count and then each entry id as text, in id order, after the heads. The ends have the same form and stand between the removals and the time.
 
 A forked entry stands only if receipts from a majority of the owner's voters cover it. The node counts voters. It does not keep a flag. Two majorities share a voter, and a voter speaks for one branch, so at most one branch stands in any order of arrival. A receipt from a signer with no vote shows that entries were seen. It never counts toward a fork.
 
@@ -539,7 +598,7 @@ set_aside()          every record that is not on the accepted shelf
 
 A `Record` is a `Durable` and a `Shelf`. The shelves are accepted, quarantined and held. The journal stores and indexes. The node judges. Reads go by id and by place, so nothing loads the whole history.
 
-A `Note` is a name and a value that the node may replace. It holds what a voter must remember, which is no entry. The redb journal keeps notes in a table of their own. That is layout 6, and a file of any other layout is refused. Layout 3 was given to two different tables of notes that were built apart. Layout 4 held changes that did not name their transaction, and layout 5 held receipts that named no removal.
+A `Note` is a name and a value that the node may replace. It holds what a voter must remember, which is no entry. The redb journal keeps notes in a table of their own. The layout is 10 now, and a file of any other layout is refused. Layout 3 was given to two different tables of notes that were built apart. Layout 4 held changes that did not name their transaction, and layout 5 held receipts that named no removal. Layout 9 held receipts that did not tell the end of a session from a removal.
 
 ### Node
 
@@ -1218,7 +1277,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 616 | myko-node | A removal is named once in a signer's chain | `a_removal_is_named_once_in_a_signers_chain` (`tests/named_removals.rs`) | yes |
 | 617 | myko-node | A write is not settled while a removal that could withdraw it waits for an entry | `a_removal_that_waits_for_an_entry_leaves_the_write_unsettled` (`tests/seen.rs`) | yes |
 | 618 | myko-node | A voter speaks for the first branch it names, and for no other | `receipts_on_either_branch_bring_back_nothing` (`tests/removal_is_final.rs`) | yes |
-| 619 | myko-entry | A receipt names removals once each, in id order | `a_receipt_names_removals_once_in_id_order` (entry `src/rules.rs`) | yes |
+| 619 | myko-entry | A receipt names removals once each, in id order | `a_receipt_names_removals_and_ends_once_in_id_order` (entry `src/rules.rs`) | yes |
 | 620 | myko-node | An entry past a fork is not settled while a header of a voter waits, though it rests on no statement | `a_header_that_waits_leaves_an_entry_past_a_fork_unsettled` (`tests/removal_is_final.rs`) | yes |
 | 621 | myko-node | Of an acceptance set aside and an end that passed, the acceptance is the reason that is given | `an_acceptance_past_a_fork_is_the_reason_before_the_time` (`tests/seen.rs`) | yes |
 | 622 | myko-node | A receipt ends before a write whose content, statement or acceptance its signer lacks, and covers it and names the removal once those arrive | `a_signer_covers_no_write_whose_right_it_cannot_judge` (`tests/named_removals.rs`) | yes |
@@ -1333,10 +1392,10 @@ Rows S524 to S565 came when a removal was made final for sessions too, only a vo
 | S376 | myko-node | Does not rest on the page | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
 | S377 | myko-node | Does not rest on the login | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
 | S378 | myko-node | Does not rest on the keys | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| S379 | myko-node | Hidden edge | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
-| S380 | myko-node | Hidden person | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
-| S381 | myko-node | Hidden owner | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
-| S382 | myko-node | Sessions hide nothing | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
+| S379 | myko-node | Hidden edge | `a_header_from_anybody_who_may_end_a_session_keeps_open_what_no_voter_confirmed` (`tests/sessions.rs`) |
+| S380 | myko-node | Hidden person | `a_header_from_anybody_who_may_end_a_session_keeps_open_what_no_voter_confirmed` (`tests/sessions.rs`) |
+| S381 | myko-node | Hidden owner | `a_header_from_anybody_who_may_end_a_session_keeps_open_what_no_voter_confirmed` (`tests/sessions.rs`) |
+| S382 | myko-node | Sessions hide nothing | `a_header_from_anybody_who_may_end_a_session_keeps_open_what_no_voter_confirmed` (`tests/sessions.rs`) |
 | S383 | myko-node | Through reaches any root | `a_person_says_in_a_session_only_what_is_theirs_to_say` (`tests/sessions.rs`) |
 | S384 | myko-node | Through without a proof | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
 | S385 | myko-node | Through speaks for all | `a_person_says_in_a_session_only_what_is_theirs_to_say` (`tests/sessions.rs`) |
@@ -1359,7 +1418,7 @@ Rows S524 to S565 came when a removal was made final for sessions too, only a vo
 | S402 | myko-node | Engine: withdrawn logins listed | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
 | S403 | myko-node | Engine: unpermitted session holds | the random histories (`tests/session_histories.rs`) |
 | S404 | myko-node | Engine: dependents of the session's parts | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| S405 | myko-node | Login names nobody | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
+| S405 | myko-node | Login names nobody | `a_header_from_anybody_who_may_end_a_session_keeps_open_what_no_voter_confirmed` (`tests/sessions.rs`) |
 | S406 | myko-sign-in | Algorithm | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
 | S407 | myko-sign-in | Critical extensions | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
 | S408 | myko-sign-in | No key id, several keys | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
@@ -1450,9 +1509,9 @@ Rows S524 to S565 came when a removal was made final for sessions too, only a vo
 | S493 | myko-node | A forked key still opens the node | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
 | S494 | myko-node | The last moment of a session on an idle node | `an_idle_node_holds_no_session_past_its_time` (`tests/sessions.rs`) |
 | S495 | myko-node | An ended session still opens the node | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| S496 | myko-node | A session on a statement set aside opens the node | `a_session_stated_past_a_fork_holds_nowhere` (`tests/sessions.rs`) |
-| S497 | myko-node | A write in a session that is set aside | `a_session_stated_past_a_fork_holds_nowhere` (`tests/sessions.rs`) |
-| S498 | myko-node | A header of the edge that began the session | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
+| S496 | myko-node | A session stated past a fork does not hold | `a_server_that_forks_its_chain_takes_back_no_session` (`tests/sessions.rs`) |
+| S497 | myko-node | A write in a session stated past a fork is set aside | `a_server_that_forks_its_chain_takes_back_no_session` (`tests/sessions.rs`) |
+| S498 | myko-node | A header of the edge that began the session | `a_header_from_anybody_who_may_end_a_session_keeps_open_what_no_voter_confirmed` (`tests/sessions.rs`) |
 | S499 | myko-node | An owner speaks for another principal | `an_owner_does_not_speak_for_another_principal` (`tests/sessions.rs`) |
 | S500 | myko-node | An acceptance said in a session | `a_statement_waits_for_the_word_of_one_voter_in_any_order` (`tests/sessions.rs`) |
 | S501 | myko-node | An acceptance by a node with no vote | `a_statement_waits_for_the_word_of_one_voter_in_any_order` (`tests/sessions.rs`) |
@@ -1500,7 +1559,7 @@ Rows S524 to S565 came when a removal was made final for sessions too, only a vo
 | S543 | myko-node | Token: proofs are not looked at | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
 | S544 | myko-node | Token: through proofs are not looked at | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
 | S545 | myko-sign-in | Token: unknown claims pass | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
-| S546 | myko-node | A receipt names an entry held as a header past an end | `a_voter_confirms_nothing_past_an_end_it_holds_in_any_form` (`tests/sessions.rs`) |
+| S546 | myko-node | A receipt that names the end confirms past it | `a_voter_confirms_nothing_past_an_end_that_counts` (`tests/sessions.rs`) |
 | S547 | myko-sign-in | Token: the head is not looked at | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
 | S548 | myko-sign-in | Token: signature may be text | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
 | S549 | myko-node | Token: duplicates answer as if fine | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
@@ -1548,7 +1607,7 @@ Rows S524 to S565 came when a removal was made final for sessions too, only a vo
 | S559 | myko-node | Withdrawal: the list has what was never accepted | `a_refused_statement_is_not_listed_though_a_voter_accepted_it` (`tests/sessions.rs`) |
 | S560 | myko-entry | Grant: a root grant reaches control types | `a_grant_of_a_whole_root_reaches_no_control_type` (`tests/sessions.rs`) |
 | S561 | myko-entry | Grant: a named control type is not reached | `a_grant_of_a_whole_root_reaches_no_control_type` (`tests/sessions.rs`) |
-| S562 | myko-node | A receipt names entries past an end that waits for the entry before it | `a_voter_confirms_nothing_past_an_end_it_holds_in_any_form` (`tests/sessions.rs`) |
+| S562 | myko-node | An end that waits is known before it counts | `a_voter_confirms_nothing_past_an_end_that_counts` (`tests/sessions.rs`) |
 | S563 | myko-entry | Grant: reading is cut too | `a_grant_of_a_whole_root_reads_a_control_type_and_writes_none` (entry `src/statement_rules.rs`) |
 | S564 | myko-sign-in | Token: values are not looked at | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
 | S565 | myko-sign-in | Token: two claims of one name pass | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
@@ -1574,10 +1633,10 @@ These 34 rules were broken alone against the code after that, and each made a ru
 | A voter accepts no proof from a node with a page for sessions | `no_proof_is_made_where_sessions_begin_unless_the_owner_has_one_node` |
 | The age of a proof | `a_voter_accepts_a_proof_only_while_it_is_fresh_by_its_own_clock` |
 | Who may end a session | `the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else` |
-| A receipt names a second statement under withdrawn keys | `a_receipt_names_an_end_in_any_state` |
+| A receipt names a second statement under withdrawn keys | `a_receipt_names_an_end_once_it_counts` |
 | Such a statement is part of the cut | `an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew` |
-| A receipt names ends that wait and headers | `a_receipt_names_an_end_in_any_state` |
-| A receipt names an end whose proof nobody accepted | `a_receipt_names_an_end_in_any_state` |
+| A receipt names an end that waits, or a header | `a_receipt_names_an_end_once_it_counts` |
+| A receipt names an end whose proof nobody accepted | `a_receipt_names_an_end_once_it_counts` |
 | A write of an ended session is open beside a header of a voter | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` |
 | After a fork of the key an unconfirmed write lapses | `a_fork_of_the_key_ends_the_session_under_every_root` |
 | After a fork of the key a confirmed write stays | `a_fork_of_the_key_ends_the_session_under_every_root` |

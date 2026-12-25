@@ -26,6 +26,8 @@ pub enum State {
     Undone,
     /// Voters decided it, or it is of a control type.
     Fixed,
+    /// Nothing of it is left but what is of a major above the level.
+    AboveLevel,
 }
 
 /// A transaction of a person: its session and its id.
@@ -40,6 +42,8 @@ struct Made {
     /// Voters decided it, or it is of a control type.
     is_fixed: bool,
     row: (String, String, Subject),
+    major: u32,
+    is_above: bool,
     undoes: Vec<EntryId>,
 }
 
@@ -68,7 +72,13 @@ pub struct PlainUndo {
 
 impl PlainUndo {
     #[must_use]
-    pub fn of(set: &[Durable], now: WallTime, providers: &[Provider], root: Root) -> Self {
+    pub fn of(
+        set: &[Durable],
+        now: WallTime,
+        providers: &[Provider],
+        root: Root,
+        level: impl Fn(&str) -> Option<u32>,
+    ) -> Self {
         let mut all = Self {
             made: Vec::new(),
             said: Vec::new(),
@@ -85,7 +95,7 @@ impl PlainUndo {
             }
             match one.says {
                 Some(Content::Change(change)) => {
-                    all.made.extend(made(one.id, one.number, &change));
+                    all.made.extend(made(one.id, one.number, &change, &level));
                 }
                 Some(Content::FinishedInSession(finished)) => all.said.push(Said {
                     session: finished.session,
@@ -113,6 +123,9 @@ impl PlainUndo {
             undo.undoes.contains(&made.id)
                 && !undo.is_fixed
                 && !made.is_fixed
+                && !undo.is_above
+                && !made.is_above
+                && made.major <= undo.major
                 && made.person == undo.person
                 && made.row == undo.row
         })
@@ -168,6 +181,11 @@ impl PlainUndo {
             State::Lacks(lacks)
         } else if parts.iter().all(|part| self.is_taken(part)) {
             State::Undone
+        } else if parts
+            .iter()
+            .all(|part| part.is_above || self.is_taken(part))
+        {
+            State::AboveLevel
         } else {
             State::Open
         }
@@ -189,6 +207,12 @@ impl PlainUndo {
                 (name, (is_undo, state))
             })
             .collect()
+    }
+
+    /// Whether the entry `id` is of a major above the level of the root.
+    #[must_use]
+    pub fn is_above(&self, id: &EntryId) -> bool {
+        self.made.iter().any(|made| made.id == *id && made.is_above)
     }
 
     /// Every change that somebody made in a session.
@@ -214,7 +238,12 @@ fn any_major(subject: &Subject) -> Subject {
     subject
 }
 
-fn made(id: EntryId, number: u64, change: &Change) -> Option<Made> {
+fn made(
+    id: EntryId,
+    number: u64,
+    change: &Change,
+    level: impl Fn(&str) -> Option<u32>,
+) -> Option<Made> {
     let ActsBy::Session { session, .. } = change.by else {
         return None;
     };
@@ -240,6 +269,8 @@ fn made(id: EntryId, number: u64, change: &Change) -> Option<Made> {
             change.ty.name.to_string(),
             any_major(&change.subject),
         ),
+        major: change.ty.major,
+        is_above: level(&change.ty.package).is_none_or(|level| change.ty.major > level),
         undoes: match undoes {
             Some(Undoes::Entries(entries)) => entries,
             _ => Vec::new(),

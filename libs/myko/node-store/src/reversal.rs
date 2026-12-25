@@ -96,7 +96,7 @@ use myko_entry::{
 use myko_journal::{Record, Shelf};
 use myko_node::{Shown, shown_by};
 
-pub use self::in_session::{Asked, Blocked, Done, Parts, UndoRefused, Undone, done_by, undo};
+pub use self::in_session::{Asked, Blocked, Done, Older, Parts, UndoRefused, Undone, done_by, undo};
 pub use crate::history::index::Whose;
 use crate::history::index::{BOUNDARY, BOUNDARY_COMMAND, RECEIPT, is_own_type, user_of};
 
@@ -161,6 +161,10 @@ pub enum Refusal {
     /// session carried it, and no undo takes such a change back.
     #[error("no undo takes back what voters decided or a control change")]
     Fixed,
+    /// Nobody shows the change yet, and nothing at the level replaces it. It
+    /// can be undone once the level is there.
+    #[error("the change is of a major above the level of the root")]
+    AboveLevel,
     /// The session said that these are parts, and this node holds their
     /// headers alone.
     #[error("this node lacks {} parts of the transaction", .0.len())]
@@ -182,6 +186,10 @@ pub struct RowPlan {
     pub last: Vec<(Box<str>, Shown)>,
     /// An entry that is in the way.
     pub blocking: Option<EntryId>,
+    /// The newest undo after the transaction here, which is in nobody's way.
+    /// When the row is not as the transaction left it, that undo wrote more
+    /// than it took back.
+    pub undo_since: Option<EntryId>,
     /// The entries that the undo takes back here. A person's undo names them.
     pub takes: Vec<EntryId>,
     /// Every field that they wrote.
@@ -303,6 +311,9 @@ pub struct Histories {
     endings: BTreeMap<(EntryId, Arc<str>), Ending>,
     /// The sessions that are over.
     over: BTreeSet<EntryId>,
+    /// The changes of a major above the level of the root. They show nothing
+    /// and replace nothing.
+    above: BTreeSet<EntryId>,
     boundaries: Vec<EntryId>,
 }
 
@@ -405,6 +416,7 @@ impl Histories {
             chains: BTreeMap::new(),
             endings: BTreeMap::new(),
             over: BTreeSet::new(),
+            above: BTreeSet::new(),
             boundaries: Vec::new(),
         };
         // NOTE(ts): an entry is read once every entry it names is. A name is a
@@ -448,6 +460,18 @@ impl Histories {
             })
             .collect();
         self.over = sessions.into_iter().filter(is_over).collect();
+        self
+    }
+
+    /// The same, with the levels of the root: `level` gives the one of a type,
+    /// if the root records any.
+    #[must_use]
+    pub fn at_levels(mut self, level: impl Fn(&TypeName) -> Option<u32>) -> Self {
+        let is_above = |held: &&Held| {
+            held.change()
+                .is_some_and(|change| level(&change.ty).is_none_or(|level| change.ty.major > level))
+        };
+        self.above = self.held.values().filter(is_above).map(Held::id).collect();
         self
     }
 
@@ -623,7 +647,8 @@ impl Histories {
     }
 
     /// What the change `held` takes back: entries of the same person that
-    /// changed the same row.
+    /// changed the same row, and that it replaces there. One of a major above
+    /// the level replaces nothing, and one of an older major nothing newer.
     fn takes_back<'h>(&'h self, held: &'h Held) -> impl Iterator<Item = &'h Held> {
         let change = held.change();
         change
@@ -634,6 +659,10 @@ impl Histories {
                 held.did.as_ref().is_some_and(|did| named.is_by(&did.by))
                     && !held.is_fixed()
                     && !named.is_fixed()
+                    && !self.above.contains(&held.id())
+                    && !self.above.contains(&named.id())
+                    && named.change().map(|named| named.ty.major)
+                        <= change.map(|change| change.ty.major)
                     && named.change().map(row_of) == change.map(row_of)
             })
     }
@@ -786,6 +815,13 @@ impl Histories {
             Err(Refusal::Lacks(lacks))
         } else if self.was_undone(did) {
             Err(Refusal::Undone)
+        } else if is_person
+            && self
+                .open_parts(did)
+                .iter()
+                .all(|part| self.above.contains(part))
+        {
+            Err(Refusal::AboveLevel)
         } else if !is_person && self.predates_boundary(did) {
             Err(Refusal::BeforeBoundary)
         } else {
@@ -885,7 +921,9 @@ impl Histories {
             return parts.collect();
         }
         let (gone, _) = self.taken(row, &BTreeSet::new());
-        let mut takes: BTreeSet<EntryId> = parts.filter(|id| !gone.contains(id)).collect();
+        let mut takes: BTreeSet<EntryId> = parts
+            .filter(|id| !gone.contains(id) && !self.above.contains(id))
+            .collect();
         if takes.is_empty() {
             return takes;
         }
@@ -993,6 +1031,7 @@ impl Histories {
                 || self.is_compensated(held);
             !held.is_migrated()
                 && !is_part(held)
+                && !self.above.contains(&held.id())
                 && !passed
                 && if precedes(held) {
                     follows(held) && !own
@@ -1001,12 +1040,17 @@ impl Histories {
                 }
                 && !is_compensated
         });
+        let undo_since = all
+            .iter()
+            .rev()
+            .find(|held| undos.contains(&held.id()) && !is_part(held) && follows(held));
         Some(RowPlan {
             ty: ty.clone(),
             subject: subject.clone(),
             before,
             last,
             blocking: blocking.map(|held| held.id()),
+            undo_since: undo_since.map(|held| held.id()),
             fields: fields.into_iter().map(Into::into).collect(),
             takes: takes.into_iter().collect(),
         })

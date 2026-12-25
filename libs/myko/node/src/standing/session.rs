@@ -11,6 +11,14 @@
 //! only grows. So neither a fork of its signer's chain nor another statement
 //! of the same terms brings a session back.
 //!
+//! An end takes nothing from what a voter confirmed before it learned of the
+//! end. A receipt names the ends that count at its signer, so the set of
+//! entries says who had learned of what, and no arrival or date does.
+//!
+//! The entry that states a session counts past a fork of its signer's chain
+//! too. The person signed in for the terms, and the server that signs the entry
+//! could fork its chain to take back every session it stated.
+//!
 //! A proof is evidence with a date that its maker chose. So its date alone
 //! proves nothing here. A voter judges it once, by its own clock, and the
 //! entry stands on that voter's word.

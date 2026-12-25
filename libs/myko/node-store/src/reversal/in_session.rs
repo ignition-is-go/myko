@@ -38,6 +38,19 @@ pub enum Parts {
     Held,
 }
 
+/// What an undo does where the value to put back was written at a major below
+/// the root's level. Only a reader of the type can bring it up, and a node has
+/// none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Older {
+    /// It is refused.
+    Refuse,
+    /// It leaves the field empty. Whoever holds the key of a session can write
+    /// at an older major, so without this they could keep a later change of the
+    /// person from being undone.
+    Empty,
+}
+
 /// An undo that a person asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
@@ -47,6 +60,7 @@ pub struct Asked {
     pub transaction: Arc<str>,
     pub command: Arc<str>,
     pub parts: Parts,
+    pub older: Older,
 }
 
 /// An undo that was made.
@@ -103,7 +117,9 @@ fn histories<J: Journal, S: Signer>(
     root: Root,
 ) -> Result<Histories, JournalError> {
     let records = node.records(&root)?;
-    Ok(Histories::of(root, records).with_sessions(|session| node.session(session).is_none()))
+    Ok(Histories::of(root, records)
+        .with_sessions(|session| node.session(session).is_none())
+        .at_levels(|ty| Some(node.majors(&root, &ty.package)?.0)))
 }
 
 /// What `person` did under `root` in any session, the newest first.
@@ -164,7 +180,7 @@ pub fn undo<J: Journal, S: Signer>(
                     lineage: Vec::new(),
                 }),
             };
-            Ok((draft(node, root, row)?, origin))
+            Ok((draft(node, root, row, asked.older)?, origin))
         })
         .collect::<Result<Vec<_>, UndoRefused>>()?;
     let changes: Vec<EntryId> = node
@@ -189,6 +205,7 @@ fn draft<J: Journal, S: Signer>(
     node: &Node<J, S>,
     root: Root,
     row: RowPlan,
+    older: Older,
 ) -> Result<Draft, UndoRefused> {
     let now = node.fields(root, &row.ty, &row.subject)?;
     let now = present(now.map(|(field, shown)| (field.into(), shown)));
@@ -196,9 +213,11 @@ fn draft<J: Journal, S: Signer>(
         return Err(UndoRefused::InTheWay(Box::new(Blocked {
             ty: row.ty,
             subject: row.subject,
-            by: row.blocking,
+            by: row.blocking.or(row.undo_since),
         })));
     }
+    let level = node.majors(&root, &row.ty.package);
+    let major = level.map_or(row.ty.major, |(level, _)| level);
     let before = present(row.before);
     let edit = if before.is_empty() {
         Edit::Remove(Seen::default())
@@ -215,7 +234,12 @@ fn draft<J: Journal, S: Signer>(
                 None => None,
                 Some(Shown::Value(value)) => Some(value.clone()),
                 // An undo writes one value, so it writes the one displayed.
-                Some(Shown::Collision(sides)) => sides.first().and_then(|side| side.value.clone()),
+                Some(Shown::Collision(sides))
+                    if sides.first().is_none_or(|side| side.major == major) =>
+                {
+                    sides.first().and_then(|side| side.value.clone())
+                }
+                Some(_) if older == Older::Empty => None,
                 Some(_) => {
                     return Err(UndoRefused::OlderMajor(Box::new(Blocked {
                         ty: row.ty.clone(),
@@ -233,12 +257,8 @@ fn draft<J: Journal, S: Signer>(
         let edits = FieldEdits::new(edits.collect::<Result<_, _>>()?);
         Edit::Fields(edits.ok_or(WriteError::Unbuildable("a part of an undo writes a field"))?)
     };
-    let level = node.majors(&root, &row.ty.package);
     Ok(Draft {
-        ty: TypeName {
-            major: level.map_or(row.ty.major, |(level, _)| level),
-            ..row.ty
-        },
+        ty: TypeName { major, ..row.ty },
         subject: row.subject,
         edit,
         authority: Authority::Relaxed,

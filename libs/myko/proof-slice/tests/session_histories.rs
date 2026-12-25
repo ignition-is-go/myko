@@ -36,12 +36,12 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, CONTROL, ChainId, Content, Delivery, Durable, Entry, EntryId,
+    Access, ActsBy, ActsFor, CONTROL, ChainId, Content, Delivery, Durable, Edit, Entry, EntryId,
     FinishedInSession, FinishedParts, Grant, Group, Holder, IssuerKeys, Keypair, Lending, Link,
-    ListVersion, Login, Millis, NodeId, Opened, Opens, Operation, Origin, Place, Placed,
-    PrincipalId, ProofAccepted, Receipt, Removal, Removed, Right, Roles, Root, Scope, Sequence,
-    Session, SessionTerms, SignIn, SignInPage, Signer, Signs, SignsInFor, Statement, Subject,
-    Through, TypeName, Undoes, Unverified, WallTime,
+    ListVersion, Login, MigrationId, Millis, NodeId, Opened, Opens, Operation, Origin, Place,
+    Placed, PrincipalId, ProofAccepted, Receipt, Removal, Removed, Right, Roles, Root, Scope, Seen,
+    Sequence, Session, SessionTerms, SignIn, SignInPage, Signer, Signs, SignsInFor, Statement,
+    Subject, Through, TypeName, Undoes, Unverified, WallTime,
 };
 use myko_journal::{Journal, JournalError, Record};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
@@ -50,7 +50,7 @@ use myko_node::{
     WriteError, standing,
 };
 use myko_node_store::reversal::{
-    Asked, Did, Doer, Done, Parts, Refusal as NotUndone, UndoRefused, Undone, done_by, undo,
+    Asked, Did, Doer, Done, Older, Parts, Refusal as NotUndone, UndoRefused, Undone, done_by, undo,
 };
 use myko_proof_slice::{
     EVERY_ROLE, Mesh, Outcome, Who, World,
@@ -806,6 +806,9 @@ impl History {
         };
         change.writer = self.node(if dice.chance(97) { by } else { which })?;
         change.group = Group([0; 16]);
+        if dice.chance(20) {
+            self.fill(dice, &mut change, at)?;
+        }
         let here: Vec<EntryId> = self
             .grants
             .iter()
@@ -850,6 +853,55 @@ impl History {
             self.finish(dice, step)?;
         }
         self.proved(dice, step, (id, at), proved)
+    }
+
+    /// What the holder of a session's key writes in the fields that it chooses
+    /// freely, to hide a change from the person or to keep it from being
+    /// undone.
+    fn fill(&self, dice: &mut Dice, change: &mut myko_entry::Change, at: usize) -> Outcome {
+        let mut origin = change.origin.clone().unwrap_or_else(|| Origin {
+            transaction: "filled".into(),
+            operation: None,
+        });
+        let others: Vec<EntryId> = self.wrote.iter().map(|one| one.entry).collect();
+        match dice.below(8) {
+            0 => {
+                if let Edit::Fields(edits) = &change.edit {
+                    let to = MigrationId::of(&self.root(at)?, &change.ty.package, change.ty.major);
+                    change.group = to.group(edits);
+                }
+            }
+            1 => change.time = WallTime(dice.pick(&[0, 1, u64::MAX])?),
+            // The name that another change has when it names nothing.
+            2 => {
+                let other = dice.pick(&others).unwrap_or_else(|_| change_like(at));
+                origin.transaction = other.to_string().into();
+                change.origin = Some(origin);
+            }
+            3 => {
+                origin.transaction = "".into();
+                change.origin = Some(origin);
+            }
+            4 => change.ty = TypeName::new("another-package", &note().name, 1),
+            5 => change.ty.major = dice.pick(&[0, 2, u32::MAX])?,
+            6 => {
+                change.edit = change
+                    .edit
+                    .clone()
+                    .map_seen(|_, _| Seen::new(others.iter().copied().collect()));
+            }
+            _ => {
+                origin.operation = Some(Operation {
+                    command: "myko:undo-history-boundary".into(),
+                    user: None,
+                    undoes: Some(Undoes::Transaction("first".into())),
+                    client: Some("another client".into()),
+                    lineage: Vec::new(),
+                });
+                change.origin = Some(origin);
+            }
+        }
+        Ok(())
     }
 
     /// Most changes are in a transaction, and some take back what was written
@@ -1115,11 +1167,19 @@ impl History {
             })
             .map(|made| made.entry.header().id())
             .collect();
+        let more: Vec<EntryId> = ends.iter().copied().filter(|_| dice.chance(10)).collect();
         let named: Vec<EntryId> = ends.into_iter().filter(|_| dice.chance(share)).collect();
         let time = WallTime(dice.pick(&TIMES)?);
         let receipt = Receipt::new(owner, ListVersion::FIRST, self.node(by)?, heads, time)
             .ok_or("a receipt")?
-            .naming(named);
+            .naming(named.clone())
+            .ending(
+                named
+                    .into_iter()
+                    .filter(|_| dice.chance(80))
+                    .chain(more)
+                    .collect(),
+            );
         self.sign(
             dice,
             (by, at),
@@ -1261,6 +1321,12 @@ impl History {
     }
 }
 
+/// An entry that no history holds.
+fn change_like(number: usize) -> EntryId {
+    let hash = blake3::hash(&number.to_be_bytes());
+    EntryId::parse(&format!("entry-blake3:{hash}")).unwrap_or_else(|_| unreachable!("an id"))
+}
+
 fn task() -> TypeName {
     TypeName::new(&note().package, "Task", 1)
 }
@@ -1360,6 +1426,42 @@ fn disk(mesh: &Mesh, at: Who) -> Outcome<Vec<Durable>> {
         .collect())
 }
 
+/// Every change that the node shows and that a session's key signed in the name
+/// of `person`, whatever else the change says of itself.
+fn signed_for<J: Journal, S: Signer>(
+    node: &Node<J, S>,
+    set: &[Durable],
+    root: Root,
+    person: PrincipalId,
+) -> Vec<EntryId> {
+    let chains: BTreeSet<ChainId> = set
+        .iter()
+        .filter_map(|one| Some((one.header().chain(), one.header().opening()?.1)))
+        .filter(|(_, under)| *under == root)
+        .map(|(chain, _)| chain)
+        .collect();
+    let mut found: Vec<EntryId> = set
+        .iter()
+        .filter(|one| chains.contains(&one.header().chain()))
+        .filter(|one| match one.delivery() {
+            Delivery::Full(entry) => matches!(
+                entry.open(),
+                Ok(Opened::Content(Content::Change(change)))
+                    if change.made_for == person && matches!(change.by, ActsBy::Session { .. })
+            ),
+            Delivery::Withheld(_) => false,
+        })
+        .map(|one| one.header().id())
+        .filter(|id| {
+            node.standing_of(id)
+                .is_some_and(|standing| standing.verdict == Verdict::Accepted)
+        })
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
 /// What a node says that people did and can undo, against the plain answer.
 fn lists<J: Journal, S: Signer>(
     node: &Node<J, S>,
@@ -1371,10 +1473,13 @@ fn lists<J: Journal, S: Signer>(
     let mut failures = Vec::new();
     let (roots, people) = history;
     for root in roots {
-        let plain = PlainUndo::of(set, now, providers, *root);
+        let level = |package: &str| Some(node.majors(root, package)?.0);
+        let plain = PlainUndo::of(set, now, providers, *root, level);
         for person in people {
             let mut listed = BTreeMap::new();
+            let mut changes = Vec::new();
             for done in done_by(node, *root, &person)? {
+                changes.extend(done.changes);
                 let Doer::Person {
                     person: by,
                     session,
@@ -1390,6 +1495,7 @@ fn lists<J: Journal, S: Signer>(
                     Some(NotUndone::Unfinished) => State::Unfinished,
                     Some(NotUndone::Undone) => State::Undone,
                     Some(NotUndone::Fixed) => State::Fixed,
+                    Some(NotUndone::AboveLevel) => State::AboveLevel,
                     Some(NotUndone::Lacks(parts)) => State::Lacks(parts.into_iter().collect()),
                     Some(other) => return Err(format!("{other:?} for a person").into()),
                 };
@@ -1400,11 +1506,19 @@ fn lists<J: Journal, S: Signer>(
                     (State::Undone, _) => "undo: undone",
                     (State::Lacks(_), _) => "undo: lacks parts",
                     (State::Fixed, _) => "undo: what no undo takes back",
+                    (State::AboveLevel, _) => "undo: of a major above the level",
                 });
                 let name = (session, done.did.transaction.to_string());
                 if listed.insert(name, (done.is_undo, state)).is_some() {
                     failures.push("a transaction is listed twice".to_owned());
                 }
+            }
+            changes.sort_unstable();
+            let theirs = signed_for(node, set, *root, person);
+            if changes != theirs {
+                failures.push(format!(
+                    "under {root}, the list of {person} shows {changes:?} of {theirs:?}"
+                ));
             }
             let plainly = plain.done_by(person);
             if listed != plainly {
@@ -1580,11 +1694,14 @@ fn real_receipts(
             };
             let heads: BTreeSet<_> = receipt.heads().iter().copied().collect();
             let removals: BTreeSet<_> = receipt.removals().iter().copied().collect();
-            if heads != rule.heads || removals != rule.removals {
+            let ends: BTreeSet<_> = receipt.ends().iter().copied().collect();
+            if heads != rule.heads || removals != rule.removals || ends != rule.ends {
                 let voter = history.w.mesh.node(who)?;
                 failures.push(format!(
-                    "a receipt under {root} by {by}: heads beside the rule {:?}, removals {:?}",
+                    "a receipt under {root} by {by}: heads beside the rule {:?}, ends {:?}, \
+                     removals {:?}",
                     heads.symmetric_difference(&rule.heads).collect::<Vec<_>>(),
+                    ends.symmetric_difference(&rule.ends).collect::<Vec<_>>(),
                     removals
                         .symmetric_difference(&rule.removals)
                         .map(|id| (id, removals.contains(id), voter.standing_of(id)))
@@ -1606,6 +1723,228 @@ fn real_receipts(
             tally.receipts = tally.receipts.saturating_add(1);
             let named = u64::try_from(removals.len()).unwrap_or(u64::MAX);
             tally.named = tally.named.saturating_add(named);
+            for _ in &ends {
+                tally.count("an end that a real receipt names");
+            }
+        }
+    }
+    Ok(failures)
+}
+
+/// Whether `removal` cuts what voters confirmed: a voter of the root's owner
+/// signed it, and it names a last entry.
+fn is_a_cut(history: &History, removal: &EntryId) -> Outcome<bool> {
+    let Some(made) = history
+        .made
+        .iter()
+        .find(|made| made.entry.header().id() == *removal)
+    else {
+        return Ok(false);
+    };
+    let by_a_voter = (0..2)
+        .chain([DEVICE])
+        .any(|by| history.key(by).is_ok_and(|key| key.public() == made.key));
+    let Opened::Content(Content::Statement(statement)) = made.entry.open()? else {
+        return Ok(false);
+    };
+    Ok(by_a_voter
+        && matches!(*statement, Statement::Removal(removal) if !removal.last().is_empty()))
+}
+
+/// What a real voter confirmed: an entry that the voter showed as accepted when
+/// it signed a receipt that covers it.
+struct Confirmed {
+    entry: EntryId,
+    receipt: EntryId,
+}
+
+/// A server holds statements back, or shows their headers alone, and gives them
+/// out when it likes. Voters sign receipts meanwhile. Once a voter confirmed a
+/// change in a session, nothing that comes later takes it away, but a removal
+/// that says where to cut, the withdrawal of a grant, or a second entry with one
+/// number.
+fn held_back(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec<String>> {
+    let held: BTreeSet<EntryId> = history
+        .stated
+        .iter()
+        .filter(|_| dice.chance(45))
+        .map(|(id, _)| *id)
+        .collect();
+    let as_headers = dice.chance(50);
+    let mut nodes = Vec::new();
+    for by in 0..2 {
+        let who = *history.cast.get(by).ok_or("a voter")?;
+        nodes.push(history.w.mesh.clone_machine(who)?);
+    }
+    let mut order: Vec<Made> = history.made.clone();
+    // A voter has what it wrote itself. One that lost it forks its own chain,
+    // and that takes back what rests on its own word.
+    for (by, at) in nodes.iter().enumerate() {
+        let key = history.key(by)?.public();
+        for made in &order {
+            if made.key == key {
+                history.w.mesh.deliver(*at, &made.entry)?;
+            }
+        }
+    }
+    let mut confirmed: Vec<Confirmed> = Vec::new();
+    let mut failures = BTreeSet::new();
+    let rounds = 5_usize;
+    for round in 0..rounds {
+        let is_shown = round >= rounds.saturating_sub(2);
+        history.w.mesh.set_now(dice.pick(&CLOCKS)?);
+        dice.shuffle(&mut order);
+        for at in &nodes {
+            for _ in 0..3 {
+                for made in &order {
+                    let id = made.entry.header().id();
+                    if !is_shown && held.contains(&id) {
+                        if as_headers {
+                            history.w.mesh.deliver_header(*at, &made.entry)?;
+                        }
+                    } else if is_shown || !dice.chance(25) {
+                        history.w.mesh.deliver(*at, &made.entry)?;
+                    }
+                }
+            }
+            history.w.mesh.expire(*at)?;
+        }
+        failures.extend(still_there(history, &nodes, (&confirmed, is_shown), tally)?);
+        for (at, signer) in nodes.iter().enumerate() {
+            let key = history.key(at)?.public();
+            if history.w.mesh.node(*signer)?.is_frozen(&key) {
+                continue;
+            }
+            for root in history.roots.clone().into_iter().take(3) {
+                if history.w.mesh.node(*signer)?.owner_of(&root)?.is_none() {
+                    continue;
+                }
+                let receipt = history.w.mesh.receipt(*signer, root)?;
+                confirmed.extend(covered(history, *signer, &receipt)?);
+                for other in &nodes {
+                    history.w.mesh.deliver(*other, &receipt)?;
+                }
+            }
+        }
+        failures.extend(still_there(history, &nodes, (&confirmed, is_shown), tally)?);
+    }
+    for _ in &confirmed {
+        tally.count("held back: a change that a real voter confirmed");
+    }
+    Ok(failures.into_iter().collect())
+}
+
+/// The changes in sessions that `signer` shows and that its `receipt` covers.
+fn covered(history: &History, signer: Who, receipt: &Entry) -> Outcome<Vec<Confirmed>> {
+    let node = history.w.mesh.node(signer)?;
+    let Opened::Content(Content::Receipt(said)) = receipt.open()? else {
+        return Err("no receipt".into());
+    };
+    let mut found = Vec::new();
+    for wrote in &history.wrote {
+        let Some(record) = node.journal().entry(&wrote.entry)? else {
+            continue;
+        };
+        let header = record.header();
+        let is_covered = said
+            .heads()
+            .iter()
+            .any(|head| head.chain == header.chain() && head.number >= record.number());
+        let standing = node.standing_of(&wrote.entry);
+        // One that waits for more than the receipt is not confirmed yet.
+        if is_covered && standing.is_some_and(|standing| standing.is_settled()) {
+            found.push(Confirmed {
+                entry: wrote.entry,
+                receipt: receipt.header().id(),
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a voter of the owner signed two entries with one number.
+fn a_voter_forked(history: &History) -> bool {
+    let mut places = BTreeSet::new();
+    history.made.iter().any(|made| {
+        let header = made.entry.header();
+        let is_a_voter = (0..2).chain([DEVICE]).any(|by| {
+            history.key(by).is_ok_and(|key| key.public() == made.key)
+        });
+        is_a_voter && !places.insert((header.chain(), header.number()))
+    })
+}
+
+/// Fails for each change that a voter confirmed and that a node no longer
+/// shows, though it holds the receipt.
+fn still_there(
+    history: &History,
+    nodes: &[Who],
+    (confirmed, is_shown): (&[Confirmed], bool),
+    tally: &mut Tally,
+) -> Outcome<BTreeSet<String>> {
+    let mut failures = BTreeSet::new();
+    for at in nodes {
+        let node = history.w.mesh.node(*at)?;
+        for one in confirmed {
+            let holds = |id| -> Outcome<bool> {
+                let record = node.journal().entry(id)?;
+                Ok(record.is_some_and(|one| matches!(one.delivery(), Delivery::Full(_))))
+            };
+            if !holds(&one.receipt)? || !holds(&one.entry)? {
+                continue;
+            }
+            let standing = node.standing_of(&one.entry).ok_or("a held entry")?;
+            match &standing.verdict {
+                Verdict::Accepted => {
+                    let session = history.wrote.iter().find(|made| made.entry == one.entry);
+                    let is_over = session.is_some_and(|made| node.session(&made.session).is_none());
+                    tally.count(if is_over {
+                        "held back: still there, and the session is over"
+                    } else {
+                        "held back: still there"
+                    });
+                }
+                Verdict::Forked(_) | Verdict::Held => {
+                    tally.count("held back: gone by a second entry of its key");
+                }
+                Verdict::NotInForce(Lapse::Removed { statement, removal }) => {
+                    let ends = history
+                        .sessions
+                        .iter()
+                        .map(|(id, ..)| id)
+                        .chain(history.logins.iter().map(|(id, _)| id))
+                        .chain(history.pages.iter().map(|(id, _)| id))
+                        .chain(history.issuer_keys.iter().map(|(id, _)| id))
+                        .any(|id| id == statement);
+                    if !ends {
+                        tally.count("held back: gone with a grant that was withdrawn");
+                    } else if is_a_cut(history, removal)? {
+                        tally.count("held back: gone by a removal that says where to cut");
+                    } else {
+                        failures.insert(format!(
+                            "held back: {} was confirmed, and {removal} took it",
+                            one.entry
+                        ));
+                    }
+                }
+                // This node lacks what the voter had. Nothing was taken.
+                Verdict::Pending(_) if !is_shown => {
+                    tally.count("held back: waits for what is held back");
+                }
+                // The key of a voter is the owner's word, and a fork of it sets
+                // aside what it said.
+                Verdict::NotInForce(Lapse::SetAside { .. } | Lapse::Expired { .. })
+                    if a_voter_forked(history) =>
+                {
+                    tally.count("held back: gone with the word of a voter that forked");
+                }
+                other => {
+                    failures.insert(format!(
+                        "held back: {} was confirmed by {}, and is {other:?}",
+                        one.entry, one.receipt
+                    ));
+                }
+            }
         }
     }
     Ok(failures)
@@ -1878,7 +2217,8 @@ impl<'h> Browser<'h> {
     fn plainly(&self) -> Outcome<PlainUndo> {
         let set = stored(self.node.journal())?;
         let providers = &self.history.providers;
-        Ok(PlainUndo::of(&set, self.now, providers, self.root))
+        let level = |package: &str| Some(self.node.majors(&self.root, package)?.0);
+        Ok(PlainUndo::of(&set, self.now, providers, self.root, level))
     }
 
     fn compare(&mut self, tally: &mut Tally) -> Outcome {
@@ -1934,6 +2274,7 @@ impl<'h> Browser<'h> {
             transaction: Arc::clone(id),
             command: "Undo".into(),
             parts: dice.pick(&[Parts::All, Parts::Held])?,
+            older: dice.pick(&[Older::Refuse, Older::Empty])?,
         };
         let before = self.plainly()?;
         let fails = dice.chance(40);
@@ -1949,7 +2290,7 @@ impl<'h> Browser<'h> {
             done = undo(&mut self.node, self.root, self.session, &asked);
         }
         let after = self.plainly()?;
-        self.judge((&before, &after), &chosen, &done, tally)?;
+        self.judge((&before, &after), (&chosen, asked.older), &done, tally)?;
         if done.is_err() && !fails && taken_between(&before, &after).next().is_some() {
             self.failures.push(format!("{done:?}, and took something"));
         }
@@ -1990,7 +2331,7 @@ impl<'h> Browser<'h> {
     fn judge(
         &mut self,
         (before, after): (&PlainUndo, &PlainUndo),
-        chosen: &Done,
+        (chosen, older): (&Done, Older),
         done: &Result<Undone, UndoRefused>,
         tally: &mut Tally,
     ) -> Outcome {
@@ -2002,7 +2343,7 @@ impl<'h> Browser<'h> {
             Ok(_) => {
                 let name = (session, chosen.did.transaction.to_string());
                 let mut parts: BTreeSet<EntryId> = before.parts(&name).into_iter().collect();
-                parts.retain(|id| !before.is_undone(id));
+                parts.retain(|id| !before.is_undone(id) && !before.is_above(id));
                 let changed: BTreeSet<EntryId> = taken_between(before, after).collect();
                 let is_right = if chosen.is_undo {
                     tally.count("real: an undo is undone");
@@ -2022,7 +2363,29 @@ impl<'h> Browser<'h> {
             {
                 tally.count("real: refused as the list says");
             }
-            Err(UndoRefused::InTheWay(_)) => tally.count("real: in the way"),
+            Err(UndoRefused::InTheWay(blocked)) => {
+                let Some(by) = blocked.by else {
+                    self.failures.push("nothing is in the way".to_owned());
+                    return Ok(());
+                };
+                tally.count("real: in the way");
+                // What the person did later is undone first. So it can be.
+                let own = done_by(&self.node, self.root, &self.person)?;
+                let own = own.iter().find(|done| done.changes.contains(&by));
+                if let Some(why) = own.and_then(|done| done.refused.as_ref()) {
+                    match why {
+                        NotUndone::Unfinished => tally.count("real: an open one is in the way"),
+                        NotUndone::Lacks(_) => tally.count("real: one with a part away"),
+                        NotUndone::Fixed => tally.count("real: a fixed one is in the way"),
+                        _ => self
+                            .failures
+                            .push(format!("{by} is in the way, and {why:?}")),
+                    }
+                }
+            }
+            Err(UndoRefused::OlderMajor(_)) if older == Older::Refuse => {
+                tally.count("real: a value of an older major");
+            }
             Err(UndoRefused::Write(_)) => tally.count("real: no right to write it"),
             Err(other) => self
                 .failures
@@ -2302,6 +2665,7 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
         failures.extend(undone_for_real(&history, &mut dice, tally)?);
     }
     failures.extend(talk(&history, &mut dice, tally)?);
+    failures.extend(held_back(&mut history, &mut dice, tally)?);
     failures.extend(real_receipts(&mut history, &mut dice, tally)?);
     tally.histories = tally.histories.saturating_add(1);
     if failures.is_empty() {
@@ -2406,6 +2770,10 @@ fn every_node_judges_sessions_as_the_plain_function_does() -> Outcome {
             "a proof not accepted",
             "a request heard",
             "a request not heard",
+            "an end that a real receipt names",
+            "held back: a change that a real voter confirmed",
+            "held back: still there",
+            "held back: still there, and the session is over",
         ] {
             assert!(
                 tally.endings.contains_key(reached),
@@ -2455,6 +2823,7 @@ fn an_undo_whose_commit_fails_at_any_step_goes_on_when_it_is_asked_for_again() -
                 transaction: id.into(),
                 command: "Undo".into(),
                 parts: Parts::All,
+                older: Older::Refuse,
             };
             let finish = |browser: &mut Browser<'_>| -> Result<Entry, WriteError> {
                 let plain = browser
