@@ -111,12 +111,15 @@ def show(line):
 
 
 class Sequence:
-    """One scenario. `then` maps a list to those that may follow it. `extra` is what else may be decided: "both" for a
+    """One scenario. `then` maps a list to those that may follow it. `later` is the number of rounds under every list but
+    the first. Without `learn` nobody takes over a finished decision, which only leaves out states. `extra` is what else may be decided: "both" for a
     change of the list and an ordinary one in one decision, "K" for the removal, "M" for the level."""
 
     def __init__(self, nodes, base, V, K, then=None, extra=(), drop=(), ordinary=("x", "z"), accept=False, lost=(),
-                 can=(), premise="reach", signers="", bad=None, reach=None, new=None, safety=True, ranks=(1,)):
+                 can=(), premise="reach", signers="", bad=None, reach=None, new=None, safety=True, ranks=(1,),
+                 later=None, learn=True):
         self.nodes, self.N, self.V, self.K = nodes, len(nodes), V, K
+        self.later, self.learn = later or K, learn
         self.ix = {c: i for i, c in enumerate(nodes)}
         self.base, self.then, self.extra, self.drop = base, then or {}, extra, frozenset(drop)
         assert self.drop <= RULES.keys(), self.drop - RULES.keys()
@@ -200,8 +203,9 @@ class Sequence:
             self._cmp[k] = out
         return self._cmp[k]
 
-    def rounds(self, phase):
-        return (self.K,) if phase == "top" else range(1, self.K) if phase == "base" else range(1, self.K + 1)
+    def rounds(self, phase, at):
+        k = self.later if at else self.K
+        return (k,) if phase == "top" else range(1, k) if phase == "base" else range(1, k + 1)
 
     # ---- what a voter keeps ----------------------------------------------------------------------
     def holds(self, me, line, i=None, **kw):
@@ -453,7 +457,7 @@ class Sequence:
                 continue
 
             # Sentences 1 and 9: learn finished decisions, from a holder or from votes.
-            for j, u in enumerate(s):
+            for j, u in enumerate(s if self.learn else ()):
                 if u[LINE] != line and not u[GAP] and self.beats(u[LINE], line):
                     go(f"{nm[i]} gets {show(u[LINE])} from {nm[j]}", 1 << j, i,
                        self.holds(me, u[LINE], i, GAP=False))
@@ -463,7 +467,7 @@ class Sequence:
                     if below == line or "no-hash-below" in D and len(below) == len(line) and \
                             len(self.lid(below)) == len(self.lid(line)):
                         tally.setdefault((0 if "mixed-rounds" in D else n, value), set()).add(q)
-            for (n, value), qs in tally.items():
+            for (n, value), qs in tally.items() if self.learn else ():
                 groups = [frozenset((q,)) for q in qs] if "minority-decides" in D else self.quorums(self.list(line))
                 for Q in groups:
                     if Q <= qs:
@@ -498,7 +502,7 @@ class Sequence:
             # Sentence 6: promise a round of the list in force.
             if "torn-promise" in D and me[READ] is None and me[W] is None:
                 go(f"{nm[i]} reads its kept vote for a promise", 0, i, put(me, READ=("p", me[W])))
-            for n in self.rounds(phase):
+            for n in self.rounds(phase, at):
                 if n > me[P]:
                     torn = me[READ] and me[READ][0] == "p"
                     w = me[READ][1] if torn else me[W]
@@ -514,7 +518,7 @@ class Sequence:
                    put(self.signed(me, w), P=max(me[P], w[1])))
             for o, u in enumerate(s):
                 for w in u[PROPS] if o != i else ():
-                    if w[1] not in self.rounds(phase):
+                    if w[1] not in self.rounds(phase, self.seat(i, w[0])[0]):
                         continue
                     if w[0] != line and not self.beats(w[0], line):
                         continue
@@ -535,7 +539,7 @@ class Sequence:
         D, nm = self.drop, self.nodes
         if me[GAP]:
             return
-        for n in self.rounds(phase):
+        for n in self.rounds(phase, at):
             if any(o != i and w[1] == n and self.seat(o, w[0])[0] == at for o, u in enumerate(s) for w in u[PROPS]):
                 continue            # the round is another proposer's (4)
             older = "promises-outlive-list" in D
@@ -649,7 +653,7 @@ class Sequence:
         nm, line, at = self.nodes[i] + " (dishonest)", me[LINE], self.lid(me[LINE])
         for u in s:
             for w in u[PROPS]:
-                if w[0] == line and w[1] in self.rounds(phase) and w not in me[VOTES]:
+                if w[0] == line and w[1] in self.rounds(phase, at) and w not in me[VOTES]:
                     if any(a[:2] == w[:2] for a in me[VOTES]) and "double" not in self.can:
                         continue
                     if w[1] < me[P] and "late" not in self.can:
@@ -664,7 +668,7 @@ class Sequence:
                     if a not in me[PROPS] and self.allowed(s, a):
                         go(f"{nm} proposes {show((value,))} too in its round {a[1]}", 0, i,
                            put(me, PROPS=me[PROPS] | {a}, VOTES=me[VOTES] | {a}))
-        for n in self.rounds(phase):
+        for n in self.rounds(phase, at):
             if n > me[P]:
                 if "hide" in self.can and me[W]:
                     go(f"{nm} promises round {n} and hides its vote", 0, i,
@@ -819,14 +823,15 @@ scenario("3 voters, 1 place, rounds 1-3", "fixed", (
     "promise-in-memory", "vote-in-memory", "torn-promise", "torn-vote", "sign-below-promise", "minority-promises",
     "free-choice", "take-lowest", "proposer-exempt", "two-in-a-round", "vote-no-promise", "minority-decides"),
     V=1, K=3, **ABC)
-scenario("3 voters, 1 place, rounds 1-4", "fixed", ("mixed-rounds",), V=1, K=4, **ABC)
+scenario("3 voters, 1 place, rounds 1-4", "fixed", ("mixed-rounds",), V=1, K=4, learn=False, **ABC)
 scenario("3 voters, 2 places, rounds 1-2", "fixed", ("above-unfinished", "hides-finished", "free-choice"), V=2, K=2,
          **ABC)
 scenario("4 voters, 1 place, rounds 1-2", "fixed", V=1, K=2, nodes="ABCD", base="ABCD")
 scenario("5 voters, 1 place, rounds 1-2", "fixed", V=1, K=2, nodes="ABCDE", base="ABCDE")
 scenario("1 voter, 3 places, rounds 1-2", "fixed", V=3, K=2, nodes="A", base="A")
 
-scenario("ABC to BCD, 2 places, rounds 1-2", "change", ("promises-outlive-list",), V=2, K=2,
+scenario("ABC to BCD, 2 places, rounds 1-2, then 1", "change", V=2, K=2, later=1, **SHIFT)
+scenario("ABC to BCD, 2 places, round 1, then 1-2", "change", ("promises-outlive-list",), V=2, K=1, later=2,
          extra=("both",), **SHIFT)
 scenario("ABC to BCD, 3 places, round 1", "change", V=3, K=1, **SHIFT)
 scenario("AB to BC, 3 places, rounds 1-2", "change", V=3, K=2, **SMALL)
@@ -841,7 +846,8 @@ scenario("A to AB to ABC to AB to A, 5 places, round 1", "change", V=5, K=1, nod
 
 scenario("ABC to BC or AB, 2 places, rounds 1-2", "rival", V=2, K=2, nodes="ABC", base="ABC",
          then={"ABC": ("BC", "AB")})
-scenario("ABC to BCD or ABD, 1 place, rounds 1-3", "rival", ("free-choice", "sign-below-promise"), V=1, K=3, **RIVAL)
+scenario("ABC to BCD or ABD, 1 place, rounds 1-3", "rival", ("free-choice", "sign-below-promise"), V=1, K=3,
+         learn=False, **RIVAL)
 scenario("ABC to BCD or ABD, then the other, 3 places", "rival", V=3, K=1, ordinary=("x",), nodes="ABCD", base="ABC",
          then={"ABC": ("BCD", "ABD"), "BCD": ("ABD",), "ABD": ("BCD",)})
 
