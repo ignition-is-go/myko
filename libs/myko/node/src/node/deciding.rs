@@ -17,7 +17,7 @@ use myko_entry::{
     Majors, Mark, Memory, Message, Motion, NodeId, OwnRound, Proposal, RecordId, RecordVersion,
     Root, Round, SignedReads, Signer, Term, WallTime,
 };
-use myko_journal::{Journal, JournalError, Note};
+use myko_journal::{Journal, JournalError, Note, NoteEdit};
 
 use super::{Draft, Node, WriteError};
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
     marks::Marks,
     standing::{Body, engine::Engine},
     strict::{Attempt, Choice, ProposalRefused, Seat, Unsigned, newer, next},
-    verdict::{Refusal, Verdict},
+    verdict::Verdict,
 };
 
 /// What came of one call: the messages to send, and what the caller learned.
@@ -44,8 +44,8 @@ pub enum Outcome {
     ///
     /// There is none when this node's own chain is forked. The node keeps the
     /// finished version then, and another node carries it with
-    /// [`Node::carry`]. There is none either when a later version is finished
-    /// already and another entry carries this one.
+    /// [`Node::carry`]. There is none either when an entry that this node
+    /// holds carries this version or a later one already.
     Decided {
         finished: Box<Finished>,
         entry: Option<Box<Entry>>,
@@ -371,9 +371,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The first signature of its own that this node was shown since it was
     /// opened, and that its journal does not count.
-    #[must_use]
-    pub const fn forgotten(&self) -> Option<Mark> {
-        self.forgotten
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn forgotten(&self) -> Result<Option<Mark>, JournalError> {
+        self.running()?;
+        Ok(self.forgotten)
     }
 
     /// Looks for a signature of its own in a decision that an entry under
@@ -413,6 +417,46 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if let Some(mark) = shown {
             self.forgot(mark);
         }
+    }
+
+    /// Whether an entry carries this version of `record`, or a later one.
+    fn is_carried(&self, record: &RecordId, version: RecordVersion) -> bool {
+        self.engine
+            .newest_decided(record)
+            .is_some_and(|(_, decision)| decision.record >= version)
+    }
+
+    /// Ends the tries for a version that an entry carries by now. A walk or a
+    /// peer may bring the entry, and may bring what permits it later. It
+    /// counts as if the version was decided here: [`Node::newest`] answers it,
+    /// and this node signs for no other change at that version.
+    ///
+    /// A try that led a round to that version keeps the round, since the next
+    /// version can be proposed in it.
+    pub(super) fn end_overtaken(&mut self) -> Result<(), JournalError> {
+        let over: Vec<RecordId> = self
+            .deciding
+            .attempts
+            .iter()
+            .filter(|(record, attempt)| {
+                attempt
+                    .aims_at
+                    .is_some_and(|version| self.is_carried(record, version))
+            })
+            .filter(|(record, attempt)| {
+                let memory = self
+                    .deciding
+                    .memory(&self.engine, &self.identity.node, record);
+                seat(&self.engine, &self.identity, &self.marks, &record.root())
+                    .is_none_or(|seat| !attempt.holds_the_round(&seat, &memory))
+            })
+            .map(|(record, _)| record.clone())
+            .collect();
+        for record in over {
+            self.leave_round(&record)?;
+            self.deciding.attempts.remove(&record);
+        }
+        Ok(())
     }
 
     /// Hears that the own round of `voter` is `own`. A voter behind this
@@ -484,7 +528,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             version,
         };
         let stated = says_it_reads(&self.build, &seat, &following, packages);
-        self.store(None)?;
+        self.store(Vec::new())?;
         Ok(Step::sending(from, Message::Reads { term, stated }))
     }
 
@@ -734,6 +778,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Outcome::NotNext(memory.finished.map(Box::new)).into());
         }
         let now = self.env.clock.now();
+        let aims_at = wish
+            .as_ref()
+            .map(|(version, _)| *version)
+            .or_else(|| next(memory.finished.as_ref()));
         // What the voters said they read for the try before.
         let said = self
             .deciding
@@ -744,6 +792,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if let Some(attempt) = self.deciding.attempts.get_mut(&record)
             && attempt.holds_the_round(&seat, &memory)
         {
+            attempt.aims_at = aims_at;
             attempt.wish_for(&seat, wish, said);
             attempt.since = now;
             return self.propose(&record);
@@ -763,6 +812,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             },
         };
         let mut attempt = Attempt::new(term.clone(), None, now);
+        attempt.aims_at = aims_at;
         // A level that follows a version this node does not know finished
         // waits for it, and then the voters are asked.
         let is_next = wish
@@ -865,18 +915,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Takes a version that this node's proposal decided, and goes on to the
     /// motion it was asked for when that is another one.
     fn decided(&mut self, record: &RecordId, finished: Finished) -> Result<Step, WriteError> {
-        let entry = match self.carry(record.root(), &finished) {
-            Ok(entry) => Some(Box::new(entry)),
-            // NOTE(ts): the voters decided, whether or not this node can say
-            // so in its own chain. It keeps the finished record instead.
-            Err(WriteError::NotAccepted(Verdict::Held)) => {
-                self.remember(record, finished.clone())?;
-                None
-            }
-            // NOTE(ts): a vote came late. Another node wrote this version and
-            // a later one is finished, so there is nothing to write.
-            Err(WriteError::NotAccepted(Verdict::Refused(Refusal::StaleRecordVersion))) => None,
-            Err(error) => return Err(error),
+        let entry = if self.is_carried(record, finished.version()) {
+            // Its votes came after an entry with the version did, or a later
+            // one is finished. There is nothing to write.
+            None
+        } else {
+            self.carry_or_remember(record, &finished)?
         };
         let after = finished.version().next();
         let goes_on = self.deciding.attempts.get(record).is_some_and(|attempt| {
@@ -895,6 +939,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
             entry,
         });
         Ok(step)
+    }
+
+    /// Writes the entry for a version that this node's proposal decided. The
+    /// voters decided, whether or not this node can say so in its own chain.
+    /// When it cannot, it keeps the finished version instead.
+    fn carry_or_remember(
+        &mut self,
+        record: &RecordId,
+        finished: &Finished,
+    ) -> Result<Option<Box<Entry>>, WriteError> {
+        match self.carry(record.root(), finished) {
+            Ok(entry) => Ok(Some(Box::new(entry))),
+            Err(WriteError::NotAccepted(Verdict::Held)) => {
+                self.remember(record, finished.clone())?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Keeps a finished version another node decided, and ends the try that
@@ -958,20 +1020,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // NOTE(ts): a proposal that comes again is signed again, and that
         // moves nothing but the count.
         if self.deciding.memories.get(record) == Some(&memory) {
-            return self.store(None);
+            return self.store(Vec::new());
         }
-        self.store(Some(Note {
+        let note = Note {
             name: record.to_bytes(),
             value: memory.encode(),
-        }))?;
+        };
+        self.store(vec![note.into()])?;
         self.deciding.memories.insert(record.clone(), memory);
         Ok(())
     }
 
-    /// Commits `note` with the count of what this node signed, when either is
-    /// not in the journal yet.
-    fn store(&mut self, note: Option<Note>) -> Result<(), JournalError> {
-        let notes: Vec<_> = note.into_iter().chain(self.marks.unstored()).collect();
+    /// Commits `notes` with the count of what this node signed, when either
+    /// is not in the journal yet. Every note that comes with no entry of its
+    /// own is written here. The entries it speaks of were committed before.
+    pub(super) fn store(&mut self, mut notes: Vec<NoteEdit>) -> Result<(), JournalError> {
+        notes.extend(self.marks.unstored().map(NoteEdit::Keep));
         if notes.is_empty() {
             return Ok(());
         }
@@ -984,10 +1048,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Stores this node's own round of `record`, and none of the rest that it
     /// keeps, since that is as it was.
     fn keep_round(&mut self, record: &RecordId, own: OwnRound) -> Result<(), JournalError> {
-        self.store(Some(Note {
+        let note = Note {
             name: record.round_to_bytes(),
             value: own.encode(),
-        }))?;
+        };
+        self.store(vec![note.into()])?;
         let memory = self.deciding.memories.entry(record.clone()).or_default();
         memory.promised = memory.promised.max(Some(own));
         Ok(())

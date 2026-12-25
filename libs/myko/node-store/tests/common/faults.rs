@@ -10,7 +10,7 @@ use std::{
 };
 
 use myko_entry::{ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, Note, Record};
+use myko_journal::{Journal, JournalError, Note, NoteEdit, Record};
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node_store::{DataFolder, NodeStore, StoreOptions};
 
@@ -126,7 +126,11 @@ impl Journal for Faulty {
         self.inner.start()
     }
 
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         self.wait_for_the_disk();
         std::thread::sleep(Duration::from_millis(
             self.faults.delay.load(Ordering::SeqCst),

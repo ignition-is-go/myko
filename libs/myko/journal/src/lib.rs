@@ -63,6 +63,15 @@ impl Record {
         Self { durable, shelf }
     }
 
+    /// The record with its header alone.
+    #[must_use]
+    pub fn withhold(self) -> Self {
+        Self {
+            durable: self.durable.withhold(),
+            ..self
+        }
+    }
+
     #[must_use]
     pub const fn durable(&self) -> &Durable {
         &self.durable
@@ -85,11 +94,27 @@ impl Record {
 }
 
 /// A small value a node keeps under a name and writes over, such as what it
-/// promised as a voter. The journal does not read either.
+/// promised as a voter, or how far it copied a root. The journal does not
+/// read either.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     pub name: Vec<u8>,
     pub value: Vec<u8>,
+}
+
+/// What a commit does to one note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteEdit {
+    /// Stores the note over the one with its name.
+    Keep(Note),
+    /// Removes the note with this name, if there is one.
+    Remove(Vec<u8>),
+}
+
+impl From<Note> for NoteEdit {
+    fn from(note: Note) -> Self {
+        Self::Keep(note)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -119,13 +144,22 @@ pub trait Journal {
         self.commit_noted(batch, Vec::new())
     }
 
-    /// Stores `batch` as [`Journal::commit`] does, and each note over the one
-    /// with its name: all of it, or none.
+    /// Stores `batch` as [`Journal::commit`] does, and makes the edits to the
+    /// notes in their order: all of it, or none.
+    ///
+    /// This is the one way to write a note. A note can speak of entries, those
+    /// of `batch` and any committed before. So a journal that holds entries
+    /// back stores them in the same step, and no note is ever on the disk
+    /// without an entry that it speaks of.
     ///
     /// # Errors
     ///
     /// Returns an error unless all of it is durable.
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError>;
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError>;
 
     /// A second handle on this journal for a thread that only reads. It sees
     /// each commit once that is durable, and a commit under way does not hold

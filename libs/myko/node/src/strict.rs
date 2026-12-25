@@ -515,6 +515,8 @@ fn lacks_ready(motion: &Motion) -> bool {
 pub struct Attempt {
     pub term: Term,
     pub wish: Option<(RecordVersion, Motion)>,
+    /// The version it tries to get decided. It is over once that is known.
+    pub aims_at: Option<RecordVersion>,
     pub since: WallTime,
     heard: BTreeMap<NodeId, Promised>,
     promises: Vec<Promise>,
@@ -531,6 +533,7 @@ impl Attempt {
         Self {
             term,
             wish,
+            aims_at: None,
             since,
             heard: BTreeMap::new(),
             promises: Vec::new(),

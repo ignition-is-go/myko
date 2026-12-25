@@ -62,7 +62,7 @@ impl Bench {
     }
 
     fn time(&mut self, what: &str, removals: &[Entry]) -> Outcome {
-        let judged = self.w.mesh.node(self.reader)?.judgments();
+        let judged = self.w.mesh.node(self.reader)?.judgments()?;
         let start = Instant::now();
         for removal in removals {
             self.w.mesh.deliver(self.reader, removal)?;
@@ -74,7 +74,7 @@ impl Bench {
             self.w
                 .mesh
                 .node(self.reader)?
-                .judgments()
+                .judgments()?
                 .saturating_sub(judged)
         );
         Ok(())

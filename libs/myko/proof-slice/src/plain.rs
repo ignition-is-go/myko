@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     Access, ActsBy, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    EntityRef, EntryId, Following, FoundPrincipal, Holder, ListVersion, Member, NodeId, NodeList,
-    Opened, Place, PrincipalId, PublicKey, Receipt, RecordVersion, Removal, Removed, Root, RuleSet,
-    Sequence, Statement, Subject, TypeName, WallTime,
+    EntityRef, EntryId, Following, FoundPrincipal, Grant, Holder, ListVersion, Member, NodeId,
+    NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordVersion, Removal, Removed,
+    Root, RuleSet, Sequence, Statement, Subject, TypeName, WallTime,
 };
 use myko_node::{Standing, Verdict};
 
@@ -650,6 +650,11 @@ impl Set {
             self.member(principal, one.key)
                 .is_some_and(|member| member.node == change.writer)
         };
+        // Any grant lets its holder say what its own build reads.
+        let covers = |grant: &Grant| {
+            grant.allows(Access::Write, &change.ty, &change.subject)
+                || Control::reads(&change.writer) == (change.ty.clone(), change.subject.clone())
+        };
         match change.by {
             ActsBy::Designation(list) => {
                 list == ListVersion::FIRST && change.made_for == owner && listed(owner)
@@ -659,7 +664,7 @@ impl Set {
                     && listed(change.made_for)
                     && matches!(self.statement(one.root, grant), Some(Statement::Grant(grant))
                         if grant.holder == Holder::Principal(change.made_for)
-                            && grant.allows(Access::Write, &change.ty, &change.subject))
+                            && covers(grant))
             }
             ActsBy::Statement(id) => {
                 (NodeId::of_first_key(&one.key) == change.writer || listed(owner))
@@ -667,8 +672,7 @@ impl Set {
                     && match self.statement(one.root, id) {
                         Some(Statement::ActsFor(acts)) => acts.node == change.writer,
                         Some(Statement::Grant(grant)) => {
-                            grant.holder == Holder::Node(change.writer)
-                                && grant.allows(Access::Write, &change.ty, &change.subject)
+                            grant.holder == Holder::Node(change.writer) && covers(grant)
                         }
                         Some(Statement::Lending(lending)) => {
                             lending.node == change.writer

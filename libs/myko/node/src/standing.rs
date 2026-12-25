@@ -61,7 +61,7 @@ use myko_entry::{
     Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Decision, Delivery,
     Durable, EntryId, Following, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId,
     NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordId, RecordVersion, Removal,
-    Removed, Roles, Root, RuleSet, Sequence, Span, Statement, WallTime, is_majority,
+    Removed, Roles, Root, RuleSet, Sequence, Span, Statement, TypeName, WallTime, is_majority,
 };
 use myko_journal::Shelf;
 
@@ -105,6 +105,8 @@ impl Standing {
             Verdict::Pending(_)
             | Verdict::Unjudged(_)
             | Verdict::Refused(_)
+            // Said of what is handed over, and never of a kept entry.
+            | Verdict::NotCopied(_)
             | Verdict::Duplicate => Shelf::Quarantined,
         }
     }
@@ -199,6 +201,11 @@ impl Kept {
     /// removal or a receipt.
     pub(crate) const fn is_hidden(&self) -> bool {
         matches!(self.body, Body::Withheld | Body::Unread(_))
+    }
+
+    /// Whether it is a change of something of type `ty`.
+    pub(crate) fn is_change_of(&self, ty: &TypeName) -> bool {
+        matches!(&self.body, Body::Read(Content::Change(change)) if change.ty == *ty)
     }
 
     pub(crate) fn statement(&self) -> Option<&Statement> {
@@ -315,7 +322,7 @@ fn designated(nodes: &NodeList, key: &PublicKey) -> bool {
 }
 
 /// Whether `key` is the key of a voter on `nodes`.
-fn votes(nodes: &NodeList, key: &PublicKey) -> bool {
+pub fn votes(nodes: &NodeList, key: &PublicKey) -> bool {
     nodes
         .members()
         .iter()
@@ -715,7 +722,12 @@ fn permit_change<V: View>(
     let (key, root) = (&kept.key, &kept.root);
     let refused = |refusal: Refusal| Err(Verdict::Refused(refusal));
     let covers = |grant: &Grant| {
-        if grant.allows(Access::Write, &change.ty, &change.subject) {
+        // NOTE(ts): a holder of any grant may say what its own build reads.
+        // The level waits for every holder, so each must be able to answer.
+        let (reads, of_writer) = Control::reads(&change.writer);
+        if grant.allows(Access::Write, &change.ty, &change.subject)
+            || change.ty == reads && change.subject == of_writer
+        {
             Ok(())
         } else {
             refused(Refusal::OutsideGrant)
@@ -1097,7 +1109,7 @@ impl Force {
     }
 
     /// Whether it is a lapse that no arrival undoes.
-    fn is_cut_for_good(&self) -> bool {
+    pub fn is_cut_for_good(&self) -> bool {
         self.lapse.is_some() && self.rests == Rests::NOBODY
     }
 
@@ -1210,7 +1222,7 @@ fn is_outdated_copy<V: View>(view: &V, kept: &Kept) -> bool {
 }
 
 /// Whether `kept` sits at or past the fork of its chain.
-fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
+pub fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
     view.has_twin(kept)
         || view
             .fork_point(&kept.chain)

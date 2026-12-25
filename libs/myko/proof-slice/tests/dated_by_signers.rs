@@ -324,7 +324,7 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
         }
     }
     for (id, stands) in &whole {
-        let node = story.mesh.node(reader)?.standing_of(id);
+        let node = story.mesh.node(reader)?.standing_of(id)?;
         if node.as_ref() != Some(stands) || plainly.get(id) != Some(&Plain::of(stands)) {
             return Err(format!(
                 "{id}: {stands:?}, plainly {:?}, a node {node:?}",

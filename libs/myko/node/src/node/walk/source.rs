@@ -1,0 +1,906 @@
+//! What a source answers to an ask.
+//!
+//! It works out everything from the ask and from what it holds, and keeps
+//! nothing about the asker. What it gives is judged by the statements that
+//! stand here now.
+
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use myko_entry::{
+    ActsBy, Ask, ChainHead, ChainId, Counts, Delivery, EntityRef, EntryId, Holder, NodeId, Part,
+    Placing, PublicKey, Reply, Root, Scope, Sequence, Signer, Statement, Subject,
+};
+use myko_journal::{Journal, JournalError};
+
+use super::{
+    Places, change_of,
+    facts::{Facts, Label},
+    is_of, may_read, merged,
+};
+use crate::{
+    node::Node,
+    standing::{Body, Kept},
+};
+
+/// Whom a source answers.
+struct Asker<'a> {
+    key: &'a PublicKey,
+    /// Whether it may read everything under the root.
+    reads_all: bool,
+    /// What the source itself may read now. It passes on nothing else of
+    /// what it holds but what it wrote, so a node whose grant was withdrawn
+    /// stops serving what it still has.
+    own: &'a [Part],
+}
+
+/// A part an asker asks for, as the source sees it.
+struct Served {
+    /// Its place in the ask.
+    place: u64,
+    part: Part,
+    /// What the source finds in the start of a [`Part::Under`] now. The asker
+    /// may well want it, and works out for itself what more it wants.
+    members: Option<Arc<BTreeSet<EntityRef>>>,
+}
+
+impl Served {
+    fn has(&self, kept: &Kept) -> bool {
+        static NONE: BTreeSet<EntityRef> = BTreeSet::new();
+        is_of(kept, &self.part, self.members.as_deref().unwrap_or(&NONE))
+    }
+}
+
+/// Which part of an ask a reply can speak of the entries of.
+struct Window {
+    /// The asker lacks the foundings of the root.
+    bare: bool,
+    after: Option<ChainId>,
+    until: Option<ChainId>,
+}
+
+/// What a source says of one entry it was asked about.
+enum Said {
+    /// Its content.
+    Whole(EntryId, Vec<u8>),
+    /// The parts it is outside of, by their place in the ask, and which
+    /// entity it changes, when the source knows and was asked that.
+    Of(Vec<u64>, Option<Label<Placing>>),
+}
+
+/// Runs of counts that say one thing each.
+struct Tallied<K>(BTreeMap<K, Counts>);
+
+/// Which chains an asker is told of: those with a statement or a receipt,
+/// those with something of a part it asks for or that may have, and those it
+/// named an entry of, which it holds already.
+///
+/// It is asked of one chain after the other until the page is full, so a
+/// reply costs what it is about and not what there is.
+struct Relevant<'a, J, S> {
+    node: &'a Node<J, S>,
+    root: &'a Root,
+    all: bool,
+    stating: Option<&'a BTreeSet<ChainId>>,
+    /// The entries of the parts.
+    places: Vec<&'a Places>,
+    /// What this node cannot say of the parts.
+    facts: Vec<(&'a Part, Facts<'a>)>,
+    /// The chains with a header that is known to be of an entity of the parts.
+    /// It is worked out when a chain is there that nothing else speaks for.
+    lacking: OnceCell<BTreeSet<ChainId>>,
+}
+
+impl<'a, J: Journal, S: Signer> Relevant<'a, J, S> {
+    fn new(node: &'a Node<J, S>, root: &'a Root, parts: &'a [Served]) -> Self {
+        let mut of = BTreeSet::from([Part::Evidence]);
+        for served in parts {
+            match &served.part {
+                // NOTE(ts): who may ask for what an entity contains may read
+                // every entity, so it is told of every chain with one.
+                Part::Under(_) => drop(of.insert(Part::Of(Scope::Root))),
+                Part::These(these) => {
+                    of.extend(these.iter().map(|entity| {
+                        Part::subject(&entity.ty, &Subject::Entity(entity.id.clone()))
+                    }));
+                }
+                part => drop(of.insert(part.clone())),
+            }
+        }
+        Self {
+            node,
+            root,
+            all: parts.iter().any(|served| served.part == Part::All),
+            stating: node.walks.stating.get(root),
+            places: of
+                .iter()
+                .filter_map(|part| node.walks.places(root, part))
+                .collect(),
+            facts: parts
+                .iter()
+                .map(|served| (&served.part, node.facts(root, &served.part)))
+                .collect(),
+            lacking: OnceCell::new(),
+        }
+    }
+
+    /// `listed` is what the asker named of the chain.
+    fn has(&self, chain: &ChainId, listed: &[EntryId]) -> bool {
+        self.all
+            || self.stating.is_some_and(|chains| chains.contains(chain))
+            || self.places.iter().any(|places| {
+                let from = (*chain, Sequence::FIRST, EntryId::LEAST);
+                let first = places.range(from..).next();
+                first.is_some_and(|(of, _, _)| of == chain)
+            })
+            || self.is_named_past_a_fork(chain)
+            || listed.iter().any(|id| self.node.holds(chain, id))
+            || self.hides(chain)
+    }
+
+    /// Whether a receipt may name an entry past a fork. A number says nothing
+    /// of those, so the asker gets the headers of such a chain.
+    fn is_named_past_a_fork(&self, chain: &ChainId) -> bool {
+        self.node.engine.fork_point(chain).is_some()
+            && self.node.engine.reported_of(self.root, chain).is_some()
+    }
+
+    /// Whether this node holds headers there that it cannot explain, or
+    /// entries that it cannot read. The asker is told of them, so that it
+    /// knows it lacks something.
+    fn hides(&self, chain: &ChainId) -> bool {
+        let engine = &self.node.engine;
+        engine
+            .unjudged(chain)
+            .filter_map(|id| engine.kept(id))
+            .any(|kept| kept.is_full() && kept.is_hidden())
+            || self.facts.iter().any(|(part, facts)| match part {
+                // What is about this node says nothing of the asker.
+                Part::Mine => false,
+                Part::Under(_) => engine.withheld(chain, None).next().is_some(),
+                _ => {
+                    self.node
+                        .unexplained(&facts.spots(), chain)
+                        .next()
+                        .is_some()
+                        || self.lacking().contains(chain)
+                }
+            })
+    }
+}
+
+impl<J: Journal, S: Signer> Relevant<'_, J, S> {
+    fn lacking(&self) -> &BTreeSet<ChainId> {
+        self.lacking.get_or_init(|| {
+            self.facts
+                .iter()
+                .filter(|(part, _)| !matches!(part, Part::Mine | Part::Under(_)))
+                .flat_map(|(_, facts)| self.node.lacking_of(facts))
+                .map(|(_, (chain, ..))| chain)
+                .collect()
+        })
+    }
+}
+
+impl<K: Ord> Tallied<K> {
+    /// Notes `key` of the entry counted `at`. Answers how many more runs that
+    /// takes.
+    fn costs(&self, key: &K, at: u64) -> usize {
+        let last = self.0.get(key).and_then(|runs| runs.last());
+        usize::from(last.is_none_or(|(_, end)| end.checked_add(1) != Some(at)))
+    }
+
+    fn add(&mut self, key: K, at: u64) {
+        let runs = self.0.entry(key).or_default();
+        match runs.last_mut() {
+            Some((_, end)) if end.checked_add(1) == Some(at) => *end = at,
+            _ => runs.push((at, at)),
+        }
+    }
+}
+
+/// The bytes one run of counts takes in a reply.
+const RUN_BYTES: usize = 16;
+/// About the bytes one label or one head takes in a reply.
+const NAME_BYTES: usize = 200;
+
+/// The entries of one chain that an asker has.
+struct Known {
+    /// It has every entry up to this number.
+    upto: Option<Sequence>,
+    /// Past a fork, the entries it has.
+    past: BTreeSet<EntryId>,
+}
+
+/// The deliveries of one reply, up to the room there is for them.
+struct Page {
+    entries: Vec<Vec<u8>>,
+    listed: BTreeSet<EntryId>,
+    space: usize,
+}
+
+impl Page {
+    const fn new(space: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            listed: BTreeSet::new(),
+            space,
+        }
+    }
+
+    /// Adds a delivery. Answers no when there is no space, and there is
+    /// always room for the first, so every reply gets the asker further.
+    fn push(&mut self, id: EntryId, bytes: Vec<u8>) -> bool {
+        if self.listed.contains(&id) {
+            return true;
+        }
+        if !self.entries.is_empty() && bytes.len() > self.space {
+            return false;
+        }
+        self.add(id, bytes);
+        true
+    }
+
+    fn add(&mut self, id: EntryId, bytes: Vec<u8>) {
+        self.space = self.space.saturating_sub(bytes.len());
+        self.listed.insert(id);
+        self.entries.push(bytes);
+    }
+
+    const fn has_room(&self) -> bool {
+        self.entries.is_empty() || self.space > 0
+    }
+
+    const fn spend(&mut self, bytes: usize) {
+        self.space = self.space.saturating_sub(bytes);
+    }
+}
+
+impl<J: Journal, S: Signer> Node<J, S> {
+    /// What the node with `key` may read under `root`, by the statements that
+    /// stand at this node now. Empty when it may read nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn readable(&self, root: &Root, key: &PublicKey) -> Result<Vec<Part>, JournalError> {
+        self.running()?;
+        Ok(self.may_be_read(root, key))
+    }
+
+    fn may_be_read(&self, root: &Root, key: &PublicKey) -> Vec<Part> {
+        let Ok(owner) = self.engine.owner(root) else {
+            return Vec::new();
+        };
+        if owner
+            .nodes
+            .members()
+            .iter()
+            .any(|member| member.key == *key)
+        {
+            return vec![Part::All];
+        }
+        let node = NodeId::of_first_key(key);
+        let through = self.engine.granted_through(root, key);
+        let mut parts: Vec<_> = self
+            .engine
+            .speaking(root, &node)
+            .into_iter()
+            .chain(through.into_iter().map(|(id, _)| id))
+            .filter_map(|id| match self.engine.statement(&id)? {
+                Statement::Grant(grant) => Some(Part::Of(grant.scope.clone()).plain()),
+                Statement::ActsFor(_) | Statement::Lending(_) => Some(Part::All),
+                _ => None,
+            })
+            .collect();
+        parts.sort();
+        parts.dedup();
+        parts
+    }
+
+    /// Answers what the node that signs with `asker` asks, in about `space`
+    /// bytes of entries. The connection must have proved that key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal fails. An ask this node does not
+    /// grant is not an error, and its answer does not say why.
+    pub fn serve(
+        &mut self,
+        asker: &PublicKey,
+        ask: &[u8],
+        space: usize,
+    ) -> Result<Vec<u8>, JournalError> {
+        self.expire()?;
+        let reply = match Ask::decode(ask) {
+            Ok(ask) => self.reply_to(asker, &ask, space)?,
+            Err(_) => Reply::Nothing,
+        };
+        Ok(reply.encode())
+    }
+
+    fn reply_to(&self, asker: &PublicKey, ask: &Ask, space: usize) -> Result<Reply, JournalError> {
+        let root = *ask.root();
+        if !self.serves(&root)? {
+            return Ok(Reply::Nothing);
+        }
+        let theirs = self.may_be_read(&root, asker);
+        let own = self.may_be_read(&root, &self.key());
+        if theirs.is_empty() {
+            return Ok(Reply::Nothing);
+        }
+        let to = Asker {
+            key: asker,
+            reads_all: theirs.contains(&Part::All),
+            own: &own,
+        };
+        let served = |parts: &[Part]| {
+            let mut seen = BTreeSet::new();
+            (0_u64..)
+                .zip(parts)
+                .filter(|(_, part)| may_read(&theirs, part) && seen.insert((*part).clone()))
+                .map(|(place, part)| Served {
+                    place,
+                    part: part.clone(),
+                    members: match part {
+                        Part::Under(start) => Some(self.tree.under(root, start)),
+                        _ => None,
+                    },
+                })
+                .collect::<Vec<_>>()
+        };
+        match ask {
+            Ask::Entries {
+                bare,
+                after,
+                until,
+                tips,
+                parts,
+                ..
+            } => {
+                let window = Window {
+                    bare: *bare,
+                    after: *after,
+                    until: *until,
+                };
+                self.give(&root, &to, &window, tips, &served(parts), space)
+            }
+            Ask::Named {
+                parts,
+                places,
+                runs,
+                lacks,
+                rests,
+                ..
+            } => {
+                // NOTE(ts): which entity an entry changes is told only to who
+                // may read every entity.
+                let every = Part::Of(Scope::Root);
+                let places = *places && may_read(&theirs, &every) && may_read(&own, &every);
+                let parts = served(parts);
+                let mut answer = Answering {
+                    node: self,
+                    to: &to,
+                    root,
+                    is_believed: self.engine.lists(&root, &self.key()),
+                    facts: parts
+                        .iter()
+                        .map(|one| self.facts(&root, &one.part))
+                        .collect(),
+                    parts: &parts,
+                    places,
+                    page: Page::new(space),
+                    by: Vec::new(),
+                    outside: Tallied(BTreeMap::new()),
+                    labels: Tallied(BTreeMap::new()),
+                    done: 0,
+                };
+                answer.all(runs, lacks, rests)?;
+                Ok(answer.reply())
+            }
+        }
+    }
+
+    /// Whether `kept` is a statement that names the asker. The asker is
+    /// given it whatever it asks for, since it says what the asker may do.
+    fn is_about(&self, kept: &Kept, asker: &PublicKey) -> bool {
+        let node = NodeId::of_first_key(asker);
+        match kept.statement() {
+            Some(Statement::Grant(grant)) => match &grant.holder {
+                Holder::Node(holder) => *holder == node,
+                Holder::Principal(principal) => {
+                    self.engine.principal(principal).is_some_and(|founding| {
+                        let mut members = founding.nodes.members().iter();
+                        members.any(|member| member.key == *asker)
+                    })
+                }
+            },
+            Some(Statement::ActsFor(acts)) => acts.node == node,
+            // An offer is for the borrower to accept, on any of its nodes.
+            Some(Statement::Lending(lending)) => {
+                lending.node == node || self.engine.lists(&kept.root, asker)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this node passes on the content of `kept`.
+    fn passes_on(&self, kept: &Kept, own: &[Part]) -> bool {
+        change_of(kept).is_none()
+            || kept.key == self.key()
+            || own.iter().any(|right| is_of(kept, right, &BTreeSet::new()))
+    }
+
+    /// Whether the asker is given the content of `kept`: it is of a part it
+    /// asked for, or says what the asker may do. One that this build cannot
+    /// read may be either, and goes to who may read everything.
+    fn is_for(&self, kept: &Kept, asker: &Asker<'_>, parts: &[Served]) -> bool {
+        self.passes_on(kept, asker.own)
+            && (parts.iter().any(|part| part.has(kept))
+                || self.is_about(kept, asker.key)
+                || asker.reads_all && is_unread(kept))
+    }
+
+    /// The bytes of `id` for the asker: whole when it is for it, and its
+    /// header otherwise.
+    fn delivery(
+        &self,
+        id: &EntryId,
+        asker: &Asker<'_>,
+        parts: &[Served],
+    ) -> Result<Option<Vec<u8>>, JournalError> {
+        let whole = self
+            .engine
+            .kept(id)
+            .is_some_and(|kept| self.is_for(kept, asker, parts));
+        Ok(self.journal.entry(id)?.map(|record| {
+            let durable = record.durable().clone();
+            if whole { durable } else { durable.withhold() }.stored_bytes()
+        }))
+    }
+
+    /// What of `chain` an asker has that lists `tips` of it.
+    fn known(&self, chain: &ChainId, tips: &[EntryId]) -> Known {
+        let tips = tips.iter().filter_map(|id| self.engine.kept(id));
+        let fork = self.engine.fork_point(chain);
+        let below = |number: Sequence| fork.is_none_or(|fork| number < fork);
+        let mut known = Known {
+            upto: None,
+            past: BTreeSet::new(),
+        };
+        for tip in tips {
+            let mut at = Some(tip);
+            while let Some(entry) = at {
+                if below(entry.number) {
+                    known.upto = known.upto.max(Some(entry.number));
+                    break;
+                }
+                if !known.past.insert(entry.id) {
+                    break;
+                }
+                at = entry.before.as_ref().and_then(|id| self.engine.kept(id));
+            }
+        }
+        known
+    }
+
+    /// Whether this node holds `id` in its place in `chain`. The answer to an
+    /// ask rests on nothing it holds elsewhere. A chain is of one root, so that
+    /// need not be looked at too.
+    fn holds(&self, chain: &ChainId, id: &EntryId) -> bool {
+        self.engine.is_linked(id)
+            && self
+                .engine
+                .kept(id)
+                .is_some_and(|kept| kept.chain == *chain)
+    }
+
+    /// Whether this node speaks of `chain` under `root`.
+    fn is_served(&self, root: &Root, chain: &ChainId) -> bool {
+        self.tells(root, chain) || Some(*chain) == self.own_chain(root)
+    }
+
+    /// The chains this node speaks of past `after`, by their id.
+    fn served_after(&self, root: &Root, after: Option<ChainId>) -> impl Iterator<Item = ChainId> {
+        let own = self.own_chain(root).filter(|own| Some(*own) > after);
+        merged(self.told_after(root, after), own.into_iter())
+    }
+
+    /// Its own chain, when it has an entry. Nothing names a lender before its
+    /// offer is accepted, and it gives the offer itself.
+    fn own_chain(&self, root: &Root) -> Option<ChainId> {
+        let own = ChainId::of(&self.key(), root);
+        self.engine.last(&own).map(|_| own)
+    }
+
+    fn give(
+        &self,
+        root: &Root,
+        asker: &Asker<'_>,
+        window: &Window,
+        tips: &[(ChainId, EntryId)],
+        parts: &[Served],
+        space: usize,
+    ) -> Result<Reply, JournalError> {
+        let is_asked = |chain: &ChainId| {
+            Some(*chain) > window.after && window.until.is_none_or(|until| *chain <= until)
+        };
+        let mut listed: BTreeMap<ChainId, Vec<EntryId>> = BTreeMap::new();
+        for (chain, entry) in tips.iter().filter(|(chain, _)| is_asked(chain)) {
+            listed.entry(*chain).or_default().push(*entry);
+        }
+        let mut page = Page::new(space);
+        let mut heads = Vec::new();
+        let mut more = false;
+        if window.bare {
+            // NOTE(ts): both, whatever the room. An asker that has the one
+            // without the other can judge nothing, and asks the same again.
+            for id in self.engine.foundings(root) {
+                if let Some(record) = self.journal.entry(&id)? {
+                    page.add(id, record.durable().stored_bytes());
+                }
+            }
+        }
+        let relevant = Relevant::new(self, root, parts);
+        for chain in self
+            .served_after(root, window.after)
+            .take_while(|chain| is_asked(chain))
+        {
+            let ids = listed.get(&chain).map_or(&[][..], Vec::as_slice);
+            if !relevant.has(&chain, ids) {
+                continue;
+            }
+            if !page.has_room() {
+                more = true;
+                break;
+            }
+            let known: Vec<_> = ids
+                .iter()
+                .filter(|id| self.holds(&chain, id))
+                .copied()
+                .collect();
+            if known.is_empty() && !ids.is_empty() {
+                let here = self.heads(&chain);
+                page.spend(NAME_BYTES.saturating_mul(here.len()));
+                heads.extend(here);
+                continue;
+            }
+            let known = self.known(&chain, &known);
+            if !self.give_chain(asker, chain, &known, parts, &mut page)? {
+                more = true;
+                break;
+            }
+        }
+        let walked = parts
+            .iter()
+            .filter(|served| {
+                // What is about the asker can be anywhere.
+                let part = match &served.part {
+                    Part::Mine => &Part::All,
+                    part => part,
+                };
+                may_read(asker.own, part) && self.facts(root, part).walked
+            })
+            .map(|served| served.place)
+            .collect();
+        Ok(Reply::Entries {
+            entries: page.entries,
+            walked,
+            heads,
+            more,
+        })
+    }
+
+    /// The last number of `chain` before a fork.
+    fn last_unforked(&self, chain: &ChainId) -> Option<Sequence> {
+        self.engine.fork_point(chain).map_or_else(
+            || self.engine.last(chain).map(|head| head.number),
+            Sequence::previous,
+        )
+    }
+
+    fn kept_at(&self, chain: &ChainId, number: Sequence) -> Option<&Kept> {
+        self.engine.kept(self.engine.at(chain, number).first()?)
+    }
+
+    fn heads(&self, chain: &ChainId) -> Vec<ChainHead> {
+        self.engine
+            .tips(chain)
+            .iter()
+            .filter_map(|id| Some(self.engine.kept(id)?.head()))
+            .collect()
+    }
+
+    /// Adds to `page` the entries of `chain` that the asker does not have, in
+    /// number order. Answers no when the page was full first.
+    fn give_chain(
+        &self,
+        asker: &Asker<'_>,
+        chain: ChainId,
+        known: &Known,
+        parts: &[Served],
+        page: &mut Page,
+    ) -> Result<bool, JournalError> {
+        for (_, id) in self.engine.line(&chain, known.upto) {
+            if known.past.contains(&id) {
+                continue;
+            }
+            if let Some(bytes) = self.delivery(&id, asker, parts)?
+                && !page.push(id, bytes)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `kept` is a grant to a principal whose nodes this node does
+    /// not know, so it may be about the asker.
+    fn may_be_about(&self, kept: &Kept) -> bool {
+        matches!(kept.statement(), Some(Statement::Grant(grant))
+            if matches!(&grant.holder, Holder::Principal(principal)
+                if self.engine.principal(principal).is_none()))
+    }
+
+    /// What `kept` rests on: for a change the statement it names and what that
+    /// in turn needs, and for a grant or an offer the founding of whom it is for
+    /// or from.
+    fn basis(&self, kept: &Kept) -> Vec<EntryId> {
+        let founding = |principal| self.engine.foundings(&Root::Principal(principal));
+        let Some(change) = change_of(kept) else {
+            return match kept.statement() {
+                Some(Statement::Grant(grant)) => match grant.holder {
+                    Holder::Principal(principal) => founding(principal),
+                    Holder::Node(_) => Vec::new(),
+                },
+                Some(Statement::Lending(lending)) => founding(lending.lender),
+                _ => Vec::new(),
+            };
+        };
+        // NOTE(ts): the statement first. An asker takes the founding of a
+        // principal once it holds what names that principal.
+        let mut basis = Vec::new();
+        let mut foundings = founding(change.made_for);
+        if let ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } = &change.by {
+            if let Some(Statement::Lending(lending)) = self.engine.statement(id) {
+                foundings.extend(founding(lending.lender));
+            }
+            if self
+                .engine
+                .kept(id)
+                .is_some_and(|stated| stated.root == kept.root && stated.statement().is_some())
+            {
+                basis.push(*id);
+            }
+        }
+        basis.extend(foundings);
+        basis
+    }
+}
+
+/// The answer to an ask that names entries, as it is put together.
+struct Answering<'a, J, S> {
+    node: &'a Node<J, S>,
+    to: &'a Asker<'a>,
+    root: Root,
+    /// Whether the asker believes this node about what a header hides.
+    is_believed: bool,
+    parts: &'a [Served],
+    /// What this node knows for each of the parts.
+    facts: Vec<Facts<'a>>,
+    places: bool,
+    page: Page,
+    by: Vec<ChainHead>,
+    outside: Tallied<u64>,
+    labels: Tallied<Option<Placing>>,
+    done: u64,
+}
+
+impl<'a, J: Journal, S: Signer> Answering<'a, J, S> {
+    /// Looks at everything named, in order, until the page is full.
+    fn all(
+        &mut self,
+        runs: &[(ChainId, Vec<(Sequence, Sequence)>)],
+        lacks: &[EntryId],
+        rests: &[EntryId],
+    ) -> Result<(), JournalError> {
+        for (chain, runs) in runs {
+            // NOTE(ts): a number says something of one branch, so of a chain
+            // that is forked here only what comes before.
+            let last = if self.node.is_served(&self.root, chain) {
+                self.node.last_unforked(chain).map_or(0, Sequence::get)
+            } else {
+                0
+            };
+            // NOTE(ts): below a fork a chain is one line. Whoever has the same
+            // entry at the last number has the same ones before it.
+            let end = runs.iter().map(|(_, to)| to.get().min(last)).max();
+            if let Some(kept) = end
+                .and_then(Sequence::new)
+                .and_then(|end| self.node.kept_at(chain, end))
+            {
+                self.page.spend(NAME_BYTES);
+                self.by.push(kept.head());
+            }
+            for (from, to) in runs {
+                let mut at = Some(*from);
+                while let Some(number) = at.filter(|at| at <= to && at.get() <= last) {
+                    let kept = self.node.kept_at(chain, number);
+                    if !self.look(kept)? {
+                        return Ok(());
+                    }
+                    at = number.next();
+                }
+                // What of the run is not held here takes no step.
+                let looked = last.min(to.get()).max(from.get().saturating_sub(1));
+                let left = to.get().saturating_sub(looked);
+                self.done = self.done.saturating_add(left);
+            }
+        }
+        for id in lacks {
+            let kept = self.node.engine.kept(id).filter(|kept| {
+                // A chain is of one root, so this leaves out every other.
+                self.node.engine.is_linked(id) && self.node.is_served(&self.root, &kept.chain)
+            });
+            if !self.look(kept)? {
+                return Ok(());
+            }
+        }
+        for id in rests {
+            if !self.rest(id)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether what takes `bytes` still fits. The first entry always does, so
+    /// every reply gets the asker further.
+    const fn fits(&self, bytes: usize) -> bool {
+        self.done == 0 || bytes <= self.page.space
+    }
+
+    /// Says what it can of one entry. Answers no, and says nothing, when the
+    /// page is full.
+    fn look(&mut self, kept: Option<&'a Kept>) -> Result<bool, JournalError> {
+        let said = match kept {
+            Some(kept) => self.say(kept)?,
+            None => Said::Of(Vec::new(), None),
+        };
+        match said {
+            Said::Whole(id, bytes) => {
+                if !self.fits(bytes.len()) {
+                    return Ok(false);
+                }
+                self.page.add(id, bytes);
+            }
+            Said::Of(outside, label) => {
+                let runs: usize = outside
+                    .iter()
+                    .map(|part| self.outside.costs(part, self.done))
+                    .sum();
+                let names = label.as_ref().map_or(0, |label| {
+                    self.labels
+                        .costs(&label.0, self.done)
+                        .saturating_mul(NAME_BYTES)
+                });
+                // NOTE(ts): a byte for each entry that was looked at, so that
+                // no ask has a source look at more than a reply is worth.
+                let bytes = runs
+                    .saturating_mul(RUN_BYTES)
+                    .saturating_add(names)
+                    .saturating_add(1);
+                if !self.fits(bytes) {
+                    return Ok(false);
+                }
+                self.page.spend(bytes);
+                for part in outside {
+                    self.outside.add(part, self.done);
+                }
+                if let Some(label) = label {
+                    self.labels.add(label.0, self.done);
+                }
+            }
+        }
+        self.done = self.done.saturating_add(1);
+        Ok(true)
+    }
+
+    fn say(&self, kept: &Kept) -> Result<Said, JournalError> {
+        if kept.is_full() && self.node.is_for(kept, self.to, self.parts) {
+            let record = self.node.journal.entry(&kept.id)?;
+            return Ok(record.map_or(Said::Of(Vec::new(), None), |record| {
+                Said::Whole(kept.id, record.durable().stored_bytes())
+            }));
+        }
+        // NOTE(ts): it says nothing of an entry that it cannot read itself.
+        if is_unread(kept) {
+            return Ok(Said::Of(Vec::new(), None));
+        }
+        let fork = self.node.engine.fork_point(&kept.chain);
+        let outside = self
+            .parts
+            .iter()
+            .zip(&self.facts)
+            .filter(|(part, _)| self.is_believed && !matches!(part.part, Part::Under(_)))
+            .filter(|(part, facts)| {
+                if part.part == Part::Mine {
+                    // NOTE(ts): it is not for the asker, or it would have
+                    // been given. Of a header nobody but the asker's own
+                    // principal can tell, so that stays open.
+                    kept.is_full() && !self.node.may_be_about(kept)
+                } else if kept.is_full() {
+                    !part.has(kept)
+                } else {
+                    facts.is_outside(kept, fork)
+                }
+            })
+            .map(|(part, _)| part.place)
+            .collect();
+        let label = if !self.places {
+            None
+        } else if kept.is_full() {
+            Some(Label(self.node.placing(kept)))
+        } else {
+            self.node
+                .walks
+                .labels
+                .get(&self.root)
+                .and_then(|labels| labels.label(kept, fork))
+                .map(|label| Label(label.0.cloned()))
+        };
+        Ok(Said::Of(outside, label))
+    }
+
+    /// Gives what an entry rests on, all of it or none, so an asker with
+    /// little room gets the whole basis of one entry with each reply.
+    fn rest(&mut self, id: &EntryId) -> Result<bool, JournalError> {
+        let kept = self.node.engine.kept(id).filter(|kept| {
+            kept.root == self.root
+                && self.node.engine.is_in_chain(id)
+                && (self.parts.iter().any(|part| part.has(kept))
+                    || self.node.is_about(kept, self.to.key))
+        });
+        let mut basis = Vec::new();
+        for id in kept.map(|kept| self.node.basis(kept)).unwrap_or_default() {
+            if !self.page.listed.contains(&id)
+                && let Some(record) = self.node.journal.entry(&id)?
+                && matches!(record.delivery(), Delivery::Full(_))
+            {
+                basis.push((id, record.durable().stored_bytes()));
+            }
+        }
+        let bytes = basis
+            .iter()
+            .map(|(_, bytes)| bytes.len())
+            .sum::<usize>()
+            .saturating_add(1);
+        if !self.fits(bytes) {
+            return Ok(false);
+        }
+        self.page.spend(1);
+        for (id, bytes) in basis {
+            self.page.add(id, bytes);
+        }
+        self.done = self.done.saturating_add(1);
+        Ok(true)
+    }
+
+    fn reply(self) -> Reply {
+        Reply::Named {
+            entries: self.page.entries,
+            by: self.by,
+            outside: self.outside.0.into_iter().collect(),
+            labels: self.labels.0.into_iter().collect(),
+            done: self.done,
+        }
+    }
+}
+
+/// Whether this build holds the content of `kept` and cannot say what it is.
+const fn is_unread(kept: &Kept) -> bool {
+    matches!(kept.body, Body::Unread(_) | Body::Malformed(_))
+}
