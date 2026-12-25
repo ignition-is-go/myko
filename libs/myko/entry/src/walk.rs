@@ -28,7 +28,7 @@ const EXTENT: &str = "myko/walk/extent/1";
 const LABELS: &str = "myko/walk/labels/1";
 const NEWEST: &str = "myko/walk/newest/1";
 const PARTS: &str = "myko/walk/parts/1";
-const BOOKMARK: &str = "myko/walk/bookmark/1";
+const BOOKMARK: &str = "myko/walk/bookmark/2";
 
 /// A part of what one root holds: what a node copies, and what it may read.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -441,26 +441,44 @@ impl Placing {
     }
 }
 
-/// Where a walk that was cut goes on.
+/// Where a walk that was cut goes on, and how it stood there.
+///
+/// It holds what the asker found out by itself and nothing that a source
+/// said, save which parts a source that is believed knows.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Bookmark {
+    pub place: Stop,
+    /// The walk had come to the end before, and was going through all of it
+    /// from the start.
+    pub again: bool,
+    /// The replies that brought nothing.
+    pub spent: u64,
+    /// The asker went past a chain whose entries it did not take.
+    pub skipped: bool,
+    /// The bytes of the least entry that there was no room for.
+    pub unfit: Option<u64>,
+}
+
+/// How far a walk came.
 ///
 /// A walk asks for the entries of every chain first, by chain id, and then
 /// about what it holds as headers. The variants are in that order, so the
 /// greater of two is further on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Bookmark {
+pub enum Stop {
     /// The source gave what it has of the chains up to `after`.
     Entries {
         after: Option<ChainId>,
         /// The parts that every reply since the first chain says the source
-        /// knows from the founding on. `None` before the first one.
+        /// knows from the founding on. `None` before the first one, and none
+        /// of a source that is not believed.
         walked: Option<BTreeSet<Part>>,
-        /// What to list of a chain of which the source knew none of the
-        /// newest entries.
-        known: BTreeMap<ChainId, BTreeSet<EntryId>>,
-        /// What it gave of such a chain, so it knows these.
+        /// The chains of which the source gave nothing past the newest
+        /// entries, so that the asker lists others.
+        known: BTreeMap<ChainId, LookBack>,
+        /// What it gave of such a chain and the asker holds, so it knows
+        /// these.
         shared: BTreeMap<ChainId, BTreeSet<EntryId>>,
-        /// Chains it gave whose signer nothing names.
-        strange: BTreeSet<ChainId>,
     },
     /// The headers from this one on are still to ask about.
     Headers(Next),
@@ -468,6 +486,16 @@ pub enum Bookmark {
     Follow(Next),
     /// The same for entries that wait for what they rest on.
     Rests(Next),
+}
+
+/// What an asker lists of a chain when its newest entries told the source
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LookBack {
+    /// Entries further and further back.
+    Older,
+    /// None, since the two chains differ from the first entry on.
+    Nothing,
 }
 
 /// The next entry to ask about. A walk names entries by chain and number
@@ -497,58 +525,62 @@ impl Next {
     }
 }
 
-fn write_listed(writer: &mut Writer, listed: &BTreeMap<ChainId, BTreeSet<EntryId>>) {
-    let listed: Vec<_> = listed.iter().collect();
-    writer.list(&listed, |writer, (chain, ids)| {
-        let ids: Vec<_> = ids.iter().copied().collect();
-        write_ids(writer.text(&chain.to_string()), &ids);
-    });
-}
-
-fn read_listed(reader: &mut Reader<'_>) -> Result<BTreeMap<ChainId, BTreeSet<EntryId>>, Malformed> {
-    let listed = reader.list("the chains", |reader| {
-        let chain = read_chain(reader)?;
-        let ids = reader.list("the entries", read_entry)?;
-        Ok((chain, ids.into_iter().collect()))
-    })?;
-    Ok(listed.into_iter().collect())
-}
-
 impl Bookmark {
-    /// Before the first chain.
-    pub const START: Self = Self::Entries {
+    /// Before the first chain, with nothing asked yet.
+    pub const START: Self = Self::at(Stop::Entries {
         after: None,
         walked: None,
         known: BTreeMap::new(),
         shared: BTreeMap::new(),
-        strange: BTreeSet::new(),
-    };
+    });
+
+    /// The first time that a walk comes to `place`.
+    #[must_use]
+    pub const fn at(place: Stop) -> Self {
+        Self {
+            place,
+            again: false,
+            spent: 0,
+            skipped: false,
+            unfit: None,
+        }
+    }
 
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut writer = Writer::new(BOOKMARK);
-        match self {
-            Self::Entries {
+        writer
+            .tag(u8::from(self.again))
+            .u64(self.spent)
+            .tag(u8::from(self.skipped))
+            .tag(u8::from(self.unfit.is_some()))
+            .u64(self.unfit.unwrap_or_default());
+        match &self.place {
+            Stop::Entries {
                 after,
                 walked,
                 known,
                 shared,
-                strange,
             } => {
                 write_chain(writer.tag(1), after.as_ref());
                 writer.tag(u8::from(walked.is_some()));
                 let walked: Vec<_> = walked.iter().flatten().collect();
                 writer.list(&walked, |writer, part| part.write(writer));
-                write_listed(&mut writer, known);
-                write_listed(&mut writer, shared);
-                let strange: Vec<_> = strange.iter().collect();
-                writer.list(&strange, |writer, chain| {
-                    writer.text(&chain.to_string());
+                let known: Vec<_> = known.iter().collect();
+                writer.list(&known, |writer, (chain, back)| {
+                    writer
+                        .text(&chain.to_string())
+                        .tag(u8::from(**back == LookBack::Nothing));
+                });
+                let shared: Vec<_> = shared.iter().collect();
+                writer.list(&shared, |writer, (chain, ids)| {
+                    let ids: Vec<_> = ids.iter().copied().collect();
+                    write_ids(writer.text(&chain.to_string()), &ids);
                 });
             }
-            Self::Headers(next) => next.write(writer.tag(2)),
-            Self::Follow(next) => next.write(writer.tag(3)),
-            Self::Rests(next) => next.write(writer.tag(4)),
+            Stop::Headers(next) => next.write(writer.tag(2)),
+            Stop::Follow(next) => next.write(writer.tag(3)),
+            Stop::Rests(next) => next.write(writer.tag(4)),
         }
         writer.finish()
     }
@@ -560,22 +592,41 @@ impl Bookmark {
     /// Refuses bytes in any other form.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
         let mut reader = Reader::new(bytes, BOOKMARK)?;
-        let bookmark = match reader.tag("where a walk goes on")? {
+        let again = read_flag(&mut reader, "whether it is the last pass")?;
+        let spent = reader.u64("the replies that brought nothing")?;
+        let skipped = read_flag(&mut reader, "whether a chain was left out")?;
+        let is_unfit = read_flag(&mut reader, "whether an entry had no room")?;
+        let unfit = reader.u64("the room it needs")?;
+        let place = match reader.tag("where a walk goes on")? {
             1 => {
                 let after = read_bound(&mut reader)?;
                 let is_walked = read_flag(&mut reader, "whether a reply came")?;
                 let walked = reader.list("the parts", Part::read)?;
-                Self::Entries {
+                let known = reader.list("the chains", |reader| {
+                    let chain = read_chain(reader)?;
+                    let is_nothing = read_flag(reader, "whether nothing is listed")?;
+                    let back = if is_nothing {
+                        LookBack::Nothing
+                    } else {
+                        LookBack::Older
+                    };
+                    Ok((chain, back))
+                })?;
+                let shared = reader.list("the chains", |reader| {
+                    let chain = read_chain(reader)?;
+                    let ids = reader.list("the entries", read_entry)?;
+                    Ok((chain, ids.into_iter().collect()))
+                })?;
+                Stop::Entries {
                     after,
                     walked: is_walked.then(|| walked.into_iter().collect()),
-                    known: read_listed(&mut reader)?,
-                    shared: read_listed(&mut reader)?,
-                    strange: reader.list("the chains", read_chain)?.into_iter().collect(),
+                    known: known.into_iter().collect(),
+                    shared: shared.into_iter().collect(),
                 }
             }
-            2 => Self::Headers(Next::read(&mut reader)?),
-            3 => Self::Follow(Next::read(&mut reader)?),
-            4 => Self::Rests(Next::read(&mut reader)?),
+            2 => Stop::Headers(Next::read(&mut reader)?),
+            3 => Stop::Follow(Next::read(&mut reader)?),
+            4 => Stop::Rests(Next::read(&mut reader)?),
             tag => {
                 return Err(Malformed::UnknownTag {
                     what: "bookmark",
@@ -584,7 +635,13 @@ impl Bookmark {
             }
         };
         reader.finish()?;
-        Ok(bookmark)
+        Ok(Self {
+            place,
+            again,
+            spent,
+            skipped,
+            unfit: is_unfit.then_some(unfit),
+        })
     }
 }
 
@@ -984,29 +1041,32 @@ mod tests {
     #[test]
     fn a_bookmark_reads_back_and_is_in_the_order_of_a_walk() -> Result<(), Malformed> {
         let (chain, id) = (ChainId::LEAST, EntryId::LEAST);
-        let listed = BTreeMap::from([(chain, BTreeSet::from([id]))]);
-        let start = Bookmark::Entries {
+        let start = Bookmark::at(Stop::Entries {
             after: None,
             walked: None,
-            known: BTreeMap::from([(chain, BTreeSet::new())]),
+            known: BTreeMap::from([(chain, LookBack::Nothing)]),
             shared: BTreeMap::new(),
-            strange: BTreeSet::new(),
-        };
-        let later = Bookmark::Entries {
-            after: Some(chain),
-            walked: Some(BTreeSet::from([Part::All, Part::Mine])),
-            known: listed.clone(),
-            shared: listed,
-            strange: BTreeSet::from([chain]),
+        });
+        let later = Bookmark {
+            again: true,
+            spent: 7,
+            skipped: true,
+            unfit: Some(900),
+            ..Bookmark::at(Stop::Entries {
+                after: Some(chain),
+                walked: Some(BTreeSet::from([Part::All, Part::Mine])),
+                known: BTreeMap::from([(chain, LookBack::Older)]),
+                shared: BTreeMap::from([(chain, BTreeSet::from([id]))]),
+            })
         };
         let marks = [
             start,
             later,
-            Bookmark::Headers(Next::FIRST),
-            Bookmark::Headers(Next::Number(chain, at(7))),
-            Bookmark::Headers(Next::Entry(id)),
-            Bookmark::Follow(Next::FIRST),
-            Bookmark::Rests(Next::Entry(id)),
+            Bookmark::at(Stop::Headers(Next::FIRST)),
+            Bookmark::at(Stop::Headers(Next::Number(chain, at(7)))),
+            Bookmark::at(Stop::Headers(Next::Entry(id))),
+            Bookmark::at(Stop::Follow(Next::FIRST)),
+            Bookmark::at(Stop::Rests(Next::Entry(id))),
         ];
         assert!(marks.is_sorted());
         for mark in marks {

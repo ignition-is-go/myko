@@ -1222,18 +1222,35 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns an error if the journal fails. A verdict is not an error.
     /// The node is stopped then, as [`Node::failure`] says.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Verdict, JournalError> {
+        self.running()?;
+        match Unverified::decode(bytes) {
+            Ok(unverified) => {
+                let verdict = self.admit(unverified, |_, _| Ok(true))?;
+                // Nothing is turned away here.
+                Ok(verdict.unwrap_or(Verdict::Duplicate))
+            }
+            Err(malformed) => Ok(Verdict::Refused(Refusal::Malformed(malformed))),
+        }
+    }
+
+    /// Takes an entry when `is_wanted` says so. It is asked of an entry that
+    /// has its place here and is not held yet, or as a header alone. `None`
+    /// when it says no, and then nothing is kept.
+    fn admit(
+        &mut self,
+        unverified: Unverified,
+        is_wanted: impl FnOnce(&mut Self, &Kept) -> Result<bool, JournalError>,
+    ) -> Result<Option<Verdict>, JournalError> {
         self.expire()?;
-        let unverified = match Unverified::decode(bytes) {
-            Ok(unverified) => unverified,
-            Err(malformed) => return Ok(Verdict::Refused(Refusal::Malformed(malformed))),
-        };
         let header = unverified.header();
         let known = match header.opening() {
             Some(opening) => Some(opening),
             None => self.engine.opening(&header.chain()),
         };
         let Some(opening) = known else {
-            return Ok(Verdict::Refused(Refusal::UnknownChain(header.chain())));
+            return Ok(Some(Verdict::Refused(Refusal::UnknownChain(
+                header.chain(),
+            ))));
         };
         // NOTE(ts): before the signature is checked, so what this node does not
         // copy costs it no more than reading a header.
@@ -1242,30 +1259,30 @@ impl<J: Journal, S: Signer> Node<J, S> {
             && !self.is_copied(&root)
             && !(header.founds() == Some(root) && self.engine.awaits_founding(&root))
         {
-            return Ok(Verdict::NotCopied(root));
+            return Ok(Some(Verdict::NotCopied(root)));
         }
         let verified = match unverified.verify(&opening.0) {
             Ok(verified) => verified,
-            Err(unsound) => return Ok(Verdict::Refused(Refusal::Unsound(unsound))),
+            Err(unsound) => return Ok(Some(Verdict::Refused(Refusal::Unsound(unsound)))),
         };
         let durable = match verified.placed() {
             Placed::Durable(durable) => durable,
             // NOTE(ts): a transient entry is held in memory for its lifetime
             // and never journaled. This build has no such memory yet.
-            Placed::Transient(_) => return Ok(Verdict::Unjudged(Missing::Transient)),
+            Placed::Transient(_) => return Ok(Some(Verdict::Unjudged(Missing::Transient))),
         };
         let id = durable.header().id();
         let held = self.engine.kept(&id).map(Kept::is_full);
         if held == Some(true)
             || (held.is_some() && matches!(durable.delivery(), Delivery::Withheld(_)))
         {
-            return Ok(self.again(&id));
+            return Ok(Some(self.again(&id)));
         }
         let kept = Kept::of(&durable, opening);
         if held != Some(true)
             && let Some(lender) = self.uninvited(&kept)
         {
-            return Ok(Verdict::NotCopied(lender));
+            return Ok(Some(Verdict::NotCopied(lender)));
         }
         // NOTE(ts): an entry with no place in its chain is not kept. One
         // whose content is refused is, since the entries after it link to
@@ -1273,7 +1290,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if held.is_none()
             && self.engine.would(&kept).verdict == Verdict::Refused(Refusal::BrokenLink)
         {
-            return Ok(Verdict::Refused(Refusal::BrokenLink));
+            return Ok(Some(Verdict::Refused(Refusal::BrokenLink)));
+        }
+        if !is_wanted(self, &kept)? {
+            return Ok(None);
         }
         self.take(durable, kept)?;
         self.look_for_forgotten(&opening.1, &id);
@@ -1284,7 +1304,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if matches!(verdict, Verdict::Refused(_)) {
             self.refused.insert(id);
         }
-        Ok(verdict)
+        Ok(Some(verdict))
     }
 
     /// The answer to an entry this node already holds. A sender that was

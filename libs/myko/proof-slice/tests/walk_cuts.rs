@@ -661,21 +661,25 @@ fn headers_that_stay_in_question_do_not_hold_up_a_walk_that_is_cut() -> Outcome 
 #[test]
 fn a_place_before_the_first_chain_leaves_no_part_unsure() -> Outcome {
     let mut s = setting(60)?;
-    let (root, [one, _]) = (s.w.project, s.sources);
+    let (root, [one, two]) = (s.w.project, s.sources);
     for _ in 0..40 {
         s.write_first(one)?;
     }
-    let part = [Part::Of(Scope::Root)];
-    let relay = guest(&mut s.w, one, "relay")?;
-    let to = guest(&mut s.w, one, "asker")?;
-    s.w.mesh.node_mut(relay)?.want(root, part.clone())?;
-    uncut(&mut s.w, one, relay)?;
-    let signer = ChainId::of(&s.w.mesh.node(one)?.key(), &root);
-    s.w.mesh.relay(one, relay, &signer, None)?;
-    s.w.mesh.node_mut(to)?.want(root, part)?;
-    let source = s.w.mesh.node(relay)?.key();
+    let to = s.cut;
+    s.w.mesh.node_mut(to)?.want(root, [Part::Of(Scope::Root)])?;
+    // The other one gives the foundings, and then nothing at all.
+    let source = s.w.mesh.node(two)?.key();
     let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
-    window(&mut s.w, &mut walk, relay, to)?;
+    window(&mut s.w, &mut walk, two, to)?;
+    let nothing = Reply::Entries {
+        entries: Vec::new(),
+        walked: Vec::new(),
+        heads: Vec::new(),
+        more: true,
+    };
+    let node = s.w.mesh.node_mut(to)?;
+    assert!(node.ask(&mut walk, ROOM)?.is_some());
+    node.take_reply(&mut walk, &nothing.encode())?;
     assert_eq!(of_kind(&disk(&s.w, to)?.1, b'b').len(), 1);
     uncut(&mut s.w, one, to)?;
     for (part, gaps) in s.w.mesh.node(to)?.missing(&root)? {

@@ -22,7 +22,9 @@ fn stray(w: &World, at: Who, number: u32) -> Outcome<myko_entry::Entry> {
         *to = from;
     }
     let key = Keypair::from_seed(&seed);
-    let mut change = w.mesh.change(at, w.owner, relaxed("a", "title", b"mine")?)?;
+    let mut change = w
+        .mesh
+        .change(at, w.owner, relaxed("a", "title", b"mine")?)?;
     change.by = ActsBy::Statement(EntryId::LEAST);
     let place = Place::First {
         key: key.public(),
@@ -60,9 +62,7 @@ fn a_source_that_always_has_one_more_stranger_is_left() -> Outcome {
             walked: Vec::new(),
             more: false,
         };
-        w.mesh
-            .node_mut(b)?
-            .take_reply(&mut walk, &reply.encode())?;
+        w.mesh.node_mut(b)?.take_reply(&mut walk, &reply.encode())?;
     }
     println!("left after {asks} replies");
     Ok(())

@@ -635,6 +635,29 @@ impl Engine {
         Facts::listed(self.facts.named_chains.get(root))
     }
 
+    /// The same from the first one after `after` on.
+    pub(crate) fn chains_after(
+        &self,
+        root: &Root,
+        after: Option<ChainId>,
+    ) -> impl Iterator<Item = ChainId> + '_ {
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        self.facts
+            .named_chains
+            .get(root)
+            .into_iter()
+            .flat_map(move |chains| chains.range((from, Bound::Unbounded)))
+            .copied()
+    }
+
+    /// Whether `chain` is one of [`Engine::chains_under`] `root`.
+    pub(crate) fn is_under(&self, root: &Root, chain: &ChainId) -> bool {
+        self.facts
+            .named_chains
+            .get(root)
+            .is_some_and(|chains| chains.contains(chain))
+    }
+
     pub(crate) fn counted_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
         self.facts.counted_head(signer, chain)
     }
@@ -1227,6 +1250,11 @@ impl Engine {
             .get(root)
             .into_iter()
             .flat_map(BTreeMap::values)
+    }
+
+    /// The one of these for `chain`.
+    pub(crate) fn reported_of(&self, root: &Root, chain: &ChainId) -> Option<&ChainHead> {
+        self.facts.reported.get(root)?.get(chain)
     }
 
     pub(crate) fn unjudged(&self, chain: &ChainId) -> impl Iterator<Item = &EntryId> {

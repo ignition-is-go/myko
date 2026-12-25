@@ -12,12 +12,17 @@ use myko_entry::{
     Subject,
 };
 use myko_journal::Journal as _;
-use myko_node::{Awaiting, Build, Draft, End, Gap, Refusal, Verdict};
+use myko_node::{Awaiting, Build, Draft, End, Fault, Gap, Limits, Refusal, Verdict};
 use myko_proof_slice::{
     EVERY_ROLE, Outcome, Shown, Who, World, head_of, named, note, relaxed, removal,
 };
 
 const ROOM: usize = 16_384;
+/// What a source may cost where it does nothing but lie.
+const FEW: Limits = Limits {
+    idle: 2,
+    unproved: 2_000,
+};
 
 fn at(id: &str) -> EntityRef {
     EntityRef {
@@ -561,7 +566,7 @@ fn a_source_can_make_a_node_store_only_what_it_asked_for() -> Outcome {
     let source = w.mesh.node(a)?.key();
     let node = w.mesh.node_mut(b)?;
     let held = node.journal().records().count();
-    let mut endless = node.walk(w.project, source)?;
+    let mut endless = node.walk_within(w.project, source, FEW)?;
     let push = Reply::Entries {
         entries: vec![
             Delivery::Full(founding).encode(),
@@ -579,7 +584,7 @@ fn a_source_can_make_a_node_store_only_what_it_asked_for() -> Outcome {
         assert!(node.take_reply(&mut endless, &push.encode())?.is_empty());
         assert_eq!(node.journal().records().count(), held);
     }
-    assert_eq!(endless.end(), Some(End::BrokenOff));
+    assert_eq!(endless.end(), Some(End::Fault(Fault::NothingBelieved)));
     Ok(())
 }
 
@@ -881,7 +886,7 @@ fn a_walk_from_a_source_that_repeats_itself_ends() -> Outcome {
                 done,
             };
             let node = w.mesh.node_mut(b)?;
-            let mut walk = node.walk(w.project, source)?;
+            let mut walk = node.walk_within(w.project, source, FEW)?;
             let mut asks = 0_u32;
             while let Some(ask) = node.ask(&mut walk, ROOM)? {
                 asks = asks.saturating_add(1);
@@ -1987,7 +1992,7 @@ fn a_source_that_hands_on_strangers_without_end_is_left() -> Outcome {
     }
     let source = w.mesh.node(liar)?.key();
     let node = w.mesh.node_mut(b)?;
-    let mut walk = node.walk(w.project, source)?;
+    let mut walk = node.walk_within(w.project, source, FEW)?;
     let mut asks = 0_usize;
     for stray in strays {
         if node.ask(&mut walk, ROOM)?.is_none() {
@@ -2002,7 +2007,7 @@ fn a_source_that_hands_on_strangers_without_end_is_left() -> Outcome {
         };
         node.take_reply(&mut walk, &reply.encode())?;
     }
-    assert_eq!(walk.end(), Some(End::BrokenOff));
+    assert_eq!(walk.end(), Some(End::Fault(Fault::NothingBelieved)));
     assert!(asks < 10, "{asks} replies were taken");
     Ok(())
 }
@@ -2023,14 +2028,18 @@ fn a_walk_that_passed_over_a_chain_makes_no_part_sure() -> Outcome {
     let foreign = Delivery::Full(elsewhere).encode();
     let passed = |_: &Ask, reply: &mut Reply| {
         *reply = Reply::Entries {
-            entries: vec![foreign],
+            entries: vec![foreign.clone()],
             walked: vec![0, 1],
             heads: Vec::new(),
             more: true,
         };
     };
-    w.mesh
-        .step_changed(&mut walk, a, asker, ROOM, |_| (), passed)?;
+    // The first time it ends the chain that was listed before it, and is asked
+    // for again. The second time it is passed.
+    for _ in 0..2 {
+        w.mesh
+            .step_changed(&mut walk, a, asker, ROOM, |_| (), passed)?;
+    }
     while w
         .mesh
         .step_changed(

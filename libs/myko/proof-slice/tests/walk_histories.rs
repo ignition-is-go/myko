@@ -45,13 +45,32 @@ use myko_entry::{
     WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
-use myko_node::{Draft, Gap, Outcome as Learned, Shown, Step, Verdict, Walk, WriteError};
+use myko_node::{
+    Draft, End, Gap, Limits, Outcome as Learned, Shown, Step, Verdict, Walk, WriteError,
+};
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, note};
 
 const DEFAULT_HISTORIES: u64 = 300;
 const NOTES: [&str; 7] = ["x", "x/a", "x/a/b", "y", "y/a", "y/b", "z"];
 const FIELDS: [&str; 2] = ["title", "body"];
 const ROOMS: [usize; 6] = [1, 90, 400, 1500, 5000, 200_000];
+
+/// The replies that a walk to its end may take.
+const WHOLE: usize = 3_000;
+/// What a source that answers as a node does never uses up here.
+const HONEST: Limits = Limits {
+    idle: 12,
+    unproved: 1 << 20,
+};
+
+fn no_fault(walk: &Walk, from: Who, to: Who) -> Outcome {
+    match walk.end() {
+        Some(End::Fault(fault)) => {
+            Err(format!("{to:?} takes {from:?} for a liar: {fault:?}").into())
+        }
+        _ => Ok(()),
+    }
+}
 
 struct Dice(u64);
 
@@ -129,6 +148,8 @@ struct Tally {
     histories: u64,
     walks: u64,
     cut_walks: u64,
+    /// Walks that said they were through of a pass that another one began.
+    resumed: u64,
     replies: u64,
     restarts: u64,
     rescoped: u64,
@@ -163,6 +184,7 @@ impl Tally {
             (&mut self.histories, other.histories),
             (&mut self.walks, other.walks),
             (&mut self.cut_walks, other.cut_walks),
+            (&mut self.resumed, other.resumed),
             (&mut self.replies, other.replies),
             (&mut self.restarts, other.restarts),
             (&mut self.rescoped, other.rescoped),
@@ -1501,7 +1523,17 @@ impl History {
     fn walk(&mut self, from: Who, to: Who, most: usize, room: usize, tally: &mut Tally) -> Outcome {
         let project = self.w.project;
         let source = self.w.mesh.node(from)?.key();
-        let mut walk: Walk = self.w.mesh.node(to)?.walk(project, source)?;
+        // With none at all a walk may end without all of it, and not with a fault.
+        let limits = Limits {
+            unproved: if most < WHOLE && self.dice.chance(30) {
+                0
+            } else {
+                HONEST.unproved
+            },
+            ..HONEST
+        };
+        let node = self.w.mesh.node(to)?;
+        let mut walk: Walk = node.walk_within(project, source, limits)?;
         self.note(format!("{to:?} walks {from:?}, {most} replies of {room}"));
         tally.walks = tally.walks.saturating_add(1);
         self.arm(to)?;
@@ -1516,6 +1548,12 @@ impl History {
         if self.reopened(to, outcome, tally)? {
             return Ok(());
         }
+        no_fault(&walk, from, to)?;
+        if walk.end() == Some(End::Through) && walk.is_resumed() && most == WHOLE {
+            // It says so of the time when an earlier walk began its pass.
+            tally.resumed = tally.resumed.saturating_add(1);
+            return self.walk(from, to, most, room, tally);
+        }
         if !walk.is_done() {
             tally.cut_walks = tally.cut_walks.saturating_add(1);
         }
@@ -1526,7 +1564,12 @@ impl History {
     fn walk_lied_to(&mut self, from: Who, to: Who, tally: &mut Tally) -> Outcome {
         let room = self.dice.pick(&ROOMS)?;
         let (project, source) = (self.w.project, self.w.mesh.node(from)?.key());
-        let mut walk: Walk = self.w.mesh.node(to)?.walk(project, source)?;
+        let limits = Limits {
+            idle: 20,
+            unproved: 5_000,
+        };
+        let node = self.w.mesh.node(to)?;
+        let mut walk: Walk = node.walk_within(project, source, limits)?;
         self.note(format!("{to:?} walks {from:?}, which lies, by {room}"));
         let trip = Trip {
             from,
@@ -1552,7 +1595,10 @@ impl History {
                 from,
                 to,
                 room: self.dice.pick(&ROOMS)?,
-                walk: self.w.mesh.node(to)?.walk(self.w.project, source)?,
+                walk: {
+                    let node = self.w.mesh.node(to)?;
+                    node.walk_within(self.w.project, source, HONEST)?
+                },
                 reply: None,
             };
             self.flights.push(flight);
@@ -1577,7 +1623,7 @@ impl History {
             tally.crossed = tally.crossed.saturating_add(1);
         } else {
             let Some(ask) = self.w.mesh.node(to)?.ask(&mut flight.walk, room)? else {
-                return Ok(());
+                return no_fault(&flight.walk, from, to);
             };
             self.note(format!("{to:?} asks {from:?} for {room}"));
             let may = self.may_read(from, to)?;
@@ -1629,7 +1675,7 @@ impl History {
     fn walk_whole(&mut self, from: Who, to: Who, tally: &mut Tally) -> Outcome {
         let room = self.dice.pick(&[1, 300, 3000, 3000, 200_000, 200_000])?;
         let (cut, failed) = (tally.cut_walks, tally.failed);
-        self.walk(from, to, 3000, room, tally)?;
+        self.walk(from, to, WHOLE, room, tally)?;
         if tally.failed != failed {
             return self.walk_whole(from, to, tally);
         }
@@ -2144,6 +2190,7 @@ fn every_node_holds_and_answers_what_its_scope_covers() -> Outcome {
     // The histories reach what they are for.
     for (name, count) in [
         ("cut walks", tally.cut_walks),
+        ("walks that end the pass of another", tally.resumed),
         ("restarts", tally.restarts),
         ("changed scopes", tally.rescoped),
         ("forks", tally.forks),

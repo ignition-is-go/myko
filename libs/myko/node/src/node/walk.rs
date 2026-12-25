@@ -18,7 +18,8 @@
 //!
 //! Only a node on the owner's list is believed about what a header hides.
 //! Every other source gives entries, which carry their own proof, and
-//! what it says serves to ask it for more and is not noted.
+//! what it says serves to ask it for more and is not noted. What a walk may
+//! cost the asker is set by [`Limits`], whatever a source says.
 //!
 //! A source keeps nothing about its askers. An asker works out what to ask
 //! from what it holds, and notes after each reply how far it came. So a walk
@@ -31,6 +32,7 @@ mod source;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Bound,
     sync::Arc,
 };
 
@@ -93,27 +95,73 @@ pub struct Taken {
     pub verdict: Verdict,
 }
 
+/// What a source that is not believed yet may cost the node that asks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// How many replies of a walk may bring nothing that this node believes.
+    /// An entry that it believes gives one back.
+    pub idle: u64,
+    /// The bytes of entries that this node keeps of one source and does not
+    /// believe: those of a signer that nothing names, those that are refused
+    /// or held, and those that wait. Another walk from the same source has
+    /// what the last one left of it, and what is believed by then takes none.
+    /// What a source says of headers takes as much again while a walk is open.
+    pub unproved: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            idle: 1_024,
+            unproved: 8 << 20,
+        }
+    }
+}
+
+/// What a source did that no node does which answers as it should.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// It used up the replies that may bring nothing this node believes, as
+    /// [`Limits::idle`] has it.
+    NothingBelieved,
+    /// It answered with something that is no answer to what it was asked.
+    NoAnswer,
+}
+
 /// Why a walk is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
-    /// The source was asked for everything this node lacks. What
-    /// [`Node::missing`] still names, this source did not give.
+    /// The source was asked for everything this node lacked when the last
+    /// pass over it began. What [`Node::missing`] still names, this source
+    /// did not give. [`Walk::is_resumed`] says whether an earlier walk began
+    /// that pass.
     Through,
-    /// The source answers nothing of the root, or not in the form of an
-    /// answer.
+    /// The source answers nothing of the root. It may do so later.
     Refused,
-    /// The source brought too little for what it was asked, so the node
-    /// stopped, or the node was told to copy nothing more of the root. A
-    /// later walk begins again.
+    /// The node went past a chain that it did not take the entries of, or it
+    /// was told to copy nothing more of the root. No fault of the source
+    /// shows. A later walk begins again.
     BrokenOff,
+    /// The source gave more that this node does not believe than
+    /// [`Limits::unproved`] has room for, and the walk went on without it. No
+    /// fault of the source shows. It may be that another one gives what the
+    /// entries rest on, or that the room is too small.
+    Full,
+    /// The source does not answer as a node does. Another one is worth
+    /// asking.
+    Fault(Fault),
 }
 
 /// How much of what it asks a walk goes through until it comes to the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pass {
-    Whole,
-    /// It began where another one was cut. A whole pass follows.
+    /// All of it, by this walk alone.
+    First,
+    /// It began where another one was cut. A pass over all of it follows.
     Rest,
+    /// All of it, once more. It is the last one, also when a walk in it is
+    /// cut and the next one goes on.
+    Again,
 }
 
 /// One walk from one source, on the asker's side. A new one goes on where a
@@ -122,13 +170,14 @@ enum Pass {
 pub struct Walk {
     root: Root,
     source: PublicKey,
+    limits: Limits,
     stage: Stage,
     pass: Pass,
+    /// Whether an earlier walk began the pass.
+    resumed: bool,
     /// The source gave what it has of the chains up to this one.
     after: Option<ChainId>,
-    /// Whether the last chain of the current ask is chosen.
-    is_bounded: bool,
-    /// That chain. `None` is up to the last there is.
+    /// The last chain of the current ask. `None` is up to the last there is.
     until: Option<ChainId>,
     /// Whether the last ask was for the foundings too. They come before the
     /// chains, so where such a reply ends says nothing of a chain.
@@ -136,6 +185,8 @@ pub struct Walk {
     /// Whether the asker did not take what the source gave of a chain, and
     /// went on with the next one.
     skipped: bool,
+    /// The bytes of the least entry that there was no room for.
+    unfit: Option<usize>,
     /// How many of the queue the next ask names at the most, by what the last
     /// reply got through.
     pace: Option<usize>,
@@ -145,17 +196,23 @@ pub struct Walk {
     /// The entries this source gave of a chain where it lacks some that this
     /// node listed. It knows these, so they are listed too.
     shared: BTreeMap<ChainId, BTreeSet<EntryId>>,
-    /// Chains whose signer nothing names, that the source gave all the same.
+    /// Chains whose signer nothing names, that the source gave all the same
+    /// and this node holds an entry of.
     strange: BTreeSet<ChainId>,
     /// The entries that the last ask listed.
-    tips: Vec<(ChainId, EntryId)>,
+    tips: BTreeMap<ChainId, BTreeSet<EntryId>>,
     /// The parts that the last ask was for.
     parts: Vec<Part>,
     /// The parts that the source knows from the founding on, by every reply
     /// so far.
     walked: Option<BTreeSet<Part>>,
-    /// The replies that may still bring nothing that counts.
-    credit: usize,
+    /// The replies so far that brought nothing.
+    spent: u64,
+    /// The bytes that this node still keeps of the source without believing
+    /// them.
+    room: usize,
+    /// The bytes that are left for what the source says of headers.
+    says: usize,
     /// What is left to ask about.
     queue: VecDeque<Item>,
     asked: Vec<Item>,
@@ -210,7 +267,18 @@ impl Walk {
             _ => None,
         }
     }
+
+    /// Whether an earlier walk began the pass that this one goes through. Then
+    /// [`End::Through`] speaks of what the source held at that time, and one
+    /// more walk says it of now.
+    #[must_use]
+    pub const fn is_resumed(&self) -> bool {
+        self.resumed
+    }
 }
+
+/// The entries kept of one source without believing them, and their bytes.
+type Charges = BTreeMap<EntryId, usize>;
 
 type Places = BTreeSet<(ChainId, Sequence, EntryId)>;
 
@@ -226,6 +294,8 @@ pub(super) struct Walks {
     labels: BTreeMap<Root, Labels>,
     /// Where the walks go on that did not come to their end, by the source.
     bookmarks: BTreeMap<Root, BTreeMap<PublicKey, Bookmark>>,
+    /// What each source gave that was not believed when it came.
+    charged: BTreeMap<Root, BTreeMap<PublicKey, Charges>>,
     /// The entries held whole, by each part they are of.
     index: BTreeMap<(Root, Part), Places>,
     /// The chains with an entry held whole that is no change.
@@ -306,6 +376,7 @@ const GIVEN: u8 = b'g';
 const EXTENT: u8 = b'e';
 const LABELS: u8 = b'l';
 const BOOKMARK: u8 = b'b';
+const CHARGED: u8 = b'c';
 
 const fn keep(name: Vec<u8>, value: Vec<u8>) -> NoteEdit {
     NoteEdit::Keep(Note { name, value })
@@ -347,6 +418,21 @@ fn read_note(walks: &mut Walks, key: &[u8], value: &[u8]) -> Result<(), Malforme
                 .entry(root)
                 .or_default()
                 .insert(PublicKey::parse(source)?, Bookmark::decode(value)?);
+        }
+        CHARGED => {
+            let name = std::str::from_utf8(part).map_err(|_| Malformed::NotUtf8("a charge"))?;
+            let (source, entry) = name.split_once(' ').ok_or_else(unknown)?;
+            let bytes = <[u8; 8]>::try_from(value).map_err(|_| unknown())?;
+            walks
+                .charged
+                .entry(root)
+                .or_default()
+                .entry(PublicKey::parse(source)?)
+                .or_default()
+                .insert(
+                    EntryId::parse(entry)?,
+                    usize::try_from(u64::from_be_bytes(bytes)).unwrap_or(usize::MAX),
+                );
         }
         LABELS => {
             let labels = walks.labels.entry(root).or_default();
@@ -392,19 +478,9 @@ impl Walks {
         }
     }
 
-    /// The chains with an entry of `part`.
-    fn chains(&self, root: &Root, part: &Part, into: &mut BTreeSet<ChainId>) {
-        let Some(places) = self.index.get(&(*root, part.clone())) else {
-            return;
-        };
-        let mut next = places.first();
-        while let Some((chain, _, _)) = next {
-            into.insert(*chain);
-            // NOTE(ts): a step for each chain and none for each entry.
-            next = places
-                .range((*chain, Sequence::LAST, EntryId::LEAST)..)
-                .find(|(other, _, _)| other != chain);
-        }
+    /// The entries held whole that are of `part`.
+    fn places(&self, root: &Root, part: &Part) -> Option<&Places> {
+        self.index.get(&(*root, part.clone()))
     }
 
     fn parts(&self, root: &Root) -> impl Iterator<Item = (&Part, &Extent)> {
@@ -475,11 +551,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return None;
         };
         let lender = Root::Principal(lending.lender);
-        let is_given = self
-            .walks
-            .given
-            .get(&kept.root)
-            .is_some_and(|given| given.contains(&kept.chain));
+        let is_given = self.is_given(&kept.root, &kept.chain);
         (!is_given && kept.key != self.key() && !self.is_copied(&lender)).then_some(lender)
     }
 
@@ -492,6 +564,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut chains: BTreeSet<ChainId> = self.engine.chains_under(root).into_iter().collect();
         chains.extend(self.walks.given.get(root).into_iter().flatten());
         chains
+    }
+
+    /// Whether `chain` is one of these.
+    fn tells(&self, root: &Root, chain: &ChainId) -> bool {
+        self.engine.is_under(root, chain) || self.is_given(root, chain)
+    }
+
+    /// Whether a node of the owner gave something of `chain` in a walk.
+    fn is_given(&self, root: &Root, chain: &ChainId) -> bool {
+        let given = self.walks.given.get(root);
+        given.is_some_and(|given| given.contains(chain))
+    }
+
+    /// The same chains from the first one after `after` on, by their id. An
+    /// ask is of few of them, so nothing here looks at all.
+    fn told_after(&self, root: &Root, after: Option<ChainId>) -> impl Iterator<Item = ChainId> {
+        let given = self.walks.given.get(root);
+        merged(self.engine.chains_after(root, after), past(given, after))
     }
 
     fn gap_set(&self, root: &Root, part: &Part) -> BTreeSet<Gap> {
@@ -667,4 +757,33 @@ fn at_major(ty: &TypeName, major: u32) -> TypeName {
         major,
         ..ty.clone()
     }
+}
+
+/// The chains of `all` after `after`.
+fn past(
+    all: Option<&BTreeSet<ChainId>>,
+    after: Option<ChainId>,
+) -> impl Iterator<Item = ChainId> + '_ {
+    let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+    all.into_iter()
+        .flat_map(move |all| all.range((from, Bound::Unbounded)))
+        .copied()
+}
+
+/// The chains of two lists that are in order, in order and each once.
+fn merged(
+    one: impl Iterator<Item = ChainId>,
+    other: impl Iterator<Item = ChainId>,
+) -> impl Iterator<Item = ChainId> {
+    let (mut one, mut other) = (one.peekable(), other.peekable());
+    std::iter::from_fn(move || {
+        let least = match (one.peek(), other.peek()) {
+            (Some(one), Some(other)) => *one.min(other),
+            (Some(only), None) | (None, Some(only)) => *only,
+            (None, None) => return None,
+        };
+        one.next_if_eq(&least);
+        other.next_if_eq(&least);
+        Some(least)
+    })
 }
