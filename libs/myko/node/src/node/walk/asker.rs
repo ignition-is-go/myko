@@ -297,6 +297,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             blind: Spots::default(),
             named: <(BTreeSet<_>, BTreeSet<_>)>::default(),
             followed: None,
+            apart: self.told_apart(&root),
         };
         if self.walks.wants.get(&root).is_none_or(BTreeSet::is_empty) {
             walk.stage = Stage::Done(End::Through);
@@ -479,7 +480,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
             walk.room = self.room(walk);
             size <= walk.room
         });
-        if walk.pass == Pass::Rest || fits {
+        // NOTE(ts): a signer can be named after the walk went past its chain. The
+        // source gives all of a chain that it was not asked of by name, unless
+        // the asker has no part in it. Then what came out of its place there is
+        // asked for once the chain is listed.
+        let apart = self.told_apart(&walk.root);
+        let is_late = !apart.is_subset(&walk.apart);
+        walk.apart = apart;
+        if walk.pass == Pass::Rest || fits || is_late {
             walk.begin_again();
             return;
         }
@@ -490,6 +498,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
         } else {
             End::Through
         });
+    }
+
+    /// The chains that count and of which this node holds an entry without the
+    /// one before it.
+    fn told_apart(&self, root: &Root) -> BTreeSet<ChainId> {
+        let is_apart = |chain: &ChainId| {
+            let mut waiting = self.engine.unjudged(chain);
+            waiting.any(|id| !self.engine.is_linked(id))
+        };
+        self.told_after(root, None).filter(is_apart).collect()
     }
 
     /// Whether the source gave an entry that this node could not take, for want

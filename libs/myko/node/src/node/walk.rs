@@ -254,6 +254,9 @@ pub struct Walk {
     /// The chains that counted here, and what receipts named, when the
     /// headers were last gone through.
     named: (BTreeSet<ChainId>, BTreeSet<EntryId>),
+    /// The chains that counted when the pass began, with an entry that lacks
+    /// the one before it.
+    apart: BTreeSet<ChainId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

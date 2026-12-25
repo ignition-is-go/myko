@@ -167,7 +167,7 @@ An entry whose signer nothing names is tried once as it arrives and is in no rec
 
 A node opens by making the answer again from its journal and correcting any shelf that differs, so a node that stopped at any point opens as if it had never stopped.
 
-**A node whose journal failed is stopped.** A commit that returns an error may still be stored, and nobody can say which until the journal is read again. So the node forgets what it holds and answers nothing more, though the journal may work again at the next call. Every call that can fail returns the journal's error, `shown` and `level` answer `Stopped`, and `Node::failure` gives the reason. `Node::close` hands the journal back, and `Node::open` starts from what it stored. The node could not do less. If it went on from the state before the commit, it would sign a second entry for a number that is stored.
+**A node whose journal failed is stopped.** A commit that returns an error may still be stored, and nobody can say which until the journal is read again. So the node forgets what it holds and answers nothing more, though the journal may work again at the next call. Every read of what it holds returns a `Result` with the journal's error, and a test looks at the signature of each, `shown` and `level` answer `Stopped`, and `Node::failure` gives the reason. `Node::close` hands the journal back, and `Node::open` starts from what it stored. The node could not do less. If it went on from the state before the commit, it would sign a second entry for a number that is stored.
 
 An arrival and every entry it moves to another shelf are stored in one journal commit (measured, `an_arrival_and_what_it_moves_are_stored_together_or_not_at_all`).
 
@@ -497,6 +497,7 @@ A walk copies what a node wants of a root from one other node. It is a function 
 ```text
 want(root, parts)          what this node copies from now on
 walk(root, source)         start a walk from the node with that key
+walk_within(.., limits)    the same, with what the source may cost
 ask(walk, space)           the next ask, or nothing when the walk is done
 serve(asker, ask, space)   the source's reply, of about that many bytes
 take_reply(walk, reply)    take what it brought
@@ -545,17 +546,54 @@ The same premise let a reply speak for more than it was asked. Two walks can run
 
 What moved out goes on costing its changes. A build that does not know what places an entity in another cannot answer what one contains, and always has a gap there.
 
-**How a walk ends.** From a source that holds something the asker lacks and may read, each walk brings it, however small the room. A reply holds at least one entry, or says something of at least one header. `Walk::end` says why a walk is over. `Through` is that the source was asked for all that is lacking, and `Node::missing` names what it did not give. `Refused` is that the source answers nothing of the root. `BrokenOff` is that it brought too little for what it was asked, or gave entries the node does not take. A walk goes over each header once, and over the headers again only when a new receipt or signer came to light or when it began in the middle. A page that says there is more and brings nothing of a chain that counts uses up a credit. There are as many credits as chains and one more, and each page that brings such an entry gives one back. So a source that lies cannot keep a walk running with what anyone can sign. It cannot make an answer complete either, since only a node of the owner is believed.
+**How a walk ends.** From a source that holds something the asker lacks and may read, each walk brings it, however small the room. A reply holds at least one entry, or says something of at least one header. `Walk::end` says why a walk is over.
+
+- `Through`: the source was asked for all that was lacking when the last pass over it began. `Node::missing` names what it did not give.
+- `Refused`: the source answers nothing of the root.
+- `BrokenOff`: the node went past something that it did not take and was not given again, or it was told to copy nothing more. No fault of the source shows.
+- `Full`: the source gave more that this node does not believe than there was room for. No fault of the source shows here either.
+- `Fault`: the source does not answer as a node does. It names what the source did. Another one is worth asking.
+
+**What a source can cost.** A source proves nothing by answering, and a stranger can sign entries without end. So every reply costs the walk one of the replies that may bring nothing (`Limits::idle`, 1,024 if nothing else is said). An entry that the node believes gives one back. A node believes an entry that is permitted, or that waits in a chain which a node of the owner gave. A reply costs none when it filled the room for what is not believed, or got past something that the asker had named by itself. Both are bounded without the source. An entry that is kept and not believed takes up room (`Limits::unproved`, 8 MiB if nothing else is said). That is counted for each source over all of its walks, and a note says it on the disk. A slow source, one that restarts and one that holds a part only are never at fault by this (measured, `tests/walk_histories.rs`, with 12 replies that may bring nothing and replies down to one byte of room).
+
+| What a source can make the asker do | What bounds it |
+| --- | --- |
+| Ask once more | `Limits::idle`, the entries that the asker comes to believe, `Limits::unproved`, and in each pass the chains and headers that the asker named by itself |
+| Give the same entries again, in any order | The ends of the branches that it gave only move forward. The rest costs a reply |
+| Walk to a far number that a receipt names | Only the end of the run, or a header that is held, is free. Each other step costs a reply |
+| Ask about all headers again | It costs a reply each time after the first of a pass |
+| Go through all of it once more | A walk that went on, an entry that has room by now, or a chain that came to count with entries out of their place. Room comes only from entries that are believed, and such a chain counts once |
+| Keep entries of strangers, refused ones and ones that wait | `Limits::unproved` for each source, over all walks and restarts |
+| Keep the two foundings of a root | Their ids are known before they come |
+| Keep what it says of headers | `Limits::unproved` once more, in memory, while the walk is open |
+| Remember entries that had no place | The same room. When it is used up the walk is not called through |
+| Send a longer ask | The chains of an ask are counted anew each time, and end where the room does |
+| List older entries of a chain | Twice for each chain that was listed, and for no other |
+| Write a longer bookmark | It holds the place, the count of replies, and the ends of branches that the asker holds. No name that only the source knows is in it, save the id of the chain that it stopped at |
+| Move another walk forward | Only the place of a node of the owner is lent to another source |
+| Remove the place of another source | It has one place, its own |
+| Go on with a new count after a cut | The replies that brought nothing are in the bookmark |
+| Change an end that was reached | A reply after the end is not read |
+| Look at one header many times for one reply | Counts that overlap are looked at once. Each part and each count of a header is taken once |
+| Look at all receipts for one head | A head is looked up by its chain |
+| Look at all that is charged for each entry | Once for a reply |
+| Call a part known from the founding on, or explain a header | Only a node of the owner is believed |
+| Say that it gave everything | An entry that it gave, and that was not taken, has to come again before the walk is `Through` |
+| Make one reply long | The transport sets the limit |
+
+What is left to trust. A writer that is permitted can sign without end, and each entry is one that the asker wants. A node of the owner can name signers without end. A caller that asks many sources gives each its own room.
+
+Nineteen kinds of sources that lie, and a mix of them, ended every walk within these bounds. An honest walk after them brought everything (measured, `tests/walk_liar_histories.rs`).
 
 **A walk that stops.** A source keeps nothing about an asker. An asker works out each ask from what it holds. So a walk cut anywhere goes on in a new one and is given nothing twice.
 
-After each reply the asker also notes where the walk goes on. That is after a chain, or at a header it asks about. The note is one small record for each root and source, in the notes of the journal, and the end of the walk removes it. So each reply that was taken counts, also when every walk is cut after one reply and when the node was stopped in between.
+After each reply the asker also notes where the walk goes on. That is after a chain, or at a header it asks about. The note holds what the asker found out by itself. The note is one small record for each root and source, in the notes of the journal, and the end of the walk removes it. So each reply that was taken counts, also when every walk is cut after one reply and when the node was stopped in between.
 
 - What is held does not say where a walk was. A chain with nothing new looks the same before and after it was asked about. An asker without a note could begin at a chance place, and then only most replies count. So the note is new durable state (inferred).
 - A reply that ends inside a chain moves the walk past the chains before that one. It stays before a chain with an entry that the asker did not take.
-- The first walk from another source goes on where the furthest one is. From then on each source has its own place. So a chain that only one source has is asked for from that source, and a source that never comes back hides nothing.
-- A walk that went on in the middle goes to the end and then once through all of it. Only then is its end `Through`. That second pass costs as much as a walk that brings nothing.
-- The place also says which parts each reply so far called known from the founding on. A place taken over from a source that is not believed says that of none.
+- The first walk from another source goes on where the furthest one from a node of the owner is. From then on each source has its own place. So a chain that only one source has is asked for from that source, and a source that never comes back hides nothing.
+- A walk that went on in the middle goes to the end and then once through all of it. Only then is its end `Through`. That second pass costs as much as a walk that brings nothing. It can be cut too, and the next walk goes on in it. So walks that are cut after every reply come to `Through`, after as many replies as one whole walk and one that brings nothing (measured, `tests/walk_cuts.rs`). `Walk::is_resumed` then says that the pass began in an earlier walk, so what came to the source since needs one more.
+- The place also says which parts each reply so far called known from the founding on. The place of a source that is not believed says that of none.
 
 With 1,000 chains, replies of 4,000 bytes and one entry in each chain, a walk that was not cut took 417 replies. Walks cut after each reply took 417, also with a restart after each. With two sources in turn and a restart after every 5 they took 457. What was held was the same, byte for byte (measured, `tests/walk_cuts.rs`).
 
@@ -593,6 +631,14 @@ One asker that lacked 1,000,000 entries of one chain, over 1,000 notes, in repli
 | What one note contains, 101 notes | 656 | 4.5 MB | 538 MB | 82 s | 7.8 s | 3.2 GiB |
 
 Both sides grow in line with the entries from 30,000 on (measured at 30,000, 100,000 and 1,000,000). An asker of one note holds a header of every entry in the chain, and those are most of its memory.
+
+A walk that brings nothing goes over every chain, a few with each ask. Each ask and its answer look at the chains of that ask alone (measured, both nodes in one process, `MYKO_CHAINS` with `tests/walk_idle.rs`). Before, each looked at all chains.
+
+| Chains | Replies of 16 KiB | Time | Before | Replies of 1 MiB | Time | Before |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2,000 | 21 | 5 ms | 52 ms | 1 | 5 ms | 9 ms |
+| 8,000 | 84 | 29 ms | 500 ms | 2 | 45 ms | 75 ms |
+| 32,000 | 334 | 203 ms | 6.7 s | 6 | 217 ms | 179 ms |
 
 An ask that claims to have nothing, or a number no chain has, costs the source one reply of the space given. Finding what to give also takes steps in memory. They are bounded by what the asker may read and asks for again.
 
@@ -656,9 +702,10 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **A grant has no role as holder.** The roadmap's Grant row says "This principal may read or write this thing and what it contains". The scope of one subject comes from the case bodies, not from that row.
 - **A grant covers one subject and not what it contains.** The roadmap says "Access follows edges" and that a grant on a project covers what the project contains. The scopes built here are a root, a type and a subject. A walk of what an entity contains needs the right to every entity of the root. A scope that follows containment has to say who may move something into it.
 - **Nothing drops content.** A node that narrows or stops copying keeps all it held. Dropping comes with roles that say who keeps a copy.
-- **A walk lists the newest entry of every chain that counts.** That is about 170 bytes a chain. An ask is of as many chains as fit in the room and the next one goes on after them. It does not grow with entries. A chain whose signer nothing names is not listed.
+- **A walk lists the newest entry of every chain that counts.** That is about 170 bytes a chain. An ask is of as many chains as fit in the room and the next one goes on after them. It does not grow with entries. A chain whose signer nothing names is listed only to a source that gave an entry of it.
 - **What a source that is not believed says of headers is kept only while its walk is open.** When that walk is cut, the next one goes on after those headers. They stay a gap that `Node::missing` names. The pass that follows the end asks about them again.
 - **A node of the owner is trusted about two things.** They are what a header hides, and which chains count. One that gives the header of a stranger's entry leaves a gap that no honest source explains.
+- **The least of all replies can put an honest source at fault.** That takes a room of a few bytes and more than `Limits::idle` numbers in a row that a receipt names and the asker has no header of. In a room for one more entry the source gets past thousands with each reply (inferred).
 - **An authorized writer can keep a walk running.** It can sign new valid entries as fast as it is asked, and each is one that the asker wants.
 - **An offer that nobody took up stays with the node that heard it.** No walk tells another node of the borrower about the lender's chain before the offer is accepted, save when a node of the owner gives it.
 - **Builds that disagree on what places an entity give different answers.** A label is taken from a build that knows the type, and nothing compares the two readings.
