@@ -550,7 +550,7 @@ impl View for Facts {
             .get(owner)
             .into_iter()
             .flatten()
-            .filter_map(|(_, (id, _))| self.kept.get(id)?.list());
+            .filter_map(|(name, (id, _))| Some((*name, self.kept.get(id)?.list()?)));
         // NOTE(ts): a later list is permitted only once the one before is, so
         // there is none without the founding.
         founding.into_iter().chain(later).collect()
@@ -738,16 +738,19 @@ impl Engine {
     /// The newest list of `principal` that this node holds, and its name.
     pub(crate) fn newest_list(&self, id: &PrincipalId) -> Option<(DecisionId, &NodeList)> {
         let lists = self.facts.lists(id);
-        let later = self.facts.lists.get(id);
+        let after: BTreeMap<DecisionId, DecisionId> = self
+            .facts
+            .lists
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|(name, (_, before))| (*before, *name))
+            .collect();
         let mut newest = DecisionId::founding(id);
         // NOTE(ts): each list names the one before by its hash, so this ends.
         // TODO(ts): with recovery two lists can follow one, and the line that
         // stands says which counts.
-        while let Some((next, _)) = later
-            .into_iter()
-            .flatten()
-            .find(|(_, (_, before))| *before == newest)
-        {
+        while let Some(next) = after.get(&newest) {
             newest = *next;
         }
         lists.into_iter().find(|(name, _)| *name == newest)

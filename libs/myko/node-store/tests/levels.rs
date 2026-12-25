@@ -456,7 +456,6 @@ fn add_two_voters(folder: &Path) {
         sent.extend(step.send.into_iter().map(|(next, sent)| (to, next, sent)));
     }
     assert_eq!(store.list_of(owner).unwrap().unwrap().voters(), 3);
-    store.journal().flush().unwrap();
 }
 
 /// A store whose node is one voter of three cannot raise a level alone. It

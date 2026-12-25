@@ -272,11 +272,12 @@ impl Kept {
         }
     }
 
-    /// The list that this entry makes, and its name.
-    pub(crate) fn list(&self) -> Option<(DecisionId, &NodeList)> {
+    /// The list that this entry makes. Its name is the hash of the decision,
+    /// which is not cheap, so whoever asks often keeps it.
+    pub(crate) fn list(&self) -> Option<&NodeList> {
         match &self.body {
             Body::Read(Content::Decided(decided)) => match &decided.leaf.act {
-                Act::List(change) => Some((decided.decision(), &change.nodes)),
+                Act::List(change) => Some(&change.nodes),
                 _ => None,
             },
             _ => None,

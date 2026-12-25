@@ -166,7 +166,10 @@ impl View for Set {
         let later: BTreeMap<DecisionId, &NodeList> = self
             .permitted()
             .filter(|kept| kept.root == Root::Principal(*owner))
-            .filter_map(Kept::list)
+            .filter_map(|kept| match &kept.body {
+                Body::Read(Content::Decided(decided)) => Some((decided.decision(), kept.list()?)),
+                _ => None,
+            })
             .collect();
         std::iter::once((DecisionId::founding(owner), &founding.nodes))
             .chain(later)
