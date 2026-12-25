@@ -143,12 +143,59 @@ pub struct Mesh<J = MemoryJournal> {
     /// The node does not hold it, so the next one cannot be placed from the
     /// node's journal.
     forged: RefCell<BTreeMap<ChainId, ChainHead>>,
-    /// The replies that were taken. After every second one the source goes on
-    /// by itself if it can.
+    /// The replies that were taken.
     replies: u64,
+    way: Way,
+    ahead: Ahead,
+    /// The replies that a source gave without being asked, and that were taken.
+    pub went_on: u64,
     /// A case that measures cost, or holds very many entries, sets this.
     /// Every other delivery is followed by [`Mesh::audit`].
     pub unaudited: bool,
+}
+
+/// How the source of a walk goes on after a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// Not before it is asked.
+    Asks,
+    /// By itself, as far as it can, and ahead of what the asker took.
+    Runs,
+    /// By itself after every second reply.
+    Both,
+}
+
+impl Way {
+    /// What `MYKO_WALK_WAY` says: `asks`, `runs`, or both when it says nothing.
+    #[must_use]
+    pub fn set() -> Self {
+        match std::env::var("MYKO_WALK_WAY").as_deref() {
+            Ok("asks") => Self::Asks,
+            Ok("runs") => Self::Runs,
+            _ => Self::Both,
+        }
+    }
+
+    /// Whether the source goes on by itself after this many replies.
+    #[must_use]
+    pub const fn goes_on(self, replies: u64) -> bool {
+        match self {
+            Self::Asks => false,
+            Self::Runs => true,
+            Self::Both => replies.is_multiple_of(2),
+        }
+    }
+}
+
+/// What the source of the last walk gave and the asker did not take yet.
+#[derive(Default)]
+struct Ahead {
+    /// Who gives it to whom.
+    between: Option<(Who, Who)>,
+    /// Each reply with the ask that it answers.
+    replies: VecDeque<(Ask, Vec<u8>)>,
+    /// What the source answers after those.
+    next: Option<Ask>,
 }
 
 impl<J> Default for Mesh<J> {
@@ -157,6 +204,9 @@ impl<J> Default for Mesh<J> {
             clock: Rc::default(),
             opened: 0,
             replies: 0,
+            way: Way::set(),
+            ahead: Ahead::default(),
+            went_on: 0,
             seats: Vec::new(),
             forged: RefCell::default(),
             unaudited: false,
@@ -1365,21 +1415,52 @@ impl Mesh {
     ) -> Outcome<Option<Vec<Taken>>> {
         let asker = self.node(to)?.key();
         self.replies = self.replies.wrapping_add(1);
-        let on = if self.replies.is_multiple_of(2) {
-            self.node(to)?.ask_on(walk)?.map(|ask| ask.encode())
+        let on = if self.way.goes_on(self.replies) {
+            self.node(to)?.ask_on(walk)?
         } else {
             None
         };
-        let own = match on {
-            None => self.node(to)?.ask(walk, room)?,
-            on => on,
+        // NOTE(ts): a run goes on only while both ends find the same next ask.
+        // Else the asker asks for itself, and what was given ahead is lost.
+        let mut ahead = std::mem::take(&mut self.ahead);
+        let coming = ahead.replies.front().map(|(ask, _)| ask);
+        let is_same = on.is_some()
+            && ahead.between == Some((from, to))
+            && on.as_ref() == coming.or(ahead.next.as_ref());
+        let own = if is_same {
+            self.went_on = self.went_on.saturating_add(1);
+            on
+        } else {
+            ahead = Ahead::default();
+            let own = self.node(to)?.ask(walk, room)?;
+            own.map(|own| Ask::decode(&own)).transpose()?
         };
-        let Some(bytes) = own else {
+        let Some(own) = own else {
             return Ok(None);
         };
-        let mut ask = Ask::decode(&bytes)?;
+        let mut ask = own.clone();
         edit(&mut ask);
-        let reply = self.node_mut(from)?.serve(&asker, &ask.encode(), room)?;
+        let source = self.node_mut(from)?;
+        let reply = if ask != own {
+            ahead = Ahead::default();
+            source.serve(&asker, &ask.encode(), room)?
+        } else if let Some((_, reply)) = ahead.replies.pop_front() {
+            reply
+        } else {
+            let (reply, next) = source.serve_on(&asker, &ask, room)?;
+            ahead.next = next;
+            reply
+        };
+        if self.way == Way::Runs {
+            for _ in 0..self.replies % 4 {
+                let Some(next) = ahead.next.take() else { break };
+                let (reply, then) = self.node_mut(from)?.serve_on(&asker, &next, room)?;
+                ahead.replies.push_back((next, reply));
+                ahead.next = then;
+            }
+        }
+        ahead.between = Some((from, to));
+        self.ahead = ahead;
         let mut reply = Reply::decode(&reply)?;
         lie(&ask, &mut reply);
         let taken = self.node_mut(to)?.take_reply(walk, &reply.encode())?;

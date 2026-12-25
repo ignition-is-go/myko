@@ -10,7 +10,7 @@
 //! not lack.
 //!
 //! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as in
-//! the histories of standing.
+//! the histories of standing, and `MYKO_WALK_WAY` as in those of walks.
 
 #![allow(clippy::panic_in_result_fn, clippy::arithmetic_side_effects)]
 
@@ -62,6 +62,8 @@ impl Dice {
 struct Tally {
     histories: u64,
     replies: u64,
+    /// Those of them that nobody asked for.
+    went_on: u64,
     most: u64,
     ends: BTreeMap<&'static str, u64>,
     /// The most walks that it took until the room was enough.
@@ -72,6 +74,7 @@ impl Tally {
     fn add(&mut self, other: Self) {
         self.histories += other.histories;
         self.replies += other.replies;
+        self.went_on += other.went_on;
         self.most = self.most.max(other.most);
         self.grown = self.grown.max(other.grown);
         for (end, count) in other.ends {
@@ -423,7 +426,11 @@ fn a_source_that_answers_as_a_node_does_is_never_at_fault() -> Outcome {
             let mut failures = Vec::new();
             for number in (first..first + histories).filter(|number| number % threads == thread) {
                 let seed = number.wrapping_mul(4_409).wrapping_add(5);
-                let ran = Case::new(seed).and_then(|mut case| case.run(&mut tally));
+                let ran = Case::new(seed).and_then(|mut case| {
+                    let ran = case.run(&mut tally);
+                    tally.went_on += case.w.mesh.went_on;
+                    ran
+                });
                 if let Err(failure) = ran {
                     failures.push(format!("{number}: {failure}"));
                 }

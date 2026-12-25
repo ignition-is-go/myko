@@ -31,11 +31,13 @@
 //! placed in it.
 //!
 //! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as
-//! in the histories of standing.
+//! in the histories of standing. With `MYKO_WALK_WAY=asks` a source gives each
+//! reply when it is asked, and with `runs` it goes on by itself as far as it
+//! can, ahead of what the asker took. Without it both happen.
 
 #![allow(clippy::panic_in_result_fn)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use myko_entry::{
     Access, ActsBy, ActsFor, Ask, Authority, ChainHead, ChainId, Change, Content, Delivery, Edit,
@@ -48,7 +50,7 @@ use myko_journal::{Journal as _, Shelf};
 use myko_node::{
     Draft, End, Gap, Limits, Outcome as Learned, Shown, Step, Verdict, Walk, WriteError,
 };
-use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, note};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Way, Who, World, note};
 
 const DEFAULT_HISTORIES: u64 = 300;
 const NOTES: [&str; 7] = ["x", "x/a", "x/a/b", "y", "y/a", "y/b", "z"];
@@ -117,8 +119,18 @@ struct Flight {
     to: Who,
     room: usize,
     walk: Walk,
-    /// The reply on its way, with what the asker could read when it was made.
-    reply: Option<(Vec<u8>, Vec<Part>)>,
+    /// The replies on their way, the oldest first.
+    replies: VecDeque<Coming>,
+    /// What the source answers next if it goes on by itself.
+    next: Option<Ask>,
+}
+
+struct Coming {
+    reply: Vec<u8>,
+    /// What the asker could read when it was made.
+    may: Vec<Part>,
+    /// The ask that the source answers after it.
+    next: Option<Ask>,
 }
 
 /// Drops, turns around and adds deliveries.
@@ -166,6 +178,8 @@ struct Tally {
     handed: u64,
     lent: u64,
     crossed: u64,
+    /// The replies that a source gave without being asked and that were taken.
+    went_on: u64,
     unknown: u64,
     messages: u64,
     decided: u64,
@@ -203,6 +217,7 @@ impl Tally {
             (&mut self.handed, other.handed),
             (&mut self.lent, other.lent),
             (&mut self.crossed, other.crossed),
+            (&mut self.went_on, other.went_on),
             (&mut self.unknown, other.unknown),
             (&mut self.messages, other.messages),
             (&mut self.decided, other.decided),
@@ -1637,7 +1652,8 @@ impl History {
                     let node = self.w.mesh.node(to)?;
                     node.walk_within(self.w.project, source, HONEST)?
                 },
-                reply: None,
+                replies: VecDeque::new(),
+                next: None,
             };
             self.flights.push(flight);
         }
@@ -1645,7 +1661,17 @@ impl History {
         let mut flight = self.flights.swap_remove(at);
         let Flight { from, to, room, .. } = flight;
         let asker = self.w.mesh.node(to)?.key();
-        if let Some((reply, may)) = flight.reply.take() {
+        // NOTE(ts): the source goes on whatever the asker took, and what this
+        // node may read is as it is then.
+        let goes_on = flight.next.is_some()
+            && (flight.replies.is_empty() || flight.replies.len() < 4 && self.dice.chance(50));
+        if goes_on && let Some(next) = flight.next.take() {
+            self.note(format!("{from:?} goes on for {to:?}"));
+            let may = self.may_read(from, to)?;
+            let (reply, next) = self.w.mesh.node_mut(from)?.serve_on(&asker, &next, room)?;
+            flight.next.clone_from(&next);
+            flight.replies.push_back(Coming { reply, may, next });
+        } else if let Some(Coming { reply, may, next }) = flight.replies.pop_front() {
             self.note(format!("{to:?} gets a reply of {from:?}"));
             let had = full(&self.w, to)?;
             self.arm(to)?;
@@ -1654,19 +1680,33 @@ impl History {
                 Ok(_) => self.w.mesh.audited(to),
                 Err(error) => Err(error.into()),
             };
-            self.reopened(to, outcome, tally)?;
+            let is_new = self.reopened(to, outcome, tally)?;
             self.check_given(from, to, &had, &may)?;
             self.check_claims(to)?;
             self.check_decisions(to)?;
             tally.crossed = tally.crossed.saturating_add(1);
+            // A run is left when the two do not find the same next ask.
+            let own = match next {
+                Some(_) if !is_new => self.w.mesh.node(to)?.ask_on(&mut flight.walk)?,
+                _ => None,
+            };
+            if own.is_some() && own == next {
+                tally.went_on = tally.went_on.saturating_add(1);
+            } else {
+                flight.replies.clear();
+                flight.next = None;
+            }
         } else {
             let Some(ask) = self.w.mesh.node(to)?.ask(&mut flight.walk, room)? else {
                 return no_fault(&flight.walk, from, to);
             };
             self.note(format!("{to:?} asks {from:?} for {room}"));
             let may = self.may_read(from, to)?;
-            let reply = self.w.mesh.node_mut(from)?.serve(&asker, &ask, room)?;
-            flight.reply = Some((reply, may));
+            let source = self.w.mesh.node_mut(from)?;
+            let (reply, next) = source.serve_on(&asker, &Ask::decode(&ask)?, room)?;
+            let next = next.filter(|_| Way::set() != Way::Asks);
+            flight.next.clone_from(&next);
+            flight.replies.push_back(Coming { reply, may, next });
         }
         self.flights.push(flight);
         Ok(())
@@ -2171,6 +2211,7 @@ fn run(number: u64, tally: &mut Tally) -> Outcome {
     }
     let outcome = outcome.and_then(|()| history.finish(tally));
     tally.histories = tally.histories.saturating_add(1);
+    tally.went_on = tally.went_on.saturating_add(history.w.mesh.went_on);
     outcome.map_err(|failure| {
         format!(
             "history {number}, size {size}\n  {}\n{failure}",
@@ -2246,6 +2287,7 @@ fn every_node_holds_and_answers_what_its_scope_covers() -> Outcome {
         ("entries handed over", tally.handed),
         ("lendings", tally.lent),
         ("replies that crossed others", tally.crossed),
+        ("replies that nobody asked for", tally.went_on),
         ("grants to who stayed unknown", tally.unknown),
     ] {
         assert!(count > 0 || histories < DEFAULT_HISTORIES, "no {name}");

@@ -7,7 +7,9 @@
 //! Afterwards an honest walk still brings everything.
 //!
 //! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as in
-//! the histories of standing.
+//! the histories of standing. With `MYKO_WALK_WAY=asks` the source gives each
+//! reply when it is asked, and with `runs` it goes on without that, and says of
+//! nearly each reply that the next one is what the asker would ask for.
 
 #![allow(clippy::panic_in_result_fn)]
 
@@ -22,7 +24,7 @@ use myko_entry::{
 };
 use myko_journal::{Journal as _, Note};
 use myko_node::{End, Fault, Gap, Limits, Node, Verdict, Walk};
-use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
+use myko_proof_slice::{Outcome, Way, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
 const DEFAULT_HISTORIES: u64 = 400;
@@ -130,6 +132,8 @@ impl Dice {
 struct Tally {
     histories: u64,
     replies: u64,
+    /// Those of them that nobody asked for, and that the asker took.
+    went_on: u64,
     most: u64,
     through: u64,
     broken_off: u64,
@@ -147,6 +151,7 @@ impl Tally {
         for (mine, theirs) in [
             (&mut self.histories, other.histories),
             (&mut self.replies, other.replies),
+            (&mut self.went_on, other.went_on),
             (&mut self.through, other.through),
             (&mut self.broken_off, other.broken_off),
             (&mut self.full, other.full),
@@ -636,9 +641,20 @@ impl Case {
             .saturating_add(1)
             .saturating_mul(own.saturating_add(4))
             .saturating_add(u64::try_from(self.limits.unproved / 100)?);
-        while replies < most
-            && let Some(ask) = self.w.mesh.node(asker)?.ask(&mut walk, room)?
-        {
+        let way = Way::set();
+        while replies < most {
+            let node = self.w.mesh.node(asker)?;
+            let on = if replies > 0 && way.goes_on(replies) {
+                node.ask_on(&mut walk)?
+            } else {
+                None
+            };
+            tally.went_on = tally.went_on.saturating_add(u64::from(on.is_some()));
+            let ask = match on {
+                Some(on) => Some(on.encode()),
+                None => node.ask(&mut walk, room)?,
+            };
+            let Some(ask) = ask else { break };
             replies = replies.saturating_add(1);
             if replies > bound {
                 return Err(format!("no end after {bound} replies").into());

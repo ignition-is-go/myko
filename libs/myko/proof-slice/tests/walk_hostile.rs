@@ -12,7 +12,9 @@
 //! histories the node that may only read gets the right to write in the end.
 //!
 //! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as in
-//! the histories of standing.
+//! the histories of standing. With `MYKO_WALK_WAY=asks` the source gives each
+//! reply when it is asked, and with `runs` it goes on without that, and says of
+//! nearly each reply that the next one is what the asker would ask for.
 
 #![allow(clippy::panic_in_result_fn, clippy::arithmetic_side_effects)]
 
@@ -31,7 +33,7 @@ use myko_entry::{
 };
 use myko_journal::Journal as _;
 use myko_node::{End, Fault, Gap, Limits, Verdict, Walk};
-use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
+use myko_proof_slice::{Outcome, Way, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
 const DEFAULT_HISTORIES: u64 = 400;
@@ -101,6 +103,8 @@ impl Dice {
 struct Tally {
     histories: u64,
     replies: u64,
+    /// Those of them that nobody asked for, and that the asker took.
+    went_on: u64,
     most: u64,
     ends: BTreeMap<&'static str, u64>,
     /// The entries of the source's own that were kept.
@@ -117,6 +121,7 @@ impl Tally {
     fn add(&mut self, other: Self) {
         self.histories += other.histories;
         self.replies += other.replies;
+        self.went_on += other.went_on;
         self.most = self.most.max(other.most);
         self.kept += other.kept;
         self.left_out += other.left_out;
@@ -623,9 +628,24 @@ impl Case {
             .walk_within(root, source, self.limits)?;
         let mut left = HOLDS.get() - before;
         let mut replies = 0_u64;
+        let way = Way::set();
         loop {
+            // The source can work out what the asker would ask next. When it
+            // names something else the asker looked in vain, and asks.
+            let is_run = replies > 0 && way.goes_on(replies);
+            let is_named = is_run && !self.dice.chance(10);
             let before = HOLDS.get();
-            let ask = self.w.mesh.node(asker)?.ask(&mut walk, space)?;
+            let node = self.w.mesh.node(asker)?;
+            let on = if is_run {
+                node.ask_on(&mut walk)?.filter(|_| is_named)
+            } else {
+                None
+            };
+            tally.went_on += u64::from(on.is_some());
+            let ask = match on {
+                Some(on) => Some(on.encode()),
+                None => node.ask(&mut walk, space)?,
+            };
             let Some(ask) = ask.filter(|_| replies < cut) else {
                 break;
             };
