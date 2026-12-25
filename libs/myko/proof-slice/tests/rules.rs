@@ -5,9 +5,9 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, Change, Content, Decision, Delivery, Entry, Lifetime, Link,
-    ListVersion, Opened, Place, Receipt, RecordVersion, Roles, Root, Round, Sequence, SignedHeader,
-    Signs, Unverified,
+    ActsBy, Authority, ChainHead, Change, Content, Decision, Delivery, Entry, Finish,
+    FinishedTransactions, Lifetime, Link, ListVersion, Opened, Place, Receipt, RecordVersion,
+    Roles, Root, Round, Sequence, SignedHeader, Signs, Unverified,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
@@ -155,7 +155,7 @@ fn content_of_an_unknown_kind_waits_and_malformed_content_is_refused() -> Outcom
     let rename = |content: &mut Vec<u8>| {
         if let Some(at) = content
             .windows(13)
-            .position(|window| window == b"myko/change/2")
+            .position(|window| window == b"myko/change/5")
         {
             content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
         }
@@ -254,6 +254,36 @@ fn a_writer_off_the_owners_list_is_refused() -> Outcome {
     let forged = w
         .mesh
         .forge(outsider, w.owner, w.project, relaxed("note", "t", b"x")?)?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Refused(Refusal::NotDesignated)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_node_says_only_of_its_own_chain_that_a_transaction_is_at_its_end() -> Outcome {
+    let (mut w, [member, peer]) = World::pair()?;
+    let outsider = w.mesh.start("outsider")?;
+    w.join(outsider)?;
+    let finish = || {
+        vec![Finish {
+            transaction: "tx".into(),
+            user: "ann".into(),
+        }]
+    };
+    let own = w
+        .mesh
+        .node_mut(member)?
+        .finish_transactions(w.project, finish())?;
+    assert_eq!(w.mesh.deliver(peer, &own)?, Verdict::Accepted);
+    let writer = w.mesh.node(member)?.id();
+    let finished = FinishedTransactions::new(writer, finish()).ok_or("one transaction")?;
+    let forged = w.mesh.forge_content(
+        outsider,
+        w.project,
+        &Content::FinishedTransactions(finished),
+    )?;
     assert_eq!(
         w.mesh.deliver(peer, &forged)?,
         Verdict::Refused(Refusal::NotDesignated)
@@ -485,7 +515,7 @@ fn content_of_an_unknown_kind_is_content_the_node_lacks() -> Outcome {
     let rename = |content: &mut Vec<u8>| {
         if let Some(at) = content
             .windows(13)
-            .position(|window| window == b"myko/change/2")
+            .position(|window| window == b"myko/change/5")
         {
             content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
         }
@@ -546,7 +576,7 @@ fn a_receipt_ends_before_what_its_signer_cannot_judge() -> Outcome {
     let rename = |content: &mut Vec<u8>| {
         if let Some(at) = content
             .windows(13)
-            .position(|window| window == b"myko/change/2")
+            .position(|window| window == b"myko/change/5")
         {
             content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
         }

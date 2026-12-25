@@ -21,6 +21,12 @@ macro_rules! hash_id {
                     .and_then(Digest::parse)
                     .map(Self)
             }
+
+            /// The hash itself.
+            #[must_use]
+            pub const fn as_bytes(&self) -> &[u8; 32] {
+                self.0.as_bytes()
+            }
         }
 
         impl fmt::Display for $name {

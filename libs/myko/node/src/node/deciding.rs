@@ -614,7 +614,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             edit: motion.edit,
             authority,
         };
-        self.change(root, acting, draft, group)
+        self.change(root, acting, draft, group, None)
     }
 
     /// The newest finished version of `record` that this node knows of. The

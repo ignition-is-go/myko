@@ -12,8 +12,9 @@ use std::{collections::BTreeMap, error::Error};
 use crate::{
     bytes::{Malformed, Writer},
     content::{
-        ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, FoundPrincipal, Group,
-        Height, Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
+        ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, Finish,
+        FinishedTransactions, FoundPrincipal, Group, Height, Millis, Opened, Operation, Origin,
+        Receipt, Salt, Sealed, Seen, WallTime,
     },
     hash::Digest,
     header::{ChainHead, Link, Opens, Place, RootKind, RuleSet, Sequence, SignedHeader, Starts},
@@ -137,6 +138,7 @@ fn change(edit: Edit, authority: Authority) -> Content {
         made_for: PrincipalId(digest("owner")),
         by: ActsBy::Designation(ListVersion::FIRST),
         group: Group([0xab; 16]),
+        origin: None,
         ty: TypeName::new("rules-test", "Note", 1),
         subject: Subject::Entity("note".into()),
         edit,
@@ -289,6 +291,119 @@ fn a_group_is_16_bytes() -> Outcome {
         )
     })?;
     assert_eq!(opened, Err(Malformed::Invalid("a group is 16 bytes")));
+    Ok(())
+}
+
+fn from(origin: Origin) -> Result<Content, Box<dyn Error>> {
+    let Content::Change(mut content) = change(
+        fields(vec![field("field-one", Seen::default())])?,
+        Authority::Relaxed,
+    ) else {
+        return Err("a change is a change".into());
+    };
+    content.origin = Some(origin);
+    Ok(Content::Change(content))
+}
+
+/// Vectors: the content hash of one change with everything an origin can
+/// say, and of one statement of two finished transactions, each under a salt
+/// of zeros.
+#[test]
+fn an_origin_and_a_finish_read_back_and_reproduce_their_vectors() -> Outcome {
+    let operation = Operation {
+        command: "Rename".into(),
+        user: Some("user-one".into()),
+        undoes: Some("transaction-zero".into()),
+        client: Some("client-one".into()),
+        lineage: vec!["First".into(), "Rename".into()],
+    };
+    let bare = Operation {
+        user: None,
+        undoes: None,
+        client: None,
+        lineage: Vec::new(),
+        ..operation.clone()
+    };
+    let origin = |operation| Origin {
+        transaction: "transaction-one".into(),
+        operation,
+    };
+    for operation in [None, Some(bare)] {
+        let content = from(origin(operation))?;
+        assert_eq!(
+            Sealed::seal(&content, Salt([0; 32])).open()?,
+            Opened::Content(content)
+        );
+    }
+    let finish = |transaction: &str| Finish {
+        transaction: transaction.into(),
+        user: "user-one".into(),
+    };
+    let finished =
+        FinishedTransactions::new(node(1), vec![finish("two"), finish("one")]).ok_or("distinct")?;
+    for (content, vector) in [
+        (
+            from(origin(Some(operation)))?,
+            "blake3:a16663e3c85f9ca2b938c8bbdee138d65bf329534c761f4d1d069d99c3190663",
+        ),
+        (
+            Content::FinishedTransactions(finished),
+            "blake3:5e364339abf1acda5cf3880b6b78741c2309d8ce219273bdfee0daa86564f9d0",
+        ),
+    ] {
+        let sealed = Sealed::seal(&content, Salt([0; 32]));
+        assert_eq!(sealed.open()?, Opened::Content(content));
+        assert_eq!(sealed.hash().0.to_string(), vector);
+    }
+    Ok(())
+}
+
+#[test]
+fn finished_transactions_are_named_once_in_order_and_never_none() -> Outcome {
+    let finish = |transaction: &str| Finish {
+        transaction: transaction.into(),
+        user: "user".into(),
+    };
+    assert_eq!(FinishedTransactions::new(node(1), Vec::new()), None);
+    assert_eq!(
+        FinishedTransactions::new(node(1), vec![finish("one"), finish("one")]),
+        None
+    );
+    // Two users can choose one id.
+    let other = Finish {
+        user: "other".into(),
+        ..finish("one")
+    };
+    let two = FinishedTransactions::new(node(1), vec![finish("one"), other.clone()])
+        .ok_or("two users")?;
+    assert_eq!(two.transactions(), [other, finish("one")]);
+    let two = Content::FinishedTransactions(two);
+    assert_eq!(
+        Sealed::seal(&two, Salt([0; 32])).open()?,
+        Opened::Content(two)
+    );
+    let content = Content::FinishedTransactions(
+        FinishedTransactions::new(node(1), vec![finish("aa"), finish("bb")]).ok_or("distinct")?,
+    );
+    assert_eq!(
+        open_edited(&content, |bytes| replace(bytes, b"bb", b"aa"))?,
+        Err(Malformed::Invalid("finished transactions are ordered"))
+    );
+    let one = Content::FinishedTransactions(
+        FinishedTransactions::new(node(1), vec![finish("aa")]).ok_or("one")?,
+    );
+    let listed = raw(|writer| {
+        writer.u64(1).text("aa").text("user");
+    });
+    let none = raw(|writer| {
+        writer.u64(0);
+    });
+    assert_eq!(
+        open_edited(&one, |bytes| replace(bytes, &listed, &none))?,
+        Err(Malformed::Invalid(
+            "a statement names at least one finished transaction"
+        ))
+    );
     Ok(())
 }
 
@@ -693,11 +808,11 @@ fn a_change_and_a_removal_reproduce_their_vectors() -> Outcome {
     for (edit, vector) in [
         (
             fields(vec![field("field-one", seen.clone())])?,
-            "blake3:f41b56844003fe5d47367adeb860eb2c8c8cfc20b0fd9f6604a9f50eb0f7c691",
+            "blake3:8efc29a1ceb7480ba5e6c0c50dab6f6a30774137810c83d0b8ad006715fbb4fa",
         ),
         (
             Edit::Remove(seen),
-            "blake3:3366df951add13bf5baffc31125479fb2164c3c7e638e1da81ea78ada799dbc0",
+            "blake3:d6d3ff1d9fab96c2d45e8152245222e65c090eb44461a0345e1db3d1a7c7160e",
         ),
     ] {
         let content = change(edit, Authority::Relaxed);
@@ -722,14 +837,14 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(1).u64(2);
             }),
-            "blake3:bdf90a4cb6f24a39f4f5e0674cf869d3384b68f8faad6aa317069df1ca6bac69",
+            "blake3:1e81293b10b770d8980dde442cb10ec0a4870a89a8ae71364520a638eddcdc6c",
         ),
         (
             ActsBy::Statement(statement),
             raw(|writer| {
                 writer.tag(2).text(&named);
             }),
-            "blake3:1f1364df692657a1ad2479eb4465e948d34c274102eeedb780fd8a6bd0611648",
+            "blake3:e1e3a06485c75ac5ae95b24d33ec8cecf8b782efcce941842becea49f41992e0",
         ),
         (
             ActsBy::Grant {
@@ -739,7 +854,7 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(3).text(&named).u64(2);
             }),
-            "blake3:aec7976c93d08c64dfdbb48743023a655f22cdd1861600499b9300eae9e813df",
+            "blake3:08d0776ddcb3457cfbe8506a03c24d2520348e2dcf38589ed361bbc800072a55",
         ),
     ] {
         let Content::Change(mut change) = change(Edit::Remove(Seen::default()), Authority::Relaxed)
@@ -1559,6 +1674,7 @@ fn control((ty, subject): (TypeName, Subject), edit: Edit, authority: Authority)
         made_for: PrincipalId(digest("owner")),
         by: ActsBy::Designation(ListVersion::FIRST),
         group: Group([0xab; 16]),
+        origin: None,
         ty,
         subject,
         edit,
@@ -1706,7 +1822,7 @@ fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
             .hash()
             .0
             .to_string(),
-        "blake3:384610b4e004393509072beb7b623b854687b5e34505ca5b0da04a0fd6b23fea"
+        "blake3:5df5e3da170060af308c734a6fbeccaf06f30dae87fc2d37d4754ee36eaa2b36"
     );
     let root = Root::Thing(ThingId(digest("thing")));
     let id = MigrationId::of(&root, "package-one", 2);

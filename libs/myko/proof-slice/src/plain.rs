@@ -583,6 +583,9 @@ impl Set {
                     })
             }
             Content::Statement(statement) => self.may_state(one, statement, owner),
+            Content::FinishedTransactions(finished) => self
+                .member(owner, one.key)
+                .is_some_and(|member| member.node == finished.writer),
             Content::Change(change) => {
                 change.is_at_one_level()
                     && Control::of(change).is_ok()
