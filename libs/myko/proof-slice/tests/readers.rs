@@ -495,9 +495,13 @@ fn a_voter_that_is_behind_takes_no_decision_of_the_old_list() -> Outcome {
         // leads down to its own decision.
         let mut made_up = forged.decision.step();
         made_up.below = forged.decision.id();
+        let asked = step.send.iter().find_map(|(_, message)| match message {
+            Message::Leads { from, .. } => Some(*from),
+            _ => None,
+        });
         let way = Message::Way {
             owner,
-            from: second,
+            from: asked.ok_or("c asks for the way down")?,
             steps: vec![made_up, forged.decision.step()],
         };
         let _ = w.mesh.node_mut(c)?.answer(from, way)?;
