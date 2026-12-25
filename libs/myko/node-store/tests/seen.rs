@@ -27,6 +27,7 @@ use myko::{
     hyphae::Gettable as _,
     prelude::Eventable as _,
     query::IdFilter,
+    saga::{CausedSagaCommand, SagaCommand as _},
     server::{MykoServerContext, NotStored, Unstored},
 };
 use myko_node_store::{NodeStore, StoreOptions};
@@ -579,6 +580,37 @@ fn nobody_waits_for_ever() {
     common::held::close(store, &path);
 }
 
+/// A saga writes a row because of an event. It read nothing, and rests on the
+/// command that made the event.
+#[test]
+fn what_a_saga_writes_is_stored_with_what_set_it_off() {
+    let life = Life::open("saga");
+    let first = command(&life.server, "ann", "cause");
+    let ((), running) = life.server.operate(|| {
+        first.emit_set(&thing("t1", "p0", 5)).unwrap();
+        let server = Arc::clone(&life.server);
+        let done = spawn(move || {
+            let (done, unstored) = server.operate(|| {
+                let caused = CausedSagaCommand::new(steps::PutTag {}, "cause".into());
+                Box::new(caused).execute_boxed(context(&server, "ben"))
+            });
+            done.unwrap();
+            // Nobody waits for the answer to a saga.
+            drop(unstored);
+        });
+        done.recv_timeout(LIMIT).unwrap();
+        std::thread::sleep(QUIET);
+        assert!(!life.control.ids().contains(&"g1".into()), "it went first");
+    });
+    running.wait().unwrap();
+    life.store.flush().unwrap();
+    let ids = life.control.ids();
+    let of = |id: &str| ids.iter().position(|held| held == id).unwrap();
+    assert!(of("t1") < of("g1"), "{ids:?}");
+    drop(first);
+    life.close();
+}
+
 /// A command in steps. Who saw the first step waits for that alone.
 #[test]
 fn what_a_command_says_stands_is_waited_for_no_longer() {
@@ -634,6 +666,18 @@ mod steps {
         command::{CommandContext, CommandError, CommandHandler},
         prelude::*,
     };
+
+    #[myko_command]
+    pub struct PutTag {}
+
+    impl CommandHandler for PutTag {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            ctx.emit_set(&super::StoreTag {
+                id: "g1".into(),
+                label: "new".into(),
+            })
+        }
+    }
 
     #[myko_command]
     pub struct Stand {}
