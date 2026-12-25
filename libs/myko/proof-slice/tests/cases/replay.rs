@@ -316,7 +316,7 @@ fn offline_writer_across_a_checkpoint() -> Outcome {
         Verdict::Refused(Refusal::BeforeCheckpoint)
     );
     assert!(w.mesh.kept_as_evidence(first, &stray)?);
-    assert!(!w.mesh.node(first)?.is_frozen(&w.mesh.node(offline)?.key()));
+    assert!(!w.mesh.node(first)?.is_frozen(&w.mesh.node(offline)?.key())?);
     Ok(())
 }
 
