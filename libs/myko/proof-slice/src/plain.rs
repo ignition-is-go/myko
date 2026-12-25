@@ -1461,10 +1461,10 @@ impl<'p> Set<'p> {
             || waiting()
                 .filter(|end| self.is_an_ender(home, id, owner, end))
                 .any(|end| {
-                    let waits = !self.linked.contains(&end.id);
                     if Self::is_hidden(end) {
-                        return waits;
+                        return !self.linked.contains(&end.id);
                     }
+                    let waits = !self.linked.contains(&end.id) || !self.is_judged(end);
                     let Some(on) = withdraws(end) else {
                         return false;
                     };

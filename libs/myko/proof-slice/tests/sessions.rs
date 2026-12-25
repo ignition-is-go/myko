@@ -3799,6 +3799,59 @@ fn a_receipt_names_an_end_in_any_state() -> Outcome {
     Ok(())
 }
 
+/// A node holds the end of a session, and not the provider's keys that the
+/// proof of that end names. It can say which entry it lacks, so the write is
+/// open until that entry is there.
+#[test]
+fn a_write_is_open_while_an_end_waits_for_the_keys_its_proof_names() -> Outcome {
+    let mut desk = Desk::new()?;
+    let [a, b, _] = desk.voters;
+    let session = desk.session("tab")?;
+    let other = desk.session("other-tab")?;
+    let write = desk.write("tab", session, None, "one")?;
+    desk.hear(&write, &[a])?;
+    let standing = |desk: &Desk| -> Outcome<_> {
+        let node = desk.w.mesh.node(a)?;
+        Ok(node.standing_of(&write.header().id()).ok_or("the write")?)
+    };
+    assert_eq!(standing(&desk)?.lacks, None);
+
+    // Another voter states keys three times, and this node hears of the first.
+    let mut keys = Vec::new();
+    for end in [1_200_000, 1_500_000, 2_000_000] {
+        let stated = IssuerKeys::new(desk.issuer(0)?, vec![Provider::key(0)?], WallTime(end))
+            .ok_or("one key")?;
+        keys.push(desk.state_at(b, desk.home(), Statement::IssuerKeys(stated))?);
+    }
+    let [heard, first, second] = &keys[..] else {
+        return Err("three statements".into());
+    };
+    desk.hear(heard, &[a])?;
+    let names = second.header().id();
+    let end = Desk::removal(session, &[])?;
+    let place = (desk.home(), None);
+    let end = desk.through(("other-tab", other), place, end, |proof, _| {
+        proof.keys = names;
+    })?;
+    let waits = Verdict::Pending(Awaiting::Statement(names));
+    assert_eq!(desk.w.mesh.deliver(a, &end)?, waits);
+    let open = standing(&desk)?;
+    assert_eq!((open.verdict, open.lacks), (Verdict::Accepted, Some(names)));
+
+    // The keys are there and have no place yet. It lacks the entry before.
+    desk.w.mesh.deliver(a, second)?;
+    let open = standing(&desk)?;
+    let before = Some(first.header().id());
+    assert_eq!((open.verdict, open.lacks), (Verdict::Accepted, before));
+
+    // Now the end waits for nothing but the word of a voter.
+    desk.hear(first, &[a])?;
+    let verdict = desk.w.mesh.node(a)?.standing_of(&end.header().id());
+    assert_eq!(verdict.ok_or("the end")?.verdict, awaits_a_voter(&end));
+    assert_eq!(standing(&desk)?.lacks, None);
+    Ok(())
+}
+
 /// The write of an ended session stands by a voter's receipt. That voter's
 /// receipt before it is held as a header. It may name the end, so the answer
 /// is not final, and here the content takes the write away.

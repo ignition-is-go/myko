@@ -595,6 +595,30 @@ fn may_state<V: View>(view: &V, removed: &EntryId, id: &EntryId) -> bool {
     })
 }
 
+/// The entry that keeps this node from judging `removal`, which is in its
+/// chain. An end made in a session waits for each statement that the session
+/// or its proof names, such as the keys of a provider.
+fn before_it_is_judged<V: View>(view: &V, removal: &Kept) -> Option<EntryId> {
+    obstacle(view, removal)?;
+    let mut at = removal;
+    loop {
+        if let Some(before) = before_it_links(view, at) {
+            return Some(before);
+        }
+        let Err(Verdict::Pending(Awaiting::Statement(on))) = permit(view, at) else {
+            return Some(at.id);
+        };
+        let Some(statement) = view.kept(&on) else {
+            return Some(on);
+        };
+        // A header waits for its own content.
+        if statement.id == at.id || statement.is_hidden() {
+            return Some(on);
+        }
+        at = statement;
+    }
+}
+
 /// The entry that an end of the session `id` waits for, when this node holds
 /// that end, or a header that may be one.
 ///
@@ -633,8 +657,11 @@ pub fn awaited<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> Option<Entr
         if waits == Some(None) {
             return None;
         }
+        let judged = || before_it_is_judged(view, removal);
         let Some(removed) = removal.removes().filter(|removed| !on.contains(removed)) else {
-            return waits.flatten();
+            return waits
+                .flatten()
+                .or_else(|| judged().filter(|_| !removal.is_hidden()));
         };
         if !may_state(view, &removed, id) {
             return None;
@@ -644,7 +671,7 @@ pub fn awaited<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> Option<Entr
         };
         match unlinked(stated) {
             Some(None) => None,
-            stated => waits.or(stated).flatten(),
+            stated => waits.or(stated).flatten().or_else(judged),
         }
     })
 }
