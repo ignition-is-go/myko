@@ -766,3 +766,39 @@ fn a_place_before_the_first_chain_leaves_no_part_unsure() -> Outcome {
     }
     Ok(())
 }
+
+/// A node that holds neither founding gets both first. They come before their
+/// place in the order of the chains, so they move the walk past none. The ids
+/// of the chains follow from the names, so many names give every order.
+#[test]
+fn foundings_that_come_first_move_a_walk_past_no_chain() -> Outcome {
+    for number in 0..24 {
+        let names = ["one", "two", "three", "four"].map(|name| format!("{name}-{number}"));
+        let (mut w, nodes) = World::of(names.each_ref().map(String::as_str))?;
+        let [source, ..] = nodes;
+        for (who, id) in nodes.into_iter().zip(["a", "b", "c", "d"]) {
+            let entry = w.mesh.write(who, w.project, id, "title", b"1")?;
+            w.mesh.deliver(source, &entry)?;
+        }
+        let late = w.mesh.start("late")?;
+        let read = Statement::Grant(Grant {
+            holder: Holder::Node(w.mesh.node(late)?.id()),
+            access: Access::Read,
+            scope: Scope::Root,
+            not_before: None,
+            not_after: None,
+        });
+        w.mesh.node_mut(source)?.state(w.project, read)?;
+        let part = Part::Of(Scope::Root);
+        w.mesh.node_mut(late)?.want(w.project, [part])?;
+        w.mesh.walk_in(source, late, w.project, 1)?;
+        for id in ["a", "b", "c", "d"] {
+            assert_eq!(
+                w.mesh.shown(late, w.project, id, "title")?,
+                myko_node::Shown::Value(b"1".to_vec()),
+                "{number} {id}"
+            );
+        }
+    }
+    Ok(())
+}

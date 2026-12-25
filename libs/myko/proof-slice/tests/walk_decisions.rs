@@ -104,7 +104,10 @@ fn a_walk_ends_the_try_for_a_version_that_it_brings() -> Outcome {
         // The answer to its old question comes now, and it proposes nothing.
         let late = hears(&mut w, c, b, &open)?;
         let step = hears(&mut w, b, c, &late)?;
-        assert!(step.send.is_empty(), "{step:?}");
+        assert!(
+            step.send.is_empty() && step.outcome.is_none(),
+            "its try is over: {step:?}"
+        );
         let again = asks(&mut w, c, "c")?;
         assert!(again.send.is_empty());
         assert!(matches!(again.outcome, Some(Learned::NotNext(Some(_)))));
@@ -116,6 +119,27 @@ fn a_walk_ends_the_try_for_a_version_that_it_brings() -> Outcome {
             .decide(project, motion("c")?, RecordVersion(2))?;
         assert!(!next.send.is_empty());
     }
+    Ok(())
+}
+
+/// A proposer goes on to the next version in the round it holds. An entry that
+/// has nothing to do with it arrives before the votes, and the try stays.
+#[test]
+fn a_try_for_the_next_version_outlives_an_entry_that_arrives() -> Outcome {
+    let (mut w, [a, b, _]) = World::trio()?;
+    let project = w.project;
+    decides(&mut w, a, b, "one")?;
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .decide(project, motion("two")?, RecordVersion(2))?;
+    assert!(matches!(sent(&w, &step, b)?, Message::Propose(_)));
+    let other = w.mesh.write(b, project, "other", "title", b"1")?;
+    w.mesh.deliver(a, &other)?;
+    assert_eq!(w.mesh.node(a)?.waiting()?.len(), 1);
+    let vote = hears(&mut w, a, b, &step)?;
+    entry_of(hears(&mut w, b, a, &vote)?)?;
+    assert_eq!(newest(&w, a)?, Some(motion("two")?));
     Ok(())
 }
 
