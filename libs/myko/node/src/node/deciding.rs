@@ -675,6 +675,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.deciding.hears_admission_of(owner, from);
             self.deciding.admissions.insert(from, admission);
             let mut step = Step::from(self.brings(owner, from, finished)?);
+            // NOTE(ts): it holds what this node lacks. Two that lack what the
+            // other holds would ask for ever, so each is asked once.
+            let is_known = self
+                .deciding
+                .known(&owner)
+                .is_none_or(|voter| voter.line.place_of(&finished).is_some());
+            let told = self.deciding.told_behind.get(&owner);
+            if !is_known && !told.is_some_and(|told| told.contains(&from)) {
+                step.join(self.falls_behind(owner, from));
+            }
             let wants_another = self
                 .deciding
                 .tries

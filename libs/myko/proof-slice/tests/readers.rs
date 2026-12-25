@@ -1376,3 +1376,47 @@ fn a_later_list_places_no_decision_of_an_earlier_one() -> Outcome {
     }
     Ok(())
 }
+
+/// A node that only asks for decisions shows what it holds. A voter that lacks
+/// that asks for it, and two that lack what the other holds do not go on
+/// asking.
+#[test]
+fn a_voter_asks_a_node_that_shows_a_decision_that_it_lacks() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let owner = w.owner;
+    let founding = DecisionId::founding(&owner);
+    let ids = [w.mesh.node(a)?.id(), w.mesh.node(c)?.id()];
+    let decision = signed(&w, founding, founding, vec![sets(&w, a, b"x")?], &[a, b])?;
+    let above = vec![decision.clone()];
+    let told = Message::Decisions {
+        owner,
+        above,
+        more: false,
+    };
+    let from = w.mesh.node(b)?.id();
+    let _ = w.mesh.node_mut(a)?.answer(from, told)?;
+    let asks = w.mesh.node_mut(a)?.catch_up(owner)?;
+    w.mesh.carry_messages(a, asks, &[c])?;
+    assert_eq!(
+        w.mesh.node(c)?.newest_decision(owner)?.0,
+        decision.decision.id()
+    );
+
+    // One of another line, which nobody can hand over.
+    let other = signed(&w, founding, founding, vec![sets(&w, a, b"y")?], &[a, b])?;
+    let unknown = |admission| Message::Behind {
+        owner,
+        finished: other.decision.id(),
+        admission,
+    };
+    let admission = w.mesh.node(a)?.admission();
+    let first = w.mesh.node_mut(c)?.answer(ids[0], unknown(admission))?;
+    assert!(matches!(
+        first.send.as_slice(),
+        [(to, Message::Behind { finished, .. })]
+            if *to == ids[0] && *finished == decision.decision.id()
+    ));
+    let second = w.mesh.node_mut(c)?.answer(ids[0], unknown(admission))?;
+    assert!(second.send.is_empty());
+    Ok(())
+}

@@ -504,9 +504,9 @@ exclude each other in one transaction (13).
 A node does five things that the sentences leave open.
 
 - It tells the other voters of a decision that its proposal finished. They would learn of it with the next proposal.
-- A voter that is shown a list or a decision that it lacks asks for the decisions, and asks again only after it learned
-  something. Otherwise two nodes that wait for each other's decisions could send without end (measured, by the kills in
-  `proof-slice/tests/strict_kill.rs`).
+- A voter that is shown a list or a decision that it lacks, also by a node that asks it for decisions, asks for the
+  decisions, and asks again only after it learned something. Otherwise two nodes that wait for each other's decisions
+  could send without end (measured, by the kills in `proof-slice/tests/strict_kill.rs`).
 - Decisions and entries go out in parts. A part ends at the first one that makes it larger than a size that the program
   sets, 1 MiB at first. A message says that there is more, and the other side then asks for the next part.
 - A voter that is behind may know from an entry that its list ended before it holds the decisions. It then takes a
