@@ -152,7 +152,16 @@ pub enum StartError {
 /// One node's data folder, held by this process until it is dropped.
 pub struct DataFolder {
     path: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for DataFolder {
+    /// Closing the lock file is not enough. A program that this process starts
+    /// at that moment has a copy of every open file until it runs, and the lock
+    /// would stay with the copy.
+    fn drop(&mut self) {
+        drop(self.lock.unlock());
+    }
 }
 
 impl DataFolder {
@@ -176,7 +185,7 @@ impl DataFolder {
             .open(path.join(LOCK_FILE))
             .map_err(folder)?;
         match lock.try_lock() {
-            Ok(()) => Ok(Self { path, _lock: lock }),
+            Ok(()) => Ok(Self { path, lock }),
             Err(TryLockError::WouldBlock) => Err(StartError::InUse(path)),
             Err(TryLockError::Error(error)) => Err(folder(error)),
         }
