@@ -6,11 +6,12 @@
 use std::collections::BTreeSet;
 
 use myko_entry::{
-    ActsBy, Authority, Change, Content, Entry, EntryId, Link, ListProposal, ListVersion, NodeList,
-    Opened, Place, RecordId, RecordVersion, Removal, Removed, Statement, WallTime,
+    Act, ActsBy, Authority, Change, Content, Entry, EntryId, Finished, Link, Opened, Place,
+    RecordId, RecordVersion, Removal, Removed, Statement, Strict, WallTime,
 };
-use myko_node::{Draft, Lapse, Refusal, Shown, StoppedBy, Verdict};
-use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
+use myko_journal::Journal as _;
+use myko_node::{Draft, Lapse, Refusal, Shown, Verdict};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed, unknown_list};
 
 const YEAR: WallTime = WallTime(1_000_000);
 
@@ -60,6 +61,40 @@ fn covered(receipt: &Entry) -> Outcome<BTreeSet<EntryId>> {
     }
 }
 
+/// Hands `to` all that `from` holds.
+fn sync(w: &mut World, from: Who, to: Who) -> Outcome {
+    for chain in w.mesh.snapshot(from)?.chains()? {
+        w.mesh.relay(from, to, &chain, None)?;
+    }
+    Ok(())
+}
+
+/// The newest decision that `at` holds.
+fn newest(w: &World, at: Who) -> Outcome<Finished> {
+    let node = w.mesh.node(at)?;
+    let id = node.newest_decision(w.owner)?.0;
+    Ok(node.finished(w.owner, &id)?.ok_or("a decision")?)
+}
+
+/// What an entry carries to show that `finished`, a change of one record, was
+/// decided.
+fn authority_of(finished: &Finished) -> Outcome<Authority> {
+    let (leaf, backing) = finished
+        .decision
+        .shown(&finished.proof)
+        .pop()
+        .ok_or("a change")?;
+    let Act::Change(change) = leaf.act else {
+        return Err("a change of a record".into());
+    };
+    Ok(Authority::Strict(Box::new(Strict {
+        last_in_root: leaf.last_in_root,
+        last: change.last,
+        version: change.version,
+        backing,
+    })))
+}
+
 /// A version that the voters decide, as `writer` carries it, a node with an
 /// acts-for statement.
 fn carried_under(w: &mut World, voters: [Who; 2], writer: Who, on: &Entry) -> Outcome<Entry> {
@@ -70,9 +105,7 @@ fn carried_under(w: &mut World, voters: [Who; 2], writer: Who, on: &Entry) -> Ou
         .commit_strict(proposer, project, &draft, RecordVersion(1), &voters)?
         .entry
         .ok_or("version 1 is decided")?;
-    let record = job_record(w);
-    let finished = w.mesh.node(proposer)?.newest(&record)?;
-    draft.authority = Authority::Strict(finished.ok_or("version 1")?.decision);
+    draft.authority = authority_of(&newest(w, proposer)?)?;
     w.mesh.write_under(writer, on, project, &draft)
 }
 
@@ -89,6 +122,7 @@ fn a_decided_version_outlives_the_right_it_was_written_under() -> Outcome {
     w.mesh.deliver(b, &acts)?;
     let one = carried_under(&mut w, [a, b], writer, &acts)?;
     let removal = removes_nothing_else(&mut w, b, &acts)?;
+    let before = [w.mesh.snapshot(a)?, w.mesh.snapshot(b)?];
     for entries in [[&acts, &one, &removal], [&removal, &one, &acts]] {
         let disk = w.mesh.snapshot(c)?;
         for entry in entries.into_iter().chain(entries) {
@@ -100,20 +134,26 @@ fn a_decided_version_outlives_the_right_it_was_written_under() -> Outcome {
         ));
         assert_eq!(shown(&w, c)?, value(b"one"));
         // The next version goes on from it.
-        let next = w
+        let two = w
             .mesh
-            .node(c)?
-            .newest(&job_record(&w))?
-            .ok_or("version 1")?;
-        assert_eq!(next.version(), RecordVersion(1));
+            .commit_strict(a, project, &job(b"two")?, RecordVersion(2), &[b, c])?
+            .entry
+            .ok_or("version 2 is decided")?;
+        sync(&mut w, a, c)?;
+        assert_eq!(shown(&w, c)?, value(b"two"));
+        assert_eq!(verdict(&w, c, &two)?, Verdict::Accepted);
+        for who in [a, b] {
+            w.mesh
+                .roll_back(who, before[usize::from(who == b)].clone())?;
+        }
         w.mesh.roll_back(c, disk)?;
     }
     Ok(())
 }
 
 /// The proposer and a voter lose every right that a removal can withdraw. The
-/// votes they gave count on: a removal withdraws a statement, and no removal
-/// takes a node off the list that the votes were checked against.
+/// votes they gave count on: a removal of a statement takes no node off the list
+/// that the votes were checked against.
 #[test]
 fn votes_outlive_the_rights_of_the_nodes_that_gave_them() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
@@ -148,9 +188,8 @@ fn votes_outlive_the_rights_of_the_nodes_that_gave_them() -> Outcome {
     Ok(())
 }
 
-/// Both lists agree to leave a voter out. No rule applies a new list yet, so
-/// that entry is not judged, takes back nothing that the voter decided, and
-/// stops the receipts of whoever holds it.
+/// A voter leaves the list. What it decided with others stands, on every node
+/// and in every order, and its votes count for nothing that comes after.
 #[test]
 fn a_change_of_the_list_takes_back_no_decided_version() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
@@ -160,44 +199,38 @@ fn a_change_of_the_list_takes_back_no_decided_version() -> Outcome {
         .commit_strict(a, project, &job(b"one")?, RecordVersion(1), &[a, b])?
         .entry
         .ok_or("version 1 is decided")?;
-    let nodes = NodeList::new(vec![
-        w.mesh.member(b, EVERY_ROLE)?,
-        w.mesh.member(c, EVERY_ROLE)?,
-    ])?;
-    let proposal = ListProposal {
-        owner: w.owner,
-        from: ListVersion::FIRST,
-        nodes,
+    let before = w.mesh.snapshot(c)?;
+    let nodes = [(b, EVERY_ROLE), (c, EVERY_ROLE)];
+    let without_a = w.mesh.change_list(b, w.owner, &nodes, &[c])?;
+    let [first, ..] = without_a.as_slice() else {
+        return Err("the list is changed".into());
     };
-    let outgoing = [b, c]
-        .iter()
-        .map(|who| Ok(proposal.outgoing(w.mesh.node(*who)?.id(), Vec::new(), &w.mesh.key(*who)?)))
-        .collect::<Outcome<Vec<_>>>()?;
-    let incoming = [b, c]
-        .iter()
-        .map(|who| Ok(proposal.incoming(w.mesh.node(*who)?.id(), &outgoing, &w.mesh.key(*who)?)))
-        .collect::<Outcome<Vec<_>>>()?;
-    let without_a = w.mesh.forge_content(
-        b,
-        project,
-        &Content::ChangeNodes(proposal.signed(outgoing, incoming)),
-    )?;
-    w.mesh.deliver(c, &one)?;
-    assert!(matches!(
-        w.mesh.deliver(c, &without_a)?,
-        Verdict::Unjudged(_)
-    ));
-    assert_eq!(verdict(&w, c, &one)?, Verdict::Accepted);
+    for order in [[&one, first], [first, &one]] {
+        w.mesh.roll_back(c, before.clone())?;
+        for entry in order {
+            w.mesh.deliver(c, entry)?;
+        }
+        assert_eq!(verdict(&w, c, &one)?, Verdict::Accepted);
+        assert_eq!(verdict(&w, c, first)?, Verdict::Accepted);
+        assert_eq!(shown(&w, c)?, value(b"one"));
+    }
+    sync(&mut w, b, c)?;
+    // a votes on, for the list that it was on and for the new one. Nobody
+    // counts that.
+    let old = myko_entry::DecisionId::founding(&w.owner);
+    let new = w.mesh.list_known(b, w.owner)?;
+    for (by, list, voters) in [(a, old, vec![a]), (b, new, vec![a, b]), (b, new, vec![b])] {
+        let mut draft = job(b"two")?;
+        draft.authority = w
+            .mesh
+            .decide_on(by, list, project, &draft, RecordVersion(2), &voters)?;
+        let late = w.mesh.forge(b, w.owner, project, draft)?;
+        assert!(matches!(
+            w.mesh.deliver(c, &late)?,
+            Verdict::Refused(Refusal::NoMajority(_))
+        ));
+    }
     assert_eq!(shown(&w, c)?, value(b"one"));
-    let receipt = covered(&w.mesh.receipt(c, project)?)?;
-    assert!(receipt.contains(&one.header().id()));
-    assert!(!receipt.contains(&without_a.header().id()));
-    let stops = w.mesh.node(c)?.receipt_stops(&project)?;
-    let [stop] = stops.as_slice() else {
-        return Err(format!("one chain stops: {stops:?}").into());
-    };
-    assert_eq!(stop.entry, without_a.header().id());
-    assert!(matches!(stop.by, StoppedBy::Unjudged(_)));
     Ok(())
 }
 
@@ -223,14 +256,12 @@ fn a_version_stands_through_any_copy_of_it() -> Outcome {
         let own = w.mesh.write(b, project, "other", "title", b"own")?;
         w.mesh.deliver(c, &own)?;
     }
-    w.mesh.deliver(b, &low)?;
-    let finished = w
-        .mesh
-        .node(b)?
-        .newest(&job_record(&w))?
-        .ok_or("version 1")?;
-    let high = w.mesh.node_mut(b)?.carry(project, &finished)?;
+    // A node carries nothing twice, and one that ignores that may.
+    let mut again = job(b"one")?;
+    again.authority = authority_of(&newest(&w, b)?)?;
+    let high = w.mesh.node_mut(b)?.write(project, again)?;
     assert!(high.header().number() > low.header().number());
+    w.mesh.deliver(b, &low)?;
     for entry in [&acts, &low, &high] {
         w.mesh.deliver(c, entry)?;
     }
@@ -320,15 +351,9 @@ fn a_receipt_goes_past_what_its_signer_can_judge_of_a_decision() -> Outcome {
     assert!(!asked.send.is_empty());
     assert!(!w.mesh.node(a)?.waiting()?.is_empty(), "a waits for votes");
     let records = w.mesh.snapshot(c)?.records().count();
-    let ballot = draft.edit.ballot(
-        w.owner,
-        project,
-        &draft.ty,
-        &draft.subject,
-        RecordVersion(1),
-        ListVersion::FIRST,
-    );
-    w.mesh.vote(c, &ballot)?.ok_or("c votes")?;
+    let leaf = w.mesh.leaf(b, w.owner, project, &draft, RecordVersion(1))?;
+    let decision = w.mesh.next_decision(b, w.owner, vec![leaf])?;
+    w.mesh.vote(c, &decision)?.ok_or("c votes")?;
     assert_eq!(w.mesh.snapshot(c)?.records().count(), records);
     // It names the receipt before it, and nothing else that is new.
     let after = covered(&w.mesh.receipt(c, project)?)?;
@@ -352,7 +377,7 @@ fn a_receipt_goes_past_what_its_signer_can_judge_of_a_decision() -> Outcome {
     add(&w, "a decided version", draft.clone(), true)?;
     let mut later = draft.clone();
     if let Authority::Strict(decision) = &mut later.authority {
-        decision.list = ListVersion::FIRST.next().ok_or("a second list")?;
+        decision.backing.proof.list = unknown_list()?;
     }
     add(&w, "a version of a later list", later, false)?;
     draft.authority = w

@@ -3,7 +3,7 @@ use myko_entry::{
     WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
-use myko_node::{Fork, HeadReading, Refusal, Verdict, WriteError};
+use myko_node::{Fork, HeadReading, Refusal, Removing, Verdict, WriteError};
 use myko_proof_slice::{
     EVERY_ROLE, Mesh, Outcome, Shown, StartCheck, World, head_of, note, relaxed,
 };
@@ -227,8 +227,18 @@ fn forked_chain() -> Outcome {
 
     let id = w.mesh.node(writer)?.id();
     let replacement = w.mesh.replace_key(writer)?;
-    let branches = [left.header().id(), right.header().id()];
-    let removal = w.mesh.remove_key(left_node, fork, &branches, writer)?;
+    let heads = vec![head_of(&left)?, head_of(&right)?];
+    let removal = w
+        .mesh
+        .remove_key(
+            left_node,
+            w.project,
+            fork.key,
+            Removing::Here(heads),
+            &[right_node],
+        )?
+        .pop()
+        .ok_or("the key is removed")?;
     assert!(matches!(w.mesh.deliver(writer, &left)?, Verdict::Forked(_)));
     // The removal's maker holds it already.
     assert_eq!(w.mesh.deliver(left_node, &removal)?, Verdict::Duplicate);
@@ -432,8 +442,12 @@ fn cloned_machine() -> Outcome {
     assert_eq!(w.mesh.node(node)?.id(), id);
     let continued = w.mesh.write(node, w.project, "note", "title", b"three")?;
     assert_eq!(w.mesh.deliver(peer, &continued)?, Verdict::Held);
-    let branches = [first.header().id(), second.header().id()];
-    let removal = w.mesh.remove_key(peer, fork, &branches, node)?;
+    let heads = vec![head_of(&first)?, head_of(&second)?];
+    let removal = w
+        .mesh
+        .remove_key(peer, w.project, fork.key, Removing::Here(heads), &[node])?
+        .pop()
+        .ok_or("the key is removed")?;
     // The removal's maker holds it already.
     assert_eq!(w.mesh.deliver(peer, &removal)?, Verdict::Duplicate);
     assert_eq!(w.mesh.deliver(node, &removal)?, Verdict::Accepted);

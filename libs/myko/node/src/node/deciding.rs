@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     Acceptance, Act, Admission, Authority, Backing, Beside, ChainHead, ChainId, Content, Control,
-    Cut, Decided, Decision, DecisionId, Entry, Finished, Following, Keeps, KeptVote, KeyRemoval,
-    Leaf, ListChange, ListRefused, Majors, Mark, Message, Motion, NodeId, NodeList, OwnRound,
-    PrincipalId, PublicKey, ReceiptStatement, RecordChange, RecordId, RecordVersion,
+    Cut, Decided, Decision, DecisionId, Entry, EntryId, Finished, Following, Keeps, KeptVote,
+    KeyRemoval, Leaf, ListChange, ListRefused, Majors, Marked, Message, Motion, NodeId, NodeList,
+    OwnRound, PrincipalId, PublicKey, ReceiptStatement, RecordChange, RecordId, RecordVersion,
     RemovalRefused, Root, Round, Said, Salt, Sequence, SignedReads, Signer, StatedReceipts, Strict,
     Term, WallTime, Wants, is_majority,
 };
@@ -80,7 +80,7 @@ pub enum Outcome {
     /// one runs with its key. It took a new admission, which no list names. So
     /// it signs nothing toward a decision and no receipt, until a decision that
     /// is made without it adds it again.
-    Forgotten(Mark),
+    Forgotten(Marked),
 }
 
 /// What a removal of a key does to the work that is finished.
@@ -554,6 +554,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             // later list. So this node asks for what it lacks.
             return Ok(self.or_behind(owner, from, &message));
         }
+        if let Some(mark) = seat.forgotten_answer(&message) {
+            return Ok(self.forgot(mark)?);
+        }
         match message {
             Message::Prepare { term, finished } => self.asked_to_promise(from, term, finished),
             Message::Propose(proposal) => self.asked_to_vote(from, &proposal),
@@ -648,17 +651,49 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Takes note of a signature of its own that the journal does not count,
     /// and takes a new admission (20).
-    fn forgot(&mut self, mark: Mark) -> Result<Step, JournalError> {
+    pub(super) fn forgot(&mut self, mark: Marked) -> Result<Step, JournalError> {
         self.forgotten.get_or_insert(mark);
         self.renew_admission()?;
         self.deciding.tries.clear();
         Ok(Outcome::Forgotten(mark).into())
     }
 
+    /// Whether the entry `id` shows a vote of this node that its journal does
+    /// not hold. One that is refused shows nothing.
+    pub(super) fn look_for_forgotten(&mut self, id: &EntryId) -> Result<(), JournalError> {
+        let Some(kept) = self.engine.kept(id) else {
+            return Ok(());
+        };
+        let is_shown = kept.backing().is_some_and(|backing| {
+            let mut votes = backing.proof.votes().iter();
+            votes.any(|vote| vote.voter == self.identity.node)
+        }) && self
+            .engine
+            .standing(id)
+            .is_some_and(|standing| !matches!(standing.verdict, Verdict::Refused(_)));
+        if !is_shown {
+            return Ok(());
+        }
+        let Some((owner, decided)) = self
+            .owner_of(&kept.root)?
+            .and_then(|owner| Some((owner, kept.decided(owner)?)))
+        else {
+            return Ok(());
+        };
+        self.deciding.voter(&self.engine, owner);
+        let forgotten = self
+            .seat(owner)
+            .and_then(|seat| seat.forgotten_behind(&decided));
+        if let Some(mark) = forgotten {
+            let _ = self.forgot(mark)?;
+        }
+        Ok(())
+    }
+
     /// The first signature of its own that this node was shown since it was
     /// opened, and that its journal did not count.
     #[must_use]
-    pub const fn forgotten(&self) -> Option<Mark> {
+    pub const fn forgotten(&self) -> Option<Marked> {
         self.forgotten
     }
 

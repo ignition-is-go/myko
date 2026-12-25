@@ -64,11 +64,11 @@ pub mod reference;
 use std::collections::BTreeMap;
 
 use myko_entry::{
-    Access, Act, ActsBy, ChainHead, ChainId, Change, Content, Control, Decided, DecisionId,
-    Delivery, Durable, EntryId, Following, Grant, Holder, KeyRemoval, Malformed, Member, Motion,
-    NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordId, RecordVersion,
-    Removal, Removed, Roles, Root, RuleSet, Sequence, Span, Statement, Strict, WallTime,
-    is_majority,
+    Access, Act, ActsBy, Backing, ChainHead, ChainId, Change, Content, Control, Decided,
+    DecisionId, Delivery, Durable, EntryId, Following, Grant, Holder, KeyRemoval, Malformed,
+    Member, Motion, NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordId,
+    RecordVersion, Removal, Removed, Roles, Root, RuleSet, Sequence, Span, Statement, Strict,
+    WallTime, is_majority,
 };
 use myko_journal::Shelf;
 
@@ -231,6 +231,32 @@ impl Kept {
     pub(crate) const fn receipt(&self) -> Option<&Receipt> {
         match &self.body {
             Body::Read(Content::Receipt(receipt)) => Some(receipt),
+            _ => None,
+        }
+    }
+
+    /// What proves that this entry was decided, when it says so.
+    pub(crate) fn backing(&self) -> Option<&Backing> {
+        match &self.body {
+            Body::Read(Content::Decided(decided)) => Some(&decided.backing),
+            Body::Read(Content::Change(change)) => {
+                change.authority.decision().map(|strict| &strict.backing)
+            }
+            _ => None,
+        }
+    }
+
+    /// The decided change that this entry carries, under a root of `owner`.
+    pub(crate) fn decided(&self, owner: PrincipalId) -> Option<Decided> {
+        match &self.body {
+            Body::Read(Content::Decided(decided)) => Some((**decided).clone()),
+            Body::Read(Content::Change(change)) => {
+                change.authority.decision().map(|strict| Decided {
+                    owner,
+                    leaf: strict.leaf(self.root, Motion::of(change)),
+                    backing: strict.backing.clone(),
+                })
+            }
             _ => None,
         }
     }

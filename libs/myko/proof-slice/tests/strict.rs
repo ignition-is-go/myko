@@ -1042,10 +1042,7 @@ fn what_a_decision_costs() -> Outcome {
         (5, cost(10, 2, 14, 11), cost(7, 2, 10, 8)),
     ] {
         let mut counted = Counted::new(voters)?;
-        let both = (
-            counted.decide(1, level(1)?)?,
-            counted.decide(2, level(2)?)?,
-        );
+        let both = (counted.decide(1, level(1)?)?, counted.decide(2, level(2)?)?);
         assert_eq!(both, (first, next), "{voters} voters");
     }
     Ok(())

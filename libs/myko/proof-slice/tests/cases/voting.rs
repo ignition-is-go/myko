@@ -1,65 +1,41 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
 use myko_entry::{
-    Ballot, Cast, FoundPrincipal, Keypair, ListChange, ListChangeRefused, ListProposal,
-    ListVersion, MajorityRefused, Millis, NodeList, RecordVersion, Roles, Root, Signer as _, Signs,
+    Act, Content, Decided, Decision, DecisionId, Entry, FoundPrincipal, Keypair, ListChange,
+    MajorityRefused, Message, NodeId, NodeList, Opened, RecordVersion, Roles, Root, Signer as _,
+    Signs,
 };
-use myko_journal::Shelf;
-use myko_node::{Draft, Refusal, Verdict};
+use myko_journal::{Journal as _, Shelf};
+use myko_node::{Draft, Refusal, Verdict, WriteError};
 use myko_proof_slice::{EVERY_ROLE, Mesh, Outcome, Shown, Who, World, note, relaxed};
 
-/// A change of the node list signed by `old` voters, each naming the votes it
-/// cast, and then by `new` ones.
-fn signed(
-    mesh: &Mesh,
-    proposal: &ListProposal,
-    old: &[(Who, Vec<Cast>)],
-    new: &[Who],
-) -> Outcome<ListChange> {
-    let outgoing = old
-        .iter()
-        .map(|(who, casts)| {
-            Ok(proposal.outgoing(mesh.node(*who)?.id(), casts.clone(), &mesh.key(*who)?))
-        })
-        .collect::<Outcome<Vec<_>>>()?;
-    let incoming = new
-        .iter()
-        .map(|who| Ok(proposal.incoming(mesh.node(*who)?.id(), &outgoing, &mesh.key(*who)?)))
-        .collect::<Outcome<Vec<_>>>()?;
-    Ok(proposal.clone().signed(outgoing, incoming))
+/// The decision of `draft` as version `record`, above what `at` holds.
+fn next(w: &World, at: Who, draft: &Draft, record: u64) -> Outcome<Decision> {
+    let leaf = w
+        .mesh
+        .leaf(at, w.owner, w.project, draft, RecordVersion(record))?;
+    w.mesh.next_decision(at, w.owner, vec![leaf])
 }
 
-fn list(mesh: &Mesh, nodes: &[Who]) -> Outcome<NodeList> {
-    let members = nodes
-        .iter()
-        .map(|who| mesh.member(*who, EVERY_ROLE))
-        .collect::<Outcome<Vec<_>>>()?;
-    Ok(NodeList::new(members)?)
+/// `at` asks the voters in `reachable` for what it lacks.
+fn catch_up(w: &mut World, at: Who, reachable: &[Who]) -> Outcome {
+    let owner = w.owner;
+    let step = w.mesh.node_mut(at)?.catch_up(owner)?;
+    w.mesh.carry_messages(at, step, reachable)?;
+    Ok(())
 }
 
-fn ballot(w: &World, draft: &Draft, record: u64, list: ListVersion) -> Ballot {
-    draft.edit.ballot(
-        w.owner,
-        w.project,
-        &draft.ty,
-        &draft.subject,
-        RecordVersion(record),
-        list,
-    )
-}
-
-fn cast(draft: &Draft, b: &Ballot) -> Cast {
-    Cast {
-        ty: draft.ty.clone(),
-        subject: draft.subject.clone(),
-        record: b.record,
-        change: b.change,
+fn sync(w: &mut World, from: Who, to: Who) -> Outcome {
+    for chain in w.mesh.snapshot(from)?.chains()? {
+        w.mesh.relay(from, to, &chain, None)?;
     }
+    Ok(())
 }
 
 /// Voters A, B and C. A is cut off. B and C move to a new term. After
 /// healing, A’s delayed effects are refused. A voter is replaced, and a stale
 /// voter rejoins without acting on its old view
 #[test]
-#[ignore = "needs node list change: replacing a voter"]
 fn three_voter_handover() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
     let first = relaxed("resource", "holder", b"a")?;
@@ -118,49 +94,41 @@ fn three_voter_handover() -> Outcome {
         Shown::Value(b"b".to_vec())
     );
 
-    // C is replaced by a new voter. A rejoins with its old view of the list.
+    // C is replaced by a new voter. A is not asked, and has its old view.
     let joiner = w.mesh.start("d")?;
     w.join(joiner)?;
-    let proposal = ListProposal {
-        owner: w.owner,
-        from: ListVersion::FIRST,
-        nodes: list(&w.mesh, &[a, b, joiner])?,
-    };
-    let voted_first = ballot(&w, &first, 1, ListVersion::FIRST);
-    let voted_moved = ballot(&w, &moved, 2, ListVersion::FIRST);
-    let change = signed(
-        &w.mesh,
-        &proposal,
-        &[
-            (
-                b,
-                vec![cast(&first, &voted_first), cast(&moved, &voted_moved)],
-            ),
-            (
-                c,
-                vec![cast(&first, &voted_first), cast(&moved, &voted_moved)],
-            ),
-        ],
-        &[b, joiner],
-    )?;
-    let entry = w.mesh.change_nodes(b, &change)?;
-    for node in [a, b, c, joiner] {
-        assert_eq!(w.mesh.deliver(node, &entry)?, Verdict::Accepted);
+    let nodes = [a, b, joiner].map(|who| (who, EVERY_ROLE));
+    let changed = w.mesh.change_list(b, w.owner, &nodes, &[c, joiner])?;
+    assert!(!changed.is_empty());
+    for node in [a, c, joiner] {
+        sync(&mut w, b, node)?;
+        for entry in &changed {
+            assert_eq!(
+                w.mesh
+                    .node(node)?
+                    .standing_of(&entry.header().id())
+                    .map(|standing| standing.verdict),
+                Some(Verdict::Accepted)
+            );
+        }
     }
-    let second = ListVersion::FIRST.next().ok_or("no second list version")?;
-    assert_eq!(w.mesh.list_version(a, w.owner)?, second);
+    let second = w.mesh.list_known(b, w.owner)?;
+    assert_ne!(second, DecisionId::founding(&w.owner));
+    assert_eq!(w.mesh.list_known(a, w.owner)?, second);
     let stale = relaxed("resource", "holder", b"a, from its old view")?;
-    assert_eq!(
-        w.mesh.vote(a, &ballot(&w, &stale, 3, ListVersion::FIRST))?,
-        None
-    );
-    assert_eq!(w.mesh.vote(c, &ballot(&w, &stale, 3, second))?, None);
-    assert!(w.mesh.vote(a, &ballot(&w, &stale, 3, second))?.is_some());
-    assert!(
-        w.mesh
-            .vote(joiner, &ballot(&w, &stale, 3, second))?
-            .is_some()
-    );
+    // What A would decide above its old view, nobody on the new list signs.
+    let old = next(&w, a, &stale, 3)?;
+    for node in [b, joiner] {
+        assert_eq!(w.mesh.vote(node, &old)?, None);
+    }
+    let fresh = next(&w, b, &stale, 3)?;
+    assert_eq!(w.mesh.vote(a, &fresh)?, None, "it lacks the change");
+    catch_up(&mut w, a, &[b])?;
+    catch_up(&mut w, c, &[b])?;
+    assert_eq!(w.mesh.vote(a, &old)?, None);
+    assert_eq!(w.mesh.vote(c, &fresh)?, None, "it is a voter no more");
+    assert!(w.mesh.vote(a, &fresh)?.is_some());
+    assert!(w.mesh.vote(joiner, &fresh)?.is_some());
     Ok(())
 }
 
@@ -207,11 +175,8 @@ fn two_separate_groups() -> Outcome {
             Verdict::Refused(Refusal::NoMajority(_))
         ));
         assert_eq!(lost.entry, None);
-        assert_eq!(
-            w.mesh
-                .vote(far_one, &ballot(&w, late.1, 1, ListVersion::FIRST))?,
-            None
-        );
+        let other = next(&w, late.0, late.1, 1)?;
+        assert_eq!(w.mesh.vote(far_one, &other)?, None);
 
         let winner = won.entry.ok_or("the commit wrote no entry")?;
         for node in [near, far_one, far_two] {
@@ -264,415 +229,238 @@ const RECEIPTS_ONLY: Roles = Roles {
     hosts_proof_page: false,
 };
 
-/// An owner founded with `voter` and the receipt signer `keeper`, two ranked
-/// recovery keys and an undo window. Answers the owner, its founding, the
-/// keys from highest to lowest, and the window.
-fn founded(
-    mesh: &mut Mesh,
-    voter: Who,
-    keeper: Who,
-) -> Outcome<(
-    myko_entry::PrincipalId,
-    myko_entry::Entry,
-    [Keypair; 2],
-    Millis,
-)> {
-    founded_with(mesh, voter, &[keeper])
-}
-
-/// As `founded`, with every node in `keepers` a receipt signer.
-fn founded_with(
-    mesh: &mut Mesh,
-    voter: Who,
-    keepers: &[Who],
-) -> Outcome<(
-    myko_entry::PrincipalId,
-    myko_entry::Entry,
-    [Keypair; 2],
-    Millis,
-)> {
-    let ranked = [Keypair::from_seed(&[1; 32]), Keypair::from_seed(&[2; 32])];
-    let window = Millis(10_000);
-    let mut members = vec![mesh.member(voter, EVERY_ROLE)?];
-    for keeper in keepers {
-        members.push(mesh.member(*keeper, RECEIPTS_ONLY)?);
-    }
-    let nodes = NodeList::new(members)?;
-    let (owner, founding) = mesh.node_mut(voter)?.found_principal(FoundPrincipal {
-        nodes,
-        recovery: ranked.iter().map(Keypair::public).collect(),
-        undo_window: window,
-    })?;
-    Ok((owner, founding, ranked, window))
-}
-
 /// A stolen lower recovery key replaces the designated nodes. A higher key
-/// voids the change inside the window. Every node ends on the higher key’s
-/// list, entries that relied on the voided change are held, and no key is
-/// frozen as a fork. A void signed after the window has passed is refused.
-/// The case runs again with the old voters gone, and the window is judged by
-/// a receipt signer from the earlier list
+/// takes them back, whenever that is: no window closes. Every node ends on
+/// the higher key's list, entries that relied on the other are held, and no
+/// key is frozen as a fork. A lower or an equal key takes nothing back
 #[test]
-#[ignore = "needs recovery: ranked recovery keys and the undo window"]
-fn recovery_inside_the_undo_window() -> Outcome {
-    let mut mesh = Mesh::new();
-    let [honest, keeper, thief, witness] = [
-        mesh.start("honest")?,
-        mesh.start("keeper")?,
-        mesh.start("thief")?,
-        mesh.start("witness")?,
-    ];
-    let (owner, founding, [higher, lower], window) = founded(&mut mesh, honest, keeper)?;
-    let original = mesh.node(honest)?.designated(&owner)?;
-    let at_owner = Root::Principal(owner);
-    for node in [keeper, thief, witness] {
-        assert_eq!(mesh.deliver(node, &founding)?, Verdict::Accepted);
-    }
-    let (project, project_founding) = mesh.found_thing(honest, owner, &note())?;
-    let project = Root::Thing(project);
-    // The theft replaces the voter. The keeper stays, so it is a receipt
-    // signer on the earlier list who is not among the nodes replaced.
-    let stolen_list = [(thief, EVERY_ROLE), (keeper, RECEIPTS_ONLY)];
-    let second = ListVersion::FIRST.next().ok_or("no second list version")?;
-
-    // Inside the window: the keeper's receipt starts it, and the void comes
-    // before it closes.
-    let theft = mesh.recover(&lower, owner, &stolen_list)?;
-    assert_eq!(mesh.deliver(keeper, &theft)?, Verdict::Accepted);
-    let started = mesh.receipt(keeper, at_owner)?;
-    let relied = mesh.forge_on_list(
-        thief,
-        owner,
-        project,
-        relaxed("note", "title", b"stolen")?,
-        second,
-    )?;
-    mesh.advance(window.0.saturating_div(2));
-    let void = mesh.void(&higher, &theft)?;
-    for node in [honest, keeper, thief, witness] {
-        for entry in [&project_founding, &theft, &started, &relied, &void] {
-            mesh.deliver(node, entry)?;
+#[ignore = "needs recovery: ranked recovery keys"]
+fn a_higher_recovery_key_takes_the_owner_back() -> Outcome {
+    // Which key recovers, and which one then takes back.
+    for (recovers_higher, voids_higher, is_taken_back) in [
+        (false, true, true),
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+    ] {
+        let mut mesh = Mesh::new();
+        let [honest, keeper, thief, witness] = [
+            mesh.start("honest")?,
+            mesh.start("keeper")?,
+            mesh.start("thief")?,
+            mesh.start("witness")?,
+        ];
+        let ranked = [Keypair::from_seed(&[1; 32]), Keypair::from_seed(&[2; 32])];
+        let [higher, lower] = &ranked;
+        let nodes = NodeList::new(vec![
+            mesh.member(honest, EVERY_ROLE)?,
+            mesh.member(keeper, RECEIPTS_ONLY)?,
+        ])?
+        .recovered_by(ranked.iter().map(Keypair::public).collect())?;
+        let (owner, founding) = mesh
+            .node_mut(honest)?
+            .found_principal(FoundPrincipal { nodes })?;
+        let original = mesh.node(honest)?.designated(&owner)?;
+        for node in [keeper, thief, witness] {
+            assert_eq!(mesh.deliver(node, &founding)?, Verdict::Accepted);
         }
-        assert_eq!(mesh.node(node)?.designated(&owner)?, original);
-        assert_eq!(mesh.shelf(node, &relied)?, Some(Shelf::Held));
-        for key in [honest, keeper, thief, witness] {
-            assert!(!mesh.node(node)?.is_frozen(&mesh.node(key)?.key()));
-        }
-        for key in [&higher, &lower] {
-            assert!(!mesh.node(node)?.is_frozen(&key.public()));
-        }
-    }
-
-    // After the window: the keeper's receipt started it, and it has closed.
-    let second_theft = mesh.recover(&lower, owner, &stolen_list)?;
-    assert_eq!(mesh.deliver(keeper, &second_theft)?, Verdict::Accepted);
-    let covers = mesh.receipt(keeper, at_owner)?;
-    mesh.advance(window.0.saturating_add(1));
-    let too_late = mesh.void(&higher, &second_theft)?;
-    for node in [honest, witness] {
-        for entry in [&second_theft, &covers] {
-            mesh.deliver(node, entry)?;
-        }
-        assert_eq!(
-            mesh.deliver(node, &too_late)?,
-            Verdict::Refused(Refusal::WindowClosed)
-        );
-    }
-
-    // The control: with no receipt from the earlier list, the window never
-    // starts, however much time passes. A receipt from the thief, who is on
-    // the new list, does not start it.
-    let (mut mesh, [voter, keeper, thief, witness]) = fresh_four()?;
-    let (owner, founding, [higher, lower], window) = founded(&mut mesh, voter, keeper)?;
-    let original = mesh.node(voter)?.designated(&owner)?;
-    for node in [keeper, thief, witness] {
-        assert_eq!(mesh.deliver(node, &founding)?, Verdict::Accepted);
-    }
-    let theft = mesh.recover(
-        &lower,
-        owner,
-        &[(thief, EVERY_ROLE), (keeper, RECEIPTS_ONLY)],
-    )?;
-    assert_eq!(mesh.deliver(thief, &theft)?, Verdict::Accepted);
-    let own_receipt = mesh.receipt(thief, Root::Principal(owner))?;
-    mesh.advance(window.0.saturating_mul(3));
-    let void = mesh.void(&higher, &theft)?;
-    for entry in [&theft, &own_receipt] {
-        mesh.deliver(witness, entry)?;
-    }
-    assert_eq!(mesh.deliver(witness, &void)?, Verdict::Accepted);
-    assert_eq!(mesh.node(witness)?.designated(&owner)?, original);
-
-    // Rank: a void signed by a lower or an equal key is refused. Each pair
-    // runs on a mesh of its own, so the recovery and the void are the first
-    // entries their keys sign and the receiver holds all that comes before.
-    // The pairs are (recovery key, void key): lower by lower, higher by
-    // higher, higher by lower.
-    for (recovers_higher, voids_higher) in [(false, false), (true, true), (true, false)] {
-        let (mut mesh, [voter, keeper, thief, _]) = fresh_four()?;
-        let (owner, founding, [higher, lower], _) = founded(&mut mesh, voter, keeper)?;
+        let (project, project_founding) = mesh.found_thing(honest, owner, &note())?;
+        let project = Root::Thing(project);
         let stolen_list = [(thief, EVERY_ROLE), (keeper, RECEIPTS_ONLY)];
-        let pick = |higher_key: bool| if higher_key { &higher } else { &lower };
-        let recovery = mesh.recover(pick(recovers_higher), owner, &stolen_list)?;
-        let void = mesh.void(pick(voids_higher), &recovery)?;
-        let receiver = mesh.start("rank receiver")?;
-        assert_eq!(mesh.deliver(receiver, &founding)?, Verdict::Accepted);
-        assert_eq!(mesh.deliver(receiver, &recovery)?, Verdict::Accepted);
-        assert_eq!(
-            mesh.deliver(receiver, &void)?,
-            Verdict::Refused(Refusal::NotOutranked)
-        );
+        let pick = |is_higher: bool| if is_higher { higher } else { lower };
+        let theft = mesh.recover(pick(recovers_higher), owner, &stolen_list)?;
+        assert_eq!(mesh.deliver(keeper, &theft)?, Verdict::Accepted);
+        assert_eq!(mesh.deliver(thief, &theft)?, Verdict::Accepted);
+        let receipt = mesh.receipt(keeper, Root::Principal(owner))?;
+        let list = mesh.list_known(thief, owner)?;
+        let draft = relaxed("note", "title", b"stolen")?;
+        let relied = mesh.forge_on_list(thief, owner, project, draft, list)?;
+        mesh.advance(YEAR);
+        let void = mesh.void(pick(voids_higher), &theft)?;
+        for node in [honest, keeper, thief, witness] {
+            for entry in [&project_founding, &theft, &receipt, &relied, &void] {
+                mesh.deliver(node, entry)?;
+            }
+            let is_original = mesh.node(node)?.designated(&owner)? == original;
+            assert_eq!(is_original, is_taken_back);
+            let shelf = mesh.shelf(node, &relied)?;
+            assert_eq!(shelf == Some(Shelf::Held), is_taken_back);
+            for key in [honest, keeper, thief, witness] {
+                assert!(!mesh.node(node)?.is_frozen(&mesh.node(key)?.key()));
+            }
+            for key in &ranked {
+                assert!(!mesh.node(node)?.is_frozen(&key.public()));
+            }
+        }
     }
-
-    // The second run: the old voter and one receipt signer are gone, both
-    // replaced by the recovery. The window is judged by the receipt signer
-    // the recovery leaves in place. The replaced signer's earlier receipt
-    // would have closed the window, and does not.
-    let mut mesh = Mesh::new();
-    let [gone, replaced, kept, thief, witness] = [
-        mesh.start("gone voter")?,
-        mesh.start("replaced keeper")?,
-        mesh.start("kept keeper")?,
-        mesh.start("thief")?,
-        mesh.start("witness")?,
-    ];
-    let (owner, founding, [higher, lower], window) =
-        founded_with(&mut mesh, gone, &[replaced, kept])?;
-    let original = mesh.node(gone)?.designated(&owner)?;
-    for node in [replaced, kept, thief, witness] {
-        assert_eq!(mesh.deliver(node, &founding)?, Verdict::Accepted);
-    }
-    let stolen_list = [(thief, EVERY_ROLE), (kept, RECEIPTS_ONLY)];
-    let theft = mesh.recover(&lower, owner, &stolen_list)?;
-    for node in [replaced, kept] {
-        assert_eq!(mesh.deliver(node, &theft)?, Verdict::Accepted);
-    }
-    let replaced_receipt = mesh.receipt(replaced, Root::Principal(owner))?;
-    mesh.advance(window.0.saturating_mul(3).saturating_div(4));
-    let kept_receipt = mesh.receipt(kept, Root::Principal(owner))?;
-    // Past the window as the replaced signer started it, inside it as the
-    // kept signer started it.
-    mesh.advance(window.0.saturating_div(2));
-    let void = mesh.void(&higher, &theft)?;
-    for entry in [&theft, &replaced_receipt, &kept_receipt] {
-        mesh.deliver(witness, entry)?;
-    }
-    assert_eq!(mesh.deliver(witness, &void)?, Verdict::Accepted);
-    assert_eq!(mesh.node(witness)?.designated(&owner)?, original);
-    for key in [&higher, &lower] {
-        assert!(!mesh.node(witness)?.is_frozen(&key.public()));
-    }
-
-    // And past the window as the kept signer judged it.
-    let later_theft = mesh.recover(&lower, owner, &stolen_list)?;
-    assert_eq!(mesh.deliver(kept, &later_theft)?, Verdict::Accepted);
-    let covers = mesh.receipt(kept, Root::Principal(owner))?;
-    mesh.advance(window.0.saturating_add(1));
-    let too_late = mesh.void(&higher, &later_theft)?;
-    for entry in [&later_theft, &covers] {
-        mesh.deliver(witness, entry)?;
-    }
-    assert_eq!(
-        mesh.deliver(witness, &too_late)?,
-        Verdict::Refused(Refusal::WindowClosed)
-    );
     Ok(())
 }
 
-fn fresh_four() -> Outcome<(Mesh, [Who; 4])> {
-    let mut mesh = Mesh::new();
-    let nodes = [
-        mesh.start("first voter")?,
-        mesh.start("keeper")?,
-        mesh.start("thief")?,
-        mesh.start("witness")?,
-    ];
-    Ok((mesh, nodes))
+const YEAR: u64 = 365 * 24 * 60 * 60 * 1_000;
+
+/// The entry that carries the change of the list among `entries`.
+fn of_the_list(entries: &[Entry]) -> Outcome<(Entry, ListChange, Decided)> {
+    for entry in entries {
+        let Opened::Content(Content::Decided(decided)) = entry.open()? else {
+            continue;
+        };
+        if let Act::List(change) = &decided.leaf.act {
+            return Ok((entry.clone(), (**change).clone(), (*decided).clone()));
+        }
+    }
+    Err("no entry changes the list".into())
 }
 
-/// A change signed by the old majority alone is refused, and so is one signed
-/// by the new majority alone. Signed by both, it is accepted, and the list
-/// version rises by one. A receiver that missed a version walks through it. A
-/// strict entry decided under the old list still verifies. The change carries
-/// each old signer's own votes, and a new voter holds them before it signs. A
-/// voter that signed the change signs nothing more under the older list
+/// A change of the list needs the old majority, and every voter that it adds
+/// accepts. A receiver that missed a list walks through it. A strict entry
+/// decided under the old list still verifies. A voter that stated its receipts
+/// for the change signs none until it is decided, and a voter that left
+/// decides nothing more
 #[test]
-#[ignore = "needs node list change: applying a change, and walking through list versions"]
 fn designated_node_change() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
-    let joiner = w.mesh.start("d")?;
-    let absent = w.mesh.start("e")?;
-    w.join(joiner)?;
-    w.join(absent)?;
-    let old = list(&w.mesh, &[a, b, c])?;
+    let [joiner, absent, extra, walker] = ["d", "e", "f", "walker"].map(|name| w.mesh.start(name));
+    let (joiner, absent, extra, walker) = (joiner?, absent?, extra?, walker?);
+    for node in [joiner, absent, extra, walker] {
+        w.join(node)?;
+    }
     let decided = relaxed("resource", "holder", b"a")?;
-    let authority = w
+    let under_old_list = w
         .mesh
-        .decide(w.owner, w.project, &decided, RecordVersion(1), &[a, b])?;
-    let under_old_list = w.mesh.node_mut(a)?.write(
-        w.project,
-        Draft {
-            authority,
-            ..decided.clone()
-        },
-    )?;
-    let voted = ballot(&w, &decided, 1, ListVersion::FIRST);
-    let cast_votes = vec![cast(&decided, &voted)];
+        .commit_strict(a, w.project, &decided, RecordVersion(1), &[b])?
+        .entry
+        .ok_or("version 1 is decided")?;
 
-    let proposal = ListProposal {
-        owner: w.owner,
-        from: ListVersion::FIRST,
-        nodes: list(&w.mesh, &[c, joiner, absent])?,
-    };
-    let old_signers = [(a, cast_votes.clone()), (b, cast_votes)];
-
-    // A new voter that holds the entry a and b decided does not sign a
-    // change in which they leave out their votes. Given their votes, it
-    // signs.
-    assert_eq!(w.mesh.deliver(joiner, &under_old_list)?, Verdict::Accepted);
-    let silent = signed(&w.mesh, &proposal, &[(a, Vec::new()), (b, Vec::new())], &[])?;
-    assert_eq!(
-        w.mesh.sign_incoming(joiner, &proposal, silent.outgoing())?,
-        None
-    );
-    let complete = signed(&w.mesh, &proposal, &old_signers, &[])?;
-    assert!(
-        w.mesh
-            .sign_incoming(joiner, &proposal, complete.outgoing())?
-            .is_some()
-    );
-
-    let old_only = signed(&w.mesh, &proposal, &old_signers, &[])?;
-    let new_only = signed(&w.mesh, &proposal, &[], &[joiner, absent])?;
-    let old_only_entry = w.mesh.change_nodes(a, &old_only)?;
-    // NOTE(ts): written by a designated node, so the only fault is the
-    // missing old majority.
-    let new_only_entry = w.mesh.change_nodes(a, &new_only)?;
-    for node in [b, c] {
-        assert_eq!(
-            w.mesh.deliver(node, &old_only_entry)?,
-            Verdict::Refused(Refusal::ListChange(ListChangeRefused::New(
-                MajorityRefused::Minority {
-                    signed: 0,
-                    voters: 3
-                }
-            )))
-        );
-        assert_eq!(
-            w.mesh.deliver(node, &new_only_entry)?,
-            Verdict::Refused(Refusal::ListChange(ListChangeRefused::Old(
-                MajorityRefused::Minority {
-                    signed: 0,
-                    voters: 3
-                }
-            )))
-        );
+    // An added voter that does not answer keeps the list from changing, and
+    // so does an old majority that does not.
+    let nodes = [c, joiner, absent].map(|who| (who, EVERY_ROLE));
+    let before = [a, b, c, joiner, absent].map(|who| w.mesh.snapshot(who));
+    for reachable in [vec![b, c, joiner], vec![joiner, absent]] {
+        assert_eq!(w.mesh.change_list(a, w.owner, &nodes, &reachable)?, []);
+        for (who, disk) in [a, b, c, joiner, absent].into_iter().zip(&before) {
+            let disk = disk.as_ref().map_err(ToString::to_string)?.clone();
+            w.mesh.roll_back(who, disk)?;
+        }
     }
-    assert!(matches!(
-        old_only.verify(&old),
-        Err(ListChangeRefused::New(MajorityRefused::Minority { .. }))
-    ));
-    assert!(matches!(
-        new_only.verify(&old),
-        Err(ListChangeRefused::Old(MajorityRefused::Minority { .. }))
-    ));
-    let change = signed(&w.mesh, &proposal, &old_signers, &[joiner, absent])?;
-    assert_eq!(change.verify(&old), Ok(()));
 
-    // Signed, not learned: b signs the change itself and, before any entry
-    // carrying it reaches b, votes on nothing under the old list. c has not
-    // signed, and still votes under it.
-    w.mesh.sign_outgoing(b, &proposal)?;
-    let unrelated = relaxed("other", "holder", b"x")?;
-    assert_eq!(
-        w.mesh
-            .vote(b, &ballot(&w, &unrelated, 1, ListVersion::FIRST))?,
-        None
-    );
-    assert!(
-        w.mesh
-            .vote(c, &ballot(&w, &unrelated, 1, ListVersion::FIRST))?
-            .is_some()
-    );
+    // b stated its receipts and signs none. c was not asked.
+    let owner = w.owner;
+    let project = w.project;
+    let wanted = nodes
+        .iter()
+        .map(|(who, roles)| w.mesh.member(*who, *roles))
+        .collect::<Outcome<Vec<_>>>()?;
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .change_list(owner, NodeList::new(wanted)?)?;
+    let from = w.mesh.node(a)?.id();
+    let b_id = w.mesh.node(b)?.id();
+    let up = [a, joiner, absent].map(|who| Ok((w.mesh.node(who)?.id(), who)));
+    let up = up.into_iter().collect::<Outcome<BTreeMap<_, _>>>()?;
+    let wants_receipts =
+        |one: &Message| matches!(one, Message::Ask { wants, .. } if wants.receipts.is_some());
+    let mut wire: VecDeque<_> = step
+        .send
+        .into_iter()
+        .map(|(to, one)| (from, to, one))
+        .collect();
+    let mut to_b = None;
+    while let Some((sender, to, one)) = wire.pop_front() {
+        if to == b_id && wants_receipts(&one) {
+            to_b = Some(one);
+        } else if let Some(who) = up.get(&to) {
+            let step = w.mesh.node_mut(*who)?.answer(sender, one)?;
+            wire.extend(step.send.into_iter().map(|(next, one)| (to, next, one)));
+        }
+    }
+    let ask = to_b.ok_or("b is asked for its receipts")?;
+    let _ = w.mesh.node_mut(b)?.answer(from, ask)?;
+    assert!(matches!(
+        w.mesh.node_mut(b)?.sign_receipt(project),
+        Err(WriteError::ReceiptsStated)
+    ));
+    w.mesh.receipt(c, project)?;
 
-    let entry = w.mesh.change_nodes(a, &change)?;
-    let second = ListVersion::FIRST.next().ok_or("no second list version")?;
+    // Asked again, everybody answers.
+    let entries = w
+        .mesh
+        .change_list(a, owner, &nodes, &[b, c, joiner, absent])?;
+    let (entry, change, proved) = of_the_list(&entries)?;
+    let second = proved.decision();
+    let old = w.mesh.node(walker)?.designated(&owner)?.ok_or("a list")?;
+    let founding = DecisionId::founding(&owner);
+    assert_eq!(proved.backing.verify(owner, &proved.leaf, &old), Ok(second));
+    let by: BTreeSet<NodeId> = [joiner, absent]
+        .iter()
+        .map(|who| w.mesh.node(*who).map(myko_node::Node::id))
+        .collect::<Outcome<_>>()?;
+    assert!(ListChange::is_accepted(&old, &change.nodes, &by));
+    for left_out in &by {
+        let fewer = by.iter().filter(|id| *id != left_out).copied().collect();
+        assert!(!ListChange::is_accepted(&old, &change.nodes, &fewer));
+    }
+    assert_eq!(proved.backing.proof.list, founding);
     for node in [a, b, c, joiner] {
-        assert_eq!(w.mesh.deliver(node, &entry)?, Verdict::Accepted);
-        assert_eq!(w.mesh.list_version(node, w.owner)?, second);
+        sync(&mut w, a, node)?;
+        assert_eq!(w.mesh.list_known(node, owner)?, second);
     }
 
-    // One new node missed the change. It walks through it when a later
-    // entry names the new list.
+    // The walker missed the change. It walks through it when a later entry
+    // names the new list.
     let later = w
         .mesh
-        .write(c, w.project, "note", "title", b"under the new list")?;
-    assert!(matches!(
-        w.mesh.deliver(absent, &later)?,
-        Verdict::Pending(_)
-    ));
-    assert_eq!(w.mesh.deliver(absent, &entry)?, Verdict::Accepted);
-    assert_eq!(w.mesh.list_version(absent, w.owner)?, second);
-    assert_eq!(w.mesh.shelf(absent, &later)?, Some(Shelf::Accepted));
-    assert_eq!(w.mesh.deliver(absent, &under_old_list)?, Verdict::Accepted);
-
-    // A signed the change, so it signs nothing more under the old list. It
-    // is not on the new list either.
+        .write(c, project, "note", "title", b"under the new list")?;
+    let first_of_c = w.mesh.snapshot(c)?;
+    let chain = later.header().chain();
+    w.mesh.relay(c, walker, &chain, None)?;
+    assert_ne!(w.mesh.shelf(walker, &later)?, Some(Shelf::Accepted));
+    let _ = first_of_c;
+    w.mesh.relay(a, walker, &entry.header().chain(), None)?;
+    assert_eq!(w.mesh.list_known(walker, owner)?, second);
+    assert_eq!(w.mesh.shelf(walker, &later)?, Some(Shelf::Accepted));
+    w.mesh
+        .relay(a, walker, &under_old_list.header().chain(), None)?;
     assert_eq!(
-        w.mesh
-            .vote(a, &ballot(&w, &decided, 2, ListVersion::FIRST))?,
-        None
+        w.mesh.shelf(walker, &under_old_list)?,
+        Some(Shelf::Accepted)
     );
-    let voted_second = ballot(&w, &decided, 2, second);
-    assert!(w.mesh.vote(c, &voted_second)?.is_some());
 
-    // A third list. A node that missed both changes walks through both,
-    // in order, when an entry names the third list.
-    let extra = w.mesh.start("f")?;
-    w.join(extra)?;
-    let onward = ListProposal {
-        owner: w.owner,
-        from: second,
-        nodes: list(&w.mesh, &[c, absent, extra])?,
-    };
-    let next_change = signed(
-        &w.mesh,
-        &onward,
-        &[
-            (c, vec![cast(&decided, &voted_second)]),
-            (joiner, Vec::new()),
-        ],
-        &[c, extra],
-    )?;
-    let next_entry = w.mesh.change_nodes(c, &next_change)?;
-    let third = second.next().ok_or("no third list version")?;
-    // The new node holds the second list before the third arrives. The
-    // walker below holds neither, so the two show one entry accepted and
-    // one waiting.
-    assert_eq!(w.mesh.deliver(extra, &entry)?, Verdict::Accepted);
-    for node in [c, joiner, absent, extra] {
-        assert_eq!(w.mesh.deliver(node, &next_entry)?, Verdict::Accepted);
+    // a and b left. Neither signs for the new list, and c does.
+    let unrelated = relaxed("other", "holder", b"x")?;
+    let above = next(&w, c, &unrelated, 1)?;
+    assert_eq!(w.mesh.vote(a, &above)?, None);
+    assert_eq!(w.mesh.vote(b, &above)?, None);
+    assert!(w.mesh.vote(c, &above)?.is_some());
+
+    // A third list. A node that missed both changes walks through both, in
+    // whatever order they come.
+    let late = w.mesh.start("late")?;
+    w.join(late)?;
+    let onward = [c, absent, extra].map(|who| (who, EVERY_ROLE));
+    let mut next_entries = Vec::new();
+    for _ in 0..3 {
+        next_entries = w
+            .mesh
+            .change_list(c, owner, &onward, &[joiner, absent, extra])?;
+        if !next_entries.is_empty() {
+            break;
+        }
     }
-    let walker = w.mesh.start("walker")?;
-    w.join(walker)?;
+    let (next_entry, _, next_proved) = of_the_list(&next_entries)?;
+    let third = next_proved.decision();
     let newest = w
         .mesh
-        .write(c, w.project, "note", "title", b"under the third list")?;
-    assert!(matches!(
-        w.mesh.deliver(walker, &newest)?,
-        Verdict::Pending(_)
-    ));
-    assert!(matches!(
-        w.mesh.deliver(walker, &next_entry)?,
-        Verdict::Pending(_)
-    ));
-    assert_eq!(w.mesh.deliver(walker, &entry)?, Verdict::Accepted);
-    assert_eq!(w.mesh.list_version(walker, w.owner)?, third);
-    assert_eq!(w.mesh.shelf(walker, &next_entry)?, Some(Shelf::Accepted));
-    // `later` comes before `newest` in its chain, so `newest` stands once it
-    // arrives.
-    assert_eq!(w.mesh.deliver(walker, &later)?, Verdict::Accepted);
-    assert_eq!(w.mesh.shelf(walker, &newest)?, Some(Shelf::Accepted));
+        .write(c, project, "note", "title", b"under the third list")?;
+    w.mesh.relay(c, late, &next_entry.header().chain(), None)?;
+    w.mesh.relay(c, late, &newest.header().chain(), None)?;
+    assert_ne!(w.mesh.shelf(late, &newest)?, Some(Shelf::Accepted));
+    assert_eq!(w.mesh.list_known(late, owner)?, founding);
+    sync(&mut w, a, late)?;
+    assert_eq!(w.mesh.list_known(late, owner)?, third);
+    for entry in [&later, &newest, &next_entry] {
+        assert_eq!(w.mesh.shelf(late, entry)?, Some(Shelf::Accepted));
+    }
     Ok(())
 }
 

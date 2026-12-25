@@ -8,7 +8,7 @@ use std::{
 use myko_entry::{
     ActsBy, Admission, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control,
     DecisionId, Delivery, Durable, Edit, Entry, EntryId, FieldEdit, FieldEdits, Finish,
-    FinishedTransactions, FoundPrincipal, FoundThing, Group, Link, Majors, Mark, MigrationId,
+    FinishedTransactions, FoundPrincipal, FoundThing, Group, Link, Majors, Marked, MigrationId,
     NodeId, NodeList, Opens, Origin, Payload, Place, Placed, PrincipalId, PublicKey, Receipt,
     RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer, StartId, Starts,
     Statement, Subject, ThingId, TypeName, Unsigned, Unverified,
@@ -134,7 +134,7 @@ pub struct Node<J, S> {
     /// Which signatures toward decisions it made.
     marks: Marks,
     /// One that it was shown and did not know.
-    forgotten: Option<Mark>,
+    forgotten: Option<Marked>,
     /// Why the journal failed, once it has. The node is stopped then.
     failure: Option<JournalError>,
 }
@@ -1339,6 +1339,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         self.take(durable, kept)?;
         self.take_the_entries_of_a_cut(&id)?;
+        self.look_for_forgotten(&id)?;
         let verdict = self
             .standing_of(&id)
             .map_or(Verdict::Duplicate, |standing| standing.verdict);

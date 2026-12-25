@@ -12,9 +12,9 @@
 use std::collections::BTreeMap;
 
 use myko_entry::{
-    Admission, Decision, DecisionId, Finished, Kept, KeptVote, MajorityRefused, Mark, Marked,
-    NodeId, OwnRound, Promise, Proof, Proposal, PublicKey, Round, Signer, Term, Vote, WallTime,
-    is_majority,
+    Admission, Ballot, Decided, Decision, DecisionId, Finished, Kept, KeptVote, MajorityRefused,
+    Marked, Message, NodeId, OwnRound, Promise, Proof, Proposal, PublicKey, Round, Signer, Term,
+    Vote, WallTime, is_majority,
 };
 
 use crate::{
@@ -293,7 +293,7 @@ impl<S: Signer> Seat<'_, S> {
 
     /// A mark that this voter signed under its present admission, that
     /// `proposal` shows, and that its journal does not count (20).
-    pub fn forgotten_in(&self, proposal: &Proposal) -> Option<Mark> {
+    pub fn forgotten_in(&self, proposal: &Proposal) -> Option<Marked> {
         let Proposal {
             term,
             decision,
@@ -314,7 +314,7 @@ impl<S: Signer> Seat<'_, S> {
     }
 
     /// As [`Seat::forgotten_in`], of the votes that finished a decision.
-    pub fn forgotten_by(&self, finished: &Finished) -> Option<Mark> {
+    pub fn forgotten_by(&self, finished: &Finished) -> Option<Marked> {
         let Finished { decision, proof } = finished;
         let term = Term {
             owner: decision.owner(),
@@ -329,29 +329,76 @@ impl<S: Signer> Seat<'_, S> {
         })
     }
 
+    /// As [`Seat::forgotten_in`], of the vote behind an entry. An entry holds
+    /// only the hash of a mark, so the round tells: a voter stores the round
+    /// before it votes in it. A voter that decides alone stores the decision.
+    pub fn forgotten_behind(&self, decided: &Decided) -> Option<Marked> {
+        let proof = &decided.backing.proof;
+        let vote = proof.votes().iter().find(|vote| vote.voter == self.node)?;
+        let line = &self.voter.line;
+        let decision = decided.decision();
+        let is_alone = line.list_named(&proof.list)?.voters() == 1;
+        let own = self.voter.round.filter(|own| own.list == proof.list);
+        if line.place_of(&decision).is_some()
+            || !is_alone && own.is_some_and(|own| own.round >= proof.round)
+        {
+            return None;
+        }
+        let ballot = Ballot {
+            owner: decided.owner,
+            list: proof.list,
+            round: proof.round,
+            decision,
+        };
+        self.is_present(&proof.list)
+            .then(|| ballot.is_voted(vote, &self.key.public()))?
+            .then_some(vote.mark)
+    }
+
+    /// A promise or a vote that another node hands back.
+    pub fn forgotten_answer(&self, message: &Message) -> Option<Marked> {
+        match message {
+            Message::Promised { term, promise, .. } => {
+                self.forgets(term.list, promise.voter, &promise.mark, |key| {
+                    term.is_promised(promise, key)
+                })
+            }
+            Message::Voted {
+                term,
+                decision,
+                vote,
+            } => self.forgets(term.list, vote.voter, &vote.mark, |key| {
+                term.ballot(*decision).is_voted(vote, key)
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether `list` names this node under its present admission. A list with
+    /// an older one says nothing of this one.
+    fn is_present(&self, list: &DecisionId) -> bool {
+        self.voter
+            .line
+            .list_named(list)
+            .and_then(|nodes| nodes.member(&self.node))
+            .is_some_and(|member| member.admission == self.admission)
+    }
+
     /// Anybody can write a mark, so only one with a signature that holds tells
-    /// anything. None is checked for a mark that the journal counts. A list
-    /// that names an older admission says nothing of this one.
-    pub fn forgets(
+    /// anything. None is checked for a mark that the journal counts.
+    fn forgets(
         &self,
         list: DecisionId,
         signer: NodeId,
-        mark: &Marked,
+        marked: &Marked,
         is_signed: impl FnOnce(&PublicKey) -> bool,
-    ) -> Option<Mark> {
-        let mark = mark.mark()?;
-        let is_present = || {
-            self.voter
-                .line
-                .list_named(&list)
-                .and_then(|nodes| nodes.member(&self.node))
-                .is_some_and(|member| member.admission == self.admission)
-        };
+    ) -> Option<Marked> {
+        let mark = marked.mark()?;
         (signer == self.node
             && !self.marks.counts(&mark)
-            && is_present()
+            && self.is_present(&list)
             && is_signed(&self.key.public()))
-        .then_some(mark)
+        .then_some(*marked)
     }
 }
 
