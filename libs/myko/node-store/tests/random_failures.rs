@@ -15,7 +15,7 @@ mod common;
 use std::{
     collections::BTreeSet,
     num::NonZeroU64,
-    sync::atomic::Ordering,
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -24,7 +24,10 @@ use common::{
     faults::{self, Draws, Faults},
     held::{LIMIT, titled},
 };
-use myko::wire::{MEvent, MEventType};
+use myko::{
+    server::{NotStored, Operation},
+    wire::{MEvent, MEventType},
+};
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::DurableStore as _;
 
@@ -48,7 +51,7 @@ fn until_stored(store: &NodeStore) {
 fn a_disk_that_fails_at_random_gets_every_write_once_and_in_order() {
     let runs: u64 = std::env::var(RUNS_ENV).map_or(12, |runs| runs.parse().unwrap());
     let draws = Draws::new(4242);
-    let (mut accepted, mut refused, mut failed) = (0_usize, 0_u64, 0);
+    let (mut accepted, mut answered, mut failed) = (0_usize, 0_usize, 0);
     for run in 0..runs {
         let folder = common::folder("random-failures");
         let faults = Faults::new(run);
@@ -64,6 +67,8 @@ fn a_disk_that_fails_at_random_gets_every_write_once_and_in_order() {
         let persister = store.persister();
         let mut expected: Vec<Change> = Vec::new();
         let mut present = BTreeSet::new();
+        // What a caller was told of each write it asked for, by its title.
+        let told = Arc::new(Mutex::new(Vec::new()));
         let begin = || {
             faults.commits.store(draws.below(250), Ordering::SeqCst);
             faults.landed.store(draws.below(150), Ordering::SeqCst);
@@ -71,6 +76,7 @@ fn a_disk_that_fails_at_random_gets_every_write_once_and_in_order() {
             faults.reopens.store(draws.below(300), Ordering::SeqCst);
         };
         begin();
+        let mut asked = 0;
         for number in 0..300 + draws.below(300) {
             let id = format!("row{}", draws.below(ROWS));
             let title = format!("{run}-{number}");
@@ -83,7 +89,20 @@ fn a_disk_that_fails_at_random_gets_every_write_once_and_in_order() {
             } else {
                 titled(&id, &title)
             };
-            match persister.persist(event) {
+            // At the limit only what a caller waits for is all kept.
+            let asks = max_pending.is_some() || draws.below(2) == 0;
+            let taken = if asks {
+                let (taken, stored) = Operation::run(|| persister.persist(event));
+                let (told, title) = (Arc::clone(&told), title.clone());
+                stored.when_stored(move |stored| {
+                    told.lock().unwrap().push((title, stored));
+                });
+                asked += 1;
+                taken
+            } else {
+                persister.persist(event)
+            };
+            match taken {
                 // A removal of a row that is not there changes nothing.
                 Ok(()) if removes => {
                     if present.remove(&id) {
@@ -94,13 +113,7 @@ fn a_disk_that_fails_at_random_gets_every_write_once_and_in_order() {
                     present.insert(id.clone());
                     expected.push((id, Some(title)));
                 }
-                Err(error) => {
-                    assert!(
-                        max_pending.is_some() && error.message.contains("writes wait"),
-                        "run {run}: {error}"
-                    );
-                    refused += 1;
-                }
+                Err(error) => panic!("run {run}: {error}"),
             }
             match draws.below(40) {
                 // It fails when a try does. The writes wait on.
@@ -119,6 +132,15 @@ fn a_disk_that_fails_at_random_gets_every_write_once_and_in_order() {
         // On the other runs the disk still fails while the store closes.
         store.close().unwrap();
         drop(store);
+        let told = std::mem::take(&mut *told.lock().unwrap());
+        assert_eq!(told.len(), asked, "run {run}: not all were answered");
+        for (title, stored) in told {
+            match stored {
+                Ok(()) => answered += 1,
+                Err(NotStored::Unknown(_)) => {}
+                Err(refused) => panic!("run {run}: {title}: {refused}"),
+            }
+        }
         let stored = common::changes_on_disk(&folder);
         let differs = stored
             .iter()
@@ -140,8 +162,9 @@ fn a_disk_that_fails_at_random_gets_every_write_once_and_in_order() {
         std::fs::remove_dir_all(&folder).unwrap();
     }
     println!(
-        "{runs} runs, {accepted} changes stored once and in order, {refused} writes refused at \
-         the pending limit, {failed} failures of the disk"
+        "{runs} runs, {accepted} changes stored once and in order, {answered} callers told \
+         so, {failed} failures of the disk"
     );
+    assert!(answered > 0);
     assert!(failed > runs, "too few failures: {failed}");
 }

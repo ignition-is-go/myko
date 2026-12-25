@@ -168,6 +168,7 @@ fn a_checked_batch_that_waits_for_the_disk_is_stored_in_one_commit() {
         retry_delay: Duration::from_millis(1),
         flush_limit: Some(Duration::from_secs(5)),
         stall_limit: None,
+        together_limit: Some(Duration::from_secs(1)),
     };
     for lands in [false, true] {
         let (store, control, folder) = held::open("checked-outage", options);

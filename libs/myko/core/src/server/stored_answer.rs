@@ -13,9 +13,12 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+
+/// Whether this process has a store that joins operations.
+static JOINED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static CURRENT: RefCell<Option<Operation>> = const { RefCell::new(None) };
@@ -152,6 +155,13 @@ impl Operation {
         }))
     }
 
+    /// Says that this process has a store that joins operations. A store calls
+    /// it when it opens. From then on an answer also waits for the work that
+    /// other threads still do for its operation, which may write to the store.
+    pub fn expect_stores() {
+        JOINED.store(true, Ordering::Release);
+    }
+
     /// The operation this thread works for.
     #[must_use]
     pub fn current() -> Option<Self> {
@@ -220,7 +230,12 @@ impl Unstored {
     /// Whether there is nothing to wait for.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.stores(<[_]>::is_empty)
+        // The clones first: the work of one that is gone has joined its stores.
+        let works_on = self
+            .0
+            .as_ref()
+            .is_some_and(|operation| Arc::strong_count(&operation.0) > 1);
+        self.stores(<[_]>::is_empty) && !(works_on && JOINED.load(Ordering::Acquire))
     }
 
     /// Whether the caller should see this stored before it does more.

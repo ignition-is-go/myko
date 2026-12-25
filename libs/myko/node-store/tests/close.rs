@@ -141,38 +141,29 @@ fn after_a_close_a_write_a_flush_and_a_status_return_at_once() {
 }
 
 #[test]
-fn a_close_releases_a_writer_at_the_limit_while_the_disk_still_holds() {
+fn a_close_stores_the_last_write_of_each_row_that_was_kept_at_the_limit() {
     let options = StoreOptions {
         max_pending: NonZeroU64::new(1),
         ..StoreOptions::default()
     };
-    let (store, control, path) = open("close-blocked", options);
+    let (store, control, path) = open("close-kept", options);
     let _release = Release(Arc::clone(&control));
-    let founding = control.committed();
     let persister = store.persister();
     control.set(|disk| disk.hold = true);
     persister.persist(note("n1")).unwrap();
     control.until_holds(1);
-    let blocked = {
-        let persister = store.persister();
-        spawn(move || persister.persist(note("n2")).map_err(|error| error.message))
-    };
-    assert!(blocked.recv_timeout(Duration::from_millis(300)).is_err());
-
+    for id in ["n2", "n3", "n2"] {
+        persister.persist(note(id)).unwrap();
+    }
     let closing = {
         let store = Arc::clone(&store);
         spawn(move || store.close())
     };
-    // The disk is still held, so only the close can have released it.
-    assert_eq!(blocked.recv_timeout(LIMIT), Ok(Err(CLOSED.to_owned())));
-    let during = spawn(move || persister.persist(note("n3")).unwrap_err().message);
-    assert_eq!(during.recv_timeout(LIMIT).as_deref(), Ok(CLOSED));
-    assert!(closing.is_empty(), "the close returned before the commit");
-
+    assert!(closing.recv_timeout(Duration::from_millis(200)).is_err());
+    assert_eq!(persister.persist(note("n4")).unwrap_err().message, CLOSED);
     control.set(|disk| disk.hold = false);
     assert_eq!(closing.recv_timeout(LIMIT), Ok(Ok(())));
-    assert_eq!(control.ids(), ["n1"]);
-    assert_eq!(control.committed(), founding + 1);
+    assert_eq!(control.ids(), ["n1", "n3", "n2"]);
     close(store, &path);
 }
 

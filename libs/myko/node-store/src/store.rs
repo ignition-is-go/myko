@@ -213,7 +213,7 @@ enum Work {
     Whole(Box<Whole>),
     /// What operations wrote, which reaches the disk in one commit. Those that
     /// are at their end with it are answered after that.
-    Unit(Unit<OperationId, Work>),
+    Unit(Unit<OperationId, Self>),
 }
 
 impl Work {
@@ -668,6 +668,7 @@ impl Gate {
             state.parked = parked;
             self.wait_or_rest(&mut state, Instant::now());
         }
+        drop(state);
     }
 
     /// Notes since when writes wait, once their number changed. `last` is when
@@ -766,6 +767,15 @@ impl Gate {
         }
     }
 
+    fn start_watch(gate: &Arc<Self>, limit: Option<Duration>) -> Result<(), StartError> {
+        let watched = Arc::clone(gate);
+        std::thread::Builder::new()
+            .name("myko-node-watch".to_owned())
+            .spawn(move || watched.watch(limit))
+            .map(drop)
+            .map_err(|error| StartError::Thread(error.to_string()))
+    }
+
     /// Watches the disk until the node's thread is gone: ends the wait of an
     /// operation when nothing was stored for `limit`, and logs a disk that
     /// hangs for as long as it does.
@@ -851,6 +861,7 @@ impl Gate {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+        drop(state);
     }
 }
 
@@ -890,6 +901,7 @@ impl StoresOperations for Operations {
         let since = Instant::now();
         state.waits.insert(id, Waiting { since, then });
         self.gate.wake(&mut state);
+        drop(state);
     }
 
     fn is_crowded(&self) -> bool {
@@ -1028,6 +1040,10 @@ impl NodeStore {
         Self::start_until(folder, journal, options, Readers::default(), Step::Marked)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the thread, what it opened and what watches it are put together in one place"
+    )]
     fn start_until<J: Journal + Send + 'static>(
         folder: DataFolder,
         journal: Grouped<J>,
@@ -1092,11 +1108,7 @@ impl NodeStore {
         let report = open
             .recv()
             .map_err(|_| StartError::Thread("it stopped before the node opened".to_owned()))??;
-        let watched = Arc::clone(&gate);
-        std::thread::Builder::new()
-            .name("myko-node-watch".to_owned())
-            .spawn(move || watched.watch(options.flush_limit))
-            .map_err(|error| StartError::Thread(error.to_string()))?;
+        Gate::start_watch(&gate, options.flush_limit)?;
         if !report.marked && until == Step::Marked {
             folder.mark(&report.key, report.chain)?;
         }
@@ -1120,6 +1132,7 @@ impl NodeStore {
             folder = %folder.path().display(),
             "node store open"
         );
+        Operation::expect_stores();
         let persister = Arc::new(NodePersister {
             operations: Arc::new(Operations {
                 requests: requests.clone(),
@@ -2591,7 +2604,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                     self.health.record_error(error.clone());
                 }
                 if let Work::Unit(unit) = work {
-                    self.refuse_unit(unit, error);
+                    self.refuse_unit(unit, &error);
                 } else {
                     match reply {
                         Some(reply) => {
@@ -2624,20 +2637,17 @@ impl<J: Journal + Send + 'static> Worker<J> {
     }
 
     /// Tells the operations of `unit` that nothing of it is stored.
-    fn refuse_unit(&mut self, unit: Unit<OperationId, Work>, error: String) {
-        if unit.ended.is_empty() {
-            self.refuse(error.clone());
-        } else {
-            tracing::error!(%error, "the node store refused the writes of a command");
-        }
+    fn refuse_unit(&mut self, unit: Unit<OperationId, Work>, error: &str) {
+        // It can hold writes that belong to no operation, so a flush says it too.
+        self.refuse(error.to_owned());
         for operation in unit.running {
-            self.parted.insert(operation, Some(error.clone()));
+            self.parted.insert(operation, Some(error.to_owned()));
         }
         for operation in unit.ended {
             let why = if self.parted.remove(&operation).is_some() {
-                part_refused(&error)
+                part_refused(error)
             } else {
-                NotStored::Refused(error.clone())
+                NotStored::Refused(error.to_owned())
             };
             self.gate.answer([operation], &Err(why));
         }
@@ -3193,8 +3203,90 @@ mod tests {
     use myko_entry::Signer as _;
     use myko_journal_redb::{Options, RedbJournal};
 
-    use super::{NodeStore, Readers, Step, StoreOptions};
+    use super::{
+        EventRecord, NodeStore, NotStored, Operation, Persister as _, Readers, Request, Step,
+        StoreOptions, StoresOperations as _, Work, Write,
+    };
     use crate::{folder::DataFolder, grouped::Grouped};
+
+    /// The persister refuses such a row before it is queued. Whatever the node
+    /// refuses later is handled as this one is.
+    fn write_without_an_id(store: &NodeStore) {
+        let persister = &store.persister;
+        let operation = persister.operation();
+        let event = myko::wire::MEvent::set_from_value(
+            "Server",
+            serde_json::json!({ "version": "no id" }),
+            "test",
+        );
+        let record = EventRecord {
+            event,
+            provenance: None,
+        };
+        let write = Box::new(Write {
+            record,
+            preview: None,
+        });
+        let mut state = persister.gate.enter().unwrap();
+        persister
+            .hand_over(&state, Request::Work(operation, Work::Write(write)))
+            .unwrap();
+        persister.gate.accepted(&mut state);
+    }
+
+    fn write_with_an_id(store: &NodeStore, id: &str) {
+        let row = serde_json::json!({ "id": id, "version": "1" });
+        let event = myko::wire::MEvent::set_from_value("Server", row, "test");
+        store.persister.persist(event).unwrap();
+    }
+
+    #[test]
+    fn an_operation_with_a_write_that_is_refused_stores_nothing_and_says_so() {
+        let path = std::env::temp_dir().join(format!("myko-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let store = NodeStore::open(&path).unwrap();
+        let founding = store.status().entries;
+        let refused = |answer| matches!(answer, Err(NotStored::Refused(_)));
+
+        let ((), stored) = Operation::run(|| {
+            write_with_an_id(&store, "a");
+            write_without_an_id(&store);
+        });
+        let answer = stored.wait();
+        assert!(refused(answer.clone()), "{answer:?}");
+        store.flush().unwrap_err();
+        assert_eq!(store.status().entries, founding);
+
+        // A part of it went on before, so nobody can say that nothing is
+        // stored, whichever part is refused.
+        for first in [true, false] {
+            let ((), stored) = Operation::run(|| {
+                let write = |bad| {
+                    if bad {
+                        write_without_an_id(&store);
+                    } else {
+                        write_with_an_id(&store, &format!("b{first}"));
+                    }
+                };
+                write(first);
+                drop(store.flush());
+                write(!first);
+            });
+            let answer = stored.wait();
+            assert!(matches!(answer, Err(NotStored::Unknown(_))), "{answer:?}");
+        }
+        drop(store.flush());
+        assert_eq!(store.status().entries, founding + 2);
+
+        // The store goes on.
+        let ((), stored) = Operation::run(|| write_with_an_id(&store, "c"));
+        stored.wait().unwrap();
+        assert_eq!(store.status().entries, founding + 3);
+        assert!(!store.persister.operations.is_crowded());
+        store.close().unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
 
     /// Runs a first start in `path` that stops at `until`, as a process
     /// killed there would, and drops everything it held.

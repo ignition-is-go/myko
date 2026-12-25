@@ -50,7 +50,6 @@ use myko::{
     request::RequestContext,
     saga::SagaRegistration,
     search::SearchIndex,
-    server::Operation,
     store::StoreRegistry,
     wire::{MEvent, MEventType},
 };

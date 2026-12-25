@@ -17,9 +17,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::held::{LIMIT, Release, close, note, open, spawn};
+use common::held::{self, LIMIT, Release, close, note, open, spawn};
 use myko::{
     entities::framework_reports::GetPersistHealth, hyphae::Gettable as _, request::RequestContext,
+    server::Operation,
 };
 use myko_journal::Journal as _;
 use myko_node_store::StoreOptions;
@@ -169,41 +170,62 @@ fn a_backlog_reaches_the_disk_in_groups() {
     close(store, &path);
 }
 
+/// Live values: nobody waits for them, and they never wait for the disk.
 #[test]
-fn past_the_pending_limit_a_write_blocks_until_the_disk_catches_up_and_none_is_lost() {
+fn past_the_pending_limit_the_last_write_of_each_row_is_kept_and_no_write_waits() {
     let options = StoreOptions {
         max_pending: NonZeroU64::new(2),
         ..StoreOptions::default()
     };
     let (store, control, path) = open("pending-limit", options);
     let _release = Release(Arc::clone(&control));
-    let founding = control.committed();
     let persister = store.persister();
-
     control.set(|disk| disk.hold = true);
     persister.persist(note("n1")).unwrap();
+    control.until_holds(1);
     persister.persist(note("n2")).unwrap();
-    let blocked = {
+    let wrote = {
         let persister = store.persister();
-        spawn(move || persister.persist(note("n3")).map_err(|error| error.message))
+        spawn(move || {
+            for number in 0..1000 {
+                let row = format!("live{}", number % 3);
+                persister
+                    .persist(held::titled(&row, &number.to_string()))
+                    .unwrap();
+            }
+        })
     };
-    assert!(
-        blocked.recv_timeout(QUIET).is_err(),
-        "a write past the limit did not wait"
-    );
+    wrote.recv_timeout(LIMIT).expect("a live value waited");
+    assert_eq!(store.status().pending, 5, "two writes, and one of each row");
+    // One that a caller waits for is kept, behind what its row had before.
+    let ((), stored) = Operation::run(|| {
+        persister.persist(held::titled("live1", "asked")).unwrap();
+        persister.persist(held::titled("n5", "asked")).unwrap();
+    });
+    let stored = spawn(move || stored.wait());
+    assert!(stored.recv_timeout(QUIET).is_err());
 
     control.set(|disk| disk.hold = false);
-    blocked.recv().unwrap().unwrap();
+    assert_eq!(stored.recv_timeout(LIMIT), Ok(Ok(())));
     store.flush().unwrap();
-    assert_eq!(control.committed(), founding + 3, "a write was lost");
+    assert_eq!(
+        control.ids(),
+        ["n1", "n2", "live1", "live1", "n5", "live2", "live0"]
+    );
     assert_eq!(store.status().pending, 0);
+    // With room again, every write is stored.
+    for title in ["a", "b"] {
+        persister.persist(held::titled("n6", title)).unwrap();
+        store.flush().unwrap();
+    }
+    assert_eq!(control.ids().len(), 9);
     close(store, &path);
 }
 
 #[test]
-fn at_the_pending_limit_a_write_is_refused_while_the_disk_fails_and_the_failure_stays() {
+fn at_the_pending_limit_no_write_is_refused_while_the_disk_fails() {
     let options = StoreOptions {
-        max_pending: NonZeroU64::new(2),
+        max_pending: NonZeroU64::new(1),
         ..never_by_itself()
     };
     let (store, control, path) = open("limit-failure", options);
@@ -211,16 +233,14 @@ fn at_the_pending_limit_a_write_is_refused_while_the_disk_fails_and_the_failure_
     control.set(|disk| disk.fail = true);
     persister.persist(note("n1")).unwrap();
     store.flush().unwrap_err();
-    persister.persist(note("n2")).unwrap();
-    control.set(|disk| disk.fail = false);
-    for id in ["n3", "n4"] {
-        let refused = persister.persist(note(id)).unwrap_err().message;
-        assert!(refused.contains("2 writes wait"), "{id}: {refused}");
-        assert!(refused.contains("refused the commit"), "{id}: {refused}");
+    for id in ["n2", "n3"] {
+        persister.persist(note(id)).unwrap();
         assert!(store.status().failure.is_some(), "{id}");
     }
+    assert_eq!(store.status().pending, 3);
+    control.set(|disk| disk.fail = false);
     store.flush().unwrap();
-    assert_eq!(control.ids(), ["n1", "n2"]);
+    assert_eq!(control.ids(), ["n1", "n2", "n3"]);
     assert_eq!(store.status().failure, None);
     close(store, &path);
 }
@@ -392,30 +412,6 @@ fn a_store_that_is_idle_or_busy_is_not_stalled() {
     assert_eq!(store.status().failure, None);
     persister.persist(note("last")).unwrap();
     assert_eq!(store.status().failure, None);
-    close(store, &path);
-}
-
-#[test]
-fn at_the_pending_limit_a_write_is_refused_once_the_disk_has_hung_for_the_limit() {
-    let options = StoreOptions {
-        max_pending: NonZeroU64::new(1),
-        stall_limit: Some(Duration::from_millis(300)),
-        ..StoreOptions::default()
-    };
-    let (store, control, path) = open("limit-hangs", options);
-    let _release = Release(Arc::clone(&control));
-    let persister = store.persister();
-    control.set(|disk| disk.hold = true);
-    persister.persist(note("n1")).unwrap();
-    let refused = {
-        let persister = store.persister();
-        spawn(move || persister.persist(note("n2")).unwrap_err().message)
-    };
-    let refused = refused.recv_timeout(LIMIT).unwrap();
-    assert!(refused.contains("1 writes wait"), "{refused}");
-    control.set(|disk| disk.hold = false);
-    store.flush().unwrap();
-    assert_eq!(control.ids(), ["n1"]);
     close(store, &path);
 }
 

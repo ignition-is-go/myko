@@ -2859,6 +2859,10 @@ impl WsHandler {
     ///
     /// Returns what tells when that is, if the store is so far behind that
     /// this connection should wait for it before its next command.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "how a command is refused, run and answered reads in one place"
+    )]
     fn execute_command_job(
         ctx: &MykoServerContext,
         deferred_tx: &mpsc::Sender<DeferredOutbound>,

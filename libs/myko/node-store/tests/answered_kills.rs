@@ -1,0 +1,416 @@
+//! A command that was answered is on the disk, and one command is one commit:
+//! many clients load a server, which is killed at a random moment, many times
+//! over. What was answered is then compared with what the journal holds.
+//!
+//! `MYKO_NODE_STORE_ANSWER_KILLS` sets how many times it is killed.
+//!
+//! The ignored test `delay` measures how long a command takes and how many
+//! are answered in a second.
+//!
+//! A kill leaves the operating system running, so bytes written and not yet
+//! flushed to the disk survive it. This does not show that a change survives a
+//! power cut.
+#![cfg(unix)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::print_stdout
+)]
+
+mod common;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use common::faults::Draws;
+use many::{DeleteLoadRow, PutRows, SetLoadRowTitle};
+use myko::{
+    client::{ConnectionStatus, MykoClient},
+    command::CommandId,
+    hyphae::{Signal, Watchable as _},
+};
+use myko_node_store::NodeStore;
+use myko_server::MykoServer;
+
+mod many {
+    use myko::{
+        command::{CommandContext, CommandError, CommandHandler},
+        prelude::*,
+    };
+
+    #[myko_item]
+    pub struct LoadRow {
+        #[myko_setter]
+        pub title: String,
+        pub body: String,
+    }
+
+    /// Writes some rows one by one, as an application's command does.
+    #[myko_command]
+    pub struct PutRows {
+        pub ids: Vec<String>,
+        pub title: String,
+    }
+
+    impl CommandHandler for PutRows {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            for id in &self.ids {
+                ctx.emit_set(&LoadRow {
+                    id: id.as_str().into(),
+                    title: self.title.clone(),
+                    body: "x".repeat(220),
+                })?;
+            }
+            Ok(())
+        }
+    }
+}
+
+const FOLDER_ENV: &str = "MYKO_NODE_STORE_ANSWER_FOLDER";
+const ADDRESS_ENV: &str = "MYKO_NODE_STORE_ANSWER_ADDRESS";
+const KILLS_ENV: &str = "MYKO_NODE_STORE_ANSWER_KILLS";
+const LIMIT: Duration = Duration::from_secs(120);
+const CLIENTS: u64 = 16;
+/// Kills of one data folder.
+const KILLS_EACH: u64 = 10;
+
+/// The server process. It returns at once in the test run itself.
+#[test]
+#[ignore = "runs as the server process of the other tests"]
+fn child() {
+    let Some(folder) = std::env::var_os(FOLDER_ENV) else {
+        return;
+    };
+    let address: SocketAddr = std::env::var(ADDRESS_ENV).unwrap().parse().unwrap();
+    let store = NodeStore::open(PathBuf::from(folder)).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = MykoServer::builder()
+        .with_bind_addr(address)
+        .with_store(Arc::new(store))
+        .build();
+    runtime.block_on(server.run()).unwrap();
+}
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn(folder: &Path) -> (Server, SocketAddr) {
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let server = Server(
+        Command::new("sh")
+            .args(["-c", r#"ulimit -c 0; ulimit -f 4194304; exec "$0" "$@""#])
+            .arg(std::env::current_exe().unwrap())
+            .args(["child", "--exact", "--ignored"])
+            .env(FOLDER_ENV, folder)
+            .env(ADDRESS_ENV, address.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + LIMIT;
+    while TcpStream::connect(address).is_err() {
+        assert!(Instant::now() < deadline, "the server did not listen");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (server, address)
+}
+
+struct Caller(MykoClient);
+
+impl Caller {
+    fn connect(address: SocketAddr) -> Self {
+        let client = MykoClient::new_with_auto_reconnect(false);
+        client.set_address(Some(format!("ws://{address}/myko")));
+        let caller = Self(client);
+        let deadline = Instant::now() + LIMIT;
+        while !caller.is_connected() {
+            assert!(Instant::now() < deadline, "a client did not connect");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        caller
+    }
+
+    fn is_connected(&self) -> bool {
+        matches!(
+            self.0.connection_status_sync(),
+            ConnectionStatus::Connected(_)
+        )
+    }
+
+    /// The answer, or `None` when the server is gone before it.
+    fn call<C>(&self, command: &C) -> Option<Result<(), String>>
+    where
+        C: serde::Serialize + Clone + CommandId,
+    {
+        let (told, answer) = flume::unbounded();
+        let cell = self.0.send_command::<_, serde_json::Value>(command);
+        let _listens = cell.subscribe(move |signal| {
+            if let Signal::Value(value) = signal
+                && let Some(value) = &**value
+            {
+                drop(told.send(value.clone().map(drop)));
+            }
+        });
+        loop {
+            // The connection first, so an answer that came before its end is
+            // not missed.
+            let open = self.is_connected();
+            match answer.recv_timeout(Duration::from_millis(20)) {
+                Ok(answer) => return Some(answer),
+                Err(_) if open => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// What one command was to leave on the disk.
+enum Sent {
+    /// So many rows with this title.
+    Rows(String, usize),
+    Removal(String),
+}
+
+/// What a client did until the server was gone, and whether each was answered.
+fn load(address: SocketAddr, round: u64, client: u64, ready: &AtomicU64) -> Vec<(Sent, bool)> {
+    let caller = Caller::connect(address);
+    ready.fetch_add(1, Ordering::SeqCst);
+    let draws = Draws::new(round * 1000 + client);
+    let mut sent = Vec::new();
+    for number in 0_u64.. {
+        let title = format!("{round} {client} {number}");
+        let own = |row: u64| format!("{round}-{client}-{row}");
+        let (what, answer) = match draws.below(8) {
+            0 => {
+                let id = format!("gone {title}");
+                let put = PutRows {
+                    ids: vec![id.clone()],
+                    title: title.clone(),
+                };
+                let put = caller.call(&put);
+                sent.push((Sent::Rows(title, 1), put.is_some()));
+                if put.is_none() {
+                    return sent;
+                }
+                let delete = DeleteLoadRow {
+                    id: id.as_str().into(),
+                };
+                (Sent::Removal(id), caller.call(&delete))
+            }
+            1 if number > 0 => {
+                let set = SetLoadRowTitle {
+                    id: format!("shared {}", draws.below(3)).as_str().into(),
+                    title: title.as_str().into(),
+                };
+                let answer = caller.call(&set);
+                if matches!(answer, Some(Err(_))) {
+                    // The row was not written yet.
+                    continue;
+                }
+                (Sent::Rows(title, 1), answer)
+            }
+            many => {
+                // Rows of its own, and one that every client writes.
+                let mut ids: Vec<_> = (0..many * many).map(own).collect();
+                ids.insert(
+                    usize::try_from(draws.below(many * many + 1)).unwrap(),
+                    format!("shared {}", draws.below(3)),
+                );
+                let rows = ids.len();
+                let title_of_all = title.clone();
+                let put = PutRows {
+                    ids,
+                    title: title_of_all,
+                };
+                (Sent::Rows(title, rows), caller.call(&put))
+            }
+        };
+        match answer {
+            Some(Ok(())) => sent.push((what, true)),
+            Some(Err(error)) => panic!("a command failed: {error}"),
+            None => {
+                sent.push((what, false));
+                return sent;
+            }
+        }
+    }
+    sent
+}
+
+#[test]
+fn a_kill_loses_no_answered_command_and_leaves_no_half_of_one() {
+    let kills: u64 = std::env::var(KILLS_ENV).map_or(10, |set| set.parse().unwrap());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let draws = Draws::new(u64::from(std::process::id()));
+    let mut folder = common::folder("answered");
+    let mut sent = Vec::new();
+    let (mut answered, mut whole, mut absent) = (0_u64, 0_u64, 0_u64);
+    for round in 0..kills {
+        if round % KILLS_EACH == 0 {
+            let _ = std::fs::remove_dir_all(&folder);
+            folder = common::folder("answered");
+            sent.clear();
+        }
+        let (server, address) = spawn(&folder);
+        let ready = Arc::new(AtomicU64::new(0));
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                let (handle, ready) = (runtime.handle().clone(), Arc::clone(&ready));
+                std::thread::spawn(move || {
+                    let _entered = handle.enter();
+                    load(address, round, client, &ready)
+                })
+            })
+            .collect();
+        let deadline = Instant::now() + LIMIT;
+        while ready.load(Ordering::SeqCst) < CLIENTS {
+            assert!(Instant::now() < deadline, "too few clients");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(draws.below(150)));
+        drop(server);
+        for client in clients {
+            for (what, ok) in client.join().unwrap() {
+                answered += u64::from(ok);
+                sent.push((what, ok));
+            }
+        }
+        let mut rows = BTreeMap::<String, usize>::new();
+        let mut removed = BTreeSet::new();
+        for (id, title) in common::changes_on_disk(&folder) {
+            match title {
+                Some(title) => *rows.entry(title).or_default() += 1,
+                None => drop(removed.insert(id)),
+            }
+        }
+        for (what, ok) in &sent {
+            match what {
+                Sent::Rows(title, count) => {
+                    let stored = rows.get(title).copied().unwrap_or(0);
+                    assert!(
+                        stored > 0 || !ok,
+                        "round {round}: {title} was answered and is lost"
+                    );
+                    assert!(
+                        stored == 0 || stored == *count,
+                        "round {round}: {stored} of the {count} rows of {title} are stored"
+                    );
+                    if !ok {
+                        whole += u64::from(stored > 0);
+                        absent += u64::from(stored == 0);
+                    }
+                }
+                Sent::Removal(id) => {
+                    assert!(removed.contains(id) || !ok, "round {round}: {id} came back");
+                }
+            }
+        }
+    }
+    println!(
+        "{kills} kills, {CLIENTS} clients, {answered} commands answered, 0 lost, 0 in part; of \
+         those not answered {whole} were found stored and {absent} not, counted at each kill"
+    );
+    assert!(answered > 0);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// `MYKO_NODE_STORE_DELAY_CLIENTS`, `_ROWS`, `_SECONDS` and `_ROUNDS`.
+#[test]
+#[ignore = "a measurement"]
+fn delay() {
+    let number = |name: &str, or: u64| {
+        std::env::var(format!("MYKO_NODE_STORE_DELAY_{name}"))
+            .map_or(or, |set| set.parse().unwrap())
+    };
+    let (clients, rows) = (number("CLIENTS", 16), number("ROWS", 1));
+    let seconds = number("SECONDS", 5);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    for round in 0..number("ROUNDS", 1) {
+        let folder = common::folder("delay");
+        let (server, address) = spawn(&folder);
+        let (measures, ends) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let ready = Arc::new(AtomicU64::new(0));
+        let callers: Vec<_> = (0..clients)
+            .map(|client| {
+                let (measures, ends) = (Arc::clone(&measures), Arc::clone(&ends));
+                let (handle, ready) = (runtime.handle().clone(), Arc::clone(&ready));
+                std::thread::spawn(move || {
+                    let _entered = handle.enter();
+                    let caller = Caller::connect(address);
+                    ready.fetch_add(1, Ordering::SeqCst);
+                    let mut took = Vec::new();
+                    let mut number = 0;
+                    while !ends.load(Ordering::SeqCst) {
+                        let put = PutRows {
+                            ids: (0..rows)
+                                .map(|row| format!("{client}-{}", (number + row) % 300))
+                                .collect(),
+                            title: number.to_string(),
+                        };
+                        number += rows;
+                        let counts = measures.load(Ordering::SeqCst);
+                        let began = Instant::now();
+                        caller.call(&put).unwrap().unwrap();
+                        if counts {
+                            took.push(began.elapsed());
+                        }
+                    }
+                    took
+                })
+            })
+            .collect();
+        while ready.load(Ordering::SeqCst) < clients {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        measures.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(seconds));
+        ends.store(true, Ordering::SeqCst);
+        let mut took: Vec<_> = callers
+            .into_iter()
+            .flat_map(|caller| caller.join().unwrap())
+            .collect();
+        took.sort_unstable();
+        let at = |of: usize| took[(took.len() * of / 100).min(took.len() - 1)];
+        println!(
+            "DELAY round {round} clients {clients} rows {rows} median {:?} p99 {:?} rate {}",
+            at(50),
+            at(99),
+            u64::try_from(took.len()).unwrap() / seconds,
+        );
+        drop(server);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}

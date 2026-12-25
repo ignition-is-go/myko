@@ -50,13 +50,15 @@ pub mod tag {
 }
 
 pub mod put {
+    use std::sync::Arc;
+
     use myko::{
         command::{CommandContext, CommandError, CommandHandler},
         myko_command,
         prelude::EventPublishing as _,
     };
 
-    use super::note::StoreNote;
+    use super::note::{GetStoreNotesByIds, StoreNote, StoreNoteId};
 
     /// Writes one row, as an application's command does.
     #[myko_command]
@@ -73,6 +75,42 @@ pub mod put {
                 body: "x".repeat(220),
                 rank: 1,
             })
+        }
+    }
+
+    /// Writes two rows, one after the other.
+    #[myko_command]
+    pub struct PutTwo {
+        pub first: String,
+        pub second: String,
+    }
+
+    impl CommandHandler for PutTwo {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            for id in [self.first, self.second] {
+                ctx.emit_set(&StoreNote {
+                    id: id.as_str().into(),
+                    title: id,
+                    body: String::new(),
+                    rank: 1,
+                })?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Writes nothing, and fails when the row is not there.
+    #[myko_command]
+    pub struct Glance {
+        pub id: String,
+    }
+
+    impl CommandHandler for Glance {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            let key = StoreNoteId::from(Arc::<str>::from(self.id.as_str()));
+            ctx.exec_query_first(GetStoreNotesByIds { ids: vec![key] })?
+                .map(drop)
+                .ok_or_else(|| CommandError::new("", "Glance", "no such row"))
         }
     }
 }

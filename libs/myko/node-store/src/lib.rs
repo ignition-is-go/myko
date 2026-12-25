@@ -136,8 +136,6 @@
 //! - Undo, history and replay refuse on a journal that holds the chain of
 //!   another node. [`reversal`] has the rules for several chains, and no
 //!   server uses them yet.
-//! - An undo is several entries, which can be in two commits. A crash between
-//!   them leaves part of an undo, which is then a transaction not at its end.
 //! - Every type is written to the chain. A type meant to be transient is
 //!   not told apart.
 
