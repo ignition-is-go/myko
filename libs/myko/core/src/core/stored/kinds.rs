@@ -192,6 +192,7 @@ tuples! {
 }
 
 #[cfg(test)]
+#[allow(clippy::panic, reason = "tests")]
 mod tests {
     use std::time::Duration;
 
@@ -215,7 +216,6 @@ mod tests {
     /// Another crate decides what is stored for these. When one of them stores
     /// something else, its form here needs another text.
     #[test]
-    #[allow(clippy::panic, reason = "a test")]
     fn the_types_of_other_crates_are_stored_as_their_form_says() {
         is::<Duration>("duration", &json!({ "secs": 1, "nanos": 5 }));
         is::<std::time::SystemTime>(

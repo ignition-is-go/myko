@@ -201,7 +201,9 @@ pub fn derive_stored(input: TokenStream) -> TokenStream {
 }
 
 /// Puts the crate's `stored-types.txt` in the program. Call it once, at the
-/// crate root. `gone("Name")` names a type the crate defined and does not
+/// crate root.
+///
+/// `gone("Name")` names a type the crate defined and does not
 /// define any more, with `reads(...)` for the shapes it had. `optional("Name")`
 /// names one that only some builds define, as with a feature. Write the file
 /// in a build that has all of them.

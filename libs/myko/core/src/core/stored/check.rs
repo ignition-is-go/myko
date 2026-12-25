@@ -126,7 +126,7 @@ impl Code {
     /// Why `name`, which this crate defines, may not have the rows that are
     /// stored under it. A name belongs to one type for good: a row that was
     /// written for another one would be read as this one.
-    fn taken(&self, name: &str, entry: &Entry, base: &File) -> Option<String> {
+    fn taken(name: &str, entry: &Entry, base: &File) -> Option<String> {
         if base.history(name).is_empty() || base.newest().contains_key(name) {
             return None;
         }
@@ -188,7 +188,7 @@ impl Code {
         let mut wrong = self.unknown();
         let mut section = Section::default();
         for (name, entry) in &self.stored {
-            wrong.extend(self.taken(name, entry, base));
+            wrong.extend(Self::taken(name, entry, base));
             let before = newest.get(name.as_str());
             let moved = base.moved_to(name);
             let mut was = BTreeSet::new();

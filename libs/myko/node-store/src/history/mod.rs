@@ -532,6 +532,9 @@ impl History {
     }
 }
 
+/// A row from under an earlier name of its type, and the name it has now.
+type Earlier = (&'static str, Map<String, Value>);
+
 /// The history as one commit left it. It keeps the entries it has read.
 struct Reading<'h> {
     history: &'h History,
@@ -691,12 +694,7 @@ impl Reading<'_> {
     /// The row that was under an earlier name of its type at entry `until`, as
     /// the type has it now, and the name of that. `None` when no type was
     /// `name`, or the row was not there.
-    fn earlier_row(
-        &mut self,
-        name: &str,
-        id: &str,
-        until: u64,
-    ) -> Result<Option<(&'static str, Map<String, Value>)>, String> {
+    fn earlier_row(&mut self, name: &str, id: &str, until: u64) -> Result<Option<Earlier>, String> {
         let Some((package, plain)) = name.split_once('/') else {
             return Ok(None);
         };

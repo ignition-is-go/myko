@@ -168,10 +168,10 @@ fn full(ty: &TypeName) -> String {
 
 /// The type that `name` is outside this file, as the tables have it.
 fn kept_as(name: &str) -> String {
-    match item_origin(name) {
-        Some(origin) => format!("{}/{name}", origin.package),
-        None => name.to_owned(),
-    }
+    item_origin(name).map_or_else(
+        || name.to_owned(),
+        |origin| format!("{}/{name}", origin.package),
+    )
 }
 
 /// The name outside this file of a type that the tables have as `full`.

@@ -370,24 +370,30 @@ impl File {
                 _ => return Err(bad("not understood")),
             }
         }
-        if newest != file.major() {
+        file.check_head(newest)?;
+        file.check_seals(&seals)?;
+        Ok(file)
+    }
+
+    /// Checks what stands above the majors against them.
+    fn check_head(&self, newest: Option<u32>) -> Result<(), String> {
+        if newest != self.major() {
             return Err(format!(
                 "stored-types.txt names the major {newest:?}, and the newest it describes is {:?}",
-                file.major()
+                self.major()
             ));
         }
-        if file.takes_zero && file.first() != Some(1) {
+        if self.takes_zero && self.first() != Some(1) {
             return Err("stored-types.txt says 0 is the first major, and that is not 1".to_owned());
         }
-        if file.starts_at.is_some() && newest.is_some() {
+        if self.starts_at.is_some() && newest.is_some() {
             return Err(
                 "stored-types.txt states its first major and has one already. Take the line \
                  `first major` out"
                     .to_owned(),
             );
         }
-        file.check_seals(&seals)?;
-        Ok(file)
+        Ok(())
     }
 
     /// Checks that nothing changed in a major since a release has it.
@@ -405,7 +411,6 @@ impl File {
                          one is there"
                     ));
                 }
-                State::Open { .. } => {}
                 State::Released(by) if seals.get(major) != Some(&made) => {
                     return Err(format!(
                         "stored-types.txt was changed at major {major} or before, and that was \
@@ -414,7 +419,7 @@ impl File {
                          then run: MYKO_STORED_TYPES=write cargo test --test stored_types"
                     ));
                 }
-                State::Released(_) => {}
+                State::Open { .. } | State::Released(_) => {}
             }
         }
         Ok(())
@@ -427,7 +432,7 @@ impl File {
             text.push_str("0 is the first major\n");
         }
         self.sections.iter().map(move |(major, section)| {
-            text.push_str(&format!("at {major}\n{section}"));
+            text = format!("{text}at {major}\n{section}");
             (*major, Uuid::new_v5(&SEALS, text.as_bytes()).to_string())
         })
     }

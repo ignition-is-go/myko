@@ -1,5 +1,8 @@
 #![allow(
     clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::unnecessary_wraps,
+    clippy::trivially_copy_pass_by_ref,
     clippy::panic_in_result_fn,
     clippy::items_after_statements,
     reason = "tests"

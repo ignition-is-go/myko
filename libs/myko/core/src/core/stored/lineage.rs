@@ -37,6 +37,41 @@ fn readers(file: &File, code: &Code) -> BTreeMap<String, &'static [Reads]> {
         .collect()
 }
 
+/// What rows of the shape `before` have or lack that `after` cannot do with,
+/// whatever their readers do. A reader gives no field another name, and is not
+/// asked for one that a row does not have.
+fn misfits(before: &Recorded<'_>, to: &str, after: &Recorded<'_>) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (alias, of) in before.entry.def.aliases() {
+        // A row keeps the name it was written with, and a reader
+        // cannot give a field another one.
+        if !lacks(after, of) && lacks(after, alias) {
+            wrong.push(format!(
+                "{to} does not read its field {of} from {alias} any more, and rows may \
+                 still have it under that name. Keep the alias"
+            ));
+        }
+    }
+    for field in after.entry.def.needed() {
+        let aliases = after.entry.def.aliases();
+        let is_there = std::iter::once(field)
+            .chain(
+                aliases
+                    .filter(|(_, of)| *of == field)
+                    .map(|(alias, _)| alias),
+            )
+            .any(|name| !lacks(before, name));
+        if !is_there {
+            wrong.push(format!(
+                "{to} has the field {field} since major {}, and the older rows have no \
+                 value for it. Give it a default, or make it optional",
+                after.major
+            ));
+        }
+    }
+    wrong
+}
+
 /// Each reader that is missing, and each that reads no change.
 pub(super) fn unread(file: &File, code: &Code) -> Vec<String> {
     let readers = readers(file, code);
@@ -57,33 +92,7 @@ pub(super) fn unread(file: &File, code: &Code) -> Vec<String> {
             if before.shape().is_same_as(&after.shape()) {
                 continue;
             }
-            for (alias, of) in before.entry.def.aliases() {
-                // A row keeps the name it was written with, and a reader
-                // cannot give a field another one.
-                if !lacks(after, of) && lacks(after, alias) {
-                    wrong.push(format!(
-                        "{to} does not read its field {of} from {alias} any more, and rows may \
-                         still have it under that name. Keep the alias"
-                    ));
-                }
-            }
-            for field in after.entry.def.needed() {
-                let aliases = after.entry.def.aliases();
-                let is_there = std::iter::once(field)
-                    .chain(
-                        aliases
-                            .filter(|(_, of)| *of == field)
-                            .map(|(alias, _)| alias),
-                    )
-                    .any(|name| !lacks(&before, name));
-                if !is_there {
-                    wrong.push(format!(
-                        "{to} has the field {field} since major {}, and the older rows have no \
-                         value for it. Give it a default, or make it optional",
-                        after.major
-                    ));
-                }
-            }
+            wrong.extend(misfits(&before, to, after));
             let last = file.latest(name);
             if code.is_left_out(last) {
                 continue;

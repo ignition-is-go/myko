@@ -331,7 +331,7 @@ fn an_undo_reaches_over_a_new_major_and_not_over_a_rename() {
         assert_eq!(one.edit(tx, ty, &row, false), Ok(json!(1)));
     }
     let all = json!(["mark", "tag", "draft", "moved", "made"]);
-    assert_eq!(one.ask(&json!({ "do": "offered" })), Ok(all.clone()));
+    assert_eq!(one.ask(&json!({ "do": "offered" })), Ok(all));
     one.close();
     let before = chrono::Utc::now().to_rfc3339();
     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -582,6 +582,12 @@ struct Said {
     more: Option<i64>,
 }
 
+/// A type and the id of a row.
+type Key = (&'static str, String);
+
+/// The transaction of a change, and the row from before it.
+type Change = Option<(String, Option<Said>)>;
+
 /// The rows of one type as the store has them: under which name, and at which
 /// major of its package.
 #[derive(Debug, Default, Clone)]
@@ -592,7 +598,7 @@ struct Model {
     rows: BTreeMap<(&'static str, String), Said>,
     /// The changes of each row since it has the name it has, the newest last.
     /// One in a transaction has the row from before it.
-    changes: BTreeMap<(&'static str, String), Vec<Option<(String, Option<Said>)>>>,
+    changes: BTreeMap<Key, Vec<Change>>,
     /// The rows that were deleted under a name that their type took later.
     deleted: BTreeSet<(&'static str, String)>,
     /// Rows that arrived under an old name, by that and the name now, and that
@@ -662,7 +668,9 @@ impl Model {
                 .retain(|(ty, _), _| !["Draft", "Tag", "Mark"].contains(ty));
             for ((ty, _), all) in &mut self.changes {
                 for (_, before) in all.iter_mut().flatten() {
-                    before.iter_mut().for_each(|said| of_three(ty, said));
+                    for said in before.iter_mut() {
+                        of_three(ty, said);
+                    }
                 }
             }
         }
@@ -831,15 +839,9 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut BTreeMap<&'static 
             let ty = types[usize::try_from(dice.below(9)).unwrap()];
             if dice.below(3) == 0 {
                 step += 1;
-                let mut rows: Vec<_> = model.changes.keys().cloned().collect();
-                rows.retain(|(ty, _)| {
-                    home(build, ty).is_some_and(|(package, _)| !held.contains(package))
-                });
-                if !rows.is_empty() {
-                    let below = u64::try_from(rows.len()).unwrap();
-                    let key = rows.swap_remove(usize::try_from(dice.below(below)).unwrap());
+                if let Some(key) = changed(build, &model, &held, &mut dice) {
                     let by = format!("undo-{step}");
-                    undo(&mut running[at], build, &mut model, key, &by, tally);
+                    undo(&mut running[at], build, &mut model, &key, &by, tally);
                 }
                 continue;
             }
@@ -901,16 +903,32 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut BTreeMap<&'static 
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A row that has changes and that `build` does not hold.
+fn changed(
+    build: Build,
+    model: &Model,
+    held: &BTreeSet<&'static str>,
+    dice: &mut Dice,
+) -> Option<Key> {
+    let mut rows: Vec<_> = model.changes.keys().cloned().collect();
+    rows.retain(|(ty, _)| home(build, ty).is_some_and(|(package, _)| !held.contains(package)));
+    if rows.is_empty() {
+        return None;
+    }
+    let below = u64::try_from(rows.len()).unwrap();
+    Some(rows.swap_remove(usize::try_from(dice.below(below)).unwrap()))
+}
+
 /// Undoes the newest change of a row, when it is one of a transaction.
 fn undo(
     running: &mut Running,
     build: Build,
     model: &mut Model,
-    key: (&'static str, String),
+    key: &Key,
     by: &str,
     tally: &mut BTreeMap<&'static str, u64>,
 ) {
-    let Some(changes) = model.changes.get_mut(&key) else {
+    let Some(changes) = model.changes.get_mut(key) else {
         return;
     };
     match changes.last() {
@@ -919,7 +937,7 @@ fn undo(
             if let Some(before) = before {
                 model.rows.insert(key.clone(), before.clone());
             } else {
-                model.rows.remove(&key);
+                model.rows.remove(key);
                 model.deleted.insert(key.clone());
             }
             let (_, major) = home(build, key.0).unwrap();

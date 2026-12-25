@@ -205,7 +205,7 @@ impl Body {
             }
             let says_null = is_optional && when.rsplit("::").next() == Some("is_none");
             if !says_null {
-                text.push_str(&format!(", left out when {when:?}"));
+                text = format!("{text}, left out when {when:?}");
             }
         }
         text.push_str(flags);

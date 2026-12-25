@@ -56,10 +56,11 @@ impl Parse for ReadsThere {
     fn parse(input: ParseStream) -> Result<Self> {
         let from: LitInt = input.parse()?;
         let from: u32 = from.base10_parse()?;
-        let mut to = from;
-        if input.parse::<Option<Token![..=]>>()?.is_some() {
-            to = input.parse::<LitInt>()?.base10_parse()?;
-        }
+        let to = if input.parse::<Option<Token![..=]>>()?.is_some() {
+            input.parse::<LitInt>()?.base10_parse()?
+        } else {
+            from
+        };
         input.parse::<Token![=]>()?;
         Ok(Self {
             from,
@@ -792,6 +793,7 @@ mod tests {
     use super::{ReadsThere, checked_file, names_each};
 
     #[test]
+    #[allow(clippy::panic_in_result_fn, reason = "a test")]
     fn a_published_crate_has_no_open_major() -> std::io::Result<()> {
         let folder = std::env::temp_dir().join(format!("myko-published-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
