@@ -342,7 +342,7 @@ fn a_receipt_goes_past_what_its_signer_can_judge_of_a_decision() -> Outcome {
         let change: Change = w.mesh.change(a, w.owner, draft)?;
         let entry = w
             .mesh
-            .forge_at(a, place.clone(), &Content::Change(Box::new(change)))?;
+            .forge_at(a, place, &Content::Change(Box::new(change)))?;
         entries.push((what, entry, judged));
         Ok(())
     };

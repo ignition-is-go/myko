@@ -45,7 +45,7 @@ use myko_node::{
     Awaiting, Draft, HeadReading, Lapse, LevelReading, Refusal, Standing, Verdict, standing,
 };
 use myko_proof_slice::{
-    EVERY_ROLE, Outcome, Who, World, edited,
+    EVERY_ROLE, Outcome, Rewrite, Who, World, edited,
     finality::grow,
     garble, head_of, note,
     plain::{Plain, plain},
@@ -139,8 +139,6 @@ struct Made {
     entry: Entry,
     key: PublicKey,
 }
-
-type Edit = fn(&mut Vec<u8>);
 
 struct History {
     w: World,
@@ -249,7 +247,7 @@ impl History {
         let chosen = dice.below(branches.len());
         // Now and then a later build writes it in a form of its own, or it is
         // garbage.
-        let (edit, name): (Option<Edit>, _) = match dice.below(100) {
+        let (edit, name): (Option<Rewrite>, _) = match dice.below(100) {
             0..=2 => (Some(renew), format!("{name}, in a later form")),
             3..=4 => (Some(garble), format!("{name}, as garbage")),
             _ => (None, name),
@@ -264,7 +262,7 @@ impl History {
         (by, root): (usize, usize),
         content: &Content,
         name: String,
-        edit: Option<Edit>,
+        edit: Option<Rewrite>,
     ) -> Outcome<Entry> {
         let who = self.who(by)?;
         let key = self.w.mesh.key(who)?.public();
@@ -649,12 +647,12 @@ impl History {
             self.w
                 .mesh
                 .decide(self.w.owner, self.w.project, &draft, record, &cast)?;
-        let mut on_a_later_list = false;
-        if dice.chance(6)
-            && let Authority::Strict(decision) = &mut draft.authority
-        {
-            decision.list = ListVersion::FIRST.next().ok_or("a second list")?;
-            on_a_later_list = true;
+        let mut list = ListVersion::FIRST;
+        if dice.chance(6) {
+            list = list.next().ok_or("a second list")?;
+        }
+        if let Authority::Strict(decision) = &mut draft.authority {
+            decision.list = list;
         }
         let stated = dice.pick(&self.statements)?;
         let under = stated.entry.header().id();
@@ -685,10 +683,7 @@ impl History {
             by,
             PROJECT,
             &Content::Change(Box::new(change)),
-            format!(
-                "{step}: version {version} by {by} with votes of {voters:?}, later list \
-                 {on_a_later_list}"
-            ),
+            format!("{step}: version {version} by {by} with votes of {voters:?}, {list:?}"),
         )?;
         Ok(())
     }

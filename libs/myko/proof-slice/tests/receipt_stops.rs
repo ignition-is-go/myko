@@ -11,7 +11,7 @@ use myko_entry::{
 use myko_journal::{Journal as _, Record, Shelf};
 use myko_node::{Awaiting, ChainStop, Lapse, StoppedBy, Verdict};
 use myko_proof_slice::{
-    EVERY_ROLE, Outcome, Who, World, edited, garble, head_of, note, relaxed, renew,
+    EVERY_ROLE, Outcome, Rewrite, Who, World, edited, garble, head_of, note, relaxed, renew,
 };
 
 const YEAR: WallTime = WallTime(1_000_000);
@@ -130,7 +130,8 @@ fn a_stop_says_what_is_missing() -> Outcome {
     let plain = w
         .mesh
         .forge_at(a, after(&late)?, &Content::Change(Box::new(change)))?;
-    for (edit, is_garbage) in [(garble as fn(&mut Vec<u8>), true), (renew, false)] {
+    let forms: [(Rewrite, bool); 2] = [(garble, true), (renew, false)];
+    for (edit, is_garbage) in forms {
         let disk = w.mesh.snapshot(c)?;
         let entry = edited(&plain, &w.mesh.key(a)?, edit)?;
         w.mesh.deliver(c, &entry)?;
@@ -227,6 +228,14 @@ fn a_stop_follows_a_statement_to_what_that_waits_for() -> Outcome {
     Ok(())
 }
 
+/// Sets the tag that says what a removal removes. It follows the kind text.
+fn set_tag(content: &mut [u8], tag: u8) {
+    let kind = "myko/removal/1".len().saturating_add(8);
+    if let Some(at) = content.get_mut(kind) {
+        *at = tag;
+    }
+}
+
 /// A form of a known kind that an older build stored unread is judged by the
 /// build that reads it, with what comes after it. Until then the older build
 /// holds its chain, passes on the same bytes, and vouches for nothing past it.
@@ -247,40 +256,51 @@ fn a_form_that_an_older_build_could_not_read_is_judged_after_an_upgrade() -> Out
         .node_mut(a)?
         .state(project, Statement::Removal(removal))?;
 
-    // This build plays the older one with a form that it does not read.
-    let unread = edited(&removal, &w.mesh.key(a)?, renew)?;
-    let disk = w.mesh.snapshot(c)?;
-    for entry in [&acts, &write, &unread] {
-        w.mesh.deliver(c, entry)?;
+    // This build plays the older one with forms that it does not read.
+    let mut left = Shelf::Held;
+    let forms: [(Rewrite, &str); 2] = [
+        (renew, "algorithm blake4"),
+        (|content| set_tag(content, 9), "removal tag 9"),
+    ];
+    for (edit, form) in forms {
+        let unread = edited(&removal, &w.mesh.key(a)?, edit)?;
+        let disk = w.mesh.snapshot(c)?;
+        for entry in [&acts, &write, &unread] {
+            w.mesh.deliver(c, entry)?;
+        }
+        let id = unread.header().id();
+        let stands = w.mesh.node(c)?.standing_of(&id).ok_or("kept")?;
+        assert_eq!(
+            stands.verdict,
+            Verdict::Pending(Awaiting::Reader(format!("myko/removal/1 with {form}")))
+        );
+        let kept = w.mesh.node(c)?.journal().entry(&id)?.ok_or("kept")?;
+        assert_eq!(
+            kept.delivery().encode(),
+            myko_entry::Delivery::Full(unread).encode()
+        );
+        left = kept.shelf;
+        assert_eq!(only(&w, c)?.entry, id);
+        // It may be a removal, so the write under the statement is for now, and
+        // a receipt that covers the write names it.
+        let stands = w
+            .mesh
+            .node(c)?
+            .standing_of(&write.header().id())
+            .ok_or("kept")?;
+        assert!(stands.provisional);
+        assert_eq!(stands.lacks, Some(id));
+        let receipt = w.mesh.receipt(c, project)?;
+        let Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
+            return Err("a receipt".into());
+        };
+        assert_eq!(receipt.removals(), [id]);
+        assert_eq!(
+            receipt.head_in(&write.header().chain()),
+            Some(&head_of(&write)?)
+        );
+        w.mesh.roll_back(c, disk)?;
     }
-    let id = unread.header().id();
-    let stands = w.mesh.node(c)?.standing_of(&id).ok_or("kept")?;
-    assert_eq!(
-        stands.verdict,
-        Verdict::Pending(Awaiting::Reader(
-            "myko/removal/1 with algorithm blake4".into()
-        ))
-    );
-    assert!(matches!(
-        unread.open()?,
-        Opened::UnknownKind(kind) if kind.starts_with("myko/removal/1 with ")
-    ));
-    let kept = w.mesh.node(c)?.journal().entry(&id)?.ok_or("kept")?;
-    assert_eq!(
-        kept.delivery().encode(),
-        myko_entry::Delivery::Full(unread).encode()
-    );
-    let left = kept.shelf;
-    assert_eq!(only(&w, c)?.entry, id);
-    // It may be a removal, so the write under the statement is for now.
-    let stands = w
-        .mesh
-        .node(c)?
-        .standing_of(&write.header().id())
-        .ok_or("kept")?;
-    assert!(stands.provisional);
-    assert_eq!(stands.lacks, Some(id));
-    w.mesh.roll_back(c, disk)?;
 
     // The same history with a form that this build reads, on the shelves that
     // the older build left.

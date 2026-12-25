@@ -22,6 +22,9 @@ fn field(out: &mut Vec<u8>, bytes: &[u8]) -> Outcome {
     Ok(())
 }
 
+/// What somebody does to the bytes of a content before they sign it.
+pub type Rewrite = fn(&mut Vec<u8>);
+
 /// The delivery of `entry` after an attacker who holds the writer's key
 /// edits its header and its content, hashes the content again and signs the
 /// header again.
@@ -73,26 +76,26 @@ pub fn tamper(
 /// Makes content one of a form that a later build may read: its first id is of
 /// an algorithm that this one does not know.
 pub fn renew(content: &mut Vec<u8>) {
-    replace(content, b"blake4:");
+    replace(content, *b"blake4:");
 }
 
 /// Makes content garbage to every build: its first id names no algorithm.
 pub fn garble(content: &mut Vec<u8>) {
-    replace(content, b"BLAKE3:");
+    replace(content, *b"BLAKE3:");
 }
 
-fn replace(content: &mut Vec<u8>, with: &[u8; 7]) {
+fn replace(content: &mut Vec<u8>, with: [u8; 7]) {
     let at = content
         .windows(with.len())
         .position(|window| window == b"blake3:");
     if let Some(at) = at {
-        content.splice(at..at.saturating_add(with.len()), with.iter().copied());
+        content.splice(at..at.saturating_add(with.len()), with);
     }
 }
 
 /// `entry` with its content edited, hashed and signed again with `key`, as a
 /// node of another build hands it over.
-pub fn edited(entry: &Entry, key: &Keypair, content: fn(&mut Vec<u8>)) -> Outcome<Entry> {
+pub fn edited(entry: &Entry, key: &Keypair, content: Rewrite) -> Outcome<Entry> {
     let bytes = tamper(entry, key, |_| {}, content)?;
     let verified = Unverified::decode(&bytes)?
         .verify(&key.public())

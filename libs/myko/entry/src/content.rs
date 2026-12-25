@@ -89,21 +89,22 @@ impl Sealed {
                 Ok(Opened::Content(content))
             }
             Ok(None) => Ok(Opened::UnknownKind(kind.to_owned())),
-            Err(malformed) => match malformed.unknown_form() {
-                Some(form) => Ok(Opened::UnknownKind(format!("{kind} with {form}"))),
-                None => Err(malformed),
-            },
+            Err(malformed) => malformed.unknown_form().map_or(Err(malformed), |form| {
+                Ok(Opened::UnknownKind(format!("{kind} with {form}")))
+            }),
         }
     }
 
-    /// What a kind founds. `None` when this build does not read the kind.
-    pub(crate) fn founds(&self) -> Option<Option<RootKind>> {
-        let (kind, _) = Reader::any(&self.bytes).ok()?;
-        match kind {
-            FOUND_PRINCIPAL => Some(Some(RootKind::Principal)),
-            FOUND_THING => Some(Some(RootKind::Thing)),
-            CHANGE | RECEIPT | CHANGE_NODES => Some(None),
-            other => Statement::is_kind(other).then_some(None),
+    /// Whether this kind of content may lie at a place that founds `founds`.
+    /// A kind that this build does not read may be a later founding, or not be
+    /// one, so it may lie at any place.
+    pub(crate) fn may_found(&self, founds: Option<RootKind>) -> bool {
+        match Reader::any(&self.bytes) {
+            Ok((FOUND_PRINCIPAL, _)) => founds == Some(RootKind::Principal),
+            Ok((FOUND_THING, _)) => founds == Some(RootKind::Thing),
+            Ok((CHANGE | RECEIPT | CHANGE_NODES, _)) => founds.is_none(),
+            Ok((other, _)) => founds.is_none() || !Statement::is_kind(other),
+            Err(_) => false,
         }
     }
 

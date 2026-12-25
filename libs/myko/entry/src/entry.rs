@@ -42,13 +42,7 @@ impl Entry {
             } => Some(*kind),
             _ => None,
         };
-        // NOTE(ts): a kind this build does not read may be a later founding,
-        // so nothing is said of where it belongs.
-        if self
-            .content
-            .founds()
-            .is_none_or(|content_founds| content_founds == founds)
-        {
+        if self.content.may_found(founds) {
             Ok(opened)
         } else {
             Err(Malformed::Invalid(

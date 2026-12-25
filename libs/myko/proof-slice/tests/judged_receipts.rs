@@ -40,7 +40,7 @@ use myko_entry::{
 use myko_journal::MemoryJournal;
 use myko_node::{Awaiting, Refusal, Standing, StoppedBy, Verdict, WriteError, standing};
 use myko_proof_slice::{
-    EVERY_ROLE, Mesh, Outcome, Who, edited,
+    EVERY_ROLE, Mesh, Outcome, Rewrite, Who, edited,
     finality::grow,
     garble, head_of, note,
     plain::{Plain, Said, next_receipt, plain},
@@ -188,7 +188,7 @@ impl Story {
         };
         for (by, founding) in [(0, first), (OTHER_LENDER, second), (5, third.clone())] {
             let content = read(&founding)?;
-            story.keep(by, founding, content, "founding", BTreeSet::new())?;
+            story.keep(by, founding, content, "founding", BTreeSet::new());
         }
         story.lines.insert(5, vec![vec![third.clone()]]);
         for by in VOTERS.into_iter().chain([SIGNER]) {
@@ -204,7 +204,7 @@ impl Story {
             story.mesh.deliver(who, &level)?;
         }
         let content = read(&level)?;
-        story.keep(by, level, content, "level", BTreeSet::new())?;
+        story.keep(by, level, content, "level", BTreeSet::new());
         Ok(story)
     }
 
@@ -220,7 +220,7 @@ impl Story {
         content: Content,
         name: &str,
         held: BTreeSet<EntryId>,
-    ) -> Outcome {
+    ) {
         let id = entry.header().id();
         let before = match &entry.header().fields().place {
             Place::Next(link) => Some(link.previous()),
@@ -235,7 +235,6 @@ impl Story {
             before,
             held,
         });
-        Ok(())
     }
 
     fn of(&self, id: &EntryId) -> Option<&Made> {
@@ -273,7 +272,7 @@ impl Story {
         let mut entry = self.mesh.forge_at(who, place, content)?;
         // Now and then a later build writes it in a form of its own, or it is
         // garbage.
-        let (edit, name): (Option<fn(&mut Vec<u8>)>, _) = match dice.below(100) {
+        let (edit, name): (Option<Rewrite>, _) = match dice.below(100) {
             0..=1 => (Some(renew), format!("{name}, in a later form")),
             2..=3 => (Some(garble), format!("{name}, as garbage")),
             _ => (None, name.to_owned()),
@@ -288,7 +287,7 @@ impl Story {
             Content::Receipt(receipt) => receipt.removals().iter().copied().collect(),
             _ => BTreeSet::new(),
         };
-        self.keep(by, entry, content.clone(), &name, held)?;
+        self.keep(by, entry, content.clone(), &name, held);
         Ok(id)
     }
 
@@ -564,7 +563,7 @@ impl Story {
         };
         let held: BTreeSet<EntryId> = disk.iter().map(|entry| entry.header().id()).collect();
         let content = read(&entry)?;
-        self.keep(by, entry, content, "receipt", held)?;
+        self.keep(by, entry, content, "receipt", held);
         let made = self.made.last().ok_or("a receipt")?;
         let Content::Receipt(receipt) = &made.content else {
             return Err("a receipt".into());
@@ -673,7 +672,8 @@ impl Story {
         }
         let disk = self.on_disk(who)?;
         let held = disk.iter().map(|entry| entry.header().id()).collect();
-        self.keep(by, entry, content, "a strict version", held)
+        self.keep(by, entry, content, "a strict version", held);
+        Ok(())
     }
 
     fn act(&mut self, dice: &mut Dice, tally: &mut Tally) -> Outcome {
