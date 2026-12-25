@@ -384,9 +384,12 @@ fn a_place_that_is_borrowed_names_a_chain_that_is_held() -> Outcome {
     let owners = w.mesh.node(a)?.key();
     let mut walk = w.mesh.node(b)?.walk(w.project, owners)?;
     let node = w.mesh.node_mut(b)?;
-    assert!(node.ask(&mut walk, ROOM)?.is_some());
-    let entries = vec![Delivery::Full(given.clone()).encode()];
-    node.take_reply(&mut walk, &page(entries, Vec::new(), true).encode())?;
+    // The second time the walk goes past it.
+    for _ in 0..2 {
+        assert!(node.ask(&mut walk, ROOM)?.is_some());
+        let entries = vec![Delivery::Full(given.clone()).encode()];
+        node.take_reply(&mut walk, &page(entries, Vec::new(), true).encode())?;
+    }
     let asks = asks(&mut w, other, b, &[])?;
     let Some(Ask::Entries { after, .. }) = asks.first() else {
         return Err("a first ask".into());
