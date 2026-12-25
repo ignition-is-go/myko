@@ -37,8 +37,8 @@ use myko_journal::Shelf;
 
 use super::{
     Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Refusal, Rests, Standing,
-    Verdict, View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner, rests_on,
-    speaks_for, uncut, under,
+    Verdict, View, admit, answer, is_judged, is_past_fork, judge, judge_force, link, obstacle,
+    owner, rests_on, speaks_for, uncut, under, votes,
 };
 use crate::verdict::{ChainStop, Fork, StoppedBy};
 
@@ -55,6 +55,19 @@ enum Asked {
     /// Whether a statement under a root names a node itself.
     Node(Root, NodeId),
     Acceptances(EntryId),
+}
+
+/// Whether the signer of an entry may write under its root, so that the entry
+/// can change what a node shows or serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Right {
+    /// The signer is named under the root, and nothing lets it write there. Or
+    /// what did was removed before this entry, for good.
+    No,
+    /// Nothing names the signer, or only an entry that is not here says
+    /// whether it could still write at this point.
+    Open,
+    Yes,
 }
 
 /// What a newly linked entry does to the shape of its chain.
@@ -102,6 +115,8 @@ struct Facts {
     /// The grants a principal holds under a root.
     grants: BTreeMap<(Root, PrincipalId), BTreeSet<EntryId>>,
     acceptances: BTreeMap<EntryId, BTreeSet<EntryId>>,
+    /// The accepted lendings of each lender under a root.
+    lent: BTreeMap<(Root, PrincipalId), BTreeSet<EntryId>>,
     removals: BTreeMap<EntryId, BTreeSet<EntryId>>,
     /// The receipts that name a head for a chain, by the head's number.
     receipts: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
@@ -461,6 +476,10 @@ impl Facts {
                     let (node, lender) = (lending.node, lending.lender);
                     self.speaking
                         .entry((root, node))
+                        .or_default()
+                        .insert(accepted.lending);
+                    self.lent
+                        .entry((root, lender))
                         .or_default()
                         .insert(accepted.lending);
                     self.name_node(root, node, changed);
@@ -1715,6 +1734,97 @@ impl Engine {
                 .iter()
                 .any(|member| member.key == *key)
         })
+    }
+
+    /// Whether the signer of `kept` may write at that point. `kept` need not be
+    /// held.
+    pub(crate) fn right(&self, kept: &Kept) -> Right {
+        let (root, key) = (kept.root, kept.key);
+        if self.owner(&root).is_err() {
+            return Right::Open;
+        }
+        if self.lists(&root, &key) {
+            return Right::Yes;
+        }
+        let lets_write = |id: &EntryId| match self.statement(id) {
+            Some(Statement::Grant(grant)) => grant.access.allows(Access::Write),
+            Some(Statement::ActsFor(_) | Statement::Lending(_)) => true,
+            _ => false,
+        };
+        let node = self.facts.speaking.get(&(root, NodeId::of_first_key(&key)));
+        let through = self
+            .facts
+            .listed
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .flat_map(|principal| {
+                // NOTE(ts): a voter of a lender signs the removal of what it
+                // lent.
+                let lent = self
+                    .principal(principal)
+                    .is_some_and(|lender| votes(&lender.nodes, &key));
+                let lent = lent.then(|| self.facts.lent.get(&(root, *principal)));
+                let grants = self.facts.grants.get(&(root, *principal));
+                grants.into_iter().chain(lent.flatten()).flatten()
+            });
+        let best = node
+            .into_iter()
+            .flatten()
+            .chain(through)
+            .filter(|id| lets_write(id))
+            .map(|id| self.right_by(kept, id))
+            .max();
+        best.unwrap_or(if self.facts.is_named(&root, &key) {
+            Right::No
+        } else {
+            Right::Open
+        })
+    }
+
+    /// The same, by one statement that lets the signer write.
+    fn right_by(&self, kept: &Kept, id: &EntryId) -> Right {
+        let force = under(&self.facts, kept, id, self.now, &mut Reads::default());
+        if force.lapse.is_some() {
+            return if force.is_cut_for_good() {
+                Right::No
+            } else {
+                Right::Open
+            };
+        }
+        // NOTE(ts): a removal names the last entry that it leaves, and that
+        // one may not be here. Then only the first entry with each number may
+        // come before it. Else its signer could write there without end.
+        let is_removed = || {
+            let halves = self.facts.acceptances_of(id);
+            let mut parts = std::iter::once(id).chain(&halves);
+            parts.any(|part| !self.facts.removals_of(part).is_empty())
+        };
+        if force.provisional && is_past_fork(&self.facts, kept) && is_removed() {
+            Right::Open
+        } else {
+            Right::Yes
+        }
+    }
+
+    /// The removals that a receipt under `root` names and this node does not
+    /// hold.
+    pub(crate) fn unheld_removals(&self, root: &Root) -> BTreeSet<EntryId> {
+        let signers = self
+            .owner(root)
+            .into_iter()
+            .flat_map(|owner| owner.nodes.members())
+            .map(|member| ChainId::of(&member.key, root));
+        signers
+            .flat_map(|chain| {
+                self.facts
+                    .namings
+                    .range((chain, EntryId::LEAST)..)
+                    .take_while(move |((of, _), _)| *of == chain)
+            })
+            .map(|((_, removal), _)| *removal)
+            .filter(|removal| self.facts.kept(removal).is_none())
+            .collect()
     }
 
     /// The grants under `root` that stand now and whose principal this node

@@ -28,7 +28,7 @@ const EXTENT: &str = "myko/walk/extent/1";
 const LABELS: &str = "myko/walk/labels/1";
 const NEWEST: &str = "myko/walk/newest/1";
 const PARTS: &str = "myko/walk/parts/1";
-const BOOKMARK: &str = "myko/walk/bookmark/2";
+const BOOKMARK: &str = "myko/walk/bookmark/3";
 
 /// A part of what one root holds: what a node copies, and what it may read.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -273,6 +273,30 @@ impl Spots {
         (*end >= number).then_some(*end)
     }
 
+    /// What of the numbers `from` to `to` of `chain` is in no run, as runs.
+    #[must_use]
+    pub fn outside(
+        &self,
+        chain: &ChainId,
+        from: Sequence,
+        to: Sequence,
+    ) -> Vec<(Sequence, Sequence)> {
+        let mut found = Vec::new();
+        let mut at = Some(from);
+        while let Some(start) = at.filter(|at| *at <= to) {
+            if let Some(end) = self.run_end(chain, start) {
+                at = end.next();
+                continue;
+            }
+            let runs = self.runs.get(chain);
+            let next = runs.and_then(|runs| runs.range(start..=to).next());
+            let end = next.and_then(|(next, _)| next.previous()).unwrap_or(to);
+            found.push((start, end));
+            at = end.next();
+        }
+        found
+    }
+
     #[must_use]
     pub fn has_id(&self, id: &EntryId) -> bool {
         self.ids.contains(id)
@@ -459,8 +483,9 @@ pub struct Bookmark {
     pub spent: u64,
     /// The asker went past a chain whose entries it did not take.
     pub skipped: bool,
-    /// The bytes of the least entry that there was no room for.
-    pub unfit: Option<u64>,
+    /// The bytes that there was no room for since the walk began to go through
+    /// all of it.
+    pub unfit: u64,
 }
 
 /// How far a walk came.
@@ -546,7 +571,7 @@ impl Bookmark {
             again: false,
             spent: 0,
             skipped: false,
-            unfit: None,
+            unfit: 0,
         }
     }
 
@@ -557,8 +582,7 @@ impl Bookmark {
             .tag(u8::from(self.again))
             .u64(self.spent)
             .tag(u8::from(self.skipped))
-            .tag(u8::from(self.unfit.is_some()))
-            .u64(self.unfit.unwrap_or_default());
+            .u64(self.unfit);
         match &self.place {
             Stop::Entries {
                 after,
@@ -599,8 +623,7 @@ impl Bookmark {
         let again = read_flag(&mut reader, "whether it is the last pass")?;
         let spent = reader.u64("the replies that brought nothing")?;
         let skipped = read_flag(&mut reader, "whether a chain was left out")?;
-        let is_unfit = read_flag(&mut reader, "whether an entry had no room")?;
-        let unfit = reader.u64("the room it needs")?;
+        let unfit = reader.u64("the bytes that had no room")?;
         let place = match reader.tag("where a walk goes on")? {
             1 => {
                 let after = read_bound(&mut reader)?;
@@ -644,7 +667,7 @@ impl Bookmark {
             again,
             spent,
             skipped,
-            unfit: is_unfit.then_some(unfit),
+            unfit,
         })
     }
 }
@@ -1055,7 +1078,7 @@ mod tests {
             again: true,
             spent: 7,
             skipped: true,
-            unfit: Some(900),
+            unfit: 900,
             ..Bookmark::at(Stop::Entries {
                 after: Some(chain),
                 walked: Some(BTreeSet::from([Part::All, Part::Mine])),

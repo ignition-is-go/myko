@@ -744,10 +744,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         subject: &Subject,
         field: &str,
     ) -> Answer<Shown> {
-        Answer {
-            value: self.read_shown(root, ty, subject, field),
-            gaps: self.gaps_in(&root, &Part::subject(ty, subject)),
-        }
+        let value = self.read_shown(root, ty, subject, field);
+        self.answer_of(&root, &Part::subject(ty, subject), value)
     }
 
     fn read_shown(&self, root: Root, ty: &TypeName, subject: &Subject, field: &str) -> Shown {
@@ -962,17 +960,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 (package, Readiness::of(level, said))
             })
             .collect();
-        Ok(Answer {
-            value,
-            gaps: self.holder_gaps(root),
-        })
+        Ok(self.of_holders(root, value))
     }
 
-    /// What this node lacks to know every holder of `root`.
-    fn holder_gaps(&self, root: &Root) -> Vec<Gap> {
-        let mut gaps = self.gaps_in(root, &Part::All);
-        gaps.extend(self.engine.unlisted(root).into_iter().map(Gap::Unjudged));
-        gaps
+    /// `value`, with what this node lacks to know every holder of `root`.
+    fn of_holders<T>(&self, root: &Root, value: T) -> Answer<T> {
+        let mut answer = self.answer_of(root, &Part::All, value);
+        let unlisted = self.engine.unlisted(root).into_iter().map(Gap::Unjudged);
+        answer.gaps.extend(unlisted);
+        answer
     }
 
     /// Every node that may hold something of `root` now: the owner's, each
@@ -1019,10 +1015,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 *heard = (*heard).max(Some(time));
             }
         }
-        Ok(Answer {
-            value,
-            gaps: self.holder_gaps(root),
-        })
+        Ok(self.of_holders(root, value))
     }
 
     /// Writes every value of `package` under `root` as `to` has it. Nobody
@@ -1353,7 +1346,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let header = unverified.header();
         let known = match header.opening() {
             Some(opening) => Some(opening),
-            None => self.engine.opening(&header.chain()),
+            None => self.opening_of(&header.chain()),
         };
         let Some(opening) = known else {
             return Ok(Some(Verdict::Refused(Refusal::UnknownChain(

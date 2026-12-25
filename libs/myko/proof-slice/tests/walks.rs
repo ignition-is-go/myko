@@ -2071,7 +2071,8 @@ fn a_source_that_hands_on_strangers_without_end_is_left() -> Outcome {
         };
         node.take_reply(&mut walk, &reply.encode())?;
     }
-    assert_eq!(walk.end(), Some(End::Fault(Fault::NothingBelieved)));
+    // An honest source can hold as many. So this is the room of the asker.
+    assert!(matches!(walk.end(), Some(End::RoomTooSmall { .. })));
     assert!(asks < 10, "{asks} replies were taken");
     Ok(())
 }
@@ -2713,7 +2714,12 @@ fn a_header_is_not_placed_by_the_word_of_a_source_that_is_not_believed() -> Outc
             node.take_reply(&mut walk, &answer)?;
         }
         assert!(said > 0);
-        assert_eq!(walk.end() == Some(End::Full), is_full, "{:?}", walk.end());
+        assert_eq!(
+            matches!(walk.end(), Some(End::RoomTooSmall { .. })),
+            is_full,
+            "{:?}",
+            walk.end()
+        );
     }
     assert_eq!(noted(&w)?, 0);
     assert_eq!(gaps(&w, asker, &part)?, before);

@@ -38,14 +38,15 @@ use std::{
 
 use myko_entry::{
     Bookmark, ChainHead, ChainId, Change, Content, EntityRef, EntryId, Extent, Malformed, Part,
-    PublicKey, Root, Scope, Sequence, Signer, Spots, Statement, Subject, TypeName, decode_labels,
+    PublicKey, Root, RuleSet, Scope, Sequence, Signer, Spots, Statement, Subject, TypeName,
+    decode_labels,
 };
 use myko_journal::{Journal, JournalError, Note, NoteEdit};
 
 use self::facts::Labels;
 use super::Node;
 use crate::{
-    standing::{Body, Kept},
+    standing::{Body, Kept, engine::Right},
     verdict::{Awaiting, Verdict},
 };
 
@@ -61,8 +62,12 @@ pub enum Gap {
     /// The first entry of the chain that is held as a header alone and may
     /// be of the part.
     Withheld { chain: ChainId, number: Sequence },
-    /// A receipt names an entry that this node does not hold.
+    /// A receipt names an entry that this node does not hold. Or this node
+    /// left it out while its signer had no right to write, and has one now.
     Behind(ChainHead),
+    /// A receipt says that its signer knew this removal, and this node does
+    /// not hold it.
+    Removal(EntryId),
     /// An entry that waits for another one, or for a build that reads it.
     Unjudged(EntryId),
     /// This was in the start of the part at some time, and not all of its
@@ -77,6 +82,10 @@ pub struct Answer<T> {
     pub value: T,
     /// Empty when the answer is complete.
     pub gaps: Vec<Gap>,
+    /// The chains of which something was left out, since their signers have no
+    /// right to write there. Nothing of them can change the answer, so they
+    /// are no gap.
+    pub left_out: Vec<ChainId>,
 }
 
 impl<T> Answer<T> {
@@ -95,17 +104,24 @@ pub struct Taken {
     pub verdict: Verdict,
 }
 
-/// What a source that is not believed yet may cost the node that asks it.
+/// What a walk may cost the node that asks.
+///
+/// Every reply costs one of [`Limits::idle`]. One that leaves this node with
+/// something new, or with one of its own questions behind it, gives that back.
+/// Of what is new, only [`Limits::unproved`] bytes may be of signers with no
+/// right to write. So a walk takes no more replies than `idle` and what the
+/// node gained by it, whatever the source sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// How many replies of a walk may bring nothing that this node believes.
-    /// An entry that it believes gives one back.
+    /// How many replies of a walk may bring nothing. One that brings an entry
+    /// of a signer with the right to write there makes up for one of them.
     pub idle: u64,
-    /// The bytes of entries that this node keeps of one source and does not
-    /// believe: those of a signer that nothing names, those that are refused
-    /// or held, and those that wait. Another walk from the same source has
-    /// what the last one left of it, and what is believed by then takes none.
-    /// What a source says of headers takes as much again while a walk is open.
+    /// The bytes that this node keeps of one source of entries that change
+    /// nothing it shows or serves: those of a signer without the right to
+    /// write, those that are refused, and those that nothing leads up to.
+    /// Another walk from the same source has what the last one left of it, and
+    /// what turned out to have the right takes none. What a source says of
+    /// headers takes as much again while a walk is open.
     pub unproved: usize,
 }
 
@@ -121,8 +137,8 @@ impl Default for Limits {
 /// What a source did that no node does which answers as it should.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
-    /// It used up the replies that may bring nothing this node believes, as
-    /// [`Limits::idle`] has it.
+    /// It used up the replies that may bring nothing, as [`Limits::idle`] has
+    /// it, and there was room for all that it gave.
     NothingBelieved,
     /// It answered with something that is no answer to what it was asked.
     NoAnswer,
@@ -143,11 +159,15 @@ pub enum End {
     /// was told to copy nothing more of the root. No fault of the source
     /// shows. A later walk begins again.
     BrokenOff,
-    /// The source gave more that this node does not believe than
-    /// [`Limits::unproved`] has room for, and the walk went on without it. No
-    /// fault of the source shows. It may be that another one gives what the
-    /// entries rest on, or that the room is too small.
-    Full,
+    /// What the source gave did not fit in [`Limits::unproved`], and the walk
+    /// went on without it. No fault of the source shows. It may be that
+    /// another one gives what the entries rest on.
+    RoomTooSmall {
+        /// The bytes of [`Limits::unproved`] that would have held all that
+        /// the source gave. It gives no more of a chain after the first entry
+        /// that does not fit, so a longer chain can need more the next time.
+        needs: usize,
+    },
     /// The source does not answer as a node does. Another one is worth
     /// asking.
     Fault(Fault),
@@ -160,10 +180,27 @@ enum Pass {
     First,
     /// It began where another one was cut. A pass over all of it follows.
     Rest,
-    /// All of it, once more. It is the last one.
+    /// All of it, once more.
     Again,
     /// The same, begun by an earlier walk that was cut in it.
     Resumed,
+    /// All of it for the last time, since something came to have its place
+    /// during the pass before.
+    Last,
+}
+
+/// What a walk came to. Every count only grows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tally {
+    /// The entries that this node holds now and did not, or only as a header,
+    /// and that took none of the room for the rest.
+    gained: u64,
+    /// The others it came to hold, and the chains it noted as left out.
+    kept: u64,
+    /// The questions of this node's own that are behind it: its chains, and in
+    /// a stage of a pass each header that it holds or receipt that names more.
+    /// It asks each once in a pass, and looks back in a chain twice.
+    passed: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -201,8 +238,8 @@ pub struct Walk {
     /// Whether the asker did not take what the source gave of a chain, and
     /// went on with the next one.
     skipped: bool,
-    /// The bytes of the least entry that there was no room for.
-    unfit: Option<usize>,
+    /// The bytes that there was no room for in this pass.
+    unfit: usize,
     /// How many of the queue the next ask names at the most, by what the last
     /// reply got through.
     pace: Option<usize>,
@@ -226,6 +263,8 @@ pub struct Walk {
     walked: Option<BTreeSet<Part>>,
     /// The replies so far that brought nothing.
     spent: u64,
+    /// What the replies so far came to.
+    tally: Tally,
     /// The bytes that this node still keeps of the source without believing
     /// them.
     room: usize,
@@ -233,13 +272,14 @@ pub struct Walk {
     /// the one before them or of room. It has to give them again before the
     /// walk is through.
     owed: Owed,
-    /// Whether the room was counted anew for the current reply.
-    recounted: bool,
     /// The bytes that are left for what the source says of headers, and for
     /// what it still owes.
     says: usize,
     /// What is left to ask about.
     queue: VecDeque<Item>,
+    /// What was in the queue since this stage began, so that nothing is asked
+    /// about twice.
+    queued: Spots,
     asked: Vec<Item>,
     /// What a source that is not believed said of headers. It serves to ask
     /// for them and explains nothing.
@@ -308,6 +348,15 @@ impl Walk {
 /// The entries kept of one source without believing them, and their bytes.
 type Charges = BTreeMap<EntryId, usize>;
 
+/// What this node knows of a chain that it keeps nothing of, since its signer
+/// has no right to write there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LeftOut {
+    key: PublicKey,
+    /// The furthest entry of it that a source gave.
+    head: ChainHead,
+}
+
 type Places = BTreeSet<(ChainId, Sequence, EntryId)>;
 
 #[derive(Debug, Default)]
@@ -324,6 +373,9 @@ pub(super) struct Walks {
     bookmarks: BTreeMap<Root, BTreeMap<PublicKey, Bookmark>>,
     /// What each source gave that was not believed when it came.
     charged: BTreeMap<Root, BTreeMap<PublicKey, Charges>>,
+    /// The chains that this node keeps nothing more of. There are no more of
+    /// them than keys that something names under the root.
+    left_out: BTreeMap<Root, BTreeMap<ChainId, LeftOut>>,
     /// The entries held whole, by each part they are of.
     index: BTreeMap<(Root, Part), Places>,
     /// The chains with an entry held whole that is no change.
@@ -405,6 +457,7 @@ const EXTENT: u8 = b'e';
 const LABELS: u8 = b'l';
 const BOOKMARK: u8 = b'b';
 const CHARGED: u8 = b'c';
+const LEFT_OUT: u8 = b'o';
 
 const fn keep(name: Vec<u8>, value: Vec<u8>) -> NoteEdit {
     NoteEdit::Keep(Note { name, value })
@@ -462,6 +515,12 @@ fn read_note(walks: &mut Walks, key: &[u8], value: &[u8]) -> Result<(), Malforme
                     usize::try_from(u64::from_be_bytes(bytes)).unwrap_or(usize::MAX),
                 );
         }
+        LEFT_OUT => {
+            let chain = std::str::from_utf8(part).map_err(|_| Malformed::NotUtf8("a chain"))?;
+            let chain = ChainId::parse(chain)?;
+            let left = LeftOut::decode(chain, value).ok_or_else(unknown)?;
+            walks.left_out.entry(root).or_default().insert(chain, left);
+        }
         LABELS => {
             let labels = walks.labels.entry(root).or_default();
             labels.notes.insert(key.to_vec());
@@ -470,6 +529,27 @@ fn read_note(walks: &mut Walks, key: &[u8], value: &[u8]) -> Result<(), Malforme
         _ => return Err(unknown()),
     }
     Ok(())
+}
+
+impl LeftOut {
+    fn encode(&self) -> Vec<u8> {
+        let Self { key, head } = self;
+        format!("{key} {} {}", head.number.get(), head.entry).into_bytes()
+    }
+
+    /// Reads what [`LeftOut::encode`] wrote.
+    fn decode(chain: ChainId, bytes: &[u8]) -> Option<Self> {
+        let mut words = std::str::from_utf8(bytes).ok()?.split(' ');
+        let left = Self {
+            key: PublicKey::parse(words.next()?).ok()?,
+            head: ChainHead {
+                chain,
+                number: Sequence::new(words.next()?.parse().ok()?)?,
+                entry: EntryId::parse(words.next()?).ok()?,
+            },
+        };
+        words.next().is_none().then_some(left)
+    }
 }
 
 impl Walks {
@@ -612,24 +692,93 @@ impl<J: Journal, S: Signer> Node<J, S> {
         merged(self.engine.chains_after(root, after), past(given, after))
     }
 
-    fn gap_set(&self, root: &Root, part: &Part) -> BTreeSet<Gap> {
+    /// Whether nothing that `kept` says can change what this node shows,
+    /// since its signer has no right to write there.
+    ///
+    /// Of a signer that nothing names it is said only of what the owner's
+    /// nodes did not give. They answer for the rest, and this node may not be
+    /// shown what names it.
+    fn says_nothing(&self, kept: &Kept) -> bool {
+        match self.engine.right(kept) {
+            Right::Yes => false,
+            Right::No => true,
+            Right::Open => {
+                self.engine.is_under(&kept.root, &kept.chain)
+                    || self.is_charged(&kept.root, &kept.id)
+            }
+        }
+    }
+
+    /// Whether a source that is not believed gave `id`, and nothing spoke for
+    /// it since.
+    fn is_charged(&self, root: &Root, id: &EntryId) -> bool {
+        let mut by = self.walks.charged.get(root).into_iter().flatten();
+        by.any(|(_, charges)| charges.contains_key(id))
+    }
+
+    /// Whether the signer of a chain that was left out still has no right to
+    /// write there.
+    fn is_left_out(&self, root: &Root, left: &LeftOut) -> bool {
+        let next = Kept {
+            id: left.head.entry,
+            chain: left.head.chain,
+            number: left.head.number,
+            key: left.key,
+            root: *root,
+            rules: RuleSet::CURRENT,
+            before: None,
+            founds: None,
+            body: Body::Withheld,
+        };
+        self.engine.right(&next) == Right::No
+    }
+
+    fn left_out(&self, root: &Root) -> impl Iterator<Item = &LeftOut> {
+        let left = self.walks.left_out.get(root);
+        left.into_iter().flat_map(BTreeMap::values)
+    }
+
+    fn gap_set(&self, root: &Root, part: &Part) -> (BTreeSet<Gap>, BTreeSet<ChainId>) {
         static NONE: BTreeSet<EntityRef> = BTreeSet::new();
+        let mut left_out = BTreeSet::new();
         if self.failure.is_some() {
-            return BTreeSet::from([Gap::Stopped]);
+            return (BTreeSet::from([Gap::Stopped]), left_out);
         }
         let facts = self.facts(root, part);
         let mut gaps = BTreeSet::new();
+        for left in self.left_out(root) {
+            if self.is_left_out(root, left) {
+                left_out.insert(left.head.chain);
+            } else {
+                gaps.insert(Gap::Behind(left.head));
+            }
+        }
+        gaps.extend(
+            self.engine
+                .unheld_removals(root)
+                .into_iter()
+                .map(Gap::Removal),
+        );
         if !facts.walked {
             gaps.insert(Gap::NeverWalked);
         }
         let spots = facts.spots();
         let members = facts.entities.as_deref().unwrap_or(&NONE);
         for chain in &self.told_chains(root) {
-            if let Some((number, _)) = self.unexplained(&spots, chain).next() {
+            for (number, id) in self.unexplained(&spots, chain) {
+                if self
+                    .engine
+                    .kept(&id)
+                    .is_some_and(|kept| self.says_nothing(kept))
+                {
+                    left_out.insert(*chain);
+                    continue;
+                }
                 gaps.insert(Gap::Withheld {
                     chain: *chain,
                     number,
                 });
+                break;
             }
             // NOTE(ts): an entry held whole that is not of the part leaves no
             // gap in it. One that is not linked, or that this build does not
@@ -639,9 +788,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     .unjudged(chain)
                     .filter(|id| {
                         self.engine.kept(id).is_some_and(|kept| {
-                            !self.engine.is_linked(id)
+                            let is_gap = !self.engine.is_linked(id)
                                 || kept.is_full() && kept.is_hidden()
-                                || is_of(kept, part, members) && !self.waits_harmlessly(kept)
+                                || is_of(kept, part, members) && !self.waits_harmlessly(kept);
+                            let is_nothing = is_gap && self.says_nothing(kept);
+                            if is_nothing {
+                                left_out.insert(*chain);
+                            }
+                            is_gap && !is_nothing
                         })
                     })
                     .map(|id| Gap::Unjudged(*id)),
@@ -667,9 +821,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .map(|head| Gap::Behind(*head)),
         );
         if *part != Part::Evidence && *part != Part::All {
-            gaps.extend(self.gap_set(root, &Part::Evidence));
+            let (more, left) = self.gap_set(root, &Part::Evidence);
+            gaps.extend(more);
+            left_out.extend(left);
         }
-        gaps
+        (gaps, left_out)
     }
 
     /// What this node knows it lacks to know all of `part` of `root`.
@@ -689,7 +845,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// As [`Node::gaps`]. Of a stopped node it says that it is stopped.
     pub(super) fn gaps_in(&self, root: &Root, part: &Part) -> Vec<Gap> {
-        self.gap_set(root, &part.plain()).into_iter().collect()
+        self.gap_set(root, &part.plain()).0.into_iter().collect()
+    }
+
+    /// `value`, which is of `part`, with what this node lacks to be sure of it.
+    pub(super) fn answer_of<T>(&self, root: &Root, part: &Part, value: T) -> Answer<T> {
+        let (gaps, left_out) = self.gap_set(root, &part.plain());
+        Answer {
+            value,
+            gaps: gaps.into_iter().collect(),
+            left_out: left_out.into_iter().collect(),
+        }
     }
 
     /// For each part this node wants of `root`, what it lacks. Empty when it
@@ -759,10 +925,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     .then(|| (at_major(ty, at.level), subject.clone()))
             })
             .collect();
-        Ok(Answer {
-            value,
-            gaps: self.gaps_in(&root, &part),
-        })
+        Ok(self.answer_of(&root, &part, value))
     }
 
     /// Writes notes, and then lets `then` take them into memory. A node whose

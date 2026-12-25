@@ -8,8 +8,8 @@ mod writers;
 
 use myko_entry::{
     ActsBy, Ask, Bookmark, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId,
-    Keypair, ListVersion, Opens, Part, Place, Placing, Receipt, Reply, Sequence, Signer as _, Stop,
-    WallTime,
+    Keypair, Link, ListVersion, Opens, Part, Place, Placing, Receipt, Reply, Sequence, Signer as _,
+    Stop, WallTime,
 };
 use myko_journal::{Journal as _, Note};
 use myko_node::{End, Fault, Limits, Verdict};
@@ -714,5 +714,137 @@ fn counts_that_are_said_again_cost_nothing() -> Outcome {
     println!("{asks} replies took {:?}", began.elapsed());
     assert!(asks > 5);
     assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+    Ok(())
+}
+
+/// Entries that `who` signs with its own key after `last`, whatever lets it.
+fn own_changes(w: &World, who: Who, count: u32, last: Option<ChainHead>) -> Outcome<Vec<Entry>> {
+    changes_of(w, who, &w.mesh.key(who)?, count, last)
+}
+
+/// The same, signed with any key.
+fn changes_of(
+    w: &World,
+    who: Who,
+    key: &Keypair,
+    count: u32,
+    mut last: Option<ChainHead>,
+) -> Outcome<Vec<Entry>> {
+    let mut all = Vec::new();
+    for _ in 0..count {
+        let place = match last {
+            None => Place::First {
+                key: key.public(),
+                opens: Opens::Under(w.project),
+            },
+            Some(last) => Place::Next(Link::after(&last).ok_or("the chain is full")?),
+        };
+        let mut change = w
+            .mesh
+            .change(who, w.owner, relaxed("a", "title", b"mine")?)?;
+        change.by = ActsBy::Statement(EntryId::LEAST);
+        let entry = w
+            .mesh
+            .forge_with_key(key, who, place, &Content::Change(Box::new(change)))?;
+        last = Some(head_of(&entry)?);
+        all.push(entry);
+    }
+    Ok(all)
+}
+
+fn header_of(entry: &Entry) -> Vec<u8> {
+    Delivery::Withheld(entry.header().clone()).encode()
+}
+
+fn stored(w: &World, who: Who) -> Outcome<usize> {
+    let journal = w.mesh.node(who)?.journal();
+    let notes = journal.notes()?;
+    let notes = notes.iter().map(|note| note.name.len() + note.value.len());
+    let entries = journal.records();
+    let entries = entries.map(|record| record.durable().stored_bytes().len());
+    Ok(notes.sum::<usize>() + entries.sum::<usize>())
+}
+
+/// A grant to read names its holder, so nothing that the holder signs is of a
+/// stranger. It may write nothing all the same, and its headers are worth
+/// nothing to the asker.
+#[test]
+fn the_headers_of_a_reader_get_a_walk_no_further() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    let before = stored(&w, b)?;
+    let source = w.mesh.node(liar)?.key();
+    let mut walk = w.mesh.node(b)?.walk_within(w.project, source, FEW)?;
+    let mut last = None;
+    let mut replies = 0_u32;
+    while w.mesh.node(b)?.ask(&mut walk, ROOM)?.is_some() {
+        replies += 1;
+        assert!(replies < 100, "the walk does not end");
+        let one = own_changes(&w, liar, 1, last)?;
+        let one = one.first().ok_or("one")?;
+        last = Some(head_of(one)?);
+        let reply = page(vec![header_of(one)], Vec::new(), true).encode();
+        w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
+    }
+    assert_eq!(walk.end(), Some(End::Fault(Fault::NothingBelieved)));
+    let more = stored(&w, b)? - before;
+    assert!(more < 2_000, "{more} bytes stored for {replies} replies");
+    Ok(())
+}
+
+/// One header of a reader says nothing of what the asker shows, so it leaves
+/// no gap. The answer names the chain that was left out.
+#[test]
+fn a_header_of_a_reader_is_no_gap() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let one = own_changes(&w, liar, 1, None)?;
+    w.mesh.walk(a, b, w.project)?;
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk_within(w.project, source, FEW)?;
+    assert!(node.ask(&mut walk, ROOM)?.is_some());
+    let reply = page(vec![header_of(&one[0])], Vec::new(), true).encode();
+    node.take_reply(&mut walk, &reply)?;
+    for _ in 0..3 {
+        w.mesh.walk(a, b, w.project)?;
+    }
+    let node = w.mesh.node(b)?;
+    assert_eq!(node.missing(&w.project)?, Vec::new());
+    let answer = node.list(w.project, &Part::All)?;
+    assert!(answer.is_complete(), "{:?}", answer.gaps);
+    Ok(())
+}
+
+/// An honest source has a chain that nothing names, and it is longer than the
+/// room there is. It did nothing wrong, and the end says what would do.
+#[test]
+fn a_room_that_is_too_small_is_no_fault_of_the_source() -> Outcome {
+    let (mut w, [a, b, honest], _) = lied_to(1)?;
+    w.mesh.node_mut(honest)?.want(w.project, [Part::All])?;
+    let all = changes_of(&w, a, &Keypair::from_seed(&[5; 32]), 1_100, None)?;
+    for entry in &all {
+        w.mesh.deliver(a, entry)?;
+    }
+    w.mesh.walk(a, honest, w.project)?;
+    let far = head_of(all.last().ok_or("a chain")?)?;
+    let (list, signer) = (ListVersion::FIRST, w.mesh.node(b)?.id());
+    let receipt = Receipt::new(w.owner, list, signer, vec![far], WallTime(1)).ok_or("one head")?;
+    let receipt = w
+        .mesh
+        .forge_content(b, w.project, &Content::Receipt(receipt))?;
+    w.mesh.deliver(b, &receipt)?;
+    let source = w.mesh.node(honest)?.key();
+    let limits = Limits {
+        idle: 10,
+        unproved: 6_000,
+    };
+    let mut walk = w.mesh.node(b)?.walk_within(w.project, source, limits)?;
+    while w.mesh.step(&mut walk, honest, b, 6_000, |_| ())?.is_some() {}
+    assert!(
+        !matches!(walk.end(), Some(End::Fault(_))),
+        "{:?}",
+        walk.end()
+    );
     Ok(())
 }

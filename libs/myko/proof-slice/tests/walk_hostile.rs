@@ -1,0 +1,889 @@
+//! Random histories of walks from a source that no list describes. It draws
+//! every field of every reply by itself, from what is valid, stale, of
+//! another root, far away or given before. It holds the keys of a node that
+//! may only read, of a writer whose grant was removed, of a node that acted
+//! for the owner and does no more, and of strangers. It signs with them
+//! whatever it likes, wherever it likes in their chains.
+//!
+//! Whatever it draws, a walk takes no more replies than its rule allows, and
+//! the disk and the memory that it leaves behind stay within what was gained
+//! and the room for the rest. An honest walk afterwards brings everything,
+//! and the asker then answers as one that never met the source. In some
+//! histories the node that may only read gets the right to write in the end.
+//!
+//! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as in
+//! the histories of standing.
+
+#![allow(clippy::panic_in_result_fn, clippy::arithmetic_side_effects)]
+
+mod writers;
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+};
+
+use myko_entry::{
+    Access, ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Grant,
+    Holder, Keypair, Link, ListVersion, NodeId, NodeKey, Opens, Part, Place, Placing, Receipt,
+    Removal, Removed, Reply, Root, Scope, Sequence, Signer as _, Statement, Subject, WallTime,
+};
+use myko_journal::Journal as _;
+use myko_node::{End, Fault, Gap, Limits, Verdict, Walk};
+use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
+use writers::{Writer, guest};
+
+const DEFAULT_HISTORIES: u64 = 400;
+/// The bytes of memory for each byte that a walk may leave on the disk.
+const MEMORY: usize = 16;
+
+struct Counting;
+
+thread_local! {
+    static HOLDS: Cell<isize> = const { Cell::new(0) };
+}
+
+fn holds(bytes: usize, is_more: bool) {
+    let bytes = isize::try_from(bytes).unwrap_or(isize::MAX);
+    HOLDS.set(HOLDS.get() + if is_more { bytes } else { -bytes });
+}
+
+// SAFETY: every call is handed to `System` unchanged. The counter is a cell of
+// the thread that needs no allocation and no destructor.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        holds(layout.size(), true);
+        // SAFETY: with the caller's layout.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        holds(layout.size(), false);
+        // SAFETY: with the caller's pointer and layout.
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+struct Dice(u64);
+
+impl Dice {
+    const fn roll(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        let bound = u64::try_from(bound).unwrap_or(u64::MAX).max(1);
+        usize::try_from(self.roll().checked_rem(bound).unwrap_or(0)).unwrap_or(0)
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> Outcome<T> {
+        Ok(from
+            .get(self.below(from.len()))
+            .ok_or("nothing to pick from")?
+            .clone())
+    }
+}
+
+/// How the walks from such sources ended.
+#[derive(Debug, Default, Clone)]
+struct Tally {
+    histories: u64,
+    replies: u64,
+    most: u64,
+    ends: BTreeMap<&'static str, u64>,
+    /// The entries of the source's own that were kept.
+    kept: u64,
+    /// The chains that were left out at the end of a history.
+    left_out: u64,
+    /// The most of the disk and of the memory that was left, in percent of
+    /// what may be.
+    disk: usize,
+    memory: usize,
+}
+
+impl Tally {
+    fn add(&mut self, other: Self) {
+        self.histories += other.histories;
+        self.replies += other.replies;
+        self.most = self.most.max(other.most);
+        self.kept += other.kept;
+        self.left_out += other.left_out;
+        self.disk = self.disk.max(other.disk);
+        self.memory = self.memory.max(other.memory);
+        for (end, count) in other.ends {
+            *self.ends.entry(end).or_default() += count;
+        }
+    }
+
+    fn end(&mut self, end: Option<End>) {
+        let name = match end {
+            None => "cut",
+            Some(End::Through) => "through",
+            Some(End::Refused) => "refused",
+            Some(End::BrokenOff) => "broken off",
+            Some(End::RoomTooSmall { .. }) => "room too small",
+            Some(End::Fault(Fault::NothingBelieved)) => "nothing believed",
+            Some(End::Fault(Fault::NoAnswer)) => "no answer",
+        };
+        *self.ends.entry(name).or_default() += 1;
+    }
+}
+
+/// A key that the source holds, and the entries that it signed with it.
+struct Signer {
+    /// `None` is a stranger.
+    who: Option<Who>,
+    /// One line from the first entry on.
+    line: Vec<Entry>,
+    /// The entries that it signed while it had the right to write.
+    before: usize,
+    /// The number of each entry that the source made with the key.
+    all: BTreeMap<EntryId, usize>,
+}
+
+struct Case {
+    w: World,
+    dice: Dice,
+    honest: Who,
+    hostile: Who,
+    reader: Who,
+    asker: Who,
+    limits: Limits,
+    /// The entries of an honest history of the root.
+    truth: Vec<Entry>,
+    known: BTreeSet<EntryId>,
+    foreign: Entry,
+    /// Whether the asker knew of both removals before it met the source.
+    has_removals: bool,
+    /// The chain of the reader, once it may write.
+    promoted: Option<ChainId>,
+    signers: Vec<Signer>,
+    /// The deliveries that it gave, to give again.
+    given: Vec<Vec<u8>>,
+    replies: Vec<Reply>,
+}
+
+fn records(w: &World, who: Who) -> Outcome<BTreeMap<EntryId, (bool, usize)>> {
+    let journal = w.mesh.node(who)?.journal();
+    Ok(journal
+        .records()
+        .map(|record| {
+            let is_whole = matches!(record.delivery(), Delivery::Full(_));
+            let size = record.durable().stored_bytes().len();
+            (record.header().id(), (is_whole, size))
+        })
+        .collect())
+}
+
+fn stored(w: &World, who: Who) -> Outcome<usize> {
+    let notes = w.mesh.node(who)?.journal().notes()?;
+    let notes = notes.iter().map(|note| note.name.len() + note.value.len());
+    let entries = records(w, who)?;
+    Ok(notes.sum::<usize>() + entries.values().map(|(_, size)| size).sum::<usize>())
+}
+
+impl Case {
+    #[allow(clippy::too_many_lines)]
+    fn new(seed: u64) -> Outcome<Self> {
+        let mut dice = Dice(seed);
+        let (mut w, [honest, spare]) = World::pair()?;
+        w.mesh.unaudited = true;
+        let root = w.project;
+        w.mesh.node_mut(spare)?.want(root, [Part::All])?;
+        let mut writer = Writer::new(&mut w, honest, 1)?;
+        let hostile = guest(&mut w, honest, "hostile")?;
+        let reader = guest(&mut w, honest, "reader")?;
+        // Two that had the right to write and lost it.
+        let (former, helper) = (w.mesh.start("former")?, w.mesh.start("helper")?);
+        w.join(former)?;
+        w.join(helper)?;
+        let grant = w.mesh.grant(honest, root, former, "a")?;
+        let acts = w
+            .mesh
+            .acts_for(honest, root, helper, WallTime(u64::MAX - 1))?;
+        let mut lines: [Vec<Entry>; 2] = [Vec::new(), Vec::new()];
+        for _ in 0..dice.below(14) {
+            let id = dice.pick(&["a", "b", "c"])?;
+            match dice.below(4) {
+                0 => writer.write(&mut w, &[honest], id)?,
+                1 => drop(w.mesh.write(honest, root, id, "title", b"one")?),
+                which => {
+                    let [ours, theirs] = &mut lines;
+                    let (who, statement, line) = if which == 2 {
+                        (former, &grant, ours)
+                    } else {
+                        (helper, &acts, theirs)
+                    };
+                    let draft = relaxed("a", "title", b"two")?;
+                    let entry = w.mesh.write_under(who, statement, root, &draft)?;
+                    w.mesh.deliver(honest, &entry)?;
+                    line.push(entry);
+                }
+            }
+            if dice.chance(20) {
+                w.mesh.receipt(honest, root)?;
+            }
+        }
+        let asker = if dice.chance(40) {
+            spare
+        } else {
+            let asker = guest(&mut w, honest, "asker")?;
+            let part = Part::subject(&note(), &Subject::Entity("a".into()));
+            let one = EntityRef {
+                ty: note().plain(),
+                id: "a".into(),
+            };
+            let part = dice.pick(&[part, Part::Under(one), Part::Of(Scope::Root), Part::All])?;
+            w.mesh.node_mut(asker)?.want(root, [part])?;
+            asker
+        };
+        let walk_some = |w: &mut World, dice: &mut Dice| -> Outcome {
+            let source = w.mesh.node(honest)?.key();
+            let mut walk = w.mesh.node(asker)?.walk(root, source)?;
+            for _ in 0..dice.pick(&[0, 1, 2, 5, 200])? {
+                if w.mesh
+                    .step(&mut walk, honest, asker, 600, |_| ())?
+                    .is_none()
+                {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        if dice.chance(50) {
+            walk_some(&mut w, &mut dice)?;
+        }
+        let mut removals = Vec::new();
+        for (line, statement) in lines.iter().zip([&grant, &acts]) {
+            // Some removals name the last entry that they leave.
+            let last = if line.is_empty() || dice.chance(40) {
+                Vec::new()
+            } else {
+                vec![head_of(&dice.pick(line)?)?]
+            };
+            let removal = Removal::new(Removed::Statement(statement.header().id()), last)
+                .ok_or("one head")?;
+            let node = w.mesh.node_mut(honest)?;
+            let removal = node.state(root, Statement::Removal(removal))?;
+            removals.push(removal.header().id());
+        }
+        if dice.chance(60) {
+            walk_some(&mut w, &mut dice)?;
+        }
+        if dice.chance(40) {
+            let far = ChainHead {
+                chain: ChainId::of(&Keypair::from_seed(&[5; 32]).public(), &root),
+                number: Sequence::new(1 << 60).ok_or("a number")?,
+                entry: EntryId::LEAST,
+            };
+            let signer = w.mesh.node(honest)?.id();
+            let receipt = Receipt::new(w.owner, ListVersion::FIRST, signer, vec![far], WallTime(1))
+                .ok_or("one head")?;
+            let receipt = w
+                .mesh
+                .forge_content(honest, root, &Content::Receipt(receipt))?;
+            w.mesh.deliver(honest, &receipt)?;
+            let chain = receipt.header().chain();
+            w.mesh.relay(honest, asker, &chain, None)?;
+        }
+        let owner = w.owner;
+        let (other, _) = w.mesh.node_mut(spare)?.found_thing(owner, note())?;
+        let foreign = w
+            .mesh
+            .write(spare, Root::Thing(other), "a", "title", b"one")?;
+        let before = records(&w, asker)?;
+        let has_removals = removals.iter().all(|id| before.contains_key(id));
+        let truth: Vec<Entry> = w
+            .mesh
+            .node(honest)?
+            .journal()
+            .records()
+            .filter_map(|record| match record.delivery() {
+                Delivery::Full(entry) => Some(entry.clone()),
+                Delivery::Withheld(_) => None,
+            })
+            .collect();
+        let [former_line, helper_line] = lines;
+        let signers = [
+            (hostile, Vec::new()),
+            (reader, Vec::new()),
+            (former, former_line),
+            (helper, helper_line),
+        ];
+        let signers = signers.map(|(who, line)| Signer {
+            who: Some(who),
+            before: line.len(),
+            line,
+            all: BTreeMap::new(),
+        });
+        let limits = Limits {
+            idle: dice.pick(&[0, 3, 20, 60])?,
+            unproved: dice.pick(&[0, 900, 3_000, 12_000])?,
+        };
+        Ok(Self {
+            known: truth
+                .iter()
+                .map(|entry| entry.header().id())
+                .chain(before.into_keys())
+                .collect(),
+            w,
+            dice,
+            honest,
+            hostile,
+            reader,
+            asker,
+            limits,
+            truth,
+            foreign,
+            has_removals,
+            promoted: None,
+            signers: signers.into(),
+            given: Vec::new(),
+            replies: Vec::new(),
+        })
+    }
+
+    /// Any content, for the entry of a signer that may say none of it.
+    fn content(&mut self, key: &Keypair) -> Outcome<Content> {
+        let some = self.dice.pick(&self.truth)?.header().id();
+        let node = NodeId::of_first_key(&key.public());
+        Ok(match self.dice.below(6) {
+            0 => {
+                let endpoint = Some(format!("{}", self.dice.below(9)).into());
+                Content::Statement(Box::new(Statement::NodeKey(NodeKey {
+                    node,
+                    key: key.public(),
+                    endpoint,
+                })))
+            }
+            1 => Content::Statement(Box::new(Statement::Grant(Grant {
+                holder: Holder::Node(node),
+                access: Access::Write,
+                scope: Scope::Root,
+                not_before: None,
+                not_after: None,
+            }))),
+            2 => {
+                let removal = Removal::new(Removed::Statement(some), Vec::new());
+                let removal = removal.ok_or("a removal")?;
+                Content::Statement(Box::new(Statement::Removal(removal)))
+            }
+            3 => {
+                let head = self.head()?;
+                let list = ListVersion::FIRST;
+                let receipt = Receipt::new(self.w.owner, list, node, vec![head], WallTime(1));
+                Content::Receipt(receipt.ok_or("one head")?)
+            }
+            _ => {
+                let id = self.dice.pick(&["a", "b", "d"])?;
+                let draft = relaxed(id, "title", b"mine")?;
+                let mut change = self.w.mesh.change(self.hostile, self.w.owner, draft)?;
+                change.writer = node;
+                change.by = ActsBy::Statement(some);
+                Content::Change(Box::new(change))
+            }
+        })
+    }
+
+    /// One more entry, signed with a key that the source holds.
+    fn sign(&mut self) -> Outcome<Entry> {
+        if self.signers.len() < 5 || self.dice.chance(20) {
+            self.signers.push(Signer {
+                who: None,
+                before: 0,
+                line: Vec::new(),
+                all: BTreeMap::new(),
+            });
+        }
+        let which = self.dice.below(self.signers.len());
+        let signer = self.signers.get(which).ok_or("a signer")?;
+        let key = if let Some(who) = signer.who {
+            self.w.mesh.key(who)?
+        } else {
+            let mut seed = [9; 32];
+            for (to, from) in seed.iter_mut().zip(which.to_be_bytes()) {
+                *to = from;
+            }
+            Keypair::from_seed(&seed)
+        };
+        let first = Place::First {
+            key: key.public(),
+            opens: Opens::Under(self.w.project),
+        };
+        let line: Vec<ChainHead> = signer.line.iter().map(head_of).collect::<Outcome<_>>()?;
+        let content = self.content(&key)?;
+        let mut is_line = false;
+        let place = match self.dice.below(10) {
+            // After any entry, so mostly beside another one.
+            0 | 1 if !line.is_empty() => {
+                let before = self.dice.pick(&line)?;
+                Place::Next(Link::after(&before).ok_or("the chain is full")?)
+            }
+            // Far from all there is.
+            2 => {
+                let number = Sequence::new(self.dice.roll() >> self.dice.below(62));
+                let before = ChainHead {
+                    chain: ChainId::of(&key.public(), &self.w.project),
+                    number: number.unwrap_or(Sequence::FIRST),
+                    entry: EntryId::LEAST,
+                };
+                Link::after(&before).map_or(first, Place::Next)
+            }
+            3 if !line.is_empty() => first,
+            _ => {
+                is_line = true;
+                match line.last() {
+                    None => first,
+                    Some(last) => Place::Next(Link::after(last).ok_or("the chain is full")?),
+                }
+            }
+        };
+        let entry = self
+            .w
+            .mesh
+            .forge_with_key(&key, self.hostile, place, &content)?;
+        let signer = self.signers.get_mut(which).ok_or("a signer")?;
+        let number = head_of(&entry)?.number.get();
+        let number = usize::try_from(number).unwrap_or(usize::MAX);
+        signer.all.insert(entry.header().id(), number);
+        if is_line {
+            signer.line.push(entry.clone());
+        }
+        Ok(entry)
+    }
+
+    fn delivery(&mut self) -> Outcome<Vec<u8>> {
+        let entry = match self.dice.below(20) {
+            0 => return Ok(vec![1, 2, 3]),
+            1 => self.foreign.clone(),
+            2..=5 if !self.given.is_empty() => return self.dice.pick(&self.given),
+            6..=11 => self.dice.pick(&self.truth)?,
+            _ => self.sign()?,
+        };
+        let mut bytes = if self.dice.chance(50) {
+            Delivery::Full(entry).encode()
+        } else {
+            Delivery::Withheld(entry.header().clone()).encode()
+        };
+        if self.dice.chance(3) {
+            let at = self.dice.below(bytes.len());
+            if let Some(byte) = bytes.get_mut(at) {
+                *byte ^= 1;
+            }
+        }
+        self.given.push(bytes.clone());
+        Ok(bytes)
+    }
+
+    fn head(&mut self) -> Outcome<ChainHead> {
+        let entry = if self.dice.chance(70) {
+            self.dice.pick(&self.truth)?
+        } else {
+            self.sign()?
+        };
+        let head = head_of(&entry)?;
+        Ok(match self.dice.below(4) {
+            0 => ChainHead {
+                entry: EntryId::LEAST,
+                ..head
+            },
+            1 => ChainHead {
+                number: Sequence::new(self.dice.roll()).unwrap_or(Sequence::LAST),
+                entry: EntryId::LEAST,
+                ..head
+            },
+            _ => head,
+        })
+    }
+
+    fn many<T>(&mut self, most: usize, one: impl Fn(&mut Self) -> Outcome<T>) -> Outcome<Vec<T>> {
+        (0..self.dice.below(most)).map(|_| one(self)).collect()
+    }
+
+    fn counts(&mut self) -> Vec<(u64, u64)> {
+        (0..self.dice.below(4))
+            .map(|_| {
+                let from = u64::try_from(self.dice.below(12)).unwrap_or(0);
+                let to = match self.dice.below(3) {
+                    0 => u64::MAX,
+                    1 => self.dice.roll(),
+                    _ => from,
+                };
+                (from, to)
+            })
+            .collect()
+    }
+
+    fn placing(&mut self) -> Outcome<Option<Placing>> {
+        let place = |dice: &mut Dice| -> Outcome<EntityRef> {
+            let any = format!("place {}", dice.below(1_000));
+            Ok(EntityRef {
+                ty: note().plain(),
+                id: dice.pick(&["a", "b", "c", &any])?.into(),
+            })
+        };
+        if self.dice.chance(20) {
+            return Ok(None);
+        }
+        Ok(Some(Placing {
+            entity: place(&mut self.dice)?,
+            into: if self.dice.chance(50) {
+                Some(place(&mut self.dice)?)
+            } else {
+                None
+            },
+            is_known: self.dice.chance(80),
+        }))
+    }
+
+    /// A reply with every field drawn by itself. Most fit the ask in kind,
+    /// since the others end the walk at once.
+    fn reply(&mut self, ask: &Ask) -> Outcome<Vec<u8>> {
+        if self.dice.below(400) == 0 {
+            return Ok(vec![0; self.dice.below(40)]);
+        }
+        if self.dice.chance(10)
+            && let Some(before) = self.replies.last()
+        {
+            return Ok(before.encode());
+        }
+        let is_page = matches!(ask, Ask::Entries { .. }) != (self.dice.below(400) == 0);
+        let entries = self.many(5, Self::delivery)?;
+        let reply = if self.dice.below(400) == 0 {
+            Reply::Nothing
+        } else if is_page {
+            Reply::Entries {
+                entries,
+                walked: (0..4).filter(|_| self.dice.chance(50)).collect(),
+                heads: self.many(4, Self::head)?,
+                more: self.dice.chance(85),
+            }
+        } else {
+            let done = match self.dice.below(10) {
+                0 => u64::MAX,
+                1 => self.dice.roll() >> self.dice.below(62),
+                more => u64::try_from(more)?,
+            };
+            Reply::Named {
+                entries,
+                by: self.many(4, Self::head)?,
+                outside: self.many(4, |case| {
+                    Ok((u64::try_from(case.dice.below(5))?, case.counts()))
+                })?,
+                labels: self.many(4, |case| Ok((case.placing()?, case.counts())))?,
+                done: done.max(1),
+            }
+        };
+        self.replies.push(reply.clone());
+        Ok(reply.encode())
+    }
+
+    /// The most replies that a walk may take which began with `was` and came
+    /// to `now`.
+    fn most(
+        &self,
+        was: &BTreeMap<EntryId, (bool, usize)>,
+        now: &BTreeMap<EntryId, (bool, usize)>,
+    ) -> Outcome<u64> {
+        let gained = now
+            .iter()
+            .filter(|(id, (is_whole, _))| was.get(*id).map(|(whole, _)| whole) != Some(is_whole))
+            .count();
+        // In a pass it goes past each of its chains, looks back in each twice,
+        // and asks about each entry in at most two stages. A held entry that
+        // the source is found to have too is listed once.
+        let chains = self.signers.len() + 8;
+        let own = 3 * (3 * chains + 3 * now.len() + 4);
+        Ok(self.limits.idle + u64::try_from(2 * gained + own)?)
+    }
+
+    /// One walk from the source, cut after `cut` replies.
+    fn walk(&mut self, cut: u64, tally: &mut Tally) -> Outcome<Walk> {
+        let (root, asker) = (self.w.project, self.asker);
+        let source = self.w.mesh.node(self.hostile)?.key();
+        let was = records(&self.w, asker)?;
+        let room = self.dice.pick(&[1, 300, 3_000, 100_000])?;
+        let before = HOLDS.get();
+        let mut walk = self
+            .w
+            .mesh
+            .node(asker)?
+            .walk_within(root, source, self.limits)?;
+        let mut left = HOLDS.get() - before;
+        let mut replies = 0_u64;
+        loop {
+            let before = HOLDS.get();
+            let ask = self.w.mesh.node(asker)?.ask(&mut walk, room)?;
+            let Some(ask) = ask.filter(|_| replies < cut) else {
+                break;
+            };
+            left += HOLDS.get() - before;
+            replies += 1;
+            if replies.is_multiple_of(64) || replies < 4 {
+                let most = self.most(&was, &records(&self.w, asker)?)?;
+                if replies > most {
+                    return Err(format!("no end after {most} replies").into());
+                }
+            }
+            let reply = self.reply(&Ask::decode(&ask)?)?;
+            let before = HOLDS.get();
+            drop(self.w.mesh.node_mut(asker)?.take_reply(&mut walk, &reply)?);
+            left += HOLDS.get() - before;
+        }
+        let now = records(&self.w, asker)?;
+        let most = self.most(&was, &now)?;
+        if replies > most {
+            return Err(format!("{replies} replies of {most}").into());
+        }
+        let left = usize::try_from(left).unwrap_or(0);
+        let more: usize = now
+            .iter()
+            .filter(|(id, _)| self.known.contains(*id))
+            .map(|(_, (_, size))| size)
+            .sum();
+        let most = MEMORY * (more + 2 * self.limits.unproved) + 64 * 1024;
+        if left > most {
+            return Err(format!("{left} bytes of memory of {most}").into());
+        }
+        tally.memory = tally.memory.max(100 * left / most);
+        tally.replies += replies;
+        tally.most = tally.most.max(replies);
+        tally.end(walk.end());
+        Ok(walk)
+    }
+
+    /// Whether an entry is by a signer that lost its right, and the asker did
+    /// not know that yet. It may not know where the right ended either.
+    fn is_let(&self, id: &EntryId) -> bool {
+        let mut former = self.signers.iter().skip(2).take(2);
+        former.any(|signer| {
+            let number = signer.all.get(id);
+            number.is_some_and(|number| !self.has_removals || *number <= signer.before)
+        })
+    }
+
+    fn check_disk(&self, before: usize, tally: &mut Tally) -> Outcome {
+        let held = records(&self.w, self.asker)?;
+        let own = |id: &EntryId| !self.known.contains(id);
+        let unproved: usize = held
+            .iter()
+            .filter(|(id, _)| own(id) && !self.is_let(id))
+            .map(|(_, (_, size))| size)
+            .sum();
+        if unproved > self.limits.unproved {
+            let most = self.limits.unproved;
+            return Err(format!("{unproved} bytes are kept of the source, of {most}").into());
+        }
+        let foreign = self.foreign.header().id();
+        if held.contains_key(&foreign) && !self.known.contains(&foreign) {
+            return Err("an entry of another root is kept".into());
+        }
+        // What is true, the room for the rest with a note for each entry, one
+        // note for each key that something names, and one place.
+        let truth: usize = self
+            .truth
+            .iter()
+            .map(|entry| Delivery::Full(entry.clone()).encode().len() + 300)
+            .sum();
+        let most = before + truth + 2 * self.limits.unproved + 4 * 400 + 4_000;
+        let now = stored(&self.w, self.asker)?;
+        if now > most {
+            return Err(format!("{now} bytes on the disk, of {most}").into());
+        }
+        tally.disk = tally.disk.max(100 * now / most);
+        tally.kept += u64::try_from(held.keys().filter(|id| own(id)).count())?;
+        Ok(())
+    }
+
+    fn run(&mut self, tally: &mut Tally) -> Outcome {
+        tally.histories += 1;
+        let before = stored(&self.w, self.asker)?;
+        for _ in 0..=self.dice.below(3) {
+            let cut = if self.dice.chance(30) {
+                u64::try_from(self.dice.below(6))?
+            } else {
+                u64::MAX
+            };
+            self.walk(cut, tally)?;
+            self.check_disk(before, tally)?;
+            if self.dice.chance(30) {
+                self.w.mesh.restart(self.asker)?;
+            }
+        }
+        if self.dice.chance(30) {
+            self.promote()?;
+        }
+        self.recover(tally)
+    }
+
+    /// The node that may only read gets the right to write, and what it signed
+    /// comes to the honest source.
+    fn promote(&mut self) -> Outcome {
+        let root = self.w.project;
+        let grant = Statement::Grant(Grant {
+            holder: Holder::Node(self.w.mesh.node(self.reader)?.id()),
+            access: Access::Write,
+            scope: Scope::Root,
+            not_before: None,
+            not_after: None,
+        });
+        let grant = self.w.mesh.node_mut(self.honest)?.state(root, grant)?;
+        self.known.insert(grant.header().id());
+        let reader = self.signers.get(1).ok_or("the reader")?;
+        for entry in &reader.line {
+            self.w.mesh.deliver(self.honest, entry)?;
+        }
+        // From now on each of its entries may hide something.
+        self.known.extend(reader.all.keys());
+        self.promoted = Some(ChainId::of(&self.w.mesh.key(self.reader)?.public(), &root));
+        Ok(())
+    }
+
+    /// An honest walk after all of that brings everything, and the asker
+    /// answers as one that never met the source.
+    fn recover(&mut self, tally: &mut Tally) -> Outcome {
+        let root = self.w.project;
+        let found = self.w.mesh.audit(self.asker)?;
+        if !found.is_empty() {
+            return Err(format!("it disagrees with the standing function: {found:?}").into());
+        }
+        let wants: Vec<_> = self
+            .w
+            .mesh
+            .node(self.asker)?
+            .wants(&root)?
+            .cloned()
+            .collect();
+        let clean = self.w.mesh.blank_twin(self.asker)?;
+        self.w.mesh.node_mut(clean)?.want(root, wants.clone())?;
+        let source = self.w.mesh.node(self.honest)?.key();
+        for who in [self.asker, clean] {
+            loop {
+                let mut walk = self.w.mesh.node(who)?.walk(root, source)?;
+                let mut step = || {
+                    let mesh = &mut self.w.mesh;
+                    mesh.step(&mut walk, self.honest, who, 20_000, |_| ())
+                };
+                while step()?.is_some() {}
+                if walk.end() != Some(End::Through) {
+                    return Err(format!("the honest walk ended with {:?}", walk.end()).into());
+                }
+                if !walk.is_resumed() {
+                    break;
+                }
+            }
+        }
+        let (one, other) = (self.w.mesh.node(self.asker)?, self.w.mesh.node(clean)?);
+        let mut has_forks = false;
+        for id in records(&self.w, clean)?.keys() {
+            let (here, there) = (one.verdict_of(id)?, other.verdict_of(id)?);
+            // Who holds the key of a chain can fork it, also below its removal.
+            let is_forked = matches!(here, Some(Verdict::Forked(_) | Verdict::Held));
+            has_forks |= is_forked;
+            if here != there && there == Some(Verdict::Accepted) && !is_forked {
+                return Err(format!("{id} is {here:?} and not {there:?}").into());
+            }
+        }
+        // NOTE(ts): it can hold a header or an entry of the honest history that
+        // an honest source would not have told it of. That is a gap, since it
+        // may hide something. Nothing that the source made is one.
+        let there: BTreeSet<Gap> = other
+            .missing(&root)?
+            .into_iter()
+            .flat_map(|(_, gaps)| gaps)
+            .collect();
+        for (part, gaps) in one.missing(&root)? {
+            for gap in gaps {
+                let ids = match &gap {
+                    Gap::Withheld { chain, number } => one
+                        .journal()
+                        .at(chain, *number)?
+                        .iter()
+                        .map(|record| record.header().id())
+                        .collect(),
+                    Gap::Unjudged(id) => vec![*id],
+                    Gap::Behind(head) if Some(head.chain) == self.promoted => continue,
+                    _ => Vec::new(),
+                };
+                // A header below the last entry that a removal leaves may be of
+                // the work that was finished, as long as that one is not here.
+                let may_hide = |id: &EntryId| self.known.contains(id) || self.is_let(id);
+                if !there.contains(&gap) && !ids.iter().any(may_hide) {
+                    let whose = self
+                        .signers
+                        .iter()
+                        .position(|signer| ids.iter().any(|id| signer.all.contains_key(id)));
+                    let what = format!("{gap:?} {ids:?} of {part:?} by {whose:?}");
+                    return Err(format!("it lacks {what}, and not without the source").into());
+                }
+            }
+        }
+        for part in &wants {
+            let (here, there) = (one.list(root, part)?, other.list(root, part)?);
+            if !has_forks && here.is_complete() && there.is_complete() && here.value != there.value
+            {
+                return Err(format!("it lists {:?}, not {:?}", here.value, there.value).into());
+            }
+            tally.left_out += u64::try_from(here.left_out.len())?;
+        }
+        Ok(())
+    }
+}
+
+fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+#[test]
+fn whatever_is_drawn_a_walk_costs_what_its_rule_says() -> Outcome {
+    let histories = setting("MYKO_HISTORIES", DEFAULT_HISTORIES);
+    let threads = setting("MYKO_HISTORY_THREADS", 2).max(1);
+    let first = setting("MYKO_HISTORY_FROM", 0);
+    let mut workers = Vec::new();
+    for thread in 0..threads {
+        workers.push(std::thread::spawn(move || {
+            let mut tally = Tally::default();
+            let mut failures = Vec::new();
+            for number in (first..first + histories).filter(|number| number % threads == thread) {
+                let seed = number.wrapping_mul(6_151).wrapping_add(17);
+                let ran = Case::new(seed).and_then(|mut case| case.run(&mut tally));
+                if let Err(failure) = ran {
+                    failures.push(format!("{number}: {failure}"));
+                }
+            }
+            (tally, failures)
+        }));
+    }
+    let mut all = Tally::default();
+    let mut failures = Vec::new();
+    for worker in workers {
+        let (tally, failed) = worker.join().map_err(|_| "a worker stopped")?;
+        all.add(tally);
+        failures.extend(failed);
+    }
+    println!("{all:?}, failures {}", failures.len());
+    for failure in failures.iter().take(12) {
+        println!("  {failure}");
+    }
+    assert!(failures.is_empty(), "{} histories fail", failures.len());
+    if first == 0 && histories >= DEFAULT_HISTORIES {
+        assert_eq!(all.ends.len(), 7, "every end is reached: {:?}", all.ends);
+        assert!(all.kept > 0 && all.left_out > 0);
+    }
+    Ok(())
+}
