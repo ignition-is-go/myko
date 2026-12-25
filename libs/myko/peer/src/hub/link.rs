@@ -697,11 +697,12 @@ impl Link {
     /// The other end says how much came. It counts for an ask when that is
     /// more of what this node sent up to the end of the ask on its channel.
     /// So a peer that owes an answer can put it off with this for no longer
-    /// than there is something on its way.
+    /// than there is something on its way. One that says more than was sent
+    /// puts it off once.
     pub(super) fn is_heard(&mut self, came: &Each<u64>, now: u64) {
         for channel in Channel::ALL {
             let (said, before) = (*came.of(channel), *self.coming.theirs.of(channel));
-            if said <= before || said > *self.handed.of(channel) {
+            if said <= before {
                 continue;
             }
             *self.coming.theirs.of_mut(channel) = said;

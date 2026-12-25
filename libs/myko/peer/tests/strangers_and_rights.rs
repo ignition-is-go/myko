@@ -1094,6 +1094,8 @@ fn a_node_whose_journal_failed_does_not_look_like_one_that_has_nothing() -> Outc
         assert!(matches!(released.events.last(), Some(Event::Stopped(_))));
         // Nobody is asked, let in or judged by what is held no more.
         assert!(hub.is_withdrawn(&source).is_err());
+        assert!(hub.known_front(&project).is_err());
+        assert!(hub.peers().is_err());
         let released = Hand::new("server 1").enter(hub);
         assert_eq!(released.out, [Out::Close(LINK, Closing::Refused)]);
     }
