@@ -1,7 +1,7 @@
 //! Random histories of what dates a write when signers fork.
 //!
 //! A guest writes under a grant with an end, and every clock is past it. So a
-//! write stands only for a receipt dated in time. Two voters and two signers
+//! write stands only for a receipt dated in time. Three voters and two signers
 //! with no vote sign receipts, which name the writes and one another, and any
 //! of their chains may fork.
 //!
@@ -30,6 +30,7 @@ use myko_proof_slice::{
 
 const DEFAULT_HISTORIES: u64 = 500;
 const END: u64 = 100;
+/// Two of the three voters. The other one founds and grants as well.
 const VOTERS: [usize; 2] = [1, 2];
 const SIGNERS: [usize; 2] = [3, 4];
 const GUEST: usize = 5;
@@ -139,7 +140,7 @@ impl Story {
             story.sign(dice, GUEST, &Content::Change(Box::new(change)), 0)?;
         }
         for _ in 0..dice.below(12).saturating_add(4) {
-            let by = dice.pick(&[VOTERS, SIGNERS].concat()).ok_or("a signer")?;
+            let by = dice.pick(&[0, 1, 2, 3, 4, 3, 4]).ok_or("a signer")?;
             let mut heads = Vec::new();
             for of in [&[GUEST][..], &VOTERS, &SIGNERS].concat() {
                 if of != by

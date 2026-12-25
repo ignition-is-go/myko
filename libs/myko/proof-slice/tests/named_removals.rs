@@ -532,7 +532,8 @@ fn a_chain_goes_on_past_a_right_that_is_refused_for_good() -> Outcome {
     let own = s.w.mesh.forge_content(writer, root, &content)?;
     let stranger = s.w.mesh.start("stranger")?;
     let strange = s.w.mesh.forge_content(stranger, root, &content)?;
-    let lost = after(&s.w, s.remover, &s.statement, &content)?;
+    let between = after(&s.w, s.remover, &s.statement, &content)?;
+    let lost = after(&s.w, s.remover, &between, &content)?;
     let under = |s: &Allowed, last: &Entry, on: &Entry| -> Outcome<Entry> {
         let draft = relaxed("note", "title", b"1")?;
         let mut change = s.w.mesh.change(s.writer, s.owner, draft)?;
@@ -561,7 +562,11 @@ fn a_chain_goes_on_past_a_right_that_is_refused_for_good() -> Outcome {
     assert!(covers(&receipt, &good)?);
     assert!(!covers(&receipt, &later)?);
     assert!(covers(&receipt, &s.statement)?);
+    // The statement comes, and the entry before it does not.
     s.hand(signer, &[lost])?;
+    let receipt = s.w.mesh.receipt(signer, root)?;
+    assert!(!covers(&receipt, &later)?);
+    s.hand(signer, &[between])?;
     s.w.mesh.restart(signer)?;
     let receipt = s.w.mesh.receipt(signer, root)?;
     assert!(covers(&receipt, &later)?);
@@ -591,6 +596,8 @@ fn a_signer_catches_up_as_far_as_a_fork() -> Outcome {
     let early = s.w.mesh.receipt(signer, s.root)?;
     assert!(!covers(&early, &one)?);
     s.hand(signer, &[left.clone(), right])?;
+    let beside_a_fork = s.w.mesh.receipt(signer, s.root)?;
+    assert!(!covers(&beside_a_fork, &one)?);
     s.hand(signer, &[one])?;
     let receipt = s.w.mesh.receipt(signer, s.root)?;
     assert!(covers(&receipt, &two)?);
@@ -718,5 +725,27 @@ fn an_ordinary_history_is_covered_as_it_arrives() -> Outcome {
         assert!(!in_order || behind == 0);
         assert!(late.iter().all(|rounds| *rounds <= longest));
     }
+    Ok(())
+}
+
+/// A signer went back to an older disk and is handed its own later receipt. It
+/// covers again only what it can judge now.
+#[test]
+fn a_restored_signer_covers_what_it_can_judge_now() -> Outcome {
+    let mut s = Allowed::by_a_grant()?;
+    let (signer, base) = (s.signer, s.base.clone());
+    let write = s.write(b"1")?;
+    s.hand(signer, &base)?;
+    let disk = s.w.mesh.snapshot(signer)?;
+    s.hand(signer, std::slice::from_ref(&write))?;
+    let before = s.w.mesh.receipt(signer, s.root)?;
+    assert!(covers(&before, &write)?);
+    s.w.mesh.roll_back(signer, disk)?;
+    s.hand(signer, &[before])?;
+    s.w.mesh.deliver_header(signer, &write)?;
+    let after = s.w.mesh.receipt(signer, s.root)?;
+    assert!(!covers(&after, &write)?);
+    s.hand(signer, std::slice::from_ref(&write))?;
+    assert!(covers(&s.w.mesh.receipt(signer, s.root)?, &write)?);
     Ok(())
 }

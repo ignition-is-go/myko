@@ -11,8 +11,8 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    Access, ActsFor, Content, Entry, Grant, Holder, Lending, Link, ListVersion, Place, PrincipalId,
-    Receipt, Roles, Root, Scope, Signs, Statement, WallTime,
+    Access, ActsFor, Content, Entry, Grant, Holder, Lending, Link, ListVersion, Opens, Place,
+    PrincipalId, Receipt, Roles, Root, Scope, Signer as _, Signs, Statement, WallTime,
 };
 use myko_journal::Shelf;
 use myko_node::{Lapse, Verdict};
@@ -423,9 +423,17 @@ fn a_signer_with_no_vote_expires_nothing_by_a_fork_once_a_voter_named_its_receip
         let late = after(by, &start, &receipt(by, &[&write], END + 1)?)?;
         Ok([start, in_time, late])
     };
+    // The first entry of the voter's chain in each case.
     let names = |by: Who, head: &Entry| -> Outcome<Entry> {
-        w.mesh
-            .forge_content(by, w.project, &receipt(by, &[head], END + 1)?)
+        let place = Place::First {
+            key: w.mesh.key(by)?.public(),
+            opens: Opens::Under(w.project),
+        };
+        w.mesh.forge_at(by, place, &receipt(by, &[head], END + 1)?)
+    };
+    // The grant is in the granter's chain, so its receipt follows the grant.
+    let by_the_granter = |head: &Entry| -> Outcome<Entry> {
+        after(granter, &grant, &receipt(granter, &[head], END + 1)?)
     };
     let of_signer = chain(signer)?;
     let of_voter = chain(second)?;
@@ -443,7 +451,7 @@ fn a_signer_with_no_vote_expires_nothing_by_a_fork_once_a_voter_named_its_receip
         (of_signer.to_vec(), vec![names(first, late)?], &expired),
         (
             of_signer.to_vec(),
-            vec![names(first, late)?, names(granter, in_time)?],
+            vec![names(first, late)?, by_the_granter(in_time)?],
             &Verdict::Accepted,
         ),
     ];
@@ -453,14 +461,12 @@ fn a_signer_with_no_vote_expires_nothing_by_a_fork_once_a_voter_named_its_receip
         vec![names(first, voters_word)?],
         &expired,
     ));
-    // The grant's chain is the granter's, so its receipt follows the grant.
-    for (_, words, _) in &mut cases {
-        for word in words {
-            if word.header().chain() == grant.header().chain() {
-                *word = after(granter, &grant, &receipt(granter, &[in_time], END + 1)?)?;
-            }
-        }
-    }
+    // Both other voters are a majority, and what they name is in force.
+    cases.push((
+        of_voter.to_vec(),
+        vec![names(first, voters_word)?, by_the_granter(voters_word)?],
+        &Verdict::Accepted,
+    ));
     let mut w = w;
     w.mesh.set_now(END + 50);
     for (case, (dating, words, verdict)) in cases.iter().enumerate() {
