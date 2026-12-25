@@ -8,7 +8,7 @@ The holder sends renewals. An acknowledgment names the renewal that it answers a
 majority of one list acknowledged a renewal that it sent less than T ago. Its claim counts as the first renewal, sent
 when it asked for the claim.
 
-A voter has, in memory, how long it waits, and on disk whether it stated its silence and whether it stated its receipts
+A voter has, in memory, how long it waits, and on disk under which list it stated its silence last and whether it stated its receipts
 for a change of the list. The list `old` may be followed by `new` at any time after a majority of `old` stated its
 receipts. A new voter learns of the claim then or later, and of a takeover that was finished before the change. Nobody
 tells the old voters.
@@ -20,10 +20,10 @@ def check(m, old, new=(), restarts=1):
     """Returns (states, message, trace). `old` and `new` are the voters of the two lists, by letter."""
     names = "".join(sorted(set(old) | set(new)))
     lists = [frozenset(map(names.index, x)) for x in (old, new)]
-    # voters (waited or None, silent, stated for the list, list held), ages of the renewals sent, acks (voter, age,
+    # voters (waited or None, list of its silence or None, stated for the list, list held), ages of the renewals sent, acks (voter, age,
     # list), whether the change of the list is finished, restarts left, silence as the others hold it, and the list that
     # finished the takeover or None
-    first = ((None, False, False, 0),) * len(names), frozenset((0,)), frozenset(), False, restarts, frozenset(), None
+    first = ((None, None, False, 0),) * len(names), frozenset((0,)), frozenset(), False, restarts, frozenset(), None
     seen, todo = {first: None}, [first]
 
     def many(qs, k, minority):
@@ -48,7 +48,7 @@ def check(m, old, new=(), restarts=1):
         yield "a tick", (waited, late, frozenset((q, a + 1, k) for q, a, k in acks if a + 1 < T), moved, left, said, taken)
         if m == "holder-counts-from-arrival":
             yield "a tick, and the answers are still on their way", (waited, late, acks, moved, left, said, taken)
-        if taken is None and many(said & lists[moved], moved, "silence-by-minority"):
+        if taken is None and many({q for q, k in said if q in lists[moved] and (k == moved or m == "silence-outlives-list")}, moved, "silence-by-minority"):
             yield "the takeover is finished", (vs, sent, acks, moved, left, said, int(moved))
         if 0 not in sent:
             yield "the holder sends a renewal", (vs, sent | {0}, acks, moved, left, said, taken)
@@ -57,7 +57,8 @@ def check(m, old, new=(), restarts=1):
         for q, (waited, silent, stated, held) in enumerate(vs):
             name = names[q]
             if moved and held == 0:
-                yield f"{name} holds the change of the list", voter(q, waited, silent, False, 1)
+                yield f"{name} holds the change of the list", voter(
+                    q, waited if waited is None or m == "waited-under-old-list" else 0, silent, False, 1)
             if q not in lists[held]:
                 continue
             if waited is None:
@@ -65,18 +66,18 @@ def check(m, old, new=(), restarts=1):
                 continue
             if held and taken == 0:
                 continue                    # the claim is no longer the last change of its job
-            if (not silent or m == "acks-after-silence") and (not stated or m == "acks-while-list-open"):
+            if (silent is None or m == "acks-after-silence") and (not stated or m == "acks-while-list-open"):
                 for age in sent:
                     if (q, age, held) not in acks or waited:
                         yield f"{name} acknowledges the renewal of {age} ticks ago", voter(
                             q, 0, silent, stated, held, acks=acks | {(q, age, held)})
-            if not silent and waited == T:
-                yield f"{name} states its silence", voter(q, waited, True, stated, held, said=said | {q})
+            if silent != held and waited == T:
+                yield f"{name} states its silence", voter(q, waited, held, stated, held, said=said | {(q, held)})
             if new and held == 0 and not stated:
                 yield f"{name} states its receipts for a change of the list", voter(q, waited, silent, True, held)
             if left:
                 yield f"{name} starts again", voter(q, T if m == "restart-counts-as-silence" else 0,
-                                                    silent and m != "silence-in-memory", stated, held, left=left - 1)
+                                                    None if m == "silence-in-memory" else silent, stated, held, left=left - 1)
     both = [False, False]
     for s in todo:
         w, t = works(s), s[6] is not None

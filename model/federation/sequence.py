@@ -104,6 +104,8 @@ RULES = {
     "silence-in-memory": (17, "a statement of silence is on disk"),
     "acks-after-silence": (17, "a voter that stated its silence acknowledges no renewal of that claim"),
     "silence-by-minority": (17, "a majority stated its silence"),
+    "silence-outlives-list": (17, "a statement of silence counts under the list that it names"),
+    "waited-under-old-list": (17, "a voter waits the whole time from when it held the list in force"),
     "acks-by-minority": (17, "a holder works only while a majority acknowledged"),
     "acks-add": (17, "the acknowledgments are of one list's voters"),
     "acks-while-list-open": (17, "a voter that stated its receipts for a change of the list acknowledges no renewal"),
@@ -438,7 +440,7 @@ class Sequence:
                 out += [("J", "c1", last), ("J", "c2", last)]
             elif was[1][0] in "ct":
                 out.append(("J", "r" + was[1][1], last))
-                quiet = {i for i in voters if ("quiet", last) in s[i][SAID]}
+                quiet = {i for i in voters if ("quiet", last, self.lid(line)) in s[i][SAID]}
                 if 2 * len(quiet) > len(voters) or "takeover-unstated" in D:
                     out.append(("J", "t" + "21"[int(was[1][1]) - 1], last))
         return list(dict.fromkeys(out))
@@ -558,7 +560,8 @@ class Sequence:
                     return f"STALE: {show(line)} takes the result of {what[1]}, and the job is held by {holder}"
                 if what[0] == "t":
                     last = self.job(line[:k])[1]
-                    quiet = {i for i in self.list(line[:k]) if ("quiet", last) in s[i][SAID]}
+                    at = self.lid(line[:k])
+                    quiet = {i for i in self.list(at) if ("quiet", last, at) in s[i][SAID]}
                     if 2 * len(quiet) <= len(self.list(line[:k])):
                         return f"TAKEN-EARLY: {show(line)}, and only {self.name(quiet)} heard no renewal"
                 holder = "done" if what[0] == "r" else what[1]
@@ -629,7 +632,7 @@ class Sequence:
                     ("does not know of the newest list", len(top) > len(line) and self.lid(top) != self.lid(line)),
                     ("stated its receipts for the open place", any(at == line for at, _ in v[STMT])),
                     ("its statement of receipts is over", any(at != line for at, _ in v[STMT])),
-                    ("stated its silence", last[0] and ("quiet", last[1]) in v[SAID]),
+                    ("stated its silence", last[0] and any(a[:2] == ("quiet", last[1]) for a in v[SAID])),
                     ("after a recovery", any(part(x, "R") for x in line))):
                 if true:
                     c.add(f"{role}, {state}")
@@ -682,10 +685,10 @@ class Sequence:
                 self.receipt_steps(i, me, go)
             if "M" in self.extra:
                 self.level_steps(i, me, go)
-            if "J" in self.extra and i in self.list(line) and (self.job(line)[0] or ("J", "r"))[1][0] in "ct" and \
-                    ("quiet", self.job(line)[1]) not in me[SAID]:
-                go(f"{nm[i]} states that it heard no renewal of {self.job(line)[0][1]}", 0, i,
-                   put(me, SAID=me[SAID] | {("quiet", self.job(line)[1])}))
+            what, last = self.job(line)
+            quiet = "quiet", last, self.lid(line)
+            if "J" in self.extra and i in self.list(line) and what and what[1][0] in "ct" and quiet not in me[SAID]:
+                go(f"{nm[i]} states that it heard no renewal of {what[1]}", 0, i, put(me, SAID=me[SAID] | {quiet}))
             if "ask" in self.extra and i == 0 and not any(a[0] == "ask" for a in me[SAID]):
                 go(f"{nm[i]} is asked for the removal", 0, i, put(me, SAID=me[SAID] | {("ask", len(line))}))
             if self.reach and i == self.reach[-1] and not any(part(v, "R") for v in line):
@@ -1290,6 +1293,10 @@ scenario("ABC, one restart", "lease", (
     "holder-counts-from-arrival"), call=lambda m: lease.check(m, "ABC"))
 scenario("A to B under the holder, one restart", "lease", ("acks-while-list-open", "learned-late"),
          call=lambda m: lease.check(m, "A", "B"))
+scenario("ABC to A under the holder, one restart", "lease", ("silence-outlives-list", "waited-under-old-list"),
+         call=lambda m: lease.check(m, "ABC", "A"))
+scenario("ABC to AD under the holder, one restart", "lease",
+         call=lambda m: lease.check(m, "ABC", "AD"))
 scenario("AB to BC under the holder, one restart", "lease",
          call=lambda m: lease.check(m, "AB", "BC"))
 scenario("ABC to CDE under the holder", "lease", ("acks-while-list-open", "acks-add"),
