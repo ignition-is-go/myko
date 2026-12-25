@@ -1768,8 +1768,16 @@ impl WsHandler {
         let Some(head) = router::admit(&mut stream, addr, &ctx, head, None).await? else {
             return Ok(());
         };
-        if !head.is_websocket_upgrade() {
-            router::write_status(&mut stream, 426, "Upgrade Required").await?;
+        // A client sends no frame before it has the answer to its handshake.
+        let refusal = if !head.is_websocket_upgrade() {
+            Some((426, "Upgrade Required"))
+        } else if !head.leftover_body.is_empty() {
+            Some((400, "Bad Request"))
+        } else {
+            None
+        };
+        if let Some((code, reason)) = refusal {
+            router::write_status(&mut stream, code, reason).await?;
             router::shutdown_cleanly(stream).await;
             return Ok(());
         }

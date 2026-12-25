@@ -453,7 +453,7 @@ mod tests {
             "store.example.com.",
             "example.com",
             "store.local.example.com",
-            "storelocal.test",
+            "store.notlocal",
             "192.0.2.7.example.com",
             "1.2.3",
             ".",
