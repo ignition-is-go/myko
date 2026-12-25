@@ -67,9 +67,8 @@ const DISK: &str = "disk";
 const RETURNS: &str = "returns";
 
 const WRITES_ENV: &str = "MYKO_NODE_STORE_STOP_WRITES";
-/// How many commands are answered before the stop. The server answers many
-/// times faster than the store signs entries, so the close has writes to
-/// finish.
+/// How many commands are answered before the stop. Each client has more under
+/// way, so the close has writes to finish.
 const WRITES: u64 = if cfg!(debug_assertions) { 600 } else { 20_000 };
 
 /// The server process. It returns at once in the test run itself.
@@ -236,6 +235,18 @@ impl Load {
         }
     }
 
+    /// Hangs the disk. From then on nobody is answered, and the commands that
+    /// are under way wait.
+    fn hang(&self, disk: &Path) {
+        std::fs::write(disk, "hang").unwrap();
+        // What was committed before is still answered.
+        std::thread::sleep(Duration::from_millis(500));
+        let before = self.answered.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(500));
+        let after = self.answered.load(Ordering::SeqCst);
+        assert_eq!(after, before, "answered while the disk hangs");
+    }
+
     /// The title of every write a client was answered Ok for.
     fn finish(self) -> BTreeSet<String> {
         self.enough.store(true, Ordering::SeqCst);
@@ -392,23 +403,23 @@ fn shown(server: &MykoServer) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Every limit is the default. Each commit takes 3 seconds until the close
-/// has gone on for longer than the 10 seconds after which a disk that stores
-/// nothing is given up. A second and a third signal do not cut it short.
+/// Every limit is the default. Each commit takes 7 seconds, and the stop comes
+/// when one has begun and more writes wait for the next. So the close goes on
+/// for longer than the 10 seconds after which a disk that stores nothing is
+/// given up. A second and a third signal do not cut it short.
 #[test]
 fn a_stop_takes_longer_than_the_limit_while_the_disk_stores_and_more_signals_change_nothing() {
     let folder = common::folder("stop-slow");
     let disk = folder.with_extension(DISK);
-    std::fs::write(&disk, "3000").unwrap();
+    std::fs::write(&disk, "0").unwrap();
     let address = free_address();
     let mut server = spawn(&folder, address);
     let load = Load::start(address, 0);
-    // A commit holds 2048 writes at most, and fewer in a slow build.
-    load.until(if cfg!(debug_assertions) {
-        1_000
-    } else {
-        6 * 2048
-    });
+    load.until(500);
+    std::fs::write(&disk, "7000").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    // A slow commit answers those that waited for it, and the next one begins.
+    load.until(load.answered.load(Ordering::SeqCst) + 1);
     server.signal("-TERM");
     let asked = Instant::now();
     until_logged(&folder, "closing the node store");
@@ -434,7 +445,8 @@ fn a_stop_takes_longer_than_the_limit_while_the_disk_stores_and_more_signals_cha
 }
 
 /// The disk hangs for good. With the default limits the server gives up, says
-/// how many writes are lost, and exits with a failure.
+/// how many writes are lost, and exits with a failure. No client was answered Ok
+/// for one of them.
 #[test]
 fn a_stop_on_a_disk_that_hangs_gives_up_counts_the_lost_writes_and_fails() {
     let folder = common::folder("stop-hangs");
@@ -444,10 +456,7 @@ fn a_stop_on_a_disk_that_hangs_gives_up_counts_the_lost_writes_and_fails() {
     let mut server = spawn(&folder, address);
     let load = Load::start(address, 0);
     load.until(500);
-    std::fs::write(&disk, "hang").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    let before = load.answered.load(Ordering::SeqCst);
-    load.until(before + 500);
+    load.hang(&disk);
     server.signal("-TERM");
     let asked = Instant::now();
     let ended = server.ended();
@@ -462,7 +471,7 @@ fn a_stop_on_a_disk_that_hangs_gives_up_counts_the_lost_writes_and_fails() {
     );
     assert_eq!(ended.code(), Some(1));
     assert!(took > Duration::from_secs(9) && took < Duration::from_secs(20));
-    assert!(lost.len() >= 500);
+    assert_eq!(lost, BTreeSet::new());
     let errors = lines_with(&log, "ERROR");
     let counted: usize = errors
         .iter()
@@ -471,9 +480,8 @@ fn a_stop_on_a_disk_that_hangs_gives_up_counts_the_lost_writes_and_fails() {
             before.rsplit(['=', ' ', '"']).next()?.parse().ok()
         })
         .unwrap_or_else(|| panic!("no count: {errors:#?}"));
-    // A write whose answer did not reach its client counts too.
-    assert!(counted >= lost.len(), "{counted} counted");
-    assert!(counted <= lost.len() + 4 * IN_FLIGHT, "{counted} counted");
+    // Those whose commands were under way.
+    assert!((1..=4 * IN_FLIGHT).contains(&counted), "{counted} counted");
     remove(&folder);
 }
 
@@ -487,10 +495,7 @@ fn a_stop_on_a_disk_that_hangs_and_comes_back_stores_everything() {
     let mut server = spawn(&folder, address);
     let load = Load::start(address, 0);
     load.until(500);
-    std::fs::write(&disk, "hang").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    let before = load.answered.load(Ordering::SeqCst);
-    load.until(before + 500);
+    load.hang(&disk);
     server.signal("-TERM");
     let asked = Instant::now();
     std::thread::sleep(Duration::from_secs(5));
@@ -656,7 +661,7 @@ fn row(id: &str) -> StoreNote {
     }
 }
 
-/// While the disk fails, the server answers Ok and shows the rows, its health
+/// While the disk fails, the server takes writes and shows the rows, its health
 /// report says what is wrong, and a restart after the disk is back finds
 /// them.
 #[test]
