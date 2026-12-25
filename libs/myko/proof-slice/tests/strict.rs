@@ -620,6 +620,20 @@ fn decisions_go_to_voters_alone() -> Outcome {
             .sum();
         assert_eq!(above, brought);
     }
+    // It waits for votes now, and `c` may have no more. Shown the proposal, `c`
+    // would only ask again.
+    let (owner, root) = (w.owner, w.project);
+    let motion = Motion::from(&holds("third")?);
+    let taken_off = w.mesh.node(c)?.id();
+    let node = w.mesh.node_mut(a)?;
+    let list = node.newest_list_of(&owner)?.ok_or("the owner")?.0;
+    let step = node.decide(root, motion, RecordVersion(3))?;
+    assert!(matches!(step.send[..], [(_, Message::Propose(_))]));
+    let asked = Message::Behind {
+        owner,
+        finished: list,
+    };
+    assert_eq!(node.answer(taken_off, asked)?.send, []);
     Ok(())
 }
 

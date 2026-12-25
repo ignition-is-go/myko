@@ -1208,7 +1208,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The decisions that `to` lacks. Once it lacks none, what this node still
     /// waits for from it. Not both at once: what came first of the two would
-    /// have `to` ask again, for as long as the decisions are on their way.
+    /// have `to` ask again, for as long as the decisions are on their way. One
+    /// that lacks some and may not have them would ask without end.
     fn brings(
         &self,
         owner: PrincipalId,
@@ -1216,13 +1217,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
         finished: DecisionId,
     ) -> Result<Vec<(NodeId, Message)>, JournalError> {
         let mut send: Vec<_> = self.brings_only(owner, to, finished)?.into_iter().collect();
-        let Some(trying) = self.deciding.tries.get(&owner).filter(|_| send.is_empty()) else {
+        let (Some(trying), Some(voter)) =
+            (self.deciding.tries.get(&owner), self.deciding.known(&owner))
+        else {
             return Ok(send);
         };
-        let is_live = |attempt: &&Attempt| {
-            let voter = self.deciding.known(&owner);
-            voter.is_some_and(|voter| attempt.is_live(voter))
-        };
+        let newest = voter.line.newest();
+        if newest != finished {
+            return Ok(send);
+        }
+        let is_live = |attempt: &&Attempt| attempt.is_live(voter);
         if let Some(attempt) = trying.attempt.as_ref().filter(is_live) {
             if attempt.waits_for(&to) {
                 send.push((to, self.prepare(owner, attempt.term)));
@@ -1233,10 +1237,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
         }
         if let Some((above, wants)) = trying.asked.get(&to)
-            && self
-                .deciding
-                .known(&owner)
-                .is_some_and(|voter| voter.line.newest() == *above)
+            && newest == *above
         {
             send.push((
                 to,
