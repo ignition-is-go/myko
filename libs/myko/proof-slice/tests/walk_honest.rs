@@ -115,7 +115,7 @@ fn stray_chain(
         change.by = ActsBy::Statement(EntryId::LEAST);
         let content = Content::Change(Box::new(change));
         let entry = w.mesh.forge_with_key(key, at, place, &content)?;
-        for who in [at].iter().chain(others) {
+        for who in std::iter::once(&at).chain(others) {
             w.mesh.deliver(*who, &entry)?;
         }
         last = Some(head_of(&entry)?);

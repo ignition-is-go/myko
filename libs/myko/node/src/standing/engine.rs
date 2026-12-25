@@ -1775,10 +1775,12 @@ impl Engine {
             .filter(|id| lets_write(id))
             .map(|id| self.right_by(kept, id))
             .max();
-        best.unwrap_or(if self.facts.is_named(&root, &key) {
-            Right::No
-        } else {
-            Right::Open
+        best.unwrap_or_else(|| {
+            if self.facts.is_named(&root, &key) {
+                Right::No
+            } else {
+                Right::Open
+            }
         })
     }
 

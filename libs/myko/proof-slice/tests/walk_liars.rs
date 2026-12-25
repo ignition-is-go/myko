@@ -2,7 +2,11 @@
 //! keeps of it stays within what the caller allowed, and a walk is not called
 //! through when something is known to be missing.
 
-#![allow(clippy::panic_in_result_fn)]
+#![allow(
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 mod writers;
 
@@ -668,10 +672,10 @@ fn more_than_a_walk_can_remember_keeps_it_from_being_through() -> Outcome {
         let mut walk = node.walk_within(w.project, source, FEW)?;
         let mut first = Some(first);
         while node.ask(&mut walk, ROOM)?.is_some() {
-            let reply = match first.take() {
-                Some(some) => page(some, Vec::new(), true),
-                None => page(line.clone(), Vec::new(), false),
-            };
+            let reply = first.take().map_or_else(
+                || page(line.clone(), Vec::new(), false),
+                |some| page(some, Vec::new(), true),
+            );
             node.take_reply(&mut walk, &reply.encode())?;
         }
         assert_eq!(walk.end(), Some(last));

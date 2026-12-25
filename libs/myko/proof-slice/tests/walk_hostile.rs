@@ -614,7 +614,7 @@ impl Case {
         let (root, asker) = (self.w.project, self.asker);
         let source = self.w.mesh.node(self.hostile)?.key();
         let was = records(&self.w, asker)?;
-        let room = self.dice.pick(&[1, 300, 3_000, 100_000])?;
+        let space = self.dice.pick(&[1, 300, 3_000, 100_000])?;
         let before = HOLDS.get();
         let mut walk = self
             .w
@@ -625,7 +625,7 @@ impl Case {
         let mut replies = 0_u64;
         loop {
             let before = HOLDS.get();
-            let ask = self.w.mesh.node(asker)?.ask(&mut walk, room)?;
+            let ask = self.w.mesh.node(asker)?.ask(&mut walk, space)?;
             let Some(ask) = ask.filter(|_| replies < cut) else {
                 break;
             };

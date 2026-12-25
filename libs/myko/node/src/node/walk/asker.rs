@@ -435,11 +435,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let was = |chain: &ChainId| noted.and_then(|noted| noted.get(chain));
         left.retain(|chain, left| was(chain).is_none_or(|was| was.head.number < left.head.number));
         let is_new = left.keys().any(|chain| was(chain).is_none());
-        let notes = left
+        let edits = left
             .iter()
             .map(|(chain, left)| keep(left_key(&root, *chain), left.encode()))
             .collect();
-        self.note(notes, |node| {
+        self.note(edits, |node| {
             node.walks.left_out.entry(root).or_default().extend(left);
         })?;
         Ok(is_new)

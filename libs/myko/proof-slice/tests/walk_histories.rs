@@ -1530,7 +1530,7 @@ impl History {
                 continue;
             }
             let mut is_carried = false;
-            let mut frozen = 0;
+            let mut frozen = 0_usize;
             for by in self.servers {
                 let made = self.w.mesh.node_mut(by)?.carry(project, &finished);
                 if self.keep(by, made)?.is_some() {
@@ -1539,7 +1539,7 @@ impl History {
                     break;
                 }
                 let node = self.w.mesh.node(by)?;
-                frozen += usize::from(node.is_frozen(&node.key())?);
+                frozen = frozen.saturating_add(usize::from(node.is_frozen(&node.key())?));
             }
             if is_carried {
                 continue;

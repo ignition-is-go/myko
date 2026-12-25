@@ -2,7 +2,11 @@
 //! walks. Such a chain costs a note and is no gap. Once its signer may write,
 //! the node asks for it again.
 
-#![allow(clippy::panic_in_result_fn)]
+#![allow(
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 mod writers;
 

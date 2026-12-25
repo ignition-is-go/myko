@@ -1344,11 +1344,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ) -> Result<Option<Verdict>, JournalError> {
         self.expire()?;
         let header = unverified.header();
-        let known = match header.opening() {
-            Some(opening) => Some(opening),
-            None => self.opening_of(&header.chain()),
-        };
-        let Some(opening) = known else {
+        let known = header.opening();
+        let Some(opening) = known.or_else(|| self.opening_of(&header.chain())) else {
             return Ok(Some(Verdict::Refused(Refusal::UnknownChain(
                 header.chain(),
             ))));
