@@ -17,7 +17,10 @@ use myko_auth::{
     AuthError, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Authorizer, Principal,
     PrincipalKind,
 };
-use myko_server::{MykoServer, mcp, router::read_request_head};
+use myko_server::{
+    MykoServer, mcp,
+    router::{admit, read_request_head},
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -113,7 +116,7 @@ async fn fixture(auth: AuthSession) -> TestResult<Fixture> {
     let addr = listener.local_addr()?;
     let server = Arc::new(MykoServer::builder().build());
     let task = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
+        while let Ok((mut stream, peer)) = listener.accept().await {
             let auth = auth.clone();
             let server = server.clone();
             tokio::spawn(async move {
@@ -121,6 +124,9 @@ async fn fixture(auth: AuthSession) -> TestResult<Fixture> {
                     return Ok(());
                 };
                 let ctx = Arc::new(server.ctx());
+                let Some(head) = admit(&mut stream, peer, &ctx, head).await? else {
+                    return Ok(());
+                };
                 if head.is_websocket_upgrade() {
                     mcp::ws::handle_mcp_ws_upgrade_with_auth(
                         stream,
