@@ -220,10 +220,20 @@ What would change this judgment:
 | f0624f8a, 3: nobody knows when a voter has moved | Nobody has to know |
 | A voter returns after two changes | `return` |
 
+## Roles and states
+
+The text allows a node to be a voter from the start, an added voter, a voter that left and came back, a removed voter, a
+receipt signer that does not vote, or a node on no list yet. A voter may have an open vote, also for a change of the
+list or for its own removal, or a promise and no vote. It may be behind, know nothing of the newest list, have stated its
+receipts for the open place, or hold a statement whose place went elsewhere. Each may stand before or after a recovery.
+`ALLOWED` in the checker names 31 of these pairs, and the intended runs reach them all (measured).
+
 ## What was not checked
 
 - Recovery together with receipts. A recovery cannot have statements from a majority, so two branches could each hold a
   majority of receipts across it (inferred). The undo window, and a stolen key that signs far back, are not settled.
+- ABC to ACD to A with receipts was stopped at 40,000,000 states without a failure, which is not a pass. AB to AC to A
+  stands for it. A restored voter was run with two rounds in one place and with one round in two, not with both.
 - Leases, time, the tree, and more than one key or package.
 - Two changes in one decision only for a list with an ordinary change, and for a list with a removal.
 - That voters judge every kind of change alike. The proof needs it, and the code has to give it.

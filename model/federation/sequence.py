@@ -407,14 +407,13 @@ class Sequence:
             if (i, v, len(top)) in c:
                 continue
             c.add((i, v, len(top)))
-            line, voters = v[LINE], self.list(v[LINE])
-            ever = {self.list(line[:k]) for k in range(len(line))}
-            role = ("voter" if i in voters else "removed voter" if any(i in x for x in ever) else
-                    "receipt signer" if i in self.signers else "node on no list yet")
-            if i in voters and any(i in x for x in ever) and any(i not in x for x in ever):
-                role = "voter that left and came back"
-            elif i in voters and ever and all(i not in x for x in ever):
-                role = "added voter"
+            line = v[LINE]
+            on = [k for k, _ in itertools.groupby(i in self.list(line[:k]) for k in range(len(line) + 1))]
+            if on[-1]:
+                role = "voter" if on == [True] else "added voter" if len(on) == 2 else "voter that left and came back"
+            else:
+                role = "removed voter" if len(on) > 1 else "receipt signer" if i in self.signers else \
+                    "node on no list yet"
             c.add(role)
             w = v[W]
             if w:
@@ -906,8 +905,8 @@ scenario("ABC, 1 place, rounds 1-2, receipts to a3", "removal", (
     "both-branches"), V=1, K=2, learn=False, nodes="ABC", base="ABC", ordinary=(), extra=("K", "deep"))
 scenario("ABC, 2 places, round 1", "removal", ("statement-ages",), V=2, K=1, **ABC, **ONE_KEY)
 scenario("ABC to BCD, 2 places, round 1", "removal", (
-    "change-without-statements", "forgets-bound", "cut-ignores-bound", "receipts-add"), V=2, K=1, ordinary=(),
-    extra=("K",), **SHIFT)
+    "change-without-statements", "forgets-bound", "cut-ignores-bound", "receipts-add"), V=2, K=1, key_from=2,
+    ordinary=(), extra=("K",), **SHIFT)
 scenario("AB to B, the list and the key in one decision", "removal", ("cut-ignores-statements",), V=2, K=2, nodes="AB",
          base="AB", ordinary=(), extra=("K", "both"), then={"AB": ("B",)})
 scenario("ABC to BC, the list and the key in one decision", "removal", ("cut-ignores-statements",), V=2, K=1,
@@ -917,10 +916,10 @@ scenario("A to B to C, 3 places, rounds 1-2", "removal", (
     extra=("K",), then={"A": ("B",), "B": ("C",)})
 scenario("A to B to C, R signs receipts only, then votes", "removal", ("count-non-voter", "receipts-add"), V=3, K=1,
          nodes="ABR", base="A", signers="R", ordinary=(), extra=("K",), then={"A": ("AB",), "AB": ("ABR", "R")})
-scenario("ABC to ACD to A, 3 places, round 1", "removal", V=3, K=1, key_from=3, nodes="ABCD", base="ABC", ordinary=(),
-         extra=("K",), then={"ABC": ("ACD",), "ACD": ("A",)})
-scenario("live, ABC, 2 places, 2 rounds", "removal", ("refuse-at-vote",), live=True, V=2, K=2, ordinary=(),
-         extra=("K",), **ABC)
+scenario("AB to AC to A, 3 places, rounds 1-2", "removal", V=3, K=2, nodes="ABC", base="AB", ordinary=(),
+         extra=("K",), then={"AB": ("AC",), "AC": ("A",)})
+scenario("live, ABC, 1 place, 3 rounds", "removal", ("refuse-at-vote",), live=True, V=1, K=3, learn=False,
+         ordinary=(), extra=("K",), **ABC)
 scenario("live, AB to BC, 2 places, 2 rounds", "removal", live=True, V=2, K=2, **{**SMALL, **ONE_KEY})
 
 scenario("ABC to BCD, raise, lower, raise", "level", ("level-without-majority", "old-list-reads"), V=2, K=1,
@@ -941,10 +940,11 @@ scenario("two recovery keys, ranks 1 and 2", "recovery", V=2, K=1, nodes="ABCD",
          ranks=(1, 2))
 
 for marked in (False, True):
-    scenario(f"B restored, {'marked by the tool' if marked else 'shown its signatures'}", "restore",
+    how = "marked by the tool" if marked else "shown its signatures"
+    scenario(f"B restored, {how}, 1 place, rounds 1-2", "restore",
              () if marked else ("restore-unnoticed", "restore-noticed-late", "restore-own-vote"), cls=Restored,
-             marked=marked, V=2, K=2, later=1, ordinary=("x",))
-
+             marked=marked, V=1, K=2)
+    scenario(f"B restored, {how}, 2 places, round 1", "restore", cls=Restored, marked=marked, V=2, K=1)
 
 # The two checks of rounds.py that do not change: the step of a round number (4), and what a receiver checks (9, 10).
 scenario("3 voters, numbers to 9, 6 requests", "climb", ("any-number",), call=lambda m: rounds.climb(not m))
