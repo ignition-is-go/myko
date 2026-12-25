@@ -15,8 +15,9 @@ text splits a version in 8 steps in this model (group `literal`).
 ## The protocol
 
 1. **Vote.** A vote is a voter's signature over the text `myko/vote/3`, the owner, the record (root, type, subject),
-   the record version, the list version, the round, the hash of the change, the start id and count of the signature (see
-   "A voter restored from a backup") and, for a change of the list, what sentence 10 makes it carry. The hash leaves the acceptances of sentence 9 out.
+   the record version, the list version, the round, the hash of the change, the start id and count of the signature
+   (see "A voter restored from a backup") and, for a change of the list, what sentence 10 makes it carry. The hash
+   leaves the acceptances of sentence 9 out.
 2. **Round.** A round belongs to one list version. It is a number and the node id of the one proposer that may use it,
    ordered by number and then id. Numbers start again at 1 under each list version, and a voter refuses to promise a
    number more than one above the number of its own round for that record.
@@ -63,16 +64,15 @@ text splits a version in 8 steps in this model (group `literal`).
     entry of each branch, called the cut, and those entries travel with the change. A promise for it also shows the
     receipts that bind the voter for that key, each with its signer and its list version.
 14. **Receipts and the cut.** From its first promise for a removal, its first vote for one, own or taken over, or the
-    moment it holds one finished, a voter signs no more receipts for that key. A proposer that is free to choose takes a cut that covers every receipt
-    shown.
+    moment it holds one finished, a voter signs no more receipts for that key. A proposer that is free to choose takes
+    a cut that covers every receipt shown.
 15. **Old votes.** A vote for a removal does not count in sentence 6 when a receipt shown was signed by a
     voter of a list version newer than that vote's, under that version.
 16. **Change of a level.** A change of a package's level is valid only with statements of readiness for that major
     signed by a majority of the voters of the list that the vote names. A statement names the voter, the package, the
     newest major that its build reads, and the finished version that the change follows. It counts for that change only.
-    A level is never lowered.
-    When a change was carried to a new list and lacks statements there, voters of the new list whose builds read that
-    major add theirs.
+    A level is never lowered. When a change was carried to a new list and lacks statements there, voters of the new list
+    whose builds read that major add theirs.
 
 What follows from them:
 
@@ -208,10 +208,10 @@ What the pairs that no run reaches could do (inferred):
 | Numbers that start again with each list version | It frees the records and not the list itself, whose change is the way out. The text has it anyway, because a promise holds for one list version |
 | **At most one above the voter's own number** | **Chosen.** No proof, no ceiling, no clock, one comparison with what is on disk |
 
-A hostile node then moves one voter by one number for each request, and the voter signs and writes each time. To use
-up 64 bits at 24,000 signatures a second takes more than 20 million years (inferred from the measured signing rate). The
-cost is a voter far behind the others. A proposer asks it for each number between, or lets it sign, because a vote needs no
-promise by that voter and lifts it to the round at once. A hostile node pays as many requests as it causes.
+A hostile node then moves one voter by one number for each request, and the voter signs and writes each time. To use up
+64 bits at 24,000 signatures a second takes more than 20 million years (inferred from the measured signing rate). The
+cost is a voter far behind the others. A proposer asks it for each number between, or lets it sign, because a vote
+needs no promise by that voter and lifts it to the round at once. A hostile node pays as many requests as it causes.
 
 ## The size of a change of the list
 
@@ -285,10 +285,10 @@ voter that signed a change of the list signs no receipts until it has moved. Rec
 go on.
 
 Sentence 15 is safe for this reason (inferred, and the runs agree). A voter of list 2 that signs a receipt under list 2
-moved to it and knows no vote for the removal, open or finished (14). A cut decided under list 1 is named or carried in every finished
-change to list 2. So that receipt proves that no older vote was part of a decision.
-A node that signs receipts and does not vote is not bound by sentence 14, so its receipt proves nothing, also when that
-node votes under a later list (`any-signer-voids`). A free cut still covers it.
+moved to it and knows no vote for the removal, open or finished (14). A cut decided under list 1 is named or carried in
+every finished change to list 2. So that receipt proves that no older vote was part of a decision. A node that signs
+receipts and does not vote is not bound by sentence 14, so its receipt proves nothing, also when that node votes under
+a later list (`any-signer-voids`). A free cut still covers it.
 
 A holder that acts on a removal accepts old-key entries only up to the cut. That part is in the checker of
 [FINDINGS.md](../FINDINGS.md) section 6 and is not repeated here.
@@ -421,61 +421,62 @@ text, and three `live` runs, four `bad` runs and one `level` run show what the r
 | scenario | states | time | result | one rule dropped: how it ends, steps |
 | --- | --- | --- | --- | --- |
 | the old text, ABC | 2,369 | 0 s | SPLIT 8 | none |
-| the old text, ABC to BCD | 28,511 | 3 s | SPLIT 10 | none |
+| the old text, ABC to BCD | 28,511 | 2 s | SPLIT 10 | none |
 | the old text, ABC to D | 1,604 | 0 s | SPLIT 8 | none |
 
 **rounds**
 
 | scenario | states | time | result | one rule dropped: how it ends, steps |
 | --- | --- | --- | --- | --- |
-| 3 voters, 1 version, rounds 1-3 | 181,148 | 40 s | pass | `promise-in-memory` SPLIT 9, `vote-in-memory` SPLIT 7, `torn-promise` SPLIT 9, `torn-vote` SPLIT 9, `sign-below-promise` SPLIT 8, `minority-promises` SPLIT 6, `free-choice` SPLIT 8, `take-lowest` SPLIT 11, `proposer-exempt` SPLIT 8, `two-in-a-round` SPLIT 6, `vote-no-promise` SPLIT 11 |
-| 3 voters, 1 version, rounds 1-4 | 778,984 | 148 s | pass | `mixed-rounds` SPLIT 12 |
-| 3 voters, 2 versions, rounds 1-2 | 92,863 | 12 s | pass | `free-choice` SPLIT 8, `below-missing` SPLIT 11 |
+| 3 voters, 1 version, rounds 1-3 | 181,148 | 23 s | pass | `promise-in-memory` SPLIT 9, `vote-in-memory` SPLIT 7, `torn-promise` SPLIT 9, `torn-vote` SPLIT 9, `sign-below-promise` SPLIT 8, `minority-promises` SPLIT 6, `free-choice` SPLIT 8, `take-lowest` SPLIT 11, `proposer-exempt` SPLIT 8, `two-in-a-round` SPLIT 6, `vote-no-promise` SPLIT 11 |
+| 3 voters, 1 version, rounds 1-4 | 778,984 | 93 s | pass | `mixed-rounds` SPLIT 12 |
+| 3 voters, 2 versions, rounds 1-2 | 92,863 | 10 s | pass | `free-choice` SPLIT 8, `below-missing` SPLIT 11 |
 | 4 voters, 1 version, rounds 1-2 | 14,137 | 2 s | pass | none |
-| 5 voters, 1 version, rounds 1-2 | 368,733 | 113 s | pass | none |
+| 5 voters, 1 version, rounds 1-2 | 368,733 | 93 s | pass | none |
 | 1 voter, 2 versions, rounds 1-2 | 49 | 0 s | pass | none |
 
 **change**
 
 | scenario | states | time | result | one rule dropped: how it ends, steps |
 | --- | --- | --- | --- | --- |
-| ABC to BCD, 1 version | 225,414 | 40 s | pass | `restart-rounds` SPLIT 10, `torn-carry` SPLIT 13, `show-own-only` SPLIT 12, `no-freeze` SPLIT 12, `carry-nothing` SPLIT 12, `no-names` SPLIT 13, `names-not-held` SPLIT 13, `minority-change` SPLIT 11, `move-again` SPLIT 12, `serves-old-list` SPLIT 12 |
-| ABC to ABC, 1 version | 94,412 | 12 s | pass | `round-before-list` SPLIT 16 |
-| ABC to BCD, own vote replaced | 228,756 | 39 s | pass (`replace-own`) | none |
-| ABC to ABC, own vote replaced | 101,440 | 10 s | pass (`replace-own`) | none |
-| AB to BC, 1 version, rounds 1-2 | 40,064 | 4 s | pass | none |
+| ABC to BCD, 1 version | 225,414 | 35 s | pass | `restart-rounds` SPLIT 10, `torn-carry` SPLIT 13, `show-own-only` SPLIT 12, `no-freeze` SPLIT 12, `carry-nothing` SPLIT 12, `no-names` SPLIT 13, `names-not-held` SPLIT 13, `minority-change` SPLIT 11, `move-again` SPLIT 12, `serves-old-list` SPLIT 12 |
+| ABC to ABC, 1 version | 94,412 | 10 s | pass | `round-before-list` SPLIT 16 |
+| ABC to BCD, own vote replaced | 228,756 | 31 s | pass (`replace-own`) | none |
+| ABC to ABC, own vote replaced | 101,440 | 9 s | pass (`replace-own`) | none |
+| AB to BC, 1 version, rounds 1-2 | 40,064 | 3 s | pass | none |
 | AB to BC, 2 versions | 3,360 | 0 s | pass | `no-names` pass, `carry-nothing` pass |
-| ABC to C, 2 versions | 98,264 | 13 s | pass | `version-first` SPLIT 12 |
-| ABC to BCD, 2 versions | 9,573,116 | 1686 s | pass | `version-first` SPLIT 16 |
-| ABC to D | 262,655 | 33 s | pass | `sole-voter-skips` SPLIT 8, `take-lower` SPLIT 9 |
-| A to ABC | 104,368 | 13 s | pass | `sole-voter-skips` SPLIT 2 |
+| ABC to C, 2 versions | 98,264 | 10 s | pass | `version-first` SPLIT 12 |
+| ABC to BCD, 2 versions | 9,573,116 | 992 s | pass | `version-first` SPLIT 16 |
+| ABC to D | 262,655 | 19 s | pass | `sole-voter-skips` SPLIT 8, `take-lower` SPLIT 9 |
+| A to ABC | 104,368 | 7 s | pass | `sole-voter-skips` SPLIT 2 |
 
 **rival**
 
 | scenario | states | time | result | one rule dropped: how it ends, steps |
 | --- | --- | --- | --- | --- |
-| ABC to BC or AB, change rounds 1-2 | 5,715,062 | 741 s | pass | none |
-| ABC to BCD or ABD, 1-3, the list alone | 2,836,466 | 444 s | pass | `list-free-choice` LIST-SPLIT 8, `list-below-promise` LIST-SPLIT 8 |
+| ABC to BC or AB, change rounds 1-2 | 5,715,062 | 403 s | pass | none |
+| ABC to BCD or ABD, 1-3, the list alone | 2,836,466 | 338 s | pass | `list-free-choice` LIST-SPLIT 8, `list-below-promise` LIST-SPLIT 8 |
 
 **chain**
 
 | scenario | states | time | result | one rule dropped: how it ends, steps |
 | --- | --- | --- | --- | --- |
-| A to B to C | 5,412 | 2 s | pass | `carry-own` SPLIT 8, `carry-nothing` SPLIT 6 |
+| A to B to C | 5,412 | 1 s | pass | `carry-own` SPLIT 8, `carry-nothing` SPLIT 6 |
+| A to B to A or AB, changes are held | 3,144 | 0 s | pass | `above-held` LIST-SPLIT 6 |
 | AB to B to BC | 5,212 | 0 s | pass | none |
 | AB to BC to CD | 31,314 | 3 s | pass | `no-names` SPLIT 18 |
-| ABC to BCD to D | 6,253,317 | 791 s | pass | `no-names` SPLIT 13 |
+| ABC to BCD to D | 6,253,317 | 854 s | pass | `no-names` SPLIT 13 |
 
 **return**
 
 | scenario | states | time | result | one rule dropped: how it ends, steps |
 | --- | --- | --- | --- | --- |
-| A stays, ABC to ABD | 225,414 | 45 s | pass | `restart-rounds` SPLIT 10, `serves-old-list` SPLIT 12 |
-| A leaves and returns, AB to B to AB | 480,862 | 41 s | pass | `restart-rounds` SPLIT 7 |
-| A leaves and returns, ABC to BCD to ABC | 6,135,627 | 885 s | pass | `restart-rounds` SPLIT 10 |
-| A stays through two, ABC to ABD to ABC | 6,135,627 | 786 s | pass | `restart-rounds` SPLIT 10 |
-| live: A leaves and returns, AB to B to AB | 6,917 | 0 s | pass | none |
-| live: A leaves and returns, ABC to BCD to ABC | 979,958 | 125 s | pass | none |
+| A stays, ABC to ABD | 225,414 | 16 s | pass | `restart-rounds` SPLIT 10, `serves-old-list` SPLIT 12 |
+| A leaves and returns, AB to B to AB | 480,862 | 24 s | pass | `restart-rounds` SPLIT 7 |
+| A leaves and returns, ABC to BCD to ABC | 6,135,627 | 408 s | pass | `restart-rounds` SPLIT 10 |
+| A stays through two, ABC to ABD to ABC | 6,135,627 | 469 s | pass | `restart-rounds` SPLIT 10 |
+| live: A leaves and returns, AB to B to AB | 7,009 | 0 s | pass | none |
+| live: A leaves and returns, ABC to BCD to ABC | 979,958 | 134 s | pass | none |
 
 **live**
 
@@ -483,12 +484,14 @@ text, and three `live` runs, four `bad` runs and one `level` run show what the r
 | --- | --- | --- | --- | --- |
 | 3 voters, 1 version | 134,650 | 10 s | pass | `refuse-second` STUCK 3 |
 | 3 voters, 2 versions | 21,381 | 1 s | pass | none |
-| 5 voters, 1 version | 603,903 | 103 s | pass | none |
-| AB to BC, 1 version | 3,856 | 0 s | pass | `hash-only` STUCK 7, `list-refuse-second` STUCK 1 |
+| 5 voters, 1 version | 603,903 | 83 s | pass | none |
+| AB to BC, 1 version | 3,964 | 0 s | pass | `hash-only` STUCK 7, `list-refuse-second` STUCK 1 |
 | AB to BC, 2 versions | 4,334 | 0 s | pass | none |
-| ABC to ABD, majorities stay | 959,330 | 156 s | pass | `tables-dropped` STUCK 3, `removed-not-held` STUCK 8 |
-| ABC to BCD or ABD, majorities stay | 1,232,922 | 158 s | pass | `list-no-rounds` STUCK 1, `frozen-no-promise` STUCK 3 |
-| AB to BC to C, majorities stay | 97,723 | 14 s | pass | none |
+| ABC to ABD, majorities stay | 959,330 | 138 s | pass | `tables-dropped` STUCK 3, `removed-not-held` STUCK 8 |
+| ABC to BCD or ABD, majorities stay | 1,232,922 | 144 s | pass | `list-no-rounds` STUCK 1, `frozen-no-promise` STUCK 3 |
+| ABC to ABD, the change is held before the move | 7,696,735 | 1580 s | pass | `held-not-signed` STUCK 8, `first-form` STUCK 8 |
+| AB to ABC to C, changes are held | 1,224,984 | 177 s | pass | `tables-dropped-early` STUCK 12 |
+| AB to BC to C, majorities stay | 101,039 | 4 s | pass | none |
 | ABC to BCD, old voters leave early | 68 | 0 s | STUCK 1 | none |
 | ABC to ADE, D and E vanish | 78 | 0 s | STUCK 4 | none |
 | ABC to ADE, D and E never answered | 9 | 0 s | pass | `no-acceptance` STUCK 2 |
@@ -500,38 +503,45 @@ text, and three `live` runs, four `bad` runs and one `level` run show what the r
 
 | scenario | states | time | result | one rule dropped: how it ends, steps |
 | --- | --- | --- | --- | --- |
-| C signs or proposes twice in a round | 23,890 | 2 s | FOUND 6 | none |
-| C also signs late and hides | 41,455 | 5 s | FOUND 6 | none |
+| C signs or proposes twice in a round | 23,890 | 1 s | FOUND 6 | none |
+| C also signs late and hides | 41,455 | 3 s | FOUND 6 | none |
 | C shows a vote it invented | 2,251 | 0 s | NOT-FOUND 8 | none |
-| B hides votes across ABC to BCD | 1,218,394 | 138 s | FOUND 12 | none |
+| B hides votes across ABC to BCD | 1,218,394 | 84 s | FOUND 12 | none |
 | live: C dishonest, A and B finish | 3,588 | 0 s | pass | none |
 | live: A names a version that is not there | 1,971 | 0 s | pass | none |
-
-**restore**
-
-| scenario | states | time | result | one rule dropped: how it ends, steps |
-| --- | --- | --- | --- | --- |
-| B restored, shown its signatures | 796,882 | 89 s | pass | `restore-unnoticed` SPLIT 8, `restore-noticed-late` SPLIT 8, `restore-own-vote` SPLIT 16 |
-| B restored, marked by the tool | 871,763 | 81 s | pass | none |
 
 **removal**
 
 | scenario | states | time | result | one rule dropped: how it ends, steps |
 | --- | --- | --- | --- | --- |
-| ABC, rounds 1-2, receipts to a3 | 112,914 | 17 s | pass | `receipt-after-promise` MAJORITY-LOST 6, `receipts-not-shown` MAJORITY-LOST 6, `cut-ignores-receipts` MAJORITY-LOST 6, `two-in-a-round` SPLIT 6, `torn-receipts` MAJORITY-LOST 7, `receipt-other-branch` BOTH-STAND 4 |
-| ABC, rounds 1-3 | 920,496 | 140 s | pass | `free-choice` SPLIT 8, `vote-no-promise` SPLIT 11 |
-| live, ABC, rounds 1-3 | 868,320 | 76 s | pass | `refuse-at-vote` STUCK 4 |
-| live, AB to BC, rounds 1-2 | 18,252 | 1 s | pass | none |
-| ABC to BCD, round 1 | 1,551,798 | 200 s | pass | `receipts-not-carried` BOTH-STAND 8, `ignore-taken-receipts` BOTH-STAND 8, `receipt-after-take-over` MAJORITY-LOST 10, `old-votes-count` MAJORITY-LOST 14, `receipts-add` BOTH-STAND 9, `receipt-after-freeze` BOTH-STAND 8 |
-| A to B to C, rounds 1-2 | 14,180 | 1 s | pass | `carry-own-receipts` BOTH-STAND 7, `receipts-not-carried` BOTH-STAND 4 |
-| ABC to ACD to A, no round under ACD | 1,607,572 | 183 s | pass | `only-current-list` MAJORITY-LOST 15, `old-votes-count` MAJORITY-LOST 15 |
+| ABC, rounds 1-2, receipts to a3 | 112,914 | 6 s | pass | `receipt-after-promise` MAJORITY-LOST 6, `receipts-not-shown` MAJORITY-LOST 6, `cut-ignores-receipts` MAJORITY-LOST 6, `two-in-a-round` SPLIT 6, `torn-receipts` MAJORITY-LOST 7, `receipt-other-branch` BOTH-STAND 4 |
+| ABC, rounds 1-3 | 920,496 | 84 s | pass | `free-choice` SPLIT 8, `vote-no-promise` SPLIT 11 |
+| live, ABC, rounds 1-3 | 868,320 | 40 s | pass | `refuse-at-vote` STUCK 4 |
+| live, AB to BC, rounds 1-2 | 18,252 | 0 s | pass | none |
+| ABC to BCD, round 1 | 1,551,798 | 109 s | pass | `receipts-not-carried` BOTH-STAND 8, `ignore-taken-receipts` BOTH-STAND 8, `receipt-after-take-over` MAJORITY-LOST 10, `old-votes-count` MAJORITY-LOST 14, `receipts-add` BOTH-STAND 9, `receipt-after-freeze` BOTH-STAND 8 |
+| A to B to C, rounds 1-2 | 24,240 | 1 s | pass | `carry-own-receipts` BOTH-STAND 7, `receipts-not-carried` BOTH-STAND 4 |
+| R signs receipts, then votes, A to A to R | 929,712 | 49 s | pass | `any-signer-voids` SPLIT 10 |
+| R signs receipts, then votes, AB to AB to BR | 6,393,632 | 299 s | pass | `any-signer-voids` SPLIT 18 |
+| R votes, signs receipts, votes, AR to A to AR | 230,036 | 9 s | pass | none |
+| the finished removal held, AB to C | 66,276 | 2 s | pass | `receipt-after-finished` MAJORITY-LOST 11 |
+| the finished removal held, ABC to BCD | 1,654,762 | 138 s | pass | `receipt-after-finished` MAJORITY-LOST 13 |
+| ABC to ACD to A, no round under ACD | 1,607,572 | 124 s | pass | `only-current-list` MAJORITY-LOST 15, `old-votes-count` MAJORITY-LOST 15 |
+
+**restore**
+
+| scenario | states | time | result | one rule dropped: how it ends, steps |
+| --- | --- | --- | --- | --- |
+| B restored, shown its signatures | 796,882 | 72 s | pass | `restore-unnoticed` SPLIT 8, `restore-noticed-late` SPLIT 8, `restore-own-vote` SPLIT 16 |
+| B restored, marked by the tool | 871,763 | 63 s | pass | none |
+| B restored to before a change of the list | 7,447,130 | 626 s | pass | `restore-any-change` SPLIT 14 |
+| B of two restored, A and a recovery key, AB to BC | 46,276 | 3 s | pass | `restore-key-alone` SPLIT 15 |
 
 **level**
 
 | scenario | states | time | result | one rule dropped: how it ends, steps |
 | --- | --- | --- | --- | --- |
-| ABC to BCD, raise, lower, raise | 691,194 | 32 s | pass | `statement-ages` UNREADABLE 12, `old-list-majority` UNREADABLE 9, `carry-bare` STUCK 5, `new-voters-silent` STUCK 7 |
-| ABC to BCD, the new voters do not read it | 370 | 0 s | STUCK 6 | none |
+| ABC to BCD, two raises of two packages | 2,905,682 | 105 s | pass | `statement-ages` UNREADABLE 9, `old-list-majority` UNREADABLE 9, `carry-bare` STUCK 5, `new-voters-silent` STUCK 7 |
+| ABC to BCD, the new voters do not read it | 799 | 0 s | STUCK 6 | none |
 
 **climb**
 
@@ -545,7 +555,7 @@ text, and three `live` runs, four `bad` runs and one `level` run show what the r
 | --- | --- | --- | --- | --- |
 | finished records, every signer subset | 183,126 | 0 s | pass | `mix-rounds` RECORD, `mix-hashes` RECORD, `other-list` RECORD, `count-non-voter` RECORD, `half-counts` RECORD, `no-carried` CHANGE-RECORD, `no-new-accept` CHANGE-RECORD, `added-missing` CHANGE-RECORD, `old-minority` CHANGE-RECORD, `new-minority` CHANGE-RECORD, `accept-other-list` CHANGE-RECORD |
 
-79 of 79 rule breaks (a group and a rule) are caught. The runs took 8,144 s together, and no process more than 1.2 GB.
+87 of 87 rule breaks (a group and a rule) are caught. The runs took 9,095 s together, and no process more than 2.1 GB.
 
 ### One dishonest voter of three
 
@@ -569,7 +579,8 @@ does not exist. No honest voter moves with such a change, and the other two sign
   usual induction over rounds, inferred).
 - Records share only the list, so one record stands for all (inferred). Sentence 4 says "for the whole owner" because
   the vote for a change reads all of them.
-- The recovery key of an owner with one voter, two removals of one key, a removed key that belongs to a voter, checkpoints, and time.
+- The recovery key of an owner with one voter, two removals of one key, a removed key that belongs to a voter,
+  checkpoints, and time.
 
 ### Bounds
 
