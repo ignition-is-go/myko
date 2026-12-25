@@ -11,9 +11,9 @@ use std::{
 };
 
 use myko_entry::{
-    Act, Beside, ChainHead, ChainId, Decision, DecisionId, Finished, Following, ListRefused,
-    MajorityRefused, Majors, Malformed, NodeId, NodeList, PrincipalId, PublicKey, RecordChange,
-    RecordId, RecordVersion, RemovalRefused, Root,
+    Act, Beside, ChainHead, ChainId, Chains, Decision, DecisionId, Finished, Following,
+    ListRefused, MajorityRefused, Majors, Malformed, NodeId, NodeList, PrincipalId, PublicKey,
+    RecordChange, RecordId, RecordVersion, RemovalRefused, Root,
 };
 
 /// Why a finished decision is not the next one of a line.
@@ -75,7 +75,8 @@ pub struct Line {
     /// The heads that changes of the list name, by chain. They bind every
     /// later voter as its own receipts do.
     bound: BTreeMap<ChainId, BTreeSet<ChainHead>>,
-    removed: BTreeSet<ChainId>,
+    /// The keys that a decision removed, for every root of the owner.
+    removed: BTreeSet<PublicKey>,
     /// The first decision that this build does not read. It signs nothing
     /// above one.
     unread: Option<DecisionId>,
@@ -180,9 +181,9 @@ impl Line {
             .collect()
     }
 
-    /// Whether a decision removed the key of `chain`.
-    pub fn is_removed(&self, chain: &ChainId) -> bool {
-        self.removed.contains(chain)
+    /// Whether a decision removed `key`.
+    pub fn is_removed(&self, key: &PublicKey) -> bool {
+        self.removed.contains(key)
     }
 
     /// Whether `node` was a voter for some place after `place`, or is one now.
@@ -229,7 +230,7 @@ impl Line {
                 }
                 Act::Beside(beside) => self.bind(beside),
                 Act::Removal(removal) => {
-                    self.removed.insert(ChainId::of(&removal.key, &leaf.root));
+                    self.removed.insert(removal.key);
                 }
                 Act::Unknown(_) => {}
             }
@@ -260,8 +261,9 @@ impl Line {
     }
 
     /// Whether `decision`, which this build reads, may be the next one. It is
-    /// judged by the decision and by this line alone.
-    pub fn admits(&self, decision: &Decision) -> Result<(), DecisionRefused> {
+    /// judged by the decision and by this line. A removal of a key is judged by
+    /// the entries that it names as well, which `chains` holds or lacks.
+    pub fn admits(&self, decision: &Decision, chains: &dyn Chains) -> Result<(), DecisionRefused> {
         for leaf in decision.leaves() {
             if leaf.last_in_root != self.last_in(&leaf.root) {
                 return Err(DecisionRefused::NotTheLastOfItsRoot(leaf.root));
@@ -276,6 +278,13 @@ impl Line {
                     return Err(DecisionRefused::Misplaced);
                 }
                 Act::Removal(removal) => {
+                    let has_own_root = decision.leaves().iter().any(|other| {
+                        other.root == Root::Principal(self.owner)
+                            && matches!(&other.act, Act::Removal(it) if it.key == removal.key)
+                    });
+                    if !has_own_root {
+                        return Err(RemovalRefused::OwnRootLeftOut.into());
+                    }
                     let chain = ChainId::of(&removal.key, &leaf.root);
                     removal.verify(
                         self.owner,
@@ -283,6 +292,7 @@ impl Line {
                         self.newest,
                         self.list().1,
                         &self.bound_in(&chain),
+                        chains,
                     )?;
                 }
                 Act::Beside(_) | Act::Unknown(_) => {}

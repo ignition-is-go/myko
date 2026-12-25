@@ -11,7 +11,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use myko_entry::{
     ChainId, Content, Control, Delivery, Entry, EntryId, Finished, FoundPrincipal, Keypair, Link,
-    Majors, Member, Message, Motion, NodeId, NodeList, Place, PrincipalId, PublicKey, Receipt,
+    Majors, Member, Message, Motion, NodeId, NodeList, Opens, Place, PrincipalId, PublicKey, Receipt,
     RecordId, RecordVersion, Roles, Root, Round, Sequence, Signature, Signer, Signs, Starts, Term,
     WallTime,
 };
@@ -384,6 +384,7 @@ fn a_sole_voter_whose_chain_is_forked_decides() -> Outcome {
         let told = Message::Decisions {
             owner: w.owner,
             above: vec![finished],
+            more: false,
         };
         let from = w.mesh.node(a)?.id();
         let _ = w.mesh.node_mut(b)?.answer(from, told)?;
@@ -466,12 +467,15 @@ fn a_late_copy_of_an_old_version_is_refused() -> Outcome {
 
 /// A receipt under another version of the node list does not add to the
 /// ones under this version. Two voters of three cover the entry after the
-/// fork, each under its own list, and that is no majority.
+/// fork, each under its own list, and that is no majority. Two that signed under
+/// the list before it changed are one, also after the change.
 #[test]
 fn receipts_under_different_lists_never_add_up() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
     let reader = w.mesh.start("reader")?;
+    let other_reader = w.mesh.start("another reader")?;
     w.join(reader)?;
+    w.join(other_reader)?;
     let project = w.project;
     let first = w.mesh.write(c, project, "note", "title", b"1")?;
     let covered = w.mesh.write(c, project, "note", "title", b"2")?;
@@ -481,18 +485,12 @@ fn receipts_under_different_lists_never_add_up() -> Outcome {
         Place::Next(Link::after(&head_of(&first)?).ok_or("the chain is full")?),
         &Content::Change(Box::new(change)),
     )?;
-    let receipt = |w: &World, by, list| -> Outcome<Entry> {
-        let receipt = Receipt::new(
-            w.owner,
-            list,
-            w.mesh.node(by)?.id(),
-            vec![head_of(&covered)?],
-            WallTime(1),
-        )
-        .ok_or("one chain")?;
-        w.mesh
-            .forge_content(by, project, &Content::Receipt(receipt))
-    };
+    for who in [a, b] {
+        w.mesh.deliver(who, &first)?;
+        w.mesh.deliver(who, &covered)?;
+    }
+    let one = w.mesh.receipt(a, project)?;
+    let same = w.mesh.receipt(b, project)?;
     let founding = myko_entry::DecisionId::founding(&w.owner);
     // The voters change the list, and it names the same voters.
     let members = [
@@ -501,22 +499,34 @@ fn receipts_under_different_lists_never_add_up() -> Outcome {
         (c, EVERY_ROLE),
         (reader, RECEIPTS),
     ];
-    let changed = w.mesh.change_list(a, w.owner, &members, &[b, c, reader])?;
+    let changed = w
+        .mesh
+        .change_list(a, w.owner, &members, &[b, c, reader, other_reader])?;
     assert!(!changed.is_empty());
     let next = w.mesh.list_known(reader, w.owner)?;
     assert_ne!(next, founding);
-    let held = |w: &World| -> Outcome<bool> {
-        let standing = w.mesh.node(reader)?.standing_of(&covered.header().id());
-        Ok(standing.ok_or("held")?.verdict == Verdict::Accepted)
+    // Another first receipt of b, under the new list.
+    let receipt = Receipt::new(
+        w.owner,
+        next,
+        w.mesh.node(b)?.id(),
+        vec![head_of(&covered)?],
+        WallTime(1),
+    )
+    .ok_or("one chain")?;
+    let opens = Place::First {
+        key: w.mesh.node(b)?.key(),
+        opens: Opens::Under(project),
     };
-    let (one, other) = (receipt(&w, a, founding)?, receipt(&w, b, next)?);
-    for entry in [&first, &covered, &twin, &one, &other] {
-        w.mesh.deliver(reader, entry)?;
+    let other = w.mesh.forge_at(b, opens, &Content::Receipt(receipt))?;
+    for (reader, of_b, holds) in [(reader, &other, false), (other_reader, &same, true)] {
+        for entry in [&first, &covered, &twin, &one, of_b] {
+            w.mesh.deliver(reader, entry)?;
+        }
+        let standing = w.mesh.node(reader)?.standing_of(&covered.header().id());
+        let verdict = standing.ok_or("held")?.verdict;
+        assert_eq!(verdict == Verdict::Accepted, holds, "{verdict:?}");
     }
-    assert!(!held(&w)?);
-    let same = receipt(&w, b, founding)?;
-    w.mesh.deliver(reader, &same)?;
-    assert!(held(&w)?);
     Ok(())
 }
 
@@ -787,6 +797,7 @@ fn a_finished_decision_from_another_is_checked() -> Outcome {
         let message = Message::Decisions {
             owner,
             above: vec![told],
+            more: false,
         };
         let step = w.mesh.node_mut(a)?.answer(from, message)?;
         assert_eq!(!step.outcomes.is_empty(), is_taken);
@@ -1290,6 +1301,7 @@ fn a_node_that_is_told_the_second_decision_first_asks_for_both() -> Outcome {
     let told = Message::Decisions {
         owner,
         above: vec![finished],
+        more: false,
     };
     let step = counted.nodes[2].answer(one, told)?;
     let (_, behind) = step.send.into_iter().next().ok_or("it asks")?;

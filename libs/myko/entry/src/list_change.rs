@@ -473,6 +473,21 @@ impl Beside {
         Self { stated }
     }
 
+    /// What `voter` stated of its receipts under this root. `None` when it is
+    /// not among those that stated them.
+    #[must_use]
+    pub fn stated_by(&self, voter: &NodeId) -> Option<&StatedReceipts> {
+        self.stated
+            .iter()
+            .find(|(by, _)| by == voter)
+            .map(|(_, stated)| stated)
+    }
+
+    /// The last receipt of each voter that stated one.
+    pub fn receipts(&self) -> impl Iterator<Item = EntryId> {
+        self.stated.iter().filter_map(|(_, stated)| stated.receipt)
+    }
+
     /// The heads that the receipts name.
     pub fn heads(&self) -> impl Iterator<Item = &ChainHead> {
         self.stated.iter().flat_map(|(_, stated)| stated.heads())

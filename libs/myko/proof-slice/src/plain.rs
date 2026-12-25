@@ -77,7 +77,43 @@ struct One {
     malformed: bool,
 }
 
+/// What an entry shows of a decision.
+#[derive(Clone, Copy)]
+struct Shown {
+    decision: DecisionId,
+    owner: PrincipalId,
+    /// The list that voted for it.
+    list: DecisionId,
+    below: DecisionId,
+    root: Root,
+    /// The decision before it under that root.
+    before: DecisionId,
+    changes_the_list: bool,
+}
+
+/// Where a decision lies on the line of lists that the node holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lies {
+    /// Its list was in force there.
+    Counts,
+    /// Its list ended, and the node cannot tell whether before it or after.
+    Unknown,
+    Out,
+}
+
+/// What the founding of a thing comes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Founded {
+    Yes,
+    Unknown,
+    Cut,
+}
+
 struct Set {
+    /// The change that ended each list. Of two it is the one that the node held
+    /// first, and that no set tells.
+    next: BTreeMap<DecisionId, DecisionId>,
+    shown: BTreeMap<EntryId, Shown>,
     now: WallTime,
     all: BTreeMap<EntryId, One>,
     linked: BTreeSet<EntryId>,
@@ -92,7 +128,17 @@ pub fn plain<'a>(
     kept: impl IntoIterator<Item = &'a Durable>,
     now: WallTime,
 ) -> BTreeMap<EntryId, Plain> {
-    let set = Set::of(kept, now);
+    plain_on(kept, &BTreeMap::new(), now)
+}
+
+/// As [`plain`], on a node that held the changes `next` first.
+#[must_use]
+pub fn plain_on<'a>(
+    kept: impl IntoIterator<Item = &'a Durable>,
+    next: &BTreeMap<DecisionId, DecisionId>,
+    now: WallTime,
+) -> BTreeMap<EntryId, Plain> {
+    let set = Set::of(kept, next, now);
     set.all
         .values()
         .map(|one| (one.id, set.stands(one)))
@@ -123,7 +169,7 @@ pub fn next_receipt<'a>(
     root: Root,
 ) -> Said {
     // No clock is read.
-    Set::of(kept, WallTime(0)).next_receipt(signer, root)
+    Set::of(kept, &BTreeMap::new(), WallTime(0)).next_receipt(signer, root)
 }
 
 /// What a set says of whether a signer may say what it says.
@@ -142,11 +188,24 @@ enum Cut {
     No,
     /// An entry that is not linked here decides.
     Unknown,
+    /// Whether the removal counts, or what it leaves here, is not known.
+    Waits,
     Yes,
 }
 
+/// One decision that removes a key.
+struct KeyRemoved<'a> {
+    lies: Lies,
+    /// What it says of the root that is asked for.
+    here: Option<&'a KeyRemoval>,
+}
+
 impl Set {
-    fn of<'a>(kept: impl IntoIterator<Item = &'a Durable>, now: WallTime) -> Self {
+    fn of<'a>(
+        kept: impl IntoIterator<Item = &'a Durable>,
+        next: &BTreeMap<DecisionId, DecisionId>,
+        now: WallTime,
+    ) -> Self {
         let kept: Vec<&Durable> = kept.into_iter().collect();
         let openings: BTreeMap<ChainId, (PublicKey, Root)> = kept
             .iter()
@@ -185,6 +244,8 @@ impl Set {
             })
             .collect();
         let mut set = Self {
+            next: next.clone(),
+            shown: BTreeMap::new(),
             now,
             all,
             linked: BTreeSet::new(),
@@ -207,7 +268,7 @@ impl Set {
             .all
             .values()
             .filter(|one| one.root == root && self.in_chain.contains(&one.id) && self.names(one))
-            .filter(|one| self.key_removals(one.chain).is_empty())
+            .filter(|one| self.key_removals(one.key, root).is_empty())
             .map(|one| one.chain)
             .collect();
         for chain in chains {
@@ -430,6 +491,43 @@ impl Set {
                 return;
             }
             (self.linked, self.in_chain, self.permitted) = (linked, in_chain, permitted);
+            self.show();
+        }
+    }
+
+    /// Notes what the permitted entries show of decisions, and what ended each
+    /// list.
+    fn show(&mut self) {
+        let new: Vec<(EntryId, Shown)> = self
+            .said()
+            .filter(|(one, _)| !self.shown.contains_key(&one.id))
+            .filter_map(|(one, content)| {
+                let owner = self.owner(one.root)?;
+                let (leaf, backing) = match content {
+                    Content::Decided(decided) => (decided.leaf.clone(), &decided.backing),
+                    Content::Change(change) => {
+                        let strict = change.authority.decision()?;
+                        (strict.leaf(one.root, Motion::of(change)), &strict.backing)
+                    }
+                    _ => return None,
+                };
+                let shown = Shown {
+                    decision: backing.decision(owner, &leaf),
+                    owner,
+                    list: backing.proof.list,
+                    below: backing.below,
+                    root: one.root,
+                    before: leaf.last_in_root,
+                    changes_the_list: matches!(leaf.act, Act::List(_) | Act::Beside(_)),
+                };
+                Some((one.id, shown))
+            })
+            .collect();
+        for (id, shown) in new {
+            if shown.changes_the_list {
+                self.next.entry(shown.list).or_insert(shown.decision);
+            }
+            self.shown.insert(id, shown);
         }
     }
 
@@ -537,23 +635,129 @@ impl Set {
         }
     }
 
-    /// Every list of `principal` that something permitted makes, by the
-    /// decision that made it.
-    fn lists(&self, principal: PrincipalId) -> BTreeMap<DecisionId, &NodeList> {
+    /// The lists of `principal` in the order of the line that the node holds,
+    /// as far as it holds what each says.
+    fn line(&self, principal: PrincipalId) -> Vec<(DecisionId, &NodeList)> {
         let Some(founding) = self.principal(principal) else {
-            return BTreeMap::new();
+            return Vec::new();
         };
-        self.said()
-            .filter(|(one, _)| one.root == Root::Principal(principal))
-            .filter_map(|(_, content)| match content {
-                Content::Decided(decided) => match &decided.leaf.act {
-                    Act::List(change) => Some((decided.decision(), &change.nodes)),
-                    _ => None,
-                },
+        let mut line = vec![(DecisionId::founding(&principal), &founding.nodes)];
+        while let Some((last, _)) = line.last()
+            && let Some(next) = self.next.get(last)
+            && let Some(nodes) = self.said().find_map(|(one, content)| match content {
+                Content::Decided(decided)
+                    if self
+                        .shown
+                        .get(&one.id)
+                        .is_some_and(|it| it.decision == *next) =>
+                {
+                    match &decided.leaf.act {
+                        Act::List(change) => Some(&change.nodes),
+                        _ => None,
+                    }
+                }
                 _ => None,
             })
-            .chain([(DecisionId::founding(&principal), &founding.nodes)])
-            .collect()
+        {
+            line.push((*next, nodes));
+        }
+        line
+    }
+
+    fn lists(&self, principal: PrincipalId) -> BTreeMap<DecisionId, &NodeList> {
+        self.line(principal).into_iter().collect()
+    }
+
+    /// Where a decision lies. From the change that ended its list the node goes
+    /// down, through all decisions that it holds and through those of a root.
+    fn lies(&self, decision: DecisionId) -> Lies {
+        let of = |asked: DecisionId| {
+            self.shown
+                .values()
+                .filter(move |shown| shown.decision == asked)
+        };
+        let Some(first) = of(decision).next() else {
+            return Lies::Counts;
+        };
+        let Some(end) = self.next.get(&first.list).copied() else {
+            return Lies::Counts;
+        };
+        let mut found = BTreeSet::from([end]);
+        let mut to_do = vec![end];
+        while let Some(at) = to_do.pop() {
+            for shown in of(at).filter(|shown| shown.list == first.list) {
+                for down in [shown.below, shown.before] {
+                    if down != first.list && found.insert(down) {
+                        to_do.push(down);
+                    }
+                }
+            }
+        }
+        if found.contains(&decision) {
+            return Lies::Counts;
+        }
+        let bottom = DecisionId::founding(&first.owner);
+        let shows_all = |root: Option<Root>| {
+            let mut at = end;
+            loop {
+                if at == first.list || at == bottom {
+                    return true;
+                }
+                let Some(shown) = of(at).find(|shown| root.is_none_or(|it| it == shown.root))
+                else {
+                    return false;
+                };
+                if shown.list != first.list {
+                    return true;
+                }
+                at = if root.is_some() {
+                    shown.before
+                } else {
+                    shown.below
+                };
+            }
+        };
+        if shows_all(None) || of(decision).any(|shown| shows_all(Some(shown.root))) {
+            Lies::Out
+        } else {
+            Lies::Unknown
+        }
+    }
+
+    /// Whether the thing at `root` was founded by a node that the owner's list
+    /// named then.
+    fn founded(&self, root: Root) -> Founded {
+        let founding = self.said().find_map(|(one, content)| match content {
+            Content::FoundThing(thing) if one.founds == Some(root) => Some((one, thing.owner)),
+            _ => None,
+        });
+        let Some((founding, owner)) = founding else {
+            return Founded::Yes;
+        };
+        match self.cut(founding) {
+            Cut::Yes => return Founded::Cut,
+            Cut::Waits => return Founded::Unknown,
+            Cut::No | Cut::Unknown => {}
+        }
+        let line = self.line(owner);
+        let names = |nodes: &NodeList| nodes.members().iter().any(|it| it.key == founding.key);
+        let Some(last) = line.iter().rposition(|(_, nodes)| names(nodes)) else {
+            return Founded::Yes;
+        };
+        let was_there = || {
+            line.iter().take(last.saturating_add(1)).any(|(list, _)| {
+                self.shown.values().any(|shown| {
+                    shown.list == *list
+                        && shown.root == root
+                        && self.lies(shown.decision) == Lies::Counts
+                })
+            })
+        };
+        if line.len() == last.saturating_add(1) || was_there() {
+            Founded::Yes
+        } else {
+            Founded::Unknown
+        }
     }
 
     fn list(&self, principal: PrincipalId, name: DecisionId) -> Option<&NodeList> {
@@ -778,7 +982,7 @@ impl Set {
         };
         let others: Vec<_> = self
             .said()
-            .filter(|(other, _)| other.root == one.root)
+            .filter(|(other, _)| other.root == one.root && self.is_in_place(other))
             .filter_map(|(other, content)| match content {
                 Content::Change(other_change) => match other_change.authority.decision() {
                     Some(decision) if same_record(change, other_change) => {
@@ -823,17 +1027,38 @@ impl Set {
         receipt.heads().iter().find(|head| head.chain == chain)
     }
 
-    fn key_removals(&self, chain: ChainId) -> Vec<&KeyRemoval> {
-        self.said()
-            .filter_map(|(one, content)| match content {
-                Content::Decided(decided) => match &decided.leaf.act {
-                    Act::Removal(removal) if ChainId::of(&removal.key, &one.root) == chain => {
-                        Some(&**removal)
-                    }
-                    _ => None,
-                },
-                _ => None,
+    /// Whether the decision that the entry shows, if it shows one, counts.
+    fn is_in_place(&self, one: &One) -> bool {
+        self.shown
+            .get(&one.id)
+            .is_none_or(|shown| self.lies(shown.decision) == Lies::Counts)
+    }
+
+    /// The decisions that remove `key` for the owner of `root`, but for those
+    /// that do not count.
+    fn key_removals(&self, key: PublicKey, root: Root) -> Vec<KeyRemoved<'_>> {
+        let owner = self.owner(root);
+        let mut found: BTreeMap<DecisionId, Option<&KeyRemoval>> = BTreeMap::new();
+        for (one, content) in self.said() {
+            if let Content::Decided(decided) = content
+                && Some(decided.owner) == owner
+                && let Act::Removal(removal) = &decided.leaf.act
+                && removal.key == key
+                && let Some(shown) = self.shown.get(&one.id)
+            {
+                let here = found.entry(shown.decision).or_default();
+                if one.root == root {
+                    *here = Some(removal);
+                }
+            }
+        }
+        found
+            .into_iter()
+            .map(|(decision, here)| KeyRemoved {
+                lies: self.lies(decision),
+                here,
             })
+            .filter(|removed| removed.lies != Lies::Out)
             .collect()
     }
 
@@ -842,9 +1067,12 @@ impl Set {
     /// has to leave it.
     fn cut(&self, one: &One) -> Cut {
         let each: Vec<Cut> = self
-            .key_removals(one.chain)
+            .key_removals(one.key, one.root)
             .iter()
-            .map(|removal| {
+            .map(|removed| {
+                let Some(removal) = removed.here else {
+                    return Cut::Waits;
+                };
                 let leaves: Vec<_> = removal
                     .last()
                     .iter()
@@ -854,36 +1082,75 @@ impl Set {
                     Cut::No
                 } else if leaves.contains(&None) {
                     Cut::Unknown
-                } else {
+                } else if removed.lies == Lies::Counts {
                     Cut::Yes
+                } else {
+                    Cut::Waits
                 }
             })
             .collect();
-        if each.contains(&Cut::Yes) {
-            Cut::Yes
-        } else if each.contains(&Cut::Unknown) {
-            Cut::Unknown
-        } else {
-            Cut::No
-        }
+        [Cut::Yes, Cut::Waits, Cut::Unknown]
+            .into_iter()
+            .find(|cut| each.contains(cut))
+            .unwrap_or(Cut::No)
     }
 
     /// Whether a receipt counts toward a majority: it is below the fork of its
     /// chain, and each removal of its key names a linked entry that is as far.
     fn speaks(&self, signed: &One) -> bool {
         !self.past_a_fork(signed)
-            && self.key_removals(signed.chain).iter().all(|removal| {
-                removal.last().iter().any(|last| {
-                    last.number.get() >= signed.number && self.linked.contains(&last.entry)
+            && self
+                .key_removals(signed.key, signed.root)
+                .iter()
+                .all(|removed| {
+                    removed.here.is_some_and(|removal| {
+                        removal.last().iter().any(|last| {
+                            last.number.get() >= signed.number && self.linked.contains(&last.entry)
+                        })
+                    })
                 })
-            })
+    }
+
+    /// Whether the receipt was signed before its list ended. A majority of the
+    /// voters of the list stated their last receipts for the change that ended
+    /// it, and what one of these signed after that is against its word. The
+    /// others are too few to make a majority.
+    fn is_before_the_end(&self, signed: &One, receipt: &Receipt) -> bool {
+        let Some(end) = self.next.get(&receipt.list) else {
+            return true;
+        };
+        let part = self.said().find_map(|(one, content)| match content {
+            Content::Decided(decided)
+                if one.root == signed.root
+                    && self
+                        .shown
+                        .get(&one.id)
+                        .is_some_and(|it| it.decision == *end) =>
+            {
+                match &decided.leaf.act {
+                    Act::Beside(beside) => Some(beside),
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
+        let Some(part) = part else {
+            return false;
+        };
+        part.stated_by(&receipt.signer).is_none_or(|stated| {
+            stated
+                .receipt
+                .filter(|last| self.linked.contains(last))
+                .and_then(|last| self.all.get(&last))
+                .is_some_and(|last| signed.number <= last.number)
+        })
     }
 
     /// Left by every removal of its key, and below the fork of its chain or
     /// covered by a majority of the voters of one list, each of which speaks
     /// for the first branch it named there.
     fn counts(&self, one: &One) -> bool {
-        self.cut(one) != Cut::Yes
+        matches!(self.cut(one), Cut::No | Cut::Unknown)
             && (!self.past_a_fork(one)
                 || self
                     .speaking_for(one)
@@ -926,7 +1193,10 @@ impl Set {
         let mut named: Vec<(u64, &ChainHead)> = self
             .receipts(one.root)
             .filter(|(signed, receipt)| {
-                signed.key == voter && receipt.list == list && self.speaks(signed)
+                signed.key == voter
+                    && receipt.list == list
+                    && self.speaks(signed)
+                    && self.is_before_the_end(signed, receipt)
             })
             .filter_map(|(signed, receipt)| {
                 Some((signed.number, Self::head_of(receipt, one.chain)?))
@@ -996,8 +1266,20 @@ impl Set {
                 Plain::Refused
             };
         }
+        if !self.is_in_place(one) {
+            return Plain::Refused;
+        }
+        match self.founded(one.root) {
+            _ if matches!(&one.says, Some(Content::Decided(_))) => {}
+            Founded::Yes => {}
+            Founded::Unknown => return Plain::Refused,
+            Founded::Cut => return Plain::Held,
+        }
         let forked = self.past_a_fork(one);
         let cut = self.cut(one);
+        if cut == Cut::Waits && !matches!(&one.says, Some(says) if self.is_old_news(one, says)) {
+            return Plain::Refused;
+        }
         let Some(says) = &one.says else {
             if one.is_header && cut == Cut::Yes {
                 return Plain::Held;

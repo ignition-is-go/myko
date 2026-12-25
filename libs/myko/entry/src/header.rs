@@ -128,22 +128,26 @@ pub struct ChainHead {
 
 impl ChainHead {
     pub(crate) fn write_all(heads: &[Self], writer: &mut Writer) {
-        writer.list(heads, |writer, head| {
-            writer
-                .text(&head.chain.to_string())
-                .u64(head.number.get())
-                .text(&head.entry.to_string());
-        });
+        writer.list(heads, |writer, head| head.write(writer));
+    }
+
+    pub(crate) fn write(&self, writer: &mut Writer) {
+        writer
+            .text(&self.chain.to_string())
+            .u64(self.number.get())
+            .text(&self.entry.to_string());
     }
 
     pub(crate) fn read_all(reader: &mut Reader<'_>) -> Result<Vec<Self>, Malformed> {
-        reader.list("the heads", |reader| {
-            Ok(Self {
-                chain: ChainId::parse(reader.text("a head's chain")?)?,
-                number: Sequence::new(reader.u64("a head's number")?)
-                    .ok_or(Malformed::Invalid("chain numbers start at 1"))?,
-                entry: EntryId::parse(reader.text("a head's entry")?)?,
-            })
+        reader.list("the heads", Self::read)
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
+            chain: ChainId::parse(reader.text("a head's chain")?)?,
+            number: Sequence::new(reader.u64("a head's number")?)
+                .ok_or(Malformed::Invalid("chain numbers start at 1"))?,
+            entry: EntryId::parse(reader.text("a head's entry")?)?,
         })
     }
 }

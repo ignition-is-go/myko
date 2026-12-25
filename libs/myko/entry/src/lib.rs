@@ -36,7 +36,7 @@ pub use content::{
     Receipt, Salt, Sealed, Seen, WallTime,
 };
 pub use decision::{
-    Act, Backing, Decided, Decision, Finished, Leaf, RecordChange, Strict, Unknown,
+    Act, Backing, Decided, Decision, Finished, Leaf, RecordChange, StepDown, Strict, Unknown,
 };
 pub use entry::{
     Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified, stored,
@@ -50,7 +50,7 @@ pub use id::{
     ChainId, DecisionId, EntryId, KeylessId, MigrationId, NodeId, PrincipalId, Root, ThingId,
 };
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
-pub use key_removal::{Cut, KeyRemoval, RemovalRefused};
+pub use key_removal::{Chains, Cut, KeyRemoval, RemovalRefused};
 pub use level::{CONTROL, Control, Majors};
 pub use list_change::{
     Acceptance, Beside, ListChange, ListRefused, ReceiptStatement, StatedReceipts,
@@ -58,8 +58,8 @@ pub use list_change::{
 pub use mark::{Mark, Marked, StartId};
 pub use reads::{Following, SignedReads};
 pub use rounds::{
-    Keeps, Kept, KeptVote, Message, Motion, OwnRound, Promise, Proposal, RecordId, Said, Term,
-    Wants,
+    Keeps, Kept, KeptVote, Message, Motion, NextList, OtherList, OwnRound, Promise, Proposal,
+    RecordId, Said, Term, Wants,
 };
 pub use statement::{
     Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,

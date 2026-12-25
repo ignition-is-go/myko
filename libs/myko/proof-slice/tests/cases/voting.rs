@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use myko_entry::{
-    Act, Content, Decided, Decision, DecisionId, Entry, FoundPrincipal, Keypair, ListChange,
+    Act, ChainId, Content, Decided, Decision, DecisionId, Entry, FoundPrincipal, Keypair, ListChange,
     MajorityRefused, Message, NodeId, NodeList, Opened, RecordVersion, Roles, Root, Signer as _,
     Signs,
 };
@@ -418,6 +418,11 @@ fn designated_node_change() -> Outcome {
     let _ = first_of_c;
     w.mesh.relay(a, walker, &entry.header().chain(), None)?;
     assert_eq!(w.mesh.list_known(walker, owner)?, second);
+    // The founder of the project left with that change. The part of it under
+    // the project says that the project was there before.
+    assert_ne!(w.mesh.shelf(walker, &later)?, Some(Shelf::Accepted));
+    let of_a = ChainId::of(&w.mesh.node(a)?.key(), &project);
+    w.mesh.relay(a, walker, &of_a, None)?;
     assert_eq!(w.mesh.shelf(walker, &later)?, Some(Shelf::Accepted));
     w.mesh
         .relay(a, walker, &under_old_list.header().chain(), None)?;

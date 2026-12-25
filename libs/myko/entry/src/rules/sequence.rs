@@ -3,10 +3,10 @@
 
 use super::*;
 use crate::{
-    Acceptance, Act, Backing, Ballot, Beside, Cut, Decided, Decision, Delivery, Finished, Keeps,
-    Kept, KeptVote, KeyRemoval, Leaf, ListChange, ListRefused, Marked, Message, OwnRound, Promise,
-    Proof, Proposal, ReceiptStatement, RecordChange, RemovalRefused, Round, Said, SignedReads,
-    StatedReceipts, Strict, Term, Vote, Wants, bytes::Reader,
+    Acceptance, Act, Backing, Ballot, Beside, Chains, Cut, Decided, Decision, Delivery, Finished,
+    Keeps, Kept, KeptVote, KeyRemoval, Leaf, ListChange, ListRefused, Marked, Message, NextList,
+    OtherList, OwnRound, Promise, Proof, Proposal, ReceiptStatement, RecordChange, RemovalRefused,
+    Round, Said, SignedReads, StatedReceipts, StepDown, Strict, Term, Vote, Wants, bytes::Reader,
 };
 
 fn owner() -> PrincipalId {
@@ -486,6 +486,7 @@ fn decided_after(
     let message = Message::Decisions {
         owner: owner(),
         above: vec![finished(decision, &[1, 2])],
+        more: false,
     };
     let bytes = message.encode();
     assert_eq!(Message::decode(&bytes)?, message);
@@ -676,6 +677,7 @@ fn a_mark_is_shown_to_voters_alone() -> Outcome {
     let message = Message::Decisions {
         owner: owner(),
         above: vec![finished(&whole, &[1])],
+        more: false,
     };
     assert_eq!(
         Message::decode(&message.encode()),
@@ -972,6 +974,40 @@ fn head_of(entries: &[Delivery], at: usize) -> Result<ChainHead, Box<dyn Error>>
     Ok(entry.header().head().ok_or("a linked entry")?)
 }
 
+/// The entries that whoever judges a removal holds.
+struct Holds<'a>(&'a [Delivery]);
+
+impl Holds<'_> {
+    fn at(&self, head: &ChainHead) -> Option<&crate::SignedHeader> {
+        self.0
+            .iter()
+            .map(Delivery::header)
+            .find(|header| header.head() == Some(*head))
+    }
+}
+
+impl Chains for Holds<'_> {
+    fn leads_to(&self, head: &ChainHead, ancestor: &ChainHead) -> Option<bool> {
+        let mut at = *head;
+        while at.number > ancestor.number {
+            let Place::Next(link) = &self.at(&at)?.fields().place else {
+                return Some(false);
+            };
+            at = self
+                .0
+                .iter()
+                .find(|entry| entry.header().id() == link.previous())?
+                .header()
+                .head()?;
+        }
+        Some(at == *ancestor)
+    }
+
+    fn holds(&self, head: &ChainHead) -> bool {
+        self.at(head).is_some()
+    }
+}
+
 /// A removal keeps its word: it names every receipted entry that it cuts, or
 /// it cuts none.
 #[test]
@@ -986,18 +1022,19 @@ fn a_removal_of_a_key_says_which_receipts_it_cuts() -> Outcome {
     let removes = |cut,
                    last: Vec<ChainHead>,
                    stated: &[(u8, &StatedReceipts)],
-                   brought: &[Delivery],
+                   held: &[Delivery],
                    bound: &[ChainHead]| {
         let stated = stated
             .iter()
             .map(|(seed, part)| (states(*seed, std::slice::from_ref(*part)), (*part).clone()))
             .collect();
-        KeyRemoval::new(key(9).public(), cut, last, stated, brought.to_vec()).verify(
+        KeyRemoval::new(key(9).public(), cut, last, stated).verify(
             owner(),
             root,
             first_list(),
             &nodes,
             bound,
+            &Holds(held),
         )
     };
     let third = receipts(root, vec![at(2)?]);
@@ -1010,33 +1047,11 @@ fn a_removal_of_a_key_says_which_receipts_it_cuts() -> Outcome {
         removes(keeps(), vec![at(2)?], &whole, &entries, &[]),
         Ok(())
     );
-    // The third entry has the receipt of one voter alone, so it comes along.
-    assert_eq!(
-        removes(
-            keeps(),
-            vec![at(2)?],
-            &whole,
-            entries.get(2..).ok_or("one")?,
-            &[]
-        ),
-        Ok(())
-    );
+    // A voter without the entries cannot judge it, and does not refuse it.
     assert_eq!(
         removes(keeps(), vec![at(2)?], &whole, &[], &[]),
         Err(RemovalRefused::EntriesMissing(at(2)?))
     );
-    // The first entry has no other one that shows that it is missing.
-    let (first, none) = (receipts(root, vec![at(0)?]), receipts(root, Vec::new()));
-    let by_one = [(1, &first), (2, &none)];
-    for (brought, expected) in [
-        (entries.get(..1).ok_or("one")?, Ok(())),
-        (&[], Err(RemovalRefused::EntriesMissing(at(0)?))),
-    ] {
-        assert_eq!(
-            removes(keeps(), vec![at(0)?], &by_one, brought, &[]),
-            expected
-        );
-    }
     assert_eq!(
         removes(keeps(), vec![at(1)?], &whole, &entries, &[]),
         Err(RemovalRefused::CutsFinished(at(2)?))
@@ -1089,21 +1104,6 @@ fn a_removal_of_a_key_says_which_receipts_it_cuts() -> Outcome {
         removes(keeps(), vec![other_chain], &whole, &entries, &[]),
         Err(RemovalRefused::OtherChain)
     );
-    let mut forged = entries.clone();
-    let foreign = crate::Unsigned::new(
-        RuleSet::CURRENT,
-        Starts(1),
-        Place::Next(Link::after(&at(1)?).ok_or("a full chain")?),
-        &change(motion("note", "x")?.edit, Authority::Relaxed),
-        Salt([1; 32]),
-    )
-    .sign(&key(8));
-    let bad = foreign.header().id();
-    forged.push(Delivery::Full(foreign));
-    assert_eq!(
-        removes(keeps(), vec![at(2)?], &whole, &forged, &[]),
-        Err(RemovalRefused::BadEntry(bad))
-    );
     Ok(())
 }
 
@@ -1145,7 +1145,6 @@ fn what_a_decision_holds_is_named_once_in_order() -> Outcome {
             (states(1, parts), part.clone()),
             (states(2, parts), part.clone()),
         ],
-        Vec::new(),
     )));
     for (act, why) in [
         (
@@ -1170,6 +1169,7 @@ fn what_a_decision_holds_is_named_once_in_order() -> Outcome {
                 proof: Proof::new(first_list(), round(1, 1), Vec::new()),
                 decision: whole,
             }],
+            more: false,
         };
         assert_eq!(Message::decode(&message.encode())?, message);
         let read = Message::decode(&swap(&message.encode())?);
@@ -1240,6 +1240,7 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
         Message::Decisions {
             owner,
             above: vec![below],
+            more: true,
         },
         Message::Behind { owner, finished },
         ask(Wants::default()),
@@ -1261,7 +1262,58 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
                 &key(1),
             )),
         }),
+        Message::Lacks {
+            owner,
+            head: head("one", 2)?,
+            after: Some(head("one", 1)?),
+        },
+        Message::Entries {
+            owner,
+            head: head("one", 2)?,
+            entries: chain(None, 2, 1)?,
+        },
+        Message::Leads {
+            owner,
+            from: x.id(),
+            to: finished,
+        },
+        Message::Way {
+            owner,
+            from: x.id(),
+            steps: vec![x.step()],
+        },
     ])
+}
+
+/// A step down gives the name of the decision that it is from, and of no other.
+#[test]
+fn a_step_down_names_the_decision_above() -> Outcome {
+    let whole = decision(vec![changes(thing("thing"), motion("note", "x")?)])?;
+    let other = decision(vec![changes(thing("thing"), motion("note", "y")?)])?;
+    assert_eq!(whole.step().below, whole.below());
+    assert_eq!(whole.step().from(owner()), whole.id());
+    assert_ne!(other.step().from(owner()), whole.id());
+    let moved = StepDown {
+        below: other.id(),
+        ..whole.step()
+    };
+    assert_ne!(moved.from(owner()), whole.id());
+    Ok(())
+}
+
+/// What a node writes down of the lists that it follows is found by its name.
+#[test]
+fn the_next_list_is_noted_by_the_list_before() -> Outcome {
+    let next = NextList {
+        list: first_list(),
+        next: decision_id("next"),
+    };
+    assert_eq!(NextList::of_name(&next.name())?, Some(next.list));
+    let other = OtherList::name(&next.next);
+    assert!(OtherList::is_name(&other));
+    assert_eq!(NextList::of_name(&other)?, None);
+    assert!(!OtherList::is_name(&next.name()));
+    Ok(())
 }
 
 /// Every message has one form in bytes. The vector is the hash of all of
@@ -1284,7 +1336,7 @@ fn messages_reproduce_their_vector() -> Outcome {
     }
     assert_eq!(
         Digest::of("vector", &all).to_string(),
-        "blake3:480a8f62ea3aae91f7ffaa28a0db29e67889edb2d45b7e345fe7fdc52bbc5791"
+        "blake3:1959e479ac3dfb3de81d0c9b8ce6865c1d3b98726a6e14ce41b2ab95719e915f"
     );
     Ok(())
 }

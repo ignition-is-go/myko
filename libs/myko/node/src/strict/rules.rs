@@ -94,6 +94,20 @@ fn seat(voter: &Voter, node: u8) -> Seat<'_, Keypair> {
         key: Box::leak(Box::new(key(node))),
         admission: HERE,
         marks: Box::leak(Box::new(Marks::new(MARK.start, None))),
+        chains: &NoEntries,
+    }
+}
+
+/// A voter that holds no entry.
+struct NoEntries;
+
+impl myko_entry::Chains for NoEntries {
+    fn leads_to(&self, _: &ChainHead, _: &ChainHead) -> Option<bool> {
+        None
+    }
+
+    fn holds(&self, _: &ChainHead) -> bool {
+        false
     }
 }
 
@@ -788,34 +802,32 @@ fn a_change_of_the_list_has_a_part_for_each_root() -> Outcome {
         above(&line, acts)
     };
     let whole = changes(&[own, root()])?;
-    assert_eq!(line.admits(&whole), Ok(()));
+    assert_eq!(line.admits(&whole, &NoEntries), Ok(()));
     assert_eq!(
-        line.admits(&changes(&[own])?),
+        line.admits(&changes(&[own])?, &NoEntries),
         Err(DecisionRefused::List(ListRefused::RootLeftOut))
     );
 
     let mut after = fresh(&[A, B, C])?.line;
     after.add(&sets(&after, "x")?);
-    let removes = |line: &Line| -> Outcome<_> {
-        let part = empty(&root());
-        let both = [A, B].map(|voter| {
-            let parts = std::slice::from_ref(&part);
-            (states(line.newest(), voter, parts), part.clone())
+    let removes = |line: &Line, roots: &[Root]| -> Outcome<_> {
+        let parts: Vec<_> = roots.iter().map(empty).collect();
+        let acts = parts.iter().map(|part| {
+            let both = [A, B].map(|voter| (states(line.newest(), voter, &parts), part.clone()));
+            let removal = KeyRemoval::new(gone, Cut::KeepsFinished, Vec::new(), both.to_vec());
+            (part.root, Act::Removal(Box::new(removal)))
         });
-        let removal = KeyRemoval::new(
-            gone,
-            Cut::KeepsFinished,
-            Vec::new(),
-            both.to_vec(),
-            Vec::new(),
-        );
-        let removal = (root(), Act::Removal(Box::new(removal)));
-        Ok(line.admits(&above(line, vec![removal])?))
+        Ok(line.admits(&above(line, acts.collect())?, &NoEntries))
     };
-    assert_eq!(removes(&after)?, Ok(()));
+    assert_eq!(removes(&after, &[own, root()])?, Ok(()));
+    // It holds for the owner, so the owner's own root has a part of it.
+    assert_eq!(
+        removes(&after, &[root()])?,
+        Err(DecisionRefused::Removal(RemovalRefused::OwnRootLeftOut))
+    );
     after.add(&whole);
     assert_eq!(
-        removes(&after)?,
+        removes(&after, &[own, root()])?,
         Err(DecisionRefused::Removal(RemovalRefused::CutsFinished(head)))
     );
     Ok(())
@@ -837,7 +849,7 @@ fn a_change_goes_on_top_of_the_last_one() -> Outcome {
             act: Act::Change(Box::new(change)),
         };
         let decision = Decision::new(owner(), line.newest(), Salt([4; 32]), vec![leaf]);
-        Ok(line.admits(&decision.ok_or("a decision")?))
+        Ok(line.admits(&decision.ok_or("a decision")?, &NoEntries))
     };
     let next = RecordChange {
         last: x.id(),
@@ -874,7 +886,7 @@ fn a_change_goes_on_top_of_the_last_one() -> Outcome {
     }
     // Another record under the same root starts at its first version.
     let other = above(&line, vec![change(&line, motion("other", "x")?)?])?;
-    assert_eq!(line.admits(&other), Ok(()));
+    assert_eq!(line.admits(&other, &NoEntries), Ok(()));
     Ok(())
 }
 
@@ -894,12 +906,12 @@ fn a_change_that_nobody_reads_is_not_decided() -> Outcome {
     };
     let decision = above(&line, vec![change(&line, unread)?])?;
     assert!(matches!(
-        line.admits(&decision),
+        line.admits(&decision, &NoEntries),
         Err(DecisionRefused::Unsound(_))
     ));
     // A control type that this build does not know is for later builds.
     let later = above(&line, vec![change(&line, other_control)?])?;
-    assert_eq!(line.admits(&later), Ok(()));
+    assert_eq!(line.admits(&later, &NoEntries), Ok(()));
     Ok(())
 }
 
@@ -912,6 +924,7 @@ fn a_voter_signs_nothing_above_a_change_that_it_does_not_read() -> Outcome {
     let mut bytes = Message::Decisions {
         owner: owner(),
         above: vec![x],
+        more: false,
     }
     .encode();
     let kind = b"change";
@@ -945,7 +958,7 @@ fn a_level_carries_what_a_majority_reads() -> Outcome {
     let two = [("app", 2)];
     let of = |line: &Line, raises: &[(&str, u32)], ready| -> Outcome<_> {
         let decision = above(line, vec![change(line, level(raises, ready)?)?])?;
-        Ok((line.admits(&decision), decision))
+        Ok((line.admits(&decision, &NoEntries), decision))
     };
     let first = founding();
     for (ready, voters) in [

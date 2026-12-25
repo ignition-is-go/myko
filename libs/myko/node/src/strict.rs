@@ -12,9 +12,9 @@
 use std::collections::BTreeMap;
 
 use myko_entry::{
-    Admission, Ballot, Decided, Decision, DecisionId, Finished, Kept, KeptVote, MajorityRefused,
-    Marked, Message, NodeId, OwnRound, Promise, Proof, Proposal, PublicKey, Round, Signer, Term,
-    Vote, WallTime, is_majority,
+    Admission, Ballot, ChainHead, Chains, Decided, Decision, DecisionId, Finished, Kept, KeptVote,
+    MajorityRefused, Marked, Message, NodeId, OwnRound, Promise, Proof, Proposal, PublicKey,
+    RemovalRefused, Round, Signer, Term, Vote, WallTime, is_majority,
 };
 
 use crate::{
@@ -53,6 +53,9 @@ pub enum Unsigned {
     /// The list in force does not name it with the admission that it has now,
     /// or a finished decision or the proposal has a form it does not read.
     MayNot,
+    /// It lacks the entries up to this one, which a removal of a key names. So
+    /// it cannot judge the removal yet.
+    Lacks(ChainHead),
     Refused(ProposalRefused),
 }
 
@@ -114,6 +117,8 @@ pub struct Seat<'a, S> {
     pub key: &'a S,
     pub admission: Admission,
     pub marks: &'a Marks,
+    /// The entries that this node holds.
+    pub chains: &'a dyn Chains,
 }
 
 impl<S: Signer> Seat<'_, S> {
@@ -250,8 +255,13 @@ impl<S: Signer> Seat<'_, S> {
         {
             return Err(ProposalRefused::SecondInRound.into());
         }
-        line.admits(decision)?;
-        Ok(())
+        line.admits(decision, self.chains)
+            .map_err(|refused| match refused {
+                DecisionRefused::Removal(RemovalRefused::EntriesMissing(head)) => {
+                    Unsigned::Lacks(head)
+                }
+                refused => refused.into(),
+            })
     }
 
     fn kept_with(&self, proposal: &Proposal, now: WallTime) -> KeptVote {
@@ -271,7 +281,7 @@ impl<S: Signer> Seat<'_, S> {
         &self,
         decision: Decision,
     ) -> Result<(Finished, Option<OwnRound>), ProposalRefused> {
-        self.voter.line.admits(&decision)?;
+        self.voter.line.admits(&decision, self.chains)?;
         let (list, _) = self.voter.line.list();
         let own = self.voter.own_round();
         let round = own.unwrap_or(Round {

@@ -13,18 +13,21 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry as MapEntry};
 use myko_entry::{
     Acceptance, Act, Admission, Authority, Backing, Beside, ChainHead, ChainId, Content, Control,
     Cut, Decided, Decision, DecisionId, Entry, EntryId, Finished, Following, Keeps, KeptVote,
-    KeyRemoval, Leaf, ListChange, ListRefused, Majors, Marked, Message, Motion, NodeId, NodeList,
-    OwnRound, PrincipalId, PublicKey, ReceiptStatement, RecordChange, RecordId, RecordVersion,
-    RemovalRefused, Root, Round, Said, Salt, Sequence, SignedReads, Signer, StatedReceipts, Strict,
-    Term, WallTime, Wants, is_majority,
+    KeyRemoval, Leaf, ListChange, ListRefused, Majors, Marked, Message, Motion, NextList, NodeId,
+    NodeList, OtherList, OwnRound, PrincipalId, PublicKey, ReceiptStatement, RecordChange,
+    RecordId, RecordVersion, RemovalRefused, Root, Round, Said, Salt, SignedReads, Signer,
+    StatedReceipts, Strict, Term, WallTime, Wants, is_majority,
 };
 use myko_journal::{Journal, JournalError, Note};
 
-use super::{Draft, Node, Target, WriteError};
+use super::{
+    Draft, Node, Takes, Target, WriteError,
+    handing::{Descent, TwoLists},
+};
 use crate::{
     level::LevelRefused,
     line::{DecisionRefused, LastChange, Line, NotTaken},
-    standing::engine::Engine,
+    standing::engine::{Engine, Moves},
     strict::{Attempt, Choice, ProposalRefused, Seat, Unsigned, Voter},
     verdict::Verdict,
 };
@@ -81,6 +84,10 @@ pub enum Outcome {
     /// it signs nothing toward a decision and no receipt, until a decision that
     /// is made without it adds it again.
     Forgotten(Marked),
+    /// Another finished change follows a list that this node holds a change of.
+    /// It does not take it, and keeps it as proof. [`Node::two_lists`] has all
+    /// of them.
+    TwoLists(TwoLists),
 }
 
 /// What a removal of a key does to the work that is finished.
@@ -90,7 +97,9 @@ pub enum Removing {
     /// node accepts of the chain, when that has one branch.
     KeepsFinished,
     /// It leaves what is up to these entries, one for each branch, and cuts
-    /// receipted work after them. The decision lists what it cuts.
+    /// receipted work after them. The decision lists what it cuts. With no
+    /// entry it cuts the whole chain. If the key founded the thing there, the
+    /// thing is gone with all that is under it.
     Here(Vec<ChainHead>),
 }
 
@@ -200,7 +209,7 @@ struct Trying {
 /// What this node keeps of each owner's sequence, and what it tries.
 #[derive(Default)]
 pub struct Deciding {
-    voters: BTreeMap<PrincipalId, Voter>,
+    pub voters: BTreeMap<PrincipalId, Voter>,
     tries: BTreeMap<PrincipalId, Trying>,
     /// The nodes that this one told that it is behind, since it learned
     /// anything last. It tells them again once it does, and then they send
@@ -208,6 +217,8 @@ pub struct Deciding {
     told_behind: BTreeMap<PrincipalId, BTreeSet<NodeId>>,
     /// The finished decisions that no entry is known to carry whole.
     uncarried: BTreeMap<DecisionId, Finished>,
+    /// The way down from the end of a list that this node is behind.
+    pub descents: BTreeMap<PrincipalId, Descent>,
     /// Notes that the next commit takes along.
     with_next: Vec<Note>,
 }
@@ -217,9 +228,13 @@ pub struct Loaded {
     pub admission: Option<Admission>,
     finished: BTreeMap<PrincipalId, BTreeMap<u64, Finished>>,
     kept: Vec<(PrincipalId, Keeps, Vec<u8>)>,
+    /// Which change follows each list.
+    next: BTreeMap<DecisionId, DecisionId>,
+    /// The changes of a list beside those.
+    others: Vec<Finished>,
 }
 
-fn unreadable(malformed: impl std::fmt::Display) -> JournalError {
+pub fn unreadable(malformed: impl std::fmt::Display) -> JournalError {
     JournalError(format!("what a voter kept: {malformed}"))
 }
 
@@ -232,17 +247,29 @@ impl Loaded {
             admission: None,
             finished: BTreeMap::new(),
             kept: Vec::new(),
+            next: BTreeMap::new(),
+            others: Vec::new(),
         };
         for Note { name, value } in notes {
             if name == Admission::NAME {
                 loaded.admission = Some(Admission::decode(&value).map_err(unreadable)?);
             } else if let Some((owner, place)) = Finished::place_of(&name).map_err(unreadable)? {
                 let finished = Finished::decode(&value).map_err(unreadable)?;
+                if finished.decision.list().is_some() {
+                    let list = finished.proof.list;
+                    loaded.next.insert(list, finished.decision.id());
+                }
                 loaded
                     .finished
                     .entry(owner)
                     .or_default()
                     .insert(place, finished);
+            } else if let Some(list) = NextList::of_name(&name).map_err(unreadable)? {
+                let next = DecisionId::decode(&value).map_err(unreadable)?;
+                loaded.next.entry(list).or_insert(next);
+            } else if OtherList::is_name(&name) {
+                let other = Finished::decode(&value).map_err(unreadable)?;
+                loaded.others.push(other);
             } else {
                 let (keeps, owner) = Keeps::of_name(&name)
                     .map_err(unreadable)?
@@ -253,9 +280,18 @@ impl Loaded {
         Ok(loaded)
     }
 
+    /// Which change follows each list, as this node first held it.
+    pub fn next_lists(&mut self) -> BTreeMap<DecisionId, DecisionId> {
+        std::mem::take(&mut self.next)
+    }
+
     /// Puts each line together over the foundings that `engine` holds.
-    pub fn over(self, engine: &Engine) -> Result<Deciding, JournalError> {
+    pub fn over(self, engine: &mut Engine) -> Result<Deciding, JournalError> {
         let mut deciding = Deciding::default();
+        for other in self.others {
+            let owner = other.decision.owner();
+            engine.know_another(owner, other.proof.list, other.decision.id());
+        }
         for (owner, finished) in self.finished {
             let voter = deciding
                 .voter(engine, owner)
@@ -335,6 +371,20 @@ impl Deciding {
     pub fn take_with_next(&mut self) -> Vec<Note> {
         std::mem::take(&mut self.with_next)
     }
+
+    /// Takes back notes of a decision that came to nothing. What waits here for
+    /// other owners says what this node signed, and has to be stored.
+    fn take_back(&mut self, notes: &[Note]) {
+        self.with_next.retain(|waits| !notes.contains(waits));
+    }
+
+    /// Whether this node was asked for a list on which `node` votes.
+    pub fn wants_as_voter(&self, owner: &PrincipalId, node: &NodeId) -> bool {
+        self.tries
+            .get(owner)
+            .and_then(|trying| trying.wishes.list.as_ref())
+            .is_some_and(|nodes| nodes.voter(node).is_some())
+    }
 }
 
 /// What a free proposer has for the next place.
@@ -408,6 +458,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Asks the voters to remove `key` under `root`. A removal comes before
     /// every other change that this node was asked for.
+    ///
+    /// The removal holds under every root of that owner, also under one that
+    /// the key founds later. `removing` says what is left under `root`. Under
+    /// each other root that this node or a voter knows work of the key in, what
+    /// is finished stays.
     ///
     /// # Errors
     ///
@@ -555,8 +610,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Step::default());
         }
         // NOTE(ts): decisions prove themselves, so anybody may bring them.
-        if let Message::Decisions { above, .. } = message {
-            return self.told(owner, from, above);
+        if let Message::Decisions { above, more, .. } = message {
+            return self.told(owner, from, &above, more);
+        }
+        if let Message::Way {
+            from: at, steps, ..
+        } = message
+        {
+            return Ok(self.takes_the_way(owner, from, at, &steps));
+        }
+        if let Message::Leads { from: at, to, .. } = message {
+            return Ok(self.shows_the_way(owner, from, at, to)?);
         }
         if let Message::Stated { finished, said, .. } = message {
             return self.hears(owner, from, finished, said);
@@ -631,9 +695,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     |finished| self.decided(owner, finished),
                 )
             }
-            Message::Decisions { .. } | Message::Behind { .. } | Message::Stated { .. } => {
-                Ok(Step::default())
+            Message::Lacks { head, after, .. } => {
+                Ok(self.brings_entries(owner, from, head, after)?)
             }
+            Message::Entries { head, entries, .. } => {
+                self.takes_entries(owner, from, head, entries)
+            }
+            Message::Decisions { .. }
+            | Message::Behind { .. }
+            | Message::Stated { .. }
+            | Message::Leads { .. }
+            | Message::Way { .. } => Ok(Step::default()),
         }
     }
 
@@ -658,7 +730,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Says to `to` what the newest decision is that this node holds.
-    fn falls_behind(&mut self, owner: PrincipalId, to: NodeId) -> Step {
+    pub(super) fn falls_behind(&mut self, owner: PrincipalId, to: NodeId) -> Step {
         let told = self.deciding.told_behind.entry(owner).or_default();
         told.insert(to);
         Step::sending(to, self.behind(owner))
@@ -810,6 +882,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             key: &self.identity.key,
             admission: self.admission,
             marks: &self.marks,
+            chains: &self.engine,
         })
     }
 
@@ -906,6 +979,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .brings_only(owner, from, proposal.decision.below())?
                 .into()),
             Err(Unsigned::MayNot) => Ok(Step::default()),
+            Err(Unsigned::Lacks(head)) => Ok(self.asks_for_entries(owner, [from], head)),
             Err(Unsigned::Refused(why)) => Ok(Outcome::Refused(why).into()),
             Ok((own, kept, vote)) => {
                 let decision = kept.decision.id();
@@ -959,7 +1033,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut parts = Vec::new();
         let votes = self.seat(owner).is_some_and(|seat| seat.votes());
         if votes && let Some(roots) = &wants.receipts {
-            parts = self.own_receipts(roots);
+            parts = self.own_receipts(owner, roots);
         }
         let Some(seat) = self.seat(owner) else {
             return said;
@@ -1021,12 +1095,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The newest receipts of this node, for each of `roots` and for each root
-    /// that it signed any under.
-    fn own_receipts(&mut self, roots: &BTreeSet<Root>) -> Vec<StatedReceipts> {
+    /// of `owner` that it signed any under.
+    fn own_receipts(&mut self, owner: PrincipalId, roots: &BTreeSet<Root>) -> Vec<StatedReceipts> {
         let key = self.key();
         let all: BTreeSet<Root> = self
             .engine
-            .roots_of(&key)
+            .roots_of_the_owner(&owner, &key)
             .into_iter()
             .filter(|root| {
                 self.engine
@@ -1074,32 +1148,45 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Takes finished decisions from another node, each above the one before.
+    /// With `more` that node has others above them.
     fn told(
         &mut self,
         owner: PrincipalId,
         from: NodeId,
-        above: Vec<Finished>,
+        above: &[Finished],
+        more: bool,
     ) -> Result<Step, WriteError> {
         let mut notes = Vec::new();
         let mut learned = Vec::new();
+        let mut moves = Moves::new();
         let mut step = Step::default();
-        for finished in above {
+        for (at, finished) in above.iter().enumerate() {
+            let after = above.get(at.saturating_add(1)..).unwrap_or_default();
+            if let Err(instead) = self.follows(owner, from, finished, after)? {
+                step.join(instead);
+                break;
+            }
             let Some(seat) = self.seat(owner) else {
                 break;
             };
             // NOTE(ts): asked before the decision is taken, since from then on
             // its list may be another one. The votes are checked there.
-            let forgotten = seat.forgotten_by(&finished);
+            let forgotten = seat.forgotten_by(finished);
             let Some(voter) = self.deciding.voters.get_mut(&owner) else {
                 break;
             };
-            match voter.line.take(&finished) {
+            match voter.line.take(finished) {
                 Ok(place) => {
                     notes.push(Note {
                         name: Finished::name(owner, place),
                         value: finished.encode(),
                     });
-                    learned.push(finished);
+                    if finished.decision.list().is_some() {
+                        let (list, next) = (finished.proof.list, finished.decision.id());
+                        moves.extend(self.engine.follow_list(owner, list, next));
+                        self.deciding.descents.remove(&owner);
+                    }
+                    learned.push(finished.clone());
                 }
                 Err(NotTaken::Held) => {}
                 // NOTE(ts): it was told before it was told of the ones below.
@@ -1119,7 +1206,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if learned.is_empty() {
             return Ok(step);
         }
-        self.store(notes)?;
+        self.deciding.with_next.append(&mut notes);
+        self.store_moves(moves)?;
         let mut others = Vec::new();
         for finished in learned {
             let id = finished.decision.id();
@@ -1144,6 +1232,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
             step.outcomes.push(Outcome::Learned(others));
         }
         step.outcomes.extend(self.drop_overtaken(owner));
+        if more {
+            step.join(self.falls_behind(owner, from));
+            return Ok(step);
+        }
         let told = self.deciding.told_behind.remove(&owner);
         for to in told.into_iter().flatten() {
             step.send.push((to, self.behind(owner)));
@@ -1171,40 +1263,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 record,
             })
             .collect()
-    }
-
-    /// The finished decisions above `finished` that `to` may have. Whoever
-    /// voted on a place may, and so may a node that is about to be added.
-    fn brings_only(
-        &self,
-        owner: PrincipalId,
-        to: NodeId,
-        finished: DecisionId,
-    ) -> Result<Option<(NodeId, Message)>, JournalError> {
-        let Some((voter, from)) = self
-            .deciding
-            .known(&owner)
-            .and_then(|voter| Some((voter, voter.line.place_of(&finished)?)))
-        else {
-            return Ok(None);
-        };
-        let line = &voter.line;
-        let is_welcome = line.list().1.voter(&to).is_some()
-            || self
-                .deciding
-                .tries
-                .get(&owner)
-                .and_then(|trying| trying.wishes.list.as_ref())
-                .is_some_and(|nodes| nodes.voter(&to).is_some());
-        let mut above = Vec::new();
-        for place in from..line.height() {
-            if !is_welcome && !line.is_owed(&to, place) {
-                break;
-            }
-            let place = place.saturating_add(1);
-            above.push(self.finished_at(owner, place)?);
-        }
-        Ok((!above.is_empty()).then_some((to, Message::Decisions { owner, above })))
     }
 
     /// The decisions that `to` lacks. Once it lacks none, what this node still
@@ -1253,11 +1311,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     fn finished_at(&self, owner: PrincipalId, place: u64) -> Result<Finished, JournalError> {
-        let note = self
-            .journal
-            .note(&Finished::name(owner, place))?
-            .ok_or_else(|| unreadable("a finished decision is gone"))?;
-        Finished::decode(&note).map_err(unreadable)
+        Finished::decode(&self.finished_note(owner, place)?).map_err(unreadable)
     }
 
     /// Goes after what was asked for: in the round that this node has, or in a
@@ -1324,7 +1378,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Does the next thing that can be done for what was asked: proposes, or
     /// asks for statements, or neither while it waits.
-    fn go_on(&mut self, owner: PrincipalId) -> Result<Step, WriteError> {
+    pub(super) fn go_on(&mut self, owner: PrincipalId) -> Result<Step, WriteError> {
         let mut step = Step::default();
         let (Some(voter), Some(trying)) = (
             self.deciding.voters.get(&owner),
@@ -1418,11 +1472,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Ok((finished, round)) => {
                 // NOTE(ts): set before the decision is taken, since that may
                 // begin a round of the next list, which has to stay.
+                let note = round.map(|own| Note {
+                    name: Keeps::Round.name(owner),
+                    value: own.encode(),
+                });
+                self.deciding.with_next.extend(note.clone());
                 let before = round.and_then(|own| {
-                    self.deciding.with_next.push(Note {
-                        name: Keeps::Round.name(owner),
-                        value: own.encode(),
-                    });
                     let voter = self.deciding.voters.get_mut(&owner)?;
                     Some(voter.round.replace(own))
                 });
@@ -1433,6 +1488,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     && voter.line.newest() == below
                 {
                     voter.round = before;
+                    self.deciding.take_back(note.as_slice());
                 }
                 decided
             }
@@ -1461,6 +1517,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             key: &self.identity.key,
             admission: self.admission,
             marks: &self.marks,
+            chains: &self.engine,
         };
         match attempt.propose(&seat, decision, now) {
             Ok((kept, proposal)) => {
@@ -1475,6 +1532,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Err(Unsigned::Refused(refused)) => {
                 self.deciding.tries.remove(&owner);
                 Ok(Outcome::Refused(refused).into())
+            }
+            // NOTE(ts): this node is bound to a removal that another voter
+            // voted for, and whoever did holds the entries.
+            Err(Unsigned::Lacks(head)) => {
+                let id = self.identity.node;
+                let others = self.voters_of(owner).into_iter().filter(|to| *to != id);
+                Ok(self.asks_for_entries(owner, others, head))
             }
             Err(Unsigned::IsPast | Unsigned::IsBehind | Unsigned::MayNot) => Ok(Step::default()),
         }
@@ -1677,6 +1741,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let id = self.identity.node;
         let mut wants = Wants::default();
         let mut to = self.voters_of(owner);
+        let touched = self.touched(owner);
         {
             let (Some(voter), Some(trying)) = (
                 self.deciding.voters.get(&owner),
@@ -1725,16 +1790,62 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 if is_majority(trying.gathered.receipts.len(), old.voters()) {
                     return self.build_receipted(owner, outcomes);
                 }
-                wants.receipts = Some(
-                    line.roots()
-                        .copied()
-                        .chain(trying.wishes.removals.keys().map(|(root, _)| *root))
-                        .collect(),
-                );
+                wants.receipts = Some(line.roots().copied().chain(touched).collect());
                 to.retain(|voter| *voter == id || !trying.gathered.receipts.contains_key(voter));
             }
         }
         self.gather(owner, &wants, to, outcomes)
+    }
+
+    /// The roots that the wished removals and the wished list touch, as far as
+    /// this node knows: each where a removed key has a chain, and each that a
+    /// node founded that the new list does not name.
+    fn touched(&self, owner: PrincipalId) -> BTreeSet<Root> {
+        let Some(wishes) = self.deciding.tries.get(&owner).map(|one| &one.wishes) else {
+            return BTreeSet::new();
+        };
+        let mut touched: BTreeSet<Root> = wishes
+            .list
+            .iter()
+            .flat_map(|nodes| self.engine.founded_by_others(&owner, nodes))
+            .collect();
+        for (root, key) in wishes.removals.keys() {
+            touched.extend([*root, Root::Principal(owner)]);
+            touched.extend(self.engine.roots_of_the_owner(&owner, key));
+        }
+        touched
+    }
+
+    /// The parts of the wished removals: those asked for, and for each key one
+    /// under every other root of the owner that it wrote under.
+    fn removals(
+        &self,
+        owner: PrincipalId,
+        wishes: &Wishes,
+        stated: &BTreeMap<NodeId, Stated>,
+    ) -> BTreeMap<(Root, PublicKey), Removing> {
+        let mut all = wishes.removals.clone();
+        let keys: BTreeSet<PublicKey> = wishes.removals.keys().map(|(_, key)| *key).collect();
+        for key in keys {
+            let receipted = stated
+                .values()
+                .flat_map(|(_, parts)| parts)
+                .filter(|part| {
+                    let chain = ChainId::of(&key, &part.root);
+                    part.heads().iter().any(|head| head.chain == chain)
+                })
+                .map(|part| part.root);
+            let roots = self
+                .engine
+                .roots_of_the_owner(&owner, &key)
+                .into_iter()
+                .chain([Root::Principal(owner)])
+                .chain(receipted);
+            for root in roots {
+                all.entry((root, key)).or_insert(Removing::KeepsFinished);
+            }
+        }
+        all
     }
 
     fn build_receipted(
@@ -1752,8 +1863,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let gathered = &trying.gathered;
         let mut leaves = Vec::new();
         let mut refused = None;
-        for ((root, key), removing) in &trying.wishes.removals {
-            match self.removal(line, &gathered.receipts, *root, *key, removing)? {
+        for ((root, key), removing) in &self.removals(owner, &trying.wishes, &gathered.receipts) {
+            match self.removal(line, &gathered.receipts, *root, *key, removing) {
                 Ok(removal) => leaves.push(Leaf {
                     root: *root,
                     last_in_root: line.last_in(root),
@@ -1763,8 +1874,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
         }
         if let Some(nodes) = &trying.wishes.list {
-            let mut beside: BTreeMap<Root, Vec<(NodeId, StatedReceipts)>> =
-                line.roots().map(|root| (*root, Vec::new())).collect();
+            let mut beside: BTreeMap<Root, Vec<(NodeId, StatedReceipts)>> = line
+                .roots()
+                .copied()
+                .chain(self.engine.founded_by_others(&owner, nodes))
+                .map(|root| (root, Vec::new()))
+                .collect();
             for (voter, (_, parts)) in &gathered.receipts {
                 for part in parts {
                     beside
@@ -1797,7 +1912,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             // NOTE(ts): a change of the list that removes a key is one thing.
             // Without the removal it would leave the key in force.
             if let Some(trying) = self.deciding.tries.get_mut(&owner) {
-                trying.wishes.removals.remove(&removal);
+                let (_, key) = removal;
+                trying.wishes.removals.retain(|(_, other), _| *other != key);
                 trying.wishes.list = None;
             }
             outcomes.push(Outcome::Refused(DecisionRefused::Removal(why).into()));
@@ -1814,7 +1930,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         root: Root,
         key: PublicKey,
         removing: &Removing,
-    ) -> Result<Result<KeyRemoval, RemovalRefused>, JournalError> {
+    ) -> Result<KeyRemoval, RemovalRefused> {
         let chain = ChainId::of(&key, &root);
         let shown: Vec<(ReceiptStatement, StatedReceipts)> = stated
             .values()
@@ -1841,7 +1957,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     .flatten();
                 for head in receipted.iter().copied().chain(whole) {
                     if self.engine.linked_at(&head).is_none() {
-                        return Ok(Err(RemovalRefused::EntriesMissing(head)));
+                        return Err(RemovalRefused::EntriesMissing(head));
                     }
                     self.engine.go_on_to(&mut last, head);
                 }
@@ -1860,54 +1976,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 (Cut::Here(left_out), last.clone())
             }
         };
-        let mut entries = BTreeMap::new();
-        for last in &last {
-            let held = shown
-                .iter()
-                .filter(|(_, part)| {
-                    part.heads()
-                        .iter()
-                        .any(|head| self.engine.leads_to(last, head) == Some(true))
-                })
-                .count();
-            // What comes before the lowest head is on every branch that a
-            // majority receipted. Without a majority nobody has to hold it.
-            let after: Option<Sequence> = is_majority(held, line.list().1.voters())
-                .then(|| {
-                    receipted
-                        .iter()
-                        .map(|head| head.number)
-                        .filter(|number| *number <= last.number)
-                        .min()
-                })
-                .flatten();
-            let mut at = Some(*last);
-            while let Some(head) = at.filter(|head| after.is_none_or(|after| head.number > after)) {
-                let Some(kept) = self.engine.linked_at(&head) else {
-                    return Ok(Err(RemovalRefused::EntriesMissing(*last)));
-                };
-                let Some(record) = self.journal.entry(&head.entry)? else {
-                    return Ok(Err(RemovalRefused::EntriesMissing(*last)));
-                };
-                if entries
-                    .insert((head.number, head.entry), record.delivery().clone())
-                    .is_some()
-                {
-                    break;
-                }
-                at = kept
-                    .before
-                    .and_then(|before| self.engine.kept(&before))
-                    .map(crate::standing::Kept::head);
-            }
+        if let Some(last) = last
+            .iter()
+            .find(|last| self.engine.linked_at(last).is_none())
+        {
+            return Err(RemovalRefused::EntriesMissing(*last));
         }
-        Ok(Ok(KeyRemoval::new(
-            key,
-            cut,
-            last,
-            shown,
-            entries.into_values().collect(),
-        )))
+        Ok(KeyRemoval::new(key, cut, last, shown))
     }
 
     /// Takes a decision that this node's votes finished: into its line, its
@@ -1920,14 +1995,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
         };
         let line = &voter.line;
         let list = line.list().0;
+        if decision.list().is_some()
+            && let Some(held) = self.engine.next_list(&list)
+            && held != decision.id()
+        {
+            // NOTE(ts): the list ended with another change. This node learned
+            // that after it voted.
+            self.deciding.tries.remove(&owner);
+            return Ok(self.holds_another(owner, list, &finished)?);
+        }
         let was_alone = line.list().1.voters() == 1;
         let place = line.height().saturating_add(1);
         let id = self.identity.node;
         let mut to: BTreeSet<NodeId> = self.voters_of(owner).into_iter().collect();
-        self.deciding.with_next.push(Note {
+        let note = Note {
             name: Finished::name(owner, place),
             value: finished.encode(),
-        });
+        };
+        self.deciding.with_next.push(note.clone());
         // NOTE(ts): the first entry is stored with the decision, so a sole
         // voter's change is one commit.
         let has_its_list = self
@@ -1945,11 +2030,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
         {
             // NOTE(ts): nobody else holds what a sole voter signed, so it
             // decided nothing yet. A fork of its own chain does not stop it.
-            self.deciding.with_next.clear();
+            self.deciding.take_back(&[note]);
             self.deciding.tries.remove(&owner);
             return Err(error);
         }
-        self.store(Vec::new())?;
+        let moves = if decision.list().is_some() {
+            self.engine.follow_list(owner, list, decision.id())
+        } else {
+            Moves::new()
+        };
+        self.store_moves(moves)?;
         let mut is_mine = false;
         if let Some(voter) = self.deciding.voters.get_mut(&owner) {
             voter.line.add(&decision);
@@ -1969,7 +2059,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .filter(|to| *to != id)
                 .map(|to| {
                     let above = vec![finished.clone()];
-                    (to, Message::Decisions { owner, above })
+                    let more = false;
+                    (to, Message::Decisions { owner, above, more })
                 })
                 .collect(),
             outcomes: vec![Outcome::Decided {
@@ -2012,7 +2103,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let id = finished.decision.id();
         let mut entries = Vec::new();
         let mut refused = None;
-        for (leaf, backing) in finished.decision.shown(&finished.proof) {
+        // NOTE(ts): a new list comes last. A reader that has it first would hold
+        // back what is under each root until the part for that root arrives.
+        let mut shown = finished.decision.shown(&finished.proof);
+        shown.sort_by_key(|(leaf, _)| matches!(leaf.act, Act::List(_)));
+        for (leaf, backing) in shown {
             if is_leaf_carried(&self.engine, id, &leaf) {
                 continue;
             }
@@ -2301,17 +2396,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Commits `notes` with those that wait for a commit and the count of what
     /// this node signed, when any is not in the journal yet.
-    fn store(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        let mut all = self.deciding.take_with_next();
-        all.extend(notes);
-        all.extend(self.marks.unstored());
-        if all.is_empty() {
-            return Ok(());
-        }
-        let stored = self.journal.commit_noted(Vec::new(), all);
-        self.or_stop(stored)?;
-        self.marks.are_stored();
-        Ok(())
+    pub(super) fn store(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.deciding.with_next.extend(notes);
+        self.store_moves(Moves::new())
+    }
+
+    /// As [`Node::store`], with the entries that a decision moved.
+    fn store_moves(&mut self, moves: Moves) -> Result<(), JournalError> {
+        let stored = self.commit(None, moves, Takes::Decisions);
+        self.or_stop(stored)
     }
 }
 
@@ -2425,14 +2518,14 @@ fn to_others<S>(seat: &Seat<'_, S>, message: &Message) -> Vec<(NodeId, Message)>
 }
 
 impl Step {
-    fn sending(to: NodeId, message: Message) -> Self {
+    pub fn sending(to: NodeId, message: Message) -> Self {
         Self {
             send: vec![(to, message)],
             outcomes: Vec::new(),
         }
     }
 
-    fn join(&mut self, other: Self) {
+    pub fn join(&mut self, other: Self) {
         self.send.extend(other.send);
         self.outcomes.extend(other.outcomes);
     }

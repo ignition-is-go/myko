@@ -68,6 +68,10 @@ const fn kind(message: &Message) -> &'static str {
         Message::Stated { .. } => "stated",
         Message::Decisions { .. } => "decisions",
         Message::Behind { .. } => "behind",
+        Message::Lacks { .. } => "lacks",
+        Message::Entries { .. } => "entries",
+        Message::Leads { .. } => "leads",
+        Message::Way { .. } => "way",
     }
 }
 

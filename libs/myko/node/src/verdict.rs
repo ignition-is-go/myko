@@ -43,6 +43,11 @@ pub enum Awaiting {
     Founding(Root),
     /// The decision that made the node list which the entry names.
     List(DecisionId),
+    /// The decisions up to this change of the list, or the part of this decision
+    /// for the root. The change ended the list that the entry rests on, or it
+    /// removed the key that signed the entry. The node does not hold yet which
+    /// came first.
+    Decisions(DecisionId),
     /// A build that applies this rule set.
     Rules(RuleSet),
     /// A build that reads this kind of content, or this form of it.
@@ -121,6 +126,11 @@ pub enum Refusal {
     NoMajority(MajorityRefused),
     #[error("the level does not carry a majority that says it reads it: {0}")]
     NotReady(MajorityRefused),
+    /// A majority of a list signed the decision, and the list was not in force
+    /// there: it had ended, or the node held another change for the same list
+    /// first.
+    #[error("the list that decided it was not in force at its place")]
+    OffTheLine,
     /// A later version of the record has committed, and another entry
     /// carried this one first.
     #[error("a later version of the record has committed")]
@@ -189,6 +199,7 @@ impl Refusal {
             | Self::NotTheirNode
             | Self::NoAcceptance
             | Self::Unsound(_)
+            | Self::OffTheLine
             | Self::UnknownChain(_)
             | Self::BrokenLink
             | Self::StaleRecordVersion

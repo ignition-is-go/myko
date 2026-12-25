@@ -5,22 +5,35 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    ChainHead, ChainId, Content, DecisionId, Durable, EntryId, Grant, Holder, NodeId, NodeList,
-    PrincipalId, PublicKey, RecordId, RecordVersion, Root, Sequence, Statement, WallTime,
+    Act, Beside, ChainHead, ChainId, Content, DecisionId, Durable, EntryId, Grant, Holder, NodeId,
+    NodeList, PrincipalId, PublicKey, RecordId, RecordVersion, Root, Sequence, Statement, WallTime,
 };
 
 use super::{
-    Admission, Body, Kept, Owner, Said, Standing, View, admit, answer, judge, link, principal,
+    Admission, Body, DecisionPlace, Footing, Kept, Owner, Said, Standing, View, admit, answer,
+    footing, judge, link, principal,
 };
 
-/// How each entry of `kept` stands at `now`.
+/// How each entry of `kept` stands at `now`, on a node that never held two
+/// changes for one list.
+#[must_use]
+pub fn standing<'a>(
+    kept: impl IntoIterator<Item = &'a Durable>,
+    now: WallTime,
+) -> BTreeMap<EntryId, Standing> {
+    standing_on(kept, &BTreeMap::new(), now)
+}
+
+/// How each entry of `kept` stands at `now`, on a node that holds to `next` as
+/// the change that follows each list.
 ///
 /// The answer depends on the set alone: the same entries in any order give
 /// the same map. An entry of a chain whose first entry is not in the set has
 /// no known key, and is left out.
 #[must_use]
-pub fn standing<'a>(
+pub fn standing_on<'a>(
     kept: impl IntoIterator<Item = &'a Durable>,
+    next: &BTreeMap<DecisionId, DecisionId>,
     now: WallTime,
 ) -> BTreeMap<EntryId, Standing> {
     let durables: Vec<&Durable> = kept.into_iter().collect();
@@ -39,6 +52,9 @@ pub fn standing<'a>(
         linked: BTreeSet::new(),
         in_chain: BTreeSet::new(),
         permitted: BTreeSet::new(),
+        next: next.clone(),
+        words: Vec::new(),
+        places: BTreeMap::new(),
     };
     let set = set.link_all().permit_all();
     set.kept
@@ -54,6 +70,22 @@ struct Set {
     linked: BTreeSet<EntryId>,
     in_chain: BTreeSet<EntryId>,
     permitted: BTreeSet<EntryId>,
+    /// The change that follows each list.
+    next: BTreeMap<DecisionId, DecisionId>,
+    /// What the permitted entries show of decisions.
+    words: Vec<Word>,
+    /// Where each of those decisions lies, once everything is permitted.
+    places: BTreeMap<DecisionId, DecisionPlace>,
+}
+
+/// One entry's word on a decision.
+struct Word {
+    owner: PrincipalId,
+    decision: DecisionId,
+    list: DecisionId,
+    below: DecisionId,
+    root: Root,
+    last_in_root: DecisionId,
 }
 
 impl Set {
@@ -97,11 +129,107 @@ impl Set {
                         self.in_chain.insert(id);
                         self.permitted.insert(id);
                         grew = true;
+                        // The first that is held stays.
+                        if let Some(word) = self.kept.get(&id).and_then(|kept| self.word(kept)) {
+                            if self.kept.get(&id).is_some_and(changes_the_list) {
+                                self.next.entry(word.list).or_insert(word.decision);
+                            }
+                            self.words.push(word);
+                        }
                     }
                 }
             }
             if !grew {
+                self.places = self
+                    .words
+                    .iter()
+                    .map(|word| (word.decision, self.place_among(word)))
+                    .collect();
                 return self;
+            }
+        }
+    }
+
+    /// What `kept` shows of a decision.
+    fn word(&self, kept: &Kept) -> Option<Word> {
+        let owner = super::owner(self, &kept.root).ok()?.id;
+        let backing = kept.backing()?;
+        Some(Word {
+            owner,
+            decision: kept.decision(owner)?,
+            list: backing.proof.list,
+            below: backing.below,
+            root: kept.root,
+            last_in_root: match &kept.body {
+                Body::Read(Content::Decided(decided)) => decided.leaf.last_in_root,
+                Body::Read(Content::Change(change)) => change.authority.decision()?.last_in_root,
+                _ => return None,
+            },
+        })
+    }
+
+    /// Where the decision of `shown` lies. What the change of the list leads
+    /// down to in any way counts, and what a whole way leaves out does not.
+    fn place_among(&self, shown: &Word) -> DecisionPlace {
+        let list = shown.list;
+        let Some(next) = self.next.get(&list).copied() else {
+            return DecisionPlace::InForce;
+        };
+        let mut below = BTreeSet::from([next]);
+        loop {
+            let more: BTreeSet<DecisionId> = self
+                .words
+                .iter()
+                .filter(|word| word.list == list && below.contains(&word.decision))
+                .flat_map(|word| [word.below, word.last_in_root])
+                .filter(|down| *down != list && !below.contains(down))
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            below.extend(more);
+        }
+        if below.contains(&shown.decision) {
+            return DecisionPlace::InForce;
+        }
+        let of = |decision: &DecisionId| {
+            let decision = *decision;
+            self.words
+                .iter()
+                .filter(move |word| word.decision == decision)
+        };
+        let founding = DecisionId::founding(&shown.owner);
+        let leaves_out = |root: Option<Root>| {
+            Self::is_whole(next, list, founding, |at| {
+                let word = of(at).find(|word| root.is_none_or(|root| word.root == root))?;
+                let down = root.map_or(word.below, |_| word.last_in_root);
+                Some((word.list, down))
+            })
+        };
+        if leaves_out(None) || of(&shown.decision).any(|word| leaves_out(Some(word.root))) {
+            DecisionPlace::OffTheLine
+        } else {
+            DecisionPlace::Unknown(next)
+        }
+    }
+
+    /// Whether every decision under `list` is held on the way down from `next`
+    /// that `step` takes.
+    fn is_whole(
+        next: DecisionId,
+        list: DecisionId,
+        founding: DecisionId,
+        step: impl Fn(&DecisionId) -> Option<(DecisionId, DecisionId)>,
+    ) -> bool {
+        let mut at = next;
+        loop {
+            if at == list || at == founding {
+                return true;
+            }
+            match step(&at) {
+                None => return false,
+                Some((of, _)) if of != list => return true,
+                Some((_, down)) => at = down,
             }
         }
     }
@@ -163,27 +291,67 @@ impl View for Set {
         else {
             return Vec::new();
         };
-        let later: BTreeMap<DecisionId, &NodeList> = self
-            .permitted()
-            .filter(|kept| kept.root == Root::Principal(*owner))
-            .filter_map(|kept| match &kept.body {
-                Body::Read(Content::Decided(decided)) => Some((decided.decision(), kept.list()?)),
-                _ => None,
-            })
-            .collect();
-        std::iter::once((DecisionId::founding(owner), &founding.nodes))
-            .chain(later)
-            .collect()
+        let mut lists = vec![(DecisionId::founding(owner), &founding.nodes)];
+        while let Some(next) = lists.last().and_then(|(name, _)| self.next.get(name)) {
+            let nodes = self
+                .permitted()
+                .filter(|kept| kept.root == Root::Principal(*owner))
+                .find_map(|kept| match &kept.body {
+                    Body::Read(Content::Decided(decided)) if decided.decision() == *next => {
+                        kept.list()
+                    }
+                    _ => None,
+                });
+            match nodes {
+                Some(nodes) => lists.push((*next, nodes)),
+                None => break,
+            }
+        }
+        lists
     }
 
-    fn cuts(&self, chain: &ChainId) -> Vec<EntryId> {
+    fn next_list(&self, list: &DecisionId) -> Option<DecisionId> {
+        self.next.get(list).copied()
+    }
+
+    fn lies(&self, decision: &DecisionId) -> DecisionPlace {
+        self.places
+            .get(decision)
+            .copied()
+            .unwrap_or(DecisionPlace::InForce)
+    }
+
+    fn is_known_under(&self, list: &DecisionId, root: &Root) -> bool {
+        self.words
+            .iter()
+            .filter(|word| word.list == *list && word.root == *root)
+            .any(|word| self.lies(&word.decision) == DecisionPlace::InForce)
+    }
+
+    fn beside(&self, root: &Root, decision: &DecisionId) -> Option<&Beside> {
+        self.permitted()
+            .filter(|kept| kept.root == *root)
+            .find_map(|kept| match &kept.body {
+                Body::Read(Content::Decided(decided)) => match &decided.leaf.act {
+                    Act::Beside(beside) if decided.decision() == *decision => Some(beside),
+                    _ => None,
+                },
+                _ => None,
+            })
+    }
+
+    fn key_removals(&self, key: &PublicKey) -> Vec<EntryId> {
         self.permitted()
             .filter(|kept| {
                 kept.key_removal()
-                    .is_some_and(|removal| ChainId::of(&removal.key, &kept.root) == *chain)
+                    .is_some_and(|removal| removal.key == *key)
             })
             .map(|kept| kept.id)
             .collect()
+    }
+
+    fn footing(&self, root: &Root) -> Footing {
+        footing(self, root)
     }
 
     fn acceptances_of(&self, lending: &EntryId) -> Vec<EntryId> {
@@ -326,7 +494,14 @@ impl View for Set {
     }
 
     fn newest_version(&self, record: &RecordId) -> Option<RecordVersion> {
-        self.decisions(record).map(|(_, version)| version).max()
+        self.decisions(record)
+            .filter(|(id, _)| {
+                self.kept
+                    .get(id)
+                    .is_some_and(|kept| super::place_of(self, kept) == DecisionPlace::InForce)
+            })
+            .map(|(_, version)| version)
+            .max()
     }
 
     fn carriers(&self, record: &RecordId, version: RecordVersion) -> Vec<EntryId> {
@@ -335,4 +510,13 @@ impl View for Set {
             .map(|(id, _)| id)
             .collect()
     }
+}
+
+/// Whether `kept` carries a change of the list, or a part of one.
+fn changes_the_list(kept: &Kept) -> bool {
+    matches!(
+        &kept.body,
+        Body::Read(Content::Decided(decided))
+            if matches!(decided.leaf.act, Act::List(_) | Act::Beside(_))
+    )
 }

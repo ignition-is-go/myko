@@ -59,18 +59,21 @@
 //! change.
 
 pub mod engine;
+mod lines;
 pub mod reference;
 
-use std::collections::BTreeMap;
+use std::{cell::OnceCell, collections::BTreeMap};
 
 use myko_entry::{
-    Access, Act, ActsBy, Backing, ChainHead, ChainId, Change, Content, Control, Decided,
+    Access, Act, ActsBy, Backing, Beside, ChainHead, ChainId, Change, Content, Control, Decided,
     DecisionId, Delivery, Durable, EntryId, Following, Grant, Holder, KeyRemoval, Malformed,
     Member, Motion, NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordId,
     RecordVersion, Removal, Removed, Roles, Root, RuleSet, Sequence, Span, Statement, Strict,
     WallTime, is_majority,
 };
 use myko_journal::Shelf;
+
+pub use lines::Place as DecisionPlace;
 
 use crate::verdict::{Awaiting, Fork, Lapse, Missing, Refusal, StoppedBy, Verdict};
 
@@ -170,6 +173,9 @@ pub struct Kept {
     pub before: Option<EntryId>,
     pub founds: Option<Root>,
     pub body: Body,
+    /// The decision that it carries, once that was asked. It is a hash that is
+    /// not cheap.
+    decision: OnceCell<DecisionId>,
 }
 
 impl Kept {
@@ -197,7 +203,18 @@ impl Kept {
             },
             founds: header.founds(),
             body,
+            decision: OnceCell::new(),
         }
+    }
+
+    /// The decision that this entry carries, under a root of `owner`.
+    pub(crate) fn decision(&self, owner: PrincipalId) -> Option<DecisionId> {
+        self.backing()?;
+        if let Some(known) = self.decision.get() {
+            return Some(*known);
+        }
+        let decision = self.decided(owner)?.decision();
+        Some(*self.decision.get_or_init(|| decision))
     }
 
     pub(crate) const fn is_full(&self) -> bool {
@@ -311,14 +328,31 @@ pub trait View {
     /// The permitted founding of `root`.
     fn founding(&self, root: &Root) -> Option<&Kept>;
 
-    /// Every list of `owner` that something permitted gives, by name: the one
-    /// of its founding first, and then the others in the order of their names.
-    /// Empty when the founding is not there.
+    /// The lists of `owner` on the line that this node holds, each with its
+    /// name: the one of its founding first, and each other one after the list
+    /// that it follows. Empty when the founding is not there.
     fn lists(&self, owner: &PrincipalId) -> Vec<(DecisionId, &NodeList)>;
 
-    /// The permitted entries that carry the decided removal of the key of
-    /// `chain`.
-    fn cuts(&self, chain: &ChainId) -> Vec<EntryId>;
+    /// The change that ended `list` on the line that this node holds.
+    fn next_list(&self, list: &DecisionId) -> Option<DecisionId>;
+
+    /// Where `decision` lies on the line that this node holds. A permitted
+    /// entry carries it.
+    fn lies(&self, decision: &DecisionId) -> DecisionPlace;
+
+    /// Whether a decision that counts, made under `list`, changed anything
+    /// under `root`.
+    fn is_known_under(&self, list: &DecisionId, root: &Root) -> bool;
+
+    /// The part of the change of the list `decision` that is for `root`.
+    fn beside(&self, root: &Root, decision: &DecisionId) -> Option<&Beside>;
+
+    /// The permitted entries that carry a decided removal of `key`, under any
+    /// root of anybody.
+    fn key_removals(&self, key: &PublicKey) -> Vec<EntryId>;
+
+    /// What everything under `root` rests on.
+    fn footing(&self, root: &Root) -> Footing;
 
     /// Whether something permitted names `key` as a signer under `root`: a
     /// node list of the owner, an acts-for statement or a grant of its node, a
@@ -351,7 +385,8 @@ pub trait View {
     /// node does not know.
     fn hidden_in(&self, root: &Root, key: &PublicKey) -> Option<EntryId>;
 
-    /// The newest version of `record` that a permitted entry carries.
+    /// The newest version of `record` that a permitted entry carries and that
+    /// counts.
     fn newest_version(&self, record: &RecordId) -> Option<RecordVersion>;
 
     /// The permitted entries that carry `version` of `record`.
@@ -368,7 +403,7 @@ pub struct Said {
     pub to: Sequence,
 }
 
-/// A principal and every list of its nodes that is known, by name.
+/// A principal and the line of its lists that this node holds, by name.
 pub struct Owner<'a> {
     pub id: PrincipalId,
     lists: Vec<(DecisionId, &'a NodeList)>,
@@ -397,6 +432,16 @@ impl<'a> Owner<'a> {
     /// Whether any list names `key`, whatever its role.
     fn lists_key(&self, key: &PublicKey) -> bool {
         self.members().any(|member| member.key == *key)
+    }
+
+    /// The lists up to the last one that names `key`.
+    fn up_to_the_last_with(&self, key: &PublicKey) -> &[(DecisionId, &'a NodeList)] {
+        let last = self
+            .lists
+            .iter()
+            .rposition(|(_, nodes)| nodes.members().iter().any(|member| member.key == *key));
+        last.and_then(|last| self.lists.get(..=last))
+            .unwrap_or_default()
     }
 
     /// Whether `key` is the key of a voter on any list.
@@ -434,7 +479,8 @@ pub fn owner<'a, V: View>(view: &'a V, root: &Root) -> Result<Owner<'a>, Awaitin
 
 /// The proof a change carries that it was decided, where it needs one. Which
 /// change of its record it follows is not asked: the voters did.
-fn agreed(change: &Change, owner: &Owner<'_>, root: &Root) -> Result<(), Verdict> {
+fn agreed(kept: &Kept, change: &Change, owner: &Owner<'_>) -> Result<(), Verdict> {
+    let root = &kept.root;
     let Some(strict) = change.authority.decision() else {
         return Ok(());
     };
@@ -446,16 +492,20 @@ fn agreed(change: &Change, owner: &Owner<'_>, root: &Root) -> Result<(), Verdict
         last: strict.last,
     };
     let ready = motion.verify_ready(&following, nodes);
-    strict
+    let decision = strict
         .backing
         .verify(owner.id, &strict.leaf(*root, motion), nodes)
         .map_err(|refused| Verdict::Refused(Refusal::NoMajority(refused)))?;
+    kept.decision.get_or_init(|| decision);
     ready.map_err(|refused| Verdict::Refused(Refusal::NotReady(refused)))
 }
 
 /// Whether a majority of the list that it names decided what `decided` says of
 /// `root`. The proof is all that is asked, so whoever may sign here carries it.
-fn permit_decided(decided: &Decided, owner: &Owner<'_>, root: &Root) -> Result<(), Verdict> {
+///
+/// Whether the decision counts is asked later, by its place on the line.
+fn permit_decided(kept: &Kept, decided: &Decided, owner: &Owner<'_>) -> Result<(), Verdict> {
+    let root = &kept.root;
     let is_of_the_list = matches!(decided.leaf.act, Act::List(_));
     if decided.owner != owner.id
         || decided.leaf.root != *root
@@ -475,7 +525,9 @@ fn permit_decided(decided: &Decided, owner: &Owner<'_>, root: &Root) -> Result<(
             &decided.leaf,
             owner.list(&decided.backing.proof.list)?,
         )
-        .map(|_| ())
+        .map(|decision| {
+            kept.decision.get_or_init(|| decision);
+        })
         .map_err(|refused| Verdict::Refused(Refusal::NoMajority(refused)))
 }
 
@@ -604,9 +656,10 @@ fn permit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(
     match content {
         Content::FoundPrincipal(_) => Ok(()),
         // NOTE(ts): a founding names no statement and no list, so a node that
-        // any list designates founds a thing for its owner.
+        // any list designates may say it. Whether it said so while it was on
+        // the list is asked by what the thing rests on.
         Content::FoundThing(_) => allowed(owner.lists_key(key), Refusal::NotOnAnyList),
-        Content::Decided(decided) => permit_decided(decided, &owner, &kept.root),
+        Content::Decided(decided) => permit_decided(kept, decided, &owner),
         Content::Receipt(receipt) if receipt.owner != owner.id => {
             Err(Verdict::Refused(Refusal::NotAReceiptSigner))
         }
@@ -626,7 +679,7 @@ fn permit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(
         ),
         Content::Change(change) => {
             permit_change(view, kept, change, &owner)?;
-            agreed(change, &owner, &kept.root)
+            agreed(kept, change, &owner)
         }
     }
 }
@@ -1228,12 +1281,43 @@ pub fn judge<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
 
 /// How an entry in its chain stands that is permitted, or is a header alone.
 pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
+    let waits = |on| Judged::of(true, Verdict::Pending(Awaiting::Decisions(on)));
+    match place_of(view, kept) {
+        DecisionPlace::InForce => {}
+        DecisionPlace::Unknown(on) => return waits(on),
+        DecisionPlace::OffTheLine => {
+            return Judged::of(true, Verdict::Refused(Refusal::OffTheLine));
+        }
+    }
+    // NOTE(ts): asked of the founding itself, so that a node knows of its own
+    // one before it writes it.
+    let rests_on = match &kept.body {
+        // NOTE(ts): what the voters decided of a list or a key says why a thing
+        // has no effect, so it does not rest on the thing.
+        Body::Read(Content::Decided(_)) => Footing::Sound,
+        _ if kept.founds.is_some() => footing_of(view, kept),
+        _ => view.footing(&kept.root),
+    };
+    match rests_on {
+        Footing::Sound => {}
+        // NOTE(ts): a node asks this of its own entry before it is there, and a
+        // decided change is its own proof.
+        Footing::Waits(_) if shows_its_thing(view, kept) => {}
+        Footing::Waits(on) => return waits(on),
+        Footing::Cut(removal) => {
+            return Judged::of(true, Verdict::NotInForce(Lapse::KeyRemoved { removal }));
+        }
+    }
     if is_outdated_copy(view, kept) {
         return Judged::of(true, Verdict::Refused(Refusal::StaleRecordVersion));
     }
     let kept_by_the_cut = key_cut(view, kept);
-    if let KeyCut::After(removal) = kept_by_the_cut {
-        return Judged::of(true, Verdict::NotInForce(Lapse::KeyRemoved { removal }));
+    match kept_by_the_cut {
+        KeyCut::After(removal) => {
+            return Judged::of(true, Verdict::NotInForce(Lapse::KeyRemoved { removal }));
+        }
+        KeyCut::Waits(on) => return waits(on),
+        KeyCut::Before | KeyCut::Unknown => {}
     }
     let past_fork = is_past_fork(view, kept);
     if past_fork && !covered(view, kept) {
@@ -1305,11 +1389,92 @@ fn is_outdated_copy<V: View>(view: &V, kept: &Kept) -> bool {
         .iter()
         .filter_map(|carrier| view.kept(carrier))
         .filter(|carrier| (carrier.number, carrier.id) < (kept.number, kept.id))
+        .filter(|carrier| place_of(view, carrier) == DecisionPlace::InForce)
         .any(|carrier| {
             matches!(
                 &carrier.body,
                 Body::Read(Content::Change(change)) if change.motion_hash() == motion
             )
+        })
+}
+
+/// Where the decision that `kept` carries lies. An entry that carries none is
+/// asked for none.
+fn place_of<V: View>(view: &V, kept: &Kept) -> DecisionPlace {
+    if kept.backing().is_none() {
+        return DecisionPlace::InForce;
+    }
+    owner(view, &kept.root)
+        .ok()
+        .and_then(|owner| kept.decision(owner.id))
+        .map_or(DecisionPlace::InForce, |decision| view.lies(&decision))
+}
+
+/// What everything under a root rests on: that the root was founded by a node
+/// that might.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Footing {
+    Sound,
+    /// This change took the founder off the list, or removed its key. The node
+    /// does not hold that the thing was there before.
+    Waits(DecisionId),
+    /// This entry carries the removal of the founder's key, and it cuts the
+    /// founding.
+    Cut(EntryId),
+}
+
+/// Whether the founding of `root` has an effect.
+pub fn footing<V: View>(view: &V, root: &Root) -> Footing {
+    view.founding(root)
+        .map_or(Footing::Sound, |founding| footing_of(view, founding))
+}
+
+/// Whether `founding` has an effect.
+///
+/// A node founds things for its owner while the list names it. A founding
+/// names no list. So once a change takes the founder off, a decision made
+/// under a list before it has to show that the thing was there. The change
+/// itself has a part for each thing that such a node founded.
+fn footing_of<V: View>(view: &V, founding: &Kept) -> Footing {
+    let Body::Read(Content::FoundThing(thing)) = &founding.body else {
+        return Footing::Sound;
+    };
+    let Ok(owner) = principal(view, &thing.owner) else {
+        return Footing::Sound;
+    };
+    match key_cut(view, founding) {
+        KeyCut::After(removal) => return Footing::Cut(removal),
+        KeyCut::Waits(on) => return Footing::Waits(on),
+        KeyCut::Before | KeyCut::Unknown => {}
+    }
+    let up_to = owner.up_to_the_last_with(&founding.key);
+    let Some((last, _)) = up_to.last() else {
+        return Footing::Sound;
+    };
+    if up_to.len() == owner.lists.len() {
+        return Footing::Sound;
+    }
+    let is_known = up_to
+        .iter()
+        .any(|(list, _)| view.is_known_under(list, &founding.root));
+    match view.next_list(last) {
+        Some(ended) if !is_known => Footing::Waits(ended),
+        _ => Footing::Sound,
+    }
+}
+
+/// Whether `kept` carries a decision that shows its thing to have been there
+/// while the founder was on the list.
+fn shows_its_thing<V: View>(view: &V, kept: &Kept) -> bool {
+    let (Some(backing), Some(founding)) = (kept.backing(), view.founding(&kept.root)) else {
+        return false;
+    };
+    matches!(key_cut(view, founding), KeyCut::Before | KeyCut::Unknown)
+        && owner(view, &kept.root).is_ok_and(|owner| {
+            owner
+                .up_to_the_last_with(&founding.key)
+                .iter()
+                .any(|(list, _)| *list == backing.proof.list)
         })
 }
 
@@ -1320,33 +1485,86 @@ enum KeyCut {
     Before,
     /// One may, once the entry arrives that it names as the last.
     Unknown,
+    /// One may. This node lacks its part for the root, or lacks whether it is
+    /// below this change of the list.
+    Waits(DecisionId),
     /// This one cuts it, and nothing gives it back.
     After(EntryId),
+}
+
+/// One decided removal of a key, as far as a root shows it.
+struct Removing<'a> {
+    decision: DecisionId,
+    place: DecisionPlace,
+    /// Its part for the root, with the first entry that carries it.
+    here: Option<(EntryId, &'a KeyRemoval)>,
+}
+
+/// The decisions that remove `key` for the owner of `root` and that may count.
+/// Each removes it under every root of that owner.
+fn removing<'a, V: View>(view: &'a V, key: &PublicKey, root: &Root) -> Vec<Removing<'a>> {
+    let ids = view.key_removals(key);
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let Ok(owner) = owner(view, root).map(|owner| owner.id) else {
+        return Vec::new();
+    };
+    let mut found: BTreeMap<DecisionId, Option<(EntryId, &KeyRemoval)>> = BTreeMap::new();
+    for kept in ids.iter().filter_map(|id| view.kept(id)) {
+        let Body::Read(Content::Decided(decided)) = &kept.body else {
+            continue;
+        };
+        if decided.owner != owner {
+            continue;
+        }
+        if let (Some(decision), Some(removal)) = (kept.decision(owner), kept.key_removal()) {
+            let here = found.entry(decision).or_default();
+            if kept.root == *root && here.is_none() {
+                *here = Some((kept.id, removal));
+            }
+        }
+    }
+    found
+        .into_iter()
+        .map(|(decision, here)| Removing {
+            decision,
+            place: view.lies(&decision),
+            here,
+        })
+        .filter(|removing| removing.place != DecisionPlace::OffTheLine)
+        .collect()
 }
 
 /// Whether a decided removal of its key cuts `kept`. It leaves what is up to
 /// one of the last entries that it names, and with several each has to.
 fn key_cut<V: View>(view: &V, kept: &Kept) -> KeyCut {
     let mut found = KeyCut::Before;
-    for id in view.cuts(&kept.chain) {
-        let Some(removal) = view.kept(&id).and_then(Kept::key_removal) else {
-            continue;
-        };
-        let mut of_this = KeyCut::After(id);
-        for last in removal.last() {
-            match reach(view, Some(last), kept) {
-                Reach::On => {
-                    of_this = KeyCut::Before;
-                    break;
+    for one in removing(view, &kept.key, &kept.root) {
+        let mut of_this = KeyCut::Waits(one.decision);
+        if let Some((id, removal)) = one.here {
+            of_this = KeyCut::After(id);
+            for last in removal.last() {
+                match reach(view, Some(last), kept) {
+                    Reach::On => {
+                        of_this = KeyCut::Before;
+                        break;
+                    }
+                    Reach::Unknown => of_this = KeyCut::Unknown,
+                    Reach::Off => {}
                 }
-                Reach::Unknown => of_this = KeyCut::Unknown,
-                Reach::Off => {}
             }
         }
-        match of_this {
-            KeyCut::After(_) => return of_this,
-            KeyCut::Unknown => found = KeyCut::Unknown,
-            KeyCut::Before => {}
+        if let (DecisionPlace::Unknown(on), KeyCut::After(_) | KeyCut::Waits(_)) =
+            (one.place, of_this)
+        {
+            of_this = KeyCut::Waits(on);
+        }
+        match (of_this, found) {
+            (KeyCut::After(_), _) => return of_this,
+            (KeyCut::Waits(_), KeyCut::Before | KeyCut::Unknown)
+            | (KeyCut::Unknown, KeyCut::Before) => found = of_this,
+            _ => {}
         }
     }
     found
@@ -1356,28 +1574,56 @@ fn is_cut<V: View>(view: &V, kept: &Kept) -> bool {
     matches!(key_cut(view, kept), KeyCut::After(_))
 }
 
-/// The first number of the chain `signer` whose receipts count toward no
-/// majority: that of its fork, or the one after what is left of a removed key.
-/// `None` when all of them count.
+/// Whether a decided removal of `key` counts under `root`, or may.
+pub fn is_removed<V: View>(view: &V, key: &PublicKey, root: &Root) -> bool {
+    !removing(view, key, root).is_empty()
+}
+
+/// The first number of the chain of `key` under `root` whose receipts count
+/// toward no majority: that of its fork, or the one after what is left of a
+/// removed key. `None` when all of them count.
 ///
 /// Below its fork a chain is one line, so a last entry leaves everything up to
 /// its own number. One that the node has not linked leaves nothing yet.
-pub fn words_end<V: View>(view: &V, signer: &ChainId) -> Option<Sequence> {
-    view.cuts(signer)
+pub fn words_end<V: View>(view: &V, key: &PublicKey, root: &Root) -> Option<Sequence> {
+    removing(view, key, root)
         .iter()
-        .filter_map(|id| view.kept(id)?.key_removal())
-        .map(|removal| {
-            removal
-                .last()
-                .iter()
+        .map(|one| {
+            one.here
+                .into_iter()
+                .flat_map(|(_, removal)| removal.last())
                 .filter(|last| view.is_linked(&last.entry))
                 .map(|last| last.number)
                 .max()
                 .and_then(Sequence::next)
                 .unwrap_or(Sequence::FIRST)
         })
-        .chain(view.fork_point(signer))
+        .chain(view.fork_point(&ChainId::of(key, root)))
         .min()
+}
+
+/// The first number in the chain of the voter `node` whose receipts for `list`
+/// count toward no majority, since the list ended before them. A majority of
+/// the voters of a list stated their receipts for the change that ended it. So
+/// what one of these signed later it signed against its word. `None` while the
+/// list is in force, and for a voter that stated nothing: without one that did
+/// there is no majority.
+fn stated_end<V: View>(
+    view: &V,
+    root: &Root,
+    list: &DecisionId,
+    node: &NodeId,
+) -> Option<Sequence> {
+    let ended = view.next_list(list)?;
+    let Some(beside) = view.beside(root, &ended) else {
+        return Some(Sequence::FIRST);
+    };
+    let last = beside
+        .stated_by(node)?
+        .receipt
+        .filter(|receipt| view.is_linked(receipt))
+        .and_then(|receipt| view.kept(&receipt));
+    last.map_or(Some(Sequence::FIRST), |last| last.number.next())
 }
 
 /// Whether `kept` sits at or past the fork of its chain.
@@ -1392,11 +1638,13 @@ fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
 /// fork of its chain, or a majority covers it, and no removal of its key cuts
 /// it.
 fn in_force<V: View>(view: &V, kept: &Kept) -> bool {
-    !is_cut(view, kept) && (!is_past_fork(view, kept) || covered(view, kept))
+    matches!(key_cut(view, kept), KeyCut::Before | KeyCut::Unknown)
+        && (!is_past_fork(view, kept) || covered(view, kept))
 }
 
 /// Whether receipts from a majority of the voters of one list of the owner
-/// cover this entry. Those under another list do not add to them.
+/// cover this entry. Those under another list do not add to them. Of a list
+/// that ended, only the receipts count that were signed before.
 ///
 /// A voter speaks for one branch. That is the branch of the first head it
 /// names past the fork, as far as its later heads follow it. Two majorities
@@ -1434,7 +1682,11 @@ fn speaking_for<V: View>(view: &V, kept: &Kept, owner: &Owner<'_>) -> (bool, boo
                     from: fork,
                     to: kept.number,
                 };
-                let words = view.words(&said, words_end(view, &signer));
+                let end = words_end(view, &member.key, &kept.root)
+                    .into_iter()
+                    .chain(stated_end(view, &kept.root, list, &member.node))
+                    .min();
+                let words = view.words(&said, end);
                 words.split_last().is_some_and(|(last, before)| {
                     before
                         .iter()

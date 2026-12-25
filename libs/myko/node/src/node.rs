@@ -1,4 +1,5 @@
 mod deciding;
+mod handing;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,8 +10,8 @@ use myko_entry::{
     ActsBy, Admission, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control,
     DecisionId, Delivery, Durable, Edit, Entry, EntryId, FieldEdit, FieldEdits, Finish,
     FinishedTransactions, FoundPrincipal, FoundThing, Group, Link, Majors, Marked, MigrationId,
-    NodeId, NodeList, Opens, Origin, Payload, Place, Placed, PrincipalId, PublicKey, Receipt,
-    RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer, StartId, Starts,
+    NextList, NodeId, NodeList, Opens, Origin, Payload, Place, Placed, PrincipalId, PublicKey,
+    Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer, StartId, Starts,
     Statement, Subject, ThingId, TypeName, Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Note, Record, Shelf};
@@ -22,7 +23,7 @@ use crate::{
     standing::{
         Kept, Standing,
         engine::{Engine, Moves},
-        reference::standing,
+        reference::standing_on,
     },
     state::{Shown, State},
     strict::ProposalRefused,
@@ -30,6 +31,7 @@ use crate::{
 };
 
 pub use deciding::{Outcome, Removing, Step, Waiting};
+pub use handing::TwoLists;
 
 /// Who a node is: its id and the key it signs with now.
 ///
@@ -101,6 +103,14 @@ struct Acting {
     by: ActsBy,
 }
 
+/// What a commit of the node takes along.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    /// What waits to be stored of decisions.
+    Decisions,
+    Nothing,
+}
+
 enum Target {
     Found(RootKind),
     Under(Root),
@@ -133,6 +143,8 @@ pub struct Node<J, S> {
     admission: Admission,
     /// Which signatures toward decisions it made.
     marks: Marks,
+    /// How many bytes it hands on in one message.
+    part: usize,
     /// One that it was shown and did not know.
     forgotten: Option<Marked>,
     /// Why the journal failed, once it has. The node is stopped then.
@@ -187,6 +199,18 @@ fn load<J: Journal>(journal: &J) -> Result<Vec<Record>, JournalError> {
     Ok(records)
 }
 
+/// The notes of which change follows each list, for those that no journal has.
+fn chosen(engine: &mut Engine) -> Vec<Note> {
+    engine
+        .unstored_lists()
+        .into_iter()
+        .map(|(list, next)| Note {
+            name: NextList { list, next }.name(),
+            value: next.encode(),
+        })
+        .collect()
+}
+
 /// Whether the line of `voter` holds the list with this name.
 fn nodes_known(voter: Option<&crate::strict::Voter>, list: &DecisionId) -> bool {
     voter.is_some_and(|voter| voter.line.list_named(list).is_some())
@@ -230,7 +254,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             admission
         };
         let records = load(&journal)?;
-        let mut engine = Engine::new(env.clock.now());
+        let mut engine = Engine::holding(env.clock.now(), loaded.next_lists());
         let openings: BTreeMap<ChainId, (PublicKey, Root)> = records
             .iter()
             .filter_map(|record| Some((record.header().chain(), record.header().opening()?)))
@@ -258,10 +282,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 levels.index(root, &record, &standing);
             }
         }
-        if !corrected.is_empty() {
-            journal.commit(corrected)?;
+        let chosen = chosen(&mut engine);
+        if !corrected.is_empty() || !chosen.is_empty() {
+            journal.commit_noted(corrected, chosen)?;
         }
-        let deciding = loaded.over(&engine)?;
+        let deciding = loaded.over(&mut engine)?;
         Ok(Self {
             identity,
             journal,
@@ -275,6 +300,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             deciding,
             admission,
             marks,
+            part: handing::PART,
             forgotten: None,
             failure: None,
         })
@@ -399,7 +425,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     pub fn audit(&mut self) -> Result<Vec<Disagreement>, JournalError> {
         self.expire()?;
         let records = load(&self.journal)?;
-        let reference = standing(records.iter().map(Record::durable), self.env.clock.now());
+        let reference = standing_on(
+            records.iter().map(Record::durable),
+            self.engine.list_choices(),
+            self.env.clock.now(),
+        );
         let mut found = Vec::new();
         for record in &records {
             let id = record.header().id();
@@ -425,6 +455,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
             });
         }
         Ok(found)
+    }
+
+    /// Which change of the list this node holds to follow each list. The
+    /// standing of an entry rests on it, since of two the first that is held
+    /// stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn next_lists(&self) -> Result<&BTreeMap<DecisionId, DecisionId>, JournalError> {
+        self.running()?;
+        Ok(self.engine.list_choices())
     }
 
     /// The owner of `root`, when this node holds its founding.
@@ -1223,7 +1265,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 // NOTE(ts): the line may hold a removal that no entry brought
                 // here yet.
                 let line = self.deciding.known(&owner).map(|voter| &voter.line);
-                if line.is_some_and(|line| line.is_removed(&chain)) {
+                let key = self.engine.opening(&chain).map(|(key, _)| key);
+                if key.is_some_and(|key| line.is_some_and(|line| line.is_removed(&key))) {
                     return None;
                 }
                 let bound = line.map(|line| line.bound_in(&chain)).unwrap_or_default();
@@ -1338,7 +1381,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Verdict::Refused(Refusal::BrokenLink));
         }
         self.take(durable, kept)?;
-        self.take_the_entries_of_a_cut(&id)?;
         self.look_for_forgotten(&id)?;
         let verdict = self
             .standing_of(&id)
@@ -1347,29 +1389,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.refused.insert(id);
         }
         Ok(verdict)
-    }
-
-    /// Takes the entries that a decided removal of a key brings, those that this
-    /// node lacks. They end where the removal cuts, so nobody has to ask for
-    /// them.
-    fn take_the_entries_of_a_cut(&mut self, id: &EntryId) -> Result<(), JournalError> {
-        let brought: Vec<Vec<u8>> = self
-            .engine
-            .kept(id)
-            .and_then(Kept::key_removal)
-            .into_iter()
-            .flat_map(myko_entry::KeyRemoval::entries)
-            .filter(|entry| {
-                self.engine
-                    .kept(&entry.header().id())
-                    .is_none_or(|held| !held.is_full())
-            })
-            .map(Delivery::encode)
-            .collect();
-        for entry in brought {
-            self.receive(&entry)?;
-        }
-        Ok(())
     }
 
     /// The answer to an entry this node already holds. A sender that was
@@ -1426,7 +1445,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     pub fn expire(&mut self) -> Result<(), JournalError> {
         self.running()?;
         let moves = self.engine.tick(self.env.clock.now());
-        let stored = self.commit(None, moves);
+        let stored = self.commit(None, moves, Takes::Nothing);
         self.or_stop(stored)
     }
 
@@ -1582,13 +1601,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// between never shows a write past a removal.
     fn take(&mut self, durable: Durable, kept: Kept) -> Result<(), JournalError> {
         let moves = self.engine.arrive(kept);
-        let stored = self.commit(Some(durable), moves);
+        let stored = self.commit(Some(durable), moves, Takes::Decisions);
         self.or_stop(stored)
     }
 
     /// Stores what the engine already answers. Its callers stop the node
     /// when this fails.
-    fn commit(&mut self, arrival: Option<Durable>, moves: Moves) -> Result<(), JournalError> {
+    fn commit(
+        &mut self,
+        arrival: Option<Durable>,
+        moves: Moves,
+        takes: Takes,
+    ) -> Result<(), JournalError> {
         let mut batch = Vec::new();
         let new = arrival.as_ref().map(|durable| durable.header().id());
         if let Some(durable) = arrival {
@@ -1606,17 +1630,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 batch.push(record);
             }
         }
-        if batch.is_empty() {
-            return Ok(());
-        }
         // A sole voter signs its decision and writes it in one commit. The
         // clock moves entries as well, and that takes no decision along.
-        let mut notes = if new.is_some() {
-            self.deciding.take_with_next()
-        } else {
-            Vec::new()
-        };
-        notes.extend(self.marks.unstored());
+        let mut notes = chosen(&mut self.engine);
+        if takes == Takes::Decisions {
+            notes.extend(self.deciding.take_with_next());
+            notes.extend(self.marks.unstored());
+        }
+        if batch.is_empty() && notes.is_empty() {
+            return Ok(());
+        }
+        if takes == Takes::Nothing {
+            notes.extend(self.marks.unstored());
+        }
         self.journal.commit_noted(batch.clone(), notes)?;
         self.marks.are_stored();
         for record in &batch {

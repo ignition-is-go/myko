@@ -360,6 +360,7 @@ fn every_message(size: usize) -> Outcome {
         let told = |above| Message::Decisions {
             owner: term.owner,
             above,
+            more: false,
         };
         let forged = asked.finished(one.clone(), votes);
         sent.push((

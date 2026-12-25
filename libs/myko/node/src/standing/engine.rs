@@ -29,18 +29,23 @@ use std::{
 };
 
 use myko_entry::{
-    Access, Act, ActsBy, ChainHead, ChainId, Content, DecisionId, EntryId, Grant, Holder, NodeId,
-    NodeList, PrincipalId, PublicKey, RecordId, RecordVersion, Removed, Root, Sequence, Statement,
-    Subject, TypeName, WallTime,
+    Access, Act, ActsBy, Beside, ChainHead, ChainId, Content, DecisionId, EntryId, Grant, Holder,
+    NodeId, NodeList, PrincipalId, PublicKey, RecordId, RecordVersion, Removed, Root, Sequence,
+    Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::Shelf;
 
 use super::{
-    Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Rests, Said, Standing,
-    Verdict, View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner, principal,
-    rests_on, speaks_for, uncut, under, words_end,
+    Admission, Awaiting, Body, Dating, DecisionPlace, Footing, Judged, Kept, Lapse, Owner, Reads,
+    Rests, Said, Standing, Verdict, View, admit, answer, footing, is_judged, is_removed, judge,
+    judge_force,
+    lines::{Lines, Shows},
+    link, obstacle, owner, principal, rests_on, speaks_for, uncut, under, words_end,
 };
-use crate::verdict::{ChainStop, Fork, StoppedBy};
+use crate::{
+    node::TwoLists,
+    verdict::{ChainStop, Fork, StoppedBy},
+};
 
 /// A question linking and permission ask whose answer can change. An entry
 /// that is not permitted is tried again when the answer to one it asked
@@ -102,11 +107,21 @@ struct Facts {
     roots: BTreeMap<Root, EntryId>,
     keys: BTreeSet<(Root, PublicKey)>,
     nodes: BTreeSet<(Root, NodeId)>,
-    /// The decided lists of each principal beside that of its founding, by
-    /// name, each with an entry that carries it and the list before.
-    lists: BTreeMap<PrincipalId, BTreeMap<DecisionId, (EntryId, DecisionId)>>,
-    /// The entries that carry the removal of the key of a chain.
-    cuts: BTreeMap<ChainId, BTreeSet<EntryId>>,
+    /// The changes of a list that are held, by name, each with an entry that
+    /// carries it.
+    lists: BTreeMap<DecisionId, EntryId>,
+    /// The decisions that entries show, and the line of lists.
+    placed: Lines,
+    /// The entries that carry each decision.
+    carrying: BTreeMap<DecisionId, BTreeSet<EntryId>>,
+    /// The entries that carry the removal of a key.
+    removing: BTreeMap<PublicKey, BTreeSet<EntryId>>,
+    /// The things of each principal.
+    things: BTreeMap<PrincipalId, BTreeSet<Root>>,
+    /// The things whose founding has no effect, or none yet.
+    unsound: BTreeMap<Root, Footing>,
+    /// What an arrival did to the lines, until it is judged.
+    turned: Turned,
     /// The roots where a principal owns the thing or holds a grant, so that
     /// each node on its lists is named.
     granting: BTreeMap<PrincipalId, BTreeSet<Root>>,
@@ -138,9 +153,8 @@ struct Facts {
     /// The principals under each root whose statements permitted changes rest
     /// on.
     speakers: BTreeMap<Root, BTreeSet<PrincipalId>>,
-    /// The parts of a change of a list that an entry carries, by root and by
-    /// decision.
-    beside: BTreeSet<(Root, DecisionId)>,
+    /// An entry for each part of a change of a list, by root and by decision.
+    beside: BTreeMap<(Root, DecisionId), EntryId>,
     /// The entries that carry each decided version of each strict record,
     /// the lowest number first.
     decided: BTreeMap<RecordId, BTreeMap<RecordVersion, BTreeSet<(Sequence, EntryId)>>>,
@@ -149,7 +163,58 @@ struct Facts {
     tracing: Cell<bool>,
 }
 
+/// What an arrival did to the lines of lists.
+#[derive(Default)]
+struct Turned {
+    /// The decisions whose place changed.
+    decisions: BTreeSet<DecisionId>,
+    /// The principals whose list ended, or that have another one.
+    lists: BTreeSet<PrincipalId>,
+    /// The things whose founding may have an effect now, or none any more.
+    things: BTreeSet<Root>,
+}
+
 impl Facts {
+    /// Takes note of the decision that the entry `id` carries under `root`.
+    fn show(&mut self, id: EntryId, root: Root, owner: PrincipalId) {
+        let Some(kept) = self.kept.get(&id) else {
+            return;
+        };
+        let (Some(decision), Some(backing)) = (kept.decision(owner), kept.backing()) else {
+            return;
+        };
+        let (last_in_root, changes_the_list) = match &kept.body {
+            Body::Read(Content::Decided(decided)) => (
+                decided.leaf.last_in_root,
+                matches!(decided.leaf.act, Act::List(_) | Act::Beside(_)),
+            ),
+            Body::Read(Content::Change(change)) => match change.authority.decision() {
+                Some(strict) => (strict.last_in_root, false),
+                None => return,
+            },
+            _ => return,
+        };
+        let list = backing.proof.list;
+        let had = self.placed.next(&list);
+        let moved = self.placed.take(&Shows {
+            decision,
+            owner,
+            list,
+            below: backing.below,
+            root,
+            last_in_root,
+            changes_the_list,
+        });
+        self.turned.decisions.extend(moved);
+        if had.is_none() && self.placed.next(&list).is_some() {
+            self.turned.lists.insert(owner);
+        }
+        if self.unsound.contains_key(&root) {
+            self.turned.things.insert(root);
+        }
+        self.carrying.entry(decision).or_default().insert(id);
+    }
+
     fn ask(&self, asked: Asked) {
         if self.tracing.get() {
             self.asked.borrow_mut().push(asked);
@@ -295,7 +360,11 @@ impl Facts {
     /// receipt that counts, with the number of that receipt. Of two that go as
     /// far it is the earlier one.
     fn furthest(&self, signer: &ChainId, chain: &ChainId) -> Option<(Sequence, ChainHead)> {
-        let end = words_end(self, signer);
+        let end = self
+            .tops
+            .get(signer)
+            .and_then(|top| self.kept.get(&top.entry))
+            .and_then(|kept| words_end(self, &kept.key, &kept.root));
         self.words
             .get(&(*signer, *chain))
             .into_iter()
@@ -359,7 +428,12 @@ impl Facts {
             self.roots.insert(root, id);
             changed.push(Asked::Founding(root));
         }
-        let Body::Read(content) = &kept.body else {
+        if kept.backing().is_some()
+            && let Ok(owner) = owner(self, &root).map(|owner| owner.id)
+        {
+            self.show(id, root, owner);
+        }
+        let Some(Body::Read(content)) = self.kept.get(&id).map(|kept| &kept.body) else {
             return changed;
         };
         match content {
@@ -372,30 +446,31 @@ impl Facts {
             Content::FoundThing(founding) => {
                 let owner = founding.owner;
                 self.granting.entry(owner).or_default().insert(root);
+                self.things.entry(owner).or_default().insert(root);
+                self.turned.things.insert(root);
                 self.name_list(root, &owner, false, &mut changed);
             }
-            Content::Decided(decided) => match &decided.leaf.act {
-                Act::List(_) => {
-                    let owner = decided.owner;
-                    let (name, before) = (decided.decision(), decided.backing.proof.list);
-                    self.lists
-                        .entry(owner)
-                        .or_default()
-                        .entry(name)
-                        .or_insert((id, before));
-                    self.know_list(owner, &mut changed);
+            Content::Decided(decided) => {
+                let decision = kept_decision(self.kept.get(&id), decided.owner);
+                match (&decided.leaf.act, decision) {
+                    (Act::List(_), Some(name)) => {
+                        let owner = decided.owner;
+                        let before = decided.backing.proof.list;
+                        self.lists.entry(name).or_insert(id);
+                        if self.placed.next(&before) == Some(name) {
+                            self.turned.lists.insert(owner);
+                            self.know_list(owner, &mut changed);
+                        }
+                    }
+                    (Act::Removal(removal), _) => {
+                        self.removing.entry(removal.key).or_default().insert(id);
+                    }
+                    (Act::Beside(_), Some(name)) => {
+                        self.beside.entry((root, name)).or_insert(id);
+                    }
+                    _ => {}
                 }
-                Act::Removal(removal) => {
-                    self.cuts
-                        .entry(ChainId::of(&removal.key, &root))
-                        .or_default()
-                        .insert(id);
-                }
-                Act::Beside(_) => {
-                    self.beside.insert((root, decided.decision()));
-                }
-                Act::Change(_) | Act::Unknown(_) => {}
-            },
+            }
             Content::Receipt(receipt) => {
                 for head in receipt.heads() {
                     self.receipts
@@ -496,6 +571,10 @@ impl Facts {
         }
     }
 
+    fn listed_keys<K: Copy, V>(map: &BTreeMap<K, V>) -> Vec<K> {
+        map.keys().copied().collect()
+    }
+
     fn listed<T: Copy>(set: Option<&BTreeSet<T>>) -> Vec<T> {
         set.into_iter().flatten().copied().collect()
     }
@@ -545,19 +624,48 @@ impl View for Facts {
                 }
                 _ => None,
             });
-        let later = self
-            .lists
-            .get(owner)
-            .into_iter()
-            .flatten()
-            .filter_map(|(name, (id, _))| Some((*name, self.kept.get(id)?.list()?)));
-        // NOTE(ts): a later list is permitted only once the one before is, so
-        // there is none without the founding.
-        founding.into_iter().chain(later).collect()
+        // NOTE(ts): the line ends where the content of the next list is not
+        // held.
+        let mut at = DecisionId::founding(owner);
+        let later = std::iter::from_fn(|| {
+            at = self.placed.next(&at)?;
+            Some((at, self.kept.get(self.lists.get(&at)?)?.list()?))
+        });
+        match founding {
+            Some(first) => std::iter::once(first).chain(later).collect(),
+            None => Vec::new(),
+        }
     }
 
-    fn cuts(&self, chain: &ChainId) -> Vec<EntryId> {
-        Self::listed(self.cuts.get(chain))
+    fn next_list(&self, list: &DecisionId) -> Option<DecisionId> {
+        self.placed.next(list)
+    }
+
+    fn lies(&self, decision: &DecisionId) -> DecisionPlace {
+        self.placed.place(decision)
+    }
+
+    fn is_known_under(&self, list: &DecisionId, root: &Root) -> bool {
+        self.placed.is_known_under(list, root)
+    }
+
+    fn beside(&self, root: &Root, decision: &DecisionId) -> Option<&Beside> {
+        let kept = self.kept.get(self.beside.get(&(*root, *decision))?)?;
+        match &kept.body {
+            Body::Read(Content::Decided(decided)) => match &decided.leaf.act {
+                Act::Beside(beside) => Some(beside),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn key_removals(&self, key: &PublicKey) -> Vec<EntryId> {
+        Self::listed(self.removing.get(key))
+    }
+
+    fn footing(&self, root: &Root) -> Footing {
+        self.unsound.get(root).copied().unwrap_or(Footing::Sound)
     }
 
     fn is_named(&self, root: &Root, key: &PublicKey) -> bool {
@@ -620,8 +728,17 @@ impl View for Facts {
     }
 
     fn newest_version(&self, record: &RecordId) -> Option<RecordVersion> {
-        let (newest, _) = self.decided.get(record)?.last_key_value()?;
-        Some(*newest)
+        self.decided
+            .get(record)?
+            .iter()
+            .rev()
+            .find(|(_, carriers)| {
+                carriers
+                    .iter()
+                    .filter_map(|(_, id)| self.kept.get(id))
+                    .any(|kept| super::place_of(self, kept) == DecisionPlace::InForce)
+            })
+            .map(|(version, _)| *version)
     }
 
     fn carriers(&self, record: &RecordId, version: RecordVersion) -> Vec<EntryId> {
@@ -633,6 +750,10 @@ impl View for Facts {
             .map(|(_, id)| *id)
             .collect()
     }
+}
+
+fn kept_decision(kept: Option<&Kept>, owner: PrincipalId) -> Option<DecisionId> {
+    kept?.decision(owner)
 }
 
 /// Which entries to judge again when the standing of one may have changed.
@@ -693,6 +814,17 @@ struct Fresh {
 
 impl Engine {
     pub(crate) fn new(now: WallTime) -> Self {
+        Self::holding(now, BTreeMap::new())
+    }
+
+    /// An engine that holds to these changes as what follows each list.
+    pub(crate) fn holding(now: WallTime, next: BTreeMap<DecisionId, DecisionId>) -> Self {
+        let mut engine = Self::empty(now);
+        engine.facts.placed = Lines::holding(next);
+        engine
+    }
+
+    fn empty(now: WallTime) -> Self {
         Self {
             facts: Facts::default(),
             openings: BTreeMap::new(),
@@ -737,23 +869,93 @@ impl Engine {
 
     /// The newest list of `principal` that this node holds, and its name.
     pub(crate) fn newest_list(&self, id: &PrincipalId) -> Option<(DecisionId, &NodeList)> {
-        let lists = self.facts.lists(id);
-        let after: BTreeMap<DecisionId, DecisionId> = self
-            .facts
-            .lists
-            .get(id)
+        self.facts.lists(id).pop()
+    }
+
+    /// The change of the list that this node holds to follow `list`.
+    pub(crate) fn next_list(&self, list: &DecisionId) -> Option<DecisionId> {
+        self.facts.placed.next(list)
+    }
+
+    /// Holds to `next`, a finished decision of `owner`, as the change that
+    /// follows `list`, unless this node holds to another one already.
+    pub(crate) fn follow_list(
+        &mut self,
+        owner: PrincipalId,
+        list: DecisionId,
+        next: DecisionId,
+    ) -> Moves {
+        if self.facts.placed.next(&list) == Some(next) {
+            return Moves::new();
+        }
+        let moved = self.facts.placed.choose(owner, list, next);
+        self.facts.turned.decisions.extend(moved);
+        self.facts.turned.lists.insert(owner);
+        // NOTE(ts): an entry may have brought it before, as the other one.
+        let mut changed = Vec::new();
+        if self.facts.lists.contains_key(&next) {
+            self.facts.know_list(owner, &mut changed);
+        }
+        let queue = self.woken(&changed);
+        self.settle(queue)
+    }
+
+    /// Each list that two changes follow, with the one that this node holds to
+    /// and the other.
+    pub(crate) fn other_lists(&self) -> Vec<TwoLists> {
+        self.facts.placed.others().collect()
+    }
+
+    /// Notes a second change of `list`, which this node does not follow.
+    pub(crate) fn know_another(&mut self, owner: PrincipalId, list: DecisionId, other: DecisionId) {
+        self.facts.placed.know_another(owner, list, other);
+    }
+
+    /// Whether `decision` is below the change that ended `list`. `None` while
+    /// this node cannot tell.
+    pub(crate) fn is_below_the_end(
+        &self,
+        list: &DecisionId,
+        decision: &DecisionId,
+    ) -> Option<bool> {
+        self.facts.placed.is_below_the_end(list, decision)
+    }
+
+    /// The lowest decision known to be below the change that ended `list`,
+    /// with everything between held.
+    pub(crate) fn lowest_below_the_end(&self, list: &DecisionId) -> Option<DecisionId> {
+        self.facts.placed.lowest(list)
+    }
+
+    /// Which change follows each list, for those that no journal has yet.
+    pub(crate) fn unstored_lists(&mut self) -> Vec<(DecisionId, DecisionId)> {
+        self.facts.placed.take_unstored()
+    }
+
+    /// Which change follows each list.
+    pub(crate) const fn list_choices(&self) -> &BTreeMap<DecisionId, DecisionId> {
+        self.facts.placed.choices()
+    }
+
+    /// The things of `owner` whose founder `nodes` does not name, and that this
+    /// node takes for founded.
+    pub(crate) fn founded_by_others(&self, owner: &PrincipalId, nodes: &NodeList) -> Vec<Root> {
+        self.facts
+            .things
+            .get(owner)
             .into_iter()
             .flatten()
-            .map(|(name, (_, before))| (*before, *name))
-            .collect();
-        let mut newest = DecisionId::founding(id);
-        // NOTE(ts): each list names the one before by its hash, so this ends.
-        // TODO(ts): with recovery two lists can follow one, and the line that
-        // stands says which counts.
-        while let Some(next) = after.get(&newest) {
-            newest = *next;
-        }
-        lists.into_iter().find(|(name, _)| *name == newest)
+            .filter(|root| !self.facts.unsound.contains_key(root))
+            .filter(|root| {
+                self.facts.founding(root).is_some_and(|founding| {
+                    nodes
+                        .members()
+                        .iter()
+                        .all(|member| member.key != founding.key)
+                })
+            })
+            .copied()
+            .collect()
     }
 
     /// The list that the founding of `principal` names.
@@ -763,6 +965,14 @@ impl Engine {
             .into_iter()
             .next()
             .map(|(_, nodes)| nodes)
+    }
+
+    /// The roots of `owner` under which this node holds a chain of `key`.
+    pub(crate) fn roots_of_the_owner(&self, owner: &PrincipalId, key: &PublicKey) -> Vec<Root> {
+        self.roots_of(key)
+            .into_iter()
+            .filter(|root| self.owner(root).is_ok_and(|of| of.id == *owner))
+            .collect()
     }
 
     /// The roots under which this node holds a chain of `key`.
@@ -776,7 +986,8 @@ impl Engine {
 
     /// Whether a decision that this node holds removes the key of `chain`.
     pub(crate) fn is_removed(&self, chain: &ChainId) -> bool {
-        self.facts.cuts.contains_key(chain)
+        self.opening(chain)
+            .is_some_and(|(key, root)| is_removed(&self.facts, &key, &root))
     }
 
     /// Whether the entry `ancestor` is `head` or one that it links back to.
@@ -853,21 +1064,18 @@ impl Engine {
     /// changes of records: the list, the part of a list, or a removal.
     pub(crate) fn carries(&self, root: &Root, decision: &DecisionId, act: &Act) -> bool {
         match act {
-            Act::Removal(removal) => {
-                Facts::listed(self.facts.cuts.get(&ChainId::of(&removal.key, root)))
-                    .iter()
-                    .filter_map(|id| self.facts.kept.get(id))
-                    .any(|kept| match &kept.body {
-                        Body::Read(Content::Decided(decided)) => decided.decision() == *decision,
-                        _ => false,
-                    })
-            }
-            Act::Beside(_) => self.facts.beside.contains(&(*root, *decision)),
-            _ => self
+            Act::Removal(removal) => self
                 .facts
-                .lists
-                .values()
-                .any(|lists| lists.contains_key(decision)),
+                .carrying
+                .get(decision)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| self.facts.kept.get(id))
+                .any(|kept| {
+                    kept.root == *root && kept.key_removal().is_some_and(|it| it.key == removal.key)
+                }),
+            Act::Beside(_) => self.facts.beside.contains_key(&(*root, *decision)),
+            _ => self.facts.lists.contains_key(decision),
         }
     }
 
@@ -1143,6 +1351,7 @@ impl Engine {
                         before: after.map(|head| head.entry),
                         founds: None,
                         body: Body::Withheld,
+                        decision: std::cell::OnceCell::new(),
                     };
                     let force = under(&self.facts, &next, id, self.now, &mut Reads::default());
                     let allows = force.lapse.is_none();
@@ -1251,6 +1460,7 @@ impl Engine {
         for id in &fresh.permitted {
             self.mark_permitted(id, &mut dirty);
         }
+        self.mark_turned(&mut dirty);
         for id in dirty {
             self.rejudge(id, &mut before);
         }
@@ -1351,6 +1561,15 @@ impl Engine {
         let Some(Body::Read(content)) = self.facts.kept.get(id).map(|kept| &kept.body) else {
             return;
         };
+        if let Content::Decided(decided) = content
+            && let Act::Beside(beside) = &decided.leaf.act
+        {
+            for receipt in beside.receipts() {
+                let naming = self.dependents.naming.entry(receipt).or_default();
+                naming.insert(*id);
+            }
+            return;
+        }
         let heads = match content {
             Content::Change(change) => {
                 if let ActsBy::Statement(named) | ActsBy::Grant { grant: named, .. } = &change.by {
@@ -1376,6 +1595,71 @@ impl Engine {
                 .or_default()
                 .insert(*id);
         }
+    }
+
+    /// Marks what a change of the lines can change.
+    fn mark_turned(&mut self, dirty: &mut BTreeSet<EntryId>) {
+        let turned = std::mem::take(&mut self.facts.turned);
+        let mut things = turned.things;
+        for decision in &turned.decisions {
+            for id in Facts::listed(self.facts.carrying.get(decision)) {
+                self.mark(id, dirty);
+                self.mark_copies(&id, dirty);
+                if let Some(kept) = self.facts.kept.get(&id) {
+                    things.extend(self.resting_things(kept));
+                    things.insert(kept.root);
+                }
+            }
+        }
+        for owner in &turned.lists {
+            things.extend(self.facts.things.get(owner).into_iter().flatten());
+            // NOTE(ts): receipts for a list that ended may cover less.
+            for chain in Facts::listed_keys(&self.facts.forks) {
+                let is_theirs = self
+                    .opening(&chain)
+                    .and_then(|(_, root)| self.owner(&root).ok())
+                    .is_some_and(|of| of.id == *owner);
+                if is_theirs {
+                    for past in self.past_fork(&chain) {
+                        self.mark(past, dirty);
+                    }
+                }
+            }
+        }
+        for root in things {
+            let was = self.facts.footing(&root);
+            let now = footing(&self.facts, &root);
+            if now == Footing::Sound {
+                self.facts.unsound.remove(&root);
+            } else {
+                self.facts.unsound.insert(root, now);
+            }
+            if was != now {
+                for id in self.all_under(&root) {
+                    self.mark(id, dirty);
+                }
+            }
+        }
+    }
+
+    /// The things that rest on whether the entry `kept` removes a key: those
+    /// that the key founded.
+    fn resting_things(&self, kept: &Kept) -> Vec<Root> {
+        let Some(removal) = kept.key_removal() else {
+            return Vec::new();
+        };
+        self.roots_of(&removal.key)
+            .into_iter()
+            .filter(|root| matches!(root, Root::Thing(_)))
+            .collect()
+    }
+
+    fn all_under(&self, root: &Root) -> Vec<EntryId> {
+        self.openings
+            .iter()
+            .filter(|(_, (_, under))| under == root)
+            .flat_map(|(chain, _)| self.whole_chain(chain))
+            .collect()
     }
 
     /// Marks what a newly linked entry can change.
@@ -1407,6 +1691,10 @@ impl Engine {
     /// Marks what a newly permitted entry can change.
     fn mark_permitted(&mut self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
         dirty.insert(*id);
+        if let Some(kept) = self.facts.kept.get(id) {
+            let things = self.resting_things(kept);
+            self.facts.turned.things.extend(things);
+        }
         let untouched = self.untouched_by(id);
         self.mark_reached(id, &untouched, dirty);
         self.mark_copies(id, dirty);
@@ -1607,9 +1895,22 @@ impl Engine {
                 self.resting_on_statement(id, statement)
             }
             Some(Body::Read(Content::Decided(decided))) => match &decided.leaf.act {
-                Act::Removal(removal) => {
-                    self.whole_chain(&ChainId::of(&removal.key, &decided.leaf.root))
-                }
+                // NOTE(ts): it removes the key under every root of its owner.
+                Act::Removal(removal) => self
+                    .roots_of(&removal.key)
+                    .iter()
+                    .flat_map(|root| self.whole_chain(&ChainId::of(&removal.key, root)))
+                    .collect(),
+                Act::Beside(_) => self
+                    .facts
+                    .forks
+                    .keys()
+                    .filter(|chain| {
+                        self.opening(chain)
+                            .is_some_and(|(_, root)| root == decided.leaf.root)
+                    })
+                    .flat_map(|chain| self.past_fork(chain))
+                    .collect(),
                 _ => Vec::new(),
             },
             _ => Vec::new(),

@@ -215,6 +215,39 @@ pub struct Decision {
     id: DecisionId,
 }
 
+/// One step down the line of decisions: what a decision names below it, and
+/// the hash of its changes. With the owner that gives the decision's own name,
+/// so nobody can make one up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepDown {
+    pub below: DecisionId,
+    pub(crate) tree: Digest,
+}
+
+impl StepDown {
+    /// About how much one takes in a message.
+    pub const BYTES: usize = 160;
+
+    /// The decision that this is the step from.
+    #[must_use]
+    pub fn from(&self, owner: PrincipalId) -> DecisionId {
+        Decision::named(owner, self.below, self.tree)
+    }
+
+    pub(crate) fn write(&self, writer: &mut Writer) {
+        writer
+            .text(&self.below.to_string())
+            .text(&self.tree.to_string());
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
+            below: DecisionId::parse(reader.text("the decision below")?)?,
+            tree: Digest::parse(reader.text("the hash of the changes")?)?,
+        })
+    }
+}
+
 impl Decision {
     /// `None` when two leaves change the same thing.
     #[must_use]
@@ -301,6 +334,15 @@ impl Decision {
         row.first()
             .copied()
             .unwrap_or_else(|| Digest::of("myko/decision-tree/1", &[]))
+    }
+
+    /// The step from this decision down to the one below.
+    #[must_use]
+    pub fn step(&self) -> StepDown {
+        StepDown {
+            below: self.below,
+            tree: Self::top(Self::base(self.seed, &self.leaves)),
+        }
     }
 
     #[must_use]

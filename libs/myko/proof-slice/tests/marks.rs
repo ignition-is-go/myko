@@ -120,6 +120,7 @@ fn told(w: &World, above: Finished) -> Message {
     Message::Decisions {
         owner: w.owner,
         above: vec![above],
+        more: false,
     }
 }
 

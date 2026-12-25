@@ -12,8 +12,10 @@ use std::{
 use crate::{
     bytes::{Malformed, Reader, Writer, read_option, strictly_ascending, write_option},
     content::{Change, Edit, WallTime},
-    decision::{Decision, Finished},
+    decision::{Decision, Finished, StepDown},
+    entry::{Delivery, Unverified},
     hash::Digest,
+    header::ChainHead,
     id::{DecisionId, NodeId, PrincipalId, Root},
     key::{PublicKey, Signature, Signer},
     list_change::{Acceptance, ReceiptStatement, StatedReceipts},
@@ -433,9 +435,12 @@ pub enum Message {
         own: Option<Round>,
     },
     /// Finished decisions that the receiver lacks, each above the one before.
+    /// `more` says that the sender holds others above these, which the receiver
+    /// may ask for once it holds these.
     Decisions {
         owner: PrincipalId,
         above: Vec<Finished>,
+        more: bool,
     },
     /// Asks for every decision above this one, the newest that the sender
     /// holds.
@@ -454,9 +459,36 @@ pub enum Message {
         finished: DecisionId,
         said: Said,
     },
+    /// Asks for the entries up to one that a removal of a key names. Whoever
+    /// voted for the removal holds them. `after` is the last that the sender
+    /// holds, as far as it can tell.
+    Lacks {
+        owner: PrincipalId,
+        head: ChainHead,
+        after: Option<ChainHead>,
+    },
+    /// Entries that lead to `head`, each after the one that it links to. They
+    /// are taken as any others are.
+    Entries {
+        owner: PrincipalId,
+        head: ChainHead,
+        entries: Vec<Delivery>,
+    },
+    /// Asks which decisions `from` leads down to, as far as `to`.
+    Leads {
+        owner: PrincipalId,
+        from: DecisionId,
+        to: DecisionId,
+    },
+    /// The way down from the decision `from`, one step for each decision on it.
+    Way {
+        owner: PrincipalId,
+        from: DecisionId,
+        steps: Vec<StepDown>,
+    },
 }
 
-const MESSAGE: &str = "myko/strict-message/5";
+const MESSAGE: &str = "myko/strict-message/6";
 
 impl Message {
     /// The owner whose sequence this is about.
@@ -471,7 +503,11 @@ impl Message {
             Self::Decisions { owner, .. }
             | Self::Behind { owner, .. }
             | Self::Ask { owner, .. }
-            | Self::Stated { owner, .. } => *owner,
+            | Self::Stated { owner, .. }
+            | Self::Lacks { owner, .. }
+            | Self::Entries { owner, .. }
+            | Self::Leads { owner, .. }
+            | Self::Way { owner, .. } => *owner,
         }
     }
 
@@ -514,11 +550,12 @@ impl Message {
                 term.write(writer.tag(5));
                 write_option(&mut writer, own.as_ref(), Round::write);
             }
-            Self::Decisions { owner, above } => {
+            Self::Decisions { owner, above, more } => {
                 writer
                     .tag(6)
                     .text(&owner.to_string())
-                    .list(above, |writer, finished| finished.write(writer));
+                    .list(above, |writer, finished| finished.write(writer))
+                    .tag(u8::from(*more));
             }
             Self::Behind { owner, finished } => named(writer.tag(7), owner, finished),
             Self::Ask {
@@ -536,6 +573,30 @@ impl Message {
             } => {
                 named(writer.tag(9), owner, finished);
                 said.write(&mut writer);
+            }
+            Self::Lacks { owner, head, after } => {
+                writer.tag(10).text(&owner.to_string());
+                head.write(&mut writer);
+                write_option(&mut writer, after.as_ref(), ChainHead::write);
+            }
+            Self::Entries {
+                owner,
+                head,
+                entries,
+            } => {
+                writer.tag(11).text(&owner.to_string());
+                head.write(&mut writer);
+                writer.list(entries, |writer, entry| {
+                    writer.bytes(&entry.encode());
+                });
+            }
+            Self::Leads { owner, from, to } => {
+                named(writer.tag(12), owner, from);
+                writer.text(&to.to_string());
+            }
+            Self::Way { owner, from, steps } => {
+                named(writer.tag(13), owner, from);
+                writer.list(steps, |writer, step| step.write(writer));
             }
         }
         writer.finish()
@@ -577,6 +638,16 @@ impl Message {
             6 => Self::Decisions {
                 owner: owner(reader)?,
                 above: reader.list("the decisions", Finished::read)?,
+                more: match reader.tag("whether there are more")? {
+                    0 => false,
+                    1 => true,
+                    tag => {
+                        return Err(Malformed::UnknownTag {
+                            what: "whether there are more",
+                            tag,
+                        });
+                    }
+                },
             },
             7 => Self::Behind {
                 owner: owner(reader)?,
@@ -591,6 +662,28 @@ impl Message {
                 owner: owner(reader)?,
                 finished: decision(reader)?,
                 said: Said::read(reader)?,
+            },
+            10 => Self::Lacks {
+                owner: owner(reader)?,
+                head: ChainHead::read(reader)?,
+                after: read_option(reader, "the last entry held", ChainHead::read)?,
+            },
+            11 => Self::Entries {
+                owner: owner(reader)?,
+                head: ChainHead::read(reader)?,
+                entries: reader.list("the entries", |reader| {
+                    Unverified::decode(reader.bytes("an entry")?).map(Unverified::delivery)
+                })?,
+            },
+            12 => Self::Leads {
+                owner: owner(reader)?,
+                from: decision(reader)?,
+                to: decision(reader)?,
+            },
+            13 => Self::Way {
+                owner: owner(reader)?,
+                from: decision(reader)?,
+                steps: reader.list("the steps", StepDown::read)?,
             },
             tag => {
                 return Err(Malformed::UnknownTag {
@@ -652,6 +745,62 @@ impl Keeps {
             }
         }
         Ok(None)
+    }
+}
+
+/// Which change of the list a node takes for the one that follows a list. A
+/// node keeps the first that it held, so it writes that one down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NextList {
+    pub list: DecisionId,
+    pub next: DecisionId,
+}
+
+impl NextList {
+    const NAME: &str = "myko/next-list/1";
+
+    /// The name that a node stores this under. The value is `next`, encoded.
+    #[must_use]
+    pub fn name(&self) -> Vec<u8> {
+        let mut writer = Writer::new(Self::NAME);
+        writer.text(&self.list.to_string());
+        writer.finish()
+    }
+
+    /// The list that `name` is about. `None` when it is another kind of name.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a name of this kind that [`NextList::name`] did not give.
+    pub fn of_name(name: &[u8]) -> Result<Option<DecisionId>, Malformed> {
+        let Ok(mut reader) = Reader::new(name, Self::NAME) else {
+            return Ok(None);
+        };
+        let list = DecisionId::parse(reader.text("the list")?)?;
+        reader.finish()?;
+        Ok(Some(list))
+    }
+}
+
+/// A finished change of the list beside the one that a node holds. It proves
+/// that voters broke the rules, so the node keeps it to show.
+pub struct OtherList;
+
+impl OtherList {
+    const NAME: &str = "myko/other-list/1";
+
+    /// The name that a node stores the finished decision `other` under.
+    #[must_use]
+    pub fn name(other: &DecisionId) -> Vec<u8> {
+        let mut writer = Writer::new(Self::NAME);
+        writer.text(&other.to_string());
+        writer.finish()
+    }
+
+    /// Whether `name` is one of these.
+    #[must_use]
+    pub fn is_name(name: &[u8]) -> bool {
+        Reader::new(name, Self::NAME).is_ok()
     }
 }
 

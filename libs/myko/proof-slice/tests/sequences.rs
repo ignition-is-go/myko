@@ -473,6 +473,10 @@ impl<J: Disk> History<J> {
                         self.tally.one("statements of receipts");
                     }
                 }
+                Message::Lacks { .. }
+                | Message::Entries { .. }
+                | Message::Leads { .. }
+                | Message::Way { .. } => {}
                 Message::Prepare { .. } | Message::Propose(_) | Message::Ask { .. } => {
                     if self.wishes[at].sent.insert(bytes) {
                         self.proposes(at, message)?;

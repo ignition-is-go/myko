@@ -20,7 +20,7 @@ use myko_journal::{Failure, Journal, MemoryJournal, Record, Shelf};
 use myko_node::{
     Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
     Migration, Node, Outcome as Learned, Refusal, Removing, Shown, Standing, Step, Verdict,
-    WriteError, standing,
+    WriteError, standing_on,
 };
 
 /// What a case returns. A case that reaches a part of the model this build
@@ -407,7 +407,7 @@ impl<J: Disk> Mesh<J> {
         let now = WallTime(self.clock.get());
         let node = self.node(who)?;
         let records = node.journal().everything()?;
-        let reference = standing(records.iter().map(Record::durable), now);
+        let reference = standing_on(records.iter().map(Record::durable), node.next_lists()?, now);
         for record in &records {
             let entry = record.header().id();
             let expected = reference.get(&entry);
