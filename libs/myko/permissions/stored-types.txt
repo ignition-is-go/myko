@@ -5,6 +5,7 @@
 major 8
 
 at 8
+released before this file, sealed ade01e49-11db-5f11-97e8-fd18bdc6e02c
 stored PermissionAuthority
   actor: @PermissionAuditActor
   changeId: string
@@ -35,7 +36,7 @@ stored PermissionOverride
   rule: @PermissionRule
 stored PermissionPrincipal
   authorityId: string
-  email: string? or default
+  email: string?
   enabled: bool
   id: string
   issuer: string

@@ -5,8 +5,9 @@
 major 8
 
 at 8
+released before this file, sealed dd195d25-fb73-539e-9376-2a64674b5230
 stored Client
-  address: string? or default
+  address: string?
   id: string
   serverId: string
   windback: string?
