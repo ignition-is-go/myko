@@ -1659,6 +1659,56 @@ These 34 rules were broken alone against the code after that, and each made a ru
 | The engine opens an answer when an end arrives | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` |
 | A write is open while an end waits for what its proof names | `a_write_is_open_while_an_end_waits_for_the_keys_its_proof_names` |
 
+These 45 rules came with the ends that a receipt names and with undo by package and level. Each was broken alone, with the random histories switched off, and each made a test fail (measured). Nine passed at first, and a test was added for each. Two more breaks changed nothing, because another check already held. Those two checks were taken out.
+
+| Broken | A test that fails |
+| --- | --- |
+| A session signs in the group of a migration | `a_change_in_a_session_with_the_group_of_a_migration_is_refused` |
+| Who dates a session's write against the grant | `a_receipt_signer_with_no_vote_gives_a_sessions_write_no_time_in_an_ended_grant` |
+| Voters alone date every write | `a_signer_with_no_vote_expires_no_write_that_a_voter_saw_dated` |
+| A finish of an ended session counts | `a_finish_by_a_key_whose_session_ended_counts_for_nothing` |
+| A fork of a server's chain sets its sessions aside | `a_server_that_forks_its_chain_takes_back_no_session` |
+| A fork of a session's key sets aside what a voter accepted | `a_forked_key_takes_back_no_grant_that_a_voter_accepted` |
+| An accepted statement is in force without its acceptance | `an_acceptance_past_a_fork_waits_for_a_majority` |
+| An end is named in the list of removals | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` |
+| An end is read as the removal of a statement | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` |
+| A receipt names no ends | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` |
+| A receipt names no removals | `a_signer_that_lacks_things_vouches_for_nothing_by_silence` |
+| An end is named again in each receipt | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` |
+| A receipt leaves out the statement that a withdrawal of keys ends | `a_receipt_names_an_end_once_it_counts` |
+| A receipt looks at one statement of the session alone | `a_receipt_names_the_ends_of_every_statement_of_a_session` |
+| The engine does not index the ends that a receipt names | `a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header` |
+| A write is spared a header by the name of a removal | `a_header_from_anybody_who_may_end_a_session_keeps_open_what_no_voter_confirmed` |
+| The engine does not judge a finish again when its session ends | `a_finish_is_signed_with_the_key_of_the_session_under_a_root_it_reaches` |
+| Undo: a row has no package | `an_undo_reaches_no_row_of_the_same_name_in_another_package` |
+| Undo: a row for each major | `an_older_value_below_a_change_keeps_nobody_from_undoing_it` |
+| Undo: an edge for each major of its ends | `an_edge_is_one_row_whatever_major_its_ends_are_named_at` |
+| Undo: a session's change in the group of a migration is nobody's | `a_change_in_a_session_with_the_group_of_a_migration_is_refused` |
+| Undo: a decision joins a transaction | `what_a_session_carries_and_no_undo_takes_back_is_listed_on_its_own` |
+| Undo: the id of an entry is a name | `a_change_that_names_another_entry_joins_nothing` |
+| Undo: a decision can be undone | `what_a_session_carries_and_no_undo_takes_back_is_listed_on_its_own` |
+| Undo: what a decision says it takes back is read | `what_a_session_carries_and_no_undo_takes_back_is_listed_on_its_own` |
+| Undo: a decision is taken back | `what_a_session_carries_and_no_undo_takes_back_is_listed_on_its_own` |
+| Undo: a decision follows what its carrier knew | `a_decision_follows_what_it_names_and_not_what_its_carrier_knew` |
+| Undo: a decision carried again stands where it lies | `an_old_decision_carried_again_keeps_nothing_from_being_undone` |
+| Undo: two rows of one person made at once are in each other's way | `of_two_rows_made_at_once_by_one_person_each_can_be_undone` |
+| Undo: a session draws a boundary | `a_session_draws_no_boundary` |
+| Undo: a receipt of any package | `a_row_of_another_package_with_the_same_name_is_another_row` |
+| History: a type of any package | `a_change_of_another_user_between_two_of_a_transaction_is_in_its_way` |
+| History: a receipt of any package | `a_row_of_another_package_with_the_same_name_is_another_row` |
+| History: a boundary of any package | `a_row_of_another_package_with_the_same_name_is_another_row` |
+| The ends in a receipt have any order | `rules::a_receipt_names_removals_and_ends_once_in_id_order` |
+| A receipt has the kind of before | `rules::a_receipt_names_removals_and_ends_once_in_id_order` |
+| The journal has the layout of before | `a_journal_of_an_older_layout_is_refused_by_name_and_left_as_it_was` |
+| Undo: an undo above the level takes something back | `an_undo_at_a_major_that_replaces_nothing_takes_nothing_back` |
+| Undo: an undo at an older major takes back newer work | `an_undo_at_a_major_that_replaces_nothing_takes_nothing_back` |
+| Undo: a change above the level is in the way | `an_undo_at_a_major_that_replaces_nothing_takes_nothing_back` |
+| Undo: a change above the level is offered | `an_undo_at_a_major_that_replaces_nothing_takes_nothing_back` |
+| Undo: a wide undo in the way is not named | `an_undo_that_wrote_more_than_it_took_back_is_named_when_it_is_in_the_way` |
+| Undo: an older value below always refuses | `an_older_value_below_a_change_keeps_nobody_from_undoing_it` |
+| Undo: an older value below is emptied unasked | `an_older_value_below_a_change_keeps_nobody_from_undoing_it` |
+| Undo: an older value of a collision is copied | `an_older_value_of_two_is_not_written_at_the_level` |
+
 20,000 random histories of sessions with undo (seeds 100000 to 119999) ran with no disagreement, 2,000 of them on redb, where 6,095 commits failed on purpose (measured). In each every node lists what two people did, and the list is compared with `src/plain_undo.rs`, which shares no code with the reader. A signer without a vote signs about a third of the receipts under the owner's roots (read from code). In a quarter of the histories a browser's node undoes for real: 3,609 transactions and 2,134 undos were undone, and 2,459 commits failed in between.
 
 Before undo, 19,800 random histories of sessions (seeds 30000 to 49799) ran on the merged code, 1,980 of them on redb, where 5,696 commits failed on purpose (measured). In each a voter signs real receipts, 113,342 in all, and they are compared with `plain.rs`. Two histories disagreed. In both the node was right and `finality.rs` did not know a reason for an answer to open again. It knows them now, and both seeds pass.

@@ -662,11 +662,12 @@ impl Histories {
             .flat_map(entries_undone)
             .filter_map(|id| self.held.get(id))
             .filter(move |named| {
+                // What a decision says it takes back is not read, and a control
+                // change shares its row with control changes alone.
                 held.did.as_ref().is_some_and(|did| named.is_by(&did.by))
-                    && !held.is_fixed()
                     && !named.is_fixed()
                     && !self.above.contains(&held.id())
-                    && !self.above.contains(&named.id())
+                    // So neither is above the level.
                     && named.change().map(|named| named.ty.major)
                         <= change.map(|change| change.ty.major)
                     && named.change().map(row_of) == change.map(row_of)

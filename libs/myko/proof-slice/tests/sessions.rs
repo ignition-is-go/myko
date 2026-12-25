@@ -2175,10 +2175,28 @@ fn an_acceptance_past_a_fork_waits_for_a_majority() -> Outcome {
     // One voter of three saw it before the fork.
     desk.hear(&before, &[a, c])?;
     assert!(matches!(desk.verdict(c, &entry)?, Verdict::NotInForce(_)));
+    // What is written under the statement is set aside with it.
+    let mut change = desk.w.mesh.change(
+        desk.device,
+        desk.person,
+        relaxed("n", "title", b"under the grant")?,
+    )?;
+    let grant = entry.header().id();
+    change.by = ActsBy::Grant {
+        grant,
+        list: ListVersion::FIRST,
+    };
+    let write = Content::Change(Box::new(change));
+    let write = desk.w.mesh.forge_content(desk.device, project, &write)?;
+    assert_eq!(
+        desk.w.mesh.deliver(c, &write)?,
+        Verdict::NotInForce(Lapse::SetAside { statement: grant })
+    );
     // Another voter's word on a chain without a fork.
     let second = desk.accept(b, &entry);
     assert!(second.is_ok(), "{second:?}");
     assert_eq!(desk.verdict(c, &entry)?, Verdict::Accepted);
+    assert_eq!(desk.verdict(c, &write)?, Verdict::Accepted);
     Ok(())
 }
 
@@ -4011,6 +4029,46 @@ fn a_receipt_names_an_end_once_it_counts() -> Outcome {
         // What the voter confirmed before the end counted, it confirmed.
         let stands = desk.verdict(a, &write)? == Verdict::Accepted;
         assert_eq!(stands, !counts);
+    }
+    Ok(())
+}
+
+/// One session is stated under two sets of keys, and something is written in
+/// each statement. The owner withdraws either set. A receipt then names all
+/// that ends a write in either statement.
+#[test]
+fn a_receipt_names_the_ends_of_every_statement_of_a_session() -> Outcome {
+    for withdrawn in 0..2 {
+        let mut desk = Desk::new()?;
+        let project = desk.w.project;
+        let [a, _, c] = desk.voters;
+        let begun = desk.signed_in(desk.terms("tab"))?;
+        let other = Session {
+            keys: desk.issuer_keys(0, 0, 2_000_000)?,
+            ..begun.clone()
+        };
+        let keys = [begun.keys, other.keys];
+        let mut stated = Vec::new();
+        for session in [begun, other] {
+            let said = Statement::Session(session);
+            let said = desk.state_at(desk.edge, desk.home(), said)?;
+            desk.hear(&said, &desk.everybody())?;
+            stated.push(said.header().id());
+        }
+        let first = desk.write("tab", stated[0], None, "one")?;
+        let second = desk.write("tab", stated[1], Some(&first), "two")?;
+        desk.hear(&first, &[a, c])?;
+        desk.hear(&second, &[a, c])?;
+        let end = desk.state(desk.home(), Desk::removal(keys[withdrawn], &[])?)?;
+        let receipt = desk.w.mesh.receipt(a, project)?;
+        let named = ends_named(&receipt)?;
+        assert!(named.contains(&end));
+        assert!(named.contains(&stated[withdrawn]));
+        desk.w.mesh.deliver(c, &receipt)?;
+        for write in [&first, &second] {
+            let verdict = desk.verdict(c, write)?;
+            assert!(matches!(verdict, Verdict::NotInForce(_)), "{verdict:?}");
+        }
     }
     Ok(())
 }

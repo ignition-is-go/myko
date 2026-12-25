@@ -16,6 +16,7 @@ use myko_entry::{
     Removed, Right, Root, Scope, Seen, SessionTerms, SignInPage, Signer as _, SignsInFor,
     Statement, Subject, TypeName, Undoes, WallTime,
 };
+use myko_journal::Shelf;
 use myko_node::{Awaiting, Draft, Lapse, Refusal as Refused, Shown, Verdict, WriteError};
 use myko_node_store::reversal::{
     Asked, Did, Doer, Done, Histories, Older, Parts, Refusal, UndoRefused, Undone, done_by, undo,
@@ -65,7 +66,8 @@ struct Town {
     pages: [EntryId; 2],
     /// The logins of the guest by provider, and the one of the friend.
     logins: [EntryId; 3],
-    grant: EntryId,
+    /// What the guest and the friend may write.
+    grants: [EntryId; 2],
 }
 
 fn task() -> TypeName {
@@ -180,7 +182,7 @@ impl Town {
             providers,
             pages: pages.try_into().map_err(|_| "two pages")?,
             logins: logins.try_into().map_err(|_| "three logins")?,
-            grant: *granted.first().ok_or("a grant")?,
+            grants: granted.try_into().map_err(|_| "two grants")?,
         };
         for to in [second, servers[0], servers[1]] {
             town.copy(voter, to)?;
@@ -436,9 +438,11 @@ impl Town {
 
     fn change(&self, tab: Tab, draft: Draft, origin: Option<Origin>) -> Outcome<Change> {
         let mut change = self.w.mesh.change(tab.node, tab.person, draft)?;
+        let [guests, friends] = self.grants;
+        let is_friend = tab.person == self.friend;
         change.by = ActsBy::Session {
             session: tab.session,
-            grant: Some(self.grant),
+            grant: Some(if is_friend { friends } else { guests }),
             proof: None,
         };
         change.origin = origin;
@@ -995,6 +999,29 @@ fn a_finish_is_signed_with_the_key_of_the_session_under_a_root_it_reaches() -> O
         town.w.mesh.deliver(near, &unknown)?,
         Verdict::Pending(Awaiting::Statement(_))
     ));
+    // The end takes the finish too, when no voter confirmed it.
+    let mut other = Town::new()?;
+    let tab_2 = other.sign_in("tab", 0, 0)?;
+    let [near_2, _] = other.servers;
+    let parts = other.write(tab_2, "edit", vec![set(note(), "n", &[("title", "1")])?])?;
+    let said = other.finish(tab_2, "edit", &ids(&parts))?;
+    for to in [near_2, other.voter] {
+        other.copy(tab_2.node, to)?;
+    }
+    let standing = |town: &Town| -> Outcome<_> {
+        let node = town.w.mesh.node(near_2)?;
+        Ok(node.standing_of(&said.header().id()).ok_or("the finish")?.verdict)
+    };
+    assert_eq!(standing(&other)?, Verdict::Accepted);
+    let end = Removal::new(Removed::Statement(tab_2.session), Vec::new()).ok_or("an end")?;
+    let owner = Root::Principal(other.w.owner);
+    let end = other
+        .w
+        .mesh
+        .node_mut(other.voter)?
+        .state(owner, Statement::Removal(end))?;
+    other.w.mesh.deliver(near_2, &end)?;
+    assert!(matches!(standing(&other)?, Verdict::NotInForce(Lapse::Removed { .. })));
     // A key whose session has ended says nothing more. What was open is at its
     // end by then.
     town.w.mesh.set_now(NOW + LONGEST + 1);
@@ -1213,6 +1240,16 @@ fn a_change_in_a_session_with_the_group_of_a_migration_is_refused() -> Outcome {
         assert_eq!(town.shown(who, "n", "title")?.as_deref(), Some("one"));
         assert_eq!(town.open(who, town.guest)?, ["first"]);
     }
+    // The reader does not lean on that refusal.
+    let mut records = town.w.mesh.node(voter)?.records(&project)?;
+    for record in &mut records {
+        if record.header().id() == marked.header().id() {
+            record.shelf = Shelf::Accepted;
+        }
+    }
+    let taken = Histories::of(project, records).done_by(&town.guest);
+    let id = marked.header().id();
+    assert!(taken.iter().any(|done| done.changes == [id]));
     town.undo(other, &tab.did("first"), "undo-1")??;
     assert_eq!(town.shown(other.node, "n", "title")?, None);
     // Without the group it is a transaction of the person's like any other.
@@ -1254,6 +1291,10 @@ fn an_undo_reaches_no_row_of_the_same_name_in_another_package() -> Outcome {
     let claim = town.forge(small, &Content::Change(Box::new(change)))?;
     for who in [voter, far, wide.node] {
         assert_eq!(town.w.mesh.deliver(who, &claim)?, Verdict::Accepted);
+        // So it is at a node that knows no level of the other package.
+        let records = town.w.mesh.node(who)?.records(&project)?;
+        let histories = Histories::of(project, records);
+        assert!(!histories.is_undone(wide.did("edit")));
         let edit = town.list(who, town.guest)?;
         let edit = edit.iter().find(|done| done.did == wide.did("edit"));
         assert_eq!(edit.ok_or("the edit")?.refused, None);
@@ -1436,7 +1477,15 @@ fn what_a_session_carries_and_no_undo_takes_back_is_listed_on_its_own() -> Outco
     let mut town = Town::new()?;
     let [near, far] = town.servers;
     let tab = town.sign_in("tab", 0, 0)?;
-    town.title(tab, "edit", "one")?;
+    let parts = town.title(tab, "edit", "one")?;
+    // A decision on the same row that says it takes the edit back.
+    let on_the_row = decided(&town, "n", "decided")?;
+    let claims = Some(origin("claims", Undoes::entries(ids(&parts))));
+    let mut claims = town.change(tab, on_the_row.clone(), claims)?;
+    claims.authority = on_the_row.authority;
+    let claims = town.forge(tab, &Content::Change(Box::new(claims)))?;
+    let verdict = town.w.mesh.deliver(tab.node, &claims)?;
+    assert_eq!(verdict, Verdict::Accepted);
     let decision = carried(&town, tab, &decided(&town, "m", "decided")?, "edit")?;
     let id = decision.header().id();
     town.w.mesh.deliver(tab.node, &decision)?;
@@ -1461,7 +1510,10 @@ fn what_a_session_carries_and_no_undo_takes_back_is_listed_on_its_own() -> Outco
     let undone = town.undo(tab, &tab.did(&id.to_string()), "u-1")?;
     assert_eq!(undone, refusal(Refusal::Fixed));
     town.undo(tab, &tab.did("edit"), "u-2")??;
-    assert_eq!(town.shown(tab.node, "n", "title")?, None);
+    assert_eq!(
+        town.shown(tab.node, "n", "title")?.as_deref(),
+        Some("decided")
+    );
     Ok(())
 }
 
@@ -1482,11 +1534,37 @@ fn an_old_decision_carried_again_keeps_nothing_from_being_undone() -> Outcome {
     let tab = town.sign_in("tab", 0, 0)?;
     let mine = set(note(), "n", &[("title", "mine"), ("body", "mine")])?;
     town.edit(tab, "edit", vec![mine])?;
-    let again = carried(&town, tab, &old, "again")?;
-    assert_ne!(again.header().id(), first.header().id());
-    assert_eq!(town.w.mesh.deliver(tab.node, &again)?, Verdict::Accepted);
+    // Another person's session may carry it as well.
+    let theirs = town.sign_in("theirs", 0, 2)?;
+    town.copy(theirs.node, tab.node)?;
+    for carrier in [tab, theirs] {
+        let again = carried(&town, carrier, &old, "again")?;
+        assert_ne!(again.header().id(), first.header().id());
+        assert_eq!(town.w.mesh.deliver(tab.node, &again)?, Verdict::Accepted);
+    }
     town.undo(tab, &tab.did("edit"), "u")??;
     assert_eq!(town.shown(tab.node, "n", "body")?, None);
+    Ok(())
+}
+
+/// The voters decided another field of the row and did not know of the person's
+/// change. The holder of a session's key carries the decision afterwards.
+#[test]
+fn a_decision_follows_what_it_names_and_not_what_its_carrier_knew() -> Outcome {
+    let mut town = Town::new()?;
+    let decision = decided(&town, "n", "decided")?;
+    let tab = town.sign_in("tab", 0, 0)?;
+    let mine = set(note(), "n", &[("body", "mine")])?;
+    town.edit(tab, "edit", vec![mine])?;
+    let carried = carried(&town, tab, &decision, "carried")?;
+    let verdict = town.w.mesh.deliver(tab.node, &carried)?;
+    assert_eq!(verdict, Verdict::Accepted);
+    town.undo(tab, &tab.did("edit"), "u")??;
+    assert_eq!(town.shown(tab.node, "n", "body")?, None);
+    assert_eq!(
+        town.shown(tab.node, "n", "title")?.as_deref(),
+        Some("decided")
+    );
     Ok(())
 }
 

@@ -50,7 +50,7 @@ use myko_entry::{
 use myko_journal::Journal as _;
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node::{Build, Draft, Identity, Node};
-use myko_node_store::{NodeStore, Readers, StoreOptions, reversal::Histories};
+use myko_node_store::{NodeStore, Readers, StoreOptions, reversal::{Histories, Whose}};
 use myko_server::{DurableStore as _, MykoServer};
 
 mod item {
@@ -340,7 +340,7 @@ fn open_reading(folder: &Path, readers: Readers) -> (Arc<NodeStore>, MykoServer)
 }
 
 /// Another package has types of the same names, and wrote rows with the same
-/// ids. They are other rows, and its receipt is no receipt.
+/// ids. They are other rows, its receipt is no receipt and its boundary none.
 #[test]
 fn a_row_of_another_package_with_the_same_name_is_another_row() {
     const OTHER: &str = "another-package";
@@ -349,6 +349,8 @@ fn a_row_of_another_package_with_the_same_name_is_another_row() {
     let (mut node, root) = common::node_of(&folder, build);
     common::raise(&mut node, root, OTHER, 1);
     let mut write = |tx: &str, user: &str, ty: TypeName, id: &str, undoes: Option<&str>| {
+        // The first part of this one leaves it open.
+        let is_open = tx == "cover" && undoes.is_some();
         let fields = [
             ("id", format!("\"{id}\"")),
             ("title", format!("\"{tx}\"")),
@@ -365,17 +367,24 @@ fn a_row_of_another_package_with_the_same_name_is_another_row() {
             edit: Edit::Fields(FieldEdits::new(edits.collect()).unwrap()),
             authority: Authority::Relaxed,
         };
+        let command = match user {
+            "" => "myko:undo-history-boundary",
+            _ => "Edit",
+        };
         let origin = Origin {
             transaction: tx.into(),
             operation: Some(Operation {
-                command: "Edit".into(),
-                user: Some(user.into()),
+                command: command.into(),
+                user: Some(user.into()).filter(|_| !user.is_empty()),
                 undoes: undoes.map(|tx| Undoes::Transaction(tx.into())),
                 client: None,
                 lineage: Vec::new(),
             }),
         };
         node.write_seen_from(root, draft, Some(origin)).unwrap();
+        if user.is_empty() || is_open {
+            return;
+        }
         let finish = Finish {
             transaction: tx.into(),
             user: user.into(),
@@ -384,9 +393,23 @@ fn a_row_of_another_package_with_the_same_name_is_another_row() {
     };
     let ours = TypeName::new(PACKAGE, "UndoNote", here());
     let theirs = |name: &str| TypeName::new(OTHER, name, 1);
-    write("made", "ann", ours, "a", None);
+    write("made", "ann", ours.clone(), "a", None);
     write("beside", "ben", theirs("UndoNote"), "a", None);
     write("claim", "ann", theirs("TransactionUndo"), "made", Some("made"));
+    write("line", "", theirs("UndoHistoryBoundary"), "b", None);
+    // A write beside such a receipt is in the way of an undo like any other.
+    write("first", "cat", ours.clone(), "c", None);
+    write("cover", "cat", theirs("TransactionUndo"), "x", Some("x"));
+    write("cover", "cat", ours, "c", None);
+    let histories = Histories::of(root, node.records(&root).unwrap());
+    assert!(histories.undoable("ann").contains(&"made".into()));
+    let first = Whose {
+        transaction: "first",
+        user: "cat",
+    };
+    let level = |_: &TypeName| (here(), [here()].into());
+    let rows = histories.plan(first, &[], level).unwrap();
+    assert!(rows.iter().all(|row| row.blocking.is_some()));
     drop(node);
 
     let (store, server) = serve(NodeStore::open(&folder).unwrap());
