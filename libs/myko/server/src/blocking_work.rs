@@ -458,6 +458,19 @@ mod tests {
         assert_eq!(lane.queued.load(Ordering::SeqCst), 0);
     }
 
+    /// A task that waits on the only worker does not stop the task it waits for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_task_that_steps_aside_keeps_no_other_from_running() {
+        let waits = tokio::spawn(async {
+            let (told, hears) = std::sync::mpsc::channel();
+            tokio::spawn(async move { told.send(()) });
+            let mut heard = false;
+            step_aside(&mut || heard = hears.recv_timeout(Duration::from_secs(5)).is_ok());
+            heard
+        });
+        assert!(matches!(waits.await, Ok(true)));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn blocking_lane_caps_concurrency_without_dropping_work() {
         const JOB_COUNT: usize = 12;

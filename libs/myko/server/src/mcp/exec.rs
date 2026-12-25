@@ -915,7 +915,10 @@ fn arguments_object(arguments: Value) -> Value {
 mod tests {
     #![allow(clippy::expect_used)]
 
-    use std::sync::{Mutex, PoisonError};
+    use std::{
+        sync::{Mutex, PoisonError},
+        time::Duration,
+    };
 
     use myko::{
         command::{CommandContext, CommandError, CommandHandler},
