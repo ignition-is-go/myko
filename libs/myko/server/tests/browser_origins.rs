@@ -198,7 +198,13 @@ async fn every_way_in_refuses_a_page_it_does_not_serve() -> TestResult {
                 );
                 assert!(!answer.to_lowercase().contains("access-control"));
             }
-            for origin in [None, Some(own_origin.as_str()), Some(LISTED)] {
+            let socket_origin = format!("ws://{addr}");
+            for origin in [
+                None,
+                Some(own_origin.as_str()),
+                Some(LISTED),
+                Some(&socket_origin),
+            ] {
                 let answer = ask(addr, line, &headers, &own_host, origin).await?;
                 assert_ne!(status(&answer), "403", "{listener:?} {line} {origin:?}");
                 assert!(!answer.is_empty(), "{listener:?} {line} {origin:?}");
@@ -254,6 +260,71 @@ async fn a_public_document_names_the_page_that_may_read_it() -> TestResult {
     let program = ask(server.addr, path, "", &host, None).await?;
     assert_eq!(status(&program), "200");
     assert!(!program.contains("Access-Control-Allow-Origin"));
+    Ok(())
+}
+
+/// A client sends no frame before the handshake's answer. Bytes that came with
+/// the request are not a frame of the connection it opens.
+#[tokio::test]
+async fn a_handshake_with_bytes_behind_it_is_refused() -> TestResult {
+    let server = start(Listener::Handler).await?;
+    for (behind, expected) in [("", "101"), ("\u{1}", "400"), ("GET / HTTP/1.1", "400")] {
+        let mut stream = TcpStream::connect(server.addr).await?;
+        let host = server.addr;
+        let request = format!("GET /myko HTTP/1.1\r\nHost: {host}\r\n{UPGRADE}\r\n{behind}");
+        stream.write_all(request.as_bytes()).await?;
+        let mut answer = [0; 12];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut answer)).await??;
+        assert_eq!(status(&String::from_utf8_lossy(&answer)), expected);
+    }
+    Ok(())
+}
+
+/// What a server logs is the process's, so this test runs itself again too.
+#[tokio::test]
+async fn a_server_without_sign_in_says_once_what_it_refuses() -> TestResult {
+    const CHILD: &str = "MYKO_ORIGIN_NOTICE_CHILD";
+    if let Ok(case) = std::env::var(CHILD) {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .init();
+        let mut builder = MykoServer::builder().with_bind_addr(([127, 0, 0, 1], 0).into());
+        if case != "open" {
+            let provider = MykoAuthProvider::new(Arc::new(Policy), Arc::new(Policy));
+            builder = builder.with_auth_provider(Arc::new(if case == "anonymous" {
+                provider.with_anonymous_access()
+            } else {
+                provider
+            }));
+        }
+        let server = builder.build();
+        let ended = tokio::time::timeout(Duration::from_secs(1), server.run_ws_loop()).await;
+        assert!(ended.is_err());
+        return Ok(());
+    }
+    for (case, list, told) in [
+        ("open", "", 1),
+        ("open", LISTED, 0),
+        ("anonymous", "", 1),
+        ("anonymous", LISTED, 0),
+        ("signed in", "", 0),
+    ] {
+        let child = tokio::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "--nocapture"])
+            .arg("a_server_without_sign_in_says_once_what_it_refuses")
+            .env(CHILD, case)
+            .env("NO_COLOR", "1")
+            .env(AllowedOrigins::ENV, list)
+            .kill_on_drop(true)
+            .output();
+        let child = tokio::time::timeout(Duration::from_secs(60), child).await??;
+        assert!(child.status.success(), "{case}");
+        let said = String::from_utf8(child.stderr)?;
+        let notices = said
+            .matches("without sign-in and MYKO_ALLOWED_ORIGINS is empty")
+            .count();
+        assert_eq!(notices, told, "{case} {list}: {said}");
+    }
     Ok(())
 }
 

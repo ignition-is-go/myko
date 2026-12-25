@@ -524,14 +524,19 @@ impl MykoAuthProvider {
         self
     }
 
+    /// Whether a caller without credentials gets in: anonymous access is
+    /// enabled, or this process declares public operations or events.
+    #[must_use]
+    pub fn admits_anonymous(&self) -> bool {
+        self.anonymous_access || public_access::has_registrations()
+    }
+
     /// Admit an authenticated caller or an explicitly enabled anonymous caller.
     /// Invalid supplied credentials never fall back to anonymous access.
     /// # Errors
     /// Returns an error if admission or credential verification fails.
     pub async fn admit(&self, credentials: Credentials) -> Result<AuthSession, AuthError> {
-        if credentials.bearer.is_none()
-            && (self.anonymous_access || public_access::has_registrations())
-        {
+        if credentials.bearer.is_none() && self.admits_anonymous() {
             return Ok(AuthSession::anonymous(
                 self.authorizer.clone(),
                 self.live_permissions,

@@ -15,9 +15,13 @@
 
 use base64::Engine as _;
 use myko_auth::{AuthError, AuthSession, Credentials, MykoAuthProvider, OAuthResource};
-use std::{fmt::Write as _, net::SocketAddr, sync::Arc};
+use std::{
+    fmt::Write as _,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
-use myko::server::MykoServerContext;
+use myko::server::{AllowedOrigins, MykoServerContext, OriginRefusal, SignIn};
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 
 use crate::{GatewayAccess, mcp, mcp::dispatch::ServerInfo};
@@ -81,18 +85,53 @@ impl HttpRequestHead {
 /// Every function that serves a request takes one, so a service that reads
 /// requests from a listener of its own cannot serve one unchecked.
 #[derive(Debug)]
-pub struct AdmittedRequest(HttpRequestHead);
+pub struct AdmittedRequest {
+    head: HttpRequestHead,
+    peer: SocketAddr,
+    /// Why only a signed-in caller may be served, where that is so.
+    only_signed_in: Option<OriginRefusal>,
+}
+
+impl AdmittedRequest {
+    /// Whether to serve a caller with this `session`. A caller who has not
+    /// signed in is refused on a page that went to a name anybody could have
+    /// pointed here, and the log says so.
+    pub(crate) fn serves(&self, session: Option<&AuthSession>) -> bool {
+        let refusal = self
+            .only_signed_in
+            .as_ref()
+            .filter(|_| session.and_then(AuthSession::identity).is_none());
+        if let Some(refusal) = refusal {
+            log_refusal(self.peer, refusal);
+        }
+        refusal.is_none()
+    }
+
+    /// [`serves`](Self::serves), for a `session` that a provider gave for this
+    /// request's credentials. An identity given to a caller without any is
+    /// everybody's, so it is no sign-in.
+    pub(crate) fn serves_authenticated(&self, session: Option<&AuthSession>) -> bool {
+        let brought = credentials_from_head(self).is_ok_and(|brought| brought.bearer.is_some());
+        self.serves(session.filter(|_| brought))
+    }
+}
 
 impl std::ops::Deref for AdmittedRequest {
     type Target = HttpRequestHead;
 
     fn deref(&self) -> &HttpRequestHead {
-        &self.0
+        &self.head
     }
 }
 
 /// Let a request in when `ctx`'s server answers the page it comes from; see
 /// [`AllowedOrigins::check`](myko::server::AllowedOrigins::check).
+///
+/// `provider` is the one that will authenticate this request. A caller who has
+/// not signed in is served only on a page that opened the server by a name
+/// that no stranger can point at it. Without a provider that is every caller.
+/// With one it shows later, so the function that serves the request asks again
+/// with the session it is given.
 ///
 /// Otherwise answers 403, logs why and what an operator can set, and returns
 /// `None`. The caller drops the stream then.
@@ -104,26 +143,63 @@ pub async fn admit(
     peer: SocketAddr,
     ctx: &MykoServerContext,
     head: HttpRequestHead,
+    provider: Option<&MykoAuthProvider>,
 ) -> std::io::Result<Option<AdmittedRequest>> {
-    let headers = head
-        .headers
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_bytes()));
-    let local = stream.local_addr()?.ip();
-    let Err(refusal) = ctx.allowed_origins().check(headers, local) else {
-        return Ok(Some(AdmittedRequest(head)));
+    let local = came_in_on(stream)?;
+    let check = |sign_in| {
+        let headers = head
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_bytes()));
+        ctx.allowed_origins().check(headers, local, sign_in)
     };
+    let only_signed_in = check(SignIn::Absent).err();
+    let refusal = match provider {
+        Some(_) => check(SignIn::Required).err(),
+        None => only_signed_in.clone(),
+    };
+    let Some(refusal) = refusal else {
+        return Ok(Some(AdmittedRequest {
+            head,
+            peer,
+            only_signed_in,
+        }));
+    };
+    log_refusal(peer, &refusal);
+    refuse(stream).await?;
+    Ok(None)
+}
+
+fn log_refusal(peer: SocketAddr, refusal: &OriginRefusal) {
     tracing::warn!("Refused a request from {peer}: {refusal}");
+}
+
+/// Answer a request whose refusal is logged.
+pub(crate) async fn refuse(stream: &mut TcpStream) -> std::io::Result<()> {
+    let body = format!(
+        "This server does not answer this page. Its log says why. The setting is {}.\n",
+        AllowedOrigins::ENV
+    );
     write_full(
         stream,
         403,
         "Forbidden",
         &[("Content-Type", "text/plain; charset=utf-8")],
-        b"This server does not answer this page. Its log names the setting.\n",
+        body.as_bytes(),
     )
     .await?;
     finish(stream).await;
-    Ok(None)
+    Ok(())
+}
+
+/// The address of this machine that a connection came in on.
+fn came_in_on(stream: &TcpStream) -> std::io::Result<IpAddr> {
+    // A test connects over loopback and says here what else it stands for.
+    #[cfg(test)]
+    if let Ok(address) = origin_tests::CAME_IN_ON.try_with(|address| *address) {
+        return Ok(address);
+    }
+    Ok(stream.local_addr()?.ip())
 }
 
 /// Read and parse one HTTP request head from the socket.
@@ -335,7 +411,7 @@ pub(crate) async fn route_connection_with_paths_and_auth(
         },
         Err(_) => return Ok(()),
     };
-    let Some(head) = admit(&mut stream, addr, &ctx, head).await? else {
+    let Some(head) = admit(&mut stream, addr, &ctx, head, provider.as_deref()).await? else {
         return Ok(());
     };
 
@@ -445,7 +521,12 @@ pub(crate) async fn route_connection_with_paths_and_auth(
                 shutdown_cleanly(stream).await;
                 return Ok(());
             }
-            result.ok()
+            let session = result.ok();
+            if !head.serves_authenticated(session.as_ref()) {
+                refuse(&mut stream).await?;
+                return Ok(());
+            }
+            session
         } else {
             None
         }
@@ -648,7 +729,7 @@ pub async fn shutdown_cleanly(mut stream: TcpStream) {
     finish(&mut stream).await;
 }
 
-async fn finish(stream: &mut TcpStream) {
+pub(crate) async fn finish(stream: &mut TcpStream) {
     use tokio::io::AsyncReadExt;
 
     let _ = stream.shutdown().await;
@@ -709,6 +790,9 @@ pub(crate) fn credentials_from_head(head: &HttpRequestHead) -> Result<Credential
     }
     Ok(Credentials { bearer })
 }
+
+#[cfg(test)]
+mod origin_tests;
 
 #[cfg(test)]
 mod tests {
