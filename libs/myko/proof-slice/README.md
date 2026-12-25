@@ -70,11 +70,11 @@ A `Delivery` is `Full(Entry)` or `Withheld(SignedHeader)`. A holder that is refu
 
 | Kind | Holds |
 | --- | --- |
-| `FoundPrincipal` | The first node list, the ranked recovery keys and the undo window. |
+| `FoundPrincipal` | The first node list, which holds the ranked recovery keys. |
 | `FoundThing` | The owner and the type. |
 | `Change` | Writer, made-for, acting evidence, group, type, subject, the edit, the authority, an optional fresh proof and a time. |
-| `Receipt` | Owner, list version, signer, chain heads, the removals its signer holds and had not named, and a time. |
-| `ChangeNodes` | A change of the owner's node list. |
+| `Receipt` | Owner, the list by its hash, signer, chain heads, the removals its signer holds and had not named, and a time. |
+| `Decided` | A change of the owner's node list, the part of one for one root, or the removal of a key, with what proves that it is decided. |
 | `Statement` | One of the six statement kinds below. |
 
 A node stores and passes on content of a kind it does not read. It checks the signature, keeps the entry in quarantine as it was written, and hands on the same bytes (measured, `a_node_stores_and_passes_on_a_statement_of_a_kind_it_does_not_read`). The entries after it in that chain do not wait for it, since the chain goes on past what a node cannot judge (read from code).
@@ -100,11 +100,11 @@ The first field of the acting evidence says what a change was written under. Eve
 
 | Form | Bytes, in order | Who writes it |
 | --- | --- | --- |
-| `Designation` | tag 1, the node list version | A node of the root's owner, for the owner. Version 1 is the founding, so an owner's own write under its own founding names the founding. |
+| `Designation` | tag 1, the hash of the decision that made the node list | A node of the root's owner, for the owner. The founding's list has the hash of the founding, so it can be named before any decision. |
 | `Statement` | tag 2, the statement's entry id | A node that an acts-for, a lending or a grant to that node lets write. |
-| `Grant` | tag 3, the grant's entry id, the version of the holder's node list | A node of a principal that holds a grant, for that principal. |
+| `Grant` | tag 3, the grant's entry id, the hash of the holder's node list | A node of a principal that holds a grant, for that principal. |
 
-This is change kind `myko/change/5`. A build reads none of the kinds before it. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all three.
+This is change kind `myko/change/6`. A build reads none of the kinds before it. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all three.
 
 ### Statements
 
@@ -193,165 +193,96 @@ A later kind of removal, such as one that retires a key after a fork, is a new t
 
 A `Link` names the chain, the entry's number and the id of the entry before it. A `ChainHead` is a chain, a number and an entry id. Two nodes compare heads by entry id, because equal numbers do not show a fork.
 
-A `Receipt` is an entry in its signer's own chain under the same root. So it travels beside the entries it covers. It names its signer, the list version it was signed under, one head for each chain, the removals its signer holds, and a time. It is kind `myko/receipt/2`, and a build reads no `myko/receipt/1`. The removals are a count and then each entry id as text, in id order, between the heads and the time.
+A `Receipt` is an entry in its signer's own chain under the same root. So it travels beside the entries it covers. It names its signer, the list it was signed under, one head for each chain, the removals its signer holds, and a time. It is kind `myko/receipt/3`, and a build reads none before it. The removals are a count and then each entry id as text, in id order, between the heads and the time.
 
-A forked entry stands only if receipts from a majority of the owner's voters cover it. The node counts voters. It does not keep a flag. Two majorities share a voter, and a voter speaks for one branch, so at most one branch stands in any order of arrival. A receipt from a signer with no vote shows that entries were seen. It never counts toward a fork.
+A forked entry stands only if receipts from a majority of the voters of one list cover it. Receipts under two lists do not add up. The node counts voters. It does not keep a flag. Two majorities share a voter, and a voter speaks for one branch, so at most one branch stands in any order of arrival. A receipt from a signer with no vote shows that entries were seen. It never counts toward a fork.
 
 ### Strict record
 
-A strict record is one subject with one line of versions.
+All strict changes of one owner are one sequence of decisions. The rules are in [`SEQUENCE.md`](../../../model/federation/SEQUENCE.md), with the model that checks them, the signed forms, and which file does which sentence. This section says what the code adds and how it is used.
 
 | Type | Holds |
 | --- | --- |
-| `Roles` | What a member signs, and whether it hosts the proof page. `Signs` is `Nothing`, `Receipts` or `Votes`. A voter that signs no receipts cannot be written. |
-| `NodeList` | Members with roles. Sorted, with no node or key twice and at least one voter. A majority counts voters only. |
-| `Motion` | Type, subject and edit. It is what is voted on, and it names no carrier. A change of a level also carries what a majority of the voters reads. That stands outside its hash. |
-| `SignedReads` | A voter, the greatest major its build reads of each package it was asked for, and its mark, and its signature over a `Following` and those. |
-| `Following` | Owner, root and the finished version of the level that a change follows, 0 for the first. It names the one change that a statement is for. |
-| `Ballot` | Owner, root, type, subject, record version, list version and the motion's hash. A voter signs it with the round and a mark. |
+| `NodeList` | Members with roles and admissions, and the recovery keys. A majority counts voters only. |
+| `Decision` | Owner, the decision below, a random seed and the changes. Each change is a `Leaf` with an `Act`. |
+| `Backing` | What proves that one leaf is in a finished decision, without the other leaves. |
+| `Finished` | A decision and the votes of a majority in one round. |
+| `Motion` | Type, subject and edit of a change of a record. A change of a level also carries what a majority reads. |
+| `ListChange`, `Beside` | The new list with acceptances and statements of receipts, and its part for each other root. |
+| `KeyRemoval` | The key, the cut, the statements of receipts and the entries that lead to the cut. |
 | `Mark` | The start of the voter that a signature was made in, 16 random bytes, and its count in that start, from 1. |
-| `Round` | A number and the proposer's node id. The higher number is higher, then the greater id. |
-| `Decision` | Record version, list version, round and votes. A strict change carries it. |
-| `Finished` | A motion and its decision. Its votes and the list they name prove it, with nothing else. |
-| `RecordId` | Root, type and subject. A type is one record at every major. |
-| `ListChange` | The new list, each old signer's signature with its own votes, and the new voters' signatures. |
 
-The model checker's four rules are expressible in these.
+#### Which test holds which sentence
 
-1. A claim and its result are two versions of one record, since a record has one line of versions.
-2. An old voter's signature on a list change covers the votes it cast under the old list (`Outgoing`). A new voter's signature covers what every old signer carried. So a new voter cannot sign before it holds that.
-3. Every vote names the list version it was cast under. A voter that signed a change can be held to signing nothing more under the older list.
-4. A receipt names its signer, its list version and one entry for each chain. Coverage of a forked entry is a count over voters. A receipt under another list version than the one being counted adds nothing.
-
-#### The fifteen sentences
-
-The protocol is fifteen sentences, checked by a model. `node/src/strict.rs` and `node/src/node/deciding.rs` do the first eight.
-
-| Sentence | Where | Tests that fail without it |
-| --- | --- | --- |
-| 1. A vote signs owner, record, version, list version, round and hash, and its mark | `Ballot::signing_bytes` | `a_vote_and_a_promise_reproduce_their_vectors`, `a_majority_votes_in_one_round` |
-| 2. A round is a number and its proposer. A voter goes up by one number at most, from 1 under each list | `Seat::take_round` | `a_voter_goes_up_by_one_number_at_most`, `a_lying_proposer_pays_a_request_for_each_number` |
-| 3. The own round, the newest finished version and the kept vote are on disk | `Memory`, `OwnRound`, `Node::keep`, `Node::keep_round`, `Deciding::memory` | `a_killed_voter_never_contradicts_what_it_sent`, `what_a_voter_keeps_survives_or_is_refused` |
-| 4. Read, check and write are one step, and nothing is sent before it is on disk | `Node::answer`, `Node::keep` | `a_voter_whose_disk_failed_is_silent_until_it_is_opened_again`, `a_killed_voter_never_contradicts_what_it_sent`, `a_node_leaves_the_trace_of_a_broken_rule_where_the_rule_is_broken` |
-| 5. A promise is for one record, list version and round above the own one, and shows the kept vote and the newest finished version, whole | `Seat::promise`, `Term::promise` | `a_promise_holds_within_one_list_version`, `a_promise_covers_every_field`, `nodes_do_what_the_model_does` |
-| 6. The version after the newest finished one, with the change of the highest vote shown for it. A sole voter too | `choose`, `is_borne_out`, `Seat::decide_alone` | `a_proposer_checks_what_a_promise_shows`, `a_proposal_follows_the_highest_vote_shown`, `a_sole_voter_is_bound_to_the_highest_vote_it_holds` |
-| 7. What a voter checks before it signs, the proposer first. A level needs statements of a majority that it reads it, made for the change after the version below | `Seat::check`, `Attempt::propose`, `Motion::verify_ready` | `a_voter_refuses_a_proposal_that_breaks_a_rule`, `a_voter_signs_one_change_in_a_round`, `a_proposer_obeys_its_own_promise`, `a_change_is_judged_by_itself_and_the_version_below`, `a_voter_signs_a_level_that_a_majority_reads`, `statements_made_before_a_level_was_decided_raise_no_later_one` |
-| 8. A majority of one list signed one version, round and hash, and the finished version carries the votes. A finished level carries those statements too, and proves nothing without them | `Attempt::voted`, `Finished::verify`, `Motion::verify_ready` | `votes_of_two_rounds_are_no_decision`, `a_finished_record_proves_itself_to_one_list`, `a_proposer_counts_votes_for_its_own_proposal`, `statements_prove_one_change` |
-| 9. Change of the list | Not built. Unit 6 | |
-| 10. What a vote for it carries | Not built. Unit 6 | |
-| 11. Move to the next list | Not built. Unit 6 | |
-| 12. Receipts of one branch, under one list | Not built. Unit 4, and unit 6 for receipts that are carried | |
-| 13. Removal of a key | Not built. Unit 4 | |
-| 14. No more receipts after the first promise for it, and a cut that covers those shown | Not built. Unit 4 | |
-| 15. Old votes for a removal | Not built. Unit 4 | |
-
-**What the later units need.** The text that is signed and the note on disk stay as they are for every record but two types.
-
-| Sentence | What it adds | What is there for it |
-| --- | --- | --- |
-| 9 | The type of the node list, whose change is one `Edit`. Its acceptances travel beside the edit, so that the hash leaves them out | The hash covers type, subject and edit. The list version is in every vote, promise, own round and finished version |
-| 10 | A tail after the hash in the vote text, for this type alone: kept votes, the hash of the table, receipts | The type is written before the tail, so a reader knows whether one follows. Every other vote keeps its bytes |
-| 10 | A frozen voter: no promise and no other vote under the old list | The kept vote of the list record says so. It is one more check in `Seat::take_round` and `Seat::check` |
-| 11 | A note that says which list the owner's voter moved to, and all votes taken over, in one commit | `commit_noted` takes any number of notes. A note's name starts with its kind, and `Deciding::load` tells the kinds there are apart by it |
-| 11 | The list a finished version names, which may be an older one | `Seat::verify` takes the current list. `seat` is the one place that says which that is, and answers `ListVersion::FIRST` now |
-| 13 | A tail after the kept vote in the promise text, for this type alone: receipts, each with its list version. The entries of the cut travel beside the edit | As for the vote text. `Promised` and `Proposal` carry them as they carry a motion |
-| 14 | A check before a receipt is signed, and one in `choose` for the cut | `Deciding` holds the note of the removal's record, in the same node and journal as the receipts |
-| 15 | A filter before the highest vote is taken, in `choose` and in `is_borne_out` | Both take the promises whole |
-
-`ListChange`, `ListProposal`, `Outgoing` and `Cast` in `entry/src/strict.rs` are an older form of sentences 9 and 10 with no round. Unit 6 replaces them.
-
-**No message fits between two steps of a voter.** Every call takes the node by `&mut self`, so the compiler lets no second call in before the first returns (read from code). A clock, a random source, a key and a journal are all a call reaches, and none of them holds the node. The journal belongs to one node, and a second handle on its file is refused as `Locked` (`tests/refusals.rs` in the redb journal). So a message arrives before a step or after it, and never within. The model splits the steps in the traces `torn-promise` and `torn-vote`. Run on real nodes, each leaves its trace at the step where the split would show.
-
-**The bound on rounds.** A voter goes up by one number for each request, so one that lags is brought up. Of three voters one is at number 5, one at 1, and the third is off (measured, `a_voter_far_behind_is_brought_up_and_the_two_decide`).
-
-| Proposer | Calls of `decide` | Trips | Rounds asked for |
-| --- | --- | --- | --- |
-| The voter at 5 | 1 | 7 | 6, then 2, 3, 4, 5, 6, then the proposal |
-| The voter at 1 | 5 | 6 | 2, 3, 4, 5, 6, then the proposal |
-
-The voter at 5 brings the other up by itself. The voter at 1 tells its caller each time that it is outranked, and the caller tries again. No wait is needed between those tries. A vote is under no bound, since the promises of a majority come with the proposal. So a vote brings a voter to the round at once.
-
-**What a proposer that lies can cost.** Each request it sends moves one voter up by one number, for one signature and one commit there. A later honest proposer pays one trip for each number of the gap (measured, `a_lying_proposer_pays_a_request_for_each_number`). A request that goes further costs no signature and no commit. An answer that names a false high round costs the proposer one refused try, since it believes no number it is told. The rate of requests is for the transport to bound.
-
-#### How a version is decided
-
-The voters of the root's owner decide each version of a record by numbered rounds. It is single-value Paxos for each version, with signed promises and votes. `node/src/strict.rs` holds the rules. They are functions from what a voter keeps and one message to what it must keep and its answer. They store nothing, send nothing and read no clock.
-
-1. A proposer asks every voter for a promise in the round one number above its own. When it wants to change a level, it asks each voter beside that what its build reads.
-2. A voter's own round is the highest it promised or signed in. It promises a round above that whose number is at most one more, and answers any other with its own round. It shows its latest vote, that vote's motion, and the newest finished version it knows. It signs all but the last two, which prove themselves by hash and by votes.
-3. With promises from a majority, its own among them, the proposer proposes one motion at the version after the newest finished one. The motion is the one of the highest vote it was shown at that version. When there is none it is its own, and its own change of a level waits for a majority that reads it.
-4. A voter signs when the promises are a majority for this round, when the motion is the one they oblige, when the version below is proven, when it promised no higher round, and when it signed no other motion for this version, list and round. Signing in a round promises the round.
-5. Votes of a majority in one round are the decision. The proposer writes the entry that carries it.
-
-A promise covers the record and not one version. So a proposer whose version was decided proposes the next one in the same round, while that is still its own round. A promise, and a round held, count under one list version only.
-
-An owner with one voter signs one vote and writes one entry. Nothing is sent, and nothing else is kept. It still proposes the highest vote it holds first. For a level it signs what it reads as well. When its own chain is forked it cannot write the entry. It then keeps the finished version on disk, and any other designated node may carry it (measured, `a_sole_voter_whose_chain_is_forked_decides`).
-
-| Message | Fields, in order |
+| Sentence | Tests that fail without it |
 | --- | --- |
-| `Prepare` | term |
-| `Promised` | term, promise (voter, latest vote or none, mark, signature), the latest vote's motion or none, newest finished record or none |
-| `Propose` | term, record version, motion, the finished record below or none, promises, the proposer's vote |
-| `Voted` | term, vote (voter, mark, signature) |
-| `Declined` | term, then one of: the voter's own round or none, the newest finished record |
-| `AskReads` | term, the names of the packages in order, the finished record that the change follows or none |
-| `Reads` | term, then what the voter reads of those, signed, or none when it reads none |
+| 1, 10 | `a_change_goes_on_top_of_the_last_one`, `the_name_of_a_decision_covers_every_field`, `one_change_is_proved_without_the_others` |
+| 2, 20 | `a_voter_counts_under_the_admission_that_the_list_names`, `a_voter_knows_a_signature_that_its_journal_lost`, `a_round_belongs_to_one_list` |
+| 3, 9 | `a_ballot_covers_every_field`, `a_majority_votes_in_one_round`, `a_line_takes_what_a_majority_of_its_list_finished`, `a_voter_votes_only_above_its_newest_decision` |
+| 4 | `a_voter_goes_up_by_one_number_at_most` |
+| 5 | `a_killed_voter_never_contradicts_what_it_sent`, `what_a_voter_keeps_survives_or_is_refused`, `a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed` |
+| 6, 7 | `a_promise_covers_every_field`, `a_proposer_checks_what_a_promise_shows`, `a_proposal_follows_the_highest_vote_shown`, `a_sole_voter_obeys_the_same_checks` |
+| 8 | `a_voter_refuses_a_proposal_that_breaks_a_rule`, `signing_in_a_round_promises_it`, `a_voter_signs_one_decision_in_a_round`, `a_proposer_obeys_its_own_promise` |
+| 11 | `a_change_of_a_later_kind_is_kept_as_written` |
+| 12 | `a_list_changes_when_the_new_voters_accept_and_the_old_ones_state`, `a_restored_voter_accepts_as_a_new_one`, `an_acceptance_covers_every_field` |
+| 13 | `a_statement_of_receipts_covers_every_field` |
+| 15 | `a_removal_of_a_key_says_which_receipts_it_cuts` |
+| 16 | `a_level_carries_what_a_majority_reads` |
+| all but 17 to 19 | `every_answer_is_the_models_and_no_place_is_decided_two_ways` |
 
-A term is owner, record, list version and round. A latest vote is record version, list version, round and motion hash. `Prepare`, `Declined` and `AskReads` carry no signature, so the transport must say truthfully who sent a message. Every vote, promise and finished record is checked by its signatures.
+17 to 19 are claims and recovery, which later units build.
 
-A node uses it through six calls. `Node::decide` asks for a motion at a version. `Node::finish` completes what another proposer left. `Node::answer` takes a message. Each returns a `Step`: messages to send, and an `Outcome` when there is one. `Node::newest` gives the newest finished version. `Node::waiting` lists every version that waits, with its motion, its round, since when, and which voters did not answer. `Node::carry` writes the entry for a finished record whose proposer could not. No call has a timeout. A caller that wants to try again calls `decide` again, and waits a random time first so that two proposers do not keep outranking each other.
+The last test in the table drives real nodes through random histories. It compares each answer with the voter in `src/plain_sequence.rs`, which is written after the model. Messages are lost, doubled and late. Nodes stop between any two steps, commits fail, disks are put back, and the list changes among up to five voters. `MYKO_SEQUENCES` is the number of histories.
 
-**A voter judges a change by the change and by the version below it, and by nothing else.** After a promise a refusal could leave the version half decided for good. So no voter refuses a level because its own build does not read it. `Node::willing` guards only what a node asks for itself.
+#### How a node is used
 
-**A change of a level carries who reads it.** The proposer asks the voters what they read, and each signs the greatest major of each package asked for. The change carries such statements of a majority of the voters, and each must reach the new level. Everybody checks that, voters before they sign and receivers before they accept. A change without them is refused as `NotReady`, whoever voted for it.
+| Call | What it does |
+| --- | --- |
+| `Node::decide` | Asks for a change of a record at a version, or for a level |
+| `Node::change_list`, `Node::remove_key`, `Node::change_list_removing` | Ask for the other kinds |
+| `Node::finish` | Finishes what another proposer left at the next place |
+| `Node::catch_up` | Asks for the decisions above the newest one that this node holds. A node calls it when it starts, and a new voter learns by it that it is one |
+| `Node::answer` | Takes a message |
+| `Node::uncarried`, `Node::carry` | Name the finished decisions that no entry carries here, and write the entries |
+| `Node::waiting` | Says what waits, since when, and which voters did not answer |
+| `Node::renew_admission` | Is for the tool that puts a disk back |
 
-- **They stand outside the hash of the change**, as the acceptances of a list change do. So the same change with other statements is the same version, and votes for it add up.
-- **A half-finished level is carried onward with the statements it came with.** Whoever finishes it asks nobody, and may read nothing of it (measured, `a_half_decided_level_is_finished_by_voters_that_do_not_read_it`). A promise that shows a level without its statements is not counted.
-- **A statement is for one change.** It names the finished version that the change follows. It counts for the change after that one and for no other, so what a build said before a level was decided raises nothing after it (measured, `statements_made_before_a_level_was_decided_raise_no_later_one`). A later try for the same version uses it again, for every level it covers.
-- **A voter is shown the version below.** It checks that this version is finished, since it may not know it yet. When it knows a newer one it signs nothing and answers with that (measured, `a_voter_speaks_only_for_the_change_that_is_next`). So a proposer asks only once the version below is finished (measured, `nobody_speaks_for_a_change_that_follows_an_open_one`).
-- **A statement says what ran when it was signed.** One that an older build made does not reach a newer level, so that voter is asked again after its upgrade (measured, `a_statement_says_what_ran_when_it_was_signed`).
-- **A build that is put back after it signed takes nothing back.** Its voter still votes, and holds the package once the level is decided. So does a voter that never stated it.
-- **A voter answers only the proposer of a round on that root's level.** It answers for the packages it is asked about and signs nothing else.
-- **`Outcome::NotReady` tells the proposer** which voter does not read the level, and what it reads. `Node::waiting` lists it among those that are missing.
+Each asks the node to send messages, and gives an `Outcome` when there is one. No call has a timeout. A caller that wants to try again calls again, and waits a random time first so that two proposers do not keep outranking each other. Wishes wait in the node until they are decided or refused. All that wait go into the next decision together.
 
-**What a message costs.** A node takes a small multiple of a message's bytes to read and check it, and what its answer carries. A request for a promise costs its own bytes and those of the answer, and stores only the round (measured, `a_small_question_costs_what_its_answer_carries`). A vote stores the change once. A list of votes, promises or statements may hold no more than the list has voters and one for each. The names are checked before the first signature, and one signed text is held at a time. So the bound comes from the list, and no number is fixed (measured, `tests/message_cost.rs`, from 4 kB to 8 MB for each kind of message and entry). It checks at most one signature of each voter in each list, and each covers a text that names the subject.
+An owner with one voter signs one vote and commits once, and sends nothing. When its own chain is forked it cannot write the entry. It then keeps the finished decision, and any other designated node may carry it (measured, `a_sole_voter_whose_chain_is_forked_decides`).
 
-**On disk before it is sent.** For each record it voted on, a voter keeps the round it promised with its list version, its latest vote with the motion and the time it first voted for that version, and the newest finished version. The round alone moves far more often than the rest, so it has a small note of its own. The other note is written again only when the vote or the finished version changes. Both are sealed with their own hash, and the higher round of the two counts at open. A note that does not read stops the node at open. A note is replaced in one transaction, and the message is handed out after it. A failed commit may be on disk whole or not at all. So after one the node answers no voter and asks nothing until it is opened again. `tests/strict_kill.rs` kills voters on disk before and after every commit.
+**No message fits between two steps of a voter.** Every call takes the node by `&mut self`, so the compiler lets no second call in before the first returns (read from code). The journal belongs to one node, and a second handle on its file is refused as `Locked`. So a message arrives before a step or after it, and never within.
 
-**Every signature is counted.** A promise, a vote and a statement of readiness each carry a mark: which start of the voter made it, and which one of that start it is. A start is random and new at each open of the journal. The count is a note of its own, one for each start that signed, and is committed with what was signed, before anything leaves (measured, `every_signature_counts_one_and_every_start_has_a_name`).
+**What a proposer that lies can cost.** Each request it sends moves one voter up by one number, for one signature and one commit there. A later honest proposer pays one trip for each number of the gap (measured, `a_lying_proposer_pays_a_request_for_each_number`). A request that goes further costs no signature and no commit. The rate of requests is for the transport to bound.
 
-- **A voter that was put back is told.** A message or an entry may show it a signature of its own that its journal does not count. To the message it answers `Outcome::Forgotten` with the mark and sends nothing. The entry stands as on every other node. In both cases `Node::forgotten` names the mark (measured, `a_restored_voter_is_told_by_its_own_signature`). The signature is checked first, since anybody can write a mark.
-- **A crash is no rollback.** A signature that was not committed never left, so nothing can show it (measured, `a_signature_that_never_left_is_no_rollback`, and in the random histories).
-- **What it does then is not built.** `Node::forgot` in `node/src/node/deciding.rs` is the place for unit 6. Until then such a voter answers whatever does not show it such a signature.
-- **An entry needs no mark.** Its number in the chain and the hash of the entry before are signed. So a receipt of a voter that was put back forks its chain, and the fork shows it. `Outgoing` and `Incoming` have none, since no node signs them and unit 6 replaces them.
+**A voter judges a change by the change and by the decisions below it, and by nothing else.** After a promise a refusal could leave the place half decided for good. So no voter refuses a level because its own build does not read it. `Node::willing` guards only what a node asks for itself.
+
+**A change of a level carries who reads it**, as statements of a majority, each for the change after the last one of that level. They are a part of the change that is voted on. So whoever finishes a half finished level finishes it with the statements it came with, and may read nothing of it (measured, `a_half_decided_level_is_finished_by_voters_that_do_not_read_it`).
+
+**A list of votes, promises or statements costs no more than the list has voters.** The names are checked before the first signature, and one signed text is held at a time. So the bound comes from the list, and no number is fixed (measured, `tests/message_cost.rs`).
+
+**On disk before it is sent.** A voter keeps its own round, its kept vote with the whole decision, the decision that its last statement of receipts names, and each finished decision, each as a note of its own. A note ends in its own hash, and one that does not read stops the node at open. After a failed commit a node answers no voter and asks nothing until it is opened again, since the commit may be on disk or not. `tests/strict_kill.rs` kills voters on disk before and after every commit.
+
+**Every signature is counted.** A promise, a vote, an acceptance and a statement each carry a mark. The count is committed with what was signed, before anything leaves (measured, `every_signature_counts_one_and_every_start_has_a_name`). A voter that is shown a signature of its own that its journal does not count was put back to an older disk. It says so with `Outcome::Forgotten`, takes a new admission, and signs nothing as a voter until a new list names that. A signature that was not committed never left, so a crash is no rollback (measured, `a_signature_that_never_left_is_no_rollback`).
 
 **What each decision does to state.** The newest decided version of a record rules each field it sets. A relaxed change to that field is accepted and takes no part, whatever it names and whenever it arrives. Fields that no decision set stay relaxed. A decision counts while its carrier is held for a fork or a lapse, since the voters made it.
 
-**A field that moved while votes were gathered changes nothing.** Versions order a strict record, and heights and names in a strict change decide nothing there. A caller that must not overwrite what it did not see names the version after the one it saw.
+**Two carriers of one decision.** Any designated node may carry a finished decision. Once a later version is known, every carrier but the one lowest in its chain is refused as `StaleRecordVersion`. This is the same on every node.
 
-**Two carriers of one version.** Any designated node may carry a finished record. Once a later version is known, every carrier but the one lowest in its chain is refused as `StaleRecordVersion`. This is the same on every node.
-
-| Voters | Version | Signatures | Trips | Messages | Journal commits |
+| Voters | Decision | Signatures | Trips | Messages | Journal commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | any | 2 | 0 | 0 | 1 |
-| 3 | first | 5 | 2 | 4 | 4 |
-| 3 | next | 3 | 1 | 2 | 3 |
-| 5 | first | 7 | 2 | 8 | 6 |
-| 5 | next | 4 | 1 | 4 | 4 |
+| 3 | first | 5 | 2 | 5 | 6 |
+| 3 | next | 3 | 1 | 3 | 4 |
+| 5 | first | 7 | 2 | 10 | 9 |
+| 5 | next | 4 | 1 | 6 | 6 |
+| 1 | a level | 3 | 0 | 0 | 1 |
+| 3 | first, a level | 7 | 2 | 7 | 7 |
+| 3 | next, a level | 5 | 2 | 5 | 5 |
+| 5 | first, a level | 10 | 2 | 14 | 11 |
+| 5 | next, a level | 7 | 2 | 10 | 8 |
 
-The table counts the least majority, and the signature of the carrying entry (measured, `what_a_decision_costs` in `tests/strict.rs`). A trip is a message to the voters and their answers. The commits are those of all nodes together.
-
-A level costs more by what the voters state.
-
-| Voters | Level | Signatures | Trips | Messages | Journal commits |
-| --- | --- | --- | --- | --- | --- |
-| 1 | any | 3 | 0 | 0 | 1 |
-| 3 | first | 7 | 2 | 6 | 5 |
-| 3 | next | 5 | 2 | 4 | 4 |
-| 5 | first | 10 | 2 | 12 | 8 |
-| 5 | next | 7 | 2 | 8 | 6 |
-
-The question goes out beside the request for a promise when there is one. For the next level the proposer still holds its round and needs no promise, so the question is a trip of its own.
+The table counts the least majority, and the signature of the carrying entry (measured, `what_a_decision_costs` in `tests/strict.rs`). A trip is a message to the voters and their answers. The commits are those of all nodes together. A decision holds any number of changes at these costs, and each change is one more entry. `tests/sequence_cost.rs` measures decisions a second, a change of the list, and what a reader pays for a proof.
 
 ### Journal
 
@@ -361,6 +292,7 @@ commit(batch)        store every record or none, durable before it returns
 commit_noted(batch, notes)
                      the same, and replace the notes with these names, all in one step
 notes()              every note, by name
+note(name)           one note
 entry(id)            one record
 at(chain, number)    every record at that place, and more than one is a fork
 top(chain)           the highest number stored
@@ -371,7 +303,7 @@ set_aside()          every record that is not on the accepted shelf
 
 A `Record` is a `Durable` and a `Shelf`. The shelves are accepted, quarantined and held. The journal stores and indexes. The node judges. Reads go by id and by place, so nothing loads the whole history.
 
-A `Note` is a name and a value that the node may replace. It holds what a voter must remember, which is no entry. The redb journal keeps notes in a table of their own. That is layout 6, and a file of any other layout is refused. Layout 3 was given to two different tables of notes that were built apart. Layout 4 held changes that did not name their transaction, and layout 5 held receipts that named no removal.
+A `Note` is a name and a value that the node may replace. It holds what a voter must remember, which is no entry. The redb journal keeps notes in a table of their own. That is layout 9, and a file of any other layout is refused. Layout 3 was given to two different tables of notes that were built apart. Layout 4 held changes that did not name their transaction, layout 5 held receipts that named no removal, and layout 6 held votes for each record. Two layouts between are of units that are built apart.
 
 ### Node
 
@@ -446,7 +378,7 @@ A type's version is the major of the package that defines it. A root has one lev
 
 **A level decision is a strict change.** It is one record for each root, of the control type `myko-control/Levels`, with one field for each package. One decision can name several packages, and they rise in one step. Its proof is a form of its own. It holds the decision and what a majority of the voters reads. Every other change keeps its bytes. The edit and that proof name no shape of a package, so a node of any version that knows this form can read the decision that leaves it behind. `Control` in `myko-entry` holds the form and a vector.
 
-**The voters decide a level, whoever carries it.** A decision needs the signatures of a majority of the owner's voters over that one edit, and signed statements of a majority that they read it. A node that acts for the owner may carry it, by its designation or under a statement that covers the control type, and its own signature decides nothing. A grant of an ordinary type covers no control type. Votes on a later node list wait for the unit that changes the list (unit 6). So today no voter can be removed, and a decision that names such a list gives no level.
+**The voters decide a level, whoever carries it.** A decision needs the signatures of a majority of the owner's voters over that one edit, and signed statements of a majority that they read it. A node that acts for the owner may carry it, by its designation or under a statement that covers the control type, and its own signature decides nothing. A grant of an ordinary type covers no control type. Votes are counted under the list that the decision names, so a level stands when a voter of it is taken off later.
 
 **A decision outlives what carried it.** The carrier's chain can fork, or the statement it wrote under can end or be removed. The decision is held then and still counts, because the voters made it and their votes are in it. If it did not count, a fork or a removal would take a level down.
 
@@ -503,7 +435,7 @@ A type's version is the major of the package that defines it. A root has one lev
 - **A type that moves to another package is not built.** Its values stay under the package they were written in, and no migration takes them across.
 - **Two level decisions that race are ordered.** They are two versions of one record. The later one is voted on over the earlier, and a voter refuses it when it lowers a level that the version below decided.
 - **A dishonest majority can still name a level that no build reads.** Its voters sign that they read it, and nobody can check that. Every node then holds that package under that root for good. No data is lost, since every entry is kept and passed on. The way out is a new root.
-- **A level that is half decided when the list changes may wait.** Its statements are by voters of the older list. The next voters are obliged to it and must show statements of their own majority. Until that many read it, the record of levels stands still (inferred, since no list can change yet). Unit 6 must judge the statements by the list of the vote that obliges, or put the list in the statement.
+- **A level that is half decided when the list changes is over.** A promise of the new list shows no vote of the old one. A list change stands on a majority of the old list that voted for it, so the half decided level was never finished. Whoever wants it asks for it again.
 
 ### The test mesh
 
@@ -527,7 +459,7 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 | Acting evidence | `ActsBy::Statement` | A grant, an acts-for or a lending is judged. A session statement is a new statement kind. |
 | What a removal removes | `Removed` | A statement today. Retiring a key is a new tag with its own fields. |
 | Who holds a grant | `Holder` | A principal or a node. A role is a new tag, and needs state by field to resolve. |
-| Node list versions | `ListVersion` | Today every check is against version 1. |
+| Node lists | `Line::list_named` | Each list has the hash of the decision that made it, and what was signed under one names it. |
 | Fresh proof | `FreshProof` | The provider's token, as opaque bytes. |
 | Transient entries | `Placed::Transient`, `Transient` and `Lifetime` | A node answers `Unjudged(Missing::Transient)` and keeps nothing. Unit 7 holds them in memory. |
 | Key replacement | `Identity` | It holds the node id apart from the key. The handover that a new key's first entry carries has no shape yet. |
@@ -542,18 +474,17 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **A chain holder knows the chain's root and key.** The first header of a chain names both. The chain id of later headers hides them only from a holder that lacks the first one.
 - **Ids are text inside signed bytes.** That follows the decision to use the text form everywhere. It costs size. A linked header is 290 bytes and a withheld delivery is 466 bytes (measured).
 - **The byte layout of the entry id is this crate's own.** The rule says the id covers the header and the signature. The exact bytes are not in the id rules yet, so there is no vector to test against (read from the id rules).
-- **A majority assumes honest voters.** A voter that signs two motions in one round can have a version decided two ways. So can one that hides from a promise a vote that it cast in a lower round. In both cases two of its signatures contradict each other and prove it (measured, `tests/rounds.rs`). Nothing collects that proof yet. A voter that lies about what it reads can only add its own name to the readers. It splits nothing.
-- **A voter restored from an old copy of its disk forgets its promises.** It can then sign against them, and one version is decided two ways. Its own disk cannot show this. It learns of it once it is shown a signature that its journal does not count, which may be too late (inferred). So a restore must mark the journal, or the start must compare its count with what other nodes last saw of it. To ask the others for its highest round is not enough (inferred), since a proposer that it does not hear may still hold a promise of its own. So it must sign no promise, vote or proposal under that version of the list, and return under a later one, with a new key or with the votes that the change of the list carries. A sole voter has nobody to compare with, so its backup needs a rule of its own.
-- **Two notes stay on disk for each record that several voters decided, and one for each start that signed.** Nothing removes one.
+- **A majority assumes honest voters.** A voter that signs two decisions in one round can have a place decided two ways. So can one that hides from a promise a vote that it cast in a lower round. In both cases two of its signatures contradict each other and prove it. Nothing collects that proof yet. A voter that lies about what it reads can only add its own name to the readers. It splits nothing.
+- **A voter put back to an old disk may not know it.** Its own disk cannot show this. It learns of it once it is shown a signature that its journal does not count, which may be too late (inferred). So the tool that puts a disk back calls `Node::renew_admission`, and the voter signs nothing until a new list names that. A sole voter has nobody to compare with, so its backup needs a rule of its own.
+- **One note stays on disk for each decision, and one for each start that signed.** Nothing removes one.
 - **A relaxed write to a decided field is accepted and shows nothing.** `Node::write` does not refuse it.
 - **The journal trait is synchronous.** Whether that fits a browser store is not determined.
 - **`reach` walks a forked chain one step at a time**, from the entry a head names down to the entry asked about. Below the fork it walks nothing.
-- **The node list comes only from the founding entry.** Node list change (unit 6) adds later versions.
 - **A relaxed change that names a decision its reader does not hold is shown until the decision arrives.** The reader cannot know which kind of entry a name is of.
 - **Both branches of a fork are held until receipts from a majority cover one.** Which branch stands after that is decided by key replacement (unit 4). A fork holds back one chain from the forked number up. It no longer holds the key's other chains, and `Node::is_frozen` only reports that a key forked.
 - **A read of a field scans every write the field ever had.** A later performance unit bounds it.
 - **`chains`, `forks` and `set_aside` return whole lists with no limit.** The unit that needs paging adds it.
-- **A statement stands on one voter's signature.** The roadmap lists grants and removals as strict records. A statement carries no `Decision`, and whether it must is not decided. `Node::decide` decides changes only.
+- **A statement stands on one voter's signature.** The roadmap lists grants and removals as strict records. A statement carries no decision, and whether it must is not decided. The removal of a key is decided by the voters.
 - **Quarantine has no limit.** An entry that waits is kept, with no bound on how many a key may leave, how large they are, or how long they stay. The limits are a unit of their own, which is not built. That unit may drop a whole entry only when its signer is not named or it is not linked. In a named chain it may drop content and must keep the header, since the shape of the chain is judged from headers. It can count by the key that signed. `Standing::in_chain` tells the two apart.
 - **A lender can cut finished work by naming an early entry.** A lender's removal that names a last entry decides by that entry, and nothing compares it with the receipts.
 - **A later version takes back a settled copy.** Two nodes can each carry one strict version. Both copies are accepted until a later version is known. Then only the copy that is lowest in its chain counts, and the others are refused as `StaleRecordVersion`, also when the lowest one is cut by a removal. So a settled answer changes though no removal and no fork arrived, and a node that holds the lowest copy as a header calls the other one settled when a full holder refuses it. The value that is shown is the same either way (measured, `a_version_stands_through_any_copy_of_it`). Two ways out are to keep every copy accepted, or to say in `is_settled` that a copy of a version is not settled. Neither is chosen.
@@ -615,14 +546,12 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 11 | myko-entry | Node list: no node twice | `a_node_list_names_each_node_and_each_key_once_and_has_a_voter` (entry `src/rules.rs`) | yes |
 | 12 | myko-entry | Node list: no key twice | `a_node_list_names_each_node_and_each_key_once_and_has_a_voter` (entry `src/rules.rs`) | yes |
 | 13 | myko-entry | Node list: a voter | `a_node_list_names_each_node_and_each_key_once_and_has_a_voter` (entry `src/rules.rs`) | yes |
-| 14 | myko-entry | Recovery key once | `a_recovery_key_is_named_once` (entry `src/rules.rs`) | yes |
+| 14 | myko-entry | Recovery key once | `a_recovery_key_is_named_once` (entry `src/rules/sequence.rs`) | yes |
 | 15 | myko-entry | Sets strictly ascending (shared reader) | `entries_seen_are_named_once_in_order` (entry `src/rules.rs`) | yes |
 | 16 | myko-entry | Entries seen once, in order | `entries_seen_are_named_once_in_order` (entry `src/rules.rs`) | yes |
 | 17 | myko-entry | Fields once, in order | `fields_are_named_once_in_order` (entry `src/rules.rs`) | yes |
-| 18 | myko-entry | Votes once, in voter order | `votes_are_named_once_in_voter_order` (entry `src/rules.rs`) | yes |
+| 18 | myko-entry | Votes once, in voter order | `votes_are_named_once_in_voter_order` (entry `src/rules/sequence.rs`) | yes |
 | 19 | myko-entry | Receipt heads once, in chain order | `receipt_heads_are_named_once_in_chain_order` (entry `src/rules.rs`) | yes |
-| 20 | myko-entry | Old signers once, in order | `old_signers_and_their_votes_are_named_once_in_order` (entry `src/rules.rs`) | yes |
-| 21 | myko-entry | An old signer's votes once, in order | `old_signers_and_their_votes_are_named_once_in_order` (entry `src/rules.rs`) | yes |
 | 22 | myko-entry | An edit names a field | `an_edit_names_at_least_one_field` (entry `src/rules.rs`) | yes |
 | 23 | myko-entry | A receipt: one head per chain (build) | `a_receipt_names_one_head_for_each_chain_and_numbers_from_1` (entry `src/rules.rs`) | yes |
 | 24 | myko-entry | A receipt head numbers from 1 | `a_receipt_names_one_head_for_each_chain_and_numbers_from_1` (entry `src/rules.rs`) | yes |
@@ -638,23 +567,14 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 34 | myko-entry | Chain id covers the root | `a_chain_is_one_key_under_one_root` (entry `src/id.rs`) | yes |
 | 35 | myko-entry | Chain id covers the key | `a_chain_is_one_key_under_one_root` (entry `src/id.rs`) | yes |
 | 36 | myko-entry | Node id is the published rule | `ids_reproduce_the_published_vectors` (entry `tests/format.rs`) | yes |
-| 37 | myko-entry | Ballot covers the owner | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
-| 38 | myko-entry | Ballot covers the root | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
-| 39 | myko-entry | Ballot covers the type | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
-| 40 | myko-entry | Ballot covers the subject | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
-| 41 | myko-entry | Ballot covers the record version | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
-| 42 | myko-entry | Ballot covers the list version | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
-| 43 | myko-entry | Ballot covers the change hash | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
-| 44 | myko-entry | Change hash covers the edit | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
-| 45 | myko-entry | A vote from a non-voter refused | `only_a_voter_on_the_list_votes` (entry `src/rules.rs`) | yes |
-| 46 | myko-entry | A voter votes once | `a_voter_votes_once_and_with_its_own_key` (entry `src/rules.rs`) | yes |
-| 47 | myko-entry | A vote matches its voter's key | `a_voter_votes_once_and_with_its_own_key` (entry `src/rules.rs`) | yes |
-| 48 | myko-entry | A majority counts voters only | `a_majority_is_more_than_half_of_the_voters` (entry `src/rules.rs`) | yes |
-| 49 | myko-entry | A majority is more than half | `a_majority_is_more_than_half_of_the_voters` (entry `src/rules.rs`) | yes |
-| 50 | myko-entry | A list change needs the old majority | `a_node_list_changes_only_when_both_lists_agree` (entry `tests/format.rs`) | yes |
-| 51 | myko-entry | A list change needs the new majority | `a_node_list_changes_only_when_both_lists_agree` (entry `tests/format.rs`) | yes |
-| 52 | myko-entry | A new voter's signature covers the old signers | `a_node_list_changes_only_when_both_lists_agree` (entry `tests/format.rs`) | yes |
-| 53 | myko-entry | An old voter's signature covers its votes | `an_old_voters_signature_covers_its_votes` (entry `src/rules.rs`) | yes |
+| 37 | myko-entry | Ballot covers the owner | `a_ballot_covers_every_field` (entry `src/rules/sequence.rs`) | yes |
+| 42 | myko-entry | Ballot covers the list | `a_ballot_covers_every_field` (entry `src/rules/sequence.rs`) | yes |
+| 43 | myko-entry | Ballot covers the hash of the decision | `a_ballot_covers_every_field` (entry `src/rules/sequence.rs`) | yes |
+| 45 | myko-entry | A vote from a non-voter refused | `only_a_voter_on_the_list_votes_once_and_with_its_own_key` (entry `src/rules/sequence.rs`) | yes |
+| 46 | myko-entry | A voter votes once | `only_a_voter_on_the_list_votes_once_and_with_its_own_key` (entry `src/rules/sequence.rs`) | yes |
+| 47 | myko-entry | A vote matches its voter's key | `only_a_voter_on_the_list_votes_once_and_with_its_own_key` (entry `src/rules/sequence.rs`) | yes |
+| 48 | myko-entry | A majority counts voters only | `a_majority_is_more_than_half_of_the_voters` (entry `src/rules/sequence.rs`) | yes |
+| 49 | myko-entry | A majority is more than half | `a_majority_is_more_than_half_of_the_voters` (entry `src/rules/sequence.rs`) | yes |
 | 54 | myko-entry | Every voter signs receipts | `every_voter_signs_receipts` (entry `src/rules.rs`) | yes |
 | 55 | myko-entry | Only verify makes a Verified | `compile_fail` doc test on `Verified` | yes |
 | 56 | myko-journal | A Record holds only a Durable | `compile_fail` doc test on `Record` | yes |
@@ -867,7 +787,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 263 | myko-node | The removal of an acceptance cuts for every acceptance whose signer had seen it | `a_second_acceptance_brings_back_nothing_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
 | 264 | myko-node | A lent node acts only after the borrower accepts | `unwilling_borrower` (`tests/cases`) | yes |
 | 265 | myko-node | A write under a statement still carries its strict proof | `a_write_under_a_statement_still_carries_its_strict_proof` (`tests/standing.rs`) | yes |
-| 266 | myko-node | A designation under a later list version is not judged | `a_designation_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
+| 266 | myko-node | A designation under a list that the node does not hold waits for it | `a_designation_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
 | 267 | myko-node | A node of a principal that holds a grant writes under its own node id | `a_listed_node_writes_under_no_other_nodes_id` (`tests/standing.rs`) | yes |
 | 268 | myko-node | A listed node writes under its own node id | `a_listed_node_writes_under_no_other_nodes_id` (`tests/standing.rs`) | yes |
 | 269 | myko-node | A listed node does not write under a statement as the node it names | `a_listed_node_writes_under_no_other_nodes_id` (`tests/standing.rs`) | yes |
@@ -976,57 +896,41 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 372 | myko-node | That holds for what the clock moves | `a_clock_whose_moves_are_not_stored_ends_nothing` (`tests/journal_failure.rs`) | yes |
 | 373 | myko-node | A node signs nothing after an own entry that may not be stored | `an_own_write_that_is_not_stored_is_no_head_to_sign_after` (`tests/journal_failure.rs`) | yes |
 | 374 | myko-node | A signature in a round promises that round | `signing_in_a_round_promises_it` (node `src/strict/rules.rs`) | yes |
-| 375 | myko-node | A promise is kept, and a lower round is neither promised nor signed after it | `a_promise_holds_within_one_list_version` (node `src/strict/rules.rs`) | yes |
-| 376 | myko-node | A promise and a signed round hold within one list version | `a_promise_holds_within_one_list_version` (node `src/strict/rules.rs`) | yes |
-| 377 | myko-node | One change is signed per version in one round | `a_voter_signs_one_change_in_a_round` (node `src/strict/rules.rs`) | yes |
+| 375 | myko-node | A promise is kept, and a lower round is neither promised nor signed after it | `signing_in_a_round_promises_it` (node `src/strict/rules.rs`) | yes |
 | 378 | myko-node | A proposer's own vote passes the checks of every voter | `a_proposer_obeys_its_own_promise` (node `src/strict/rules.rs`) | yes |
 | 379 | myko-node | A proposal is for its record, and carries its proposer's vote and a majority of promises | `a_voter_refuses_a_proposal_that_breaks_a_rule` (node `src/strict/rules.rs`) | yes |
-| 380 | myko-node | A version is proposed over the proven one below it, and none is skipped or signed again | `a_version_is_proposed_over_the_finished_one_below_it` (node `src/strict/rules.rs`) | yes |
 | 381 | myko-node | A voter checks that the proposal follows the highest vote shown | `a_proposal_follows_the_highest_vote_shown` (node `src/strict/rules.rs`) | yes |
-| 382 | myko-node | A level is not lowered, and an unsound change is not signed, by a voter, a sole voter or a proposer | `a_change_is_judged_by_itself_and_the_version_below` (node `src/strict/rules.rs`) | yes |
-| 383 | myko-node | A proposer follows the highest vote and the newest version it was shown or kept | `a_proposer_checks_what_a_promise_shows` (node `src/strict/rules.rs`) | yes |
-| 384 | myko-node | A promise counts by its signature, its motion and its proof, and a majority is needed | `a_proposer_checks_what_a_promise_shows` (node `src/strict/rules.rs`) | yes |
-| 385 | myko-node | A sole voter follows the highest vote it holds | `a_sole_voter_is_bound_to_the_highest_vote_it_holds` (node `src/strict/rules.rs`) | yes |
-| 386 | myko-node | A version waits since the first vote for it | `a_version_waits_since_its_first_vote` (node `src/strict/rules.rs`) | yes |
 | 387 | myko-node | A vote counts once, from a voter, by its signature, and a majority decides | `a_proposer_counts_votes_for_its_own_proposal` (node `src/strict/rules.rs`) | yes |
-| 388 | myko-node | A held round is used again only after a decision | `no_version_is_decided_two_ways_and_every_one_can_be_decided` (`tests/rounds.rs`) | yes |
 | 389 | myko-node | Promise and vote are in the journal before the message leaves, and are read at open | `a_killed_voter_never_contradicts_what_it_sent` (`tests/strict_kill.rs`) | yes |
 | 390 | myko-node | After a failed commit a voter says nothing and shows nothing new | `a_voter_whose_disk_failed_is_silent_until_it_is_opened_again` (`tests/strict.rs`) | yes |
 | 391 | myko-node | Only voters take part, and only the round's proposer asks | `only_voters_take_part` (`tests/strict.rs`) | yes |
 | 392 | myko-node | A voter signs a level it does not read when a majority reads it | `a_level_is_decided_once_a_majority_reads_it` (`tests/readiness.rs`) | yes |
 | 393 | myko-node | A motion has the shape of the root's level | `a_motion_is_asked_for_in_the_shape_of_the_level` (`tests/strict.rs`) | yes |
-| 394 | myko-node | A finished version from a voter that declines is checked | `a_finished_record_from_a_voter_is_checked` (`tests/strict.rs`) | yes |
 | 395 | myko-node | The next round is one number above the node's own, whatever it is told | `a_proposer_goes_up_by_one_number_for_each_try` (`tests/strict.rs`) | yes |
 | 396 | myko-node | A proposer that finished another's version goes on to its own change | `a_proposer_finishes_a_version_and_goes_on_to_its_own` (`tests/strict.rs`) | yes |
 | 397 | myko-node | A half-decided version is shown until it is finished | `a_half_decided_version_is_seen_and_finished_by_another` (`tests/strict.rs`) | yes |
 | 398 | myko-node | A decided version rules its field over a relaxed change | `a_decided_version_rules_its_field` (`tests/strict.rs`) | yes |
 | 399 | myko-node | A decision counts when its carrier's chain is forked | `a_decision_outlives_the_chain_that_carries_it` (`tests/strict.rs`) | yes |
 | 400 | myko-node | A late copy of an old version is refused | `a_late_copy_of_an_old_version_is_refused` (`tests/strict.rs`) | yes |
-| 401 | myko-entry | A finished record proves itself to the list it names | `a_finished_record_proves_itself_to_one_list` (entry `src/rules.rs`) | yes |
-| 402 | myko-entry | A promise covers its latest vote and its list version | `a_promise_covers_every_field` (entry `src/rules.rs`) | yes |
-| 403 | myko-entry | A damaged note is refused at open | `what_a_voter_keeps_survives_or_is_refused` (entry `src/rules.rs`) | yes |
+| 402 | myko-entry | A promise covers the vote it shows and its list | `a_promise_covers_every_field` (entry `src/rules/sequence.rs`) | yes |
+| 403 | myko-entry | A damaged note is refused at open | `what_a_voter_keeps_survives_or_is_refused` (entry `src/rules/sequence.rs`) | yes |
 | 404 | myko-node | A voter promises a number at most one above its own, and none below 1 | `a_voter_goes_up_by_one_number_at_most` (node `src/strict/rules.rs`) | yes |
 | 405 | myko-node | A voter that is behind is asked for each number up to the try's | `a_voter_far_behind_is_brought_up_and_the_two_decide` (`tests/strict.rs`) | yes |
-| 406 | myko-node | Votes of two rounds are not added | `votes_of_two_rounds_are_no_decision` (`tests/model_traces.rs`) | yes |
 | 407 | myko-node | A level without signed statements of a majority that reads it is refused by every node | `a_level_without_its_statements_is_refused_by_everybody` (`tests/readiness.rs`) | yes |
-| 408 | myko-node | A voter signs a level only with those statements, and other statements are no other change | `a_voter_signs_a_level_that_a_majority_reads` (node `src/strict/rules.rs`) | yes |
-| 409 | myko-node | A proposer waits for the statements, and counts no promise that shows a level without them | `a_proposer_needs_the_statements_of_a_level` (node `src/strict/rules.rs`) | yes |
 | 410 | myko-node | A half-decided level is finished by voters that do not read it | `a_half_decided_level_is_finished_by_voters_that_do_not_read_it` (`tests/readiness.rs`) | yes |
 | 411 | myko-node | A statement serves every try for its change, after the build is put back too | `a_statement_says_what_ran_when_it_was_signed` (`tests/readiness.rs`) | yes |
 | 412 | myko-node | A statement counts whenever it comes | `a_statement_counts_whenever_it_comes` (`tests/readiness.rs`) | yes |
-| 413 | myko-node | A voter tells what it reads only to the proposer of a round on the level | `only_a_voter_that_proposes_a_level_is_told` (`tests/readiness.rs`) | yes |
 | 414 | myko-node | A sole voter states it for itself and asks nobody | `a_sole_voter_says_it_for_itself` (`tests/readiness.rs`) | yes |
 | 415 | myko-node | A vote that comes after a later version is learned is no error | `a_vote_that_comes_too_late_is_no_error` (`tests/strict.rs`) | yes |
 | 416 | myko-node | A sole voter whose chain is forked keeps what it decided | `a_sole_voter_whose_chain_is_forked_decides` (`tests/strict.rs`) | yes |
 | 417 | myko-node | A message costs a small multiple of its bytes | `a_message_costs_a_small_multiple_of_its_bytes` (`tests/message_cost.rs`) | yes |
 | 418 | myko-node | An entry costs a small multiple of its bytes | `an_entry_costs_a_small_multiple_of_its_bytes` (`tests/message_cost.rs`) | yes |
 | 419 | myko-node | A migration writes no new form of what the voters decided | `a_migration_leaves_a_decided_value_to_the_voters` (`tests/strict.rs`) | yes |
-| 420 | myko-entry | A statement counts for the change after the version it names, and for no other | `statements_prove_one_change` (entry `src/rules/reads.rs`) | yes |
 | 421 | myko-node | Statements made before a level was decided raise no later one | `statements_made_before_a_level_was_decided_raise_no_later_one` (`tests/readiness.rs`) | yes |
 | 422 | myko-node | A voter speaks only for the change that is next, and is shown that the one below is finished | `a_voter_speaks_only_for_the_change_that_is_next` (`tests/readiness.rs`) | yes |
 | 423 | myko-node | Nobody is asked about a change that follows an open one | `nobody_speaks_for_a_change_that_follows_an_open_one` (`tests/readiness.rs`) | yes |
 | 424 | myko-node | A small question costs its bytes and those of its answer, and rewrites no change | `a_small_question_costs_what_its_answer_carries` (`tests/message_cost.rs`) | yes |
-| 425 | myko-entry | A mark is signed with a vote, a promise and a statement | `a_ballot_covers_every_field`, `a_promise_covers_every_field` (entry `src/rules.rs`), `a_statement_of_what_a_voter_reads_covers_every_field` (entry `src/rules/reads.rs`) | yes |
+| 425 | myko-entry | A mark is signed with a vote, a promise and a statement | `a_ballot_covers_every_field`, `a_promise_covers_every_field` (entry `src/rules/sequence.rs`), `a_statement_of_what_a_voter_reads_covers_every_field` (entry `src/rules/reads.rs`) | yes |
 | 426 | myko-node | Every signature counts one, on disk before it leaves, under a start that is new at each open | `every_signature_counts_one_and_every_start_has_a_name` (`tests/marks.rs`) | yes |
 | 427 | myko-node | A voter that is shown its own signature that its journal does not count says so | `a_restored_voter_is_told_by_its_own_signature`, `a_restored_sole_voter_is_told_by_its_entry` (`tests/marks.rs`) | yes |
 | 428 | myko-node | A signature that never left is no sign of a rollback | `a_signature_that_never_left_is_no_rollback` (`tests/marks.rs`) | yes |
@@ -1067,7 +971,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 633 | myko-node | A stop follows a statement that waits to what it waits for, and names a lending that nobody accepted | `a_stop_follows_a_statement_to_what_that_waits_for` (`tests/receipt_stops.rs`) | yes |
 | 634 | myko-node | A decided version stands when the right of its carrier is withdrawn | `a_decided_version_outlives_the_right_it_was_written_under` and `a_version_carried_under_a_grant_outlives_the_grant` (`tests/strict_removals.rs`) | yes |
 | 635 | myko-node | Votes count on when every statement for the nodes that gave them is removed | `votes_outlive_the_rights_of_the_nodes_that_gave_them` (`tests/strict_removals.rs`) | yes |
-| 636 | myko-node | A change of the node list is not judged, takes back no decided version, and stops a receipt | `a_change_of_the_list_takes_back_no_decided_version` (`tests/strict_removals.rs`) | yes |
+| 636 | myko-node | A change of the node list takes back no decided version | `a_change_of_the_list_takes_back_no_decided_version` (`tests/strict_removals.rs`) | yes |
 | 637 | myko-node | A version stands through any copy, and once a later one is known only the lowest copy counts, cut or not | `a_version_stands_through_any_copy_of_it` (`tests/strict_removals.rs`) | yes |
 | 638 | myko-node | A receipt says nothing of promises and votes. It goes past a decided version, one without a majority and a level nobody states to read, and ends before one of a later list | `a_receipt_goes_past_what_its_signer_can_judge_of_a_decision` (`tests/strict_removals.rs`) | yes |
 | 639 | myko-node | A right that rests on a statement refused for good is judged, though a statement between them lacks its place, and a receipt covers it | `a_right_that_is_refused_for_good_waits_for_no_place` (`tests/receipt_stops.rs`) | yes |
@@ -1123,13 +1027,7 @@ Growing a set one entry at a time showed four ways in which a settled answer cha
 
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
 
-Rows 374 to 406 hold the decisions by rounds. 79 rules were broken alone in a scratch copy, and each break made a test fail (measured). About seventy of them ran before one flag was taken out of the proposer, and no other rule changed with it. That flag was the eightieth. Nothing failed without it, since a proposal that is refused ends the round anyway. Two breaks needed a new test or a bound in one: a try that is over and stays open, and a lift that jumps, which had only made a test run without end.
-
-`tests/rounds.rs` holds a row and compares more. Voters exchange messages in any order. Messages are lost, repeated and late, nodes restart, disks fail with all or none of a commit stored, chains fork, and in some histories one voter lies. After every message the node is compared with a plain account in `src/plain_rounds.rs`. One history of ten runs on redb, on storage that forgets at a stop what was not synced. Histories 1,000 to 64,999 ended with no disagreement (measured). They made 4,725,796 deliveries, 318,211 restarts and 50,016 failed commits, and 6,400 of them ran on redb. 60,118 versions were half decided at the end, and trying again decided all of them, in at most 9 tries. The widest gap between two voters at the end was 8 numbers. In 210 histories a voter that signed two changes in one round split a version. There the two signatures are the evidence, and the test asks for them. An earlier run of the same histories ended with 2 disagreements. Both were faults of the account, which expected a stored vote where the node had refused to lower a level.
-
-`tests/model_traces.rs` runs schedules of the model checker through real nodes. `faults.txt` holds the shortest trace of each of 14 broken rules, one of them at two versions. In 12 of the 15 traces a node leaves at a step the test names. The other three break no step, and the version is decided one way after them. `walks.txt` holds 60 random schedules in which the model breaks no rule. With 5,000 more from `generate.py`, nodes did what the model did at each of 95,108 steps (measured).
-
-`tests/strict_kill.rs` kills a voter on the redb journal while it promises and votes, opens it again, and compares it with what it had sent. 1,656 kills gave no contradiction (measured).
+BREAKS
 
 ## The cases
 
@@ -1151,7 +1049,7 @@ The last column is what each body asserts of its roadmap text.
 | Partial copy with local children | ignored | Walks. | The copy never holds the child's content. Its edit stands, the child is intact, and it swept nothing. |
 | Late old-shape write | passing |  | The migrated and the old-shape values collide on the migrator and on the writer. |
 | Hostile edge | ignored | Sessions with fresh proofs. | The five changes without a proof are refused for no fresh proof, and so is a grant change that carries a silent sign-in's proof or a proof from the edge's own page. Each of the five is accepted with a proof made on a designated node's page for that change. A proof for a grant does not carry to an owner change. A strict role write under a standing grant stands inside the grant and is refused beyond it. |
-| Three-voter handover | ignored | Node list change. | A's action at the version it committed is refused as stale and accepted by a node that holds neither version. A shows the new term after healing. After the replacement A votes under the new list and not the old. |
+| Three-voter handover | passing |  | A's action at the version it committed is refused as stale and accepted by a node that holds neither version. A shows the new term after healing. After the replacement A votes under the new list and not the old. |
 | Two separate groups | passing |  | In both orders one of two racing groups wins, the shared voter declines the second, and every node shows the winner. |
 | Crash mid-migration | passing |  | The resumed migration has the same id. The reader shows the old value at level 1 and the migrated value at level 2. |
 | Header privacy | passing |  | No subject, type, type hash, reader or writer in the header. No guess confirmed with a derived salt. The salt is in no header and differs between two seals. |
@@ -1160,8 +1058,8 @@ The last column is what each body asserts of its roadmap text.
 | Restore then write | ignored | Key replacement: the start check, the second record of chain heads and the handover. | The peer is ahead and the old key is refused. The new key's first entry carries the handover. The second record catches a journal restore. Alone, the node forks and both branches are held. A crash causes no fork. |
 | Cloned machine | ignored | Key replacement. | The key is frozen and both copies held. The handover does not rebind it until the owner's removal. Two handovers from one key freeze it. |
 | Second founding | passing |  | Distinct ids, and the original list stands on a receiver in all 720 orders. |
-| Recovery inside the undo window | ignored | Recovery. | A void inside the window restores the list and holds what relied on the theft. A void after a receipt from the earlier list's signer plus the window is refused. A receipt from the new list starts no window. A second run with the old voter gone. |
-| Designated-node change | ignored | Node list change. | Old-only and new-only entries are refused with their reason. A new voter refuses to sign when old signers leave out their votes. The list version rises, a missed version is walked, the old strict entry verifies, and a signer votes nothing under the old list. |
+| Recovery | ignored | Recovery. | A higher ranked recovery key takes the owner back, with no window of time. |
+| Designated-node change | passing |  | Old-only and new-only entries are refused with their reason. A new voter that did not accept is on no list. A list that a node missed is brought to it, the old strict entry verifies, and a signer votes nothing under the old list. |
 | Relay hiding newest entries | passing |  | Behind, not current, once the receipt arrives. |
 | Edge session beyond its rights | ignored | Sessions. | Another project and another type are refused as outside the session's rights, though the person holds grants for both. The edge's own key is refused as not the session key. Inside the list is accepted. |
 | Late write | passing |  | The early entry stands and the late one is held, on a receiver and a new holder long afterward, and still after a receipt signed after the expiry covers it. |
@@ -1169,7 +1067,7 @@ The last column is what each body asserts of its roadmap text.
 | Dead writer | ignored | Transient entries, then work. | The status lapses at its deadline on every reader, a relayed copy included. After restarts the generation is known, the next claim is one higher, and the dead holder is refused for a stale generation. |
 | Offline writer across a checkpoint | ignored | Checkpoints. | Replaced and collided fields as the rule says, and a stray fork refused as before the checkpoint and kept as evidence. |
 
-Passing 13, ignored 18, failing 0 (measured). Run with `--ignored`, each of the 18 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
+Passing 15, ignored 16, failing 0 (measured). Run with `--ignored`, each of the 16 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
 
 A refusal in a case names its reason, never any refusal. Where an actor could be refused for something else, the case shows the same attempt accepted with its one fault put right.
 
@@ -1183,8 +1081,6 @@ The bodies were written before the rules they test, so a review can name wrong b
 
 Wrong builds that would still pass (inferred):
 
-- Recovery inside the undo window, both runs (Node list change and recovery). A build that starts the window from the signer's latest covering receipt passes, since `counted_head` in `node/src/standing/engine.rs` returns the latest. Add a second kept receipt after the window closes (`voting.rs:370` and `voting.rs:470`). A build that judges a void by the receiver's clock on arrival also passes; add a node that receives everything long afterward.
-- Designated-node change (Node list change). A `sign_incoming` that only checks the casts are present passes, because no voter that lacks the entries is asked (`src/unbuilt.rs:212`, `voting.rs:536`). Ask `absent` and expect `None`.
 - Restore then write (Key replacement). A build where the guard lifts once the node caught up passes. Add a `try_write` after `chain.rs:305` and expect `RolledBack`.
 - Hostile edge (Sessions). A build with no freshness check passes, because the silent proof names no change, so the check at `authority.rs:122` is the same as the one at `authority.rs:132`. Use a silent proof that names the change. A page on the list without the proof page role also passes, since all three deciders hold every role; give one decider no proof page role and make the proof there.
 - Partial copy with local children (Walks). A build with no partial rule that sweeps wherever a removal arrives passes, because the partial copy never receives a removal, so `replay.rs:403` is vacuous. Grant it `other` and deliver `removed` (`replay.rs:383`).
@@ -1193,9 +1089,7 @@ Wrong builds that would still pass (inferred):
 
 Setups a correct build may not get through (inferred):
 
-- Recovery inside the undo window (Node list change and recovery). `kept` never received `void` before `later_theft` (`voting.rs:469`), and `replaced` signs a receipt after accepting its own replacement (`voting.rs:451`). Deliver `void` to `kept` first, and sign the replaced receipt before the replacement is accepted.
 - Cloned machine (Key replacement). The pair has two voters, the removal needs both, and one is frozen (roadmap line 941). Use three voters (`chain.rs:436`).
-- Three-voter handover (Node list change). `Mesh::commit_strict` hands the entry to the voters it reached, and the comment at `voting.rs:108` says the fresh node holds neither version while it holds version 1 (`voting.rs:102` to `voting.rs:112`). Hand `term` to `c` and correct the comment.
 
 Closed by unit 1, Statements, each by strengthening the body in its own commit:
 
@@ -1217,9 +1111,10 @@ Each unit is small and turns a few cases green. A later unit builds on the earli
 | 1. Statements (built) | Node key, acts-for, lending with both halves, grant and removal as content kinds, each with a start and an end where it has one. Standing as a function of the entries held. Start and end judged by receipts. | Unwilling borrower, Late write, Removal and replay order |
 | 2. Merge | State by field from what each change had seen. Collisions. Writes that name what they saw. | Reverse replay, Concurrent offline edits |
 | 3. Walks | The serving gate, widening and a partial copy. Needs 1 and 2. | Filtered replay, Widening, Partial copy with local children |
-| 4. Key replacement | The start check, a new key under the same node id, and the removal that closes a fork, by sentences 12 to 15. Needs 1, 2 and 5. | Forked chain, Restore then write, Cloned machine |
+| 4. Key replacement | The start check, a new key under the same node id, and its handover. The removal that closes a fork is built with unit 6. Needs 1, 2 and 6. | Forked chain, Restore then write, Cloned machine |
 | 5. Strict commit (built) | Votes gathered between nodes. A voter's promise kept durably. One line of versions for each record. Needs 2. | Two separate groups |
-| 6. Node list change and recovery | Sentences 9 to 11 in place of `ListChange`, walking list versions, recovery keys and the undo window. Needs 5. | Designated-node change, Three-voter handover, Recovery inside the undo window |
+| 6. Node list change (built) | One sequence of decisions for each owner, the change of its list, and the removal of a key. Needs 5. | Designated-node change, Three-voter handover |
+| 6b. Recovery | Sentence 18: the ranked recovery keys, and the tool that uses them. Needs 6. | Recovery |
 | 7. Leases, work and transient entries | A lease and its generation. A claim and its result as one strict record. Lifetimes. Needs 5. | New holder, Competing workers, Crash after effect, Stale completion, Dead writer |
 | 8. Checkpoints | A cut as a strict record, a link to a cut, trimming, and a fork rule that stops at the newest cut. Needs 2 and 5. | Offline writer across a checkpoint |
 | 9. Levels (built) | Type versions for each root, migration, and a node that holds. Needs 2. | Mixed versions, Late old-shape write, Crash mid-migration |
@@ -1240,7 +1135,8 @@ cargo test -p myko-entry -p myko-journal -p myko-node -p myko-proof-slice --feat
 cargo test -p myko-proof-slice --features ci --test cases -- --ignored
 MYKO_HISTORIES=70000 MYKO_HISTORY_THREADS=6 cargo test --release -p myko-proof-slice --features ci --test histories -- --nocapture
 MYKO_JUDGED=30000 MYKO_HISTORY_THREADS=6 cargo test --release -p myko-proof-slice --features ci --test judged_receipts -- --nocapture
-MYKO_ROUNDS=64000 MYKO_ROUNDS_THREADS=6 cargo test --release -p myko-proof-slice --features ci --test rounds -- --nocapture
+MYKO_SEQUENCES=20000 MYKO_SEQUENCES_THREADS=4 cargo test --release -p myko-proof-slice --features ci --test sequences -- --nocapture
+cargo test --release -p myko-proof-slice --features ci --test sequence_cost -- --ignored --nocapture
 ```
 
-The first line runs 400 random histories of `tests/histories.rs`. The last three run as many as they are told and print what they tried.
+The first line runs 400 random histories of `tests/histories.rs`. The next three run as many as they are told and print what they tried. The last one measures.

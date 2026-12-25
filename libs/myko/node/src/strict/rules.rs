@@ -10,10 +10,11 @@
 use std::error::Error;
 
 use myko_entry::{
-    Act, Backing, CONTROL, Control, Edit, FieldEdit, FieldEdits, Following, Keypair, Leaf,
-    ListChange, Majors, Mark, Member, NodeList, Payload, PrincipalId, RecordChange, RecordId,
-    RecordVersion, Roles, Root, Salt, Seen, SignedReads, Signs, StartId, Subject, ThingId,
-    TypeName,
+    Acceptance, Act, Backing, Beside, CONTROL, ChainHead, ChainId, Control, Cut, Edit, EntryId,
+    FieldEdit, FieldEdits, Following, KeyRemoval, Keypair, Leaf, ListChange, ListRefused, Majors,
+    Mark, Member, NodeList, Payload, PrincipalId, ReceiptStatement, RecordChange, RecordId,
+    RecordVersion, RemovalRefused, Roles, Root, Salt, Seen, Sequence, SignedReads, Signs, StartId,
+    StatedReceipts, Subject, ThingId, TypeName,
 };
 
 use super::*;
@@ -728,6 +729,93 @@ fn a_line_takes_what_a_majority_of_its_list_finished() -> Outcome {
 
 /// Sentence 10. A change names the last change of its record and the last
 /// decision of its root, by their names. What it writes is not judged.
+/// A root that is left out would be bound by nothing that its receipts named.
+/// What they name binds the voters of the new list as their own receipts do.
+#[test]
+fn a_change_of_the_list_has_a_part_for_each_root() -> Outcome {
+    let mut line = fresh(&[A, B, C])?.line;
+    line.add(&sets(&line, "x")?);
+    let own = Root::Principal(owner());
+    let nodes = list(&[A, B])?;
+    let gone = key(D).public();
+    let head = ChainHead {
+        chain: ChainId::of(&gone, &root()),
+        number: Sequence::FIRST,
+        entry: EntryId::parse(&format!("entry-blake3:{}", "c3".repeat(32)))?,
+    };
+    let empty = |root: &Root| StatedReceipts::new(Salt([6; 32]), *root, None, Vec::new());
+    let states = |below: DecisionId, voter: u8, parts: &[StatedReceipts]| {
+        ReceiptStatement::sign(owner(), below, id(voter), parts, MARK, &key(voter))
+    };
+    let changes = |roots: &[Root]| -> Outcome<_> {
+        let stated = |of: &Root| {
+            let heads = if *of == root() {
+                vec![head]
+            } else {
+                Vec::new()
+            };
+            StatedReceipts::new(Salt([6; 32]), *of, None, heads)
+        };
+        let parts: Vec<_> = roots.iter().map(stated).collect();
+        let accept = |voter: &u8| -> Outcome<_> {
+            let member = nodes.member(&id(*voter)).ok_or("a member")?;
+            let by = &key(*voter);
+            Ok(Acceptance::sign(
+                owner(),
+                founding(),
+                &nodes,
+                member,
+                MARK,
+                by,
+            ))
+        };
+        let state = |voter: &u8| states(line.newest(), *voter, &parts);
+        let change = ListChange::new(
+            nodes.clone(),
+            [A, B].iter().map(accept).collect::<Outcome<_>>()?,
+            [A, B].iter().map(state).collect(),
+        );
+        let mut acts = vec![(own, Act::List(Box::new(change)))];
+        for part in &parts {
+            let both = [A, B].map(|voter| (id(voter), part.clone()));
+            acts.push((part.root, Act::Beside(Beside::new(both.to_vec()))));
+        }
+        above(&line, acts)
+    };
+    let whole = changes(&[own, root()])?;
+    assert_eq!(line.admits(&whole), Ok(()));
+    assert_eq!(
+        line.admits(&changes(&[own])?),
+        Err(DecisionRefused::List(ListRefused::RootLeftOut))
+    );
+
+    let mut after = fresh(&[A, B, C])?.line;
+    after.add(&sets(&after, "x")?);
+    let removes = |line: &Line| -> Outcome<_> {
+        let part = empty(&root());
+        let stated = [A, B].map(|voter| {
+            let parts = std::slice::from_ref(&part);
+            (states(line.newest(), voter, parts), part.clone())
+        });
+        let removal = KeyRemoval::new(
+            gone,
+            Cut::KeepsFinished,
+            Vec::new(),
+            stated.to_vec(),
+            Vec::new(),
+        );
+        let removal = (root(), Act::Removal(Box::new(removal)));
+        Ok(line.admits(&above(line, vec![removal])?))
+    };
+    assert_eq!(removes(&after)?, Ok(()));
+    after.add(&whole);
+    assert_eq!(
+        removes(&after)?,
+        Err(DecisionRefused::Removal(RemovalRefused::CutsFinished(head)))
+    );
+    Ok(())
+}
+
 #[test]
 fn a_change_goes_on_top_of_the_last_one() -> Outcome {
     let mut line = fresh(&[A, B, C])?.line;

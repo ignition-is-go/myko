@@ -1024,6 +1024,18 @@ fn a_removal_of_a_key_says_which_receipts_it_cuts() -> Outcome {
         removes(keeps(), vec![at(2)?], &whole, &[], &[]),
         Err(RemovalRefused::EntriesMissing(at(2)?))
     );
+    // The first entry has no other one that shows that it is missing.
+    let (first, none) = (receipts(root, vec![at(0)?]), receipts(root, Vec::new()));
+    let by_one = [(1, &first), (2, &none)];
+    for (brought, expected) in [
+        (entries.get(..1).ok_or("one")?, Ok(())),
+        (&[], Err(RemovalRefused::EntriesMissing(at(0)?))),
+    ] {
+        assert_eq!(
+            removes(keeps(), vec![at(0)?], &by_one, brought, &[]),
+            expected
+        );
+    }
     assert_eq!(
         removes(keeps(), vec![at(1)?], &whole, &entries, &[]),
         Err(RemovalRefused::CutsFinished(at(2)?))
