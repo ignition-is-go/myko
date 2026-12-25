@@ -12,7 +12,9 @@ use std::{
 };
 
 use myko::{
-    server::{GroupedWrite, HistoryEntityKey, HistoryReplayProvider as _, Persister as _},
+    server::{
+        GroupedWrite, HistoryEntityKey, HistoryFilter, HistoryReplayProvider as _, Persister as _,
+    },
     wire::{MEvent, QueryWindow},
 };
 use myko_journal::JournalError;
@@ -130,15 +132,18 @@ fn open(name: &str) -> Opened {
         Lost::default(),
     )
     .unwrap();
-    store.persister.persist(note("n1")).unwrap();
-    store.flush().unwrap();
-    Opened {
+    let opened = Opened {
         store: Arc::new(store),
         journal: stored,
         path,
         freed,
         memory: Held(release),
-    }
+    };
+    opened.store.persister.persist(note("n1")).unwrap();
+    // What a flush said is not said again, and is not taken off what is lost.
+    opened.accept_what_is_refused();
+    opened.store.flush().unwrap_err();
+    opened
 }
 
 impl Opened {
@@ -197,16 +202,17 @@ fn assert_gave_up(closed: &Result<(), String>, took: Duration, file: &str) {
     assert!(took >= LIMIT && took < LIMIT * 2, "{took:?}: {error}");
 }
 
-/// Each file takes most of the limit, and both take longer than it.
+/// Each part takes most of the limit, and all of them take longer than it.
 #[test]
 fn a_close_goes_on_for_as_long_as_files_are_let_go() {
     let opened = open("ending-slow-files");
     let part = LIMIT * 7 / 10;
-    hold_index(&opened.store).ends_after(part);
-    hold_journal(&opened).ends_after(part * 2);
+    opened.store.history.remakes_for(part);
+    hold_index(&opened.store).ends_after(part * 2);
+    hold_journal(&opened).ends_after(part * 3);
     let (closed, took) = opened.close();
     assert_eq!(closed, Ok(()));
-    assert!(took > LIMIT, "too fast to show anything: {took:?}");
+    assert!(took > LIMIT * 2, "too fast to show anything: {took:?}");
     opened.end();
 }
 
@@ -270,7 +276,7 @@ fn a_close_says_all_that_went_wrong() {
         assert_eq!(said.contains(REFUSED), refused, "{case}");
         assert_eq!(said.contains(HANGS), hangs, "{case}");
         // What is there is not said to be lost, and the other way round.
-        let whole = "every accepted write is on the disk, but";
+        let whole = "every accepted write is on the disk; ";
         assert_eq!(said.contains(whole), hangs && !lost && !refused, "{case}");
         let rest = "every other accepted write is on the disk";
         assert_eq!(said.contains(rest), refused && !lost, "{case}");
@@ -327,8 +333,8 @@ fn a_group_does_not_take_the_refusal_of_another_write() {
 fn a_reader_that_the_disk_blocks_returns_once_the_store_is_closed() {
     let opened = open("ending-reader");
     let journal = hold_journal(&opened);
-    let (done, read) = flume::bounded(1);
-    let history = Arc::clone(&opened.store.history);
+    let (done, read) = flume::bounded(2);
+    let (history, page) = (Arc::clone(&opened.store.history), done.clone());
     std::thread::spawn(move || {
         let key = HistoryEntityKey {
             item_type: "EndingNote".into(),
@@ -338,14 +344,23 @@ fn a_reader_that_the_disk_blocks_returns_once_the_store_is_closed() {
             offset: 0,
             limit: 1,
         };
-        drop(done.send(history.entity_history_page(&key, &window)));
+        drop(page.send(history.entity_history_page(&key, &window).map(drop)));
     });
+    let mut feed = opened
+        .store
+        .history
+        .subscribe_history(HistoryFilter::default())
+        .unwrap();
+    feed.poll(Duration::ZERO).unwrap();
+    std::thread::spawn(move || drop(done.send(feed.poll(PATIENCE).map(drop))));
     let early = read.recv_timeout(Duration::from_millis(200));
     assert!(early.is_err(), "nothing blocked it");
     let (closed, took) = opened.close();
     assert_gave_up(&closed, took, "the journal");
-    let told = read.recv_timeout(PATIENCE).unwrap().unwrap_err();
-    assert!(told.contains("is closed"), "{told}");
+    for _ in 0..2 {
+        let told = read.recv_timeout(PATIENCE).unwrap().unwrap_err();
+        assert!(told.contains("is closed"), "{told}");
+    }
     drop(journal);
     opened.end();
 }
