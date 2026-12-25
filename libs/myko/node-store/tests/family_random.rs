@@ -45,8 +45,8 @@ use myko::{
     relationship::ensure_for_id,
 };
 use myko_entry::{
-    Authority, CONTROL, Edit, FieldEdit, FieldEdits, FoundPrincipal, Keypair, Member, Millis,
-    NodeList, Payload, Roles, Root, Seen, Sequence, Signs, Subject, TypeName, WallTime,
+    Authority, CONTROL, Edit, FieldEdit, FieldEdits, FoundPrincipal, Keypair, Member, NodeList,
+    Payload, Roles, Root, Seen, Sequence, Signs, Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal};
 use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, LevelReading, Node, Shown};
@@ -516,10 +516,9 @@ fn founded() -> MemoryJournal {
                 signs: Signs::Votes,
                 hosts_proof_page: false,
             },
+            admission: node.admission(),
         }])
         .unwrap(),
-        recovery: Vec::new(),
-        undo_window: Millis(0),
     })
     .unwrap();
     node.journal().clone()

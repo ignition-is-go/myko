@@ -12,7 +12,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use myko_entry::{FoundPrincipal, Keypair, Member, Millis, NodeList, Roles, Signs};
+use myko_entry::{FoundPrincipal, Keypair, Member, NodeList, Roles, Signs};
 use myko_journal::{Journal as _, MemoryJournal};
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node::{Build, Identity, Node};
@@ -57,10 +57,9 @@ fn add_foreign_chain(folder: &Path) {
                 signs: Signs::Votes,
                 hosts_proof_page: false,
             },
+            admission: node.admission(),
         }])
         .unwrap(),
-        recovery: Vec::new(),
-        undo_window: Millis(0),
     })
     .unwrap();
     let memory = node.journal();

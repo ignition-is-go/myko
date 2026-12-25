@@ -13,6 +13,7 @@
 mod common;
 
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{
         Arc,
@@ -27,10 +28,10 @@ use myko::{
     item::{item_origin, item_packages},
     request::RequestContext,
 };
-use myko_entry::{ChainId, TypeName};
-use myko_journal::Journal as _;
+use myko_entry::{ChainId, Keypair, Member, NodeList, Roles, Root, Sequence, Signs, TypeName};
+use myko_journal::{Journal as _, MemoryJournal};
 use myko_journal_redb::{Options, RedbJournal};
-use myko_node::{Build, LevelReading};
+use myko_node::{Build, Identity, LevelReading, Node};
 use myko_node_store::{NodeStore, Readers, StoreOptions, Upgrade};
 use myko_server::{DurableStore as _, MykoServer};
 
@@ -398,5 +399,76 @@ fn rows_of_the_same_type_name_in_another_package_are_kept_and_not_shown() {
     assert_eq!(read(&server, "a"), Some(note("a", "here", 1)));
     assert_eq!(store.status().unregistered.len(), 1);
     stop(store, server);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Puts two more voters on the list of a closed store's owner.
+fn add_two_voters(folder: &Path) {
+    let (store, root) = common::node_of(folder, Build::opaque());
+    let Root::Principal(owner) = root else {
+        panic!("the root is the owner");
+    };
+    let mut nodes = vec![store];
+    let chain = nodes[0].journal().chains().unwrap()[0];
+    let founding = nodes[0].journal().at(&chain, Sequence::FIRST).unwrap()[0]
+        .delivery()
+        .encode();
+    let mut others = Vec::new();
+    for seed in [6, 7] {
+        let key = Identity::first(Keypair::from_seed(&[seed; 32]));
+        let journal = MemoryJournal::new();
+        let mut node = Node::open(key, journal, Build::opaque(), common::fixed_env()).unwrap();
+        node.receive(&founding).unwrap();
+        others.push(node);
+    }
+    let member = |node, key, admission| Member {
+        node,
+        key,
+        roles: Roles {
+            signs: Signs::Votes,
+            hosts_proof_page: false,
+        },
+        admission,
+    };
+    let store = &mut nodes[0];
+    let mut members = vec![member(store.id(), store.key(), store.admission())];
+    members.extend(
+        others
+            .iter()
+            .map(|node| member(node.id(), node.key(), node.admission())),
+    );
+    let step = store
+        .change_list(owner, NodeList::new(members).unwrap())
+        .unwrap();
+    let id = store.id();
+    let mut sent: VecDeque<_> = step
+        .send
+        .into_iter()
+        .map(|(to, sent)| (id, to, sent))
+        .collect();
+    while let Some((from, to, message)) = sent.pop_front() {
+        let step = if to == id {
+            store.answer(from, message).unwrap()
+        } else {
+            let node = others.iter_mut().find(|node| node.id() == to).unwrap();
+            node.answer(from, message).unwrap()
+        };
+        sent.extend(step.send.into_iter().map(|(next, sent)| (to, next, sent)));
+    }
+    assert_eq!(store.list_of(owner).unwrap().unwrap().voters(), 3);
+    store.journal().flush().unwrap();
+}
+
+/// A store whose node is one voter of three cannot raise a level alone. It
+/// opens all the same, and holds the package.
+#[test]
+fn a_level_that_other_voters_have_to_decide_is_held_and_does_not_stop_the_start() {
+    let folder = common::founded_at("older-voters", here() - 1);
+    write(&folder, here() - 1, "a", "one", "\"r7\"");
+    add_two_voters(&folder);
+    let calls = Arc::new(AtomicU64::new(0));
+    let why = "without the other voters";
+    is_held(&folder, readers(&calls), here() - 1, 1, why);
+    assert_eq!(level(&folder, PACKAGE), LevelReading::At(here() - 1));
     std::fs::remove_dir_all(&folder).unwrap();
 }

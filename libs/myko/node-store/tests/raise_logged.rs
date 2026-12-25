@@ -17,7 +17,7 @@ use common::{
     note::StoreNote,
 };
 use myko::item::{Eventable as _, item_origin};
-use myko_entry::{FoundPrincipal, Keypair, Member, Millis, NodeList, Roles, Root, Signs};
+use myko_entry::{FoundPrincipal, Keypair, Member, NodeList, Roles, Root, Signs};
 use myko_journal::MemoryJournal;
 use myko_node::{Build, Identity, Node};
 use myko_node_store::StoreOptions;
@@ -36,12 +36,11 @@ fn a_raise_is_logged_before_it_is_on_the_disk() {
             signs: Signs::Votes,
             hosts_proof_page: false,
         },
+        admission: node.admission(),
     };
     let (owner, _) = node
         .found_principal(FoundPrincipal {
             nodes: NodeList::new(vec![member]).unwrap(),
-            recovery: Vec::new(),
-            undo_window: Millis(0),
         })
         .unwrap();
     common::raise(&mut node, Root::Principal(owner), origin.package, before);

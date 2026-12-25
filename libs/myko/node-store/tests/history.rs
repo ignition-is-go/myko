@@ -43,9 +43,8 @@ use myko_auth::{
     PrincipalKind,
 };
 use myko_entry::{
-    Authority, Edit, FieldEdit, FieldEdits, Finish, FoundPrincipal, Keypair, Member, Millis,
-    NodeList, Operation, Origin, Payload, Roles, Seen, Sequence, Signer as _, Signs, Subject,
-    TypeName,
+    Authority, Edit, FieldEdit, FieldEdits, Finish, FoundPrincipal, Keypair, Member, NodeList,
+    Operation, Origin, Payload, Roles, Seen, Sequence, Signer as _, Signs, Subject, TypeName,
 };
 use myko_journal::Journal as _;
 use myko_journal_redb::{Options, RedbJournal};
@@ -603,10 +602,9 @@ fn a_journal_with_the_chain_of_another_node_refuses_undo_and_serves_its_rows() {
                         signs: Signs::Votes,
                         hosts_proof_page: false,
                     },
+                    admission: other.admission(),
                 }])
                 .unwrap(),
-                recovery: Vec::new(),
-                undo_window: Millis(0),
             })
             .unwrap();
     }

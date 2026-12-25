@@ -18,8 +18,8 @@ use std::{
 
 use myko_entry::{
     Authority, CONTROL, Content, Delivery, Edit, FieldEdit, FieldEdits, FoundPrincipal, Keypair,
-    Member, Millis, Motion, NodeList, Opened, Payload, RecordVersion, Roles, Root, Seen, Sequence,
-    Signs, Subject, TypeName, WallTime,
+    Member, Motion, NodeList, Opened, Payload, RecordVersion, Roles, Root, Seen, Sequence, Signs,
+    Subject, TypeName, WallTime,
 };
 use myko_journal::Journal;
 use myko_journal_redb::{Options, RedbJournal};
@@ -309,10 +309,9 @@ pub fn founded_at(name: &str, major: u32) -> PathBuf {
                     signs: Signs::Votes,
                     hosts_proof_page: false,
                 },
+                admission: node.admission(),
             }])
             .unwrap(),
-            recovery: Vec::new(),
-            undo_window: Millis(0),
         })
         .unwrap();
     raise(
@@ -365,7 +364,7 @@ pub fn raise<J: Journal>(node: &mut Node<J, Keypair>, root: Root, package: &str,
     let (draft, version) = node.draft_levels(root, &raises).unwrap();
     let step = node.decide(root, Motion::from(&draft), version).unwrap();
     assert!(
-        matches!(step.outcome, Some(Outcome::Decided { entry: Some(_), .. })),
+        matches!(&step.outcomes[..], [Outcome::Decided { entries, .. }] if !entries.is_empty()),
         "{step:?}"
     );
 }
@@ -391,7 +390,7 @@ pub fn decide_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)
     };
     let step = node.decide(root, motion, RecordVersion(version)).unwrap();
     assert!(
-        matches!(step.outcome, Some(Outcome::Decided { entry: Some(_), .. })),
+        matches!(&step.outcomes[..], [Outcome::Decided { entries, .. }] if !entries.is_empty()),
         "{step:?}"
     );
 }

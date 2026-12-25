@@ -10,17 +10,18 @@
 //! | below that major | rewrites the rows with this build's [`Readers`] and raises the level, in one decision |
 //! | below it, and a reader is missing or refuses a value | holds the package |
 //! | above that major | holds the package |
+//! | none or below, and the owner has other voters too | holds the package |
 //!
 //! To hold a package is to keep its rows in the journal, hand none of them to
 //! the server, and refuse every write of its types. Other packages go on.
 //!
-//! The store's node is the one node its owner designates and nothing is sent
-//! to another, so no other holder can be left behind by a raise. A level
-//! never goes down.
+//! While the store's node is the one voter of its owner, it decides a level when
+//! it opens. With others it cannot, and it must not wait for them, so it opens
+//! and holds the package until the voters have decided. A level never goes down.
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use myko_entry::{Motion, Root, Signer, TypeName};
+use myko_entry::{Act, Motion, Root, Signer, TypeName};
 use myko_journal::Journal;
 pub use myko_node::Upgrade;
 use myko_node::{Build, LevelReading, Node, Outcome, WriteError};
@@ -98,11 +99,34 @@ pub fn settle<J: Journal, S: Signer>(
     packages: &BTreeMap<&'static str, u32>,
 ) -> Result<BTreeMap<&'static str, String>, StartError> {
     let failed = |error: WriteError| StartError::Level(error.to_string());
+    let owner = node.owner_of(&root).map_err(|error| failed(error.into()))?;
+    let is_alone = match owner {
+        Some(owner) => node
+            .list_of(owner)
+            .map_err(|error| failed(error.into()))?
+            .is_some_and(|list| list.voters() == 1 && list.voter(&node.id()).is_some()),
+        None => false,
+    };
     let mut raises = BTreeMap::new();
     let mut moved = Vec::new();
     let mut held = BTreeMap::new();
     for (package, reads) in packages {
         let level = node.level(&root, package);
+        let is_lower = match level {
+            LevelReading::Unrecorded => true,
+            LevelReading::At(level) => level < *reads,
+            _ => false,
+        };
+        if is_lower && !is_alone {
+            held.insert(
+                *package,
+                format!(
+                    "this build defines {package} at major {reads}, and the store's rows are not at \
+                     it. The store's node cannot decide that without the other voters"
+                ),
+            );
+            continue;
+        }
         if let LevelReading::At(from) = level
             && from < *reads
         {
@@ -157,19 +181,26 @@ pub fn settle<J: Journal, S: Signer>(
             .map_err(|error| failed(error.into()))?;
         let motion = Motion::from(&draft);
         let wanted = motion.hash();
-        // A store's node is the only voter of its owner, so this is decided
-        // when it returns.
         let step = node.decide(root, motion, version).map_err(failed)?;
-        match step.outcome {
-            Some(Outcome::Decided {
-                finished,
-                entry: Some(_),
-            }) if finished.motion.hash() == wanted => {}
-            other => {
-                return Err(StartError::Level(format!(
-                    "the store's node did not decide the level alone: {other:?}"
-                )));
+        let is_decided = step.outcomes.iter().any(|outcome| match outcome {
+            Outcome::Decided { finished, entries } => {
+                !entries.is_empty()
+                    && finished
+                        .decision
+                        .leaves()
+                        .iter()
+                        .any(|leaf| match &leaf.act {
+                            Act::Change(change) => change.motion.hash() == wanted,
+                            _ => false,
+                        })
             }
+            _ => false,
+        });
+        if !is_decided {
+            return Err(StartError::Level(format!(
+                "the store's node did not decide the level alone: {:?}",
+                step.outcomes
+            )));
         }
     }
     node.journal().flush()?;

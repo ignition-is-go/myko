@@ -24,7 +24,7 @@ use std::{
 
 use myko_entry::{
     ActsFor, Authority, Change, Content, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finish,
-    FoundPrincipal, Keypair, Member, Millis, Motion, NodeList, Opened, Operation, Origin, Payload,
+    FoundPrincipal, Keypair, Member, Motion, NodeList, Opened, Operation, Origin, Payload,
     RecordVersion, Removal, Removed, Roles, Root, Seen, Sequence, Signer as _, Signs, Statement,
     Subject, TypeName, WallTime,
 };
@@ -102,13 +102,12 @@ impl Mesh {
                     signs: Signs::Votes,
                     hosts_proof_page: false,
                 },
+                admission: node.admission(),
             })
             .collect();
         let (owner, founding) = nodes[0]
             .found_principal(FoundPrincipal {
                 nodes: NodeList::new(members).unwrap(),
-                recovery: Vec::new(),
-                undo_window: Millis(0),
             })
             .unwrap();
         for node in &mut nodes[1..] {
@@ -184,13 +183,14 @@ impl Mesh {
     /// the chain of `at`.
     fn decide(&mut self, at: usize, motion: Motion, version: RecordVersion) {
         let step = self.nodes[at].decide(self.root, motion, version).unwrap();
-        let mut decided = matches!(step.outcome, Some(Outcome::Decided { .. }));
+        let is_carried = |outcome: &Outcome| matches!(outcome, Outcome::Decided { entries, .. } if !entries.is_empty());
+        let mut decided = step.outcomes.iter().any(is_carried);
         let mut sent: VecDeque<_> = step.send.into_iter().map(|send| (at, send)).collect();
         while let Some((from, (to, message))) = sent.pop_front() {
             let from = self.nodes[from].id();
             let to = self.nodes.iter().position(|node| node.id() == to).unwrap();
             let step = self.nodes[to].answer(from, message).unwrap();
-            decided |= matches!(step.outcome, Some(Outcome::Decided { entry: Some(_), .. }));
+            decided |= step.outcomes.iter().any(is_carried);
             sent.extend(step.send.into_iter().map(|send| (to, send)));
         }
         assert!(decided, "the voters did not decide");
@@ -742,6 +742,15 @@ fn an_undo_over_withdrawn_work_is_refused_and_one_made_before_stands() {
             if withdrawn_first {
                 assert!(mesh.undo(at, "ann", "mine", "v").is_err());
                 assert_eq!(mesh.shown(at, "r"), shown);
+            }
+        }
+        if withdrawn_first {
+            // It stays refused once somebody has written the field again.
+            mesh.edit(0, &by("later", "bob"), "r", &[("a", "4")]);
+            mesh.share();
+            for at in 0..2 {
+                assert_eq!(mesh.shown(at, "r"), row(&[("a", "4")]));
+                assert!(mesh.undo(at, "ann", "mine", "v").is_err());
             }
         }
     }

@@ -26,7 +26,7 @@ use myko::{
 };
 use myko_entry::{
     Authority, CONTROL, ChainHead, ChainId, Content, Delivery, Edit, Entry, EntryId, FieldEdit,
-    FieldEdits, Finish, FoundPrincipal, Keypair, Member, Millis, NodeId, NodeList, Opened, Payload,
+    FieldEdits, Finish, FoundPrincipal, Keypair, Member, NodeId, NodeList, Opened, Payload,
     PrincipalId, PublicKey, Roles, Root, Seen, Sequence, Signature, Signer, Signs, Subject,
     TypeName, WallTime,
 };
@@ -2443,10 +2443,9 @@ fn owner<J: Journal>(
                             signs: Signs::Votes,
                             hosts_proof_page: false,
                         },
+                        admission: node.admission(),
                     }])
                     .map_err(|error| StartError::Founding(error.to_string()))?,
-                    recovery: Vec::new(),
-                    undo_window: Millis(0),
                 })
                 .map_err(|error| StartError::Founding(error.to_string()))?;
             node.journal().flush()?;

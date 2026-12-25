@@ -195,13 +195,12 @@ number of a place, and no step of the proof uses one (argued).
   many changes a decision has, from the length of the path. It learns when a decision was made, the number of the round
   and its proposer, who votes, every change of the list with its time, and how many roots there are, within a factor of
   two.
-- **The mark** of a vote holds a count of the voter's signatures today (read, `entry/src/mark.rs`), which gives the
-  number of decisions away. The signed text holds the hash of the mark with a random number. Voters are sent the mark,
-  and a reader of one root only its hash.
+- **The mark** of a vote holds a count of the voter's signatures, which would give the number of decisions away. So the
+  signed text holds only the hash of the mark, which also covers the 16 random bytes of the start. Voters are sent the
+  mark, and a decision and an entry hold its hash alone (read, `entry/src/mark.rs`).
 - **The version number of a record** stays in the entry. It counts changes of that record only.
 
-The bytes were computed for the form at 4196af8f, 826 for three voters and one change. The forms below add about 100
-(inferred).
+The bytes of a proof are measured with the code, by `proof-slice/tests/sequence_cost.rs`.
 
 ## Why it holds
 
@@ -237,37 +236,39 @@ voter would have signed for both (14). A voter that a change of the list bound t
 in no majority of either branch.
 
 **One holder.** Let a takeover be finished with silence from a majority S of a list, and let the holder work on
-acknowledgments from a majority Q of one list. Time that the holder slept counts for it (17). If it is the same list, one voter is in both. It acknowledged before its
-silence, so T and the margin passed since (17). The holder sent that renewal before it was acknowledged, so its time is
-over (17). If Q is of an older list, a majority of that list stated all receipts for the change (12), and one of them is
-in Q. It acknowledges nothing from then until it holds the change (13), and no acknowledgment after that names the old
-list. The voters in S named the newer list, so they waited T from when they held the change (17). The holder's time from
-Q ended before. If Q is of a newer list, its voters hold the takeover below their list, so the claim is not the last
-change (1, 10) and they do not acknowledge it. A restart waits T again, and the silence is on disk (17).
+acknowledgments from a majority Q of one list. Time that the holder slept counts for it (17). If it is the same list,
+one voter is in both. It acknowledged before its silence, so T and the margin passed since (17). The holder sent that
+renewal before it was acknowledged, so its time is over (17). If Q is of an older list, a majority of that list stated
+all receipts for the change (12), and one of them is in Q. It acknowledges nothing from then until it holds the change
+(13), and no acknowledgment after that names the old list. The voters in S named the newer list, so they waited T from
+when they held the change (17). The holder's time from Q ended before. If Q is of a newer list, its voters hold the
+takeover below their list, so the claim is not the last change (1, 10) and they do not acknowledge it. A restart waits T
+again, and the silence is on disk (17).
 
 **It never sticks.** Suppose a majority of the voters after the newest decision that a node in reach holds is in reach
 too. If somebody signed a change of the list for the next place, suppose the same of that list. The holder hands on its
 decisions (1). A proposer in reach climbs to a round above all of theirs (4). No voter refuses a higher round (8). The
 vote that binds the proposer comes with all that makes it valid (6), and each voter judges that alike, also a change
-that it does not find in order (10). Each reads its form, because every voter in force did when it was proposed (11). They sign, and the place is finished. A voter that stopped its
-receipts proposes the place itself, so they go on (7, 13). An added voter accepted, so it is not a typing error (12).
-Rivals can delay each other, so a refused proposer waits a random time.
+that it does not find in order (10). Each reads its form, because every voter in force did when it was proposed (11).
+They sign, and the place is finished. A voter that stopped its receipts proposes the place itself, so they go on (7,
+13). An added voter accepted, so it is not a typing error (12). Rivals can delay each other, so a refused proposer waits
+a random time.
 
 **A removal is not delayed for long.** When a voter is asked for one, at most one place is open. It is finished without
 the removal, and at the next one the proposer is free and proposes it (7). Statements for a place that went elsewhere
 are asked for again (13).
 
-**Lines.** Take the lines that all differ first at one place. They share the list there, and rank is read in it (19). Let
-h be the highest rank that signed a line at or above the place. A key that this list does not name was added above, and
-the first of these was added by a listed key, which signed there and ranks above it (19). So leaving out unlisted keys
-does not lower h. When the list names no key, votes decided the place, and honest voters decide one thing. 19 compares h,
-then votes against recovery, then the hash, so it is a total order. Take three lines where a and b differ first at a
-lower place than b and c. Then a differs from c at that lower place too. No key moves to another rank, so two keys that
-both lists name are in the same order in both. If c stands over b, the key that decided it is listed at the lower place,
-or a listed key above it signed between the two places, which b and c share. So h of c at the lower place is at least
-that of b, and c compares with a as b does or better. So there are no rings, and nodes with the same decisions choose the
-same line. A stolen lower key loses to every line that a higher key signed at or above the place (19), it cannot take
-the higher key off, and it cannot put a key above it (18, 19).
+**Lines.** Take the lines that all differ first at one place. They share the list there, and rank is read in it (19).
+Let h be the highest rank that signed a line at or above the place. A key that this list does not name was added above,
+and the first of these was added by a listed key, which signed there and ranks above it (19). So leaving out unlisted
+keys does not lower h. When the list names no key, votes decided the place, and honest voters decide one thing. 19
+compares h, then votes against recovery, then the hash, so it is a total order. Take three lines where a and b differ
+first at a lower place than b and c. Then a differs from c at that lower place too. No key moves to another rank, so two
+keys that both lists name are in the same order in both. If c stands over b, the key that decided it is listed at the
+lower place, or a listed key above it signed between the two places, which b and c share. So h of c at the lower place
+is at least that of b, and c compares with a as b does or better. So there are no rings, and nodes with the same
+decisions choose the same line. A stolen lower key loses to every line that a higher key signed at or above the place
+(19), it cannot take the higher key off, and it cannot put a key above it (18, 19).
 
 **A recovery with receipts.** Above a recovery only the receipts that it names count from below (18). They bind the new
 voters and every later cut like a change of the list (14, 15). So two branches cannot both stand on one line.
@@ -363,45 +364,44 @@ The large numbers leave out the size of the changes and the checks of what they 
 
 ## For the engineer
 
-Paths are under `libs/myko/`. They were read at 36ecd73a on `feat/federation`, and the receipts at 08b649bc.
+Paths are under `libs/myko/`.
 
 ### Signed forms
 
-Every form starts with its tag. `hash` is the hash of a decision. Every signature of a voter also covers the hash of its
-mark. Every statement of a voter begins with the same head, which is the tag, the owner and the hash that it names, so
-a build that does not know the rest still knows whose sequence and which place it is about. No statement lists the forms
+Every form starts with its tag. `hash` is the hash of a decision, and the hash of the founding is the name of the first
+list and stands for "none". Every signature of a voter also covers the hash of its mark. No statement lists the forms
 that a build reads. The first form that is added later brings its own statement for that (11).
 
 | form | fields | signed by |
 | --- | --- | --- |
-| Decision `myko/decision/1` | owner, hash below, hash of the tree | nobody. Votes or a recovery key sign its hash |
-| Leaf, ordinary `myko/decision-leaf/1` | random number, root, last decision that changed this root or none, record (type, subject), last change of the record as hash or none, record version, the change | |
-| Leaf, change of the list | the new list, acceptances, statements of receipts, the receipts named, the signature of a recovery key when 19 asks for it. That signature is inside the decision, so it cannot cover the decision's hash. It covers the owner, the hash below and the hash of the new list. With one leaf for each root beside it: random number, root, last decision of the root | |
-| Leaf, removal of a key | root, key, cut (a last entry for each branch), "keep" or "cut here", the entries that it cuts, statements of receipts | |
-| Leaf, level | root, package, major, decision that set the level before, statements | |
-| Leaf, takeover | as an ordinary change, with the new holder and T, and the statements of silence | |
-| Leaf, recovery | the new list, acceptances, the void line as the hash of its newest known decision or none, the promises for the recovery, the receipts named. With one leaf for each root as above. The kept changes are leaves of their own | |
+| Decision `myko/decision/1` | owner, hash below, hash of the tree | nobody. Votes sign its hash |
+| Leaf `myko/decision-leaf/1` | salt, root, last decision that changed this root, kind, name of what it changes, body | |
+| Leaf `change` | last change of the record as hash, record version, type, subject, edit, and for a level the statements of what the voters read | |
+| Leaf `list` | the new list, acceptances, statements of receipts | |
+| Leaf `beside-a-list`, one for each other root | for each voter that stated, its receipt and its heads under that root | |
+| Leaf `removal-of-a-key` | key, "keep" or "cut here" with the entries that it cuts, the last entry of each branch, statements of receipts and their parts for this root, the entries that lead to the cut | |
 | Node list `myko/node-list/2` | members (node, key, roles, admission), recovery keys in order of rank | in a leaf, or in the founding |
 | Vote `myko/vote/4` | owner, list, round (number, proposer), hash | voter |
-| Recovery signature | owner, list below, hash | recovery key |
 | Promise `myko/promise/3` | owner, list, round, hash of the newest finished decision, kept vote (round, hash) or none | voter |
-| Promise for a recovery | owner, list, hash of the newest finished decision, kept vote or none | voter |
-| Acceptance | node, key, admission, owner, list in force, hash of the new list | added or staying voter |
-| Statement of receipts | owner, hash of the newest finished decision, for each root the voter's newest receipt | voter |
-| Readiness `myko/signed-reads/4` | owner, root, majors, decision that set the level before | voter |
-| Silence | owner, record, hash of the claim, list in force | voter |
+| Acceptance `myko/acceptance/1` | owner, list in force, hash of the new list, node, key, admission | added or staying voter |
+| Statement of receipts `myko/receipt-statement/1` | owner, hash of the newest finished decision, voter, the hash of its part for each root | voter |
+| Readiness `myko/signed-reads/4` | owner, root, decision that set the level before, voter, majors | voter |
 | Receipt `myko/receipt/3` | as `receipt/2`, with the list as hash | receipt signer |
-| Renewal, acknowledgment | owner, record, hash of the claim, number of the renewal, and in the acknowledgment the list. A message, never kept in an entry | holder, voter |
 
-The hash of the founding is the name of the first list, and stands for "the decision below" at the first place.
+Recovery, claims and the forms that they need are not built. A leaf of a kind that a build does not know is kept as it
+was written, so they can be added as new kinds (11).
 
 ### What a voter stores
 
 - Its admission. With it the start id and count of today.
 - The finished decisions, each with its votes, by hash and in the order of the line that it holds. Void lines apart.
 - For the list in force: its own round, or that it stopped for a recovery. The kept vote with the whole decision and
-  what makes it valid. Both go when the list changes. The kept vote also goes when the place is finished.
+  what makes it valid. Each names its list and place, so it says nothing once the list changes or the place is
+  finished, and need not be taken off the disk.
 - The open statement of receipts: the decision that it names.
+
+Not built yet:
+
 - For each claim in force that it stated silence for: the hash of the claim, and the list.
 - In memory: for each claim, when it last acknowledged or learned of it. The moment of the start, and the moment when it
   held the newest change of the list, stand for all others.
@@ -426,28 +426,26 @@ The hash of the founding is the name of the first list, and stands for "the deci
 A promise uses 4 and 5, with a number at most one above its own. A statement of receipts and a receipt use 4, and
 exclude each other in one transaction (13).
 
-### What changes in the landed code
+### Where the rules are in the code
 
-| place | what |
+| place | sentences |
 | --- | --- |
-| `entry/src/strict.rs` | `Ballot`, `Vote`, `Decision` take the list by hash and lose record and version. `Member` gets the admission, `NodeList` the recovery keys. `ListVersion`, `Cast`, `Outgoing`, `Incoming`, `ListProposal`, `ListChange` go. `RecordVersion` stays as a field of a leaf |
-| `entry/src/rounds.rs` | `Term`, `Promise`, `Proposal`, `Message`, `Memory`, `OwnRound` are for an owner and not for a record. `Motion` becomes a leaf |
-| `entry/src/reads.rs` | `Following` and `SignedReads` name the decision that set the level before |
-| `entry/src/mark.rs` | The signed text holds the hash of the mark |
-| `entry/src/content.rs` 92, 126, 159, 174 to 201 | `ChangeNodes` goes. The founding holds the new list form. Its recovery keys move into the list |
-| `entry/src/content.rs` 214 to 225, 438 to 474, 687, 739, 743, 772 | `ActsBy` and the authority of a change name a list and a decision by hash |
-| `entry/src/content.rs` 806 to 856 | The receipt's list |
-| `node/src/strict.rs` | `Seat`, `choose`, `Attempt`, `may_follow`, `is_borne_out` work for the next place of an owner. The checks above |
-| `node/src/node/deciding.rs` 111 | One memory and one attempt for each owner in place of the maps by `RecordId` |
-| `node/src/node/deciding.rs` 1009, and `forgot`, `carry` | The list comes from the line. A forgotten signature leads to a new admission. A decision is carried with all its leaves |
-| `node/src/marks.rs` | The admission beside the start id |
-| `node/src/standing.rs` 251, 254, 290, 311, 459, 460, 608, 882, 935 to 946, 980 | The owner's list comes from the line and not from the founding. Decisions of another list, `ChangeNodes`, receipts and designations of another list are judged now. A stale change is one that does not name the last. `covered` counts by list and line |
-| `node/src/standing/engine.rs` 109, 277 to 284, 426 to 431, 545, 878, and `reference.rs` 122 to 129, 283 to 287 | Not in the review's list. They read the same versions and lists |
-| `node/src/node.rs` 526, 572, 1043, 1152 | Not in the review's list. They write `ListVersion::FIRST` and draft levels by record version |
-| `node/src/level.rs` 392, 471 to 473, `node/src/state.rs` 169, 352, `node/src/verdict.rs` | Not in the review's list. The latest level is that of the line. Values are ordered by the line. The verdict for a void recovery follows 19 |
-| `node-store/src/levels.rs` 170 | A raise goes into the sequence with its statements |
-| New | Decisions by place in the journal, catching up, handing changes to the proposer, the tree, renewals, recovery |
-| Tests | `proof-slice`, `journal`, `journal-redb` and `node-store` build these forms |
+| `entry/src/decision.rs` | the hash, the tree and what proves one change of it (1, 3, 9) |
+| `entry/src/strict.rs`, `rounds.rs` | list, admission, vote, round, promise, proposal, the messages and what a voter keeps (2 to 9) |
+| `entry/src/list_change.rs`, `key_removal.rs`, `reads.rs` | what makes each other kind valid (12, 13, 15, 16) |
+| `node/src/line.rs` | the finished decisions of one owner, and what the next one has to fit (1, 2, 10 to 16) |
+| `node/src/strict.rs` | a voter and a proposer of one owner, on pages alone (4 to 9, 20) |
+| `node/src/node/deciding.rs` | the same on disk, with messages, wishes, statements and the entries that carry a decision |
+| `node/src/standing.rs` | what a reader accepts: receipts by their list, cuts of removed keys, decided changes (9, 14, 15) |
+| `proof-slice/src/plain_sequence.rs` | the voter of `sequence.py` once more, which `proof-slice/tests/sequences.rs` compares every answer with |
+
+A node does three things that the sentences leave open.
+
+- It tells the other voters of a decision that its proposal finished. They would learn of it with the next proposal.
+- A voter that is shown a list or a decision that it lacks asks for the decisions, and asks again only after it learned
+  something. Otherwise two nodes that wait for each other's decisions could send without end (measured, by the kills in
+  `proof-slice/tests/strict_kill.rs`).
+- A node that starts asks for the decisions above its own. A new voter learns this way that it is one.
 
 `ActsBy::Grant` names the list of another principal. A node that judges it needs the changes of the list of that
 principal, which it gets as a reader of one root does.
@@ -480,8 +478,9 @@ principal, which it gets as a reader of one root does.
 ## Results
 
 Every number is measured, on a busy machine and with four runs at a time. "Steps" is the length of the shortest trace.
-The runs that are meant to end in a failure say "as meant". A run that stopped at the cap is not a pass. "Not run in one piece" is explained under "What is not covered", except for the older change
-of the list from the start. That one stands in the table with that change already made.
+The runs that are meant to end in a failure say "as meant". A run that stopped at the cap is not a pass. "Not run in one
+piece" is explained under "What is not covered", except for the older change of the list from the start. That one stands
+in the table with that change already made.
 
 | group | scenario | states | time | result | one part dropped: how it ends, steps |
 | --- | --- | --- | --- | --- | --- |
