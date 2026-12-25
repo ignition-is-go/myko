@@ -397,19 +397,19 @@ voter holds the round and proposes all that waits.
 
 The large numbers leave out the size of the changes and the checks of what they carry, so they are upper bounds.
 
-The code is slower than the parts (measured, `proof-slice/tests/sequence_cost.rs`, on a machine with a load of 20 to
-35). All voters share one thread there, and no network is in between. "At 100" is 100 changes asked for at once.
+The code is slower than the parts (measured, `proof-slice/tests/sequence_cost.rs`, on a machine with a load of 8 to
+25). All voters share one thread there, and no network is in between. "At 100" is 100 changes asked for at once.
 
 | voters | decisions a second in memory, on disk | changes a second at 100 in memory, on disk | a change of the list in memory, on disk |
 | --- | --- | --- | --- |
-| 1 | 2,100 to 2,500, 400 to 570 | 1,800, 175 | 8 ms, 19 ms |
-| 3 | 440 to 530, 60 to 120 | 860, 140 | 11 ms, 45 ms |
-| 5 | 230 to 260, 60 | 850, 130 | 30 ms, 117 ms |
+| 1 | 2,000 to 3,900, 110 to 670 | 2,200 to 4,700, 180 to 670 | 2 to 13 ms, 11 to 36 ms |
+| 3 | 470 to 680, 40 to 150 | 2,000 to 3,300, 150 to 590 | 3 to 20 ms, 19 to 81 ms |
+| 5 | 230 to 350, 17 to 62 | 1,300 to 2,600, 190 to 470 | 7 to 39 ms, 40 to 126 ms |
 
 A change of the list there adds or takes off one voter, after up to 100 such changes, and its time holds the reading of
 its entries by every node. The three rows are a list that goes between 1 and 2 voters, 2 and 3, and 4 and 5.
 
-A reader pays 0.3 to 0.8 ms and 1,756, 2,064 or 2,372 bytes for an entry of a decision with 1, 3 or 5 voters. An entry
+A reader pays 0.1 to 0.4 ms and 1,756, 2,064 or 2,372 bytes for an entry of a decision with 1, 3 or 5 voters. An entry
 that nobody votes on is 940 bytes. In a decision of 1,000 changes each entry has 414 bytes more, for its path.
 
 - **The delay to the nearest majority sets the rate**, and changes in one decision make up for it. If each voter
