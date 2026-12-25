@@ -1063,6 +1063,29 @@ mod tests {
         Sequence::new(number).unwrap_or(Sequence::FIRST)
     }
 
+    #[test]
+    fn what_is_in_no_run_comes_as_runs() {
+        let chain = ChainId::LEAST;
+        let mut spots = Spots::default();
+        let whole = |from, to| vec![(at(from), at(to))];
+        assert_eq!(spots.outside(&chain, at(1), at(9)), whole(1, 9));
+        spots.add_run(chain, at(3), at(4), |_, _| false);
+        spots.add_run(chain, at(7), at(7), |_, _| false);
+        for number in 1..=9 {
+            for to in number..=9 {
+                let found = spots.outside(&chain, at(number), at(to));
+                let is_found = |one| found.iter().any(|(a, b)| (*a..=*b).contains(&at(one)));
+                for one in 1..=9 {
+                    let is_out = (number..=to).contains(&one) && ![3, 4, 7].contains(&one);
+                    assert_eq!(is_found(one), is_out, "{one} of {number} to {to}");
+                }
+            }
+        }
+        assert_eq!(spots.outside(&chain, at(3), at(4)), Vec::new());
+        spots.add_run(chain, at(8), Sequence::LAST, |_, _| false);
+        assert_eq!(spots.outside(&chain, at(5), Sequence::LAST), whole(5, 6));
+    }
+
     /// A bookmark reads back as it was written, and one that is further on is
     /// the greater.
     #[test]

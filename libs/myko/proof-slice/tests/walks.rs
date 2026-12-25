@@ -1058,6 +1058,38 @@ fn a_wider_part_fetches_what_is_missing_and_no_more() -> Outcome {
     Ok(())
 }
 
+/// What a reply has no room for is named again in the next ask. So an ask names
+/// about twice as much as the last reply got through, and not all there is.
+#[test]
+fn an_ask_names_about_as_much_as_a_reply_has_room_for() -> Outcome {
+    let (mut w, [a, _, phone]) = World::trio()?;
+    for number in 0..200_u8 {
+        w.mesh.write(a, w.project, "a", "title", &[number])?;
+        w.mesh.write(a, w.project, "b", "title", &[number])?;
+    }
+    want(&mut w, phone, &[one("a")])?;
+    walk(&mut w, a, phone)?;
+    want(&mut w, phone, &[notes()])?;
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(phone)?.walk(w.project, source)?;
+    let (mut asks, mut named) = (0_usize, 0_usize);
+    let mut count = |ask: &mut Ask| {
+        if let Ask::Named { runs, .. } = ask {
+            asks += 1;
+            named += runs.iter().map(|(_, runs)| runs.len()).sum::<usize>();
+        }
+    };
+    while w
+        .mesh
+        .step(&mut walk, a, phone, 4_000, &mut count)?
+        .is_some()
+    {}
+    assert!(gaps(&w, phone, &notes())?.is_empty());
+    assert!(asks > 20, "{asks} asks");
+    assert!(named < 1_000, "{asks} asks named {named} runs");
+    Ok(())
+}
+
 #[test]
 fn an_entity_that_moves_in_brings_its_history_and_is_followed_out() -> Outcome {
     let (mut w, [a, _, phone]) = World::trio()?;

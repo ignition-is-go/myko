@@ -341,6 +341,26 @@ fn a_source_that_never_came_back_hides_no_chain_of_another() -> Outcome {
     Err("the other source was never asked for the first chain".into())
 }
 
+/// A source that came to its end begins at the first chain the next time, also
+/// while another one has a place further on.
+#[test]
+fn a_source_that_came_to_its_end_begins_at_the_start_again() -> Outcome {
+    let mut s = setting(60)?;
+    let (root, [gone, two], to) = (s.w.project, s.sources, s.cut);
+    s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
+    s.some(2, gone, to, |_| ())?;
+    let source = s.w.mesh.node(two)?.key();
+    let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+    while window(&mut s.w, &mut walk, two, to)? {}
+    assert_eq!(walk.end(), Some(End::Through));
+    let new = s.write_first(two)?;
+    s.w.mesh.restart(to)?;
+    let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+    window(&mut s.w, &mut walk, two, to)?;
+    assert!(s.holds(to, &new)?);
+    Ok(())
+}
+
 /// A part is known from the founding on when one source that is believed says
 /// so of every chain, or several of them do between them.
 #[test]
