@@ -36,7 +36,8 @@ use myko_journal::Shelf;
 
 use super::{
     Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Rests, Standing, Verdict,
-    View, admit, answer, judge, judge_force, link, owner, uncut, under,
+    View, admit, answer, is_judged, judge, judge_force, link, owner, rests_on, speaks_for, uncut,
+    under,
 };
 
 /// A question linking and permission ask whose answer can change. An entry
@@ -112,8 +113,12 @@ struct Facts {
     /// Those of a key under a root that say nothing yet: a removal that is not
     /// permitted, and an entry that is hidden and not in its chain.
     waiting: BTreeMap<(Root, PublicKey), BTreeSet<EntryId>>,
-    /// The lenders of the lendings under each root that somebody accepted.
-    lenders: BTreeMap<Root, BTreeSet<PrincipalId>>,
+    /// The entries of each chain that are not permitted, but for those that
+    /// are known to be refused for good.
+    unjudged: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
+    /// The principals under each root whose statements permitted changes rest
+    /// on.
+    speakers: BTreeMap<Root, BTreeSet<PrincipalId>>,
     /// The questions asked since tracing began, while it is on.
     asked: RefCell<Vec<Asked>>,
     tracing: Cell<bool>,
@@ -190,6 +195,19 @@ impl Facts {
                 .or_default()
                 .insert((kept.number, id));
             self.end_wait(&id, signer);
+        }
+    }
+
+    /// Notes whether this node can judge an entry that is in its chain.
+    fn note_judged(&mut self, id: &EntryId, judged: bool) {
+        let Some(kept) = self.kept.get(id) else {
+            return;
+        };
+        let place = (kept.number, *id);
+        if !judged {
+            self.unjudged.entry(kept.chain).or_default().insert(place);
+        } else if let Some(unjudged) = self.unjudged.get_mut(&kept.chain) {
+            unjudged.remove(&place);
         }
     }
 
@@ -333,7 +351,18 @@ impl Facts {
                 let statement = statement.clone();
                 self.permit_statement(id, root, &statement, &mut changed);
             }
-            Content::Change(_) | Content::ChangeNodes(_) => {}
+            Content::Change(change) => {
+                let stated = rests_on(change)
+                    .and_then(|on| self.kept.get(on))
+                    .and_then(Kept::statement);
+                if let Some(statement) = stated
+                    && let Ok(owner) = owner(self, &root)
+                {
+                    let speaker = speaks_for(statement, owner.id);
+                    self.speakers.entry(root).or_default().insert(speaker);
+                }
+            }
+            Content::ChangeNodes(_) => {}
         }
         changed
     }
@@ -365,7 +394,6 @@ impl Facts {
                     self.kept.get(&accepted.lending).and_then(Kept::statement)
                 {
                     let (node, lender) = (lending.node, lending.lender);
-                    self.lenders.entry(root).or_default().insert(lender);
                     self.name_node(root, node, changed);
                     self.name_list(root, &lender, true, changed);
                 }
@@ -618,6 +646,58 @@ impl Engine {
             .map(|(_, head)| *head)
     }
 
+    /// The head of `chain` that the next receipt in the chain `own` names: the
+    /// last entry before a fork and before the first entry whose right this
+    /// node cannot judge. A receipt says that its signer knew of no removal but
+    /// those it names. Of an entry that the signer cannot judge it does not
+    /// know whose removals to name, so it covers none.
+    ///
+    /// A signer names one entry at one number, so for a forked chain it repeats
+    /// what it named before when that goes further.
+    pub(crate) fn head_to_name(&mut self, own: &ChainId, chain: &ChainId) -> Option<ChainHead> {
+        let judged = self.judged_head(chain);
+        if self.fork_point(chain).is_none() {
+            return judged;
+        }
+        judged
+            .into_iter()
+            .chain(self.furthest_head(own, chain))
+            .max_by_key(|head| head.number)
+    }
+
+    /// The last entry of `chain` before a fork and before the first entry that
+    /// this node cannot judge.
+    fn judged_head(&mut self, chain: &ChainId) -> Option<ChainHead> {
+        let mut end = None;
+        while let Some(first) = self
+            .facts
+            .unjudged
+            .get(chain)
+            .and_then(BTreeSet::first)
+            .copied()
+        {
+            let kept = self.facts.kept.get(&first.1)?;
+            if !is_judged(&self.facts, kept) {
+                end = Some(first);
+                break;
+            }
+            // It waited for a statement that is refused for good. That does
+            // not change, so it is asked once.
+            self.facts.note_judged(&first.1, true);
+        }
+        let fork = self.facts.forks.get(chain).and_then(|number| {
+            let at = self.facts.lines.get(chain)?.get(number)?;
+            Some((*number, *at.first()?))
+        });
+        match end.into_iter().chain(fork).min() {
+            Some((_, id)) => {
+                let before = self.facts.kept.get(&id)?.before?;
+                Some(self.facts.kept.get(&before)?.head())
+            }
+            None => self.tip(chain),
+        }
+    }
+
     /// What the next receipt in the chain `own` under `root` names as the
     /// removals its signer holds: those the chain has not named before.
     ///
@@ -627,7 +707,10 @@ impl Engine {
     /// of something else says nothing.
     ///
     /// Any key can sign an entry under any root. So what a stranger signed is
-    /// left out, unless a change that waits here rests on what it signed.
+    /// left out. Only the voters of a principal that a statement speaks for
+    /// remove it, and the receipt covers no change whose statement this node
+    /// lacks ([`Self::head_to_name`]). So whoever may withdraw what it covers is
+    /// known here.
     pub(crate) fn removals_to_name(&self, root: &Root, own: &ChainId) -> Vec<EntryId> {
         let Some(doubtful) = self.facts.doubtful.get(root) else {
             return Vec::new();
@@ -635,65 +718,21 @@ impl Engine {
         let Ok(owner) = self.owner(root).map(|owner| owner.id) else {
             return Vec::new();
         };
-        let mut removers: BTreeSet<PublicKey> = std::iter::once(&owner)
-            .chain(self.facts.lenders.get(root).into_iter().flatten())
-            .flat_map(|id| self.voters_of(id))
+        let removers: BTreeSet<PublicKey> = std::iter::once(&owner)
+            .chain(self.facts.speakers.get(root).into_iter().flatten())
+            .filter_map(|id| self.principal(id))
+            .flat_map(|founding| founding.nodes.members())
+            .filter(|member| member.roles.votes())
+            .map(|member| member.key)
             .collect();
-        let rested = self.rested_on(root);
-        for id in &rested {
-            let Some(kept) = self.facts.kept.get(id) else {
-                continue;
-            };
-            removers.insert(kept.key);
-            if let Some(Statement::Lending(lending)) = kept.statement() {
-                removers.extend(self.voters_of(&lending.lender));
-            }
-        }
         // NOTE(ts): a node whose own chain forked signs nothing more in it, so
         // what one of its receipts names, every later one follows.
         doubtful
             .iter()
             .filter(|id| !self.facts.namings.contains_key(&(*own, **id)))
             .filter_map(|id| self.facts.kept.get(id))
-            .filter(|kept| {
-                removers.contains(&kept.key)
-                    || kept
-                        .removes()
-                        .is_some_and(|removed| rested.contains(&removed))
-            })
+            .filter(|kept| removers.contains(&kept.key))
             .map(|kept| kept.id)
-            .collect()
-    }
-
-    fn voters_of(&self, id: &PrincipalId) -> impl Iterator<Item = PublicKey> + '_ {
-        self.principal(id)
-            .into_iter()
-            .flat_map(|founding| founding.nodes.members())
-            .filter(|member| member.roles.votes())
-            .map(|member| member.key)
-    }
-
-    /// The statements under `root` that a change waits for which is in its
-    /// chain already, and so may be covered by a receipt.
-    fn rested_on(&self, root: &Root) -> BTreeSet<EntryId> {
-        self.waits
-            .iter()
-            .filter_map(|(asked, waiting)| match asked {
-                Asked::Entry(id) => Some((id, waiting)),
-                _ => None,
-            })
-            .filter(|(id, waiting)| {
-                waiting
-                    .iter()
-                    .filter(|waiting| self.facts.in_chain.contains(waiting))
-                    .filter_map(|waiting| self.facts.kept.get(waiting))
-                    .any(|waiting| {
-                        waiting.root == *root
-                            && matches!(&waiting.body, Body::Read(Content::Change(change))
-                                if super::rests_on(change) == Some(id))
-                    })
-            })
-            .map(|(id, _)| *id)
             .collect()
     }
 
@@ -871,17 +910,21 @@ impl Engine {
             Admission::Permitted => {
                 self.wait(id, Vec::new());
                 self.facts.place(id);
+                self.facts.note_judged(&id, true);
                 changed.extend(self.facts.permit(id));
                 fresh.permitted.push(id);
             }
             Admission::Not(Verdict::Withheld) => {
                 self.wait(id, Vec::new());
                 self.facts.place(id);
+                self.facts.note_judged(&id, false);
                 fresh.withheld.push(id);
             }
             Admission::Not(verdict) => {
                 self.wait(id, asked);
                 self.facts.place(id);
+                let refused = matches!(&verdict, Verdict::Refused(why) if why.is_for_good());
+                self.facts.note_judged(&id, refused);
                 self.set(id, Judged::of(true, verdict), before);
             }
             Admission::Unnamed(verdict) => {

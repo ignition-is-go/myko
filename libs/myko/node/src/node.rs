@@ -1072,8 +1072,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(self.state.subjects(root))
     }
 
-    /// Signs a receipt for every chain head this node holds under `root`. A
-    /// chain whose key nothing permitted names is left out.
+    /// Signs a receipt for every chain this node holds under `root`. A chain
+    /// whose key nothing permitted names is left out.
+    ///
+    /// The receipt covers what this node can judge. The head of a chain ends
+    /// before the first entry whose right it cannot judge yet, because it lacks
+    /// the content or something that the right rests on. A later receipt goes
+    /// on from there once that arrives.
     ///
     /// The receipt also names each removal under `root` that this node holds
     /// and that no earlier receipt in its chain names, so that what it covers
@@ -1091,13 +1096,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .engine
             .chains_under(&root)
             .into_iter()
-            .filter_map(|chain| match self.read_head(&chain) {
-                HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => Some(head),
-                // NOTE(ts): a signer names one entry at one number, so for a
-                // forked chain it repeats what it named before the fork.
-                HeadReading::Forked(_) => self.engine.furthest_head(&own, &chain),
-                HeadReading::Unknown => None,
-            })
+            .filter_map(|chain| self.engine.head_to_name(&own, &chain))
             .collect();
         let receipt = Receipt::new(
             owner,

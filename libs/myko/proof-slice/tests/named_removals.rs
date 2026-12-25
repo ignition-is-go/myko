@@ -47,6 +47,17 @@ fn names(receipt: &Entry) -> Outcome<Vec<EntryId>> {
     }
 }
 
+/// Whether `receipt` names `entry` or a later entry of its chain.
+fn covers(receipt: &Entry, entry: &Entry) -> Outcome<bool> {
+    let of = head_of(entry)?;
+    match receipt.open()? {
+        Opened::Content(Content::Receipt(receipt)) => Ok(receipt
+            .head_in(&of.chain)
+            .is_some_and(|head| head.number >= of.number)),
+        _ => Err("a receipt".into()),
+    }
+}
+
 /// A statement that lets a node write under a root, and that a voter may
 /// remove: a grant of the owner, or a lending that a borrower accepted.
 struct Allowed {
@@ -355,6 +366,81 @@ fn a_signer_names_the_removal_of_a_lending_whose_acceptance_it_lacks() -> Outcom
             removed(&s.statement, &removal),
             "as a header: {as_header}"
         );
+    }
+    Ok(())
+}
+
+/// How a signer holds an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Not,
+    Header,
+    Whole,
+}
+
+impl Allowed {
+    fn hand_as(&mut self, to: Who, entry: &Entry, held: Held) -> Outcome {
+        match held {
+            Held::Not => {}
+            Held::Header => {
+                self.w.mesh.deliver_header(to, entry)?;
+            }
+            Held::Whole => {
+                self.w.mesh.deliver(to, entry)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A receipt vouches for nothing by silence. A grant puts the lent node's
+/// chain in the receipts of a voter that lacks what the lent write rests on,
+/// so it cannot tell whose removal it holds. Whatever it lacks, a reader that
+/// holds everything shows the write as withdrawn. When what it lacked arrives,
+/// its next receipt covers the write and names the removal.
+#[test]
+fn a_signer_covers_no_write_whose_right_it_cannot_judge() -> Outcome {
+    use Held::{Header, Not, Whole};
+    for removal_held in [Header, Whole] {
+        for lending_held in [Not, Header, Whole] {
+            for acceptance_held in [Not, Header, Whole] {
+                for write_held in [Header, Whole] {
+                    let case = format!(
+                        "removal {removal_held:?}, lending {lending_held:?}, acceptance \
+                         {acceptance_held:?}, write {write_held:?}"
+                    );
+                    let mut s = Allowed::by_a_lending()?;
+                    let signer = s.signer;
+                    let [founding, lending, accepted] = s.base.as_slice() else {
+                        return Err("a founding, a lending and an acceptance".into());
+                    };
+                    let [founding, lending, accepted] =
+                        [founding.clone(), lending.clone(), accepted.clone()];
+                    let removal = after(&s.w, s.remover, &lending, &removal_of(&lending, &[])?)?;
+                    let write = s.write(b"after the removal")?;
+                    s.hand(signer, &[founding])?;
+                    let grant = s.w.mesh.grant(signer, s.root, s.writer, "note")?;
+                    s.hand_as(signer, &lending, lending_held)?;
+                    s.hand_as(signer, &accepted, acceptance_held)?;
+                    s.hand_as(signer, &removal, removal_held)?;
+                    s.hand_as(signer, &write, write_held)?;
+                    let receipt = s.w.mesh.receipt(signer, s.root)?;
+                    let reader = s.reader()?;
+                    let all = [write.clone(), removal.clone(), grant, receipt.clone()];
+                    s.hand(reader, &all)?;
+                    let cut = removed(&lending, &removal);
+                    assert_eq!(stands(&s.w, reader, &write)?.verdict, cut, "{case}");
+
+                    let judges = [lending_held, acceptance_held, write_held] == [Whole; 3];
+                    assert_eq!(covers(&receipt, &write)?, judges, "{case}");
+                    s.hand(signer, &[lending, accepted, removal.clone(), write.clone()])?;
+                    let later = s.w.mesh.receipt(signer, s.root)?;
+                    assert!(covers(&later, &write)?, "{case}");
+                    s.hand(reader, &[later])?;
+                    assert_eq!(stands(&s.w, reader, &write)?.verdict, cut, "{case}");
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -168,6 +168,44 @@ pub enum Refusal {
     BeforeCheckpoint,
 }
 
+impl Refusal {
+    /// Whether no arrival lifts it, as the permission rules give it.
+    ///
+    /// The refusals that no rule gives yet are not known to last, so they
+    /// answer no. The unit that gives one says which it is.
+    #[must_use]
+    pub const fn is_for_good(&self) -> bool {
+        match self {
+            Self::Malformed(_)
+            | Self::NotDesignated
+            | Self::NotAReceiptSigner
+            | Self::NoMajority(_)
+            | Self::OutsideGrant
+            | Self::NotAStatement
+            | Self::NotTheStatedActor
+            | Self::NotTheirStatement
+            | Self::NotTheirNode
+            | Self::Misplaced
+            | Self::NamesNoGrant => true,
+            // Said before an entry has a place in a chain, or not yet said.
+            Self::NoAcceptance
+            | Self::Unsound(_)
+            | Self::UnknownChain(_)
+            | Self::BrokenLink
+            | Self::ListChange(_)
+            | Self::StaleRecordVersion
+            | Self::StaleGeneration
+            | Self::NoFreshProof
+            | Self::OutsideSessionRights
+            | Self::NotTheSessionKey
+            | Self::WindowClosed
+            | Self::NotOutranked
+            | Self::KeyHandedOver
+            | Self::BeforeCheckpoint => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     /// Every check passed. The entry is held as accepted.

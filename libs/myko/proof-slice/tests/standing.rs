@@ -1600,6 +1600,9 @@ fn an_unnamed_signers_entries_wait_until_something_accepted_names_it() -> Outcom
         assert_eq!(stands(&w, node, second_write)?, FINAL);
         assert_eq!(stands(&w, node, third)?, Some((Verdict::Withheld, false)));
     }
+    // A receipt covers no entry that its signer holds as a header.
+    assert!(!names(&w.mesh.receipt(second, w.project)?, chain)?);
+    w.mesh.deliver(second, first)?;
     assert!(names(&w.mesh.receipt(second, w.project)?, chain)?);
     Ok(())
 }

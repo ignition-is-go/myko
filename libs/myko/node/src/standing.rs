@@ -588,18 +588,56 @@ fn named<'a, V: View>(view: &'a V, id: &EntryId, root: &Root) -> Result<&'a Stat
     }
 }
 
-/// The node list of the principal a statement speaks for. A lending speaks
-/// for its lender, and every other statement for the owner of its root.
+/// The principal a statement speaks for, under a root of `owner`. Its voters
+/// and nobody else remove the statement.
+///
+/// Permission asks this of a removal, and a receipt signer asks it to know
+/// whose removals to name. So a new kind of statement answers here for both.
+pub const fn speaks_for(statement: &Statement, owner: PrincipalId) -> PrincipalId {
+    match statement {
+        Statement::Lending(lending) => lending.lender,
+        Statement::Grant(_)
+        | Statement::ActsFor(_)
+        | Statement::LendingAccepted(_)
+        | Statement::Removal(_)
+        | Statement::NodeKey(_) => owner,
+    }
+}
+
+/// The node list of the principal a statement speaks for.
 fn speaker<'a, V: View>(
     view: &'a V,
     statement: &Statement,
     owner: Owner<'a>,
 ) -> Result<&'a NodeList, Awaiting> {
-    match statement {
-        Statement::Lending(lending) => principal(view, &lending.lender)
-            .map(|lender| &lender.nodes)
-            .ok_or(Awaiting::Founding(Root::Principal(lending.lender))),
-        _ => Ok(owner.nodes),
+    let id = speaks_for(statement, owner.id);
+    principal(view, &id)
+        .map(|founding| &founding.nodes)
+        .ok_or(Awaiting::Founding(Root::Principal(id)))
+}
+
+/// Whether this node can judge the right of `kept`: it is permitted, or no
+/// arrival can ever permit it. A receipt covers nothing else.
+///
+/// The answer is no unless the permission rules settled it. So it is no for an
+/// entry whose content the node lacks, for one that waits for anything its
+/// right rests on, and for one that this build does not judge. A new kind of
+/// right is asked for in those rules, and needs nothing here.
+pub fn is_judged<V: View>(view: &V, kept: &Kept) -> bool {
+    if view.is_permitted(&kept.id) {
+        return true;
+    }
+    let mut at = kept;
+    loop {
+        match permit(view, at) {
+            Err(Verdict::Refused(refusal)) => return refusal.is_for_good(),
+            // A statement that is refused for good permits nothing.
+            Err(Verdict::Pending(Awaiting::Statement(on))) => match view.kept(&on) {
+                Some(statement) => at = statement,
+                None => return false,
+            },
+            _ => return false,
+        }
     }
 }
 
@@ -863,19 +901,13 @@ fn awaited<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> Option<EntryId> 
         return None;
     };
     let under = rests_on(change)?;
-    let lending = match view.kept(under)?.statement()? {
-        Statement::Lending(lending) => Some(lending),
-        _ => None,
-    };
+    let statement = view.kept(under)?.statement()?;
     // The voters that may remove the statement itself.
-    let speakers = match lending {
-        Some(lending) => &principal(view, &lending.lender)?.nodes,
-        None => owner.nodes,
-    };
+    let speakers = speaker(view, statement, owner).ok()?;
     let of_the_statement = waiting(view, &kept.root, speakers)
         .filter(|removal| removal.is_hidden() || removal.removes().as_ref() == Some(under))
         .find_map(|removal| before_it_links(view, removal));
-    if of_the_statement.is_some() || lending.is_none() {
+    if of_the_statement.is_some() || !matches!(statement, Statement::Lending(_)) {
         return of_the_statement;
     }
     waiting(view, &kept.root, owner.nodes).find_map(|removal| {
@@ -963,7 +995,7 @@ fn before_it_links<V: View>(view: &V, kept: &Kept) -> Option<EntryId> {
 
 /// The statement a change is written under. `None` for a designated node of
 /// the root's owner, which rests on nothing.
-const fn rests_on(change: &Change) -> Option<&EntryId> {
+pub const fn rests_on(change: &Change) -> Option<&EntryId> {
     match &change.by {
         ActsBy::Designation(_) => None,
         ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => Some(id),
