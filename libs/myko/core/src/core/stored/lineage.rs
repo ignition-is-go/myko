@@ -114,7 +114,7 @@ pub(super) fn unread(file: &File, code: &Code) -> Vec<String> {
                         before.major
                     )
                 };
-                let lost: Vec<_> = before
+                let without: Vec<_> = before
                     .entry
                     .def
                     .fields()
@@ -122,18 +122,18 @@ pub(super) fn unread(file: &File, code: &Code) -> Vec<String> {
                     .flatten()
                     .filter(|field| lacks(after, field))
                     .collect();
-                let lost = if lost.is_empty() {
+                let without = if without.is_empty() {
                     String::new()
                 } else {
                     format!(
                         ". The rows lose what they have in {}. If a field only has another name \
                          now, give it the old one as a serde alias",
-                        lost.join(", ")
+                        without.join(", ")
                     )
                 };
                 wrong.push(format!(
                     "{from} changed from major {} to {} ({to}), and nothing reads the older rows. \
-                     Name a reader: {place}. `myko::stored::as_is` reads them as they are{lost}",
+                     Name a reader: {place}. `myko::stored::as_is` reads them as they are{without}",
                     before.major, after.major
                 ));
             }
