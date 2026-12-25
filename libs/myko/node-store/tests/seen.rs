@@ -690,48 +690,51 @@ mod steps {
     }
 }
 
-/// Commands that write a row at the same moment. A start shows what the memory
-/// showed last.
+/// Commands that write a row at the same moment, for many rows. A start shows
+/// what the memory showed last.
 #[test]
 fn the_disk_has_the_writes_of_a_row_in_the_order_of_the_memory() {
-    let shown = |server: &Server| {
-        let row = server.entity_snapshot::<Thing>(&thing_id("t1"));
-        row.map(|row| row.size)
+    const ROWS: i64 = 4_000;
+    let shown = |server: &Server| -> Vec<Option<i64>> {
+        let one = |row: i64| {
+            let id = thing_id(&format!("o{row}"));
+            server.entity_snapshot::<Thing>(&id).map(|row| row.size)
+        };
+        (0..ROWS).map(one).collect()
     };
-    for round in 0..40 {
-        let life = Life::open("order");
-        let meet = std::sync::Barrier::new(8);
-        std::thread::scope(|scope| {
-            for own in 0..8 {
-                let (server, meet) = (&life.server, &meet);
-                scope.spawn(move || {
-                    let ctx = context(server, "ann");
+    let life = Life::open("order");
+    let meet = std::sync::Barrier::new(6);
+    std::thread::scope(|scope| {
+        for own in 0..6 {
+            let (server, meet) = (&life.server, &meet);
+            scope.spawn(move || {
+                let ctx = context(server, "ann");
+                for row in 0..ROWS {
                     meet.wait();
-                    for number in 0..8 {
-                        let row = thing("t1", "p0", own * 10 + number);
-                        let write = || match number % 4 {
-                            3 => ctx.emit_del(&row).unwrap(),
-                            _ => ctx.emit_set(&row).unwrap(),
-                        };
-                        drop(server.operate(write));
-                    }
-                });
-            }
-        });
-        let memory = shown(&life.server);
-        life.store.close().unwrap();
-        let Life {
-            store,
-            control,
-            path,
-            server,
-            held,
-        } = life;
-        drop((held, server, store));
-        let store = open_again(&control, &path, StoreOptions::default());
-        let server = serve(&store);
-        assert_eq!(shown(&server), memory, "round {round}");
-        drop(server);
-        common::held::close(store, &path);
-    }
+                    let row = thing(&format!("o{row}"), "p0", own);
+                    let write = || match own {
+                        0 => ctx.emit_del(&row).unwrap(),
+                        _ => ctx.emit_set(&row).unwrap(),
+                    };
+                    drop(server.operate(write));
+                }
+            });
+        }
+    });
+    let memory = shown(&life.server);
+    let Life {
+        store,
+        control,
+        path,
+        server,
+        held,
+    } = life;
+    drop((held, server));
+    store.close().unwrap();
+    drop(store);
+    let store = open_again(&control, &path, StoreOptions::default());
+    let server = serve(&store);
+    assert_eq!(shown(&server), memory);
+    drop(server);
+    common::held::close(store, &path);
 }
