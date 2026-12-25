@@ -309,6 +309,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .filter(|chain| !self.tells(&root, chain))
                 .collect();
             self.resume(&mut walk);
+            self.advance(&mut walk);
+            // NOTE(ts): what the last walk had left to ask is settled by now. An
+            // end without one reply would leave the place where it is, and each
+            // walk from then on would end so.
+            if walk.is_done() {
+                walk.begin_again();
+            }
         }
         Ok(walk)
     }
