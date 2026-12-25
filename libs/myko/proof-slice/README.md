@@ -1022,6 +1022,9 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 684 | myko-node | Decisions go to voters alone | `decisions_go_to_voters_alone` (`tests/strict.rs`) | yes |
 | 685 | myko-node | The other voters are told of a finished decision | `voting::three_voter_handover` (`tests/cases`) | yes |
 | 686 | myko-node | A sole voter obeys the same checks | `a_sole_voter_obeys_the_same_checks` (node `src/strict/rules.rs`) | yes |
+| 687 | myko-node | A sole voter stays in the round that it begins with a new list | `a_sole_voter_stays_in_the_round_that_it_begins_with_a_new_list` (`tests/strict.rs`) | yes |
+| 688 | myko-node | A node that is told a decision before the ones below it asks for them | `a_node_that_is_told_the_second_decision_first_asks_for_both` (`tests/strict.rs`) | yes |
+| 689 | myko-node | What is undecided goes only to a voter that holds the newest decision | `decisions_go_to_voters_alone` (`tests/strict.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
@@ -1075,6 +1078,8 @@ Growing a set one entry at a time showed four ways in which a settled answer cha
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
 
 Rows 640 to 686 hold the sequence of decisions. 47 rules were broken alone in a scratch copy, with 300 random histories, and each break made a test fail (measured). At first 5 of them did not, and each got a test. The rows from 1 to 639 that the sequence replaced were taken out, and their numbers are not used again.
+
+Rows 687 to 689 came last. A run of 20,000 random histories showed the first two faults, and 448 kills of a child process the third (measured). Each rule was then broken alone and its test failed (measured).
 
 ## The cases
 
