@@ -14,8 +14,8 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, Content, Control, Delivery, Entry, EntryId, MigrationId, NodeId, Opened,
-    RecordVersion, Root, TypeName,
+    Content, Control, Delivery, Entry, EntryId, Majors, MigrationId, NodeId, Opened, RecordVersion,
+    Root, TypeName,
 };
 use myko_journal::Record;
 
@@ -183,6 +183,18 @@ impl Build {
                 level,
             }),
         }
+    }
+
+    /// The newest major this build reads of each of `packages` it states.
+    /// `None` when it states none of them.
+    pub(crate) fn states(&self, packages: &[Arc<str>]) -> Option<Majors> {
+        Majors::new(
+            packages
+                .iter()
+                .filter_map(|package| self.packages.get_key_value(package))
+                .map(|(package, newest)| (Arc::clone(package), *newest))
+                .collect(),
+        )
     }
 
     /// Whether this build has a reader from `major` of `package`.
@@ -435,8 +447,7 @@ fn says(record: &Record, standing: &Standing) -> Option<Content> {
     let bears = match &content {
         Content::FoundThing(_) => true,
         Content::Change(change) => {
-            matches!(change.authority, Authority::Strict(_))
-                && matches!(Control::of(change), Ok(Some(_)))
+            change.authority.decision().is_some() && matches!(Control::of(change), Ok(Some(_)))
         }
         _ => false,
     };
@@ -498,8 +509,8 @@ impl RootLevels {
     fn take(&mut self, content: &Content) {
         match content {
             Content::FoundThing(founding) => self.name(&founding.ty.package, founding.ty.major),
-            Content::Change(change) => match (Control::of(change), &change.authority) {
-                (Ok(Some(Control::Levels(majors))), Authority::Strict(decision)) => {
+            Content::Change(change) => match (Control::of(change), change.authority.decision()) {
+                (Ok(Some(Control::Levels(majors))), Some(decision)) => {
                     for (package, major) in majors.get() {
                         self.name(package, *major);
                     }

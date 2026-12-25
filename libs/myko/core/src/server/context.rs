@@ -487,6 +487,8 @@ pub struct MykoServerContext {
     home: Option<Arc<PartitionHome>>,
     /// Own rows written to a log this host tails and not yet read back.
     unseen_own: Arc<UnseenOwnRows>,
+    /// The web pages this server answers besides its own.
+    allowed_origins: crate::server::AllowedOrigins,
 }
 
 /// How a context names the server's partitions. The root context the
@@ -570,7 +572,21 @@ impl MykoServerContext {
             partitions: None,
             home: None,
             unseen_own: Arc::default(),
+            allowed_origins: crate::server::AllowedOrigins::default(),
         }
+    }
+
+    /// Answer the pages of these origins besides the server's own.
+    #[must_use]
+    pub fn with_allowed_origins(mut self, origins: crate::server::AllowedOrigins) -> Self {
+        self.allowed_origins = origins;
+        self
+    }
+
+    /// The web pages this server answers besides its own.
+    #[must_use]
+    pub const fn allowed_origins(&self) -> &crate::server::AllowedOrigins {
+        &self.allowed_origins
     }
 
     /// Partition this server's runtime as `schema` declares.

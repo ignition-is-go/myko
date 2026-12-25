@@ -1,0 +1,137 @@
+trace promise-in-memory/1 ABC 1=B 2=A
+promise A 1 - 0
+promise B 1 - 0
+promise C 2 - 0
+promise A 2 - 0
+propose B 1 1 x AB
+restart C
+propose A 2 1 z AC
+sign C 1 1 x
+sign B 2 1 z
+trace vote-in-memory/1 ABC 1=A
+promise A 1 - 0
+promise B 1 - 0
+propose A 1 1 x AB
+sign C 1 1 x
+restart A
+propose A 1 1 z AB
+sign B 1 1 z
+trace torn-promise/1 ABC 1=C 2=B
+read A
+promise B 1 - 0
+promise C 1 - 0
+promise B 2 - 0
+propose C 1 1 x BC
+sign A 1 1 x
+promise A 2 - 0
+propose B 2 1 z AB
+sign C 2 1 z
+trace torn-vote/1 ABC 1=A 2=C
+promise A 1 - 0
+promise B 1 - 0
+promise C 2 - 0
+propose A 1 1 x AB
+check B 1 1 x
+promise B 2 - 0
+propose C 2 1 z BC
+sign A 2 1 z
+sign B 1 1 x
+trace sign-below-promise/1 ABC 1=B 2=A
+promise A 1 - 0
+promise B 1 - 0
+promise C 2 - 0
+promise A 2 - 0
+propose B 1 1 x AB
+sign C 1 1 x
+propose A 2 1 z AC
+sign B 2 1 z
+trace minority-promises/1 ABC 1=A 2=B
+promise A 1 - 0
+promise B 2 - 0
+propose A 1 1 x A
+sign C 1 1 x
+propose B 2 1 z B
+sign A 2 1 z
+trace free-choice/1 ABC 1=A 2=C
+promise A 1 - 0
+promise B 1 - 0
+promise C 2 - 0
+propose A 1 1 x AB
+sign B 1 1 x
+promise A 2 1/1/x 0
+propose C 2 1 z AC
+sign B 2 1 z
+trace free-choice/2 ABC 1=A 2=C
+promise A 1 - 0
+promise B 1 - 0
+promise C 2 - 0
+propose A 1 1 x AB
+sign B 1 1 x
+promise A 2 1/1/x 0
+propose C 2 1 z AC
+sign B 2 1 z
+trace take-lowest/1 ABC 1=B 2=C 3=B
+promise A 1 - 0
+promise B 1 - 0
+promise C 2 - 0
+promise A 2 - 0
+propose B 1 1 x AB
+propose C 2 1 z AC
+sign A 2 1 z
+promise B 3 1/1/x 0
+promise C 3 1/2/z 0
+propose B 3 1 x BC
+sign A 3 1 x
+trace proposer-exempt/1 ABC 1=A 2=C
+promise A 1 - 0
+promise B 1 - 0
+promise C 2 - 0
+promise A 2 - 0
+propose C 2 1 x AC
+sign A 2 1 x
+propose A 1 1 z AB
+sign B 1 1 z
+trace two-in-a-round/1 ABC 1=A
+promise A 1 - 0
+promise B 1 - 0
+propose A 1 1 x AB
+sign C 1 1 x
+propose A 1 1 z AB
+sign B 1 1 z
+trace vote-no-promise/1 ABC 1=B 2=A 3=C
+promise A 1 - 0
+promise B 1 - 0
+promise C 2 - 0
+promise A 2 - 0
+promise C 3 - 0
+propose A 2 1 x AC
+sign B 2 1 x
+propose B 1 1 z AB
+promise B 3 1/1/z 0
+propose C 3 1 z BC
+sign A 3 1 z
+trace mixed-rounds/1 ABC 1=B 2=A 3=C 4=B
+promise A 1 - 0
+promise B 1 - 0
+promise C 2 - 0
+promise A 2 - 0
+propose B 1 1 x AB
+promise C 3 - 0
+propose A 2 1 z AC
+promise B 3 1/1/x 0
+propose C 3 1 x BC
+promise B 4 1/1/x 0
+promise A 4 1/2/z 0
+propose B 4 1 z AB
+trace refuse-second/1 ABC 1=A
+promise A 1 - 0
+promise B 1 - 0
+propose A 1 1 x AB
+trace below-missing/2 ABC 1=A
+promise A 1 - 0
+promise B 1 - 0
+propose A 1 1 x AB
+sign B 1 1 x
+hold A 1 x AB
+propose A 1 2 x AB
+sign B 1 2 x

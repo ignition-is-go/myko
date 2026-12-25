@@ -26,10 +26,10 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use myko::stored::{self, Linked, Unread};
-use myko_entry::{Authority, Decision, ListVersion, Root, Signer, TypeName};
+use myko_entry::{Motion, Root, Signer, TypeName};
 use myko_journal::Journal;
 pub use myko_node::Upgrade;
-use myko_node::{Build, LevelReading, LevelRefused, Lift, Node, WriteError};
+use myko_node::{Build, LevelReading, LevelRefused, Lift, Node, Outcome, WriteError};
 
 use crate::{folder::StartError, grouped::Shared, moves};
 
@@ -184,14 +184,7 @@ pub fn settle<J: Journal, S: Signer>(
         raises.insert(Arc::from(package), until);
     }
     if !raises.is_empty() {
-        let (mut draft, record) = node
-            .draft_levels(root, &raises)
-            .map_err(|error| failed(&error.into()))?;
-        let vote = node
-            .vote(root, &draft, record)
-            .map_err(|error| failed(&error))?;
-        draft.authority = Authority::Strict(Decision::new(record, ListVersion::FIRST, vec![vote]));
-        node.write(root, draft).map_err(|error| failed(&error))?;
+        raise(node, root, &raises)?;
     }
     node.journal().flush()?;
     // Said only now that it is on the disk.
@@ -203,6 +196,37 @@ pub fn settle<J: Journal, S: Signer>(
     moves::write(node, root, packages, found)?;
     node.journal().flush()?;
     Ok(held)
+}
+
+/// Decides one change that raises each of these packages.
+///
+/// The node signs that this build reads each new major, and decides nothing
+/// without that. So a package this build does not state, as one that is held,
+/// cannot be raised from here, whoever asks.
+fn raise<J: Journal, S: Signer>(
+    node: &mut Node<Shared<J>, S>,
+    root: Root,
+    raises: &BTreeMap<Arc<str>, u32>,
+) -> Result<(), StartError> {
+    let (draft, version) = node
+        .draft_levels(root, raises)
+        .map_err(|error| failed(&error.into()))?;
+    let motion = Motion::from(&draft);
+    let wanted = motion.hash();
+    // A store's node is the only voter of its owner, so this is decided when
+    // it returns.
+    let step = node
+        .decide(root, motion, version)
+        .map_err(|error| failed(&error))?;
+    match step.outcome {
+        Some(Outcome::Decided {
+            finished,
+            entry: Some(_),
+        }) if finished.motion.hash() == wanted => Ok(()),
+        other => Err(StartError::Level(format!(
+            "the store's node did not decide the level alone: {other:?}"
+        ))),
+    }
 }
 
 /// Why each package that this build cannot write is held.

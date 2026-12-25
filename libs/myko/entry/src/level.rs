@@ -16,6 +16,9 @@ use crate::{
     content::{Authority, Change, Edit, FieldEdit, FieldEdits, Group, Seen},
     hash::Digest,
     id::{MigrationId, NodeId, Root},
+    reads::{Following, verify_ready},
+    rounds::Motion,
+    strict::{MajorityRefused, NodeList},
     subject::{Payload, Subject, TypeName},
 };
 
@@ -120,9 +123,16 @@ impl Control {
     /// # Errors
     ///
     /// Refuses a known control type that is not in its form: a level that is
-    /// not a strict decision or not of the one record, and a statement of
-    /// what another node reads.
+    /// not a decision with what the voters read or not of the one record, and
+    /// a statement of what another node reads. Refuses any other change that
+    /// says what the voters read.
     pub fn of(change: &Change) -> Result<Option<Self>, Malformed> {
+        let is_level = matches!(change.authority, Authority::Level { .. });
+        if is_level && change.ty != Self::levels().0 {
+            return Err(Malformed::Invalid(
+                "only a level carries what the voters read",
+            ));
+        }
         if &*change.ty.package != CONTROL {
             return Ok(None);
         }
@@ -132,8 +142,10 @@ impl Control {
             if change.subject != record {
                 return Err(Malformed::Invalid("a root has one level record"));
             }
-            if change.authority == Authority::Relaxed {
-                return Err(Malformed::Invalid("a level is a strict decision"));
+            if !is_level {
+                return Err(Malformed::Invalid(
+                    "a level is a decision with what the voters read",
+                ));
             }
             return Majors::read(&change.edit).map(|majors| Some(Self::Levels(majors)));
         }
@@ -149,17 +161,96 @@ impl Control {
     }
 }
 
+fn is_at_one_level(ty: &TypeName, subject: &Subject) -> bool {
+    let Subject::Edge { from, to } = subject else {
+        return true;
+    };
+    [(ty, &from.ty), (ty, &to.ty), (&from.ty, &to.ty)]
+        .into_iter()
+        .all(|(left, right)| left.package != right.package || left.major == right.major)
+}
+
+impl Motion {
+    /// Whether every node reads an entry that carries this motion as decided.
+    /// It asks nothing that one voter knows and another may not.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a motion that names a package at two majors, one of a control
+    /// type that is not in its form, and one of what a node reads, which the
+    /// node says alone.
+    pub fn check(&self) -> Result<(), Malformed> {
+        if !is_at_one_level(&self.ty, &self.subject) {
+            return Err(Malformed::Invalid(
+                "a change names each package at one major",
+            ));
+        }
+        if &*self.ty.package != CONTROL {
+            return Ok(());
+        }
+        let (levels, record) = Control::levels();
+        if self.ty == levels {
+            if self.subject != record {
+                return Err(Malformed::Invalid("a root has one level record"));
+            }
+            return Majors::read(&self.edit).map(|_| ());
+        }
+        if &*self.ty.name == READS {
+            return Err(Malformed::Invalid("a node says only what it reads itself"));
+        }
+        Ok(())
+    }
+
+    /// Checks what a change of a level needs beside its votes: a majority of
+    /// the voters of `nodes`, the owner's list, said that they read it, for
+    /// the change that `following` names. Any other change needs nothing, and
+    /// carries nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeList::verify_majority`], and refuses a statement that does
+    /// not cover what the change names.
+    pub fn verify_ready(
+        &self,
+        following: &Following,
+        nodes: &NodeList,
+    ) -> Result<(), MajorityRefused> {
+        verify_ready(self.levels().as_ref(), &self.ready, following, nodes)
+    }
+
+    /// The majors this motion decides, when it is one of the level record.
+    #[must_use]
+    pub fn levels(&self) -> Option<Majors> {
+        levels(&self.ty, &self.edit)
+    }
+}
+
+fn levels(ty: &TypeName, edit: &Edit) -> Option<Majors> {
+    (*ty == Control::levels().0)
+        .then(|| Majors::read(edit).ok())
+        .flatten()
+}
+
 impl Change {
+    /// As [`Motion::verify_ready`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Motion::verify_ready`].
+    pub fn verify_ready(
+        &self,
+        following: &Following,
+        nodes: &NodeList,
+    ) -> Result<(), MajorityRefused> {
+        let levels = levels(&self.ty, &self.edit);
+        verify_ready(levels.as_ref(), self.authority.ready(), following, nodes)
+    }
+
     /// Whether every type this change names is in one shape for each package.
     /// An edge names its own type and the types of its two ends.
     #[must_use]
     pub fn is_at_one_level(&self) -> bool {
-        let Subject::Edge { from, to } = &self.subject else {
-            return true;
-        };
-        [(&self.ty, &from.ty), (&self.ty, &to.ty), (&from.ty, &to.ty)]
-            .into_iter()
-            .all(|(left, right)| left.package != right.package || left.major == right.major)
+        is_at_one_level(&self.ty, &self.subject)
     }
 
     /// The migration this change belongs to. `None` for a change that a

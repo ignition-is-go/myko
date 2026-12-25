@@ -12,7 +12,7 @@ mod conformance;
 mod memory;
 
 pub use conformance::conformance;
-pub use memory::MemoryJournal;
+pub use memory::{Failure, MemoryJournal};
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, SignedHeader, Starts};
 
 /// Where a stored entry stands.
@@ -84,6 +84,14 @@ impl Record {
     }
 }
 
+/// A small value a node keeps under a name and writes over, such as what it
+/// promised as a voter. The journal does not read either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the journal failed: {0}")]
 pub struct JournalError(pub String);
@@ -107,7 +115,24 @@ pub trait Journal {
     /// # Errors
     ///
     /// Returns an error unless the whole batch is durable.
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError>;
+    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+        self.commit_noted(batch, Vec::new())
+    }
+
+    /// Stores `batch` as [`Journal::commit`] does, and each note over the one
+    /// with its name: all of it, or none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless all of it is durable.
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError>;
+
+    /// Every stored note, ordered by name. A node reads them when it opens.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    fn notes(&self) -> Result<Vec<Note>, JournalError>;
 
     /// # Errors
     ///

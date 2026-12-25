@@ -45,10 +45,10 @@ pub mod engine;
 pub mod reference;
 
 use myko_entry::{
-    Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    EntryId, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId, NodeList, Opened,
-    Place, PrincipalId, PublicKey, Receipt, Removal, Removed, Roles, Root, RuleSet, Sequence, Span,
-    Statement, WallTime, is_majority,
+    Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Decision, Delivery,
+    Durable, EntryId, Following, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId,
+    NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordId, RecordVersion, Removal,
+    Removed, Roles, Root, RuleSet, Sequence, Span, Statement, WallTime, is_majority,
 };
 use myko_journal::Shelf;
 
@@ -246,6 +246,12 @@ pub trait View {
     /// The first entry in the chain of `key` under `root` whose content this
     /// node does not know.
     fn hidden_in(&self, root: &Root, key: &PublicKey) -> Option<EntryId>;
+
+    /// The newest version of `record` that a permitted entry carries.
+    fn newest_version(&self, record: &RecordId) -> Option<RecordVersion>;
+
+    /// The permitted entries that carry `version` of `record`.
+    fn carriers(&self, record: &RecordId, version: RecordVersion) -> Vec<EntryId>;
 }
 
 /// The owner of a root and the nodes it designated.
@@ -301,15 +307,26 @@ pub fn owner<'a, V: View>(view: &'a V, root: &Root) -> Result<Owner<'a>, Awaitin
 fn agreed(change: &Change, owner: Owner<'_>, root: &Root) -> Result<(), Verdict> {
     match &change.authority {
         Authority::Relaxed => Ok(()),
-        Authority::Strict(decision) if decision.list != ListVersion::FIRST => {
+        Authority::Strict(decision) | Authority::Level { decision, .. }
+            if decision.list != ListVersion::FIRST =>
+        {
             Err(Verdict::Unjudged(Missing::ListChange))
         }
-        Authority::Strict(decision) => {
+        Authority::Strict(decision) | Authority::Level { decision, .. } => {
             let ballot = change.ballot(owner.id, *root, decision.record, decision.list);
             owner
                 .nodes
-                .verify_majority(&ballot, decision.votes())
-                .map_err(|refused| Verdict::Refused(Refusal::NoMajority(refused)))
+                .verify_majority(&ballot, &decision.round, decision.votes())
+                .map_err(Refusal::NoMajority)
+                .and_then(|()| {
+                    change
+                        .verify_ready(
+                            &Following::below(owner.id, *root, decision.record),
+                            owner.nodes,
+                        )
+                        .map_err(Refusal::NotReady)
+                })
+                .map_err(Verdict::Refused)
         }
     }
 }
@@ -468,8 +485,7 @@ fn permit_statement<V: View>(
 ) -> Result<(), Verdict> {
     let (key, root) = (&kept.key, &kept.root);
     // NOTE(ts): a statement for a principal is signed by one of its voters.
-    // One signature is enough until strict commit asks for a majority. A
-    // node that only signs receipts speaks for nobody.
+    // A node that only signs receipts speaks for nobody.
     let signed_by = |nodes: &NodeList| {
         if votes(nodes, key) {
             Ok(())
@@ -858,6 +874,9 @@ pub fn judge<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
 
 /// How an entry in its chain stands that is permitted, or is a header alone.
 pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
+    if is_outdated_copy(view, kept) {
+        return Judged::of(true, Verdict::Refused(Refusal::StaleRecordVersion));
+    }
     let past_fork = is_past_fork(view, kept);
     if past_fork && !covered(view, kept) {
         let verdict = if view.has_twin(kept) {
@@ -899,6 +918,37 @@ pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
     judged.reads.seen.sort_unstable();
     judged.reads.seen.dedup();
     judged
+}
+
+/// Whether `kept` carries a decision again that a later version of its record
+/// has replaced. The first entry that carried it stays, as the record's
+/// history. Two entries that carry two motions at one version both stay,
+/// since together they show that some voter broke the rules.
+fn is_outdated_copy<V: View>(view: &V, kept: &Kept) -> bool {
+    let Body::Read(Content::Change(change)) = &kept.body else {
+        return false;
+    };
+    let Some(Decision { record, .. }) = change.authority.decision() else {
+        return false;
+    };
+    let id = RecordId::new(kept.root, &change.ty, &change.subject);
+    if view
+        .newest_version(&id)
+        .is_none_or(|newest| newest <= *record)
+    {
+        return false;
+    }
+    let motion = change.motion_hash();
+    view.carriers(&id, *record)
+        .iter()
+        .filter_map(|carrier| view.kept(carrier))
+        .filter(|carrier| (carrier.number, carrier.id) < (kept.number, kept.id))
+        .any(|carrier| {
+            matches!(
+                &carrier.body,
+                Body::Read(Content::Change(change)) if change.motion_hash() == motion
+            )
+        })
 }
 
 /// Whether `kept` sits at or past the fork of its chain.
