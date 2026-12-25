@@ -349,7 +349,7 @@ async fn a_dial_that_got_through_makes_the_next_ones_quick_again() -> Outcome {
     one.handle
         .dial(keys(9).public(), at(9, port), About::Everything)
         .await?;
-    for _ in 0..7 {
+    for _ in 0..8 {
         let connection = tokio::time::timeout(MOST, next_of(&rude)).await??;
         connection.close(VarInt::from_u32(1), b"");
     }
