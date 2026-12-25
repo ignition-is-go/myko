@@ -268,8 +268,8 @@ pub struct ChainStop {
     pub number: Sequence,
     pub by: StoppedBy,
     /// Since when this node holds that entry and could not go on past it, by
-    /// its clock. It is not stored. After a start it is the time of the start,
-    /// so it is no later than that and may be too late.
+    /// its clock. It is not stored. After a start it is the time of that start,
+    /// and the stop may be older. [`Self::reached`] stands after a start.
     pub since: WallTime,
     /// The furthest head that receipts of this node name in the chain, and the
     /// date of the first that did. It is read from the journal, so a start

@@ -237,6 +237,7 @@ impl<'a> Bench<'a> {
                 .map(drop),
             Err(LevelRefused::Stopped)
         );
+        assert!(node.receipt_stops(&root).is_err());
         let draft = relaxed("note", "title", b"more")?;
         let writes = [
             node.write(root, draft.clone()).map(drop),

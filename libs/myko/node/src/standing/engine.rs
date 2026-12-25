@@ -764,11 +764,12 @@ impl Engine {
             .iter()
             .filter(|(_, (_, under))| under == root)
             .filter_map(|(chain, (key, _))| {
-                let (number, entry, by, since) = self.stop(chain, key)?;
+                let is_named = self.facts.is_named(root, key);
+                let (number, entry, by, since) = self.stop(chain, key, is_named)?;
                 Some(ChainStop {
                     chain: *chain,
                     key: *key,
-                    is_named: self.facts.is_named(root, key),
+                    is_named,
                     entry,
                     number,
                     by,
@@ -783,6 +784,7 @@ impl Engine {
         &self,
         chain: &ChainId,
         key: &PublicKey,
+        is_named: bool,
     ) -> Option<(Sequence, EntryId, StoppedBy, WallTime)> {
         let line = self.facts.lines.get(chain);
         let fork = self.facts.forks.get(chain).and_then(|number| {
@@ -805,6 +807,7 @@ impl Engine {
             .copied();
         // The entries of a key that nothing names are linked and in no chain.
         let unnamed = line
+            .filter(|_| !is_named)
             .into_iter()
             .flatten()
             .flat_map(|(number, at)| at.iter().map(|id| (*number, *id)))

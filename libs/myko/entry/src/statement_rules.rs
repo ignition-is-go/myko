@@ -354,7 +354,7 @@ fn assert_unread(bytes: &[u8], form: &str) {
 }
 
 #[test]
-fn an_unknown_tag_in_a_statement_is_refused() -> Outcome {
+fn an_unknown_tag_in_a_statement_is_a_later_form() -> Outcome {
     let entry = entry('3')?.to_string();
     let cases: [(Vec<u8>, &'static str, u8); 7] = [
         (
@@ -414,7 +414,7 @@ fn an_unknown_tag_in_a_statement_is_refused() -> Outcome {
 }
 
 #[test]
-fn an_unknown_tag_in_a_start_or_an_end_is_refused() -> Outcome {
+fn an_unknown_tag_in_a_start_or_an_end_is_a_later_form() -> Outcome {
     let principal = principal('1')?.to_string();
     let cases: [(Vec<u8>, &'static str, u8); 6] = [
         (
