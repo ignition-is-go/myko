@@ -25,7 +25,7 @@ use myko::{
     command::{CommandContext, CommandHandlerRegistration, CommandId},
     hyphae::Gettable as _,
     request::RequestContext,
-    server::{NotStored, Operation, Persister as _},
+    server::{NotStored, Operation},
     wire::MEvent,
 };
 use myko_node_store::{FLUSH_TIMEOUT_ENV, NodeStore, StoreOptions};
@@ -74,7 +74,7 @@ fn busy(name: &str, options: StoreOptions) -> (Arc<NodeStore>, Arc<Control>, std
 #[test]
 fn an_operation_is_answered_after_its_commit_and_one_commit_answers_all_that_wait() {
     let (store, control, path) = busy("answered-together", StoreOptions::default());
-    let _release = Release(Arc::clone(&control));
+    let release = Release(Arc::clone(&control));
     let commits = store.status().commits;
     // A debug build takes milliseconds for an entry, and commits by time.
     let count = if cfg!(debug_assertions) { 2 } else { 64 };
@@ -84,17 +84,18 @@ fn an_operation_is_answered_after_its_commit_and_one_commit_answers_all_that_wai
             operate(&store, rows)
         })
         .collect();
-    waits(&answers[0]);
+    let first = answers.first().unwrap();
+    waits(first);
     // One that wrote nothing waits for nothing.
     ok(&operate(&store, Vec::new()));
     // The held commit, and one more.
     control.set(|disk| disk.passes = 1);
     control.until_holds(2);
-    waits(&answers[0]);
+    waits(first);
     control.set(|disk| disk.passes = 1);
     answers.iter().for_each(ok);
     assert_eq!(store.status().commits, commits + 2);
-    drop(_release);
+    drop(release);
     close(store, &path);
 }
 
@@ -278,7 +279,6 @@ fn an_operation_waits_for_one_that_runs_on_no_longer_than_the_limit() {
     };
     let (store, control, path) = open("answered-together-limit", options);
     let persister = store.persister();
-    let mut answers = Vec::new();
     let ((), unstored) = Operation::run(|| {
         persister.persist(titled("shared", "first")).unwrap();
         let follows = {
@@ -293,7 +293,6 @@ fn an_operation_waits_for_one_that_runs_on_no_longer_than_the_limit() {
         persister.persist(note("more")).unwrap();
         store.flush().unwrap();
         assert_eq!(control.ids().len(), 3);
-        answers.push(follows);
     });
     ok(&answer_of(unstored));
     close(store, &path);

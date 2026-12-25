@@ -3205,7 +3205,7 @@ mod tests {
 
     use super::{
         EventRecord, NodeStore, NotStored, Operation, Persister as _, Readers, Request, Step,
-        StoreOptions, StoresOperations as _, Work, Write,
+        StoreOptions, Work, Write,
     };
     use crate::{folder::DataFolder, grouped::Grouped};
 

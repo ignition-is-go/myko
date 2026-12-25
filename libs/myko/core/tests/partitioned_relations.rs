@@ -228,7 +228,8 @@ struct Log(Arc<Mutex<Vec<MEvent>>>);
 impl Persister for Log {
     fn persist(&self, event: MEvent) -> Result<(), PersistError> {
         let operation = Operation::current().map(|operation| {
-            operation.join(&(Arc::new(AtOnce) as Arc<dyn StoresOperations>));
+            let store: Arc<dyn StoresOperations> = Arc::new(AtOnce);
+            operation.join(&store);
             operation.id()
         });
         BY_OPERATION.lock().push((operation, event.clone()));

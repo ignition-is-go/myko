@@ -47,6 +47,39 @@ fn until_stored(store: &NodeStore) {
     }
 }
 
+fn assert_same(run: u64, stored: &[Change], accepted: &[Change]) {
+    let differs = stored
+        .iter()
+        .zip(accepted)
+        .position(|(stored, accepted)| stored != accepted);
+    assert_eq!(
+        (stored.len(), differs),
+        (accepted.len(), None),
+        "run {run}: the disk and what was accepted differ"
+    );
+}
+
+fn removed(id: &str) -> MEvent {
+    MEvent {
+        change_type: MEventType::DEL,
+        ..titled(id, "")
+    }
+}
+
+/// How many callers were told that their write is stored. Nobody is told that
+/// one was refused.
+fn told_stored(run: u64, told: Vec<(String, Result<(), NotStored>)>) -> usize {
+    let mut answered = 0;
+    for (title, stored) in told {
+        match stored {
+            Ok(()) => answered += 1,
+            Err(NotStored::Unknown(_)) => {}
+            Err(refused) => panic!("run {run}: {title}: {refused}"),
+        }
+    }
+    answered
+}
+
 #[test]
 fn a_disk_that_fails_at_random_gets_every_write_once_and_in_order() {
     let runs: u64 = std::env::var(RUNS_ENV).map_or(12, |runs| runs.parse().unwrap());
@@ -82,10 +115,7 @@ fn a_disk_that_fails_at_random_gets_every_write_once_and_in_order() {
             let title = format!("{run}-{number}");
             let removes = draws.below(5) == 0;
             let event = if removes {
-                MEvent {
-                    change_type: MEventType::DEL,
-                    ..titled(&id, "")
-                }
+                removed(&id)
             } else {
                 titled(&id, &title)
             };
@@ -134,23 +164,9 @@ fn a_disk_that_fails_at_random_gets_every_write_once_and_in_order() {
         drop(store);
         let told = std::mem::take(&mut *told.lock().unwrap());
         assert_eq!(told.len(), asked, "run {run}: not all were answered");
-        for (title, stored) in told {
-            match stored {
-                Ok(()) => answered += 1,
-                Err(NotStored::Unknown(_)) => {}
-                Err(refused) => panic!("run {run}: {title}: {refused}"),
-            }
-        }
+        answered += told_stored(run, told);
         let stored = common::changes_on_disk(&folder);
-        let differs = stored
-            .iter()
-            .zip(&expected)
-            .position(|(stored, accepted)| stored != accepted);
-        assert_eq!(
-            (stored.len(), differs),
-            (expected.len(), None),
-            "run {run}: the disk and what was accepted differ"
-        );
+        assert_same(run, &stored, &expected);
         assert_eq!(
             common::collisions_on_disk(&folder),
             Vec::<String>::new(),

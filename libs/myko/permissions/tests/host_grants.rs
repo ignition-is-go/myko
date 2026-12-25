@@ -814,7 +814,9 @@ impl StoresOperations for Told {
 impl Persister for Slow {
     fn persist(&self, _event: MEvent) -> Result<(), PersistError> {
         if let Some(operation) = Operation::current() {
-            operation.join(&(Arc::clone(&self.0) as Arc<dyn StoresOperations>));
+            let told: Arc<Told> = Arc::clone(&self.0);
+            let store: Arc<dyn StoresOperations> = told;
+            operation.join(&store);
         }
         Ok(())
     }

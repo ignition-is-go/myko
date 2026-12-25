@@ -252,6 +252,9 @@ mod tests {
 
     use super::*;
 
+    /// Its operation, its row, and its place among the writes.
+    type Item = (Option<u64>, u64, u64);
+
     type Test = Units<u32, char, u32>;
 
     fn items(unit: Option<Unit<u32, u32>>) -> (Vec<u32>, Vec<u32>) {
@@ -354,8 +357,8 @@ mod tests {
             (state >> 33) % below
         };
         for _ in 0..2000 {
-            let mut units: Units<u64, u64, (Option<u64>, u64, u64)> = Units::new();
-            let mut gone: Vec<(usize, (Option<u64>, u64, u64))> = Vec::new();
+            let mut units: Units<u64, u64, Item> = Units::new();
+            let mut gone: Vec<(usize, Item)> = Vec::new();
             let mut answered = Vec::new();
             let mut number = 0;
             let mut go = |unit: Unit<u64, _>, answered: &mut Vec<u64>| {
@@ -400,7 +403,7 @@ mod tests {
             assert_eq!(answered, [0, 1, 2, 3, 4]);
             assert!(units.is_empty() && units.by_key.is_empty() && units.by_operation.is_empty());
             for (index, (unit, (operation, row, place))) in gone.iter().enumerate() {
-                for (later, (by, same, after)) in &gone[index + 1..] {
+                for (later, (by, same, after)) in gone.iter().skip(index + 1) {
                     assert!(row != same || place < after, "row {row} is out of order");
                     assert!(
                         operation.is_none() || operation != by || unit == later,

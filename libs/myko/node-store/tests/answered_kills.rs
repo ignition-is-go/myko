@@ -219,11 +219,11 @@ fn load(address: SocketAddr, round: u64, client: u64, ready: &AtomicU64) -> Vec<
                 (Sent::Removal(id), caller.call(&delete))
             }
             1 if number > 0 => {
-                let set = SetLoadRowTitle {
+                let retitle = SetLoadRowTitle {
                     id: format!("shared {}", draws.below(3)).as_str().into(),
                     title: title.as_str().into(),
                 };
-                let answer = caller.call(&set);
+                let answer = caller.call(&retitle);
                 if matches!(answer, Some(Err(_))) {
                     // The row was not written yet.
                     continue;
@@ -403,7 +403,7 @@ fn delay() {
             .flat_map(|caller| caller.join().unwrap())
             .collect();
         took.sort_unstable();
-        let at = |of: usize| took[(took.len() * of / 100).min(took.len() - 1)];
+        let at = |of: usize| took.get(took.len() * of / 100).unwrap();
         println!(
             "DELAY round {round} clients {clients} rows {rows} median {:?} p99 {:?} rate {}",
             at(50),

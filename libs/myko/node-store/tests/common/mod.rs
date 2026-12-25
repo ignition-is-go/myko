@@ -5,6 +5,7 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
+    clippy::panic_in_result_fn,
     clippy::arithmetic_side_effects,
     clippy::significant_drop_tightening,
     clippy::struct_excessive_bools

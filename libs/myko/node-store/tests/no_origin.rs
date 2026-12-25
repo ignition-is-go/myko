@@ -26,7 +26,7 @@ fn a_type_without_an_origin_refuses_the_start_and_is_named() {
     let folder = common::folder("no-origin");
     let store = Arc::new(NodeStore::open(&folder).unwrap());
     let server = MykoServer::builder().with_store(store.clone()).build();
-    let refused = server.load_store().unwrap_err().to_string();
+    let refused = server.load_store().unwrap_err();
     assert!(refused.contains("NamelessRow"), "{refused}");
     assert!(!refused.contains("StoreNote"), "{refused}");
     store.close().unwrap();
