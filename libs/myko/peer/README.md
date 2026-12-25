@@ -189,7 +189,7 @@ All are fields of `Options`. Times are in milliseconds. 0 is no limit in every o
 | `whole_bytes` | 64 MiB | A message in parts of any other peer, and all of them together |
 | `ahead_bytes` | 256 KiB | What the driver has for one peer and channel at a time |
 | `short_bytes` | 16 KiB | An answer of a walk that goes on `Walk`. A longer one goes on `Bulk`. Without a limit all go on `Walk` |
-| `reply_bytes` | 256 KiB | The entries of one reply. A longer entry goes alone |
+| `reply_bytes` | 256 KiB | The entries of one reply. A longer entry goes alone. A reply that is cut off brings nothing, so give a line that breaks often a size it can carry in between |
 | `asks` | 8 | Open asks of each kind each way. One more closes the connection |
 | `tell_bytes` | 1 MiB | Waiting messages that want no answer, for each channel |
 | `answer_ms` | 30 s | How long an ask may come no nearer to its answer |

@@ -68,7 +68,11 @@ fn one_node() -> Outcome {
     let proxy = u16::try_from(setting(PROXY, 0))?;
     let project = Root::parse(&std::env::var(PROJECT)?)?;
     runtime.block_on(async {
-        let one = station(Path::new(&folder), number, port, Options::default()).await?;
+        // A line this slow needs half a minute for a reply of the usual size,
+        // and one that is cut brings nothing. These take a second or two.
+        let mut options = Options::default();
+        options.peer.reply_bytes = usize::try_from(setting("MYKO_WALK_REPLY", 8 * 1024))?;
+        let one = station(Path::new(&folder), number, port, options).await?;
         let other = keys(1 - number).public();
         if number == 0 {
             one.handle.name(other, About::Everything).await?;
@@ -147,6 +151,13 @@ fn entries(folder: &Path, number: u8) -> Outcome<(Entries, usize)> {
     Ok((all, forks))
 }
 
+/// How many entries the second node has, read from a copy of its journal.
+fn copied_so_far(folder: &Path) -> Outcome<usize> {
+    let file = |number: u8| folder.join(format!("node-{number}.redb"));
+    std::fs::copy(file(1), file(9))?;
+    Ok(entries(folder, 9)?.0.len())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_walk_that_is_cut_at_any_time_copies_the_same() -> Outcome {
     let folder = scratch()?;
@@ -197,6 +208,8 @@ async fn a_walk_that_is_cut_at_any_time_copies_the_same() -> Outcome {
     let mut nodes = [start(0)?, start(1)?];
     let since = Instant::now();
     let mut held = Vec::new();
+    // What the journal of the second had at each of its kills.
+    let mut copied = Vec::new();
     let mut left = kills;
     let mut next = Duration::from_millis(roll(12_000));
     loop {
@@ -218,12 +231,14 @@ async fn a_walk_that_is_cut_at_any_time_copies_the_same() -> Outcome {
             let node = nodes.get_mut(which).ok_or("no such node")?;
             node.0.kill()?;
             node.0.wait()?;
+            if which == 1 {
+                copied.push(copied_so_far(folder.path())?);
+            }
             *node = start(which)?;
             left -= 1;
             println!(
-                "{:?}: killed {which} at {:?} of {count}",
-                since.elapsed(),
-                held.last()
+                "{:?}: killed {which}, the second had {copied:?}",
+                since.elapsed()
             );
             next = since.elapsed() + Duration::from_millis(roll(12_000));
         }
@@ -238,10 +253,13 @@ async fn a_walk_that_is_cut_at_any_time_copies_the_same() -> Outcome {
     );
     // What it once held it holds after every kill.
     assert!(held.is_sorted(), "{held:?}");
+    assert!(copied.is_sorted(), "{copied:?}");
     drop(nodes);
     let [source, cut, uncut] = [0, 1, 2].map(|number| entries(folder.path(), number));
     let (source, cut, uncut) = (source?, cut?, uncut?);
     assert!(source.0.len() > count, "{}", source.0.len());
+    let halfway = copied.iter().filter(|had| (11..count).contains(had));
+    assert!(kills < 10 || halfway.count() >= 2, "{copied:?}");
     assert!(cut == uncut, "{} and {}", cut.0.len(), uncut.0.len());
     assert!(cut == source, "{} and {}", cut.0.len(), source.0.len());
     Ok(())
