@@ -356,3 +356,28 @@ fn memory_has_the_writes_of_a_row_in_the_order_of_the_store() {
         assert_eq!(looks.last_of("s"), Some(shown));
     }
 }
+
+/// The first delete of a room makes the index of its seats, while others write
+/// seats. None of those is missing in it.
+#[test]
+fn a_seat_that_is_written_during_the_first_delete_goes_with_its_room() {
+    for round in 0..40 {
+        let (root, _looks) = server();
+        root.batch_set(&[room("a", "a"), room("b", "b")]).unwrap();
+        let many: Vec<_> = (0..2_000)
+            .map(|number| seat(&format!("b{number}"), "b", 1))
+            .collect();
+        root.batch_set(&many).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for number in 0..300 {
+                    root.set(&seat(&format!("a{number}"), "a", 1)).unwrap();
+                }
+            });
+            root.del(&room("b", "b")).unwrap();
+        });
+        root.del(&room("a", "a")).unwrap();
+        let seats = root.registry.get("PsSeat").unwrap().snapshot();
+        assert_eq!(seats.len(), 0, "round {round}");
+    }
+}

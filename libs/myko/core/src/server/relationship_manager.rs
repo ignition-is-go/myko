@@ -92,7 +92,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use dashmap::DashMap;
@@ -143,34 +143,52 @@ struct BelongsToIndex {
     /// `lookup_id` -> `parent_id` -> `child_ids`
     children_by_parent: DashMap<u64, DashMap<Arc<str>, BTreeSet<Arc<str>>>>,
     /// `lookup_id` -> `child_id` -> `parent_id`. A lookup is here once its
-    /// index is built.
+    /// index is built, or somebody builds it.
     parent_by_child: DashMap<u64, DashMap<Arc<str>, Arc<str>>>,
+    /// The lookups whose index is built. Held while one is.
+    built: Mutex<HashSet<u64>>,
 }
 
 impl BelongsToIndex {
-    fn loaded(&self, lookup: &BelongsToLookup) -> bool {
+    /// Whether a write must keep the index of `lookup` current.
+    fn is_kept(&self, lookup: &BelongsToLookup) -> bool {
         self.parent_by_child.contains_key(&lookup.id)
     }
 
     /// Build the index of `lookup` from `store` unless it is built. Rows
     /// that reached the store without a cascade (hydration, replay, a moved
     /// row) are in it either way.
+    ///
+    /// Others write meanwhile. They keep the index current from before the
+    /// store is read, and what they put there is newer than what is read.
     fn load(&self, store: &crate::store::EntityStore, lookup: &BelongsToLookup) {
-        if self.loaded(lookup) {
+        let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
+        if built.contains(&lookup.id) {
             return;
         }
-        let child_index = DashMap::<Arc<str>, Arc<str>>::new();
-        let parent_index = DashMap::<Arc<str>, BTreeSet<Arc<str>>>::new();
+        drop(self.children_by_parent.entry(lookup.id).or_default());
+        drop(self.parent_by_child.entry(lookup.id).or_default());
         for (_, item) in store.snapshot() {
             let Some(parent_id) = (lookup.extract_fk)(item.as_any()) else {
                 continue;
             };
             let child_id = item.id();
-            child_index.insert(child_id.clone(), parent_id.clone());
-            parent_index.entry(parent_id).or_default().insert(child_id);
+            let (Some(parent_by_child), Some(children_by_parent)) = (
+                self.parent_by_child.get(&lookup.id),
+                self.children_by_parent.get(&lookup.id),
+            ) else {
+                continue;
+            };
+            if let dashmap::Entry::Vacant(vacant) = parent_by_child.entry(child_id.clone()) {
+                // Held until the child is in both, so nobody moves it between.
+                let _child = vacant.insert(parent_id.clone());
+                children_by_parent
+                    .entry(parent_id)
+                    .or_default()
+                    .insert(child_id);
+            }
         }
-        drop(self.children_by_parent.insert(lookup.id, parent_index));
-        drop(self.parent_by_child.insert(lookup.id, child_index));
+        built.insert(lookup.id);
     }
 
     fn children_of(&self, lookup: &BelongsToLookup, parent_id: &str) -> BTreeSet<Arc<str>> {
@@ -843,7 +861,7 @@ impl RelationshipManager {
             let Some(index) = Self::belongs_to_index(ctx, lookup) else {
                 continue;
             };
-            if !index.loaded(lookup) {
+            if !index.is_kept(lookup) {
                 continue;
             }
             for item in items {
