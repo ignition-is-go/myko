@@ -191,6 +191,9 @@ struct Gathered {
     reads: BTreeMap<Root, BTreeMap<NodeId, SignedReads>>,
     /// Those for this list, after the one with this name.
     accepted_for: Option<(DecisionId, NodeList)>,
+    /// The voters of that list that said another admission before it was wished
+    /// for, and nothing since. The list may know better, so they are asked.
+    doubted: BTreeSet<NodeId>,
     acceptances: BTreeMap<NodeId, Acceptance>,
 }
 
@@ -223,6 +226,10 @@ pub struct Deciding {
     /// another one counts no more (12). It is not stored, and neither is what a
     /// node accepted.
     admissions: BTreeMap<NodeId, Admission>,
+    /// An entry showed this node that it was put back, and it told nobody of its
+    /// new admission yet. Taking an entry sends nothing, so the next answer
+    /// does.
+    is_admission_untold: bool,
     /// Notes that the next commit takes along.
     with_next: Vec<Note>,
 }
@@ -354,6 +361,13 @@ fn is_leaf_carried(engine: &Engine, decision: DecisionId, leaf: &Leaf) -> bool {
 }
 
 impl Deciding {
+    /// Notes that `node` said which admission it has.
+    fn hears_admission_of(&mut self, owner: PrincipalId, node: NodeId) {
+        if let Some(trying) = self.tries.get_mut(&owner) {
+            trying.gathered.doubted.remove(&node);
+        }
+    }
+
     /// What this node keeps of `owner`. `None` while it lacks the founding.
     fn voter(&mut self, engine: &Engine, owner: PrincipalId) -> Option<&mut Voter> {
         Some(match self.voters.entry(owner) {
@@ -607,6 +621,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// [`Node::failure`] says.
     pub fn answer(&mut self, from: NodeId, message: Message) -> Result<Step, WriteError> {
         self.running()?;
+        let mut step = Step::default();
+        if self.deciding.is_admission_untold {
+            step.join(self.tell_admission()?);
+            self.deciding.is_admission_untold = false;
+        }
+        step.join(self.reply(from, message)?);
+        Ok(step)
+    }
+
+    fn reply(&mut self, from: NodeId, message: Message) -> Result<Step, WriteError> {
         let owner = message.owner();
         if self.deciding.voter(&self.engine, owner).is_none() {
             return Ok(Step::default());
@@ -633,6 +657,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         {
             // NOTE(ts): an acceptance may arrive after the word that its voter
             // was put back, so it is no newer word itself.
+            self.deciding.hears_admission_of(owner, from);
             let heard = self.deciding.admissions.entry(from);
             if said.acceptance.is_some() {
                 heard.or_insert(admission);
@@ -647,6 +672,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             ..
         } = message
         {
+            self.deciding.hears_admission_of(owner, from);
             self.deciding.admissions.insert(from, admission);
             let mut step = Step::from(self.brings(owner, from, finished)?);
             let wants_another = self
@@ -804,9 +830,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.forgotten.get_or_insert(mark);
         self.renew_admission()?;
         self.deciding.tries.clear();
-        // NOTE(ts): what it accepted before counts no more once the others hear
-        // of the new admission.
         let mut step = Step::from(Outcome::Forgotten(mark));
+        step.join(self.tell_admission()?);
+        Ok(step)
+    }
+
+    /// Tells the other voters of every owner the admission of this node. What it
+    /// accepted before a new one counts no more once they hear of it.
+    fn tell_admission(&mut self) -> Result<Step, JournalError> {
+        let mut step = Step::default();
         let owners: Vec<_> = self.deciding.voters.keys().copied().collect();
         for owner in owners {
             step.join(self.catch_up(owner)?);
@@ -842,6 +874,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .and_then(|seat| seat.forgotten_behind(&decided));
         if let Some(mark) = forgotten {
             let _ = self.forgot(mark)?;
+            self.deciding.is_admission_untold = true;
             // NOTE(ts): nobody sends what that says, so nobody was told.
             self.deciding.told_behind.clear();
         }
@@ -1829,10 +1862,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     return Ok(Built::Nothing);
                 }
                 let gathered = &mut trying.gathered;
-                if gathered.accepted_for.as_ref() != Some(&(list, nodes.clone())) {
-                    gathered.accepted_for = Some((list, nodes.clone()));
-                    gathered.acceptances.clear();
-                }
                 let has_admission = |member: &Member| {
                     let now = if member.node == id {
                         Some(&self.admission)
@@ -1841,7 +1870,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     };
                     now.is_none_or(|now| *now == member.admission)
                 };
-                if let Some(voter) = ListChange::left_out(old, nodes, has_admission) {
+                if gathered.accepted_for.as_ref() != Some(&(list, nodes.clone())) {
+                    gathered.accepted_for = Some((list, nodes.clone()));
+                    gathered.acceptances.clear();
+                    let others = nodes.members().iter().filter(|one| one.node != id);
+                    let doubted = others.filter(|one| !has_admission(one));
+                    gathered.doubted = doubted.map(|one| one.node).collect();
+                }
+                let may_have =
+                    |one: &Member| has_admission(one) || gathered.doubted.contains(&one.node);
+                if let Some(voter) = ListChange::left_out(old, nodes, may_have) {
                     trying.wishes.list = None;
                     gathered.accepted_for = None;
                     trying.asked.retain(|_, (_, wants)| wants.accepts.is_none());
