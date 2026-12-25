@@ -57,9 +57,8 @@ class Level:
                 out.append((f"the raise is decided by {''.join(sorted(signed))}",
                             (L, ver + 1, True, reads, reads, said, None)))
         elif ver < self.top:
-            if up:
-                out.append(("the level is lowered", (L, ver + 1, False, reads, reads, said, None)))
-            elif self.enough(L, False, have):
+            out.append(("the level of another package is raised", (L, ver + 1, up, reads, reads, said, None)))
+            if not up and self.enough(L, False, have):
                 for i in LISTS[L]:
                     out.append((f"{i} proposes and signs the raise with the statements of {''.join(sorted(have))}",
                                 (L, ver, up, reads, since, said, (frozenset(i), have, False))))
@@ -115,6 +114,6 @@ def check(drop=(), **kw):
 
 # name -> (arguments, wanted end, mutations)
 SCENARIOS = {
-    "ABC to BCD, raise, lower, raise": ({}, "", tuple(RULES)),
+    "ABC to BCD, two raises of two packages": ({}, "", tuple(RULES)),
     "ABC to BCD, the new voters do not read it": ({"all_read": False}, "STUCK", ()),
 }

@@ -73,7 +73,11 @@ RULES = {
     "frozen-no-promise": (10, "a voter that signed a change still promises rounds of the change"),
     "version-first": (11, "votes are ordered by version before list version and round"),
     "serves-old-list": (11, "a voter that moved signs nothing under an older list"),
-    "tables-dropped": (11, "the tables are kept until every voter of the new list has moved"),
+    "tables-dropped": (11, "the tables are kept until every voter of the new list signed under it"),
+    "tables-dropped-early": (11, "a node that only holds a newer change, and has not moved with it, keeps the tables"),
+    "held-not-signed": (11, "a voter that holds a finished change and has not moved signs that change again"),
+    "above-held": (11, "a voter signs a list version only under the list version just below it"),
+    "first-form": (11, "a node may move with any finished form of the change, not only the first it was given"),
     "minority-change": (11, "a voter moves only with a finished change"),
     "move-again": (11, "a voter moves once to each list version"),
     "names-not-held": (11, "a voter moves only once it holds what the change names"),
@@ -84,9 +88,9 @@ RULES = {
 # when none is carried". Both wordings pass, so the text has the one that never loses a vote.
 VARIANTS = {"replace-own"}
 CAP = int(next((a[6:] for a in sys.argv if a.startswith("--cap=")), "0"))
-PATH, P, W, FIN, LP, LW, ACC, READ, PROM, VOTES, PROPS, LPROM, LVOTES, LPROPS = range(14)
+PATH, P, W, FIN, LP, LW, ACC, READ, PROM, VOTES, PROPS, LPROM, LVOTES, LPROPS, HOLDS = range(15)
 E = frozenset()
-FRESH = ((), 0, None, 0, 0, None, False, None, E, E, E, E, E, E)
+FRESH = ((), 0, None, 0, 0, None, False, None, E, E, E, E, E, E, E)
 
 
 class Capped(Exception):
@@ -107,9 +111,11 @@ def put(v, **kw):
 class Rounds:
     """One scenario. `drop` is the set of rules left out."""
     returns = frozenset()       # a voter that returns as an added voter, though the list has it already (Restored)
+    accept_from = 2             # the first list version whose change needs acceptances in this run
 
     def __init__(self, nodes, base, cands=None, V=1, K=2, KL=1, vals=("x", "z"), drop=(), fin=True, accept=False,
-                 premise="majorities", bad=None, can=(), safety=True, lost=()):
+                 premise="majorities", bad=None, can=(), safety=True, lost=(), hold=False):
+        """hold: a node may keep a finished change, in one form or several, for any time before it moves."""
         self.nodes, self.N = nodes, len(nodes)
         ix = {c: i for i, c in enumerate(nodes)}
         self.base = frozenset(ix[c] for c in base)
@@ -119,7 +125,8 @@ class Rounds:
         self.fin, self.accept, self.prem, self.safety = fin, accept, premise, safety
         self.bad = None if bad is None else ix[bad]
         self.can = frozenset(can)
-        self.lost = frozenset(ix[c] for c in lost)
+        self.lost, self.hold = frozenset(ix[c] for c in lost), hold
+        assert not (hold and len(self.cands) > 1 and any(len(c) > 1 for L, c in self.cands.items() if L == 2))
         sig = {}
         for i in range(self.N):
             if i != self.bad:
@@ -215,12 +222,15 @@ class Rounds:
         lists = [e[0] for e in path[:L - 1]]
         moved = {c: sum(len(v[PATH]) >= L and [e[0] for e in v[PATH][:L]] == lists + [c] for i, v in enumerate(s)
                         if i in new) for c, new in enumerate(self.cands[L + 1])}
+        early = "tables-dropped-early" in self.drop
         for q in here:
+            if early and top and any(h[0] == L + 1 for h in s[q][HOLDS]):
+                continue
             for w in ((s[q][LW],) if top else s[q][LVOTES]):
                 if w and w[0] == L:
                     tally.setdefault(w[1:3], {}).setdefault(q, []).append(w[3:])
         for (n, c), by in tally.items():
-            for Q in ([frozenset((q,)) for q in by] if "minority-change" in self.drop else self.quorums(here)):
+            for Q in ([frozenset((q,)) for q in by] if "minority-change" in self.drop else self.change_quorums(here)):
                 if Q <= by.keys():
                     for pick in itertools.product(*(by[q] for q in sorted(Q))):
                         named = max(p[1] for p in pick)
@@ -229,11 +239,26 @@ class Rounds:
                             found[c, w, named, sum(1 << q for q in Q)] = f"signed {self.name(Q)} in round {n}"
         if top:
             for j, u in enumerate(s):
-                if len(u[PATH]) >= L and u[PATH][L - 1][2] >= 0 and [e[0] for e in u[PATH][:L - 1]] == lists:
-                    found[u[PATH][L - 1] + (1 << j,)] = f"from {self.nodes[j]}"
+                if [e[0] for e in u[PATH][:L - 1]] != lists[:len(u[PATH])] or early and any(
+                        h[0] == L + 1 for h in u[HOLDS]):
+                    continue
+                have = [h[1:] for h in u[HOLDS] if h[0] == L]
+                if len(u[PATH]) == L:       # a node that moved on to a newer list dropped the tables of this one
+                    have.append(u[PATH][L - 1])
+                for h in have:
+                    if not all(self.signed_above(s[i], L) for i in self.cands[L + 1][h[0]]):
+                        found[h + (1 << j,)] = f"from {self.nodes[j]}"
         if "tables-dropped" in self.drop:
             found = {k: h for k, h in found.items() if 2 * moved[k[0]] <= len(self.cands[L + 1][k[0]])}
         return found
+
+    def signed_above(self, v, L):
+        """Everybody can see that this voter moved past list L: it signed something under a newer list."""
+        return (any(r[0] > L for r in v[PROM]) or any(w[1] > L for w in v[VOTES])
+                or any(r[0] > L for r in v[LPROM]) or any(w[0] > L for w in v[LVOTES]))
+
+    def change_quorums(self, content):
+        return self.quorums(content)
 
     # ---- what is decided -------------------------------------------------------------------------
     def decided(self, s):
@@ -243,10 +268,10 @@ class Rounds:
             tally = {}
             for q, v in enumerate(s):
                 for w in v[LVOTES]:
-                    if w[0] == L - 1:
-                        tally.setdefault(w[1:3], set()).add(q)
-            for (n, c), qs in tally.items():
-                if any(2 * len(qs & cont) > len(cont) for cont in contents.get(L - 1, ())):
+                    if w[0] == L - 1:       # only a vote of `above-held` names the list it was signed under
+                        tally.setdefault((w[1:3], w[5] if len(w) > 5 else L - 1), set()).add(q)
+            for ((n, c), under), qs in tally.items():
+                if any(Q <= qs for cont in contents.get(under, ()) for Q in self.change_quorums(cont)):
                     lists.setdefault(L, set()).add(c)
             here = set(lists.get(L, ()))
             if "minority-change" in self.drop:
@@ -340,6 +365,20 @@ class Rounds:
                 if LL + 1 not in self.cands or phase == "all" and i not in self.later[LL]:
                     continue        # in a safe run a node that is on no later list never signs again, moved or not
                 found = self.changes(s, me[PATH], LL, top)
+                if self.hold and LL == L and not top:
+                    for c, w, named, need in found:
+                        h = (L, c, w, named)
+                        if h not in me[HOLDS] and not ("first-form" in D and me[HOLDS]):
+                            go(f"{nm[i]} holds the finished change to list {L + 1}, which carries {w} and names "
+                               f"version {named}, and has not moved", need, i, put(me, HOLDS=me[HOLDS] | {h}))
+                    for c in {h[1] for h in me[HOLDS] if h[0] == L} if L + 2 in self.cands else ():
+                        for c2, w, named, need in self.changes(s, me[PATH] + ((c, None, -1),), L + 1, top):
+                            if (L + 1, c2, w, named) not in me[HOLDS]:
+                                go(f"{nm[i]} holds the finished change to list {L + 2}, which carries {w} and names "
+                                   f"version {named}, and has not moved", need, i,
+                                   put(me, HOLDS=me[HOLDS] | {(L + 1, c2, w, named)}))
+                if "first-form" in D and me[HOLDS]:
+                    found = {k: how for k, how in found.items() if (L,) + k[:3] in me[HOLDS]}
                 for (c, w, named, need), how in found.items():
                     member = i in self.cands[LL + 1][c]
                     if max(me[FIN], self.below(w)) < named and "names-not-held" not in D and (
@@ -355,16 +394,22 @@ class Rounds:
                     fin = max(me[FIN], self.below(w))
                     go(f"{nm[i]} moves to list {L + 1} = {self.name(self.cands[L + 1][c])} {how}, which carries {w} "
                        f"and names version {named}", need, i,
-                       put(me, PATH=me[PATH] + ((c, w, named),), P=0, W=keep, FIN=fin, LP=0, LW=None, READ=None))
+                       put(me, PATH=me[PATH] + ((c, w, named),), P=0, W=keep, FIN=fin, LP=0, LW=None, READ=None,
+                           HOLDS=frozenset(h for h in me[HOLDS] if h[0] > L)))
                 # The newest list it holds may be two versions on. It then moves there with that change alone.
-                for c in {k[0] for k in found} if LL == L and L + 2 in self.cands else ():
+                # The change between is needed to know its voters. It is kept in history, and only its tables go.
+                known = {(k[0], 0) for k in found} if not top else {(k[0], k[3]) for k in found} | {
+                    (u[PATH][L - 1][0], 1 << j) for j, u in enumerate(s) if len(u[PATH]) > L
+                    and [e[0] for e in u[PATH][:L - 1]] == [e[0] for e in me[PATH]]}
+                for c, by in known if LL == L and L + 2 in self.cands else ():
                     path = me[PATH] + ((c, None, -1),)
                     for (c2, w, named, need), how in self.changes(s, path, L + 1, top).items():
+                        need |= by
                         if max(me[FIN], self.below(w)) >= named:
                             go(f"{nm[i]} moves past list {L + 1} to list {L + 2} = {self.name(self.cands[L + 2][c2])} "
                                f"{how}, which carries {w} and names version {named}", need, i,
                                put(me, PATH=path + ((c2, w, named),), P=0, W=max((me[W], w), key=self.pos),
-                                   FIN=max(me[FIN], self.below(w)), LP=0, LW=None, READ=None))
+                                   FIN=max(me[FIN], self.below(w)), LP=0, LW=None, READ=None, HOLDS=E))
 
             if self.accept and i in self.later[L] and not me[ACC]:
                 go(f"{nm[i]} accepts the next list", 0, i, put(me, ACC=True))
@@ -417,7 +462,14 @@ class Rounds:
                 self.propose(s, i, me, L, mine, phase, go, free, mask)
 
             # Sentences 9 and 10: the change of the list.
-            if L + 1 in self.cands:
+            if "above-held" in D and len(mine) == 1 and any(h[0] == L for h in me[HOLDS]):
+                # A sole voter's own promise is a majority, so no other promise is left out here.
+                for c in range(len(self.cands.get(L + 2, ()))):
+                    if not any(len(w) > 5 for w in me[LVOTES]):
+                        go(f"{nm[i]} signs list version {L + 2} = {self.name(self.cands[L + 2][c])} under list {L}, "
+                           f"after the list version {L + 1} that it holds", 0, i,
+                           put(me, LVOTES=me[LVOTES] | {(L + 1, 1, c, None, 0, L)}))
+            if L + 1 in self.cands and not ("held-not-signed" in D and any(h[0] == L for h in me[HOLDS])):
                 self.change(s, i, me, L, mine, phase, go, mask)
         return out
 
@@ -475,7 +527,7 @@ class Rounds:
                 return
             if me[LW] and (n <= me[LW][1] and "list-below-promise" not in D or "list-refuse-second" in D):
                 return
-            if self.accept and "no-acceptance" not in D and (
+            if self.accept and L + 1 >= self.accept_from and "no-acceptance" not in D and (
                     2 * sum(s[q][ACC] for q in cs[c]) <= len(cs[c])
                     or "added-by-majority" not in D and not all(s[q][ACC] for q in cs[c] - mine | self.returns)):
                 return
@@ -604,6 +656,8 @@ RESTORE_RULES = {
     "restore-unnoticed": ("restore", "a voter shown its own signature that its journal lacks signs nothing more"),
     "restore-noticed-late": ("restore", "the peers that saw the lost signatures are reached before it signs"),
     "restore-own-vote": ("restore", "the change by which it returns is decided without it"),
+    "restore-any-change": ("restore", "it returns with the change that names its new admission, not with any change"),
+    "restore-key-alone": ("restore", "of two voters the one that is left signs beside the recovery key, not the restored one"),
 }
 
 
@@ -611,10 +665,12 @@ class Restored(Rounds):
     """B's disk may be saved once and put back once, at any time. What B sent stays with the others. Then B is shown
     at once every signature that the backup lacks (`marked` False), or the restore tool marked its journal (`marked`
     True), and it signs nothing until it moves with a change that the others signed after its new acceptance. In
-    `restore-noticed-late` only a peer that B answers shows what that peer received itself."""
+    `restore-noticed-late` only a peer that B answers shows what that peer received itself. The list version `back` is
+    the one that names B's new admission. `key`: a recovery key signs that change in the place of B."""
 
-    def __init__(self, marked=False, drop=(), **kw):
+    def __init__(self, marked=False, drop=(), back=2, key=False, **kw):
         super().__init__(accept=True, **kw)
+        self.accept_from, self.key = back, key
         self.rule, self.marked, self.b = frozenset(drop), marked, self.nodes.index("B")
         assert self.rule <= RESTORE_RULES.keys()
         self.returns = frozenset((self.b,))
@@ -628,32 +684,53 @@ class Restored(Rounds):
             i = next(k for k in range(self.N) if t[k] is not s[k])
             v = t[i]
             if i != b:
-                if need >> b & 1 and not B[15]:
-                    v = v[:16] + (True,)
-            elif not B[15]:
+                if need >> b & 1 and not B[16]:
+                    v = v[:17] + (True,)
+            elif not B[16]:
                 if v[ACC] and not B[ACC]:       # the acceptance that names its new start id
                     continue
-            elif B[15] == 1:
-                if len(v[PATH]) > len(B[PATH]):
-                    v = v[:15] + (2, v[16])
+            elif B[16] == 1:
+                if len(v[PATH]) > len(B[PATH]) and (
+                        len(v[PATH]) >= self.accept_from - 1 or "restore-any-change" in self.rule):
+                    v = v[:16] + (2, v[17])
                 elif any(v[f] != B[f] for f in sent) and not self.signs(s, need, v[LVOTES] != B[LVOTES]):
                     continue
             out.append((label, need, s[:i] + (v,) + s[i + 1:]))
-        if not B[15]:
-            if B[14] is None:
-                out.append(("B's disk is saved", 1 << b, s[:b] + (B[:14] + (B[:14],) + B[15:],) + s[b + 1:]))
-            elif self.marked or any(B[14][f] != B[f] for f in sent):
-                old = B[14][:PROM] + B[PROM:14] + (None, 1, False)
+        if not B[16]:
+            if B[15] is None:
+                out.append(("B's disk is saved", 1 << b, s[:b] + (B[:15] + (B[:15],) + B[16:],) + s[b + 1:]))
+            elif self.marked or any(B[15][f] != B[f] for f in sent):
+                old = B[15][:PROM] + B[PROM:HOLDS] + (B[15][HOLDS], None, 1, False)
                 out.append(("B is restored from the backup", 1 << b, s[:b] + (old,) + s[b + 1:]))
         return out
+
+    def change_quorums(self, content):
+        if self.key:
+            return [frozenset((self.b,)) if "restore-key-alone" in self.rule else content - {self.b}]
+        return super().change_quorums(content)
 
     def signs(self, s, need, change):
         if "restore-unnoticed" in self.rule:
             return True
         if "restore-noticed-late" in self.rule:
-            others = [u[16] for i, u in enumerate(s) if i != self.b and (need == 1 << self.b or need >> i & 1)]
+            others = [u[17] for i, u in enumerate(s) if i != self.b and (need == 1 << self.b or need >> i & 1)]
             return not (all if need == 1 << self.b else any)(others)
-        return change and "restore-own-vote" in self.rule
+        return change and bool(self.rule & {"restore-own-vote", "restore-key-alone"})
+
+
+RESTORES = {
+    "B restored, shown its signatures": (
+        dict(V=1, K={1: 2, 2: 1}, fin=False, nodes="ABC", base="ABC", cands={2: ("ABC",)}),
+        ("restore-unnoticed", "restore-noticed-late", "restore-own-vote")),
+    "B restored, marked by the tool": (
+        dict(marked=True, V=1, K={1: 2, 2: 1}, fin=False, nodes="ABC", base="ABC", cands={2: ("ABC",)}), ()),
+    "B restored to before a change of the list": (
+        dict(marked=True, back=3, V=1, K={1: 0, 2: 2, 3: 1}, fin=False, nodes="ABC", base="ABC",
+             cands={2: ("ABC",), 3: ("ABC",)}), ("restore-any-change",)),
+    "B of two restored, A and a recovery key, AB to BC": (
+        dict(marked=True, key=True, V=1, K={1: 2, 2: 1}, nodes="ABC", base="AB", cands={2: ("BC",)}),
+        ("restore-key-alone",)),
+}
 
 
 class Space:
@@ -956,11 +1033,10 @@ def runs():
         for m in (None,) + muts:
             out.append(("removal", name, m or "intended", "mutation" if m else "intended", lambda kw=kw, search=search,
                         m=m: search(removal.Removal(drop=(m,) if m else (), **kw))))
-    for marked in (False, True):
-        for m in (None,) + (() if marked else tuple(RESTORE_RULES)):
-            case = f"B restored, {'marked by the tool' if marked else 'shown its signatures'}"
-            out.append(("restore", case, m or "intended", "mutation" if m else "intended", lambda m=m, marked=marked:
-                        bfs_safe(Restored(marked, (m,) if m else (), V=1, K={1: 2, 2: 1}, fin=False, **SAME))))
+    for case, (kw, muts) in RESTORES.items():
+        for m in (None,) + muts:
+            out.append(("restore", case, m or "intended", "mutation" if m else "intended", lambda m=m, kw=kw:
+                        bfs_safe(Restored(drop=(m,) if m else (), **kw))))
     for name, (kw, want, muts) in level.SCENARIOS.items():
         for m in (None,) + muts:
             out.append(("level", name, m or "intended", "mutation" if m else f"expect:{want}" if want else "intended",
@@ -1080,6 +1156,8 @@ scenario("ABC to BCD or ABD, 1-3, the list alone", "rival", ("list-free-choice",
 
 scenario("A to B to C", "chain", ("carry-own", "carry-nothing"), V=2, K=1, nodes="ABC", base="A",
          cands={2: ("B",), 3: ("C",)})
+scenario("A to B to A or AB, changes are held", "chain", ("above-held",), V=1, K=1, hold=True, nodes="AB", base="A",
+         cands={2: ("B",), 3: ("A", "AB")})
 scenario("AB to B to BC", "chain", V=1, K=1, nodes="ABC", base="AB", cands={2: ("B",), 3: ("BC",)})
 scenario("AB to BC to CD", "chain", ("no-names",), V=1, K=1, nodes="ABCD", base="AB", cands={2: ("BC",), 3: ("CD",)})
 scenario("ABC to BCD to D", "chain", ("no-names",), V=1, K=1, nodes="ABCD", base="ABC", cands={2: ("BCD",), 3: ("D",)})
@@ -1107,6 +1185,10 @@ scenario("ABC to ABD, majorities stay", "live", ("tables-dropped", "removed-not-
          K={1: 2, 2: 1}, KL=2, **SWAP)
 scenario("ABC to BCD or ABD, majorities stay", "live", ("list-no-rounds", "frozen-no-promise"), live=True, V=1,
          K=1, KL=3, **RIVAL)
+scenario("ABC to ABD, the change is held before the move", "live", ("held-not-signed", "first-form"), live=True, V=1,
+         K={1: 2, 2: 1}, KL=2, hold=True, **SWAP)
+scenario("AB to ABC to C, changes are held", "live", ("tables-dropped-early",), live=True, V=1, K={1: 0, 2: 2, 3: 1},
+         KL=2, hold=True, nodes="ABC", base="AB", cands={2: ("ABC",), 3: ("C",)})
 scenario("AB to BC to C, majorities stay", "live", live=True, V=1, K=2, KL=2, nodes="ABC", base="AB",
          cands={2: ("BC",), 3: ("C",)})
 scenario("ABC to BCD, old voters leave early", "live", live=True, V=1, K=1, KL=2, premise="old-may-leave",
