@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use myko_entry::{
     Access, ActsBy, Ask, ChainHead, Content, Delivery, Entry, EntryId, Grant, Holder, Link,
-    ListVersion, Opens, Part, Place, Receipt, Removal, Removed, Reply, Roles, Root, Scope,
+    ListVersion, Opened, Opens, Part, Place, Receipt, Removal, Removed, Reply, Roles, Root, Scope,
     Signer as _, Signs, Statement, Subject, Unverified, WallTime,
 };
 use myko_journal::Journal as _;
@@ -739,5 +739,31 @@ fn what_an_owners_node_says_of_an_entry_is_something_new() -> Outcome {
     while w.mesh.step(&mut walk, a, b, 1, |_| ())?.is_some() {}
     assert_eq!(walk.end(), Some(End::Through));
     assert_eq!(gaps(&w, b)?, BTreeSet::new());
+    Ok(())
+}
+
+/// A signer held the header of a change alone, so its receipt names it as a
+/// removal it cannot rule out. The change is outside what the asker wants, and
+/// so is its whole chain, and an honest source gives nothing of it. The asker
+/// asks for that entry by its id, and is sure of its parts in one walk.
+#[test]
+fn an_entry_that_a_receipt_names_as_a_removal_is_asked_for() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let one = Part::Of(Scope::Subject {
+        ty: note(),
+        subject: Subject::Entity("a".into()),
+    });
+    w.mesh.node_mut(c)?.want(w.project, [one])?;
+    let change = w.mesh.write(b, w.project, "z", "title", b"elsewhere")?;
+    w.mesh.deliver_header(a, &change)?;
+    let receipt = w.mesh.receipt(a, w.project)?;
+    let Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
+        return Err("a receipt".into());
+    };
+    assert_eq!(receipt.removals(), [change.header().id()]);
+    w.mesh.deliver(a, &change)?;
+
+    w.mesh.walk(a, c, w.project)?;
+    assert_eq!(gaps(&w, c)?, BTreeSet::new());
     Ok(())
 }

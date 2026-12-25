@@ -985,7 +985,9 @@ impl History {
 
     /// The parts `who` may read at `source`, read plainly: from the entries
     /// the source shows as accepted, the statements that name `who`, less
-    /// those that a removal it shows names and those out of their time.
+    /// those that a removal it holds names and those out of their time. A
+    /// removal is final, so one past a fork counts as well. An offer ends with
+    /// the removal of any one acceptance of it.
     fn may_read(&self, source: Who, who: Who) -> Outcome<Vec<Part>> {
         if self.is_listed(who) {
             return Ok(vec![Part::All]);
@@ -994,13 +996,18 @@ impl History {
         let node = self.w.mesh.node(source)?;
         let mut parts = Vec::new();
         let mut gone = BTreeSet::new();
-        // Each acceptance, with the offer it takes up.
+        // Each acceptance, with the offer it takes up and whether it is past
+        // a fork.
         let mut taken_up = Vec::new();
         let now = self.w.mesh.now();
         for record in node.journal().records() {
-            let (Shelf::Accepted, Delivery::Full(entry)) = (record.shelf, record.delivery()) else {
+            let Delivery::Full(entry) = record.delivery() else {
                 continue;
             };
+            let is_accepted = record.shelf == Shelf::Accepted;
+            if !is_accepted && record.shelf != Shelf::Held {
+                continue;
+            }
             let Some(Content::Statement(statement)) = content_of(entry) else {
                 continue;
             };
@@ -1010,6 +1017,11 @@ impl History {
                     gone.insert(statement);
                     continue;
                 }
+                Statement::LendingAccepted(accepted) => {
+                    taken_up.push((entry.header().id(), accepted.lending, is_accepted));
+                    continue;
+                }
+                _ if !is_accepted => continue,
                 Statement::Grant(grant)
                     if self.is_held_by(&grant.holder, who, source)?
                         && grant.not_after.is_none_or(|end| now <= end) =>
@@ -1021,10 +1033,6 @@ impl History {
                 {
                     Part::All
                 }
-                Statement::LendingAccepted(accepted) => {
-                    taken_up.push((entry.header().id(), accepted.lending));
-                    continue;
-                }
                 Statement::Lending(lending)
                     if lending.node == id && lending.not_after.is_none_or(|end| now <= end) =>
                 {
@@ -1035,9 +1043,12 @@ impl History {
             parts.push((entry.header().id(), part));
         }
         let is_offer = self.offers();
-        taken_up.retain(|(id, _)| !gone.contains(id));
-        let speaks =
-            |id: &EntryId| !is_offer.contains(id) || taken_up.iter().any(|(_, offer)| offer == id);
+        let speaks = |id: &EntryId| {
+            let mut halves = taken_up.iter().filter(|(_, offer, _)| offer == id);
+            !is_offer.contains(id)
+                || (halves.clone().all(|(half, ..)| !gone.contains(half))
+                    && halves.any(|(.., is_accepted)| *is_accepted))
+        };
         Ok(parts
             .into_iter()
             .filter(|(id, _)| !gone.contains(id) && speaks(id))

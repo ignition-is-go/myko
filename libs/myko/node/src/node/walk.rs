@@ -760,12 +760,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 gaps.insert(Gap::Behind(left.head));
             }
         }
-        gaps.extend(
-            self.engine
-                .unheld_removals(root)
-                .into_iter()
-                .map(Gap::Removal),
-        );
+        gaps.extend(self.unheld_removals(root).into_iter().map(Gap::Removal));
         if !facts.walked {
             gaps.insert(Gap::NeverWalked);
         }

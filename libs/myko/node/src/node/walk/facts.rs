@@ -171,6 +171,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
         })
     }
 
+    /// The entries that a receipt under `root` names as removals, that this
+    /// node does not hold, and that may be some.
+    ///
+    /// A signer that held a header alone names it, whatever it is. Such an
+    /// entry can lie outside all that this node wants, and then no source gives
+    /// it. A node of the owner says that it is no evidence, so no removal.
+    pub(super) fn unheld_removals(&self, root: &Root) -> BTreeSet<EntryId> {
+        let facts = self.facts(root, &Part::Evidence);
+        let mut unheld = self.engine.unheld_removals(root);
+        unheld.retain(|id| !facts.outside.iter().any(|spots| spots.has_id(id)));
+        unheld
+    }
+
     /// What this node knows of the headers for `part`.
     pub(super) fn facts(&self, root: &Root, part: &Part) -> Facts<'_> {
         let entities = match part {

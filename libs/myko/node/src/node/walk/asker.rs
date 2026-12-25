@@ -916,6 +916,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 headers.add(chain, self.engine.fork_point(&chain), number, id);
             }
         }
+        headers.past.extend(self.unheld_removals(root));
         for head in self.engine.reported(root) {
             if let Some(from) = self.unheld(head)
                 && !self.engine.is_linked(&head.entry)
