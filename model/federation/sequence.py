@@ -969,8 +969,9 @@ class Sequence:
         return many(self.list(line)) and all(map(many, lists))
 
     def done(self, s, S):
-        if self.goal == "receipts":         # every live voter may sign receipts again
-            return not any(S >> i & 1 and any(at == v[LINE] for at, _ in v[STMT]) for i, v in enumerate(s))
+        if self.goal == "receipts":         # every live voter may sign receipts again, up to the last place of the run
+            return not any(S >> i & 1 and len(v[LINE]) < self.V and any(at == v[LINE] for at, _ in v[STMT])
+                           for i, v in enumerate(s))
         return any(S >> i & 1 and i != self.bad and len(v[LINE]) >= self.V and not v[GAP] for i, v in enumerate(s))
 
 
@@ -1221,8 +1222,8 @@ scenario("ABC, claimed once, takeover, the first comes back", "job", ("stale-cha
 scenario("ABC, two claims at once, rounds 1-2", "job", ("stale-change",), V=2, K=2, **JOB, **ABC)
 scenario("AB to BC, claim, takeover, result", "job", ("stale-change",), V=4, K=1, nodes="ABC", base="AB",
          then={"AB": ("BC",)}, **JOB)
-scenario("a claim on each side of a recovery, 2 places", "job", ("names-a-number",), V=2, K=2, later=1, nodes="ABCD",
-         base="ABC", reach="AD", new="D", **JOB)
+scenario("a claim on each side of a recovery, then D proposes", "job", ("names-a-number",), V=2, K=2, later=1,
+         nodes="ABCD", base="ABC", reach="AD", new="D", proposers=("ABC", "D"), **JOB)
 scenario("live, ABC, 2 places, 2 rounds", "job", live=True, V=2, K=2, **JOB, **ABC)
 
 scenario("ABC, B and C lost, A in reach, D new, 2 places", "recovery", (
