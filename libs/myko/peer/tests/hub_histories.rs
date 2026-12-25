@@ -29,7 +29,7 @@ use myko_entry::{
 };
 use myko_journal::Journal as _;
 use myko_node::{Draft, WriteError};
-use myko_peer::{About, LinkId, Options};
+use myko_peer::{About, Channel, LinkId, Options};
 use myko_proof_slice::note;
 
 const NOTES: [&str; 6] = ["x", "x/a", "x/a/b", "y", "y/a", "z"];
@@ -95,6 +95,10 @@ impl History {
                 ..options()
             };
             net.add(name, options)?;
+        }
+        // In half of them no channel waits for another.
+        if dice.chance(50) {
+            net.mix = Some(Dice(seed.wrapping_add(1)));
         }
         let (owner, project) = net.found(&SERVERS)?;
         let Root::Principal(principal) = owner else {
@@ -381,16 +385,17 @@ impl History {
             .wires
             .get_mut(&link)
             .and_then(|wire| wire.on_way.get_mut(end))
+            .map(|ways| ways.of_mut(Channel::Walk))
         else {
             return;
         };
         let Some(at) = way
             .iter()
-            .position(|frame| frame.windows(NEWS.len()).any(|window| window == NEWS))
+            .position(|(_, frame)| frame.windows(NEWS.len()).any(|window| window == NEWS))
         else {
             return;
         };
-        let Some(news) = way.get(at).cloned() else {
+        let Some((number, news)) = way.get(at).cloned() else {
             return;
         };
         // The first frames are the proof and the terms, which name the kind.
@@ -403,7 +408,7 @@ impl History {
         // It is lost or moved on its way, so the driver has written it and all
         // before it.
         let written = way.len();
-        self.net.written(link, end, written);
+        self.net.written(link, end, Channel::Walk, written);
         let Some(wire) = self.net.wires.get_mut(&link) else {
             return;
         };
@@ -411,6 +416,8 @@ impl History {
         else {
             return;
         };
+        let (way, written) = (way.of_mut(Channel::Walk), written.of_mut(Channel::Walk));
+        let news = (number, news);
         match how {
             0 => {
                 way.remove(at);

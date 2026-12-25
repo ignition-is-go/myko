@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 
 use common::{
     Net, Outcome,
-    hand::{BINDING, Hand, LINK, alone, asks, closed, frames, terms},
+    hand::{BINDING, Hand, LINK, alone, asks, closed, frames, terms, wrote},
     options,
 };
 use myko_entry::{Reply, Signer as _};
 use myko_peer::{
-    About, Class, Closing, End, Event, Frame, Limit, LinkId, Options, Out, Outcome as Given,
-    Shares, Turns, kind,
+    About, Channel, Class, Closing, End, Event, Frame, Limit, LinkId, Options, Out,
+    Outcome as Given, Shares, Turns, kind,
 };
 
 /// Gives `count` turns of a cost to connections that always want the next
@@ -186,7 +186,7 @@ fn asked_at(
         hub.tick(now);
         let released = hub.release(now);
         for _ in &released.out {
-            hub.sent(LINK);
+            wrote(hub);
         }
         pending.extend(asks(&released));
     }
@@ -339,15 +339,20 @@ fn walks_take_no_places_of_other_kinds() -> Outcome {
     };
     for kind in ["vote", "live"] {
         for id in 0..8 {
-            hub.received(LINK, &ask(id, kind).encode(), 1);
+            hub.received(LINK, Channel::First, &ask(id, kind).encode(), 1);
         }
     }
     // Kinds that are not known share their places, however many they are.
     for id in 0..8 {
-        hub.received(LINK, &ask(id, &format!("other {id}")).encode(), 1);
+        hub.received(
+            LINK,
+            Channel::First,
+            &ask(id, &format!("other {id}")).encode(),
+            1,
+        );
     }
     assert_eq!(closed(&hub.release(1)), []);
-    hub.received(LINK, &ask(9, "one more").encode(), 1);
+    hub.received(LINK, Channel::First, &ask(9, "one more").encode(), 1);
     assert_eq!(closed(&hub.release(1)), [Closing::TooMany]);
     Ok(())
 }
@@ -366,6 +371,7 @@ fn whole(parts: &[Frame]) -> Vec<u8> {
 fn a_long_message_goes_in_parts_and_a_short_one_goes_between() -> Outcome {
     let settings = Options {
         ahead_bytes: 5000,
+        channels: [("vote".to_owned(), Channel::Live)].into(),
         ..options()
     };
     let (mut net, hand, _) = with_kinds(settings, 2000, 0)?;
@@ -378,7 +384,7 @@ fn a_long_message_goes_in_parts_and_a_short_one_goes_between() -> Outcome {
         .out
         .iter()
         .map(|out| match out {
-            Out::Send(_, bytes) => bytes.len(),
+            Out::Send(_, _, bytes) => bytes.len(),
             _ => 0,
         })
         .sum();
@@ -387,7 +393,7 @@ fn a_long_message_goes_in_parts_and_a_short_one_goes_between() -> Outcome {
     let mut parts = frames(&first);
     let mut before_vote = None;
     for _ in 0..200 {
-        hub.sent(LINK);
+        wrote(hub);
         for frame in frames(&hub.release(1)) {
             assert!(frame.encode().len() <= 2000);
             if matches!(&frame, Frame::Ask { kind, .. } if kind == "vote") {
@@ -428,14 +434,13 @@ fn an_entry_longer_than_a_frame_is_copied() -> Outcome {
 }
 
 /// `bytes` in parts of `size`.
-fn in_parts(bytes: &[u8], size: usize, answers: Option<u64>) -> Vec<Frame> {
+fn in_parts(bytes: &[u8], size: usize) -> Vec<Frame> {
     let mut left = u64::try_from(bytes.len()).unwrap_or(0);
     bytes
         .chunks(size)
         .map(|chunk| {
             left = left.saturating_sub(u64::try_from(chunk.len()).unwrap_or(0));
             Frame::Part {
-                answers,
                 left,
                 bytes: chunk.to_vec(),
             }
@@ -446,7 +451,6 @@ fn in_parts(bytes: &[u8], size: usize, answers: Option<u64>) -> Vec<Frame> {
 #[test]
 fn parts_that_do_not_fit_together_or_are_too_much_end_the_connection() -> Outcome {
     let part = |left, bytes: &[u8]| Frame::Part {
-        answers: None,
         left,
         bytes: bytes.to_vec(),
     };
@@ -457,8 +461,8 @@ fn parts_that_do_not_fit_together_or_are_too_much_end_the_connection() -> Outcom
         (vec![part(5, b"ab"), part(4, b"ab")], Closing::Garbage),
         (vec![part(5, b"ab"), part(0, b"ab")], Closing::Garbage),
         (vec![part(0, b"garbage")], Closing::Garbage),
-        (in_parts(&hello, 10, None), Closing::Garbage),
-        (in_parts(&nested, 4, None), Closing::Garbage),
+        (in_parts(&hello, 10), Closing::Garbage),
+        (in_parts(&nested, 4), Closing::Garbage),
         // It is refused by what it says that will come.
         (vec![part(1 << 40, b"ab")], Closing::TooLong),
         (vec![part(u64::MAX, b"ab")], Closing::TooLong),
@@ -484,7 +488,7 @@ fn parts_that_do_not_fit_together_or_are_too_much_end_the_connection() -> Outcom
         body: vec![9; 300_000],
     };
     let mut seen = Vec::new();
-    for part in in_parts(&ask.encode(), 1000, None) {
+    for part in in_parts(&ask.encode(), 1000) {
         seen.extend(frames(&hand.give(hub, &part)));
     }
     let outcome = Given::Body(vec![9; 300_000]);
@@ -512,7 +516,7 @@ fn a_slow_answer_in_parts_is_no_silence_and_one_that_stops_is() -> Outcome {
     let outcome = Given::Body(vec![0; 1000]);
     let answer = Frame::Answer { id, outcome }.encode();
     let mut now = 1;
-    for part in in_parts(&answer, 100, Some(id)).iter().take(5) {
+    for part in in_parts(&answer, 100).iter().take(5) {
         now += 20_000;
         hub.tick(now);
         assert_eq!(closed(&hand.give_at(hub, part, now)), []);
@@ -553,7 +557,6 @@ fn nothing_is_no_limit_for_each_size_and_count() -> Outcome {
 
     // One part says that more will come than any limit but none allows.
     let huge = Frame::Part {
-        answers: None,
         left: 1 << 50,
         bytes: vec![1],
     };
@@ -582,7 +585,12 @@ fn nothing_is_no_limit_for_each_size_and_count() -> Outcome {
     for id in 0..1000 {
         let kind = "vote".into();
         let body = Vec::new();
-        hub.received(LINK, &Frame::Ask { id, kind, body }.encode(), 1);
+        hub.received(
+            LINK,
+            Channel::First,
+            &Frame::Ask { id, kind, body }.encode(),
+            1,
+        );
     }
     assert_eq!(closed(&hub.release(1)), []);
 

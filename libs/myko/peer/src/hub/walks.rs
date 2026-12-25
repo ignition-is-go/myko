@@ -168,7 +168,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
 
     /// Whether a peer that may read `parts` may read this too. Otherwise a
     /// notice of it would tell the peer of something that it may not know.
-    fn is_for(
+    pub(super) fn is_for(
         &self,
         content: &Content,
         peer: &PublicKey,
@@ -531,25 +531,29 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 continue;
             }
             let wants = self.wants;
-            let Some(walk) = self.or_stop(self.node.walk(root, *peer)) else {
+            let Some(open) = self.opened(id) else {
                 return;
             };
-            if let Some(open) = self.opened(id) {
-                open.last = Some(root);
-                let course = open.courses.entry(root).or_default();
-                match &mut course.running {
-                    // What is wanted is the same, so the walk goes on.
-                    Some(running) if running.wants == wants => running.again = false,
-                    _ => {
-                        course.due = false;
-                        course.started = now;
-                        course.running = Some(Running {
-                            walk,
-                            wants,
-                            got: false,
-                            again: false,
-                        });
-                    }
+            open.last = Some(root);
+            let course = open.courses.entry(root).or_default();
+            if let Some(running) = &mut course.running
+                && running.wants == wants
+            {
+                // What is wanted is the same, so the walk goes on.
+                running.again = false;
+            } else {
+                let Some(walk) = self.or_stop(self.node.walk(root, *peer)) else {
+                    return;
+                };
+                if let Some(course) = self.course(id, &root) {
+                    course.due = false;
+                    course.started = now;
+                    course.running = Some(Running {
+                        walk,
+                        wants,
+                        got: false,
+                        again: false,
+                    });
                 }
             }
             self.go_on(id, peer, root);
@@ -677,9 +681,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 taken,
             });
         }
+        // NOTE(ts): it asks on when its turn comes, so that a long walk does
+        // not keep its place in the window until it is over.
+        running.again = true;
         if let Some(course) = self.course(id, &root) {
             course.running = Some(running);
         }
-        self.go_on(id, peer, root);
     }
 }

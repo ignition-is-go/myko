@@ -9,7 +9,7 @@ use std::{
 use iroh::endpoint::Connection;
 use myko_entry::{PublicKey, Signer};
 use myko_journal::Journal;
-use myko_peer::{Binding, Closing, Hub, LinkId, Outcome, Proved};
+use myko_peer::{Binding, Channel, Closing, Each, Hub, LinkId, Outcome, Proved};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Who waits for the answer to an ask of the program's own.
@@ -22,7 +22,9 @@ pub struct Fresh {
     pub connection: Connection,
     pub binding: Binding,
     pub dialed: Option<PublicKey>,
-    pub frames: mpsc::UnboundedSender<Vec<u8>>,
+    pub frames: Each<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Told when the other channels may open.
+    pub ready: oneshot::Sender<()>,
     /// How long a frame of the peer may be now.
     pub longest: Arc<AtomicUsize>,
 }
@@ -34,8 +36,8 @@ pub enum Read {
     Frame(Vec<u8>),
 }
 
-/// A frame that was read. The reader reads no further before it is told
-/// that this one was taken.
+/// A frame that was read. The reader reads no further on its channel before
+/// it is told that this one was taken.
 pub struct Arrived {
     pub read: Read,
     pub next: oneshot::Sender<()>,
@@ -46,10 +48,20 @@ pub struct Arrived {
 pub struct Lane {
     pub fresh: Option<Fresh>,
     /// How many frames the writer took.
-    pub taken: usize,
-    pub frame: Option<Arrived>,
+    pub taken: Each<usize>,
+    pub frames: Each<Option<Arrived>>,
+    /// How much there is of a frame that is not whole yet.
+    pub moved: Each<Option<usize>>,
     pub broke: Option<Closing>,
     pub closed: bool,
+}
+
+impl Lane {
+    pub fn has_frame(&self) -> bool {
+        Channel::ALL
+            .into_iter()
+            .any(|channel| self.frames.of(channel).is_some())
+    }
 }
 
 struct State<J: Journal, S: Signer> {

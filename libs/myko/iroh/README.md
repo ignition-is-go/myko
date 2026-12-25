@@ -13,9 +13,17 @@ handle.dial(peer_key, peer_address, About::Everything).await?;
 handle.with(move |node| node.write(root, draft)).await??;
 ```
 
-Give the endpoint `.transport_config(options.transport().build())`. Without it a connection may store 1.25 MB on each stream before this crate sees it.
+Give the endpoint `.transport_config(options.transport().build())`. Without it a connection may store 1.25 MB on each stream before this crate sees it, and `window_bytes` is no limit for one channel.
 
 The program makes the endpoint. So it decides which relays, lookups and local addresses are used, and other protocols share the endpoint. This crate names none. The endpoints of the tests have no relay, no lookup and no port mapping, and are bound to this machine.
+
+## Streams
+
+`First` is the stream that the dialer opens, on which both sides send. The three other channels of `myko-peer` have a stream each way, which a side opens once it knows what the peer takes. It begins with the number of the channel in one byte. A stream before the proof, a second one for a channel or one that ends closes the connection. A close ends all streams at once.
+
+`First` has the higher priority, and the endpoint sends what waits there before all else. The others are equal and take turns by packets. Each stream has a window of its own, and the connection has room for all four. So one that is not read takes nothing from the others.
+
+What a line itself holds cannot be overtaken. A vote on a line of 100 kB in a second, with 64 KiB waiting in a router, takes 0.6 s.
 
 ## How it runs
 
@@ -25,7 +33,16 @@ While the thread is kept by one piece of work, it hears nobody. Of such a time o
 
 A peer that was given to `dial` is dialed whenever it is not connected. After a connection was lost the wait is `dial_first_ms`. It doubles while the dials fail. It is as at first when a dial got through, when the peer called, when this node's own addresses change, when `dial` names another address and by `nudge`.
 
-A connection that falls silent without an end is given up after 30 seconds, which is the endpoint's idle time. The program can set another in the endpoint's transport configuration.
+| Clock | Starts | Starts again | A slow, lossy or frozen line | A peer that stalls |
+| --- | --- | --- | --- | --- |
+| `frame_ms` | In the middle of a frame | With each byte on any stream of the connection | Only one that is frozen for all of it is closed | Holds one frame for each channel, and a byte now and then keeps it. Before its proof `hello_ms` ends that |
+| Idle time of the endpoint, 30 s | At the last packet | With each packet. An endpoint asks for one every 5 s | One that is frozen or loses all for so long is closed | Nothing. It must answer |
+| Idle time of a path, 15 s | As above | As above | The path is given up, and the connection when it had no other. iroh allows no longer time | Nothing |
+| `dial_try_ms`, `dial_ms` | With a dial | Never. The next has twice the time, up to `dial_ms` | A line that needs more than 10 s for a handshake is never connected. 0 leaves it to the endpoint | Keeps this node dialing it, and no other |
+| `dial_first_ms`, `dial_most_ms` | After a dial or a loss | When there is cause to dial | It is dialed again | Nothing |
+| The clock of the node's thread | With each tick | It counts two ticks at the most | Nothing | Nothing |
+
+The program can set the idle time of the endpoint in its transport configuration.
 
 ## Strangers
 
@@ -35,7 +52,7 @@ What someone with many keys and addresses can still do:
 
 - Fill the endpoint's socket. All protocols of the endpoint read from it, and the kernel drops what it has no room for, those of a named peer among them. That is the wait which is left under attack, and only a limit in front of the endpoint helps.
 - Make the endpoint do handshakes, each with its memory until it is over.
-- Take the places of guests with node keys that nobody named. `Admit::Only` ends that.
+- Take the places of guests with many endpoint keys. The README of `myko-peer` says what is left to other guests. `Admit::Only` ends that.
 
 `Peering::load` tells what kept the node's thread longest.
 
@@ -48,8 +65,8 @@ What someone with many keys and addresses can still do:
 | `peer` | | The options of `myko-peer` |
 | `dial_first_ms`, `dial_most_ms` | 200 ms, 30 s | The first and the longest wait before a dial |
 | `dial_try_ms`, `dial_ms` | 2 s, 10 s | How long the first dial and a later one may take. The endpoint has a limit of its own |
-| `frame_ms` | 30 s | The rest of a frame after its length |
-| `window_bytes` | 1 MiB | Bytes on their way from one peer |
+| `frame_ms` | 30 s | How long nothing may come in the middle of a frame |
+| `window_bytes` | 1 MiB | Bytes on their way from one peer on each channel, with `transport()` |
 | `stranger_window_bytes` | 16 KiB | The same before its proof, with `transport()` |
 | `tick_ms` | 250 ms | How often the hub looks at the clock |
 | `work_ms` | 20 ms | How long the program's work goes first in a round |
@@ -58,4 +75,4 @@ What someone with many keys and addresses can still do:
 
 ## Tests
 
-`tests/connect.rs` runs nodes in one process, with peers that send garbage, too much, too little or nothing, and one that passes a proof on. `tests/strangers.rs` sends crowds, and `examples/storm.rs` measures larger ones. `tests/fair.rs` has guests send without end. `tests/soak.rs` runs processes that write while they are killed, stopped and cut from each other. `MYKO_SOAK_SECONDS` and `MYKO_SOAK_NODES` make it long. `examples/measure.rs` prints how soon a write shows and what peers cost.
+`tests/connect.rs` runs nodes in one process, with peers that send garbage, too much, too little or nothing, and one that passes a proof on. `tests/strangers.rs` sends crowds, and `examples/storm.rs` measures larger ones. `tests/channels.rs` plays the streams by hand. `tests/slow.rs` copies long records over lines that are slow, lossy or far, and `MYKO_LINES_FULL=1` takes longer records and the default times. `tests/fair.rs` and `tests/turns.rs` have peers send without end. `tests/redial.rs` takes the waits before a dial. `tests/soak.rs` runs processes that write while they are killed, stopped and cut from each other. `MYKO_SOAK_SECONDS` and `MYKO_SOAK_NODES` make it long. `examples/measure.rs` prints how soon a write shows and what peers cost. `examples/votes.rs` prints how long a short ask takes beside live values, walks and guests.

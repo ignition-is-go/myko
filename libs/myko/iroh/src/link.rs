@@ -1,23 +1,27 @@
-//! One connection: its stream, what is read and what is written.
+//! One connection: its streams, what is read and what is written.
 //!
-//! Each side sends frames on the one stream that the dialer opens. A frame
-//! is its length in four bytes, the highest first, and then its bytes.
+//! [`Channel::First`] is the one stream that the dialer opens, on which both
+//! sides send. Once a side knows what the other takes it opens a stream of its
+//! own for each other channel, which begins with the channel's number in one
+//! byte. On each stream there are frames. A frame is its length in four bytes,
+//! the highest first, and then its bytes.
 
 use std::{
+    collections::VecDeque,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use iroh::{
     EndpointId,
-    endpoint::{Connection, ReadExactError, RecvStream, SendStream, VarInt},
+    endpoint::{Connection, RecvStream, SendStream, VarInt},
 };
 use myko_entry::{PublicKey, Signer};
 use myko_journal::Journal;
-use myko_peer::{Binding, Closing, End, LinkId, Proved};
+use myko_peer::{Binding, Channel, Closing, Each, End, LinkId, Proved};
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -26,12 +30,14 @@ use tokio::{
 use crate::{
     Shared,
     inbox::{Arrived, Fresh, Read},
-    options::window,
 };
 
 /// How much room is made for a frame at once. What a peer only says that it
 /// will send takes no memory.
 const STEP: usize = 64 * 1024;
+
+/// How many streams a peer opens besides the first.
+const OTHERS: u32 = 3;
 
 /// Closes a connection whose other end proved no key. It is told the same
 /// whatever the cause.
@@ -88,12 +94,19 @@ pub async fn run<J: Journal, S: Signer>(
         return false;
     };
     let longest = Arc::new(AtomicUsize::new(shared.options.peer.hello_bytes));
-    let (frames, waiting) = mpsc::unbounded_channel();
+    let mut waiting = Each::make(|_| None);
+    let frames = Each::make(|channel| {
+        let (sender, frames) = mpsc::unbounded_channel();
+        *waiting.of_mut(channel) = Some(frames);
+        sender
+    });
+    let (ready, is_ready) = oneshot::channel();
     let fresh = Fresh {
         connection: connection.clone(),
         binding,
         dialed,
         frames,
+        ready,
         longest: Arc::clone(&longest),
     };
     let Some(id) = shared.inbox.attach(fresh) else {
@@ -105,126 +118,286 @@ pub async fn run<J: Journal, S: Signer>(
     } else {
         End::Dialer
     };
-    let is_in = AtomicBool::new(false);
-    let speak = async {
-        let streams = if is_dialer {
-            connection.open_bi().await
-        } else {
-            tokio::select! {
-                streams = connection.accept_bi() => streams,
-                _ = connection.accept_uni() => return,
-            }
-        };
-        if let Ok((send, receive)) = streams {
-            tokio::select! {
-                () = write(shared, id, send, waiting) => {}
-                () = read(shared, id, (&connection, receive), (&longest, &is_in), (theirs, binding)) => {}
-                // NOTE(ts): what arrives on a stream that nobody reads is
-                // kept, up to a window for each. The endpoint's settings
-                // allow many streams before this node has a say.
-                _ = connection.accept_bi() => {}
-                _ = connection.accept_uni() => {}
-            }
-        }
+    let line = Line {
+        shared,
+        id,
+        connection: &connection,
+        longest: &longest,
+        is_in: AtomicBool::new(false),
+        is_proved: AtomicBool::new(false),
+        from: theirs,
+        binding,
+        heard: Mutex::new(Instant::now()),
     };
     tokio::select! {
-        () = speak => {}
+        () = line.speak(is_dialer, waiting, is_ready) => {}
         _ = connection.closed() => {}
         () = shared.inbox.ended() => {}
     }
     shared.inbox.lane(id, |lane| lane.closed = true);
     connection.close(VarInt::from_u32(0), b"");
-    is_in.into_inner()
+    line.is_in.into_inner()
 }
 
-/// Reads `length` bytes, and makes room for them as they come.
-async fn read_bytes(receive: &mut RecvStream, length: usize) -> Result<Vec<u8>, ReadExactError> {
-    let mut bytes = Vec::new();
-    while bytes.len() < length {
-        let from = bytes.len();
-        // Twice as much each time, so that a long frame is not moved often.
-        let more = from.max(STEP).min(length.saturating_sub(from));
-        bytes.resize(from.saturating_add(more), 0);
-        let room = bytes.get_mut(from..).unwrap_or_default();
-        receive.read_exact(room).await?;
-    }
-    Ok(bytes)
-}
+type Frames = mpsc::UnboundedReceiver<Vec<u8>>;
 
-async fn write<J: Journal, S: Signer>(
-    shared: &Shared<J, S>,
+struct Line<'a, J: Journal, S: Signer> {
+    shared: &'a Shared<J, S>,
     id: LinkId,
-    mut send: SendStream,
-    mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
-) {
-    while let Some(frame) = frames.recv().await {
-        shared
-            .inbox
-            .lane(id, |lane| lane.taken = lane.taken.saturating_add(1));
-        let Ok(length) = u32::try_from(frame.len()) else {
-            return;
-        };
-        if send.write_all(&length.to_be_bytes()).await.is_err()
-            || send.write_all(&frame).await.is_err()
-        {
-            return;
-        }
-    }
+    connection: &'a Connection,
+    longest: &'a AtomicUsize,
+    is_in: AtomicBool,
+    /// Whether the peer proved a key, whatever the hub makes of it.
+    is_proved: AtomicBool,
+    /// Which end the peer is.
+    from: End,
+    binding: Binding,
+    /// When a byte last came, on whichever stream.
+    heard: Mutex<Instant>,
 }
 
-async fn read<J: Journal, S: Signer>(
-    shared: &Shared<J, S>,
-    id: LinkId,
-    (connection, mut receive): (&Connection, RecvStream),
-    (longest, is_in): (&AtomicUsize, &AtomicBool),
-    (from, binding): (End, Binding),
-) {
-    let mut is_proof = true;
-    loop {
-        let mut length = [0; 4];
-        if receive.read_exact(&mut length).await.is_err() {
-            return;
-        }
-        let length = usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
-        // NOTE(ts): a peer may be told that it can send more while this
-        // waits, so the limit is read when a frame begins.
-        if length > longest.load(Ordering::Acquire) {
-            return broke(shared, id, Closing::TooLong).await;
-        }
-        let frame = read_bytes(&mut receive, length);
-        let bytes = match within(shared.options.frame_ms, frame).await {
-            Some(Ok(bytes)) => bytes,
-            Some(Err(_)) => return,
-            None => return broke(shared, id, Closing::Silent).await,
-        };
-        let read = if is_proof {
-            match Proved::read(&bytes, from, &binding) {
-                Some(proof) => Read::Proof(proof),
-                None => return broke(shared, id, Closing::Refused).await,
-            }
+impl<J: Journal, S: Signer> Line<'_, J, S> {
+    /// Reads and writes every channel until one of them ends.
+    async fn speak(
+        &self,
+        is_dialer: bool,
+        mut waiting: Each<Option<Frames>>,
+        is_ready: oneshot::Receiver<()>,
+    ) {
+        let streams = if is_dialer {
+            self.connection.open_bi().await
         } else {
-            Read::Frame(bytes)
+            tokio::select! {
+                streams = self.connection.accept_bi() => streams,
+                _ = self.connection.accept_uni() => return,
+            }
         };
-        let (next, taken) = oneshot::channel();
-        shared
-            .inbox
-            .lane(id, |lane| lane.frame = Some(Arrived { read, next }));
-        if taken.await.is_err() {
-            // NOTE(ts): the hub closed the connection.
-            return std::future::pending().await;
-        }
-        if is_proof {
-            is_in.store(true, Ordering::Relaxed);
-            connection.set_receive_window(window(shared.options.window_bytes));
-            is_proof = false;
+        let (Ok((send, receive)), Some(first)) = (streams, waiting.first.take()) else {
+            return;
+        };
+        // NOTE(ts): the endpoint sends what waits on this stream before all
+        // else, and gives equal ones a turn each.
+        send.set_priority(1).ok();
+        tokio::select! {
+            () = self.write(Channel::First, send, first) => {}
+            () = self.read(Channel::First, receive) => {}
+            () = self.others(waiting, is_ready) => {}
+            // NOTE(ts): what arrives on a stream that nobody reads is
+            // kept, up to a window for each. The endpoint's settings
+            // allow many streams before this node has a say.
+            _ = self.connection.accept_bi() => {}
         }
     }
-}
 
-/// Has the hub close the connection, which ends this by that.
-async fn broke<J: Journal, S: Signer>(shared: &Shared<J, S>, id: LinkId, why: Closing) {
-    shared.inbox.lane(id, |lane| lane.broke = Some(why));
-    std::future::pending::<()>().await;
+    /// Opens and reads the other streams once the hub says so. One that comes
+    /// before the peer proved its key ends the connection. After that the
+    /// peer may know sooner than this node that it can open them, since
+    /// nothing orders one stream after another.
+    async fn others(&self, waiting: Each<Option<Frames>>, is_ready: oneshot::Receiver<()>) {
+        let mut early = VecDeque::new();
+        let mut is_ready = std::pin::pin!(is_ready);
+        loop {
+            tokio::select! {
+                is_ready = &mut is_ready => if is_ready.is_ok() {
+                    break;
+                } else {
+                    // The hub closed the connection.
+                    return std::future::pending().await;
+                },
+                stream = self.connection.accept_uni() => match stream {
+                    Ok(stream) if self.is_proved.load(Ordering::Relaxed)
+                        && early.len() < Channel::ALL.len() => early.push_back(stream),
+                    _ => return,
+                },
+            }
+        }
+        self.connection
+            .set_max_concurrent_uni_streams(VarInt::from_u32(OTHERS));
+        let is_taken = Each::default();
+        let Each {
+            live, walk, bulk, ..
+        } = waiting;
+        tokio::select! {
+            () = self.open(Channel::Live, live) => {}
+            () = self.open(Channel::Walk, walk) => {}
+            () = self.open(Channel::Bulk, bulk) => {}
+            () = self.take(&is_taken, early.pop_front()) => {}
+            () = self.take(&is_taken, early.pop_front()) => {}
+            () = self.take(&is_taken, early.pop_front()) => {}
+        }
+    }
+
+    async fn open(&self, channel: Channel, frames: Option<Frames>) {
+        let Some(frames) = frames else { return };
+        if let Ok(mut send) = self.connection.open_uni().await
+            && send.write_all(&[channel.number()]).await.is_ok()
+        {
+            self.write(channel, send, frames).await;
+        }
+    }
+
+    /// Reads one of the streams that the peer opens. Ends when that should
+    /// not be.
+    async fn take(&self, is_taken: &Each<AtomicBool>, early: Option<RecvStream>) {
+        let stream = match early {
+            Some(stream) => Ok(stream),
+            None => self.connection.accept_uni().await,
+        };
+        let Ok(mut receive) = stream else { return };
+        let mut number = [0];
+        if receive.read_exact(&mut number).await.is_err() {
+            return;
+        }
+        let [number] = number;
+        match Channel::of_number(number) {
+            None | Some(Channel::First) => {}
+            Some(channel) => {
+                if !is_taken.of(channel).swap(true, Ordering::Relaxed) {
+                    self.read(channel, receive).await;
+                }
+            }
+        }
+    }
+
+    async fn write(&self, channel: Channel, mut send: SendStream, mut frames: Frames) {
+        while let Some(frame) = frames.recv().await {
+            self.shared.inbox.lane(self.id, |lane| {
+                let taken = lane.taken.of_mut(channel);
+                *taken = taken.saturating_add(1);
+            });
+            let Ok(length) = u32::try_from(frame.len()) else {
+                return;
+            };
+            if send.write_all(&length.to_be_bytes()).await.is_err()
+                || send.write_all(&frame).await.is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    fn heard(&self) -> std::sync::MutexGuard<'_, Instant> {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads some bytes. `None` when the stream is over, or when for too long
+    /// nothing came on any stream of the connection.
+    async fn read_some(
+        &self,
+        receive: &mut RecvStream,
+        room: &mut [u8],
+    ) -> Result<usize, Option<Closing>> {
+        let most = Duration::from_millis(self.shared.options.frame_ms);
+        loop {
+            // NOTE(ts): what else came may have been before this on the line.
+            let left = most.saturating_sub(self.heard().elapsed());
+            let read = receive.read(room);
+            let read = if most.is_zero() {
+                read.await
+            } else {
+                match timeout(left.max(Duration::from_millis(1)), read).await {
+                    Ok(read) => read,
+                    Err(_) if self.heard().elapsed() >= most => {
+                        return Err(Some(Closing::Silent));
+                    }
+                    Err(_) => continue,
+                }
+            };
+            return match read {
+                Ok(Some(size)) => {
+                    *self.heard() = Instant::now();
+                    Ok(size)
+                }
+                Ok(None) | Err(_) => Err(None),
+            };
+        }
+    }
+
+    /// Reads `length` bytes, and makes room for them as they come.
+    async fn read_bytes(
+        &self,
+        channel: Channel,
+        receive: &mut RecvStream,
+        length: usize,
+    ) -> Result<Vec<u8>, Option<Closing>> {
+        let mut bytes = Vec::new();
+        let mut size = 0_usize;
+        let every = Duration::from_millis(self.shared.options.tick_ms);
+        let mut said = Instant::now();
+        while size < length {
+            if size == bytes.len() {
+                // Twice as much each time, so that a long frame is not moved
+                // often.
+                let more = size.max(STEP).min(length.saturating_sub(size));
+                bytes.resize(size.saturating_add(more), 0);
+            }
+            let room = bytes.get_mut(size..).unwrap_or_default();
+            size = size.saturating_add(self.read_some(receive, room).await?);
+            if said.elapsed() >= every && size < length {
+                said = Instant::now();
+                self.shared.inbox.lane(self.id, |lane| {
+                    *lane.moved.of_mut(channel) = Some(size);
+                });
+            }
+        }
+        Ok(bytes)
+    }
+
+    async fn read(&self, channel: Channel, mut receive: RecvStream) {
+        let mut is_proof = channel == Channel::First;
+        loop {
+            let mut length = [0; 4];
+            if receive.read_exact(&mut length).await.is_err() {
+                return;
+            }
+            *self.heard() = Instant::now();
+            let length = usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
+            // NOTE(ts): a peer may be told that it can send more while this
+            // waits, so the limit is read when a frame begins.
+            if length > self.longest.load(Ordering::Acquire) {
+                return self.broke(Closing::TooLong).await;
+            }
+            let bytes = match self.read_bytes(channel, &mut receive, length).await {
+                Ok(bytes) => bytes,
+                Err(None) => return,
+                Err(Some(why)) => return self.broke(why).await,
+            };
+            let read = if is_proof {
+                match Proved::read(&bytes, self.from, &self.binding) {
+                    Some(proof) => {
+                        self.is_proved.store(true, Ordering::Relaxed);
+                        Read::Proof(proof)
+                    }
+                    None => return self.broke(Closing::Refused).await,
+                }
+            } else {
+                Read::Frame(bytes)
+            };
+            let (next, taken) = oneshot::channel();
+            self.shared.inbox.lane(self.id, |lane| {
+                *lane.moved.of_mut(channel) = None;
+                *lane.frames.of_mut(channel) = Some(Arrived { read, next });
+            });
+            if taken.await.is_err() {
+                // NOTE(ts): the hub closed the connection.
+                return std::future::pending().await;
+            }
+            if is_proof {
+                self.is_in.store(true, Ordering::Relaxed);
+                self.connection
+                    .set_receive_window(self.shared.options.all_channels());
+                is_proof = false;
+            }
+        }
+    }
+
+    /// Has the hub close the connection, which ends this by that.
+    async fn broke(&self, why: Closing) {
+        self.shared
+            .inbox
+            .lane(self.id, |lane| lane.broke = Some(why));
+        std::future::pending::<()>().await;
+    }
 }
 
 #[cfg(test)]

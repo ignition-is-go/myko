@@ -151,18 +151,18 @@ fn talk<A: Journal, B: Journal>(
     loop {
         let mut quiet = true;
         for out in one.release(1).out {
-            if let Out::Send(_, bytes) = out {
+            if let Out::Send(_, channel, bytes) = out {
                 quiet = false;
-                one.sent(link);
-                two.received(link, &bytes, 1);
+                one.sent(link, channel);
+                two.received(link, channel, &bytes, 1);
             }
         }
         let released = two.release(1);
         for out in &released.out {
-            if let Out::Send(_, bytes) = out {
+            if let Out::Send(_, channel, bytes) = out {
                 quiet = false;
-                two.sent(link);
-                one.received(link, bytes, 1);
+                two.sent(link, *channel);
+                one.received(link, *channel, bytes, 1);
                 told.push(bytes.clone());
             }
         }

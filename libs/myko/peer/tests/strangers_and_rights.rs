@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use common::{
     Net, Outcome, TestHub, group,
-    hand::{BINDING, Hand, LINK, alone, asks, closed, frames, terms, told, walk_of},
+    hand::{BINDING, Hand, LINK, alone, asks, closed, frames, terms, told, walk_of, wrote},
     options, pair,
 };
 use myko_entry::{
@@ -17,8 +17,8 @@ use myko_entry::{
     Signer as _, Statement, Subject, WallTime,
 };
 use myko_peer::{
-    About, Admit, Class, Closing, End, Event, Frame, Front, Limit, LinkId, News, Options, Origin,
-    Out, Outcome as Given, Proved, kind,
+    About, Admit, Channel, Class, Closing, End, Event, Frame, Front, Limit, LinkId, News, Options,
+    Origin, Out, Outcome as Given, Proved, kind,
 };
 use myko_proof_slice::note;
 
@@ -75,7 +75,12 @@ fn answer_all(
             reply.clone()
         };
         kinds.push(kind);
-        hub.received(hand.link, &Frame::Answer { id, outcome }.encode(), now);
+        hub.received(
+            hand.link,
+            Channel::First,
+            &Frame::Answer { id, outcome }.encode(),
+            now,
+        );
         let released = hub.release(now);
         asked.extend(asks(&released));
         events.extend(released.events);
@@ -249,7 +254,7 @@ fn whoever_proved_no_key_is_told_one_thing_whatever_the_cause() -> Outcome {
     let hub = net.hub(0)?;
     // Too long.
     come_from(hub, 1, None);
-    hub.received(LinkId(1), &[0; 2000], 0);
+    hub.received(LinkId(1), Channel::First, &[0; 2000], 0);
     let released = hub.release(0);
     assert_eq!(
         (told(&released), closed(&released)),
@@ -362,17 +367,17 @@ fn liar(reply: impl Fn(u64) -> Given, count: u64) -> Outcome<(usize, Vec<Event>)
             kind: kind::NEWS.into(),
             body: news,
         };
-        hub.received(LINK, &frame.encode(), now);
+        hub.received(LINK, Channel::First, &frame.encode(), now);
         let released = hub.release(now);
         for _ in &released.out {
-            hub.sent(LINK);
+            wrote(hub);
         }
         events.extend(released.events.clone());
         let (kinds, more) = answer_all(hub, &hand, asks(&released), now, &reply(number));
         walks = walks.saturating_add(kinds.iter().filter(|kind| *kind == kind::WALK).count());
         events.extend(more);
         for _ in 0..4 {
-            hub.sent(LINK);
+            wrote(hub);
         }
     }
     Ok((walks, events))
@@ -421,7 +426,12 @@ fn writes_of_this_node_do_not_end_a_lull() -> Outcome {
                 walks += 1;
                 Given::Body(Reply::Nothing.encode())
             };
-            hub.received(LINK, &Frame::Answer { id, outcome }.encode(), number);
+            hub.received(
+                LINK,
+                Channel::First,
+                &Frame::Answer { id, outcome }.encode(),
+                number,
+            );
         }
         asked.extend(asks(&hub.release(number)));
     }
@@ -641,7 +651,7 @@ fn a_peer_that_was_shut_out_is_sent_nothing_from_that_moment() -> Outcome {
     };
     net.write(0, project, "a", b"late")?;
     let hub = net.hub(0)?;
-    hub.received(link, &ask.encode(), 1);
+    hub.received(link, Channel::First, &ask.encode(), 1);
     let statement = removal(given)?;
     hub.local(|node| node.state(project, statement))??;
     net.spy = Some(Vec::new());
@@ -944,8 +954,8 @@ fn over_its_limit_a_peer_is_asked_to_come_later() -> Outcome {
     assert_eq!(other.ask(hub, 1, "app/two/1", Vec::new()), given);
     // Room for one is there after the half of the time, and no more.
     hub.tick(502);
-    hub.received(LINK, &ask_two(4).encode(), 502);
-    hub.received(LINK, &ask_two(5).encode(), 502);
+    hub.received(LINK, Channel::First, &ask_two(4).encode(), 502);
+    hub.received(LINK, Channel::First, &ask_two(5).encode(), 502);
     let outcomes: Vec<_> = frames(&hub.release(502))
         .into_iter()
         .filter_map(|frame| match frame {
@@ -1064,9 +1074,15 @@ fn a_node_whose_journal_failed_does_not_look_like_one_that_has_nothing() -> Outc
         } else {
             hub.tick(1_000_000);
         }
-        hub.received(link, &ask(kind::WALK, body).encode(), 1_000_000);
         hub.received(
             link,
+            Channel::First,
+            &ask(kind::WALK, body).encode(),
+            1_000_000,
+        );
+        hub.received(
+            link,
+            Channel::First,
             &ask(kind::NEWS, News::encode_all(&[news])).encode(),
             1_000_000,
         );
@@ -1192,7 +1208,12 @@ fn news_waits_as_long_as_the_peer_says_and_is_told_again() -> Outcome {
         return Err(format!("news told {} times", told.len()).into());
     };
     let outcome = Given::Later(500);
-    hub.received(LINK, &Frame::Answer { id: *id, outcome }.encode(), 1);
+    hub.received(
+        LINK,
+        Channel::First,
+        &Frame::Answer { id: *id, outcome }.encode(),
+        1,
+    );
     assert_eq!(news(asks(&hub.release(1))), [0_u64; 0]);
     hub.tick(500);
     assert_eq!(news(asks(&hub.release(500))), [0_u64; 0]);

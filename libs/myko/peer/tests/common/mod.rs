@@ -17,7 +17,9 @@ use myko_entry::{
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
 use myko_node::{Build, Clock, Entropy, Env, Identity, Node};
-use myko_peer::{About, Closing, Event, Frame, Held, Hub, LinkId, Options, Origin, Out, Released};
+use myko_peer::{
+    About, Channel, Closing, Each, Event, Frame, Held, Hub, LinkId, Options, Origin, Out, Released,
+};
 use myko_proof_slice::{EVERY_ROLE, note, relaxed};
 
 pub type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -146,12 +148,35 @@ pub struct Seat {
 }
 
 /// A connection: its two ends, dialer first, and what is on its way to each.
+pub type Queue = VecDeque<(u64, Vec<u8>)>;
+
 pub struct Wire {
     pub ends: [usize; 2],
-    pub on_way: [VecDeque<Vec<u8>>; 2],
+    /// The frames to each end on each channel, each with a number that grows.
+    pub on_way: [Each<Queue>; 2],
     /// How many frames to each end the driver wrote before they arrive.
-    pub written: [usize; 2],
+    pub written: [Each<usize>; 2],
+    /// Whether each end said that the other channels may be read.
+    pub is_ready: [bool; 2],
 }
+
+impl Wire {
+    /// The channels with a frame that an end reads now, the one whose frame
+    /// is the oldest first.
+    pub fn readable(&self, end: usize) -> Vec<Channel> {
+        let is_ready = self.is_ready.get(end).is_some_and(|is_ready| *is_ready);
+        let mut readable: Vec<_> = Channel::ALL
+            .into_iter()
+            .filter(|channel| is_ready || *channel == Channel::First)
+            .filter_map(|channel| Some((self.on_way.get(end)?.of(channel).front()?.0, channel)))
+            .collect();
+        readable.sort_unstable();
+        readable.into_iter().map(|(_, channel)| channel).collect()
+    }
+}
+
+/// The end that a frame goes to, and the frame with its channel.
+pub type Taken = (usize, (Channel, Vec<u8>));
 
 pub struct Net {
     pub clock: Rc<Cell<u64>>,
@@ -165,6 +190,10 @@ pub struct Net {
     pub closings: Vec<(LinkId, usize, Closing)>,
     /// Every byte string that left a hub, when kept.
     pub spy: Option<Vec<(usize, Vec<u8>)>>,
+    /// Which channel is read next, when several have something. Without it
+    /// frames arrive as they were sent.
+    pub mix: Option<Dice>,
+    sent: u64,
 }
 
 pub fn seed(name: &str) -> [u8; 32] {
@@ -210,6 +239,8 @@ impl Default for Net {
             frames: BTreeMap::new(),
             closings: Vec::new(),
             spy: None,
+            mix: None,
+            sent: 0,
         }
     }
 }
@@ -330,8 +361,9 @@ impl Net {
             link,
             Wire {
                 ends: [from, to],
-                on_way: [VecDeque::new(), VecDeque::new()],
-                written: [0, 0],
+                on_way: Default::default(),
+                written: Default::default(),
+                is_ready: [false; 2],
             },
         );
         let now = self.clock.get();
@@ -363,18 +395,27 @@ impl Net {
         let mut closed = Vec::new();
         for out in out {
             match out {
-                Out::Send(link, bytes) => {
+                Out::Send(link, channel, bytes) => {
                     if let Some(spy) = &mut self.spy {
                         spy.push((at, bytes.clone()));
                     }
                     if let Some(wire) = self.wires.get_mut(&link) {
                         let to = usize::from(wire.ends[0] == at);
-                        if let Some(queue) = wire.on_way.get_mut(to) {
-                            queue.push_back(bytes);
+                        if let Some(queues) = wire.on_way.get_mut(to) {
+                            self.sent = self.sent.saturating_add(1);
+                            queues.of_mut(channel).push_back((self.sent, bytes));
                         }
                     }
                 }
                 Out::Longest(..) => {}
+                Out::Ready(link) => {
+                    if let Some(wire) = self.wires.get_mut(&link) {
+                        let own = usize::from(wire.ends[0] != at);
+                        if let Some(is_ready) = wire.is_ready.get_mut(own) {
+                            *is_ready = true;
+                        }
+                    }
+                }
                 Out::Close(link, _) => closed.push(link),
             }
         }
@@ -390,7 +431,9 @@ impl Net {
         let seat = self.seats.get(at).ok_or("no such seat")?;
         let disk = seat.disk.0.borrow();
         for out in out {
-            let Out::Send(_, bytes) = out else { continue };
+            let Out::Send(_, _, bytes) = out else {
+                continue;
+            };
             for id in ids_in(bytes) {
                 let is_known = seat
                     .hub
@@ -415,18 +458,38 @@ impl Net {
             .iter()
             .flat_map(|(link, wire)| {
                 (0..2)
-                    .filter(|end| wire.on_way.get(*end).is_some_and(|way| !way.is_empty()))
+                    .filter(|end| !wire.readable(*end).is_empty())
                     .map(|end| (*link, end))
             })
             .collect()
     }
 
-    /// Takes the next frame off a queue, as a driver writes it.
-    pub fn take(&mut self, link: LinkId, end: usize) -> Outcome<Option<(usize, Vec<u8>)>> {
+    /// Takes the next frame to an end, of whichever channel is next, as a
+    /// driver writes it.
+    pub fn take(&mut self, link: LinkId, end: usize) -> Outcome<Option<Taken>> {
+        let readable = self.wires.get(&link).map(|wire| wire.readable(end));
+        let readable = readable.unwrap_or_default();
+        let Some(first) = readable.first() else {
+            return Ok(None);
+        };
+        let channel = match &mut self.mix {
+            Some(dice) => dice.pick(&readable)?,
+            None => *first,
+        };
+        self.take_of(link, end, channel)
+    }
+
+    pub fn take_of(
+        &mut self,
+        link: LinkId,
+        end: usize,
+        channel: Channel,
+    ) -> Outcome<Option<Taken>> {
         let Some(wire) = self.wires.get_mut(&link) else {
             return Ok(None);
         };
-        let Some(frame) = wire.on_way.get_mut(end).and_then(VecDeque::pop_front) else {
+        let queues = wire.on_way.get_mut(end);
+        let Some((_, frame)) = queues.and_then(|queues| queues.of_mut(channel).pop_front()) else {
             return Ok(None);
         };
         let [dialer, listener] = wire.ends;
@@ -436,20 +499,22 @@ impl Net {
             (listener, dialer)
         };
         let was_written = wire.written.get_mut(end).is_some_and(|written| {
+            let written = written.of_mut(channel);
             let was = *written > 0;
             *written = written.saturating_sub(1);
             was
         });
         if !was_written && let Some(hub) = &mut self.seat(from)?.hub {
-            hub.sent(link);
+            hub.sent(link, channel);
             // The driver has room for more now.
             self.release(from)?;
         }
-        Ok(Some((to, frame)))
+        Ok(Some((to, (channel, frame))))
     }
 
-    /// Has the driver write the first `count` frames on their way to an end.
-    pub fn written(&mut self, link: LinkId, end: usize, count: usize) {
+    /// Has the driver write the first `count` frames of a channel on their way
+    /// to an end.
+    pub fn written(&mut self, link: LinkId, end: usize, channel: Channel, count: usize) {
         let Some(wire) = self.wires.get_mut(&link) else {
             return;
         };
@@ -458,18 +523,24 @@ impl Net {
         let Some(written) = wire.written.get_mut(end) else {
             return;
         };
+        let written = written.of_mut(channel);
         let more = count.saturating_sub(*written);
         *written = count.max(*written);
         let seat = self.seats.get_mut(from);
         if let Some(hub) = seat.and_then(|seat| seat.hub.as_mut()) {
             for _ in 0..more {
-                hub.sent(link);
+                hub.sent(link, channel);
             }
         }
     }
 
     /// Hands a frame to a hub, without a release.
-    pub fn hand(&mut self, link: LinkId, to: usize, frame: &[u8]) -> Outcome {
+    pub fn hand(
+        &mut self,
+        link: LinkId,
+        to: usize,
+        (channel, frame): &(Channel, Vec<u8>),
+    ) -> Outcome {
         let kind = frame
             .get(8..)
             .and_then(|rest| rest.get(..usize::from(*frame.get(7)?)))
@@ -478,7 +549,7 @@ impl Net {
         let count = self.frames.entry(kind).or_default();
         *count = count.saturating_add(1);
         let now = self.clock.get();
-        self.hub(to)?.received(link, frame, now);
+        self.hub(to)?.received(link, *channel, frame, now);
         Ok(())
     }
 

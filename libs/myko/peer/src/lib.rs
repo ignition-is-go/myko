@@ -1,5 +1,5 @@
 //! What two Myko nodes say to each other, over any connection that carries
-//! frames in order.
+//! frames in order on a few channels.
 //!
 //! A [`Hub`] owns a node and knows its connections. It opens no socket, reads
 //! no clock and starts no thread. A driver hands it what arrived and sends
@@ -8,12 +8,14 @@
 
 #![forbid(unsafe_code)]
 
+mod channel;
 mod frame;
 mod held;
 mod hub;
 mod options;
 mod turns;
 
+pub use channel::{Channel, Each};
 pub use frame::{Binding, End, Frame, Front, Hello, News, OVERHEAD, Outcome, Proved, Terms};
 pub use held::Held;
 pub use hub::{

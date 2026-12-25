@@ -8,12 +8,12 @@ use std::collections::BTreeSet;
 
 use common::{
     Net, Outcome, TestHub, group,
-    hand::{BINDING, Hand, LINK, RUN, alone, asks, closed, frames, proof, terms, walk_of},
+    hand::{BINDING, Hand, LINK, RUN, alone, asks, closed, frames, proof, terms, walk_of, wrote},
     options, pair,
 };
 use myko_entry::{Ask, Keypair, Part, Reply, Root, Signer as _, WallTime};
 use myko_peer::{
-    About, Admit, Closing, End, Event, Frame, Front, Limit, LinkId, News, Options, Out,
+    About, Admit, Channel, Closing, End, Event, Frame, Front, Limit, LinkId, News, Options, Out,
     Outcome as Given, kind,
 };
 
@@ -58,7 +58,7 @@ fn a_listener_says_nothing_before_the_dialer_proved_a_key() -> Outcome {
         assert!(hub.peers().iter().all(|peer| peer.link.is_none()));
     }
     hub.attach(LINK, BINDING, None, None, 0);
-    hub.received(LINK, b"garbage", 0);
+    hub.received(LINK, Channel::First, b"garbage", 0);
     assert_eq!(hub.release(0).out, [Out::Close(LINK, Closing::Refused)]);
     // The right proof is answered.
     let released = hand.enter(hub);
@@ -201,7 +201,7 @@ fn nothing_leaves_when_the_flush_failed() -> Outcome {
             let Some((to, frame)) = net.take(link, end)? else {
                 break;
             };
-            if to == 0 && !common::given_in(&frame).is_empty() {
+            if to == 0 && !common::given_in(&frame.1).is_empty() {
                 let mut disk = net.seat(0)?.disk.0.borrow_mut();
                 disk.left = Some(0);
                 disk.stores_failing = stores_failing;
@@ -284,15 +284,15 @@ fn limits_hold() -> Outcome {
     // Too long for a stranger, then for a guest.
     hub.attach(LINK, BINDING, None, None, 0);
     assert_eq!(hub.longest(LINK), 1024);
-    hub.received(LINK, &[0; 1025], 0);
+    hub.received(LINK, Channel::First, &[0; 1025], 0);
     assert_eq!(closed(&hub.release(0)), [Closing::TooLong]);
     hand.come(hub);
     assert_eq!(hub.longest(LINK), 64 * 1024);
-    hub.received(LINK, &vec![0; 64 * 1024 + 1], 0);
+    hub.received(LINK, Channel::First, &vec![0; 64 * 1024 + 1], 0);
     assert_eq!(closed(&hub.release(0)), [Closing::TooLong]);
     // Garbage from a guest.
     hand.come(hub);
-    hub.received(LINK, b"garbage", 0);
+    hub.received(LINK, Channel::First, b"garbage", 0);
     assert_eq!(closed(&hub.release(0)), [Closing::Garbage]);
     // A second proof.
     hand.come(hub);
@@ -343,10 +343,10 @@ fn a_peer_that_reads_no_answers_is_cut_off() -> Outcome {
         body: Vec::new(),
     };
     for id in 0..8 {
-        hub.received(LINK, &ask(id).encode(), 1);
+        hub.received(LINK, Channel::First, &ask(id).encode(), 1);
     }
     assert_eq!(closed(&hub.release(1)), []);
-    hub.received(LINK, &ask(9).encode(), 1);
+    hub.received(LINK, Channel::First, &ask(9).encode(), 1);
     assert_eq!(closed(&hub.release(1)), [Closing::TooMany]);
     Ok(())
 }
@@ -483,7 +483,7 @@ fn messages_that_want_no_answer_do_not_pile_up() -> Outcome {
     assert!(!hub.tell(&peer, "live", vec![0; 90]));
     hub.release(1);
     assert!(!hub.tell(&peer, "live", vec![0; 90]));
-    hub.sent(LINK);
+    wrote(hub);
     assert!(hub.tell(&peer, "live", vec![0; 90]));
     Ok(())
 }
@@ -635,10 +635,15 @@ fn lies_in_news_cost_little_and_change_nothing() -> Outcome {
                 assert!(Ask::decode(&body).is_ok());
                 Given::Body(Reply::Nothing.encode())
             };
-            hub.received(LINK, &Frame::Answer { id, outcome }.encode(), now);
+            hub.received(
+                LINK,
+                Channel::First,
+                &Frame::Answer { id, outcome }.encode(),
+                now,
+            );
             let released = hub.release(now);
             for _ in &released.out {
-                hub.sent(LINK);
+                wrote(hub);
             }
             pending.extend(asks(&released));
         }
@@ -655,10 +660,10 @@ fn lies_in_news_cost_little_and_change_nothing() -> Outcome {
             body: news,
         };
         now = now.saturating_add(1);
-        hub.received(LINK, &frame.encode(), now);
+        hub.received(LINK, Channel::First, &frame.encode(), now);
         let released = hub.release(now);
         for _ in &released.out {
-            hub.sent(LINK);
+            wrote(hub);
         }
         pending.extend(asks(&released));
         assert_eq!(closed(&released), []);

@@ -2,8 +2,8 @@
 
 use myko_entry::{Keypair, PublicKey, Root, Signer as _};
 use myko_peer::{
-    Binding, Closing, End, Event, Frame, Hello, LinkId, Options, Out, Outcome as Given, Released,
-    Terms, kind,
+    Binding, Channel, Closing, End, Event, Frame, Hello, LinkId, Options, Out, Outcome as Given,
+    Released, Terms, kind,
 };
 
 use super::{Net, Outcome, TestHub, seed};
@@ -52,11 +52,11 @@ impl Hand {
     }
 
     pub fn give_at(&self, hub: &mut TestHub, frame: &Frame, now: u64) -> Released {
-        hub.received(self.link, &frame.encode(), now);
+        hub.received(self.link, Channel::First, &frame.encode(), now);
         let released = hub.release(now);
         for out in &released.out {
-            if let Out::Send(link, _) = out {
-                hub.sent(*link);
+            if let Out::Send(link, channel, _) = out {
+                hub.sent(*link, *channel);
             }
         }
         released
@@ -100,7 +100,10 @@ pub fn terms() -> Terms {
         whole_bytes: 1 << 24,
         reply_bytes: 1 << 16,
         asks: 8,
-        kinds: vec![kind::WALK.to_owned(), kind::NEWS.to_owned()],
+        answer_ms: 0,
+        kinds: [kind::WALK, kind::NEWS, kind::REMOVAL]
+            .map(str::to_owned)
+            .to_vec(),
     }
 }
 
@@ -109,8 +112,8 @@ pub fn frames(released: &Released) -> Vec<Frame> {
         .out
         .iter()
         .filter_map(|out| match out {
-            Out::Send(_, bytes) => Frame::decode(bytes).ok(),
-            Out::Close(..) | Out::Longest(..) => None,
+            Out::Send(_, _, bytes) => Frame::decode(bytes).ok(),
+            Out::Close(..) | Out::Longest(..) | Out::Ready(_) => None,
         })
         .collect()
 }
@@ -128,7 +131,7 @@ pub fn closed(released: &Released) -> Vec<Closing> {
 pub fn told(released: &Released) -> Vec<Closing> {
     let closings = released.out.iter().filter_map(|out| match out {
         Out::Close(_, why) => Some(*why),
-        Out::Send(..) | Out::Longest(..) => None,
+        Out::Send(..) | Out::Longest(..) | Out::Ready(_) => None,
     });
     closings.collect()
 }
@@ -157,4 +160,11 @@ pub fn walk_of(net: &Net, by: usize, root: Root, from: PublicKey) -> Outcome<Vec
     let node = net.node(by)?;
     let mut walk = node.walk(root, from)?;
     Ok(node.ask(&mut walk, 4096)?.ok_or("nothing to ask")?)
+}
+
+/// Has the driver write one frame of each channel.
+pub fn wrote(hub: &mut TestHub) {
+    for channel in Channel::ALL {
+        hub.sent(LINK, channel);
+    }
 }

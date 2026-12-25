@@ -4,6 +4,7 @@ mod link;
 mod meter;
 mod open;
 mod places;
+mod removals;
 mod walks;
 
 use std::{
@@ -16,6 +17,7 @@ use myko_journal::{Journal, JournalError, Record};
 use myko_node::{Build, Env, Identity, Node, Taken};
 
 use crate::{
+    channel::Channel,
     frame::{Binding, End, Frame, Front, OVERHEAD, Outcome, Proved, Terms},
     held::Held,
     options::{Limit, Options},
@@ -33,6 +35,9 @@ pub mod kind {
     pub const WALK: &str = "myko/walk/1";
     /// Which roots changed at the sender. Answered when it is taken in.
     pub const NEWS: &str = "myko/news/1";
+    /// An entry that removes something: a [`myko_entry::Delivery`]. It wants
+    /// no answer. A walk brings it too, so one that is lost only comes later.
+    pub const REMOVAL: &str = "myko/removal/1";
     /// Kept for the votes of a strict commit. Not built.
     pub const VOTE: &str = "myko/vote/1";
     /// Kept for sessions. Not built.
@@ -103,10 +108,14 @@ pub enum Closing {
 /// What the driver is to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Out {
-    Send(LinkId, Vec<u8>),
+    Send(LinkId, Channel, Vec<u8>),
     /// From now on read frames of up to this many bytes. The peer is told of
     /// it by a frame that comes after this.
     Longest(LinkId, usize),
+    /// From now on give what comes on the other channels too. Before this
+    /// only [`Channel::First`] may be read. What the peer takes is said
+    /// there, and an ask that overtook it could not be answered.
+    Ready(LinkId),
     /// Close the connection, and give the text of this to the other end.
     /// Nothing sent on it before needs to arrive.
     Close(LinkId, Closing),
@@ -429,6 +438,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let before = self.journal.take_stored();
         let given = work(&mut self.node);
         let after = self.journal.take_stored();
+        let removals = self.removals_in(&after.records);
         // NOTE(ts): a walk that is under way took what was wanted before, so
         // its next reply would be read against the wrong wants.
         if after.notes {
@@ -438,6 +448,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         self.heed(before.records);
         self.heed(after.records);
+        self.pass_on(&removals);
         given
     }
 
@@ -644,13 +655,18 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         }
         let late = |since: u64, limit: u64| now.saturating_sub(since) >= limit;
-        let mut silent = Vec::new();
+        let (mut silent, mut hearing) = (Vec::new(), Vec::new());
         for (id, link) in &self.links {
             match &link.stage {
                 Stage::Open(open) => {
+                    // NOTE(ts): an answer can come only after the ask is there
+                    // and after what is before it on the line. So no ask has
+                    // a clock of its own while anything comes.
                     let first = open.pending.values().map(|pending| pending.at).min();
-                    if first.is_some_and(|at| late(at, self.options.answer_ms)) {
+                    if first.is_some_and(|at| late(at.max(link.heard), self.options.answer_ms)) {
                         silent.push(*id);
+                    } else if let Some(bytes) = link.unsaid(now) {
+                        hearing.push((*id, bytes));
                     }
                 }
                 Stage::Listening | Stage::Dialed(_) => {
@@ -662,6 +678,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         for link in silent {
             self.close(link, Closing::Silent);
+        }
+        for (link, bytes) in hearing {
+            self.hand(link, &Frame::Hearing { bytes });
         }
         if late(self.seen_at, self.options.seen_ms) {
             self.seen_at = now;
@@ -710,11 +729,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             body,
         }
         .encode();
-        let told = link.told.saturating_add(size);
+        let channel = self.options.channel(kind);
+        let told = link.told(channel).saturating_add(size);
         if told > self.options.tell_bytes || frame.len() > link.whole_bytes() {
             return false;
         }
-        link.put(kind, frame, None, size);
+        link.put(channel, kind, frame, None, size);
         true
     }
 
@@ -747,7 +767,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             kind: kind.to_owned(),
             body,
         };
-        link.put(kind, frame.encode(), None, 0);
+        link.put(self.options.channel(kind), kind, frame.encode(), None, 0);
         Some(ask)
     }
 
@@ -818,7 +838,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             whole_bytes: size(self.longest_whole(id)),
             reply_bytes: size(self.options.reply_bytes),
             asks: size(self.options.asks),
-            kinds: [kind::WALK, kind::NEWS]
+            answer_ms: self.options.answer_ms,
+            kinds: [kind::WALK, kind::NEWS, kind::REMOVAL]
                 .into_iter()
                 .map(str::to_owned)
                 .chain(self.handlers.keys().cloned())
@@ -876,13 +897,33 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.close(id, why);
     }
 
-    /// The driver took the oldest frame of a connection that was not yet
-    /// taken, and is about to write it. It says so before the first byte
-    /// leaves, so an answer is counted as given before the peer can ask
-    /// again.
-    pub fn sent(&mut self, id: LinkId) {
+    /// The driver took the oldest frame of a channel that was not yet taken,
+    /// and is about to write it. It says so before the first byte leaves, so
+    /// an answer is counted as given before the peer can ask again.
+    pub fn sent(&mut self, id: LinkId, channel: Channel) {
         if let Some(link) = self.links.get_mut(&id) {
-            link.taken();
+            link.taken(channel);
+        }
+    }
+
+    /// The driver has `bytes` bytes of a frame that is not whole yet. It says
+    /// so now and then while a long one arrives, since a line on which
+    /// something comes is not silent. A peer that proved no key gets no more
+    /// time by it.
+    pub fn moved(&mut self, id: LinkId, channel: Channel, bytes: usize, now: u64) {
+        if let Some(link) = self.links.get_mut(&id)
+            && matches!(link.stage, Stage::Open(_))
+        {
+            link.came(channel, bytes, false, now);
+        }
+    }
+
+    /// A whole frame of the connection waits for its turn at the driver. So
+    /// what is late is this node, and not the peer.
+    pub fn waits(&mut self, id: LinkId, now: u64) {
+        if let Some(link) = self.links.get_mut(&id) {
+            link.heard = now;
+            link.since = now;
         }
     }
 
@@ -933,8 +974,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         });
     }
 
-    /// Takes one frame that arrived.
-    pub fn received(&mut self, id: LinkId, bytes: &[u8], now: u64) {
+    /// Takes one frame that arrived on a channel. The first of a connection
+    /// comes on [`Channel::First`], and none on another before
+    /// [`Out::Ready`].
+    pub fn received(&mut self, id: LinkId, channel: Channel, bytes: &[u8], now: u64) {
         self.now = now;
         if self.stopped.is_some() || !self.links.contains_key(&id) {
             return;
@@ -947,7 +990,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         };
         let frame = Frame::decode(bytes);
         let peer = match &link.stage {
+            Stage::Open(open) if channel != Channel::First && open.terms.is_none() => {
+                return self.close(id, Closing::Garbage);
+            }
             Stage::Open(open) => open.key,
+            Stage::Listening | Stage::Dialed(_) if channel != Channel::First => {
+                return self.close(id, Closing::Refused);
+            }
             Stage::Listening | Stage::Dialed(_) => {
                 let (end, binding) = (link.end, link.binding);
                 // NOTE(ts): who it says it is comes first, since that costs
@@ -962,13 +1011,18 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             }
         };
         link.count(bytes.len());
+        if let Ok(Frame::Hearing { bytes }) = frame {
+            return link.is_heard(bytes, now);
+        }
+        link.came(channel, bytes.len(), true, now);
         self.journal.hold();
         match frame {
-            Ok(Frame::Part {
-                answers,
-                left,
-                bytes,
-            }) => self.take_part(id, &peer, answers, left, bytes),
+            Ok(Frame::Hello(_) | Frame::Terms(_)) if channel != Channel::First => {
+                self.close(id, Closing::Garbage);
+            }
+            Ok(Frame::Part { left, bytes }) => {
+                self.take_part((id, channel), &peer, left, bytes);
+            }
             Ok(frame) => self.take_frame(id, &peer, frame),
             Err(_) => self.close(id, Closing::Garbage),
         }
@@ -978,24 +1032,18 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// whole.
     fn take_part(
         &mut self,
-        id: LinkId,
+        (id, channel): (LinkId, Channel),
         peer: &PublicKey,
-        answers: Option<u64>,
         left: u64,
         bytes: Vec<u8>,
     ) {
-        let (now, most) = (self.now, self.longest_whole(id));
+        let most = self.longest_whole(id);
         let Some(open) = self.opened(id) else {
             return;
         };
-        // NOTE(ts): a long answer on a slow line is no silence. There is an
-        // end to it, since each part has a byte at the least.
-        let asked = answers.and_then(|ask| open.pending.get_mut(&ask));
-        if let Some(pending) = asked {
-            pending.at = now;
-        }
+        let partial = open.partial.of_mut(channel);
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let mut whole = match open.partial.take() {
+        let mut whole = match partial.take() {
             Some(partial) if partial.left != size.saturating_add(left) => {
                 return self.close(id, Closing::Garbage);
             }
@@ -1009,12 +1057,14 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if usize::try_from(total).is_ok_and(|total| total > most) {
             return self.close(id, Closing::TooLong);
         }
+        // NOTE(ts): there is an end to a message, since each part has a byte
+        // at the least.
         if bytes.is_empty() {
             return self.close(id, Closing::Garbage);
         }
         whole.extend(bytes);
         if left > 0 {
-            open.partial = Some(Partial { bytes: whole, left });
+            *partial = Some(Partial { bytes: whole, left });
             return;
         }
         match Frame::decode(&whole) {
@@ -1029,8 +1079,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         match frame {
             Frame::Hello(_) | Frame::Part { .. } => self.close(id, Closing::Garbage),
             Frame::Terms(terms) => {
-                if let Some(open) = self.opened(id) {
-                    open.terms = Some(terms);
+                if let Some(open) = self.opened(id)
+                    && open.terms.replace(terms).is_none()
+                    && let Some(link) = self.links.get_mut(&id)
+                {
+                    link.tell_driver(Out::Ready(id));
+                    self.loud.insert(id);
                 }
             }
             Frame::Ask {
@@ -1040,12 +1094,17 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             } => self.answer(id, peer, ask, &kind, &body),
             Frame::Answer { id: ask, outcome } => self.answered(id, peer, ask, outcome),
             Frame::Tell { kind, body } => {
-                if self.meters.pass(&kind, peer, self.now).is_ok() {
+                if self.meters.pass(&kind, peer, self.now).is_err() {
+                    return;
+                }
+                if kind == kind::REMOVAL {
+                    self.take_removal(id, &body);
+                } else {
                     // NOTE(ts): a failure of the journal shows at the flush.
                     self.handle(&kind, peer, &body);
                 }
             }
-            Frame::Unknown(_) => {}
+            Frame::Hearing { .. } | Frame::Unknown(_) => {}
         }
     }
 
@@ -1063,7 +1122,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         let space = self.options.reply_bytes.min(link.reply_bytes());
         if let Err(wait) = self.meters.pass(kind, peer, self.now) {
-            return self.put_answer(id, place, ask, Outcome::Later(wait));
+            return self.put_answer(id, (kind, place), ask, Outcome::Later(wait));
         }
         let given = match kind {
             kind::WALK => {
@@ -1086,10 +1145,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             Ok(None) => Outcome::UnknownKind,
             Ok(Some(body)) => Outcome::Body(body),
         };
-        self.put_answer(id, place, ask, outcome);
+        self.put_answer(id, (kind, place), ask, outcome);
     }
 
-    fn put_answer(&mut self, id: LinkId, place: &str, ask: u64, outcome: Outcome) {
+    fn put_answer(&mut self, id: LinkId, (kind, place): (&str, &str), ask: u64, outcome: Outcome) {
         let Some(link) = self.links.get_mut(&id) else {
             return;
         };
@@ -1102,7 +1161,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             let outcome = Outcome::TooLong(u64::try_from(size).unwrap_or(u64::MAX));
             frame = Frame::Answer { id: ask, outcome }.encode();
         }
-        link.put(place, frame, Some(ask), 0);
+        let channel = if kind == kind::WALK && frame.len() > self.options.short_bytes {
+            Channel::Bulk
+        } else {
+            self.options.channel(kind)
+        };
+        link.put(channel, place, frame, Some(ask), 0);
     }
 
     fn answered(&mut self, id: LinkId, peer: &PublicKey, ask: u64, outcome: Outcome) {

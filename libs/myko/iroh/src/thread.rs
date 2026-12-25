@@ -15,7 +15,7 @@ use iroh::{
 };
 use myko_entry::Signer;
 use myko_journal::{Journal, JournalError};
-use myko_peer::{Class, Closing, Event, Hub, LinkId, Origin, Out, Turns};
+use myko_peer::{Channel, Class, Closing, Each, Event, Hub, LinkId, Origin, Out, Turns};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -27,8 +27,13 @@ use crate::{
 /// A connection as this thread holds it.
 struct Line {
     connection: Connection,
-    frames: mpsc::UnboundedSender<Vec<u8>>,
+    frames: Each<mpsc::UnboundedSender<Vec<u8>>>,
+    ready: Option<oneshot::Sender<()>>,
     longest: Arc<AtomicUsize>,
+    /// Whether [`Channel::First`] had the last turn, and which of the others
+    /// had one last.
+    was_first: bool,
+    last: Option<Channel>,
 }
 
 /// The frames that were taken, each with who waits to read the next.
@@ -203,6 +208,11 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             if self.ticked.elapsed() >= every {
                 self.ticked = Instant::now();
                 let now = self.clock.now();
+                for (id, lane) in &self.lanes {
+                    if lane.has_frame() {
+                        self.hub.waits(*id, now);
+                    }
+                }
                 self.hub.tick(now);
                 self.say_turned_away();
                 load.tick = self.ticked.elapsed();
@@ -269,15 +279,25 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             // It was closed here, and its task did not know yet.
             return;
         }
-        for _ in 0..std::mem::take(&mut new.taken) {
-            self.hub.sent(id);
+        let now = self.clock.now();
+        for channel in Channel::ALL {
+            for _ in 0..*new.taken.of(channel) {
+                self.hub.sent(id, channel);
+            }
+            if let Some(bytes) = *new.moved.of(channel) {
+                self.hub.moved(id, channel, bytes, now);
+            }
         }
-        if new.fresh.is_none() && new.frame.is_none() && new.broke.is_none() && !new.closed {
+        if new.fresh.is_none() && !new.has_frame() && new.broke.is_none() && !new.closed {
             return;
         }
         let lane = self.lanes.entry(id).or_default();
         lane.fresh = new.fresh.or_else(|| lane.fresh.take());
-        lane.frame = new.frame.or_else(|| lane.frame.take());
+        for channel in Channel::ALL {
+            if let Some(frame) = new.frames.of_mut(channel).take() {
+                *lane.frames.of_mut(channel) = Some(frame);
+            }
+        }
         lane.broke = new.broke.or(lane.broke);
         lane.closed |= new.closed;
         self.turns.wait(class, id);
@@ -319,11 +339,12 @@ impl<J: Journal, S: Signer> Owner<J, S> {
         writers
     }
 
-    /// One turn of a connection: it is let in, one frame of it is heard, and
-    /// it is let go when it is gone.
-    fn serve(&mut self, id: LinkId, lane: Lane, read: &mut Taken) {
+    /// One turn of a connection: it is let in, and one frame of it is heard,
+    /// whichever channel that is on. It is let go when it is gone and all of
+    /// it was heard.
+    fn serve(&mut self, id: LinkId, mut lane: Lane, read: &mut Taken) {
         let now = self.clock.now();
-        if let Some(fresh) = lane.fresh {
+        if let Some(fresh) = lane.fresh.take() {
             let from = fresh.connection.remote_id();
             self.comers.leave(id, from);
             if lane.closed && fresh.dialed.is_none() {
@@ -336,6 +357,9 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                 Line {
                     connection: fresh.connection,
                     frames: fresh.frames,
+                    ready: Some(fresh.ready),
+                    was_first: false,
+                    last: None,
                     longest: fresh.longest,
                 },
             );
@@ -343,8 +367,23 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             self.hub
                 .attach(id, fresh.binding, Some(origin), fresh.dialed, now);
         }
-        if let Some(arrived) = lane.frame {
-            self.hear(id, arrived, read);
+        let Some(open) = self.lines.get_mut(&id) else {
+            return;
+        };
+        let has_some = |channel| lane.frames.of(channel).is_some();
+        if let Some(channel) = Channel::next(open.was_first, open.last, has_some) {
+            open.was_first = channel == Channel::First;
+            if !open.was_first {
+                open.last = Some(channel);
+            }
+            if let Some(arrived) = lane.frames.of_mut(channel).take() {
+                self.hear((id, channel), arrived, read);
+            }
+        }
+        if lane.has_frame() {
+            self.turns.wait(self.hub.class(id), id);
+            self.lanes.insert(id, lane);
+            return;
         }
         if let Some(why) = lane.broke {
             self.hub.broke(id, why, now);
@@ -355,11 +394,11 @@ impl<J: Journal, S: Signer> Owner<J, S> {
         }
     }
 
-    fn hear(&mut self, id: LinkId, arrived: Arrived, read: &mut Taken) {
+    fn hear(&mut self, (id, channel): (LinkId, Channel), arrived: Arrived, read: &mut Taken) {
         let now = self.clock.now();
         match arrived.read {
             Read::Proof(proof) => self.hub.proved(id, proof, now),
-            Read::Frame(bytes) => self.hub.received(id, &bytes, now),
+            Read::Frame(bytes) => self.hub.received(id, channel, &bytes, now),
         }
         read.push((id, arrived.next));
     }
@@ -380,9 +419,15 @@ impl<J: Journal, S: Signer> Owner<J, S> {
         let released = self.hub.release(now);
         for out in released.out {
             match out {
-                Out::Send(id, bytes) => {
+                Out::Send(id, channel, bytes) => {
                     if let Some(line) = self.lines.get(&id) {
-                        line.frames.send(bytes).ok();
+                        line.frames.of(channel).send(bytes).ok();
+                    }
+                }
+                Out::Ready(id) => {
+                    let line = self.lines.get_mut(&id);
+                    if let Some(ready) = line.and_then(|line| line.ready.take()) {
+                        ready.send(()).ok();
                     }
                 }
                 Out::Longest(id, most) => {

@@ -1,6 +1,7 @@
 //! What an operator can set about the connections themselves.
 
 use iroh::endpoint::{QuicTransportConfig, QuicTransportConfigBuilder, VarInt};
+use myko_peer::Channel;
 
 /// Limits and times, besides those of [`myko_peer::Options`]. A time is in
 /// milliseconds. 0 is no limit in every one of them.
@@ -22,10 +23,14 @@ pub struct Options {
     /// How long one dial may take at the most. The endpoint has a limit of
     /// its own.
     pub dial_ms: u64,
-    /// How long the rest of a frame may take after its first bytes.
+    /// For how long nothing may come on a connection in the middle of a
+    /// frame. A frame that comes slowly may take as long as it takes.
     pub frame_ms: u64,
-    /// How many bytes a peer may have on their way that this node has not
-    /// read.
+    /// How many bytes a peer may have on their way on each channel that this
+    /// node has not read. The endpoint says it to the peer in the handshake,
+    /// so it holds only for an endpoint that is made with
+    /// [`Options::transport`]. For all channels together it is as much for
+    /// each, which holds for every endpoint.
     pub window_bytes: u32,
     /// The same before the peer proved its key. The endpoint says it to the
     /// peer in the handshake and cannot take it back, so it holds only for an
@@ -94,15 +99,47 @@ impl Options {
     /// it sets one of its own on the connection.
     #[must_use]
     pub fn transport(&self) -> QuicTransportConfigBuilder {
-        QuicTransportConfig::builder().receive_window(window(self.stranger_window_bytes))
+        QuicTransportConfig::builder()
+            .receive_window(window(self.stranger_window_bytes))
+            .stream_receive_window(window(self.window_bytes))
+    }
+
+    /// What a connection may send that proved its key: enough that one
+    /// channel which is not read takes nothing from the others.
+    pub(crate) fn all_channels(&self) -> VarInt {
+        let channels = u64::try_from(Channel::ALL.len()).unwrap_or(1);
+        let all = u64::from(self.window_bytes).saturating_mul(channels);
+        if all == 0 {
+            VarInt::MAX
+        } else {
+            VarInt::from_u64(all).unwrap_or(VarInt::MAX)
+        }
     }
 }
 
 /// A window of so many bytes, where 0 is no limit.
-pub const fn window(bytes: u32) -> VarInt {
+const fn window(bytes: u32) -> VarInt {
     if bytes == 0 {
         VarInt::MAX
     } else {
         VarInt::from_u32(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::endpoint::VarInt;
+
+    use super::Options;
+
+    #[test]
+    fn a_channel_that_is_not_read_leaves_the_others_theirs() {
+        let mut options = Options {
+            window_bytes: 1000,
+            ..Options::default()
+        };
+        assert_eq!(options.all_channels(), VarInt::from_u32(4000));
+        options.window_bytes = 0;
+        assert_eq!(options.all_channels(), VarInt::MAX);
     }
 }

@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::PublicKey;
 
+use crate::{channel::Channel, hub::kind};
+
 /// Whom a node lets in when they dial it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Admit {
@@ -80,13 +82,21 @@ pub struct Options {
     pub guest_bytes: usize,
     /// The longest ask, answer or message from a peer that is named here or
     /// may read a root. One that is longer than a frame comes in parts, one
-    /// after another, so this is all that is held for one peer in parts.
+    /// after another on each channel, so this is all that is held for one
+    /// peer in parts of one channel.
     pub whole_bytes: usize,
-    /// How many bytes for one peer the driver has at a time, besides the
-    /// frame it writes. The rest waits here, where the kinds take turns. A
-    /// message that is longer than this goes in parts, so that a short one of
-    /// another kind can go in between.
+    /// How many bytes for one peer and channel the driver has at a time,
+    /// besides the frame it writes. The rest waits here, where the kinds take
+    /// turns. A message that is longer than this goes in parts, so that a
+    /// short one of another kind can go in between.
     pub ahead_bytes: usize,
+    /// The longest answer of a walk that goes on [`Channel::Walk`]. A longer
+    /// one goes on [`Channel::Bulk`], so that it holds up no short one.
+    pub short_bytes: usize,
+    /// The channel of a kind that is not to have the one it has by itself.
+    /// Both ends should have the same here. A message is taken on whichever
+    /// channel it comes.
+    pub channels: BTreeMap<String, Channel>,
     /// The bytes of entries in one reply, whether this node gives it or asks
     /// for it. The smaller of what the two nodes say holds. A single entry
     /// that is longer goes alone.
@@ -94,7 +104,8 @@ pub struct Options {
     /// How many asks of each kind one peer may have open here, and this node
     /// there. The kinds take no places from each other.
     pub asks: usize,
-    /// How many bytes of messages that want no answer may wait for one peer.
+    /// How many bytes of messages that want no answer may wait for one peer
+    /// on one channel.
     pub tell_bytes: usize,
     /// The limit of a kind for each peer. A kind that is not in here has the
     /// one it was given with [`crate::Hub::on`]. Walks and news have none
@@ -107,7 +118,11 @@ pub struct Options {
     /// How many peers may be connected that are not named here and may read
     /// nothing here.
     pub guests: usize,
-    /// How long a peer has to answer. One that does not is cut off.
+    /// How many of these may come from one endpoint.
+    pub guests_each: usize,
+    /// How long nothing may come of a peer that owes an answer. Then it is cut
+    /// off. While anything comes, or the peer says that it still gets what
+    /// this node sends, the line is slow and not silent.
     pub answer_ms: u64,
     /// How often a node walks every root again though no news came. News is
     /// not lost while a connection lives, so this is a second line.
@@ -143,11 +158,14 @@ impl Default for Options {
             reply_bytes: 256 * 1024,
             whole_bytes: 64 * 1024 * 1024,
             ahead_bytes: 256 * 1024,
+            short_bytes: 16 * 1024,
+            channels: BTreeMap::new(),
             asks: 8,
             tell_bytes: 1024 * 1024,
             limits: BTreeMap::new(),
             strangers: 1024,
             guests: 64,
+            guests_each: 4,
             answer_ms: 30_000,
             refresh_ms: 60_000,
             rights: 1000,
@@ -172,11 +190,13 @@ impl Options {
             &mut self.guest_bytes,
             &mut self.whole_bytes,
             &mut self.ahead_bytes,
+            &mut self.short_bytes,
             &mut self.reply_bytes,
             &mut self.asks,
             &mut self.tell_bytes,
             &mut self.strangers,
             &mut self.guests,
+            &mut self.guests_each,
             &mut self.rights,
         ] {
             if *size == 0 {
@@ -199,6 +219,17 @@ impl Options {
             self.lull_after = u32::MAX;
         }
         self
+    }
+
+    /// The channel that messages of a kind take.
+    #[must_use]
+    pub fn channel(&self, of: &str) -> Channel {
+        let own = || match of {
+            kind::VOTE | kind::SESSION | kind::REMOVAL => Channel::First,
+            kind::WALK | kind::NEWS => Channel::Walk,
+            _ => Channel::Live,
+        };
+        self.channels.get(of).copied().unwrap_or_else(own)
     }
 
     pub(crate) const fn patience(&self) -> Patience {

@@ -12,6 +12,7 @@ const ASK: &str = "myko/peer/ask/1";
 const ANSWER: &str = "myko/peer/answer/1";
 const TELL: &str = "myko/peer/tell/1";
 const PART: &str = "myko/peer/part/1";
+const HEARING: &str = "myko/peer/hearing/1";
 
 /// The bytes an ask or an answer takes besides its kind and its body, at the
 /// most. A part of one likewise.
@@ -42,6 +43,9 @@ pub struct Terms {
     pub reply_bytes: u64,
     /// How many asks of each kind it takes before it answered the first.
     pub asks: u64,
+    /// How long it waits for an answer while nothing comes. The other end
+    /// says more often than that what came of it, when it says nothing else.
+    pub answer_ms: u64,
     /// The kinds it answers and hears.
     pub kinds: Vec<String>,
 }
@@ -78,14 +82,19 @@ pub enum Frame {
         body: Vec<u8>,
     },
     /// A part of an ask, an answer or a message that is too long for one
-    /// frame. The parts of one come in order and are over before those of
-    /// another begin. Whole frames may come in between.
+    /// frame. On one channel the parts of one come in order and are over
+    /// before those of another begin. Whole frames may come in between.
     Part {
-        /// The ask that the whole answers, when it is an answer.
-        answers: Option<u64>,
         /// How many bytes are still to come.
         left: u64,
         bytes: Vec<u8>,
+    },
+    /// How much came of the other end on this connection, all channels
+    /// together. It is said while much comes and there is nothing to answer
+    /// yet, so that whoever waits for an answer knows that its ask is still
+    /// on its way.
+    Hearing {
+        bytes: u64,
     },
     /// A frame of a kind this version does not know.
     Unknown(String),
@@ -112,6 +121,7 @@ impl Frame {
                     .u64(terms.whole_bytes)
                     .u64(terms.reply_bytes)
                     .u64(terms.asks)
+                    .u64(terms.answer_ms)
                     .list(&terms.kinds, |writer, kind| {
                         writer.text(kind);
                     });
@@ -134,17 +144,13 @@ impl Frame {
                 writer = Writer::new(TELL);
                 writer.text(kind).bytes(body);
             }
-            Self::Part {
-                answers,
-                left,
-                bytes,
-            } => {
+            Self::Part { left, bytes } => {
                 writer = Writer::new(PART);
-                match answers {
-                    Some(id) => writer.tag(1).u64(*id),
-                    None => writer.tag(0),
-                };
                 writer.u64(*left).bytes(bytes);
+            }
+            Self::Hearing { bytes } => {
+                writer = Writer::new(HEARING);
+                writer.u64(*bytes);
             }
             Self::Unknown(kind) => writer = Writer::new(kind),
         }
@@ -174,6 +180,7 @@ impl Frame {
                 whole_bytes: reader.u64("the longest message")?,
                 reply_bytes: reader.u64("the size of a reply")?,
                 asks: reader.u64("the asks")?,
+                answer_ms: reader.u64("the wait for an answer")?,
                 kinds: reader.list("the kinds", |reader| Ok(reader.text("a kind")?.to_owned()))?,
             }),
             ASK => Self::Ask {
@@ -201,18 +208,11 @@ impl Frame {
                 body: reader.bytes("the message")?.to_vec(),
             },
             PART => Self::Part {
-                answers: match reader.tag("whether the whole is an answer")? {
-                    0 => None,
-                    1 => Some(reader.u64("the id")?),
-                    tag => {
-                        return Err(Malformed::UnknownTag {
-                            what: "whether the whole is an answer",
-                            tag,
-                        });
-                    }
-                },
                 left: reader.u64("what is left")?,
                 bytes: reader.bytes("the part")?.to_vec(),
+            },
+            HEARING => Self::Hearing {
+                bytes: reader.u64("what came")?,
             },
             kind => return Ok(Self::Unknown(kind.to_owned())),
         };

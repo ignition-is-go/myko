@@ -17,21 +17,23 @@ use iroh::{
     protocol::Router,
 };
 use myko_entry::{
-    FoundPrincipal, Keypair, Member, Millis, NodeId, NodeList, Part, PublicKey, Root, Signer as _,
-    WallTime,
+    ChainId, EntryId, FoundPrincipal, Keypair, Member, Millis, NodeId, NodeList, Part, PublicKey,
+    Root, Sequence, Signer as _, Starts, WallTime,
 };
 use myko_iroh::{ALPN, Options, Peering};
+use myko_journal::{Journal, JournalError, Note, Noted, Record};
 use myko_journal_redb::RedbJournal;
 use myko_node::{Build, Clock, Entropy, Env, Identity, Node};
-use myko_peer::{Held, Hub, Limit};
+use myko_peer::{Channel, Held, Hub, Limit, kind};
 use myko_proof_slice::{EVERY_ROLE, note, relaxed};
 
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 pub type Outcome<T = ()> = Result<T, Failure>;
-pub type Handle = Peering<RedbJournal, Keypair>;
-pub type TestNode = Node<Held<RedbJournal>, Keypair>;
+pub type Handle = Peering<Disk, Keypair>;
+pub type TestNode = Node<Held<Disk>, Keypair>;
 
 pub const SLOW: &str = "test/slow/1";
+pub const STORE: &str = "test/store/1";
 
 pub struct System;
 
@@ -92,6 +94,60 @@ pub struct Station {
     pub router: Router,
 }
 
+/// Has the disk of every node that is opened in `folder` from now on take so
+/// long for each thing it stores.
+pub fn slow_disk(folder: &Path, millis: u64) -> Outcome {
+    Ok(std::fs::write(folder.join(SLOW_DISK), millis.to_string())?)
+}
+
+const SLOW_DISK: &str = "slow-disk";
+
+/// A journal that takes longer to store than its disk does.
+pub struct Disk(RedbJournal, Duration);
+
+impl Journal for Disk {
+    fn start(&mut self) -> Result<Starts, JournalError> {
+        self.0.start()
+    }
+
+    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+        std::thread::sleep(self.1);
+        self.0.commit(batch)
+    }
+
+    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.0.note(notes)
+    }
+
+    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+        self.0.notes()
+    }
+
+    fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
+        self.0.entry(id)
+    }
+
+    fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
+        self.0.at(chain, number)
+    }
+
+    fn top(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
+        self.0.top(chain)
+    }
+
+    fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
+        self.0.chains()
+    }
+
+    fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
+        self.0.forks()
+    }
+
+    fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
+        self.0.set_aside()
+    }
+}
+
 /// Opens node `number` on the journal in `folder`.
 pub async fn station(folder: &Path, number: u8, port: u16, options: Options) -> Outcome<Station> {
     let endpoint = endpoint(number, port).await?;
@@ -116,6 +172,9 @@ pub async fn start(
     Ok(Peering::start(endpoint, options, move |options, run| {
         let journal = RedbJournal::open(&path, myko_journal_redb::Options::default())
             .map_err(|error| myko_journal::JournalError(error.to_string()))?;
+        let millis = std::fs::read_to_string(path.with_file_name(SLOW_DISK));
+        let millis = millis.ok().and_then(|text| text.parse().ok()).unwrap_or(0);
+        let journal = Disk(journal, Duration::from_millis(millis));
         let mut hub = Hub::open(
             Identity::first(keys(number)),
             journal,
@@ -135,6 +194,35 @@ pub async fn start(
         // Keeps the node's thread for as many milliseconds as it is told.
         hub.on(
             SLOW,
+            Limit::NONE,
+            Box::new(|_, _, body: &[u8]| {
+                let millis = body.first().copied().unwrap_or(0);
+                std::thread::sleep(Duration::from_millis(u64::from(millis)));
+                Ok(Vec::new())
+            }),
+        );
+        // Writes an entry under each root.
+        hub.on(
+            STORE,
+            Limit::NONE,
+            Box::new(|node, _, _| {
+                static COUNT: AtomicU64 = AtomicU64::new(0);
+                let number = COUNT.fetch_add(1, Ordering::Relaxed);
+                for root in node.roots() {
+                    if let Ok(draft) = relaxed(&format!("stored {number}"), "title", b"1") {
+                        node.write(root, draft).ok();
+                    }
+                }
+                Ok(Vec::new())
+            }),
+        );
+        hub.on(
+            kind::VOTE,
+            Limit::NONE,
+            Box::new(|_, _, body: &[u8]| Ok(body.to_vec())),
+        );
+        hub.on(
+            kind::LIVE,
             Limit::NONE,
             Box::new(|_, _, body: &[u8]| {
                 let millis = body.first().copied().unwrap_or(0);
@@ -300,6 +388,10 @@ pub struct Opened {
     pub connection: iroh::endpoint::Connection,
     pub send: iroh::endpoint::SendStream,
     pub receive: iroh::endpoint::RecvStream,
+    /// The channels that are not read. Dropping one ends the connection.
+    pub others: Vec<iroh::endpoint::RecvStream>,
+    /// Kept for as long as the connection, when nobody else does.
+    pub endpoint: Option<Endpoint>,
 }
 
 impl Stranger {
@@ -361,6 +453,8 @@ impl Stranger {
             connection,
             send,
             receive,
+            others: Vec::new(),
+            endpoint: None,
         })
     }
 
@@ -385,6 +479,30 @@ impl Opened {
         let length = u32::try_from(bytes.len())?.to_be_bytes();
         self.send.write_all(&length).await?;
         self.send.write_all(&bytes).await?;
+        Ok(())
+    }
+
+    /// Says what this end takes, and has [`Opened::hear`] read what comes on
+    /// [`Channel::Live`] from now on.
+    pub async fn take_channels(&mut self) -> Outcome {
+        let terms = myko_peer::Terms {
+            frame_bytes: 1 << 20,
+            whole_bytes: 1 << 20,
+            reply_bytes: 1 << 20,
+            asks: 8,
+            answer_ms: 0,
+            kinds: Vec::new(),
+        };
+        self.send(&myko_peer::Frame::Terms(terms)).await?;
+        for _ in 0..3 {
+            let mut stream = self.connection.accept_uni().await?;
+            let mut number = [0];
+            stream.read_exact(&mut number).await?;
+            if number == [Channel::Live.number()] {
+                std::mem::swap(&mut self.receive, &mut stream);
+            }
+            self.others.push(stream);
+        }
         Ok(())
     }
 
@@ -442,8 +560,63 @@ pub fn hear_only(endpoint: &Endpoint, ports: &[u16]) -> Outcome {
     Ok(())
 }
 
-/// Passes datagrams between an endpoint and those that dial it, each `lag`
-/// late. Ends when it is dropped.
+/// What a line between two nodes does to the datagrams on it, each way.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Line {
+    pub lag: Duration,
+    /// Bytes in a second. 0 is as many as come.
+    pub rate: u64,
+    /// How many of a hundred are lost.
+    pub loss: u64,
+    /// How many bytes wait for the line before it drops more. 0 is all.
+    pub queue: u64,
+}
+
+/// One way of a [`Line`].
+struct OneWay {
+    line: Line,
+    /// When the line has passed all that came so far.
+    free: tokio::time::Instant,
+    dice: u64,
+}
+
+impl OneWay {
+    fn new(line: Line) -> Self {
+        Self {
+            line,
+            free: tokio::time::Instant::now(),
+            dice: 7,
+        }
+    }
+
+    /// When a datagram that comes now is through. `None` when it is lost.
+    fn due(&mut self, size: usize) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        self.dice = self
+            .dice
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        if (self.dice >> 33).checked_rem(100)? < self.line.loss {
+            return None;
+        }
+        let nanos = |bytes: u64| {
+            let nanos = bytes.saturating_mul(1_000_000_000);
+            Duration::from_nanos(nanos.checked_div(self.line.rate).unwrap_or(0))
+        };
+        let waits = self.free.saturating_duration_since(now);
+        if self.line.queue > 0 && waits > nanos(self.line.queue) {
+            return None;
+        }
+        self.free = self
+            .free
+            .max(now)
+            .checked_add(nanos(u64::try_from(size).ok()?))?;
+        self.free.checked_add(self.line.lag)
+    }
+}
+
+/// Passes datagrams between an endpoint and those that dial it, over a
+/// [`Line`]. Ends when it is dropped.
 pub struct Lag {
     pub port: u16,
     task: tokio::task::JoinHandle<()>,
@@ -458,14 +631,15 @@ impl Drop for Lag {
 /// Reads datagrams of one socket and hands each on when it is due.
 async fn delay(
     from: std::sync::Arc<tokio::net::UdpSocket>,
-    lag: Duration,
+    line: Line,
     to: tokio::sync::mpsc::UnboundedSender<(tokio::time::Instant, SocketAddr, Vec<u8>)>,
 ) {
     let mut bytes = vec![0; 65536];
+    let mut way = OneWay::new(line);
     while let Ok((size, client)) = from.recv_from(&mut bytes).await {
         let datagram = bytes.get(..size).unwrap_or_default().to_vec();
-        let Some(due) = tokio::time::Instant::now().checked_add(lag) else {
-            return;
+        let Some(due) = way.due(size) else {
+            continue;
         };
         if to.send((due, client, datagram)).is_err() {
             return;
@@ -475,13 +649,21 @@ async fn delay(
 
 impl Lag {
     pub async fn new(target: u16, lag: Duration) -> Outcome<Self> {
+        let line = Line {
+            lag,
+            ..Line::default()
+        };
+        Self::over(target, line).await
+    }
+
+    pub async fn over(target: u16, line: Line) -> Outcome<Self> {
         use std::sync::Arc;
         let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
         let port = front.local_addr()?.port();
         let task = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             let (send, mut forth) = tokio::sync::mpsc::unbounded_channel();
-            tasks.spawn(delay(Arc::clone(&front), lag, send));
+            tasks.spawn(delay(Arc::clone(&front), line, send));
             let mut backs: BTreeMap<SocketAddr, Arc<tokio::net::UdpSocket>> = BTreeMap::new();
             while let Some((due, client, datagram)) = forth.recv().await {
                 tokio::time::sleep_until(due).await;
@@ -494,7 +676,7 @@ impl Lag {
                     };
                     let back = Arc::new(back);
                     let (send, mut coming) = tokio::sync::mpsc::unbounded_channel();
-                    tasks.spawn(delay(Arc::clone(&back), lag, send));
+                    tasks.spawn(delay(Arc::clone(&back), line, send));
                     let front = Arc::clone(&front);
                     tasks.spawn(async move {
                         while let Some((due, _, datagram)) = coming.recv().await {
@@ -517,12 +699,23 @@ impl Stranger {
     /// keeps the node's thread `millis` each time. Answers how many asks
     /// were answered when it is cut off.
     pub async fn pester(&self, to: EndpointAddr, millis: u8, count: &AtomicU64) -> Outcome {
+        self.pester_with(to, SLOW, millis, count).await
+    }
+
+    pub async fn pester_with(
+        &self,
+        to: EndpointAddr,
+        kind: &str,
+        millis: u8,
+        count: &AtomicU64,
+    ) -> Outcome {
         let mut opened = self.open(&to).await?;
         let hello = self.proof(&opened.connection, &to, &self.keys())?;
         opened.send(&myko_peer::Frame::Hello(hello)).await?;
+        opened.take_channels().await?;
         let ask = |id| myko_peer::Frame::Ask {
             id,
-            kind: SLOW.into(),
+            kind: kind.into(),
             body: vec![millis],
         };
         for id in 0..4 {

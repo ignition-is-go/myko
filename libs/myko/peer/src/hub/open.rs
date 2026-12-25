@@ -4,7 +4,7 @@ use myko_entry::{PublicKey, Signer};
 use myko_journal::Journal;
 
 use super::{
-    Closing, Event, Hub, LinkId,
+    Closing, Event, Hub, LinkId, Origin,
     link::{Link, Open, Stage},
 };
 use crate::{
@@ -99,7 +99,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             }
         }
         let is_named = self.named.contains_key(&hello.key);
-        if open.reads.is_empty() && !is_named && self.guests() >= self.options.guests {
+        if open.reads.is_empty() && !is_named && !self.has_room_for_guest(origin) {
             return self.end(id, Closing::Busy, Closing::Busy);
         }
         if is_named && let Some(origin) = origin {
@@ -122,11 +122,17 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.walk_all_of(&hello.key);
     }
 
-    fn guests(&self) -> usize {
-        self.open
-            .values()
-            .filter(|link| !self.is_trusted(**link))
-            .count()
+    /// Whether one more guest may come, and one more from there.
+    fn has_room_for_guest(&self, origin: Option<Origin>) -> bool {
+        let (mut all, mut from_there) = (0_usize, 0_usize);
+        for link in self.open.values().filter(|link| !self.is_trusted(**link)) {
+            all = all.saturating_add(1);
+            let from = self.links.get(link).and_then(|link| link.origin);
+            if origin.is_some() && from == origin {
+                from_there = from_there.saturating_add(1);
+            }
+        }
+        all < self.options.guests && from_there < self.options.guests_each
     }
 
     /// Whether the connection `old` stays when `new` comes with `hello`.
