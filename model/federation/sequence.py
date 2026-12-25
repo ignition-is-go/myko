@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""Model checks of one sequence of decisions for each owner, the alternative to votes for each strict record.
+"""Model checks of one sequence of decisions for each owner.
 
 Standard library only. Run:  python3 sequence.py [-v] [--filter=TEXT] [--jobs=N] [--cap=STATES] [--slow] [group ...]
-A scenario marked slow has run to 40,000,000 states without an end. Its rule breaks are run without --slow too.
+A scenario marked slow did not end within 40,000,000 states. Its rule breaks are run without --slow too.
 
-The rules are stated in SEQUENCE.md beside this file, and RULES names every part of a sentence that a run can drop. As
-in rounds.py, a message is never removed, so it may arrive late, twice or never, and every interleaving is explored
-breadth first. The searches (safe and live) are those of rounds.py.
+The rules are stated in SEQUENCE.md beside this file, and RULES names every part of a sentence that a run can drop. A
+message is never removed, so it may arrive late, twice or never, and every interleaving is explored breadth first. The
+searches (safe and live) are in search.py, and the time of a claim is in lease.py.
 
-A decision is a value: a tuple of changes, at most one of a kind.
-  ("x",), ("z",)          two rival changes of ordinary records
-  ("L", list, bound)      the next node list, with the receipts that its statements show
-  ("K", cut)              the removal of a key that forked after e1 into a2, a3 and b2
+A decision is a value: a tuple of changes, at most one of a kind. The empty tuple is an empty decision.
+  ("x",), ("z",)          two ordinary changes
+  ("J", what, last)       a job: claimed by worker 1 or 2 (c1, c2), taken over (t1, t2), its result (r1, r2). `last` is
+                          the line that ends with the last change of the job that it names
+  ("L", list, bound)      the next node list, with the receipts that its statements show. "B*" is B under the admission
+                          that it wrote when its disk was put back
+  ("K", cut, listed)      the removal of a key that forked after e1 into a2, a3 and b2. `listed` is None when it keeps
+                          what was finished, and else the receipted entries that it says it cuts
   ("M", major)            the level of a package
-  ("R", rank)             signed by a recovery key and not by votes
+  ("N",)                  a change in a form that old builds do not read
+  ("R", rank, lost, named) signed by a recovery key and not by votes, with the receipts that it names
+  ("U", key, signer)      recovery key `key` taken off the list, signed by recovery key `signer` as well (check `order`)
 A line is the tuple of the decisions from place 1 on. It stands for the hash of its last decision, because each decision
 holds the hash of the one below. A list is named by the line that ends with the decision that set it.
 """
@@ -23,8 +29,9 @@ import resource
 import sys
 import time
 
-import rounds
-from rounds import Capped, bfs_live, bfs_safe, tag
+import lease
+import search
+from search import Capped, bfs_live, bfs_safe, tag
 
 VERBOSE = "-v" in sys.argv
 FILTER = next((a[9:] for a in sys.argv if a.startswith("--filter=")), "")
@@ -34,8 +41,10 @@ RULES = {
     "holds-only-the-top": (1, "a node keeps a finished decision only with every one below it"),
     "above-unfinished": (1, "a place is decided only on a finished one below"),
     "old-list-goes-on": (2, "the newest change of the list below a place says who decides it"),
+    "list-names-no-admission": (2, "the list names each voter with its admission"),
     "no-hash-below": (3, "a vote names the decision below by its hash"),
     "promises-outlive-list": (4, "a round belongs to one list"),
+    "any-number": (4, "a voter promises a number at most one above its own"),
     "promise-in-memory": (5, "the own round is on disk"),
     "vote-in-memory": (5, "the kept vote is on disk"),
     "torn-promise": (5, "nothing happens between reading the kept vote and writing the promise"),
@@ -47,6 +56,8 @@ RULES = {
     "free-choice": (7, "a shown vote for the place binds the proposer"),
     "take-lowest": (7, "it is the highest shown vote that binds"),
     "sole-voter-skips": (7, "a sole voter is no exception"),
+    "no-empty": (7, "a voter with an open statement proposes that place itself, an empty decision if it wants nothing"),
+    "removal-waits": (7, "a removal of a key goes before every other change that is free to choose"),
     "sign-below-promise": (8, "a voter signs nothing below its own round"),
     "vote-no-promise": (8, "signing in a round raises the voter's own round"),
     "proposer-exempt": (8, "the proposer is bound like any voter"),
@@ -54,35 +65,67 @@ RULES = {
     "refuse-second": (8, "a voter may sign another decision in a higher round"),
     "refuse-at-vote": (8, "a voter judges a decision by it and those below, not by what it alone knows"),
     "mixed-rounds": (9, "the votes are of one round"),
+    "mix-rounds": (9, "the votes are of one round (receiver)"),
+    "mix-hashes": (9, "the votes are of one decision (receiver)"),
+    "other-list": (9, "the votes are of one list (receiver)"),
+    "half-counts": (9, "a majority is more than half (receiver)"),
     "minority-decides": (9, "a majority signed"),
-    "no-acceptance": (10, "a change of the list carries acceptances"),
-    "added-by-majority": (10, "each added voter accepted, not only a majority of the new list"),
-    "only-added-accept": (10, "a majority of the new list accepted, not only the added voters"),
-    "change-without-statements": (10, "a change of the list carries statements of receipts"),
-    "receipts-after-statement": (11, "a voter that stated its receipts signs none until it holds that place"),
-    "statement-ages": (11, "a statement of receipts counts for the one place that it names"),
-    "minority-states": (11, "a majority stated its receipts"),
-    "receipts-add": (12, "receipts under two lists do not add up"),
-    "count-non-voter": (12, "a receipt counts only when its signer votes on the list it names"),
-    "both-branches": (12, "a voter signs receipts for one branch only"),
-    "forgets-bound": (12, "a voter is bound by the receipts that a change of the list names"),
-    "cut-ignores-statements": (13, "the cut covers every receipt stated"),
-    "cut-ignores-bound": (13, "the cut covers the receipts that changes of the list below name"),
-    "level-without-majority": (14, "a majority of the current list stated that it reads the major"),
-    "old-list-reads": (14, "it is a majority of the list that decides the place"),
-    "readiness-ages": (14, "a statement of readiness counts for the change that follows the level it names"),
-    "recovery-hides-vote": (15, "a recovery takes the highest kept vote in reach"),
-    "recovery-hides-finished": (15, "a recovery follows the newest finished decision in reach"),
-    "recovery-loses": (15, "where a recovery and votes decided one place, the recovery stands"),
-    "recovery-no-promise": (15, "a voter that was read for a recovery signs nothing more under the old list"),
-    "restore-unnoticed": (16, "a voter shown its own signature that its journal lacks signs nothing more"),
-    "restore-noticed-late": (16, "the peers that saw the lost signatures are reached before it signs"),
-    "restore-own-vote": (16, "the change by which it returns is decided without it"),
+    "stale-change": (10, "a change is valid only while the change that it names is the last of its record"),
+    "names-a-number": (10, "it names that change by the hash of its decision, not by a number"),
+    "judges-by-own": (10, "a voter judges an ordinary change by record, named change and size, not by its content"),
+    "no-form-statement": (11, "a change of another kind carries statements that a majority reads its form"),
+    "only-readers-sign": (11, "with them a voter signs it also when its own build does not read it"),
+    "no-acceptance": (12, "a change of the list carries acceptances"),
+    "added-by-majority": (12, "each added voter accepted, not only a majority of the new list"),
+    "only-added-accept": (12, "a majority of the new list accepted, not only the added voters"),
+    "no-new-accept": (12, "the change carries acceptances (receiver)"),
+    "added-missing": (12, "the change carries the acceptance of each added voter (receiver)"),
+    "old-minority": (12, "a majority of the current list signed (receiver)"),
+    "new-minority": (12, "the acceptances are from a majority (receiver)"),
+    "accept-other-list": (12, "an acceptance names the new list (receiver)"),
+    "accept-other-admission": (12, "an acceptance names the admission of its voter (receiver)"),
+    "change-without-statements": (12, "a change of the list carries statements of receipts"),
+    "receipts-after-statement": (13, "a voter that stated its receipts signs none until it holds that place"),
+    "statement-ages": (13, "a statement of receipts counts for the one place that it names"),
+    "minority-states": (13, "a majority stated its receipts"),
+    "receipts-add": (14, "receipts under two lists do not add up"),
+    "count-non-voter": (14, "a receipt counts only when its signer votes on the list it names"),
+    "both-branches": (14, "a voter signs receipts for one branch only"),
+    "forgets-bound": (14, "a voter is bound by the receipts that a change of the list names"),
+    "cut-ignores-statements": (15, "a cut that keeps what was finished covers every receipt stated"),
+    "cut-ignores-bound": (15, "it covers the receipts that changes of the list below name"),
+    "cut-lists-nothing": (15, "a removal that cuts receipted entries lists them"),
+    "cut-stays-behind": (15, "the entries of the cut travel with the decision"),
+    "level-without-majority": (16, "a majority of the current list stated that it reads the major"),
+    "old-list-reads": (16, "it is a majority of the list that decides the place"),
+    "readiness-ages": (16, "a statement of readiness counts for the change that follows the level it names"),
+    "level-lowered": (16, "a level is never lowered"),
+    "takeover-unstated": (17, "a takeover carries statements of silence from a majority"),
+    "silence-in-memory": (17, "a statement of silence is on disk"),
+    "acks-after-silence": (17, "a voter that stated its silence acknowledges no renewal of that claim"),
+    "silence-by-minority": (17, "a majority stated its silence"),
+    "acks-by-minority": (17, "a holder works only while a majority acknowledged"),
+    "acks-add": (17, "the acknowledgments are of one list's voters"),
+    "acks-while-list-open": (17, "a voter that stated its receipts for a change of the list acknowledges no renewal"),
+    "restart-counts-as-silence": (17, "a voter that starts waits the whole time"),
+    "learned-late": (17, "a voter waits the whole time from when it learned of the claim"),
+    "holder-counts-from-arrival": (17, "a holder counts from when it sent the renewal"),
+    "recovery-hides-vote": (18, "a recovery takes the highest kept vote in reach"),
+    "recovery-hides-finished": (18, "a recovery follows the newest finished decision in reach"),
+    "recovery-no-promise": (18, "a voter that was read for a recovery signs nothing more under the old list"),
+    "recovery-not-bind": (18, "the receipts that a recovery names bind the new voters and later cuts"),
+    "recovery-counts-unnamed": (18, "of the receipts under the lists below a recovery, only the named ones count"),
+    "recovery-loses": (19, "where a recovery and votes decided one place, the recovery stands"),
+    "recovery-by-place": (19, "the higher signature at or above the place decides, not the one at the place"),
+    "unlisting-blocks": (19, "a line is not kept from standing because the other takes its key off the list"),
+    "keys-unsigned": (19, "a change of the recovery keys carries the signature of a key no lower"),
+    "restore-unnoticed": (20, "the tool that puts a disk back writes a new admission"),
+    "restore-own-vote": (20, "a voter signs nothing under a list that does not name its present admission"),
 }
-FIELDS = "LINE P W ACC READ PROM VOTES PROPS RCPT STMT BUILD SAID GAP".split()
-LINE, P, W, ACC, READ, PROM, VOTES, PROPS, RCPT, STMT, BUILD, SAID, GAP = range(13)
+FIELDS = "LINE P W ACC READ PROM VOTES PROPS RCPT STMT BUILD SAID GAP ADM COPY".split()
+LINE, P, W, ACC, READ, PROM, VOTES, PROPS, RCPT, STMT, BUILD, SAID, GAP, ADM, COPY = range(15)
 E = frozenset()
-FRESH = ((), 0, None, False, None, E, E, E, E, E, 1, E, False)
+FRESH = ((), 0, None, 0, None, E, E, E, E, E, 1, E, False, 0, None)
 NEVER = 99          # the round that a recovery asks for. Nothing is above it
 
 
@@ -107,18 +150,51 @@ def covers(c, x):
 
 
 def show(line):
-    return "[" + ", ".join("+".join("".join(map(str, c[:2])) for c in v) for v in line) + "]"
+    return "[" + ", ".join("+".join("".join(map(str, c[:2])) for c in v) or "empty" for v in line) + "]"
+
+
+def signed_by(value):
+    """The highest recovery key that signed this decision, 0 for none."""
+    return max((c[1] if c[0] == "R" else c[2] for c in value if c[0] in "RU"), default=0)
+
+
+def stands(a, b, drop=E):
+    """Whether line `a` stands over line `b` (19). None when nothing says so: two decisions by votes at one place."""
+    k = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), None)
+    if k is None:
+        return len(a) > len(b)
+    x, y = part(a[k], "R"), part(b[k], "R")
+    if not x and not y:
+        r, q = (max(map(signed_by, c[k:])) for c in (a, b))
+        return None if r == q or "recovery-loses" in drop else r > q
+    if "recovery-loses" in drop:
+        return None
+    if "recovery-by-place" in drop:             # the text at 4196af8f
+        return (x[1] if x else 0, repr(a[k])) > (y[1] if y else 0, repr(b[k]))
+    if "unlisting-blocks" in drop:              # the wording of the review
+        def wins(x, a, b):
+            return bool(x) and not any(c[0] == "U" and c[1] == x[1] or c[0] == "R" and c[1] > x[1]
+                                       for v in b[k:] for c in v)
+        r, q = wins(x, a, b), wins(y, b, a)
+        return r if r != q else None if not (r or q) and x and y else \
+            not x if not r else (x[1], repr(a[k])) > (y[1], repr(b[k]))
+    r, q = (max(map(signed_by, c[k:])) for c in (a, b))
+    return r > q if r != q else not x if not (x and y) else repr(a[k]) > repr(b[k])
 
 
 class Sequence:
     """One scenario. `then` maps a list to those that may follow it. `later` is the number of rounds under every list
     but the first. Without `learn` nobody takes over a finished decision, which only leaves out states. The key is
     removed at place `key_from` or later. `extra` is what else may be decided: "both" for two changes in one decision,
-    "K" for the removal, "M" for the level."""
+    "K" for the removal that keeps what was finished, "here" for the one that cuts it, "M" for the level, "J" for a job,
+    "N" for a form that the voters in `old` do not read. `accept` is True when every new voter must accept, and "back"
+    when only one that was put back is looked at. `wants` are the only nodes with a wish of their own. `restores` are
+    the nodes whose disk may be saved once and put back once. `start` makes the first state. `proposers` names who may
+    propose at each place."""
 
     def __init__(self, nodes, base, V, K, then=None, extra=(), drop=(), ordinary=("x", "z"), accept=False, lost=(),
                  can=(), premise="reach", signers="", bad=None, reach=None, new=None, safety=True, ranks=(1,),
-                 later=None, learn=True, key_from=1):
+                 later=None, learn=True, key_from=1, proposers=None, old="", wants=None, goal="top", restores="", start=None):
         self.nodes, self.N, self.V, self.K = nodes, len(nodes), V, K
         self.later, self.learn, self.key_from = later or K, learn, key_from
         self.ix = {c: i for i, c in enumerate(nodes)}
@@ -131,17 +207,21 @@ class Sequence:
         self.reach = None if reach is None else tuple(self.ix[c] for c in reach)
         self.new, self.ranks = new, ranks
         self.receipts = "K" in extra
+        self.old, self.restores = (frozenset(self.ix[c] for c in x) for x in (old, restores))
+        self.wants = None if wants is None else frozenset(self.ix[c] for c in wants)
+        self.goal, self.named, self.proposers = goal, {}, proposers
         names = [base] + sorted({c for cs in self.then.values() for c in cs} | ({new} if new else set()))
         sig = {}
         for i, c in enumerate(nodes):
             if i != self.bad:
-                sig.setdefault((tuple(c in n for n in names), i in self.lost, i in self.signers,
-                                bool(reach and c in reach)), []).append(i)
+                sig.setdefault((tuple(c in n for n in names), i in self.lost, i in self.signers, i in self.old,
+                                c in restores, "ask" in extra and not i, tuple(c in p for p in proposers or ()), wants is not None and c in wants, bool(reach and c in reach)),
+                               []).append(i)
         self.classes = [g for g in sig.values() if len(g) > 1]
         self._list, self._q, self._lid, self._cmp, self._seen = {}, {}, {}, {}, {}
         self.entries = ((2, 0), (3, 0), (0, 2)) if "deep" in extra else ((2, 0), (0, 2))
         self.cuts = tuple((a, b) for a in sorted({0} | {e[0] for e in self.entries}) for b in (0, 2))
-        self.init = (FRESH,) * self.N
+        self.init = start(self) if start else (FRESH,) * self.N
         self.cover = set()
 
     # ---- the line --------------------------------------------------------------------------------
@@ -163,7 +243,21 @@ class Sequence:
             at = self.lid(line)
             text = part(at[-1], "L")[1] if at else self.base
             self._list[line] = frozenset(self.ix[c] for c in text if c in self.ix), text
+            self.named[line] = {self.ix[c]: int(text[k + 1:k + 2] == "*") for k, c in enumerate(text) if c in self.ix}
         return self._list[line][0]
+
+    def admitted(self, i, me, line):
+        """Whether the list in force after `line` names node i with the admission that its journal holds (20)."""
+        if not self.restores or me[ADM] == self.names(line)[i]:
+            return True
+        if "restore-own-vote" in self.drop:
+            return True
+        # Without admissions a voter takes any change of the list that is new to its disk and has it for its return.
+        return "list-names-no-admission" in self.drop and len(self.lid(line)) > len(me[COPY][1])
+
+    def names(self, line):
+        self.list(line)
+        return self.named[line]
 
     def seat(self, i, line):
         """(the list that node i acts under once it holds `line`, its voters). Without sentence 2 a voter that a
@@ -181,8 +275,19 @@ class Sequence:
         return self._q[voters]
 
     def bound(self, line):
-        """The receipts that the changes of the list below name (12, 13)."""
-        return join(part(v, "L")[2] for v in line if part(v, "L"))
+        """The receipts that the changes of the list and the recoveries below name (14, 15, 18)."""
+        out = [part(v, "L")[2] for v in line if part(v, "L")]
+        if "recovery-not-bind" not in self.drop:
+            out += [e for v in line if part(v, "R") for _, _, e in part(v, "R")[3]]
+        return join(out)
+
+    @staticmethod
+    def job(line):
+        """(the last change of the job, the line that ends with it)."""
+        for k in range(len(line), 0, -1):
+            if part(line[k - 1], "J"):
+                return part(line[k - 1], "J"), line[:k]
+        return None, ()
 
     def level(self, line):
         """(the major in force, the line that set it)."""
@@ -192,16 +297,10 @@ class Sequence:
         return 1, ()
 
     def beats(self, a, b):
-        """Whether a node that holds line b takes line a (1, 15)."""
+        """Whether a node that holds line b takes line a (1, 19)."""
         k = (a, b)
         if k not in self._cmp:
-            out = len(a) > len(b)
-            for x, y in zip(a, b):
-                if x != y:
-                    r, q = (part(v, "R") for v in (x, y))
-                    out = bool(r and "recovery-loses" not in self.drop) and (not q or r > q or r == q and x > y)
-                    break
-            self._cmp[k] = out
+            self._cmp[k] = bool(stands(a, b, self.drop))
         return self._cmp[k]
 
     def rounds(self, phase, at):
@@ -216,9 +315,12 @@ class Sequence:
         p = me[P] if self.lid(line) == self.lid(me[LINE]) or (
             i is not None and self.seat(i, line)[0] == self.seat(i, me[LINE])[0]) else 0
         w = me[W] if me[W] and me[W][0][:len(line)] == line else None
+        if "cut-stays-behind" in self.drop and not all(
+                covers(self.own(me), part(v, "K")[1]) for v in line if part(v, "K")):
+            kw.setdefault("GAP", True)
         return put(me, **{"LINE": line, "P": p, "W": w, **kw})
 
-    def may_sign(self, v, w):
+    def may_sign(self, v, w, i=None):
         """Sentence 8, the part about the voter's own disk, once it holds what the proposal brings."""
         below, n, value = w
         if n < v[P] and "sign-below-promise" not in self.drop:
@@ -230,6 +332,10 @@ class Sequence:
             if kept[1] == n and "two-in-a-round" not in self.drop:
                 return False
         if "refuse-at-vote" in self.drop and part(value, "K") and not covers(part(value, "K")[1], self.own(v)):
+            return False
+        if "judges-by-own" in self.drop and i and part(value, "x"):
+            return False                    # only A finds this change in order
+        if i in self.old and part(value, "N") and self.drop & {"no-form-statement", "only-readers-sign"}:
             return False
         return w not in v[VOTES]
 
@@ -251,8 +357,16 @@ class Sequence:
             return {r for rs in by.values() for r in rs}
         return {join(rs) for Q in self.quorums(voters) for rs in itertools.product(*(by[q] for q in Q))}
 
-    def free(self, s, line):
-        """Every valid decision for the place after `line` that a free proposer may choose."""
+    def free(self, s, line, i=None):
+        """Every valid decision for the place after `line` that node i may choose when it is free to choose."""
+        if self.wants is not None and i not in self.wants:      # it wants nothing itself (7)
+            return [()] if any(at == line for at, _ in s[i][STMT]) and "no-empty" not in self.drop else []
+        out = self.choices(s, line)
+        if "ask" in self.extra and "removal-waits" not in self.drop and any(a[0] == "ask" for v in s for a in v[SAID]):
+            out = [v for v in out if part(v, "K")]
+        return out
+
+    def choices(self, s, line):
         D, out, voters = self.drop, [], self.list(line)
         now = self._list[line][1]
         virgin = not any(v[VOTES] or v[LINE] for v in s)
@@ -260,12 +374,17 @@ class Sequence:
         out += [(c,) for c in words]
         stated = self.stated(s, line) if self.receipts else {(0, 0)}
         for new in self.then.get(now, ()):
-            group = frozenset(self.ix[c] for c in new)
+            group = frozenset(self.ix[c] for c in new if c in self.ix)
             if self.accept and "no-acceptance" not in D:
-                said = {i for i in group if s[i][ACC]}
-                if 2 * len(said) <= len(group) and "only-added-accept" not in D:
-                    continue
-                if not group - voters <= said and "added-by-majority" not in D:
+                now_named = self.names(line)
+                named = {self.ix[c]: int(new[k + 1:k + 2] == "*") for k, c in enumerate(new) if c in self.ix}
+                said = {i for i in group if s[i][ACC] >> named[i] & 1}
+                added = {i for i in group if now_named.get(i) != named[i]}
+                if self.accept == "back":
+                    if not {i for i in added if named[i]} <= said:
+                        continue
+                elif 2 * len(said) <= len(group) and "only-added-accept" not in D or \
+                        not added <= said and "added-by-majority" not in D:
                     continue
             for r in {(0, 0)} if "change-without-statements" in D else stated:
                 out.append((("L", new, r),))
@@ -277,19 +396,48 @@ class Sequence:
                     need = (0, 0)
                 if "cut-ignores-bound" not in D:
                     need = join((need, self.bound(line)))
-                cuts = [("K", c) for c in self.cuts if covers(c, need)]
+                cuts = [("K", c, None) for c in self.cuts if covers(c, need)]
+                if "here" in self.extra:
+                    cuts += [("K", c, (0, 0) if "cut-lists-nothing" in D else need) for c in self.cuts
+                             if not covers(c, need) or "cut-lists-nothing" in D]
                 if "both" in self.extra:        # a voter and its key are removed in one decision
                     out += [(c, v[0]) for c in cuts for v in out if len(v) == 1 and v[0][0] == "L"]
                 out += [(c,) for c in cuts]
         if "M" in self.extra:
             major, at = self.level(line)
-            if major == 2:
-                out.append((("M", 1),))
-            else:
-                said = {i for i, v in enumerate(s) if any(a == at or "readiness-ages" in D for a in v[SAID])}
-                lists = {self.list(line[:k]) for k in range(len(line) + 1)} if "old-list-reads" in D else {voters}
-                if "level-without-majority" in D and said or any(2 * len(said & c) > len(c) for c in lists):
-                    out.append((("M", 2),))
+            said = {i for i, v in enumerate(s) if any(a == at or "readiness-ages" in D for a in v[SAID])}
+            lists = {self.list(line[:k]) for k in range(len(line) + 1)} if "old-list-reads" in D else {voters}
+            if major < 3 and (
+                    "level-without-majority" in D and said or any(2 * len(said & c) > len(c) for c in lists)):
+                out.append((("M", major + 1),))
+            if "level-lowered" in D and major > 1:
+                out.append((("M", major - 1),))
+        if "N" in self.extra and not any(part(v, "N") for v in line):
+            if "no-form-statement" in D or 2 * len(voters - self.old) > len(voters):
+                out.append((("N",),))
+        if "J" in self.extra:
+            out += [(c,) for c in self.jobs(s, line)]
+        return list(dict.fromkeys(out))
+
+    def jobs(self, s, line):
+        """The valid changes of the job for the place after `line` (10, 17). Each names the change that it was made
+        against, and whoever made it may have seen any line, also one that is void now."""
+        D, voters, out = self.drop, self.list(line), []
+        seen = {line[:k] for k in range(len(line) + 1)}
+        if "names-a-number" in D:
+            seen |= {v[LINE] for v in s} | self.decided(s).keys()
+        now = self.job(line)[1]
+        for drafted in seen:
+            was, last = self.job(drafted)
+            if last != now and not ("stale-change" in D and (was or "one-claim" not in self.can)) and not ("names-a-number" in D and len(last) == len(now)):
+                continue
+            if was is None:
+                out += [("J", "c1", last), ("J", "c2", last)]
+            elif was[1][0] in "ct":
+                out.append(("J", "r" + was[1][1], last))
+                quiet = {i for i in voters if ("quiet", last) in s[i][SAID]}
+                if 2 * len(quiet) > len(voters) or "takeover-unstated" in D:
+                    out.append(("J", "t" + "21"[int(was[1][1]) - 1], last))
         return list(dict.fromkeys(out))
 
     # ---- what is decided -------------------------------------------------------------------------
@@ -333,7 +481,7 @@ class Sequence:
         for v in s if self.drop <= {"no-hash-below"} else ():
             if v[LINE] and v[LINE] not in lines:
                 return f"HOLE: a node took {show(v[LINE])} for finished, and nobody decided it"
-        return self.receipted(s, lines) or self.unread(s, lines)
+        return self.receipted(s, lines) or self.unread(s, lines) or self.worked(s, lines) or self.late(s, lines)
 
     def split(self, lines):
         for a, b in itertools.combinations(sorted(lines, key=lambda x: (len(x), x)), 2):
@@ -349,6 +497,8 @@ class Sequence:
         return None
 
     def receipted(self, s, lines):
+        """What stands of the fork, read by a node that holds one of the lines. Receipts from before a recovery count
+        only when it names them (14, 18)."""
         if not self.receipts:
             return None
         D, by = self.drop, {}
@@ -356,21 +506,67 @@ class Sequence:
             for at, e in v[RCPT]:
                 if i in self.list(at) or "count-non-voter" in D:
                     by.setdefault(() if "receipts-add" in D else at, {}).setdefault(i, []).append(e)
-        stand = set()
-        for at, rs in by.items():
-            some = {self.list(x) for x in lines} | {self.list(())} if "receipts-add" in D else {self.list(at)}
-            for voters in some:
-                for e in self.entries:
-                    n = sum(any(covers(r, e) for r in es) for es in rs.values())
-                    if 2 * n > len(voters):
-                        stand.add(e)
-        if {e[0] > 0 for e in stand} == {True, False}:
-            return "BOTH-STAND: both branches hold receipts from a majority of voters"
+        every = {self.list(x) for x in lines} | {self.list(())} if "receipts-add" in D else None
+        recovered = {x for x in lines if any(part(v, "R") for v in x)} if self.reach else ()
+        views = [(None, {}, lines)] if not recovered else [
+            (x, {k: part(x[k], "R")[3] for k in range(len(x)) if part(x[k], "R")}, (x,)) for x in lines]
+        for view, named, among in views:
+            stand = set()
+            for at, rs in by.items():
+                if view is not None:
+                    if view[:len(at)] != at:
+                        continue
+                    cut = [k for k in named if k >= len(at)]
+                    if cut and "recovery-counts-unnamed" not in D:
+                        rs = {i: [e for e in es if (i, at, e) in named[cut[0]]] for i, es in rs.items()}
+                for voters in every or {self.list(at)}:
+                    for e in self.entries:
+                        n = sum(any(covers(r, e) for r in es) for es in rs.values())
+                        if 2 * n > len(voters):
+                            stand.add(e)
+            if {e[0] > 0 for e in stand} == {True, False}:
+                return "BOTH-STAND: both branches hold receipts from a majority of voters"
+            for line in among:
+                for cut in (part(v, "K") for v in line):
+                    for e in stand if cut else ():
+                        if covers(cut[1], e):
+                            continue
+                        if cut[2] is None:
+                            return f"MAJORITY-LOST: the cut {cut[1]} drops {e}, which a majority receipted"
+                        if not covers(cut[2], e):
+                            return f"SILENT-CUT: the cut {cut[1]} drops {e}, which a majority receipted, and says nothing"
+        return None
+
+    def worked(self, s, lines):
+        """The job as a node reads it from one line: one holder at a time, and a result of the holder alone."""
+        if "J" not in self.extra:
+            return None
         for line in lines:
-            cut = part(line[-1], "K")
-            for e in stand if cut else ():
-                if not covers(cut[1], e):
-                    return f"MAJORITY-LOST: the cut {cut[1]} drops {e}, which a majority receipted"
+            holder = None
+            for k, v in enumerate(line):
+                what = (part(v, "J") or ("J", ""))[1]
+                if not what:
+                    continue
+                if holder == "done":
+                    return f"AFTER-RESULT: {show(line)}"
+                if what[0] == "c" and holder and what[1] != holder:
+                    return f"TWO-CLAIMS: {show(line)}"
+                if what[0] == "r" and holder != what[1]:
+                    return f"STALE: {show(line)} takes the result of {what[1]}, and the job is held by {holder}"
+                if what[0] == "t":
+                    last = self.job(line[:k])[1]
+                    quiet = {i for i in self.list(line[:k]) if ("quiet", last) in s[i][SAID]}
+                    if 2 * len(quiet) <= len(self.list(line[:k])):
+                        return f"TAKEN-EARLY: {show(line)}, and only {self.name(quiet)} heard no renewal"
+                holder = "done" if what[0] == "r" else what[1]
+        return None
+
+    def late(self, s, lines):
+        """A removal that A asked for with n decisions finished is one of the next two. One may be open already."""
+        for a in s[0][SAID] if "ask" in self.extra else ():
+            for line in lines:
+                if a[0] == "ask" and len(line) > a[1] + 1 and not any(part(v, "K") for v in line):
+                    return f"LATE: the removal was asked for after place {a[1]}, and {show(line)} is decided"
         return None
 
     def unread(self, s, lines):
@@ -379,7 +575,10 @@ class Sequence:
         if "M" not in self.extra:
             return None
         for line in lines:
-            if part(line[-1], "M") == ("M", 2):
+            now = part(line[-1], "M") if line else None
+            if now and now[1] < self.level(line[:-1])[0]:
+                return f"LOWERED: {show(line)}, and what was written at the level before is not read"
+            if now:
                 at, voters = self.level(line[:-1])[1], self.list(line[:-1])
                 read = {i for i in voters if at in s[i][SAID]}
                 if 2 * len(read) <= len(voters):
@@ -396,7 +595,7 @@ class Sequence:
             for a in lines if r else ():
                 if len(a) == len(line) and a[:-1] == line[:-1] and not part(a[-1], "R") and not {
                         c for c in a[-1] if c[0] != "L"} <= set(line[-1]) and any(
-                        w[0] == a[:-1] and w[2] == a[-1] for j in self.reach for w in s[j][VOTES]):
+                        w[0] == a[:-1] and w[2] == a[-1] for j in self.reach if not s[j][ADM] for w in s[j][VOTES]):
                     return f"RECOVERY-LOST: {show(a)} was decided with a voter in reach and {show(line)} drops it"
         return None
 
@@ -421,7 +620,7 @@ class Sequence:
                 c.add(f"{role}, open vote")
                 if part(w[2], "L"):
                     c.add(f"{role}, open vote for a change of the list")
-                    if i not in {self.ix[x] for x in part(w[2], "L")[1]}:
+                    if self.nodes[i] not in part(w[2], "L")[1]:
                         c.add(f"{role}, votes for its own removal")
             if v[P] and not w:
                 c.add(f"{role}, promised and has no open vote")
@@ -453,12 +652,12 @@ class Sequence:
             line = me[LINE]
             if i in self.lost:          # it answers once at most, and is then gone
                 if "answer" in self.can and not me[ACC]:
-                    go(f"{nm[i]} accepts the next list", 0, i, put(me, ACC=True))
+                    go(f"{nm[i]} accepts the next list", 0, i, put(me, ACC=1))
                 continue
 
             # Sentences 1 and 9: learn finished decisions, from a holder or from votes.
             for j, u in enumerate(s if self.learn or top else ()):
-                if u[LINE] != line and not u[GAP] and self.beats(u[LINE], line):
+                if not u[GAP] and (self.beats(u[LINE], line) or me[GAP] and u[LINE] == line):
                     go(f"{nm[i]} gets {show(u[LINE])} from {nm[j]}", 1 << j, i,
                        self.holds(me, u[LINE], i, GAP=False))
             tally = {}
@@ -474,17 +673,26 @@ class Sequence:
                         go(f"{nm[i]} holds {show(line + (value,))} finished, signed {self.name(Q)}", mask(Q), i,
                            self.holds(me, line + (value,), i))
 
-            if self.accept and not me[ACC] and any(nm[i] in c for cs in self.then.values() for c in cs):
-                go(f"{nm[i]} accepts the next list", 0, i, put(me, ACC=True))
+            if self.accept and not me[ACC] >> me[ADM] & 1 and (self.accept != "back" or me[ADM]) and any(
+                    nm[i] in c for cs in self.then.values() for c in cs):
+                go(f"{nm[i]} accepts the next list under its admission {me[ADM]}", 0, i, put(me, ACC=me[ACC] | 1 << me[ADM]))
+            if i in self.restores and not top:
+                self.restore_steps(i, me, go)
             if self.receipts and not top:
                 self.receipt_steps(i, me, go)
             if "M" in self.extra:
                 self.level_steps(i, me, go)
+            if "J" in self.extra and i in self.list(line) and (self.job(line)[0] or ("J", "r"))[1][0] in "ct" and \
+                    ("quiet", self.job(line)[1]) not in me[SAID]:
+                go(f"{nm[i]} states that it heard no renewal of {self.job(line)[0][1]}", 0, i,
+                   put(me, SAID=me[SAID] | {("quiet", self.job(line)[1])}))
+            if "ask" in self.extra and i == 0 and not any(a[0] == "ask" for a in me[SAID]):
+                go(f"{nm[i]} is asked for the removal", 0, i, put(me, SAID=me[SAID] | {("ask", len(line))}))
             if self.reach and i == self.reach[-1] and not any(part(v, "R") for v in line):
                 self.recover(s, i, go, mask)
 
             at, voters = self.seat(i, line)
-            if i not in voters:
+            if i not in voters or not self.admitted(i, me, line):
                 continue
             if i == self.bad:
                 self.lies(s, i, me, phase, go)
@@ -523,7 +731,8 @@ class Sequence:
                     if w[0] != line and not self.beats(w[0], line):
                         continue
                     base = self.holds(me, w[0], i)
-                    if i not in self.seat(i, w[0])[1] or not self.may_sign(base, w):
+                    if i not in self.seat(i, w[0])[1] or not self.admitted(i, me, w[0]) or \
+                            not self.may_sign(base, w, i):
                         continue
                     if "holds-only-the-top" in D and len(w[0]) > len(line) + 1:
                         base = put(base, GAP=True)
@@ -563,19 +772,21 @@ class Sequence:
                     for line in lines:
                         if len(line) >= self.V or self.seat(i, line)[0] != at:
                             continue
+                        if self.proposers and nm[i] not in self.proposers[len(line)]:
+                            continue
                         votes = [r[3] for r in rs if r[3] and r[3][0] == line]
                         pick = min if "take-lowest" in D else max
                         high = pick(votes, key=lambda w: w[1], default=None)
                         bound = high and "free-choice" not in D
                         base = self.holds(me, line, i)
-                        for value in (high[2],) if bound else self.free(s, line):
+                        for value in (high[2],) if bound else self.free(s, line, i):
                             w = (line, n, value)
                             if w in me[PROPS] or any(a[:2] == w[:2] for a in me[PROPS]) and "two-in-a-round" not in D:
                                 continue
                             if "proposer-exempt" in D:
                                 if w in me[VOTES]:
                                     continue
-                            elif not self.may_sign(base, w):
+                            elif not self.may_sign(base, w, i):
                                 continue
                             need = [mask(Q)]
                             if bound and "hash-only" in D:
@@ -594,6 +805,8 @@ class Sequence:
         voter = i in self.list(line)
         if not (voter or i in self.signers) or any(part(v, "K") for v in line):
             return
+        if voter and not self.admitted(i, me, line):
+            return
         if any(at == line for at, _ in me[STMT]) and "receipts-after-statement" not in D:
             return
         at = self.lid(line)
@@ -606,32 +819,43 @@ class Sequence:
             go(f"{self.nodes[i]} receipts {e} under list {show(at)}", 0, i, put(me, RCPT=me[RCPT] | {(at, e)}))
 
     def level_steps(self, i, me, go):
-        """Sentence 14. A build is upgraded once and may be put back once."""
+        """Sentence 16. A new build reads majors to 3. A build is upgraded once and may be put back once."""
         line, (major, at) = me[LINE], self.level(me[LINE])
         if me[BUILD] == 1:
             go(f"{self.nodes[i]} upgrades its build", 0, i, put(me, BUILD=2))
         if me[BUILD] == 2:
-            if i in self.list(line) and major == 1 and at not in me[SAID]:
-                go(f"{self.nodes[i]} states that it reads the major, after {show(at)}", 0, i,
+            if i in self.list(line) and major < 3 and at not in me[SAID]:
+                go(f"{self.nodes[i]} states that it reads up to 3, after {show(at)}", 0, i,
                    put(me, SAID=me[SAID] | {at}))
             if "back" in self.can:
                 go(f"{self.nodes[i]} puts its old build back", 0, i, put(me, BUILD=3))
 
+    def restore_steps(self, i, me, go):
+        """Sentence 20. The disk goes back, and what was sent stays with the others. The tool writes a new admission."""
+        nm = self.nodes[i]
+        if me[COPY] is None:
+            go(f"{nm}'s disk is saved", 0, i, put(me, COPY=("disk", me[LINE], me[P], me[W])))
+        elif me[COPY][0] == "disk" and me[COPY][1:] != (me[LINE], me[P], me[W]):
+            _, line, p, w = me[COPY]
+            adm = 0 if "restore-unnoticed" in self.drop else 1
+            go(f"{nm} is put back from the copy", 0, i, put(
+                me, LINE=line, P=p, W=w, ADM=adm, COPY=("back", self.lid(line))))
+
     def recover(self, s, i, go, mask):
-        """Sentence 15. The recovery key signs on the new node, on what the nodes in reach hold. Each voter among them
-        first promised to sign nothing more under the old list."""
+        """Sentence 18. The recovery key signs on the new node, on what the nodes in reach hold. Each voter among them
+        first promised to sign nothing more under the old list. A voter whose admission the list does not name signs
+        nothing there anyway."""
         D, held = self.drop, [s[j] for j in self.reach]
         line = ()
         for v in held:
             if self.beats(v[LINE], line):
                 line = v[LINE]
         voters = self.list(line)
-        ready = all(v[P] == NEVER for j, v in zip(self.reach, held) if j in voters)
-        if not ready and "recovery-no-promise" not in D:
-            for j in self.reach:
-                if j in voters and s[j][P] != NEVER:
-                    go(f"{self.nodes[j]} holds {show(line)} and promises the recovery to sign nothing more", mask(
-                        self.reach), j, self.holds(s[j], line, P=NEVER))
+        waits = [j for j in self.reach if j in voters and s[j][P] != NEVER and self.admitted(j, s[j], line)]
+        if waits and "recovery-no-promise" not in D:
+            for j in waits:
+                go(f"{self.nodes[j]} holds {show(line)} and promises the recovery to sign nothing more", mask(
+                    self.reach), j, self.holds(s[j], line, P=NEVER))
             return
         if len(line) >= self.V:
             return
@@ -643,10 +867,23 @@ class Sequence:
             lost, line, keep = (line[-1],), line[:-1], []
         elif "recovery-hides-vote" in D:
             keep = []
-        for rank in self.ranks:
-            value = tuple(keep) + (("L", self.new, (0, 0)), ("R", rank, lost))
-            go(f"the recovery key signs {show((value,))} at place {len(line) + 1}", mask(self.reach), i,
-               self.holds(s[i], line + (value,)))
+        for named in self.in_reach(s, line):
+            for rank in self.ranks:
+                value = tuple(keep) + (("L", self.new, (0, 0)), ("R", rank, lost, named))
+                go(f"the recovery key signs {show((value,))} at place {len(line) + 1}" + (
+                    f", naming the receipts of {self.name({j for j, _, _ in named})}" if named else ""),
+                   mask(self.reach), i, self.holds(s[i], line + (value,)))
+
+    def in_reach(self, s, line):
+        """The receipts that a recovery may name: those of the voters in reach, and of each lost voter all or none, as
+        they came to a node in reach or did not. Each is (signer, list, entry)."""
+        if not self.receipts:
+            return [()]
+        of = {j: tuple(sorted((j, at, e) for at, e in s[j][RCPT] if at == line[:len(at)] and j in self.list(at)))
+              for j in range(self.N)}
+        far = [j for j in range(self.N) if j not in self.reach and of[j]]
+        return [tuple(sorted(sum((of[j] for j in tuple(self.reach) + more), ()))) for n in range(len(far) + 1)
+                for more in itertools.combinations(far, n)]
 
     def lies(self, s, i, me, phase, go):
         """What the dishonest voter may do beyond the rules, as in rounds.py."""
@@ -663,7 +900,7 @@ class Sequence:
                            P=max(me[P], w[1])))
         if "double" in self.can:
             for w in me[PROPS]:
-                for value in self.free(s, w[0]) if w[0] == line else ():
+                for value in self.choices(s, w[0]) if w[0] == line else ():
                     a = w[:2] + (value,)
                     if a not in me[PROPS] and self.allowed(s, a):
                         go(f"{nm} proposes {show((value,))} too in its round {a[1]}", 0, i,
@@ -678,7 +915,7 @@ class Sequence:
                        put(me, P=n, PROM=me[PROM] | {(at, n, at, None)}))
                 if "invent" in self.can:
                     for r in range(1, n):
-                        for value in self.free(s, line):
+                        for value in self.choices(s, line):
                             go(f"{nm} promises round {n} and shows an invented vote for {show((value,))} in round {r}",
                                0, i, put(me, P=n, PROM=me[PROM] | {(at, n, line, (line, r, value))}))
 
@@ -727,61 +964,10 @@ class Sequence:
             return all(map(many, lists))
         return many(self.list(line)) and all(map(many, lists))
 
-    def done(self, s):
-        return sum(1 << i for i, v in enumerate(s) if i != self.bad and len(v[LINE]) >= self.V and not v[GAP])
-
-
-class Restored(Sequence):
-    """B's disk may be saved once and put back once, at any time. What B sent stays with the others. It returns by a
-    change to the list "ABC*", which is the same voters with B under its new start id (16)."""
-    SAVED, WHERE, SAW = 13, 14, 15
-
-    def __init__(self, marked=False, **kw):
-        super().__init__(nodes="ABC", base="ABC", then={"ABC": ("ABC*",)}, accept=True, **kw)
-        self.marked, self.b = marked, 1
-        self.classes = [[0, 2]]
-        self.ix["*"] = 1
-        self.init = (FRESH + (None, 0, False),) * 3
-
-    def succ(self, s, phase="all"):
-        b, out, sent = self.b, [], (PROM, VOTES, PROPS)
-        B = s[b]
-        for label, need, t in super().succ(s, phase):
-            i = next(k for k in range(3) if t[k] is not s[k])
-            v = t[i]
-            if i != b:
-                if need >> b & 1 and not B[self.WHERE]:
-                    v = v[:self.SAW] + (True,)
-            elif not B[self.WHERE]:
-                if v[ACC] and not B[ACC]:       # the acceptance that names its new start id
-                    continue
-            elif B[self.WHERE] == 1:
-                if len(self.lid(v[LINE])) > len(self.lid(B[LINE])):
-                    v = v[:self.WHERE] + (2, v[self.SAW])
-                elif any(v[f] != B[f] for f in sent) and not self.signs(s, need, v):
-                    continue
-            out.append((label, need, s[:i] + (v,) + s[i + 1:]))
-        if not B[self.WHERE]:
-            if B[self.SAVED] is None:
-                out.append(("B's disk is saved", 1 << b, s[:b] + (B[:13] + (B[:13],) + B[14:],) + s[b + 1:]))
-            elif self.marked or any(B[self.SAVED][f] != B[f] for f in sent):
-                old = list(B[self.SAVED])
-                for f in sent:
-                    old[f] = B[f]
-                out.append(("B is restored from the backup", 1 << b, s[:b] + (tuple(old) + (None, 1, False),) +
-                            s[b + 1:]))
-        return out
-
-    def signs(self, s, need, v):
-        if "restore-unnoticed" in self.drop:
-            return True
-        if "restore-noticed-late" in self.drop:
-            others = [u[self.SAW] for i, u in enumerate(s) if i != self.b and (need == 1 << self.b or need >> i & 1)]
-            return not (all if need == 1 << self.b else any)(others)
-        if "restore-own-vote" in self.drop:     # it helps to decide the change by which it returns, and nothing else
-            new = v[VOTES] - s[self.b][VOTES]
-            return v[PROM] != s[self.b][PROM] or all(part(w[2], "L") for w in new)
-        return False
+    def done(self, s, S):
+        if self.goal == "receipts":         # every live voter may sign receipts again
+            return not any(S >> i & 1 and any(at == v[LINE] for at, _ in v[STMT]) for i, v in enumerate(s))
+        return any(S >> i & 1 and i != self.bad and len(v[LINE]) >= self.V and not v[GAP] for i, v in enumerate(s))
 
 
 # What the text allows a node to be, and the states it allows each to be in. The intended runs must reach all of them.
@@ -795,6 +981,57 @@ ALLOWED = {"removed voter", "receipt signer", "node on no list yet", "a list and
     f"{role}, {state}" for role in VOTING[:2] for state in (
         "open vote for a change of the list", "does not know of the newest list",
         "stated its receipts for the open place", "its statement lost to another decision or was used")}
+
+
+# =============================================================================
+# order: which of two lines stands (19)
+# =============================================================================
+def order_check(m):
+    """Every pair and every triple of lines of one or two places. Key 1 is stolen and key 2 is the owner's. A decision is
+    by votes, or signed by a key, and may take keys off the list. A key that is off signs nothing above.
+
+    PARTED: neither of two lines stands. LOOP: three stand in a ring. The rest is what the owner relies on, stated as
+    single cases and not by the rule: a line that only votes made never stands over a recovery, a line of the stolen key
+    alone never stands over one that key 2 signed, nor over one of the voters that took key 1 off."""
+    drop, votes = frozenset((m,)) if m else E, [(("x",),), (("U", 1, 1),), (("U", 1, 2),), (("U", 2, 2),)]
+    if m == "keys-unsigned":
+        votes += [(("U", 1, 0),), (("U", 2, 0),)]
+    keys = [(("R", 1, (), ()),), (("R", 1, (), ()), ("U", 1, 1)), (("R", 2, (), ()),), (("R", 2, (), ()), ("U", 1, 2)),
+            (("R", 2, (), ()), ("U", 2, 2))]
+    if m in ("unlisting-blocks", "keys-unsigned"):          # nothing there says who may take which key off
+        keys.append((("R", 1, (), ()), ("U", 2, 1 if m == "unlisting-blocks" else 0)))
+
+    def valid(line):
+        off = set()
+        for v in line:
+            if signed_by(v) in off or any(c[0] == "U" and c[1] in off for c in v):
+                return False
+            off |= {c[1] for c in v if c[0] == "U"}
+        return True
+    lines = [x for n in (1, 2) for x in itertools.product(votes + keys, repeat=n) if valid(x)]
+    n = 0
+    over = {}
+    for a, b in itertools.permutations(lines, 2):
+        k = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), None)
+        if k is not None and not part(a[k], "R") and not part(b[k], "R"):
+            continue                                        # honest voters decide one of them
+        n += 1
+        over[a, b] = r = stands(a, b, drop)
+        if r is None or r and k is not None and stands(b, a, drop):
+            return n, f"PARTED: neither of {show(a)} and {show(b)} stands", []
+        if not r or k is None:
+            continue
+        by = [{signed_by(v) for v in c[k:]} for c in (a, b)]
+        if by[0] == {0} and part(b[k], "R"):
+            return n, f"RECOVERY-UNDONE: {show(a)} is by votes alone and stands over the recovery {show(b)}", []
+        if by[0] <= {0, 1} and part(a[k], "R") and (("R", 2) in {c[:2] for v in b[k:] for c in v} or any(
+                c[0] == "U" and c[1] == 1 for v in b[k:] for c in v) and not part(b[k], "R")):
+            return n, f"THIEF-STANDS: {show(a)} is by the stolen key and stands over {show(b)}", []
+    for a, b, c in itertools.permutations(lines, 3):
+        n += 1
+        if over.get((a, b)) and over.get((b, c)) and over.get((c, a)):
+            return n, f"LOOP: {show(a)}, {show(b)} and {show(c)} stand in a ring", []
+    return n, None, None
 
 
 # =============================================================================
@@ -900,38 +1137,81 @@ scenario("C shows a vote it invented", "bad", V=1, K=2, bad="C", can=("invent",)
 scenario("live: C dishonest, A and B finish", "bad", live=True, safety=False, V=1, K=2, bad="C",
          can=("double", "late", "hide", "invent"), **ABC)
 
+scenario("ABC to ABC to ABD, a list with the same voters", "return", V=3, K=1, ordinary=("x",), nodes="ABCD",
+         base="ABC", then={"ABC": ("ABC", "ABD")})
+
+
+
+def promised(m):
+    """Every voter of the first list promised round 1, with nothing to show. With one round and one proposer for a
+    place a promise given later says the same."""
+    return tuple(put(FRESH, P=1, PROM=frozenset((((), 1, (), None),))) if i in m.list(()) else FRESH
+                 for i in range(m.N))
+
+
 ONE_KEY = dict(ordinary=("x",), extra=("K",))
+BARE = dict(ordinary=(), extra=("K",))
 scenario("ABC, 1 place, rounds 1-2, receipts to a3", "removal", (
     "receipts-after-statement", "minority-states", "cut-ignores-statements", "two-in-a-round", "torn-statement",
     "both-branches"), V=1, K=2, learn=False, nodes="ABC", base="ABC", ordinary=(), extra=("K", "deep"))
+scenario("ABC, 1 place, rounds 1-2, a cut here", "removal", ("cut-lists-nothing", "receipts-after-statement"), V=1, K=2,
+         learn=False, nodes="ABC", base="ABC", ordinary=(), extra=("K", "here"))
 scenario("ABC, 2 places, round 1", "removal", ("statement-ages",), V=2, K=1, **ABC, **ONE_KEY)
 scenario("ABC to BCD, 2 places, round 1", "removal", (
     "change-without-statements", "forgets-bound", "cut-ignores-bound", "receipts-add"), slow=True, V=2, K=1,
-    key_from=2, ordinary=(), extra=("K",), **SHIFT)
-scenario("AB to ABC, 2 places, round 1", "removal", V=2, K=1, nodes="ABC", base="AB", ordinary=(), extra=("K",),
-         then={"AB": ("ABC",)})
-scenario("ABC to BC, 2 places, round 1", "removal", V=2, K=1, nodes="ABC", base="ABC", ordinary=(), extra=("K",),
-         then={"ABC": ("BC",)})
+    key_from=2, **BARE, **SHIFT)
+scenario("ABC to BCD, A proposes, then B, promised before", "removal", V=2, K=1, key_from=2, proposers=("A", "B"),
+         start=promised, **BARE, **SHIFT)
+scenario("ABC to BCD, A proposes, then D, promised before", "removal", V=2, K=1, key_from=2, proposers=("A", "D"),
+         start=promised, **BARE, **SHIFT)
+scenario("ABC to BCD, B proposes, then C, promised before", "removal", V=2, K=1, key_from=2, proposers=("B", "C"),
+         start=promised, **BARE, **SHIFT)
+scenario("AB to ABC, 2 places, round 1", "removal", V=2, K=1, nodes="ABC", base="AB", then={"AB": ("ABC",)}, **BARE)
+scenario("ABC to BC, 2 places, round 1", "removal", V=2, K=1, nodes="ABC", base="ABC", then={"ABC": ("BC",)}, **BARE)
 scenario("AB to B, the list and the key in one decision", "removal", ("cut-ignores-statements",), V=2, K=2, nodes="AB",
          base="AB", ordinary=(), extra=("K", "both"), then={"AB": ("B",)})
 scenario("ABC to BC, the list and the key in one decision", "removal", ("cut-ignores-statements",), V=2, K=1,
          nodes="ABC", base="ABC", ordinary=(), extra=("K", "both"), then={"ABC": ("BC",)})
 scenario("A to B to C, 3 places, rounds 1-2", "removal", (
-    "change-without-statements", "forgets-bound", "cut-ignores-bound"), V=3, K=2, nodes="ABC", base="A", ordinary=(),
-    extra=("K",), then={"A": ("B",), "B": ("C",)})
+    "change-without-statements", "forgets-bound", "cut-ignores-bound"), V=3, K=2, nodes="ABC", base="A",
+    then={"A": ("B",), "B": ("C",)}, **BARE)
 scenario("A to B to C, R signs receipts only, then votes", "removal", ("count-non-voter", "receipts-add"), V=3, K=1,
-         nodes="ABR", base="A", signers="R", ordinary=(), extra=("K",), then={"A": ("AB",), "AB": ("ABR", "R")})
-scenario("AB to AC to A, 3 places, rounds 1-2", "removal", V=3, K=2, nodes="ABC", base="AB", ordinary=(),
-         extra=("K",), then={"AB": ("AC",), "AC": ("A",)})
-scenario("live, ABC, 1 place, 3 rounds", "removal", ("refuse-at-vote",), live=True, V=1, K=3, learn=False,
-         ordinary=(), extra=("K",), **ABC)
+         nodes="ABR", base="A", signers="R", then={"A": ("AB",), "AB": ("ABR", "R")}, **BARE)
+scenario("AB to AC to A, 3 places, rounds 1-2", "removal", slow=True, V=3, K=2, nodes="ABC", base="AB",
+         then={"AB": ("AC",), "AC": ("A",)}, **BARE)
+scenario("AB to AC to A, 3 places, round 1", "removal", V=3, K=1, nodes="ABC", base="AB",
+         then={"AB": ("AC",), "AC": ("A",)}, **BARE)
+scenario("asked for, ABC, 3 places, round 1", "removal", ("removal-waits",), V=3, K=1, nodes="ABC", base="ABC",
+         ordinary=("x",), extra=("K", "ask"))
+scenario("live, ABC, 1 place, 3 rounds", "removal", ("refuse-at-vote", "cut-stays-behind"), live=True, V=1, K=3,
+         learn=False, **BARE, **ABC)
 scenario("live, AB to BC, 2 places, 2 rounds", "removal", live=True, V=2, K=2, **{**SMALL, **ONE_KEY})
+scenario("live, ABC, only A wants the removal, receipts go on", "removal", ("no-empty",), live=True, V=1, K=2,
+         wants="A", goal="receipts", premise="reach", **BARE, **ABC)
 
-scenario("ABC to BCD, raise, lower, raise", "level", ("level-without-majority", "old-list-reads"), V=2, K=1,
+scenario("live, ABC, B and C do not know the content", "kinds", ("judges-by-own",), live=True, V=1, K=3, **ABC)
+scenario("live, ABC, C has an old build", "kinds", ("no-form-statement", "only-readers-sign"), live=True, V=1, K=2,
+         old="C", ordinary=("x",), extra=("N",), **ABC)
+scenario("live, AB, B has an old build", "kinds", ("no-form-statement",), live=True, V=1, K=2, old="B",
+         ordinary=("x",), extra=("N",), nodes="AB", base="AB")
+
+scenario("ABC to BCD, raise twice", "level", ("level-without-majority", "old-list-reads", "level-lowered"), V=2, K=1,
          ordinary=(), extra=("M",), **SHIFT)
-scenario("ABC, raise, lower, raise, builds put back", "level", ("readiness-ages",), V=3, K=1, ordinary=(),
-         extra=("M",), can=("back",), **ABC)
+scenario("ABC, raise twice, builds put back", "level", ("readiness-ages",), V=3, K=1, ordinary=(), extra=("M",),
+         can=("back",), **ABC)
 scenario("live: ABC to BCD, raise", "level", live=True, V=2, K=2, ordinary=(), extra=("M",), **SHIFT)
+
+JOB = dict(ordinary=(), extra=("J",))
+scenario("ABC, claim, takeover, the first comes back", "job", ("stale-change", "takeover-unstated"), V=3, K=1, **JOB,
+         **ABC)
+scenario("ABC, claimed once, takeover, the first comes back", "job", ("stale-change",), V=3, K=1, can=("one-claim",),
+         **JOB, **ABC)
+scenario("ABC, two claims at once, rounds 1-2", "job", ("stale-change",), V=2, K=2, **JOB, **ABC)
+scenario("AB to BC, claim, takeover, result", "job", ("stale-change",), V=4, K=1, nodes="ABC", base="AB",
+         then={"AB": ("BC",)}, **JOB)
+scenario("a claim on each side of a recovery, 2 places", "job", ("names-a-number",), V=2, K=2, later=1, nodes="ABCD",
+         base="ABC", reach="AD", new="D", **JOB)
+scenario("live, ABC, 2 places, 2 rounds", "job", live=True, V=2, K=2, **JOB, **ABC)
 
 scenario("ABC, B and C lost, A in reach, D new, 2 places", "recovery", (
     "recovery-hides-vote", "recovery-hides-finished", "recovery-no-promise"), V=2, K=2, later=1, nodes="ABCD",
@@ -943,19 +1223,51 @@ scenario("ABC to BCD unseen, A recovers to ACD, 3 places", "recovery", V=3, K=1,
 scenario("sole voter A lost, D recovers", "recovery", V=3, K=2, nodes="AD", base="A", reach="D", new="D")
 scenario("two recovery keys, ranks 1 and 2", "recovery", V=2, K=1, nodes="ABCD", base="ABC", reach="AD", new="AD",
          ranks=(1, 2))
+scenario("receipts, ABC, B and C lost, new list AD", "recovery", ("recovery-not-bind", "recovery-counts-unnamed"),
+         V=2, K=1, nodes="ABCD", base="ABC", reach="AD", new="AD", **BARE)
+scenario("receipts, AB, B lost, new list A", "recovery", V=2, K=2, nodes="AB", base="AB", reach="A", new="A", **BARE)
 
-for marked in (False, True):
-    how = "marked by the tool" if marked else "shown its signatures"
-    scenario(f"B restored, {how}, 1 place, rounds 1-2", "restore",
-             () if marked else ("restore-unnoticed", "restore-noticed-late", "restore-own-vote"), cls=Restored,
-             marked=marked, V=1, K=2)
-    scenario(f"B restored, {how}, 2 places, round 1", "restore", cls=Restored, marked=marked, V=2, K=1)
+BACK = dict(restores="B", accept="back")
+scenario("ABC, B put back, 1 place, rounds 1-2", "restore", ("restore-unnoticed", "restore-own-vote"), V=1, K=2,
+         nodes="ABC", base="ABC", then={"ABC": ("ABC*",)}, **BACK)
+scenario("ABC, B put back, 2 places, rounds 1-2, then 1", "restore", V=2, K=2, later=1, nodes="ABC", base="ABC",
+         then={"ABC": ("ABC*",)}, **BACK)
 
-# The two checks of rounds.py that do not change: the step of a round number (4), and what a receiver checks (9, 10).
-scenario("3 voters, numbers to 9, 6 requests", "climb", ("any-number",), call=lambda m: rounds.climb(not m))
+
+def older_change(m):
+    """A and C decided an older change of the list, which names B with its first admission. B does not hold it yet."""
+    line, w = ((("L", "ABC", (0, 0)),),), ((), 1, (("L", "ABC", (0, 0)),))
+    held = put(FRESH, LINE=line, VOTES=frozenset((w,)))
+    return put(held, PROPS=frozenset((w,)), PROM=frozenset((((), 1, (), None),))), FRESH, put(
+        held, PROM=frozenset((((), 1, (), None),)))
+
+
+scenario("ABC, an older change lists B, B put back", "restore", ("list-names-no-admission",), V=2, K=1, later=2,
+         nodes="ABC", base="ABC", then={"ABC": ("ABC*",)}, start=older_change, **BACK)
+scenario("ABC, an older change lists B, from the start", "restore", ("list-names-no-admission",), V=2, K=1, later=2,
+         slow=True, nodes="ABC", base="ABC", then={"ABC": ("ABC", "ABC*")}, **BACK)
+scenario("AB, B put back, the key and A bring it back", "restore", V=2, K=2, nodes="AB", base="AB", restores="B",
+         reach="AB", new="AB*")
+scenario("A alone, put back, the key brings it back", "restore", V=3, K=2, nodes="AD", base="A", restores="A",
+         reach="AD", new="A*")
+
+# Checks that are no search over voters.
+scenario("two lines, every order of keys and votes", "order", (
+    "recovery-by-place", "unlisting-blocks", "keys-unsigned"), call=order_check)
+scenario("3 voters, numbers to 9, 6 requests", "climb", ("any-number",), call=lambda m: search.climb(not m))
 scenario("finished decisions, every signer subset", "record", (
     "mix-rounds", "mix-hashes", "other-list", "count-non-voter", "half-counts", "no-new-accept", "added-missing",
-    "new-minority", "accept-other-list"), call=lambda m: rounds.record_check(m or "intended"))
+    "old-minority", "new-minority", "accept-other-list", "accept-other-admission"),
+    call=lambda m: search.record_check(m or "intended"))
+scenario("ABC, one restart", "lease", (
+    "silence-in-memory", "acks-after-silence", "silence-by-minority", "acks-by-minority", "restart-counts-as-silence",
+    "holder-counts-from-arrival"), call=lambda m: lease.check(m, "ABC"))
+scenario("A to B under the holder, one restart", "lease", ("acks-while-list-open", "learned-late"),
+         call=lambda m: lease.check(m, "A", "B"))
+scenario("AB to BC under the holder, one restart", "lease",
+         call=lambda m: lease.check(m, "AB", "BC"))
+scenario("ABC to CDE under the holder", "lease", ("acks-while-list-open", "acks-add"),
+         call=lambda m: lease.check(m, "ABC", "CDE", 0))
 
 
 def one(job):
