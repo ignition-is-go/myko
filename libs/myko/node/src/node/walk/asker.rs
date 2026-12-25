@@ -372,20 +372,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Whether `kept`, which stands as `verdict` says, can change what this
-    /// node shows or serves: its signer has the right to write there, what is
-    /// before it is here, and nothing speaks against it.
+    /// node shows or serves: its signer has the right to write there, and
+    /// nothing speaks against it.
     fn counts(&self, kept: &Kept, verdict: &Verdict) -> bool {
         let is_sound = matches!(
             verdict,
             Verdict::Accepted | Verdict::Withheld | Verdict::Pending(_) | Verdict::Unjudged(_)
         );
-        is_sound && self.is_led_up_to(kept) && self.engine.right(kept) == Right::Yes
-    }
-
-    /// Whether this node holds all that is before `kept` in its chain.
-    fn is_led_up_to(&self, kept: &Kept) -> bool {
-        kept.before
-            .is_none_or(|before| self.engine.is_linked(&before))
+        is_sound && self.engine.right(kept) == Right::Yes
     }
 
     /// What becomes of an entry that the source of `walk` gives. All that a
@@ -401,7 +395,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         {
             return Ok(Place::Free);
         }
-        if self.engine.right(kept) == Right::No && !(kept.is_full() && self.is_led_up_to(kept)) {
+        if self.engine.right(kept) == Right::No {
             return Ok(Place::LeftOut);
         }
         if walk.room < size {
@@ -540,7 +534,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// place in the last pass does that once.
     fn end_pass(&self, walk: &mut Walk) {
         walk.room = self.room(walk);
-        let fits = walk.unfit > 0 && walk.unfit <= walk.room;
         // NOTE(ts): a signer can be named after the walk went past its chain. The
         // source gives all of a chain that it was not asked of by name, unless
         // the asker has no part in it. Then what came out of its place there is
@@ -550,12 +543,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         walk.apart = apart;
         if walk.pass == Pass::Rest {
             walk.begin_again(Pass::Again);
-        } else if (fits || is_late) && walk.pass != Pass::Last {
+        } else if (walk.unfit > 0 || is_late) && walk.pass != Pass::Last {
             walk.begin_again(Pass::Last);
         } else {
-            walk.stage = Stage::Done(if walk.unfit > 0 && !fits {
+            walk.stage = Stage::Done(if walk.unfit > 0 {
                 walk.too_small()
-            } else if walk.skipped || fits || is_late || self.is_owed(walk) {
+            } else if walk.skipped || is_late || self.is_owed(walk) {
                 End::BrokenOff
             } else {
                 End::Through

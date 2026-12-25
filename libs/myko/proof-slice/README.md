@@ -572,7 +572,7 @@ What moved out goes on costing its changes. A build that does not know what plac
 
 > Each reply costs one of `Limits::idle`. It gives that one back when the asker holds something new after it, or has one of its own questions behind it. An entry that counts gives one more. What is kept and does not count takes its bytes from `Limits::unproved`.
 
-An entry counts when its signer may write there, all before it in its chain is held, and nothing speaks against it. So a walk takes no more replies than this sum, whatever the source sends:
+An entry counts when its signer may write there and nothing speaks against it. So a walk takes no more replies than this sum, whatever the source sends:
 
 - `Limits::idle`, 1,024 if nothing else is said
 - twice the entries it gained that count
@@ -589,9 +589,7 @@ An entry counts when its signer may write there, all before it in its chain is h
 - No: something names the signer, and nothing will let it write at that point. A grant to read is such a name. So is a grant to write whose removal names the last entry that it leaves, for all that comes after that one.
 - Open: nothing names the signer, or what this node holds does not settle it. A removal that names no last entry is such a case, since a receipt that comes later can say that work was finished. An entry of an open signer takes room, earns nothing and is no gap.
 
-An entry of a signer without the right earns nothing. Its header is not kept. The asker keeps one note for the chain, with the signer and the furthest entry that it was given. Such a chain is no gap, and `Answer::left_out` names it. When its signer gets the right, the chain is a gap (`Gap::Behind`) and the next walk asks for it. The note goes when all that it is of is held.
-
-A whole entry of such a signer, next in its chain, is kept in the room for what does not count. Then the node can say why it is refused.
+An entry of a signer without the right earns nothing and is not kept, whole or as a header. The asker keeps one note for the chain, with the signer and the furthest entry that it was given. Such a chain is no gap, and `Answer::left_out` names it. When its signer gets the right, the chain is a gap (`Gap::Behind`) and the next walk asks for it. The note goes when all that it is of is held.
 
 **A removal in the middle of a walk.** A removal is judged like any other entry, at once. From then on the entries past the last one that it leaves count for nothing. Those that came before it stay on the disk and are judged anew. Those that come after it are left out, or take room when the node cannot tell yet on which side they are. The entries that it leaves still come and count. The walk goes on and ends `Through` (measured with the removal after each of the first 8 replies, `tests/walk_rights.rs`). A receipt that names a removal which the node does not hold is a gap (`Gap::Removal`) until the removal comes.
 

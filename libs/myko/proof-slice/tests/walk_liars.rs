@@ -610,6 +610,38 @@ fn an_entry_that_was_not_taken_is_remembered_over_a_cut() -> Outcome {
     Ok(())
 }
 
+/// The room that an end names would have held all that the source gave, also
+/// what came after the first entry that did not fit.
+#[test]
+fn the_room_that_an_end_names_would_have_done() -> Outcome {
+    let (mut w, [_, b, liar], _) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let strays = changes_of(&w, liar, &Keypair::from_seed(&[5; 32]), 10, None)?;
+    let all: Vec<_> = strays
+        .iter()
+        .map(|one| Delivery::Full(one.clone()).encode())
+        .collect();
+    let mut limits = Limits {
+        idle: 10,
+        unproved: 0,
+    };
+    for is_enough in [false, true] {
+        let node = w.mesh.node_mut(b)?;
+        let mut walk = node.walk_within(w.project, source, limits)?;
+        while node.ask(&mut walk, ROOM)?.is_some() {
+            let reply = page(all.clone(), Vec::new(), false);
+            node.take_reply(&mut walk, &reply.encode())?;
+        }
+        match walk.end() {
+            Some(End::RoomTooSmall { needs }) if !is_enough => limits.unproved = needs,
+            end => assert!(is_enough && end == Some(End::Through), "{end:?}"),
+        }
+    }
+    let last = strays.last().ok_or("a last one")?.header().id();
+    assert!(w.mesh.node(b)?.verdict_of(&last)?.is_some());
+    Ok(())
+}
+
 /// A source can give more entries without a place than there is room to
 /// remember. Then nothing says that each came again, so the walk is not
 /// through, and the next one is.
@@ -978,6 +1010,10 @@ fn a_room_that_is_too_small_is_no_fault_of_the_source() -> Outcome {
         for _ in 0..3 {
             writer.write(&mut w, &[a], "a")?;
         }
+    }
+    let mut long = Writer::new(&mut w, a, 200)?;
+    for _ in 0..100 {
+        long.write(&mut w, &[a], "a")?;
     }
     w.mesh.walk(a, honest, w.project)?;
     let source = w.mesh.node(honest)?.key();
