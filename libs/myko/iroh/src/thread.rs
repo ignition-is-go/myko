@@ -172,7 +172,7 @@ pub async fn start<J: Journal + 'static, S: Signer + 'static>(
             }
             Ok(mut hub) => {
                 if shared.options.check_threads > 1 {
-                    hub.lend(Box::new(Crew(shared.options.check_threads)));
+                    hub.lend(Some(Box::new(Crew(shared.options.check_threads))));
                 }
                 sender.send(Ok(())).ok();
                 let now = Instant::now();

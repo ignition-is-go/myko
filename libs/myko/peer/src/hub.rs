@@ -34,6 +34,7 @@ pub mod kind {
     /// A walk: [`myko_entry::Ask`], answered with [`myko_entry::Reply`].
     pub const WALK: &str = "myko/walk/1";
     /// A walk of which the asker takes what follows without asking for each.
+    ///
     /// For as long as there is more, the source answers what the asker would
     /// ask next, as [`myko_entry::Ask::digest`] names it. It counts as a walk
     /// for every limit, and each reply as an ask.
@@ -373,7 +374,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     /// Has `hands` help the node, as [`Node::lend`].
-    pub fn lend(&mut self, hands: Box<dyn Hands>) {
+    pub fn lend(&mut self, hands: Option<Box<dyn Hands>>) {
         self.node.lend(hands);
     }
 
@@ -1306,17 +1307,15 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Some(link) = self.links.get_mut(&id) else {
             return;
         };
-        let (mut frame, is_given) = answer_for(link, ask, outcome);
+        let (frame, is_given) = answer_for(link, ask, outcome);
         let own = self.options.channel_of_answer(kind::WALK, frame.len());
         let channel = on.unwrap_or(own);
-        let mut next = next.filter(|_| is_given);
         // NOTE(ts): a long one would hold up the short ones there, and on a
         // channel of its own it could overtake those before it.
         if own == Channel::Bulk && channel != Channel::Bulk {
-            let outcome = Outcome::Over;
-            frame = Frame::Answer { id: ask, outcome }.encode();
-            next = None;
+            return self.put_last(id, ask, channel, Outcome::Over);
         }
+        let next = next.filter(|_| is_given);
         let what = if next.is_some() {
             Sent::Reply
         } else {

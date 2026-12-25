@@ -164,7 +164,7 @@ fn make(folder: &Path, count: u32, bytes: usize) -> Outcome {
             }
         }
     }
-    std::fs::write(folder.join("roots"), format!("{owner} {project} {}", count))?;
+    std::fs::write(folder.join("roots"), format!("{owner} {project} {count}"))?;
     Ok(())
 }
 
@@ -260,15 +260,7 @@ fn probe(
 
 static OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The child: node 0 has everything and node 1 nothing.
-async fn node(number: u8, folder: &Path, own: &Path, settings: &Settings) -> Outcome {
-    let roots = std::fs::read_to_string(folder.join("roots"))?;
-    let words: Vec<&str> = roots.split(' ').collect();
-    let [owner, project, count] = words.as_slice() else {
-        return Err("no roots".into());
-    };
-    let (owner, project) = (Root::parse(owner)?, Root::parse(project)?);
-    let count: usize = count.trim().parse()?;
+fn options(settings: &Settings) -> Outcome<Options> {
     let mut options = Options::default();
     for (name, option) in [
         ("reply", &mut options.peer.reply_bytes),
@@ -281,6 +273,77 @@ async fn node(number: u8, folder: &Path, own: &Path, settings: &Settings) -> Out
     }
     options.round_ms = of(settings, "round", options.round_ms);
     options.window_bytes = u32::try_from(of(settings, "window", options.window_bytes.into()))?;
+    Ok(options)
+}
+
+/// Waits until the node has the project, and counts the replies and entries
+/// that it took.
+async fn is_whole(
+    one: &One,
+    events: &mut myko_iroh::Events,
+    project: Root,
+    settings: &Settings,
+) -> Outcome<(u64, usize)> {
+    let (mut replies, mut taken) = (0_u64, 0_usize);
+    loop {
+        while let Some(event) = events.try_recv() {
+            match event? {
+                Event::Took { taken: these, .. } => {
+                    replies = replies.saturating_add(1);
+                    taken = taken.saturating_add(these.len());
+                }
+                Event::Closed { why, .. } => println!("  closed: {why:?}"),
+                _ => {}
+            }
+        }
+        // It costs next to nothing, so it takes nothing from the walk.
+        let front = one.known_front(project).await?;
+        if front.is_some_and(|front| front.whole) {
+            return Ok((replies, taken));
+        }
+        if of(settings, "poll", 0) > 0 {
+            // What it costs to ask for all that there is again and again.
+            one.with(move |node| {
+                drop(node.gaps(&project, &Part::All));
+                drop(node.list(project, &Part::All));
+            })
+            .await?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// Prints what it cost a node since `before`.
+async fn report(number: u8, one: &One, before: [u64; 3], counts: &Counts) -> Outcome {
+    let bytes: Vec<_> = one
+        .peers()
+        .await?
+        .iter()
+        .map(|peer| peer.received)
+        .collect();
+    let after = counts.0.each_ref().map(|one| one.load(Ordering::Relaxed));
+    let [commits, records, micros] = std::array::from_fn(|place| {
+        let of = |all: &[u64; 3]| all.get(place).copied().unwrap_or(0);
+        of(&after).saturating_sub(of(&before))
+    });
+    println!("  {number} at last: {}", cost()?);
+    println!("  {number} got {bytes:?} frames and bytes");
+    println!("  {number} stored {records} records in {commits} commits, {micros} us");
+    println!("  {number} longest steps {:?}", one.load());
+    Ok(())
+}
+
+/// The child: node 0 has everything and node 1 nothing.
+async fn node(number: u8, folder: &Path, own: &Path, settings: &Settings) -> Outcome {
+    let roots = std::fs::read_to_string(folder.join("roots"))?;
+    let words: Vec<&str> = roots.split(' ').collect();
+    let [owner, project, count] = words.as_slice() else {
+        return Err("no roots".into());
+    };
+    let (owner, project) = (Root::parse(owner)?, Root::parse(project)?);
+    let count: usize = count.trim().parse()?;
+    let options = options(settings)?;
     let path = own.join(format!("node-{number}.redb"));
     if number == 0 {
         std::fs::copy(folder.join("source.redb"), &path)?;
@@ -314,7 +377,7 @@ async fn node(number: u8, folder: &Path, own: &Path, settings: &Settings) -> Out
         Ok(hub)
     };
     let one: One = Peering::start(endpoint.clone(), options, open).await?;
-    let other = keys(1 - number).public();
+    let other = keys(u8::from(number == 0)).public();
     if number == 1 {
         for root in [owner, project] {
             one.with(move |node| node.want(root, [Part::All])).await??;
@@ -336,7 +399,7 @@ async fn node(number: u8, folder: &Path, own: &Path, settings: &Settings) -> Out
     let started = Instant::now();
     if number == 1 {
         let port = line.trim().parse()?;
-        if of(settings, "lag", 0) + of(settings, "rate", 0) > 0 {
+        if ["lag", "rate"].iter().any(|name| of(settings, name, 0) > 0) {
             hear_only(&endpoint, &[port])?;
         }
         one.dial(other, at(0, port), About::Everything).await?;
@@ -344,34 +407,7 @@ async fn node(number: u8, folder: &Path, own: &Path, settings: &Settings) -> Out
     let probes = (of(settings, "probes", 1) > 0)
         .then(|| [kind::VOTE, ECHO].map(|kind| (kind, probe(&one, other, kind))));
     if number == 1 {
-        let (mut replies, mut taken) = (0_u64, 0_usize);
-        loop {
-            while let Some(event) = events.try_recv() {
-                match event? {
-                    Event::Took { taken: these, .. } => {
-                        replies += 1;
-                        taken += these.len();
-                    }
-                    Event::Closed { why, .. } => println!("  closed: {why:?}"),
-                    _ => {}
-                }
-            }
-            // It costs next to nothing, so it takes nothing from the walk.
-            let front = one.known_front(project).await?;
-            if front.is_some_and(|front| front.whole) {
-                break;
-            }
-            if of(settings, "poll", 0) > 0 {
-                // What it costs to ask for all that there is again and again.
-                one.with(move |node| {
-                    drop(node.gaps(&project, &Part::All));
-                    drop(node.list(project, &Part::All));
-                })
-                .await?;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        let (replies, taken) = is_whole(&one, &mut events, project, settings).await?;
         let whole = started.elapsed();
         let listed = one
             .with(move |node| node.list(project, &Part::All))
@@ -385,20 +421,7 @@ async fn node(number: u8, folder: &Path, own: &Path, settings: &Settings) -> Out
         std::io::stdin().read_line(&mut line)?;
     }
     OVER.store(true, Ordering::Relaxed);
-    let bytes: Vec<_> = one
-        .peers()
-        .await?
-        .iter()
-        .map(|peer| peer.received)
-        .collect();
-    let after = counts.0.each_ref().map(|one| one.load(Ordering::Relaxed));
-    let [commits, records, micros] = std::array::from_fn(|place| {
-        after.get(place).unwrap_or(&0) - before.get(place).unwrap_or(&0)
-    });
-    println!("  {number} at last: {}", cost()?);
-    println!("  {number} got {bytes:?} frames and bytes");
-    println!("  {number} stored {records} records in {commits} commits, {micros} us");
-    println!("  {number} longest steps {:?}", one.load());
+    report(number, &one, before, &counts).await?;
     for (kind, probe) in probes.into_iter().flatten() {
         println!("  {number} asks {kind}: {}", spread(probe.await?));
     }
@@ -429,7 +452,7 @@ impl Process {
         Ok(Self(child, BufReader::new(output)))
     }
 
-    fn say(&mut self, line: &str) -> Outcome {
+    fn say(&self, line: &str) -> Outcome {
         use std::io::Write as _;
         let mut input = self.0.stdin.as_ref().ok_or("no input")?;
         Ok(writeln!(input, "{line}")?)

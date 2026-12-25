@@ -177,12 +177,12 @@ fn one_ask_brings_all_the_replies() -> Outcome {
 fn a_reply_names_the_ask_that_the_next_one_answers() -> Outcome {
     let (mut net, _, ask) = source(small(), 30)?;
     let key = net.key(1)?;
-    let mut next = Some(Ask::decode(&ask)?);
+    let mut coming = Some(Ask::decode(&ask)?);
     let first = give(&mut net, &run(1, &ask))?;
-    let given = whole_run(&mut net, first)?;
-    assert!(given.len() > 5, "{}", given.len());
-    for given in given {
-        let ask = next.take().ok_or("more than there is")?;
+    let all = whole_run(&mut net, first)?;
+    assert!(all.len() > 5, "{}", all.len());
+    for given in all {
+        let ask = coming.take().ok_or("more than there is")?;
         let node = net.hub(0)?;
         let (reply, then) = node.local(|node| node.serve_on(&key, &ask, 1500))??;
         match given {
@@ -193,7 +193,7 @@ fn a_reply_names_the_ask_that_the_next_one_answers() -> Outcome {
                 assert_eq!(got, reply);
                 let then = then.ok_or("it goes on")?;
                 assert_eq!(digest, then.digest());
-                next = Some(then);
+                coming = Some(then);
             }
             Given::Body(got) => {
                 assert_eq!(got, reply);
@@ -369,9 +369,11 @@ fn a_run_ends_with_the_right_to_it() -> Outcome {
     Ok(())
 }
 
+type Asker = (Net, Hand, PublicKey, Root, (u64, Ask));
+
 /// The hub with an empty node, and a peer that has a project it wants. Gives
 /// the first ask for it.
-fn asker(notes: usize) -> Outcome<(Net, Hand, PublicKey, Root, (u64, Ask))> {
+fn asker(notes: usize) -> Outcome<Asker> {
     let (mut net, project) = behind(small(), notes)?;
     let key = net.key(1)?;
     let hand = Hand::new("source");
@@ -408,13 +410,13 @@ fn asker(notes: usize) -> Outcome<(Net, Hand, PublicKey, Root, (u64, Ask))> {
 #[test]
 fn a_run_that_goes_elsewhere_is_left() -> Outcome {
     let (mut net, hand, key, project, (id, ask)) = asker(60)?;
-    let (reply, next) = net
+    let (reply, coming) = net
         .hub(0)?
         .local(|node| node.serve_on(&key, &ask, 1500))??;
-    let next = next.ok_or("it goes on")?;
+    let coming = coming.ok_or("it goes on")?;
     let (second, _) = net
         .hub(0)?
-        .local(|node| node.serve_on(&key, &next, 1500))??;
+        .local(|node| node.serve_on(&key, &coming, 1500))??;
     let outcome = Given::Run {
         reply,
         next: [0; 32],
@@ -434,7 +436,7 @@ fn a_run_that_goes_elsewhere_is_left() -> Outcome {
             root, tips: own, ..
         },
         Ask::Entries { tips: given, .. },
-    ) = (Ask::decode(body)?, next)
+    ) = (Ask::decode(body)?, coming)
     else {
         return Err("another ask".into());
     };
@@ -466,14 +468,17 @@ fn a_run_that_goes_elsewhere_is_left() -> Outcome {
 #[test]
 fn a_run_that_repeats_itself_is_not_taken_for_ever() -> Outcome {
     let (mut net, hand, key, _, (id, ask)) = asker(60)?;
-    let (reply, next) = net
+    let (reply, coming) = net
         .hub(0)?
         .local(|node| node.serve_on(&key, &ask, 1500))??;
-    let next = next.ok_or("it goes on")?.digest();
+    let coming = coming.ok_or("it goes on")?.digest();
     let hub = net.hub(1)?;
     for count in 0..100 {
         let reply = reply.clone();
-        let outcome = Given::Run { reply, next };
+        let outcome = Given::Run {
+            reply,
+            next: coming,
+        };
         let released = hand.give(hub, &Frame::Answer { id, outcome });
         if frames(&released).contains(&Frame::Enough(id)) || !closed(&released).is_empty() {
             println!("left after {count}");

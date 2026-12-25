@@ -17,7 +17,7 @@ use myko_entry::{
 };
 use myko_journal::{Failure, Journal, MemoryJournal, Record, Shelf};
 use myko_node::{
-    Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
+    Build, Clock, Disagreement, Draft, Entropy, Env, Hands, HeadReading, Identity, LevelReading,
     Migration, Node, Outcome as Learned, Refusal, Shown, Standing, Step, Taken, Verdict, Walk,
     WriteError, standing,
 };
@@ -116,6 +116,15 @@ const STATED: [(&str, u32); 2] = [(NOTES, 9), ("proof-slice-lamps", 9)];
 
 const NOTES: &str = "proof-slice-notes";
 
+/// Does the pieces of a work in an order that nobody would count on.
+struct Backwards;
+
+impl Hands for Backwards {
+    fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
+        (0..count).rev().for_each(work);
+    }
+}
+
 struct Seat<J> {
     seed: [u8; 32],
     build: Build,
@@ -134,6 +143,9 @@ pub struct Mesh<J = MemoryJournal> {
     /// The node does not hold it, so the next one cannot be placed from the
     /// node's journal.
     forged: RefCell<BTreeMap<ChainId, ChainHead>>,
+    /// The replies that were taken. After every second one the source goes on
+    /// by itself if it can.
+    replies: u64,
     /// A case that measures cost, or holds very many entries, sets this.
     /// Every other delivery is followed by [`Mesh::audit`].
     pub unaudited: bool,
@@ -144,6 +156,7 @@ impl<J> Default for Mesh<J> {
         Self {
             clock: Rc::default(),
             opened: 0,
+            replies: 0,
             seats: Vec::new(),
             forged: RefCell::default(),
             unaudited: false,
@@ -182,7 +195,7 @@ impl<J: Disk> Mesh<J> {
         self.opened = self.opened.saturating_add(1);
         let mut reseed = [0; 32];
         entropy.fill(&mut reseed);
-        Ok(Node::open(
+        let mut node = Node::open(
             Identity::first(Keypair::from_seed(&seed)),
             journal,
             build,
@@ -193,7 +206,12 @@ impl<J: Disk> Mesh<J> {
                     drawn: 0,
                 }),
             },
-        )?)
+        )?;
+        // NOTE(ts): it must make no difference who checks a signature.
+        if self.opened.is_multiple_of(2) {
+            node.lend(Some(Box::new(Backwards)));
+        }
+        Ok(node)
     }
 
     fn seat(&self, who: Who) -> Outcome<&Seat<J>> {
@@ -1346,7 +1364,17 @@ impl Mesh {
         lie: impl FnOnce(&Ask, &mut Reply),
     ) -> Outcome<Option<Vec<Taken>>> {
         let asker = self.node(to)?.key();
-        let Some(bytes) = self.node(to)?.ask(walk, room)? else {
+        self.replies = self.replies.wrapping_add(1);
+        let on = if self.replies.is_multiple_of(2) {
+            self.node(to)?.ask_on(walk)?.map(|ask| ask.encode())
+        } else {
+            None
+        };
+        let own = match on {
+            None => self.node(to)?.ask(walk, room)?,
+            on => on,
+        };
+        let Some(bytes) = own else {
             return Ok(None);
         };
         let mut ask = Ask::decode(&bytes)?;

@@ -171,8 +171,10 @@ impl Default for Options {
             hello_ms: 10_000,
             frame_bytes: 8 * 1024 * 1024,
             guest_bytes: 64 * 1024,
-            // With what is around it, it goes to the driver in one part.
-            reply_bytes: 240 * 1024,
+            // One is taken and stored in each round, and what must not wait
+            // waits for that. The replies do not wait for each other, so short
+            // ones cost little. The driver has room for two.
+            reply_bytes: 120 * 1024,
             whole_bytes: 64 * 1024 * 1024,
             ahead_bytes: 256 * 1024,
             short_bytes: 16 * 1024,

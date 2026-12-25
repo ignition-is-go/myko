@@ -307,9 +307,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.journal
     }
 
-    /// Has `hands` check the signatures of what a walk brings.
-    pub fn lend(&mut self, hands: Box<dyn Hands>) {
-        self.hands = Some(hands);
+    /// Has `hands` check the signatures of what a walk brings. With `None` the
+    /// node does so itself, as it does at first.
+    pub fn lend(&mut self, hands: Option<Box<dyn Hands>>) {
+        self.hands = hands;
     }
 
     #[must_use]

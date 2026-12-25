@@ -11,9 +11,12 @@ received(link, channel, bytes, now)  one frame arrived
 moved(link, channel, bytes, now)     so much of a frame that is not whole yet arrived
 waits(link, channel, now)            a whole frame waits here for its turn
 sent(link, channel)                  the driver is about to write the oldest frame of a channel
+goes_on(link)                        a walk that this node answers has room for one more reply
+go_on_with(link, now)                make that reply
 closed(link, now)                    the connection is gone
 tick(now)                            time passed
 local(work)                          the program's own work on the node
+lend(hands)                          who checks the signatures of a walk with the node
 release(now) -> out, events          store what was written, then give out what may leave
 longest(link)                        how long the next frame may be
 class(link), class_of(origin)        whose turn on the thread it is, for `Turns`
@@ -119,6 +122,17 @@ Each side walks every root it wants from each peer it may ask, one walk at a tim
 
 News says where to look and is believed in nothing else. It is an ask with an empty answer, so a lost one shows as a missing answer and the connection is closed. There is one at a time for each connection, and roots that change meanwhile are gathered for the next. A doubled or late one costs a walk that brings nothing. No peer is taken to be current. Each is asked for what it has.
 
+A source goes on with a walk by itself. The ask is of the kind `RUN`, and each reply that has more behind it names the hash of the ask that the next one answers. Both ends work that ask out from the last one and from what the reply gave. So a copy does not wait a round trip for each reply. What holds then:
+
+- **Turns:** each reply is one turn of the connection, and the runs of a connection take turns.
+- **Room:** the source makes no reply while `ahead_bytes` of the channel wait for the driver. So it holds that and one reply more, however much is missing, and a peer that does not read is given no more.
+- **Rights and limits:** each reply is judged by what the peer may read then, and counts in `limits` as an ask.
+- **Places:** a run counts as one of the `asks` until its last answer.
+- **Credit:** the asker takes each reply as it takes one it asked for, so one that brings nothing costs the walk the same.
+- **The end:** when the asker would ask something else, it sends `enough` and asks for itself. It does so too when other roots wait for a place and the run has brought something. The source then ends the run with `over`.
+
+A peer that does not know the kind is asked for each reply.
+
 The hub leaves the messages of a walk to the node. It knows whether a reply changed something here, and how the walk ended:
 
 | End | What follows |
@@ -189,7 +203,7 @@ All are fields of `Options`. Times are in milliseconds. 0 is no limit in every o
 | `whole_bytes` | 64 MiB | A message in parts of any other peer, and all of them together |
 | `ahead_bytes` | 256 KiB | What the driver has for one peer and channel at a time |
 | `short_bytes` | 16 KiB | An answer of a walk that goes on `Walk`. A longer one goes on `Bulk`. Without a limit all go on `Walk` |
-| `reply_bytes` | 256 KiB | The entries of one reply. A longer entry goes alone. A reply that is cut off brings nothing, so give a line that breaks often a size it can carry in between |
+| `reply_bytes` | 120 KiB | The entries of one reply. A longer entry goes alone. One is taken and stored in each round, and what must not wait waits for that round. Longer ones copy faster and make votes wait longer. A reply that is cut off brings nothing, so give a line that breaks often a size it can carry in between |
 | `asks` | 8 | Open asks of each kind each way. One more closes the connection |
 | `tell_bytes` | 1 MiB | Waiting messages that want no answer, for each channel |
 | `answer_ms` | 30 s | How long an ask may come no nearer to its answer |
@@ -206,4 +220,4 @@ An entry longer than `whole_bytes` of the asker cannot be copied to it. The prog
 
 ## Tests
 
-`tests/channels.rs` takes the channels and removals, `tests/asks.rs` when an ask ends and what is held in parts, `tests/ends.rs` the ends of walks and of rights, and `tests/guests.rs` the places of guests. `tests/fairness.rs` takes the table of classes. `tests/rules.rs` and `tests/strangers_and_rights.rs` take one rule at a time with a peer played by hand. `tests/hub_histories.rs` runs random histories of seven hubs with cuts, kills, failing disks, and news that is lost, doubled and moved. In half of them the channels are read in random order. `MYKO_HISTORIES` sets how many.
+`tests/channels.rs` takes the channels and removals, `tests/asks.rs` when an ask ends and what is held in parts, `tests/ends.rs` the ends of walks and of rights, and `tests/guests.rs` the places of guests. `tests/runs.rs` takes walks of which the source goes on by itself. `tests/fairness.rs` takes the table of classes. `tests/rules.rs` and `tests/strangers_and_rights.rs` take one rule at a time with a peer played by hand. `tests/hub_histories.rs` runs random histories of seven hubs with cuts, kills, failing disks, and news that is lost, doubled and moved. In half of them the channels are read in random order. `MYKO_HISTORIES` sets how many.

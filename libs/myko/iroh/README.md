@@ -68,13 +68,14 @@ What someone with many keys and addresses can still do:
 | `dial_first_ms`, `dial_most_ms` | 200 ms, 30 s | The first and the longest wait before a dial |
 | `dial_try_ms`, `dial_ms` | 2 s, 10 s | How long the first dial and a later one may take. The endpoint has a limit of its own |
 | `frame_ms` | 30 s | How long nothing may come in the middle of a frame |
-| `window_bytes` | 1 MiB | Bytes on their way from one peer on each channel, with `transport()` |
+| `window_bytes` | 1 MiB | Bytes on their way from one peer on each channel, with `transport()`. A copy brings no more than this in one round trip |
 | `stranger_window_bytes` | 16 KiB | The same before its proof, with `transport()` |
 | `tick_ms` | 250 ms | How often the hub looks at the clock |
 | `work_ms` | 20 ms | How long the program's work goes first in a round |
 | `round_ms` | 5 ms | How long peers are heard before a flush |
+| `check_threads` | 4 | Threads that check the signatures of a reply, the node's own among them. 0 is as many as the machine has |
 | `events` | 1024 | Events kept for a slow reader, and as many of guests |
 
 ## Tests
 
-`tests/connect.rs` runs nodes in one process, with peers that send garbage, too much, too little or nothing, and one that passes a proof on. `tests/strangers.rs` sends crowds, and `examples/storm.rs` measures larger ones. `tests/channels.rs` plays the streams by hand. `tests/slow.rs` copies long records over lines that are slow, lossy or far, and `MYKO_LINES_FULL=1` takes longer records and the default times. `tests/walks.rs` kills either end of a walk over a line that is slow, far and lossy, and compares both journals with a copy that nothing cut. `MYKO_WALK_KILLS` and `MYKO_WALK_ENTRIES` make it long. `tests/fair.rs` and `tests/turns.rs` have peers send without end. `tests/redial.rs` takes the waits before a dial. `tests/soak.rs` runs processes that write while they are killed, stopped and cut from each other. `MYKO_SOAK_SECONDS` and `MYKO_SOAK_NODES` make it long. `examples/measure.rs` prints how soon a write shows and what peers cost. `examples/votes.rs` prints how long a short ask takes beside live values, walks and guests.
+`tests/connect.rs` runs nodes in one process, with peers that send garbage, too much, too little or nothing, and one that passes a proof on. `tests/strangers.rs` sends crowds, and `examples/storm.rs` measures larger ones. `tests/channels.rs` plays the streams by hand. `tests/slow.rs` copies long records over lines that are slow, lossy or far, and `MYKO_LINES_FULL=1` takes longer records and the default times. `tests/walks.rs` kills either end of a walk over a line that is slow, far and lossy, and compares both journals with a copy that nothing cut. `MYKO_WALK_KILLS` and `MYKO_WALK_ENTRIES` make it long. `tests/fair.rs` and `tests/turns.rs` have peers send without end. `tests/redial.rs` takes the waits before a dial. `tests/soak.rs` runs processes that write while they are killed, stopped and cut from each other. `MYKO_SOAK_SECONDS` and `MYKO_SOAK_NODES` make it long. `examples/measure.rs` prints how soon a write shows and what peers cost. `examples/behind.rs` copies a journal from one process to another over a line with lag and a rate, and prints what the copy, the votes meanwhile and the memory cost. `examples/votes.rs` prints how long a short ask takes beside live values, walks and guests.

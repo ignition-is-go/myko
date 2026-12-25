@@ -319,13 +319,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         ask: &[u8],
         space: usize,
     ) -> Result<Vec<u8>, JournalError> {
-        Ok(match Ask::decode(ask) {
-            Ok(ask) => self.serve_on(asker, &ask, space)?.0,
-            Err(_) => {
-                self.expire()?;
-                Reply::Nothing.encode()
-            }
-        })
+        if let Ok(ask) = Ask::decode(ask) {
+            Ok(self.serve_on(asker, &ask, space)?.0)
+        } else {
+            self.expire()?;
+            Ok(Reply::Nothing.encode())
+        }
     }
 
     /// As [`Node::serve`], with the ask that the asker has for this node once

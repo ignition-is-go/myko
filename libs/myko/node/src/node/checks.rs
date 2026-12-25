@@ -31,7 +31,7 @@ impl Arrived {
         }
     }
 
-    pub(super) fn is_full(&self) -> bool {
+    pub(super) const fn is_full(&self) -> bool {
         match self {
             Self::Unchecked(unverified) => unverified.is_full(),
             Self::Checked(verified) => {

@@ -296,7 +296,7 @@ async fn catch_up(folder: &Path, count: u32) -> Outcome {
         )?;
     }
     let written = started.elapsed();
-    let whole = whole.saturating_add(1000);
+    let whole = usize::try_from(count)?.saturating_add(1000);
     while !common::same([&one, &two], project, whole).await? {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }

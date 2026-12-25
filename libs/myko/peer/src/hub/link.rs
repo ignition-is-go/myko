@@ -266,7 +266,7 @@ impl Open {
     /// The runs that are to end so that others get their places: as many as
     /// there are walks that wait for one, the oldest first. One that brought
     /// nothing yet goes on.
-    pub(super) fn to_end(&mut self, now: u64) -> Vec<u64> {
+    pub(super) fn end_runs(&mut self, now: u64) -> Vec<u64> {
         let waiting = self.courses.values().filter(|course| course.is_ready(now));
         let ending = self.pending.values().filter(|one| one.is_ending).count();
         let most = waiting.count().saturating_sub(ending);

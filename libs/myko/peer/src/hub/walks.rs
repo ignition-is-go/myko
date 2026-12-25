@@ -551,7 +551,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             if is_full {
                 // NOTE(ts): a run keeps its place until it is over, so one that
                 // got something makes way.
-                let ending = self.opened(id).map(|open| open.to_end(now));
+                let ending = self.opened(id).map(|open| open.end_runs(now));
                 for ask in ending.unwrap_or_default() {
                     self.hand(id, &Frame::Enough(ask));
                 }
