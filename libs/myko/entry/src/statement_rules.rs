@@ -9,7 +9,7 @@ use std::error::Error;
 use crate::{
     bytes::{Malformed, Reader, Writer, hex},
     content::{Content, Millis, Opened, Salt, Sealed, WallTime},
-    header::{ChainHead, Sequence},
+    header::{ChainHead, RootKind, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId, Root},
     key::PublicKey,
     level::CONTROL,
@@ -1136,6 +1136,28 @@ fn a_proof_names_one_statement_at_one_place_on_one_page() -> Outcome {
         content.proof_nonce((&page, &login), &here, None),
     ] {
         assert_ne!(other, nonce);
+    }
+    Ok(())
+}
+
+/// Every kind of statement, by itself and through a session, sits in a place
+/// that founds nothing. A build that forgot a kind here would pass it on as a
+/// founding of a later form.
+#[test]
+fn no_statement_founds_a_root() -> Outcome {
+    for statement in statements()? {
+        let through = Content::Through(Box::new(Through {
+            session: entry('5')?,
+            proof: None,
+            statement: statement.clone(),
+        }));
+        for content in [through, Content::Statement(Box::new(statement))] {
+            let sealed = Sealed::seal(&content, Salt([7; 32]));
+            assert!(sealed.may_found(None), "{content:?}");
+            for kind in [RootKind::Principal, RootKind::Thing] {
+                assert!(!sealed.may_found(Some(kind)), "{content:?}");
+            }
+        }
     }
     Ok(())
 }
