@@ -1257,6 +1257,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             brought.given.push((chain, entry));
             let is_whole = unverified.is_full();
             if brought.unfit.contains(&chain) {
+                walk.unfit = walk.unfit.saturating_add(bytes.len());
                 walk.owe(entry, is_whole);
                 continue;
             }
@@ -1857,7 +1858,9 @@ impl Walk {
             .unproved
             .saturating_sub(self.room.min(self.says));
         End::RoomTooSmall {
-            needs: used.saturating_add(self.unfit),
+            needs: used
+                .saturating_add(self.unfit)
+                .max(self.limits.unproved.saturating_mul(2)),
         }
     }
 

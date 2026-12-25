@@ -163,9 +163,11 @@ pub enum End {
     /// went on without it. No fault of the source shows. It may be that
     /// another one gives what the entries rest on.
     RoomTooSmall {
-        /// The bytes of [`Limits::unproved`] that would have held all that
-        /// the source gave. It gives no more of a chain after the first entry
-        /// that does not fit, so a longer chain can need more the next time.
+        /// The [`Limits::unproved`] to walk with next. It would have held all
+        /// that the source gave, and is at least twice what there was. The
+        /// source is asked no more of a chain after the first entry that does
+        /// not fit, so nobody knows how long that is. This way a few walks
+        /// find the room that would do.
         needs: usize,
     },
     /// The source does not answer as a node does. Another one is worth

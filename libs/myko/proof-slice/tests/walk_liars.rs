@@ -8,8 +8,8 @@ mod writers;
 
 use myko_entry::{
     ActsBy, Ask, Bookmark, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId,
-    Keypair, Link, ListVersion, Opens, Part, Place, Placing, Receipt, Reply, Sequence, Signer as _,
-    Stop, WallTime,
+    Keypair, Link, ListVersion, Opens, Part, Place, Placing, Receipt, Reply, Scope, Sequence,
+    Signer as _, Stop, WallTime,
 };
 use myko_journal::{Journal as _, Note};
 use myko_node::{End, Fault, Limits, Verdict};
@@ -816,35 +816,38 @@ fn a_header_of_a_reader_is_no_gap() -> Outcome {
     Ok(())
 }
 
-/// An honest source has a chain that nothing names, and it is longer than the
-/// room there is. It did nothing wrong, and the end says what would do.
+/// An honest source gives chains of writers whose grants the asker never saw,
+/// and none of them fits in the room there is. It did nothing wrong. The end
+/// says which room would do, and walks with that one come to the end.
 #[test]
 fn a_room_that_is_too_small_is_no_fault_of_the_source() -> Outcome {
     let (mut w, [a, b, honest], _) = lied_to(1)?;
-    w.mesh.node_mut(honest)?.want(w.project, [Part::All])?;
-    let all = changes_of(&w, a, &Keypair::from_seed(&[5; 32]), 1_100, None)?;
-    for entry in &all {
-        w.mesh.deliver(a, entry)?;
+    w.mesh
+        .node_mut(honest)?
+        .want(w.project, [Part::Of(Scope::Root)])?;
+    for number in 0..20 {
+        let mut writer = Writer::new(&mut w, a, 100 + number)?;
+        for _ in 0..3 {
+            writer.write(&mut w, &[a], "a")?;
+        }
     }
     w.mesh.walk(a, honest, w.project)?;
-    let far = head_of(all.last().ok_or("a chain")?)?;
-    let (list, signer) = (ListVersion::FIRST, w.mesh.node(b)?.id());
-    let receipt = Receipt::new(w.owner, list, signer, vec![far], WallTime(1)).ok_or("one head")?;
-    let receipt = w
-        .mesh
-        .forge_content(b, w.project, &Content::Receipt(receipt))?;
-    w.mesh.deliver(b, &receipt)?;
     let source = w.mesh.node(honest)?.key();
-    let limits = Limits {
-        idle: 10,
-        unproved: 6_000,
+    let mut limits = Limits {
+        idle: 3,
+        unproved: 0,
     };
-    let mut walk = w.mesh.node(b)?.walk_within(w.project, source, limits)?;
-    while w.mesh.step(&mut walk, honest, b, 6_000, |_| ())?.is_some() {}
-    assert!(
-        !matches!(walk.end(), Some(End::Fault(_))),
-        "{:?}",
-        walk.end()
-    );
+    let mut walks = 0;
+    let end = loop {
+        walks += 1;
+        let mut walk = w.mesh.node(b)?.walk_within(w.project, source, limits)?;
+        while w.mesh.step(&mut walk, honest, b, 400, |_| ())?.is_some() {}
+        match walk.end() {
+            Some(End::RoomTooSmall { needs }) if walks < 20 => limits.unproved = needs,
+            end => break end,
+        }
+    };
+    assert_eq!(end, Some(End::Through));
+    assert!(walks > 1, "the first room was enough");
     Ok(())
 }

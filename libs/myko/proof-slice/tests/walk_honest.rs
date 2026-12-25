@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use myko_entry::{
     ActsBy, ChainHead, ChainId, Content, EntryId, Keypair, Link, ListVersion, Opens, Part, Place,
-    Receipt, Removal, Removed, Sequence, Signer as _, Statement, Subject, WallTime,
+    Receipt, Removal, Removed, Scope, Sequence, Signer as _, Statement, Subject, WallTime,
 };
 use myko_node::{End, Limits, Verdict};
 use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
@@ -92,8 +92,15 @@ struct Case {
     strangers: u8,
 }
 
-/// `count` changes that `key` signs and that nothing allows, held by `at`.
-fn stray_chain(w: &mut World, at: Who, key: &Keypair, count: usize) -> Outcome<ChainHead> {
+/// `count` changes that `key` signs and that nothing allows. They were handed
+/// to `at` and to the others, since no node hands on what nothing names.
+fn stray_chain(
+    w: &mut World,
+    at: Who,
+    others: &[Who],
+    key: &Keypair,
+    count: usize,
+) -> Outcome<ChainHead> {
     let mut last: Option<ChainHead> = None;
     for _ in 0..count {
         let place = match last {
@@ -108,7 +115,9 @@ fn stray_chain(w: &mut World, at: Who, key: &Keypair, count: usize) -> Outcome<C
         change.by = ActsBy::Statement(EntryId::LEAST);
         let content = Content::Change(Box::new(change));
         let entry = w.mesh.forge_with_key(key, at, place, &content)?;
-        w.mesh.deliver(at, &entry)?;
+        for who in [at].iter().chain(others) {
+            w.mesh.deliver(*who, &entry)?;
+        }
         last = Some(head_of(&entry)?);
     }
     last.ok_or_else(|| "an empty chain".into())
@@ -130,25 +139,28 @@ impl Case {
             strangers: 0,
             dice: Dice(dice.roll()),
         };
-        let who = |case: &mut Self, name: &str| -> Outcome<Who> {
-            if case.dice.chance(30) && case.source == case.asker {
-                return Ok(spare);
-            }
-            guest(&mut case.w, owner, name)
-        };
-        case.asker = who(&mut case, "asker")?;
-        case.source = if case.asker == spare {
-            guest(&mut case.w, owner, "source")?
+        // One of the two is the owner's second node. A guest does not see that
+        // another guest may read, so it would refuse.
+        if dice.chance(50) {
+            case.asker = guest(&mut case.w, owner, "asker")?;
         } else {
-            who(&mut case, "source")?
-        };
-        let one = Part::subject(&note(), &Subject::Entity("a".into()));
-        for (who, parts) in [
-            (case.source, vec![Part::All]),
-            (case.asker, vec![dice.pick(&[Part::All, Part::All, one])?]),
-        ] {
-            case.w.mesh.node_mut(who)?.want(root, parts)?;
+            case.source = guest(&mut case.w, owner, "source")?;
         }
+        // What a grant to read the whole root lets one ask for.
+        let every = Part::Of(Scope::Root);
+        let one = Part::subject(&note(), &Subject::Entity("a".into()));
+        for who in [case.source, case.asker] {
+            let part = if who == spare {
+                Part::All
+            } else if who == case.source {
+                every.clone()
+            } else {
+                dice.pick(&[every.clone(), every.clone(), one.clone()])?
+            };
+            case.w.mesh.node_mut(who)?.want(root, [part])?;
+        }
+        // The source knows that the asker may read, so it answers.
+        case.learn_all(case.source)?;
         Ok(case)
     }
 
@@ -175,7 +187,7 @@ impl Case {
                 6 | 7 => {
                     self.strangers += 1;
                     let key = Keypair::from_seed(&[self.strangers; 32]);
-                    let last = stray_chain(&mut self.w, owner, &key, entries)?;
+                    let last = stray_chain(&mut self.w, owner, &[self.source], &key, entries)?;
                     if self.dice.chance(50) {
                         self.name_in_receipt(last)?;
                     }
@@ -230,12 +242,21 @@ impl Case {
         Ok(())
     }
 
+    fn learn_all(&mut self, to: Who) -> Outcome {
+        self.learn_some(to, 20_000, 2_000)
+    }
+
     /// `to` takes some replies of the owner's node.
     fn learn(&mut self, to: Who) -> Outcome {
+        let room = self.dice.pick(&[1, 900, 20_000])?;
+        let replies = self.dice.pick(&[1, 3, 10, 400])?;
+        self.learn_some(to, room, replies)
+    }
+
+    fn learn_some(&mut self, to: Who, room: usize, replies: usize) -> Outcome {
         let key = self.w.mesh.node(self.owner)?.key();
         let mut walk = self.w.mesh.node(to)?.walk(self.w.project, key)?;
-        let room = self.dice.pick(&[1, 900, 20_000])?;
-        for _ in 0..self.dice.pick(&[1, 3, 10, 400])? {
+        for _ in 0..replies {
             let mesh = &mut self.w.mesh;
             if mesh
                 .step(&mut walk, self.owner, to, room, |_| ())?
@@ -312,7 +333,11 @@ impl Case {
                 }
             }
         }
-        self.learn(self.source)?;
+        if self.dice.chance(50) {
+            self.learn_all(self.source)?;
+        } else {
+            self.learn(self.source)?;
+        }
         let mut limits = Limits {
             idle: IDLE,
             unproved: self.dice.pick(&[0, 600, 6_000, 1 << 20])?,
@@ -418,5 +443,9 @@ fn a_source_that_answers_as_a_node_does_is_never_at_fault() -> Outcome {
         println!("  {failure}");
     }
     assert!(failures.is_empty(), "{} histories fail", failures.len());
+    if first == 0 && histories >= DEFAULT_HISTORIES {
+        let small = all.ends.get("room too small");
+        assert!(small.is_some_and(|times| *times > 0), "{:?}", all.ends);
+    }
     Ok(())
 }
