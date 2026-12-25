@@ -5,11 +5,11 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, Content, Delivery, Entry, EntryId, Lending, LendingAccepted, Link, Opened, Place,
-    PrincipalId, Removal, Removed, Root, Statement,
+    Access, ActsBy, Content, Delivery, Entry, EntryId, Grant, Holder, Lending, LendingAccepted,
+    Link, Opened, Place, PrincipalId, Removal, Removed, Root, Scope, Statement,
 };
-use myko_node::{Lapse, Standing, Verdict};
-use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, relaxed};
+use myko_node::{Awaiting, Lapse, Refusal, Standing, Verdict, WriteError};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
 
 const fn removed(statement: &Entry, removal: &Entry) -> Verdict {
     Verdict::NotInForce(Lapse::Removed {
@@ -507,5 +507,216 @@ fn a_removal_is_named_once_in_a_signers_chain() -> Outcome {
         size(&next)
     );
     assert_eq!(size(&first).checked_sub(size(&next)), Some(1_000 * 85));
+    Ok(())
+}
+
+/// A right that is refused for good is judged, so the chain goes on past it.
+/// One that waits for a statement stops the receipts of its chain, and of no
+/// other, until the statement arrives.
+#[test]
+fn a_chain_goes_on_past_a_right_that_is_refused_for_good() -> Outcome {
+    let mut s = Allowed::by_a_grant()?;
+    let (signer, writer, root) = (s.signer, s.writer, s.root);
+    let grant = |holder: Who| -> Outcome<Content> {
+        Ok(Content::Statement(Box::new(Statement::Grant(Grant {
+            holder: Holder::Node(s.w.mesh.node(holder)?.id()),
+            access: Access::Write,
+            scope: Scope::Type(note()),
+            not_before: None,
+            not_after: None,
+        }))))
+    };
+    let content = grant(writer)?;
+    // The writer grants itself what it wants. A stranger does so as well, and
+    // nothing here names the stranger.
+    let own = s.w.mesh.forge_content(writer, root, &content)?;
+    let stranger = s.w.mesh.start("stranger")?;
+    let strange = s.w.mesh.forge_content(stranger, root, &content)?;
+    let lost = after(&s.w, s.remover, &s.statement, &content)?;
+    let under = |s: &Allowed, last: &Entry, on: &Entry| -> Outcome<Entry> {
+        let draft = relaxed("note", "title", b"1")?;
+        let mut change = s.w.mesh.change(s.writer, s.owner, draft)?;
+        change.by = ActsBy::Statement(on.header().id());
+        after(&s.w, s.writer, last, &Content::Change(Box::new(change)))
+    };
+    let by_itself = under(&s, &own, &own)?;
+    let by_a_stranger = under(&s, &by_itself, &strange)?;
+    let good = under(&s, &by_a_stranger, &s.statement.clone())?;
+    let waits = under(&s, &good, &lost)?;
+    let later = under(&s, &waits, &s.statement.clone())?;
+    let base = s.base.clone();
+    s.hand(signer, &base)?;
+    // The writes come before what they name.
+    s.hand(signer, std::slice::from_ref(&own))?;
+    s.hand(signer, std::slice::from_ref(&by_itself))?;
+    s.hand(
+        signer,
+        &[by_a_stranger.clone(), good.clone(), waits, later.clone()],
+    )?;
+    let receipt = s.w.mesh.receipt(signer, root)?;
+    assert!(covers(&receipt, &by_itself)?);
+    assert!(!covers(&receipt, &by_a_stranger)?);
+    s.hand(signer, &[strange])?;
+    let receipt = s.w.mesh.receipt(signer, root)?;
+    assert!(covers(&receipt, &good)?);
+    assert!(!covers(&receipt, &later)?);
+    assert!(covers(&receipt, &s.statement)?);
+    s.hand(signer, &[lost])?;
+    s.w.mesh.restart(signer)?;
+    let receipt = s.w.mesh.receipt(signer, root)?;
+    assert!(covers(&receipt, &later)?);
+    Ok(())
+}
+
+/// What a signer could not judge below a fork it covers once it can, though
+/// the chain forked in the meantime.
+#[test]
+fn a_signer_catches_up_as_far_as_a_fork() -> Outcome {
+    let mut s = Allowed::by_a_grant()?;
+    let signer = s.signer;
+    let one = s.write(b"1")?;
+    let write = |last: &Entry, value: &[u8]| -> Outcome<Entry> {
+        let mut change =
+            s.w.mesh
+                .change(s.writer, s.owner, relaxed("note", "title", value)?)?;
+        change.by = ActsBy::Statement(s.statement.header().id());
+        after(&s.w, s.writer, last, &Content::Change(Box::new(change)))
+    };
+    let two = write(&one, b"2")?;
+    let (left, right) = (write(&two, b"left")?, write(&two, b"right")?);
+    let base = s.base.clone();
+    s.hand(signer, &base)?;
+    s.w.mesh.deliver_header(signer, &one)?;
+    s.hand(signer, std::slice::from_ref(&two))?;
+    let early = s.w.mesh.receipt(signer, s.root)?;
+    assert!(!covers(&early, &one)?);
+    s.hand(signer, &[left.clone(), right])?;
+    s.hand(signer, &[one])?;
+    let receipt = s.w.mesh.receipt(signer, s.root)?;
+    assert!(covers(&receipt, &two)?);
+    assert!(!covers(&receipt, &left)?);
+    Ok(())
+}
+
+/// Only a node on the owner's list signs receipts, and such a node may be
+/// handed every entry whole. So no signer stays behind for an entry that it may
+/// not read.
+#[test]
+fn a_node_that_is_not_on_the_owners_list_signs_no_receipt() -> Outcome {
+    let mut s = Allowed::by_a_grant()?;
+    let (writer, base) = (s.writer, s.base.clone());
+    s.hand(writer, &base)?;
+    let refused = s.w.mesh.node_mut(writer)?.sign_receipt(s.root);
+    assert!(matches!(
+        refused,
+        Err(WriteError::NotAccepted(Verdict::Refused(
+            Refusal::NotAReceiptSigner
+        )))
+    ));
+    Ok(())
+}
+
+/// Two voters of three follow a guest that writes under grants which are
+/// renewed. Each entry reaches each voter after some rounds, and each voter
+/// signs in each round. When entries come in the order they were made, a voter
+/// covers a write as soon as it holds it. When each takes its own time, the
+/// receipts are late by the time a grant takes to arrive.
+#[test]
+fn an_ordinary_history_is_covered_as_it_arrives() -> Outcome {
+    for (in_order, longest) in [(true, 3_u64), (false, 1), (false, 3), (false, 10)] {
+        let (mut w, [granter, one, two]) = World::trio()?;
+        w.mesh.unaudited = true;
+        let guest = w.mesh.start("guest")?;
+        w.join(guest)?;
+        let mut roll = 7_u64;
+        let mut wait = || {
+            roll = roll.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+            if in_order {
+                longest
+            } else {
+                (roll >> 40) % longest.saturating_add(1)
+            }
+        };
+        let mut due: Vec<(u64, Who, Entry)> = Vec::new();
+        let (mut grant, mut last): (Option<Entry>, Option<Entry>) = (None, None);
+        // For each voter and write, the round in which it held the write, and
+        // that in which it covered it.
+        let mut writes: Vec<(Who, Entry, Option<u64>, Option<u64>)> = Vec::new();
+        for round in 0..150_u64 {
+            if round < 120 {
+                if round % 10 == 0 {
+                    let new = w.mesh.grant(granter, w.project, guest, "note")?;
+                    due.extend(
+                        [one, two].map(|to| (round.saturating_add(wait()), to, new.clone())),
+                    );
+                    grant = Some(new);
+                }
+                let grant = grant.as_ref().ok_or("a grant")?;
+                let draft = relaxed("note", "title", &round.to_be_bytes())?;
+                let mut change = w.mesh.change(guest, w.owner, draft)?;
+                change.by = ActsBy::Statement(grant.header().id());
+                let change = Content::Change(Box::new(change));
+                let write = match &last {
+                    None => w.mesh.forge_content(guest, w.project, &change)?,
+                    Some(last) => after(&w, guest, last, &change)?,
+                };
+                for to in [one, two] {
+                    due.push((round.saturating_add(wait()), to, write.clone()));
+                    writes.push((to, write.clone(), None, None));
+                }
+                last = Some(write);
+            }
+            // The first entry of a chain opens it, so a sender hands the rest
+            // over again. Here everything that is due is.
+            for (at, to, entry) in &due {
+                if *at <= round
+                    && w.mesh
+                        .node(*to)?
+                        .standing_of(&entry.header().id())
+                        .is_none()
+                {
+                    w.mesh.deliver(*to, entry)?;
+                }
+            }
+            for voter in [one, two] {
+                let receipt = w.mesh.receipt(voter, w.project)?;
+                for (to, write, held, covered) in &mut writes {
+                    if *to != voter || covered.is_some() {
+                        continue;
+                    }
+                    // A receipt could name it as soon as its chain is linked.
+                    let linked = w.mesh.node(voter)?.standing_of(&write.header().id());
+                    if held.is_none()
+                        && linked.is_some_and(|stands| {
+                            !matches!(
+                                stands.verdict,
+                                Verdict::Pending(Awaiting::Predecessor { .. })
+                            )
+                        })
+                    {
+                        *held = Some(round);
+                    }
+                    if covers(&receipt, write)? {
+                        *covered = Some(round);
+                    }
+                }
+            }
+        }
+        let mut late = Vec::new();
+        for (_, _, held, covered) in &writes {
+            let (held, covered) = (held.ok_or("held")?, covered.ok_or("covered")?);
+            late.push(covered.saturating_sub(held));
+        }
+        let behind = late.iter().filter(|rounds| **rounds > 0).count();
+        println!(
+            "in order {in_order}, up to {longest} rounds on the way: {behind} of {} writes covered \
+             later than held, {} rounds in all, at most {:?}",
+            late.len(),
+            late.iter().sum::<u64>(),
+            late.iter().max()
+        );
+        assert!(!in_order || behind == 0);
+        assert!(late.iter().all(|rounds| *rounds <= longest));
+    }
     Ok(())
 }
