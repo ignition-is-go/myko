@@ -502,6 +502,12 @@ pub mod held {
         pub reads_left: Option<u32>,
         /// What `reads_left` is each time the journal opens again.
         pub reads_each_open: Option<u32>,
+        /// The journal does not open again.
+        pub away: bool,
+        /// Times the journal opened again.
+        opens: u64,
+        /// The journal does not end when it is let go of.
+        pub hold_end: bool,
         /// Reads in all.
         pub reads: u64,
         /// Records the disk took in.
@@ -585,6 +591,11 @@ pub mod held {
             self.lock().failures
         }
 
+        /// Times the journal opened again.
+        pub fn opens(&self) -> u64 {
+            self.lock().opens
+        }
+
         pub fn reads(&self) -> u64 {
             self.lock().reads
         }
@@ -605,6 +616,8 @@ pub mod held {
                 disk.hold = false;
                 disk.fail = false;
                 disk.reads_each_open = None;
+                disk.away = false;
+                disk.hold_end = false;
             });
         }
     }
@@ -634,6 +647,19 @@ pub mod held {
                 return Err(JournalError("an earlier call failed".to_owned()));
             }
             call(&disk.records)
+        }
+    }
+
+    impl Drop for HeldJournal {
+        fn drop(&mut self) {
+            let mut disk = self.control.lock();
+            while disk.hold_end {
+                disk = self
+                    .control
+                    .moved
+                    .wait(disk)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
     }
 
@@ -733,6 +759,10 @@ pub mod held {
             options,
             Box::new(move || {
                 let mut disk = reopened.lock();
+                if disk.away {
+                    return Err(JournalError("an earlier call failed".to_owned()));
+                }
+                disk.opens += 1;
                 disk.latched = false;
                 disk.reads_left = disk.reads_each_open;
                 drop(disk);

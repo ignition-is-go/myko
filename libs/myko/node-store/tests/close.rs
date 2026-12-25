@@ -477,3 +477,30 @@ fn giving_up_on_a_disk_with_no_error_says_it_may_only_be_slow() {
     drop(store);
     std::fs::remove_dir_all(&path).unwrap();
 }
+
+/// The last write is stored and answered, and then the disk hangs while the
+/// thread lets go of its files. The close gives up there too.
+#[test]
+fn a_disk_that_hangs_after_the_last_commit_does_not_hold_the_close() {
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_millis(200)),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("hangs-at-the-end", options);
+    let release = Release(Arc::clone(&control));
+    store.persister().persist(note("n1")).unwrap();
+    store.flush().unwrap();
+    control.set(|disk| disk.hold_end = true);
+    let closing = Arc::clone(&store);
+    let closed = spawn(move || closing.close());
+    let error = closed.recv_timeout(LIMIT).unwrap().unwrap_err();
+    assert!(
+        error.contains("every accepted write is on the disk"),
+        "{error}"
+    );
+    assert_eq!(control.ids(), ["n1"]);
+    assert_eq!(store.close(), Err(error), "a later close says the same");
+    drop(release);
+    drop(store);
+    std::fs::remove_dir_all(&path).unwrap();
+}

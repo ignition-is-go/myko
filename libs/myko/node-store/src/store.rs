@@ -319,9 +319,35 @@ struct Left {
 }
 
 enum Life {
-    Running(JoinHandle<()>),
+    Running(Thread),
     /// What the close returned.
     Closed(Answer),
+}
+
+/// The node's thread, and how to tell that it is at its end.
+struct Thread {
+    handle: JoinHandle<()>,
+    /// Never sent on. The thread holds the other side until it is done.
+    ended: flume::Receiver<()>,
+}
+
+impl Thread {
+    /// Waits for the thread to end, for `limit` at most. It closes the history
+    /// index and the journal after its last answer, and a disk can hang there
+    /// as it can in a commit.
+    fn join(self, limit: Option<Duration>) -> Answer {
+        if let Some(limit) = limit
+            && self.ended.recv_timeout(limit) == Err(flume::RecvTimeoutError::Timeout)
+        {
+            return Err(format!(
+                "the disk did not let go of the store's files for {limit:?} (raise \
+                 {FLUSH_TIMEOUT_ENV}, or set it to 0 to wait without limit)"
+            ));
+        }
+        self.handle
+            .join()
+            .map_err(|_| "the node store's thread panicked".to_owned())
+    }
 }
 
 struct NodePersister {
@@ -699,11 +725,13 @@ impl NodeStore {
             waiting,
         };
         let (opened, open) = flume::bounded(1);
+        let (ending, ended) = flume::bounded(0);
         let worker_health = Arc::clone(&health);
         let path = folder.path().to_owned();
         let worker = std::thread::Builder::new()
             .name("myko-node-store".to_owned())
             .spawn(move || {
+                let _ending = ending;
                 // NOTE(ts): the node is built here because its clock and
                 // random source need not be `Send`. It never leaves this
                 // thread.
@@ -782,7 +810,10 @@ impl NodeStore {
             held: Mutex::new(Some(held)),
             left: Mutex::default(),
             history: Arc::new(Provider::new(report.history, report.live)),
-            life: Mutex::new(Life::Running(worker)),
+            life: Mutex::new(Life::Running(Thread {
+                handle: worker,
+                ended,
+            })),
             folder,
         })
     }
@@ -866,7 +897,8 @@ impl NodeStore {
     /// # Errors
     ///
     /// Returns an error if it gave up, with the number of writes that are not
-    /// on the disk, or if a
+    /// on the disk, if every write is there and the disk then hangs while the
+    /// files are closed for the same limit, or if a
     /// write since the last flush was refused. A refusal that a flush already
     /// returned is not repeated.
     pub fn close(&self) -> Result<(), String> {
@@ -914,17 +946,25 @@ impl NodeStore {
                 let lost = self.persister.gate.lock().pending;
                 Err(not_stored(lost, &why))
             }
-            _ if worker.join().is_err() => Err("the node store's thread panicked".to_owned()),
-            Err(Unanswered::Stopped) => {
-                let lost = self.persister.gate.lock().pending;
-                let why = self.persister.gate.why_stopped();
-                Err(if lost > 0 {
-                    not_stored(lost, &why)
-                } else {
-                    why
-                })
+            Ok(answer) => {
+                let ended = worker.join(self.persister.options.flush_limit);
+                answer.and(ended.map_err(|why| {
+                    format!("every accepted write is on the disk, but the close did not end: {why}")
+                }))
             }
-            Ok(answer) => answer,
+            Err(Unanswered::Stopped) => {
+                worker
+                    .join(self.persister.options.flush_limit)
+                    .and_then(|()| {
+                        let lost = self.persister.gate.lock().pending;
+                        let why = self.persister.gate.why_stopped();
+                        Err(if lost > 0 {
+                            not_stored(lost, &why)
+                        } else {
+                            why
+                        })
+                    })
+            }
         };
         *life = Life::Closed(last.clone());
         drop(life);
