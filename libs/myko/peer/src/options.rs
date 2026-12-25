@@ -106,7 +106,9 @@ pub struct Options {
     /// The longest reply of a run, for a peer whose disk is slow. Each reply is
     /// stored for itself, and a disk takes about as long for a long one as for
     /// a short one. So this node wishes for replies that are longer the longer
-    /// its disk takes: one more `reply_bytes` for each `slow_ms`.
+    /// its disk takes: one more `reply_bytes` for each `slow_ms`. A source gives
+    /// one only when the line has room for two, see `run_wait_ms`. When it has
+    /// none for two of `reply_bytes`, it gives half of that.
     pub run_bytes: usize,
     pub slow_ms: u64,
     /// How much longer the line may take there and back with the replies of

@@ -321,6 +321,26 @@ fn a_peer_with_a_slow_disk_is_given_long_replies() -> Outcome {
     Ok(())
 }
 
+/// As long as nobody knows what the line takes, a reply is not longer.
+#[test]
+fn a_line_without_room_is_given_no_long_reply() -> Outcome {
+    let options = Options {
+        run_bytes: 6000,
+        ..paced()
+    };
+    let (mut net, _, ask) = source(options, 200)?;
+    let hub = net.hub(0)?;
+    hub.received(LINK, Channel::First, &run(1, &ask).encode(), 1);
+    hub.release(1);
+    let space = 6000;
+    let frame = Frame::Took { ask: 1, space }.encode();
+    hub.received(LINK, Channel::First, &frame, 10);
+    hub.go_on_with(LINK, 10);
+    let given = bytes(&[hub.release(10)]);
+    assert!((500..2000).contains(&given), "{given}");
+    Ok(())
+}
+
 /// The driver says how long the disk took, and the source is told a length.
 #[test]
 fn a_node_with_a_slow_disk_wishes_for_long_replies() -> Outcome {

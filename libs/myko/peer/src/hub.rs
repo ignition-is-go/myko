@@ -1211,13 +1211,14 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             Frame::Enough(ask) => self.end_run(id, ask),
             Frame::Took { ask, space } => {
                 let (now, most) = (self.now, self.options.run_wait_ms);
-                let own = self.options.run_bytes.max(self.options.reply_bytes);
+                let (reply, run_bytes) = (self.options.reply_bytes, self.options.run_bytes);
                 let longest = self.links.get(&id).map_or(0, Link::reply_most);
                 if let Some(open) = self.opened(id) {
                     open.pace.took(ask, now, most);
                     if let Some(run) = open.runs.get_mut(&ask) {
                         let space = usize::try_from(space).unwrap_or(usize::MAX);
-                        run.space = space.min(own).min(longest);
+                        let own = open.pace.length(space, reply, most);
+                        run.space = own.min(run_bytes.max(reply)).min(longest);
                     }
                 }
             }

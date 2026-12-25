@@ -43,6 +43,19 @@ impl Pace {
         most == u64::MAX || self.given.is_empty() || self.on_way() < self.room
     }
 
+    /// How long the next reply is for a peer that wishes for so much, where
+    /// `usual` is what this node gives otherwise. On a slow line a reply is what
+    /// all else waits for, so there must be room for two of them, and else it
+    /// is half as long as usual. With room for one, a long one that is alone
+    /// would make room for a longer one.
+    pub(super) fn length(&self, wish: usize, usual: usize, most: u64) -> usize {
+        if most == u64::MAX {
+            return wish;
+        }
+        let half = |bytes: usize| bytes.checked_div(2).unwrap_or(0);
+        wish.min(half(self.room).max(half(usual)))
+    }
+
     pub(super) fn gives(&mut self, ask: u64, bytes: usize, now: u64) {
         self.given.push_back(Given {
             ask,
@@ -154,28 +167,43 @@ mod tests {
     /// millisecond, and the longest that a reply waited in the line's queue
     /// in the second half.
     fn line(lag: u64, rate: u64, most: u64, millis: u64) -> (u64, u64) {
+        let (rate, longest, _) = line_with(REPLY, (lag, rate), most, millis);
+        (rate, longest)
+    }
+
+    /// The same for a peer that wishes for replies of this length. Answers the
+    /// longest one that it was given too.
+    fn line_with(
+        wish: usize,
+        (lag, rate): (u64, u64),
+        most: u64,
+        millis: u64,
+    ) -> (u64, u64, usize) {
         let mut pace = Pace::default();
-        let bytes = u64::try_from(REPLY).unwrap_or(0);
+        let mut size = REPLY;
+        let mut long = 0;
         let mut free = 0;
         let mut back = std::collections::VecDeque::new();
         let (mut all, mut longest) = (0_u64, 0);
         for now in 0..millis {
-            while back.front().is_some_and(|at| *at <= now) {
-                back.pop_front();
+            while let Some((_, bytes)) = back.pop_front_if(|(at, _)| *at <= now) {
                 pace.took(1, now, most);
+                size = pace.length(wish, REPLY, most);
                 all = all.saturating_add(bytes);
             }
             while pace.has_room(most) {
-                pace.gives(1, REPLY, now);
+                pace.gives(1, size, now);
+                long = long.max(size);
+                let bytes = u64::try_from(size).unwrap_or(0);
                 let starts = now.max(free);
                 if now > millis.div_euclid(2) {
                     longest = longest.max(starts.saturating_sub(now));
                 }
                 free = starts.saturating_add(bytes.div_euclid(rate));
-                back.push_back(free.saturating_add(lag));
+                back.push_back((free.saturating_add(lag), bytes));
             }
         }
-        (all.div_euclid(millis), longest)
+        (all.div_euclid(millis), longest, long)
     }
 
     #[test]
@@ -183,6 +211,16 @@ mod tests {
         let (rate, waits) = line(2, 1000, 50, 60_000);
         assert!(rate >= 950, "{rate} bytes in a millisecond");
         assert!(waits <= 160, "a reply waited {waits} ms");
+    }
+
+    #[test]
+    fn only_a_line_with_room_is_given_long_replies() {
+        let wish = REPLY.saturating_mul(4);
+        for (rate, longest) in [(1000, REPLY), (100_000, wish)] {
+            let (_, _, long) = line_with(wish, (2, rate), 10, 60_000);
+            assert!(long <= longest, "{long} at {rate}");
+            assert!(rate < 100_000 || long == wish, "{long} at {rate}");
+        }
     }
 
     #[test]
