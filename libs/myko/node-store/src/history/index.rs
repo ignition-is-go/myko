@@ -523,7 +523,9 @@ impl<'t> Tables<'t> {
             .origin
             .as_ref()
             .and_then(|origin| origin.operation.as_ref());
-        let undoes = operation.and_then(|operation| operation.undoes.as_deref());
+        let undoes = operation
+            .and_then(|operation| operation.undoes.as_ref()?.transaction())
+            .map(|transaction| &**transaction);
         // NOTE(ts): only the command that undoes can say what it undoes, so an
         // ordinary write of a receipt's row is no receipt.
         if ty == RECEIPT && !removal && undoes == Some(id) {

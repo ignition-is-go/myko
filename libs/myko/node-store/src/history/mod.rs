@@ -49,7 +49,7 @@ use myko::{
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
-    ChainHead, ChainId, Change, Edit, Operation, Origin, Root, Sequence, Subject, TypeName,
+    ChainHead, ChainId, Change, Edit, Operation, Origin, Root, Sequence, Subject, TypeName, Undoes,
 };
 use myko_journal::{Journal, Record};
 use myko_node::{Build, Shown, shown_by};
@@ -817,7 +817,7 @@ pub fn origin_of(record: &EventRecord) -> Result<Option<Origin>, String> {
                 .actor_user_id
                 .as_ref()
                 .map(|user| Arc::from(user.as_ref())),
-            undoes: provenance.undo_of_tx.clone(),
+            undoes: provenance.undo_of_tx.clone().map(Undoes::Transaction),
             client: provenance.unverified_client_id.clone(),
             lineage: provenance.lineage.clone(),
         }),
@@ -831,7 +831,11 @@ fn provenance_of(origin: &Origin) -> (Arc<str>, Option<OperationProvenance>) {
         .map(|operation| OperationProvenance {
             request_tx: Arc::clone(&origin.transaction),
             actor_user_id: operation.user.as_deref().map(user_id),
-            undo_of_tx: operation.undoes.clone(),
+            undo_of_tx: operation
+                .undoes
+                .as_ref()
+                .and_then(Undoes::transaction)
+                .cloned(),
             unverified_client_id: operation.client.clone(),
             command_id: Arc::clone(&operation.command),
             lineage: operation.lineage.clone(),

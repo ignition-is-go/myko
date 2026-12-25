@@ -14,7 +14,7 @@ use crate::{
     content::{
         ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, Finish,
         FinishedTransactions, FoundPrincipal, Group, Height, Millis, Opened, Operation, Origin,
-        Receipt, Salt, Sealed, Seen, WallTime,
+        Receipt, Salt, Sealed, Seen, Undoes, WallTime,
     },
     hash::Digest,
     header::{ChainHead, Link, Opens, Place, RootKind, RuleSet, Sequence, SignedHeader, Starts},
@@ -313,7 +313,7 @@ fn an_origin_and_a_finish_read_back_and_reproduce_their_vectors() -> Outcome {
     let operation = Operation {
         command: "Rename".into(),
         user: Some("user-one".into()),
-        undoes: Some("transaction-zero".into()),
+        undoes: Some(Undoes::Transaction("transaction-zero".into())),
         client: Some("client-one".into()),
         lineage: vec!["First".into(), "Rename".into()],
     };
@@ -344,7 +344,7 @@ fn an_origin_and_a_finish_read_back_and_reproduce_their_vectors() -> Outcome {
     for (content, vector) in [
         (
             from(origin(Some(operation)))?,
-            "blake3:f9f9cdcb7e67b739106f972c18b01acb7ae5494b3c65090d092773f56fd5848c",
+            "blake3:7633dadae54ddb0290db6565f914a0bddff460184d7fd2f0d74d079d1a411429",
         ),
         (
             Content::FinishedTransactions(finished),
@@ -354,6 +354,88 @@ fn an_origin_and_a_finish_read_back_and_reproduce_their_vectors() -> Outcome {
         let sealed = Sealed::seal(&content, Salt([0; 32]));
         assert_eq!(sealed.open()?, Opened::Content(content));
         assert_eq!(sealed.hash().0.to_string(), vector);
+    }
+    Ok(())
+}
+
+/// What an undo in a session says it takes back, as bytes, and the content
+/// hash of the change.
+#[test]
+fn an_undo_in_a_session_names_its_entries_and_no_user() -> Outcome {
+    let session = EntryId(digest("session"));
+    let (mut one, mut two) = (EntryId(digest("one")), EntryId(digest("two")));
+    if two < one {
+        (one, two) = (two, one);
+    }
+    let made = |by: ActsBy, user: Option<&str>, undoes| -> Result<Content, Box<dyn Error>> {
+        let Content::Change(mut content) = from(Origin {
+            transaction: "transaction-one".into(),
+            operation: Some(Operation {
+                command: "Undo".into(),
+                user: user.map(Into::into),
+                undoes,
+                client: None,
+                lineage: Vec::new(),
+            }),
+        })?
+        else {
+            return Err("a change is a change".into());
+        };
+        content.by = by;
+        Ok(Content::Change(content))
+    };
+    let inside = || ActsBy::Session {
+        session,
+        grant: None,
+        proof: None,
+    };
+    let entries = Undoes::entries([two, one, two]);
+    let content = made(inside(), None, entries.clone())?;
+    let sealed = Sealed::seal(&content, Salt([0; 32]));
+    assert_eq!(sealed.open()?, Opened::Content(content));
+    let layout = raw(|writer| {
+        writer
+            .text("transaction-one")
+            .tag(1)
+            .text("Undo")
+            .tag(0)
+            .tag(2)
+            .u64(2)
+            .text(&one.to_string())
+            .text(&two.to_string())
+            .tag(0)
+            .u64(0);
+    });
+    assert!(
+        sealed
+            .bytes
+            .windows(layout.len())
+            .any(|window| window == layout)
+    );
+    assert_eq!(
+        sealed.hash().0.to_string(),
+        "blake3:0b775e6c5c600108773509cdf64592ff56444e3ed8b1a35ea80a278b9a341a42"
+    );
+    let text = Some(Undoes::Transaction("transaction-zero".into()));
+    let outside = ActsBy::Designation(ListVersion::FIRST);
+    for content in [
+        made(inside(), Some("somebody"), None)?,
+        made(inside(), None, text.clone())?,
+        made(outside.clone(), None, entries)?,
+    ] {
+        assert_eq!(
+            Sealed::seal(&content, Salt([0; 32])).open(),
+            Err(Malformed::Invalid(
+                "a change in a session names no user, and only one there names the entries it undoes"
+            ))
+        );
+    }
+    let user = made(outside, Some("somebody"), text)?;
+    assert!(Sealed::seal(&user, Salt([0; 32])).open().is_ok());
+    assert_eq!(Undoes::entries([]), None);
+    for wrong in [Vec::new(), vec![two, one], vec![one, one]] {
+        let content = made(inside(), None, Some(Undoes::Entries(wrong)))?;
+        assert!(Sealed::seal(&content, Salt([0; 32])).open().is_err());
     }
     Ok(())
 }
@@ -808,11 +890,11 @@ fn a_change_and_a_removal_reproduce_their_vectors() -> Outcome {
     for (edit, vector) in [
         (
             fields(vec![field("field-one", seen.clone())])?,
-            "blake3:dfd168fd82cf3bdea6c1aad492c801f42c8c8f7cc5cf4222e5bb6b42e43814e1",
+            "blake3:8c2a9fd91e57ced41b7a4c37ea1d565b417fc17ab17735091625907b456ca41c",
         ),
         (
             Edit::Remove(seen),
-            "blake3:efa916e05d90666c2fa9926beec175aa8253b009523d448ed7db8463e520e301",
+            "blake3:0914fee041cc34eed6e481cfe717653c4e34452089eaa848dff77ac2dc4af1d3",
         ),
     ] {
         let content = change(edit, Authority::Relaxed);
@@ -837,14 +919,14 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(1).u64(2);
             }),
-            "blake3:44df785a6f7fc9652208b85150515d4f231a957b3f76c65d29887090250b362e",
+            "blake3:a66d9b83f9bc4f28e2ecf304b36113b50772dcdc3b4ec0ff628b98cf082895f8",
         ),
         (
             ActsBy::Statement(statement),
             raw(|writer| {
                 writer.tag(2).text(&named);
             }),
-            "blake3:35658e9457ee4471404f447383dbb54438b2f3f0525076bc3804cd79665b087b",
+            "blake3:4b9a62d0eeb6550cc711a1b5086da81b0de227d88548e2c47a81d5d647cbb24c",
         ),
         (
             ActsBy::Grant {
@@ -854,7 +936,7 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(3).text(&named).u64(2);
             }),
-            "blake3:34f42ae57d4367472ef0196f3fff763447129441c08675f23f1f437392cf5d94",
+            "blake3:9a80f6a4d974cdc36f21b5e46f470d631d1c8ef11721be47830aa292e97aa9d3",
         ),
         (
             ActsBy::Session {
@@ -865,7 +947,7 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(4).text(&named).tag(0).tag(0);
             }),
-            "blake3:f6c76bc481f20b1ee3aebeabc49c688024b88d1973f85ca74d34b86463a6c490",
+            "blake3:cd7dc6a763a4673fd65b9cc0442cc80f620d05062f2370becf18442d3545f59e",
         ),
         (
             ActsBy::Session {
@@ -882,7 +964,7 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
                 writer.tag(4).text(&named).tag(1).text(&named).tag(1);
                 writer.text(&named).text(&named).text(&named).text("a.b.c");
             }),
-            "blake3:58f773d9e02ed3a8f3417d74ac040e6f1c47363a11f0d3e46f867eb1779a1fa7",
+            "blake3:90ca50db636cdc2adb378685158bb545dc7ef199e6d1608749614d59949a5e72",
         ),
     ] {
         let Content::Change(mut change) = change(Edit::Remove(Seen::default()), Authority::Relaxed)
@@ -1849,7 +1931,7 @@ fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
             .hash()
             .0
             .to_string(),
-        "blake3:6b5ad4d1ed5e236df2d241282f9c0e65fb7bb110091f584c89cedba1ee23c306"
+        "blake3:60600695e1f78fa3d860303be616f2de35d9040ecc94c20d8f9c7d1ed94016e5"
     );
     let root = Root::Thing(ThingId(digest("thing")));
     let id = MigrationId::of(&root, "package-one", 2);

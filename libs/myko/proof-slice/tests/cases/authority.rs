@@ -200,7 +200,6 @@ fn edge_session_beyond_its_rights() -> Outcome {
         assert_eq!(w.mesh.deliver(node, &other_founding)?, Verdict::Accepted);
     }
 
-    let session = w.mesh.session(edge, person, &[(w.project, note())])?;
     let change = relaxed("note", "title", b"hello")?;
     let mut other_type = change.clone();
     other_type.ty = TypeName::new(&note().package, "Task", 1);
@@ -212,6 +211,10 @@ fn edge_session_beyond_its_rights() -> Outcome {
         w.mesh
             .grant_type(first, w.project, person, &other_type.ty)?,
     ];
+    for entry in std::iter::once(&person_founding).chain(&grants) {
+        w.mesh.deliver(edge, entry)?;
+    }
+    let session = w.mesh.session(edge, person, &[(w.project, note())])?;
     let inside = w.mesh.session_write(&session, w.project, &change)?;
     let other_root = w.mesh.session_write(&session, other_project, &change)?;
     let wrong_type = w.mesh.session_write(&session, w.project, &other_type)?;

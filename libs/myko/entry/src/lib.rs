@@ -29,9 +29,9 @@ mod subject;
 
 pub use bytes::{Malformed, Reader, Writer};
 pub use content::{
-    ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, Finish, FinishedTransactions,
-    FoundPrincipal, FoundThing, Group, Height, Millis, Opened, Operation, Origin, Receipt, Salt,
-    Sealed, Seen, WallTime,
+    ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, Finish, FinishedInSession,
+    FinishedParts, FinishedTransactions, FoundPrincipal, FoundThing, Group, Height, Millis, Opened,
+    Operation, Origin, Receipt, Salt, Sealed, Seen, Undoes, WallTime,
 };
 pub use entry::{
     Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified, stored,

@@ -8,7 +8,7 @@ use std::error::Error;
 
 use crate::{
     bytes::{Malformed, Reader, Writer, hex},
-    content::{Content, Millis, Opened, Salt, Sealed, WallTime},
+    content::{Content, FinishedInSession, FinishedParts, Millis, Opened, Salt, Sealed, WallTime},
     header::{ChainHead, RootKind, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId, Root},
     key::PublicKey,
@@ -1088,6 +1088,62 @@ fn a_statement_through_a_session_has_the_bytes_of_its_vector() -> Outcome {
         Ok(Opened::UnknownKind("myko/later/1".to_owned()))
     );
     assert_eq!(with(&inner.tag(0), 0), Err(Malformed::Trailing(1)));
+    Ok(())
+}
+
+/// The end of transactions in a session, with the parts of each.
+#[test]
+fn a_finish_in_a_session_has_the_bytes_of_its_vector() -> Outcome {
+    let session = entry('5')?;
+    let parts = |transaction: &str, entries: &[EntryId]| {
+        FinishedParts::new(transaction.into(), entries.iter().copied()).ok_or("a part")
+    };
+    let (one, two) = (entry('1')?, entry('2')?);
+    let finished = FinishedInSession::new(
+        session,
+        vec![parts("second", &[one])?, parts("first", &[two, one, two])?],
+    )
+    .ok_or("two transactions")?;
+    let start = |count| {
+        Spelled::kind("myko/finished-in-session/1")
+            .text(&session.to_string())
+            .u64(count)
+    };
+    let named = |bytes: Spelled, transaction: &str, entries: &[EntryId]| {
+        let count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+        entries
+            .iter()
+            .fold(bytes.text(transaction).u64(count), |bytes, entry| {
+                bytes.text(&entry.to_string())
+            })
+    };
+    let first = |bytes| named(bytes, "first", &[one, two]);
+    let content = Content::FinishedInSession(finished);
+    let sealed = Sealed::seal(&content, Salt([0; 32]));
+    assert_eq!(
+        hex(&sealed.bytes),
+        hex(&named(first(start(2)), "second", &[one]).0)
+    );
+    assert_eq!(
+        sealed.hash().0.to_string(),
+        "blake3:0af47ce551a9b5bbd65aee6fffc0a82292b8a5c474fbf986d8f106a8bb7956e6"
+    );
+    assert_eq!(sealed.open()?, Opened::Content(content));
+    assert!(sealed.may_found(None) && !sealed.may_found(Some(RootKind::Thing)));
+
+    assert_eq!(FinishedParts::new("first".into(), []), None);
+    assert_eq!(FinishedInSession::new(session, Vec::new()), None);
+    let twice = vec![parts("first", &[one])?, parts("first", &[two])?];
+    assert_eq!(FinishedInSession::new(session, twice), None);
+    let unordered = Err(Malformed::Invalid("finished transactions are ordered"));
+    assert_eq!(open(&first(first(start(2))).0), unordered);
+    let none = Malformed::Invalid("a statement names at least one finished transaction");
+    assert_eq!(open(&start(0).0), Err(none));
+    let empty = Malformed::Invalid("a list of entries names at least one");
+    assert_eq!(open(&named(start(1), "first", &[]).0), Err(empty));
+    let entries = Err(Malformed::Invalid("entries named are ordered"));
+    assert_eq!(open(&named(start(1), "first", &[two, one]).0), entries);
+    assert_eq!(open(&named(start(1), "first", &[one, one]).0), entries);
     Ok(())
 }
 

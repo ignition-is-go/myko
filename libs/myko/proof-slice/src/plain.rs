@@ -133,6 +133,35 @@ pub fn plain_with<'a>(
         .collect()
 }
 
+/// An entry of a set, with how it stands and what it says.
+pub struct Judged {
+    pub id: EntryId,
+    pub chain: ChainId,
+    pub root: Root,
+    pub number: u64,
+    pub plain: Plain,
+    pub says: Option<Content>,
+}
+
+/// As [`plain_with`], with what each entry says.
+#[must_use]
+pub fn judged<'a>(
+    kept: impl IntoIterator<Item = &'a Durable>,
+    now: WallTime,
+    providers: &[Provider],
+) -> Vec<Judged> {
+    let set = Set::of(kept, now, providers);
+    let judge = |one: &One| Judged {
+        id: one.id,
+        chain: one.chain,
+        root: one.root,
+        number: one.number,
+        plain: set.stands(one),
+        says: one.says.clone(),
+    };
+    set.all.values().map(judge).collect()
+}
+
 /// Whether what the key of the session `id` writes next would stand.
 #[must_use]
 pub fn session_holds<'a>(
@@ -576,6 +605,13 @@ impl<'p> Set<'p> {
                     |person| self.right_to_state(one, &through.statement, owner, Some(person)),
                 ),
             Content::Statement(statement) => self.right_to_state(one, statement, owner, None),
+            Content::FinishedInSession(finished) => {
+                match self.right_in_session(one, finished.session, None, owner) {
+                    Err(right) => right,
+                    Ok(_) if self.lists_root(one, finished.session, owner) => Right::Unknown,
+                    Ok(_) => Right::Never,
+                }
+            }
             Content::Change(change) => self.right_to_change(one, change, owner),
             _ => Right::Unknown,
         }
@@ -1000,6 +1036,10 @@ impl<'p> Set<'p> {
             Content::Through(through) => {
                 self.may_say_through(one, says, through, owner) && self.is_accepted(one)
             }
+            Content::FinishedInSession(finished) => {
+                self.person(one, finished.session, owner).is_some()
+                    && self.lists_root(one, finished.session, owner)
+            }
             Content::Change(change) => {
                 change.is_at_one_level()
                     && Control::of(change).is_ok()
@@ -1028,6 +1068,12 @@ impl<'p> Set<'p> {
     }
 
     // Sessions.
+
+    fn lists_root(&self, one: &One, session: EntryId, owner: PrincipalId) -> bool {
+        matches!(self.statement(Root::Principal(owner), session),
+            Some(Statement::Session(session))
+                if session.terms.rights().iter().any(|right| right.root == one.root))
+    }
 
     /// Whether the session lists the root of the entry at all. The owner's
     /// own root needs no listing.

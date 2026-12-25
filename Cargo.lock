@@ -5268,6 +5268,7 @@ dependencies = [
  "myko-journal",
  "myko-journal-redb",
  "myko-node",
+ "myko-node-store",
  "myko-sign-in",
  "rsa",
  "serde_json",

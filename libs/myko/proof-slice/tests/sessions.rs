@@ -799,7 +799,8 @@ fn no_word_that_waits_for_good_opens_what_a_voter_confirmed() -> Outcome {
         desk.w.join(new)?;
         let records = desk.w.mesh.snapshot(b)?;
         for record in records.records() {
-            let is_theirs = record.durable().header().founds() == Some(Root::Principal(desk.person));
+            let is_theirs =
+                record.durable().header().founds() == Some(Root::Principal(desk.person));
             if let Delivery::Full(entry) = record.durable().delivery()
                 && !is_theirs
             {
@@ -840,6 +841,107 @@ fn an_offline_node_shows_a_stolen_sessions_writes_until_it_hears_of_the_end() ->
         Verdict::NotInForce(Lapse::Removed { .. })
     ));
     assert_eq!(desk.verdict(offline, &real)?, Verdict::Accepted);
+    Ok(())
+}
+
+/// A session's id at the provider follows the person from page to page. It
+/// cannot be hashed away afterward, because the provider signed it.
+#[test]
+fn a_token_with_a_hash_for_an_id_is_no_word_of_the_provider() -> Outcome {
+    let mut desk = Desk::new()?;
+    let home = desk.home();
+    for (name, hashed) in [("tab", false), ("other-tab", true)] {
+        let mut session = desk.signed_in(desk.terms(name))?;
+        let claims = |sid: &str| {
+            serde_json::json!({
+                "iss": &*desk.providers[0].issuer,
+                "sub": ACCOUNT,
+                "aud": "sessions",
+                "nonce": session.terms.nonce().to_string(),
+                "iat": desk.w.mesh.now().0 / 1000,
+                "exp": desk.w.mesh.now().0 / 1000 + 300,
+                "sid": sid,
+            })
+        };
+        let head = serde_json::json!({"alg": "RS256", "kid": "key-0"});
+        let whole = Provider::sign(0, &head, &claims("0123456789"))?;
+        let hash = blake3::hash(b"0123456789").to_hex().to_string();
+        let other = Provider::sign(0, &head, &claims(&hash))?;
+        let signature = whole.rsplit_once('.').ok_or("a signature")?.1;
+        let (said, _) = other.rsplit_once('.').ok_or("a signature")?;
+        session.token = if hashed {
+            format!("{said}.{signature}").into()
+        } else {
+            Arc::clone(&whole)
+        };
+        let entry = desk.forged(desk.edge, home, Statement::Session(session))?;
+        let verdict = desk.w.mesh.deliver(desk.voters[0], &entry)?;
+        assert_eq!(verdict == Verdict::Accepted, !hashed, "{verdict:?}");
+    }
+    Ok(())
+}
+
+/// A server that serves the page holds the key too, when it wants. It keeps
+/// the person's sign-out to itself and goes on writing. A voter of the owner
+/// ends that, or the person from elsewhere, or the time.
+#[test]
+fn a_server_that_ignores_a_sign_out_writes_on_until_somebody_else_ends_it() -> Outcome {
+    let mut desk = Desk::new()?;
+    let (home, project) = (desk.home(), desk.w.project);
+    let [a, b, c] = desk.voters;
+    let session = desk.session("tab")?;
+    let elsewhere = desk.session("other-tab")?;
+    let first = desk.write("tab", session, None, "one")?;
+    desk.hear(&first, &desk.everybody())?;
+    let by_the_key = Content::Statement(Box::new(Desk::removal(session, &[&first])?));
+    let signed_out = desk.said_by("tab", home, None, &by_the_key)?;
+    assert_eq!(
+        desk.w.mesh.deliver(desk.edge, &signed_out)?,
+        Verdict::Accepted
+    );
+    assert!(desk.w.mesh.node(desk.edge)?.session(&session).is_none());
+
+    // Its own node says that the session is over. The owner's nodes do not
+    // hear of it, and nothing they hold shows that something is missing.
+    let after = desk.write("tab", session, Some(&first), "two")?;
+    for voter in desk.voters {
+        assert_eq!(desk.w.mesh.deliver(voter, &after)?, Verdict::Accepted);
+        assert!(desk.w.mesh.node(voter)?.session(&session).is_some());
+    }
+
+    let removal = Desk::removal(session, &[&first])?;
+    let by_a_voter = desk.forged(a, home, removal.clone())?;
+    let by_their_node = desk.forged(desk.device, home, removal.clone())?;
+    let by_another_session =
+        desk.through(("other-tab", elsewhere), (home, None), removal, |_, _| {})?;
+    desk.accept(c, &by_another_session)?;
+    let later = desk.write("tab", session, Some(&after), "three")?;
+    let removed = |verdict| matches!(verdict, Verdict::NotInForce(Lapse::Removed { .. }));
+    for ender in [by_a_voter, by_their_node, by_another_session, signed_out] {
+        let node = desk.w.mesh.clone_machine(b)?;
+        assert_eq!(desk.w.mesh.deliver(node, &ender)?, Verdict::Accepted);
+        assert!(desk.w.mesh.node(node)?.session(&session).is_none());
+        assert!(removed(desk.w.mesh.deliver(node, &later)?));
+        assert!(removed(desk.verdict(node, &after)?));
+        assert_eq!(desk.verdict(node, &first)?, Verdict::Accepted);
+    }
+
+    // Nobody says anything, and the time is over at every node by itself.
+    let end = desk.terms("tab").not_after.0;
+    desk.w.mesh.set_now(end);
+    assert_eq!(desk.w.mesh.deliver(b, &later)?, Verdict::Accepted);
+    desk.w.mesh.set_now(end + 1);
+    desk.w.mesh.expire(b)?;
+    assert!(desk.w.mesh.node(b)?.session(&session).is_none());
+    let last = desk.write("tab", session, Some(&later), "four")?;
+    assert!(matches!(
+        desk.w.mesh.deliver(b, &last)?,
+        Verdict::NotInForce(Lapse::Expired { .. })
+    ));
+    let receipt = desk.w.mesh.receipt(b, project)?;
+    desk.w.mesh.deliver(a, &later)?;
+    desk.w.mesh.deliver(a, &receipt)?;
+    assert!(desk.w.mesh.node(a)?.session(&session).is_none());
     Ok(())
 }
 
@@ -960,7 +1062,8 @@ fn a_person_does_not_end_the_session_of_another() -> Outcome {
     said.subject = "a stranger".into();
     theirs.token = desk.providers[0].issue(0, said)?;
     let home = desk.home();
-    let theirs = desk.state_at(edge, home, Statement::Session(theirs))?;
+    // They hold no grant, so an honest server gives them no session to write.
+    let theirs = desk.forged(edge, home, Statement::Session(theirs))?;
     let [a, ..] = desk.voters;
     desk.hear(&theirs, &[a])?;
     desk.login[0] = login;

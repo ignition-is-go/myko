@@ -77,6 +77,7 @@ A `Delivery` is `Full(Entry)` or `Withheld(SignedHeader)`. A holder that is refu
 | `Receipt` | Owner, list version, signer, chain heads, the removals its signer holds and had not named, and a time. |
 | `ChangeNodes` | A change of the owner's node list. |
 | `Statement` | One of the eleven statement kinds below. |
+| `FinishedInSession` | The session, and for each of its transactions that is at its end the id and the entries that are its parts. The session's key signs it. Kind text `myko/finished-in-session/1`. |
 | `Through` | A statement a person makes through a session: the session, a fresh proof and the statement. Kind text `myko/through-session/1`. |
 
 A node stores and passes on content of a kind it does not read. It checks the signature, keeps the entry in quarantine as it was written, and hands on the same bytes (measured, `a_node_stores_and_passes_on_a_statement_of_a_kind_it_does_not_read`). The entries after it in that chain do not wait for it, since the chain goes on past what a node cannot judge (read from code).
@@ -107,7 +108,7 @@ The first field of the acting evidence says what a change was written under. Eve
 | `Grant` | tag 3, the grant's entry id, the version of the holder's node list | A node of a principal that holds a grant, for that principal. |
 | `Session` | tag 4, the session's entry id, the person's grant (tag 0, or tag 1 and its entry id), a fresh proof (tag 0, or tag 1, the entry ids of the page, the login and the issuer's keys, and the token) | The key of a session, for the person who signed in. The grant is left out only when the person owns the root. |
 
-This is change kind `myko/change/6`. A build reads no earlier one. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all four.
+This is change kind `myko/change/7`. A build reads no earlier one. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all four.
 
 ### Statements
 
@@ -245,7 +246,7 @@ One voter is enough, as for any statement until strict commit (unit 5). A voter 
 
 | By | How | An offline node sees it |
 | --- | --- | --- |
-| Its time | Receipts and the node's clock, as for a grant | At that time, by its own clock |
+| Its time | Receipts of voters and the node's clock | At that time, by its own clock |
 | The browser, on signing out | A removal signed with the session's key | When the removal arrives |
 | The edge, when the provider says so | A removal by the key that signed the session | When the removal arrives |
 | The owner | A removal by a voter. Removing the login, the page or the keys ends every session that rests on it | When the removal arrives |
@@ -264,13 +265,18 @@ Until an offline node hears of an end it shows what a stolen session writes, and
 
 A statement made through a session rests on its proof and its acceptance, and not on the session. It stands after the session ends.
 
-**What a hostile edge can do.** It serves the page, so it runs in the browser while the person is signed in there. It can write what the terms list, until their end, as the person. It can ask for more than the person expects, since the provider's page shows no rights, up to what the person holds and the longest session the page's statement allows. It can hide writes and show false data. It can start a session with a silent sign-in, whenever the browser opens its page and the provider still remembers the person. It cannot start one without the provider's word for that page, last longer, make a statement, or change a control type.
+**What a hostile edge can do.** It serves the page, so it runs in the browser while the person is signed in there. It can write what the terms list, until their end, as the person. It can ask for more than the person expects, since the provider's page shows no rights, up to what the person holds and the longest session the page's statement allows. An honest server gives a session what its service declares, and of that no more than the person's grants give there at that moment (`Node::session_rights`). A node states no session with a right beyond the grants (`WriteError::BeyondGrants`). That is a rule of the server and not of the receivers, since a receiver may hold the grant later than the session. It can hide writes and show false data. It can start a session with a silent sign-in, whenever the browser opens its page and the provider still remembers the person. It cannot start one without the provider's word for that page, last longer, make a statement, or change a control type.
 
 Each row is held by a test in `tests/sessions.rs`.
 
 | A hostile server | | Test |
 | --- | --- | --- |
 | Writes what the terms list, as the person | Can, until the end | `a_session_is_never_worth_more_than_its_list_or_than_the_person` |
+| Ignores a sign-out, or keeps the session's key and goes on | Can, until the session's time, unless a voter or the person elsewhere ends it | `a_server_that_ignores_a_sign_out_writes_on_until_somebody_else_ends_it` |
+| Undoes what the person did, in the rows the session may write | Can, until the end | `an_undo_needs_the_right_to_every_row_and_writes_all_or_nothing` (`tests/undo.rs`) |
+| Hides what the person did from their list, in a row the session may not write | Never | The same |
+| Undoes, or claims, what another person did | Never | `nobody_undoes_what_another_person_did` (`tests/undo.rs`) |
+| Says for another session that its transaction is at its end | Never | `a_false_word_on_the_end_of_a_transaction_says_nothing` (`tests/undo.rs`) |
 | Is believed after the end by a node that has not heard of it | Can, until the session's time | `an_offline_node_shows_a_stolen_sessions_writes_until_it_hears_of_the_end` |
 | Has a voter confirm such a write | Can, until that voter names the end | `a_receipt_counts_until_its_signer_names_the_end` |
 | Takes back what no voter confirmed, by ending the session early | Can | `only_a_voter_of_the_owner_ends_what_a_voter_confirmed` |
@@ -295,9 +301,20 @@ An owner with one node is let off the rule about the proof page. Then the same m
 
 **A decision and a session.** The voters of a strict change decide a motion, and a motion names no person. So the end of a session does not stop a decision that was asked for in it. A server asks `Node::session` before it proposes.
 
-**Undo.** Only a designated node says that a transaction is at its end. So a change made in a session is part of no transaction, and undo does not list it. The person takes it back with a write that names it, from any session of theirs.
+**Undo.** A person sees and undoes what they did in any session, at any node that holds the entries and in which they are signed in, also when the session it was done in is over (`node-store/src/reversal/in_session.rs`). Nobody sees it as theirs but that person. The rules are in the module `reversal` of `node-store`, and a user of a node that runs alone goes by the same reader with the older names.
 
-**What the token shows.** An entry is kept for good, and a token cannot be cut without breaking its signature. So the page asks the provider for `openid` alone, and a token holds the claims in this table and no other. A list of the claims that name a person would never be whole, since a provider may call a name whatever it likes.
+- A transaction of a person is its session and its id, so no session joins or ends one of another.
+- It is at its end when its session said so after its last part (`FinishedInSession`), or when the session is over. A change that names no transaction is one of its own.
+- An undo writes one change for each row. Each names the entries that it takes back, and counts only for entries of the same person in the same row. So a session undoes what it could write, and a small stolen session hides nothing else.
+- Two sessions that write one field are undone from the last one back. Of two values written at once, the undo of one leaves the other.
+- An undo is a transaction, so any session of the person undoes it.
+- What somebody else wrote in the row since is in the way, and the refusal names an entry of theirs.
+- A node that holds a part as a header alone names it (`Refusal::Lacks`). The person may undo what is here (`Parts::Held`), and the rest when it arrives. A node that holds neither the part nor the statement that ends the transaction cannot tell, and shows the transaction as not at its end, or without that part once the session is over.
+- Work that no voter confirmed before the session's time ran out does not stand, so there is nothing to undo.
+
+An undo is of one root. It covers no statement and no change of a control type, which the person withdraws or writes again with a proof. Each call reads every entry under the root (read from code). There is no index for it yet.
+
+**What the token shows.** An entry is kept for good, and a token cannot be cut without breaking its signature. So the token is kept as the provider signed it. A page cannot put hashes in place of `sid` and `jti`, since every holder checks the provider's signature over them (measured for `sid`, `a_token_with_a_hash_for_an_id_is_no_word_of_the_provider`). So the page asks the provider for `openid` alone, and a token holds the claims in this table and no other. A list of the claims that name a person would never be whole, since a provider may call a name whatever it likes.
 
 | Claims | Defined in | What they may hold |
 | --- | --- | --- |

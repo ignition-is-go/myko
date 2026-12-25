@@ -162,6 +162,19 @@ impl Grant {
             wanted == Access::Read || self.scope != Scope::Root || &*ty.package != CONTROL;
         self.access.allows(wanted) && reaches && self.scope.covers(ty, subject)
     }
+
+    /// Whether this lets its holder do what is `wanted` with something of
+    /// `ty`. It may still not be with all of it.
+    #[must_use]
+    pub fn reaches(&self, wanted: Access, ty: &TypeName) -> bool {
+        self.access.allows(wanted)
+            && match &self.scope {
+                Scope::Root => wanted == Access::Read || &*ty.package != CONTROL,
+                Scope::Type(covered) | Scope::Subject { ty: covered, .. } => {
+                    covered.is_same_type(ty)
+                }
+            }
+    }
 }
 
 /// What a removal takes away.

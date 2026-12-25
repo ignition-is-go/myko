@@ -742,14 +742,7 @@ pub fn holds<V: View>(
         }
     }
     let span = Statement::Session(session.clone()).span();
-    force.and(in_span(
-        view,
-        kept,
-        (id, span),
-        Daters::Voters,
-        now,
-        reads,
-    ))
+    force.and(in_span(view, kept, (id, span), Daters::Voters, now, reads))
 }
 
 /// Whether the session `id` holds at `now`: nobody ended it, its key signed

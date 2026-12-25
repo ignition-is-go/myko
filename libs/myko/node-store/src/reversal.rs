@@ -37,8 +37,29 @@
 //! # Whose a transaction is
 //!
 //! Clients choose the ids of transactions, so a transaction is an id and a
-//! user together. The first statement of a chain that it is at its end is
-//! final there. What the chain says with the same id and user later is no part
+//! [`Doer`] together. A doer is a user that the owner's nodes signed in, or a
+//! person in one session. A person is the same in all their sessions, and a
+//! transaction never reaches past the session it was begun in. So no session
+//! joins, ends or blocks a transaction of another.
+//!
+//! What a user did is undone by the name of the transaction, as one node
+//! does. The rest of this section says what is different for a person.
+//!
+//! Each change of an undo names the entries that it takes back. It counts for
+//! an entry when both are the same person's and changed the same row. So the
+//! undo needs the right to write what it takes back, and a session with few
+//! rights hides nothing else from the list. An undo is a transaction like any
+//! other, and undoing it brings back what it took. The same answer comes out
+//! wherever the entries are, and an undo that stopped half way goes on from
+//! there.
+//!
+//! A change in a session that names no transaction is one of its own. A
+//! transaction is at its end when the session said so after its last part, or
+//! is over.
+//!
+//! # A user's transaction
+//!
+//! The first statement of a chain that it is at its end is final there. What the chain says with the same id and user later is no part
 //! of it, and counts as a change of its own.
 //!
 //! # Late entries
@@ -47,6 +68,13 @@
 //! after that part. A node that holds one of two parts, and not that the other
 //! exists, cannot tell. It may undo the part it has. The other part then
 //! stays when it arrives, and is not put back.
+//!
+//! For a person the statement that ends a transaction names its parts. A node
+//! that holds a part as a header alone says that it lacks it. The person may
+//! undo the rest. A part that comes later is not undone, and the transaction
+//! is in their list again.
+
+mod in_session;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -54,14 +82,59 @@ use std::{
 };
 
 use myko_entry::{
-    CONTROL, ChainId, Change, Content, Delivery, Edit, EntryId, FinishedTransactions, Opened,
-    Origin, Root, Seen, Subject, TypeName,
+    ActsBy, CONTROL, ChainId, Change, Content, Delivery, Edit, EntryId, FinishedInSession,
+    FinishedTransactions, Opened, Origin, PrincipalId, Root, Seen, Subject, TypeName, Undoes,
 };
 use myko_journal::{Record, Shelf};
 use myko_node::{Shown, shown_by};
 
+pub use self::in_session::{Asked, Blocked, Done, Parts, UndoRefused, Undone, done_by, undo};
 pub use crate::history::index::Whose;
 use crate::history::index::{BOUNDARY, BOUNDARY_COMMAND, RECEIPT, user_of};
+
+/// Who did something, as far as undo goes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Doer {
+    /// The user that a node of the owner's says it had signed in. Empty for
+    /// nobody.
+    User(Arc<str>),
+    /// Whoever signed in for the session. Every holder checked that.
+    Person {
+        person: PrincipalId,
+        session: EntryId,
+    },
+}
+
+impl Doer {
+    /// Whether both are one user or one person. Nobody is not one.
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::User(one), Self::User(other)) => one == other && !one.is_empty(),
+            (Self::Person { person: one, .. }, Self::Person { person: other, .. }) => one == other,
+            _ => false,
+        }
+    }
+
+    const fn is_person(&self) -> bool {
+        matches!(self, Self::Person { .. })
+    }
+}
+
+/// One transaction: its id, and who did it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Did {
+    pub transaction: Arc<str>,
+    pub by: Doer,
+}
+
+impl From<Whose<'_>> for Did {
+    fn from(whose: Whose<'_>) -> Self {
+        Self {
+            transaction: whose.transaction.into(),
+            by: Doer::User(whose.user.into()),
+        }
+    }
+}
 
 /// Why a transaction cannot be undone.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -76,6 +149,10 @@ pub enum Refusal {
     Undo,
     #[error("the transaction began before the undo history of its node did")]
     BeforeBoundary,
+    /// The session said that these are parts, and this node holds their
+    /// headers alone.
+    #[error("this node lacks {} parts of the transaction", .0.len())]
+    Lacks(Vec<EntryId>),
 }
 
 /// What an undo does to one row.
@@ -93,6 +170,10 @@ pub struct RowPlan {
     pub last: Vec<(Box<str>, Shown)>,
     /// An entry that is in the way.
     pub blocking: Option<EntryId>,
+    /// The entries that the undo takes back here. A person's undo names them.
+    pub takes: Vec<EntryId>,
+    /// Every field that they wrote.
+    pub fields: Vec<Box<str>>,
 }
 
 /// The major the rows of a type are shown at, and every major that a counted
@@ -104,8 +185,6 @@ const ID: &str = "id";
 
 type Clock = BTreeMap<ChainId, u64>;
 type Row = (Arc<str>, Subject);
-/// A transaction's id and its user, empty for none.
-type Pair = (Arc<str>, Arc<str>);
 
 struct Held {
     record: Record,
@@ -118,16 +197,39 @@ struct Held {
     /// Its writer's clock, or the greatest one it knew when that is later.
     time: u64,
     /// Its transaction was at its end in its chain, so it is no part of it.
+    /// Never so in a session.
     again: bool,
+    /// The transaction whose id the change has. A rewrite is in none, and
+    /// neither is a version that voters decided.
+    did: Option<Did>,
 }
 
 enum Kept {
-    Change { change: Box<Change>, migrated: bool },
+    Change {
+        change: Box<Change>,
+        migrated: bool,
+    },
     Finished(FinishedTransactions),
+    FinishedInSession(FinishedInSession),
+    /// The header alone.
+    Withheld,
     Other,
 }
 
+/// What a session said of one of its transactions.
+#[derive(Default)]
+struct Ending {
+    /// Nothing of it came after the last statement that it is at its end.
+    is_said: bool,
+    /// What the session named as its parts and wrote before it said so.
+    parts: BTreeSet<EntryId>,
+}
+
 impl Held {
+    const fn id(&self) -> EntryId {
+        self.record.header().id()
+    }
+
     fn change(&self) -> Option<&Change> {
         match &self.content {
             Kept::Change { change, .. } => Some(change),
@@ -139,21 +241,12 @@ impl Held {
         matches!(&self.content, Kept::Change { migrated: true, .. })
     }
 
-    /// The transaction whose id the change has. A rewrite is in none, and
-    /// neither is a version that voters decided.
-    fn whose(&self) -> Option<Whose<'_>> {
-        let Kept::Change {
-            change,
-            migrated: false,
-        } = &self.content
-        else {
-            return None;
-        };
-        own_origin(change).map(whose_of)
+    fn is_part_of(&self, did: &Did) -> bool {
+        !self.again && self.did.as_ref() == Some(did)
     }
 
-    fn is_part_of(&self, whose: Whose<'_>) -> bool {
-        !self.again && self.whose() == Some(whose)
+    fn is_by(&self, doer: &Doer) -> bool {
+        self.did.as_ref().is_some_and(|did| did.by.is_same(doer))
     }
 
     fn after(&self, other: &Self) -> bool {
@@ -167,27 +260,44 @@ impl Held {
 pub struct Histories {
     root: Root,
     held: BTreeMap<EntryId, Held>,
+    /// The changes of each row, each after the ones it names.
     rows: BTreeMap<Row, Vec<EntryId>>,
     /// The changes of each transaction. A rewrite is in none.
-    transactions: BTreeMap<Pair, Vec<EntryId>>,
-    /// The chains that have a part of a transaction, and whether each says
-    /// that it is at its end.
-    chains: BTreeMap<Pair, BTreeMap<ChainId, bool>>,
+    transactions: BTreeMap<Did, Vec<EntryId>>,
+    /// The chains that have a part of a user's transaction, and whether each
+    /// says that it is at its end.
+    chains: BTreeMap<Did, BTreeMap<ChainId, bool>>,
+    /// What each session said of its transactions.
+    endings: BTreeMap<(EntryId, Arc<str>), Ending>,
+    /// The sessions that are over.
+    over: BTreeSet<EntryId>,
     boundaries: Vec<EntryId>,
 }
 
-fn whose_of(origin: &Origin) -> Whose<'_> {
-    Whose {
-        transaction: &origin.transaction,
-        user: user_of(origin).map_or("", |user| user),
+/// The transaction of the change `id`.
+fn did_of(id: &EntryId, change: &Change) -> Option<Did> {
+    if change.authority.decision().is_some() {
+        return None;
     }
+    if let ActsBy::Session { session, .. } = &change.by {
+        let named = change.origin.as_ref().map(|origin| &origin.transaction);
+        return Some(Did {
+            transaction: named.map_or_else(|| id.to_string().into(), Arc::clone),
+            by: Doer::Person {
+                person: change.made_for,
+                session: *session,
+            },
+        });
+    }
+    let origin = change.origin.as_ref()?;
+    Some(Did {
+        transaction: Arc::clone(&origin.transaction),
+        by: Doer::User(user_of(origin).map_or_else(|| "".into(), Arc::clone)),
+    })
 }
 
-fn pair(whose: Whose<'_>) -> Pair {
-    (whose.transaction.into(), whose.user.into())
-}
-
-/// The entries `change` names.
+/// The entries `change` names. An undo names what it takes back too, so it is
+/// read after that.
 fn named(change: &Change) -> impl Iterator<Item = &EntryId> {
     let (fields, removal): (&[_], Option<&Seen>) = match &change.edit {
         Edit::Fields(edits) => (edits.edits(), None),
@@ -198,6 +308,15 @@ fn named(change: &Change) -> impl Iterator<Item = &EntryId> {
         .map(|edit| &edit.seen)
         .chain(removal)
         .flat_map(Seen::entries)
+        .chain(entries_undone(change))
+}
+
+/// The entries that `change` says it takes back.
+fn entries_undone(change: &Change) -> &[EntryId] {
+    match own_origin(change).and_then(|origin| origin.operation.as_ref()?.undoes.as_ref()) {
+        Some(Undoes::Entries(entries)) => entries,
+        _ => &[],
+    }
 }
 
 fn merge(into: &mut Clock, chain: ChainId, number: u64) {
@@ -229,6 +348,8 @@ impl Histories {
             rows: BTreeMap::new(),
             transactions: BTreeMap::new(),
             chains: BTreeMap::new(),
+            endings: BTreeMap::new(),
+            over: BTreeSet::new(),
             boundaries: Vec::new(),
         };
         // NOTE(ts): an entry is read once every entry it names is. A name is a
@@ -259,9 +380,25 @@ impl Histories {
         }
     }
 
+    /// The same, with what the node knows of the sessions: `is_over` says
+    /// whether one has ended, so that nothing more will be written in it.
+    #[must_use]
+    pub fn with_sessions(mut self, is_over: impl Fn(&EntryId) -> bool) -> Self {
+        let sessions: BTreeSet<EntryId> = self
+            .transactions
+            .keys()
+            .filter_map(|did| match did.by {
+                Doer::Person { session, .. } => Some(session),
+                Doer::User(_) => None,
+            })
+            .collect();
+        self.over = sessions.into_iter().filter(is_over).collect();
+        self
+    }
+
     fn content(&self, record: &Record) -> Kept {
         let Delivery::Full(entry) = record.delivery() else {
-            return Kept::Other;
+            return Kept::Withheld;
         };
         match entry.open() {
             Ok(Opened::Content(Content::Change(change))) if &*change.ty.package != CONTROL => {
@@ -270,6 +407,9 @@ impl Histories {
             }
             Ok(Opened::Content(Content::FinishedTransactions(finished))) => {
                 Kept::Finished(finished)
+            }
+            Ok(Opened::Content(Content::FinishedInSession(finished))) => {
+                Kept::FinishedInSession(finished)
             }
             _ => Kept::Other,
         }
@@ -290,9 +430,15 @@ impl Histories {
             knew: Clock::new(),
             time: 0,
             again: false,
+            did: match &content {
+                Kept::Change {
+                    change,
+                    migrated: false,
+                } => did_of(&id, change),
+                _ => None,
+            },
             content,
         };
-        let of = held.whose().map(pair);
         if let Some(change) = held.change() {
             held.time = change.time.0;
         }
@@ -316,11 +462,20 @@ impl Histories {
                     .entry((Arc::clone(&change.ty.name), change.subject.clone()))
                     .or_default()
                     .push(id);
-                if let Some(of) = of {
-                    let ended = self.chains.entry(of.clone()).or_default();
-                    held.again = *ended.entry(chain).or_default();
+                if let Some(did) = &held.did {
+                    if let Doer::Person { session, .. } = did.by {
+                        let ending = self
+                            .endings
+                            .entry((session, Arc::clone(&did.transaction)))
+                            .or_default();
+                        // One that names no transaction is all there is of it.
+                        ending.is_said = change.origin.is_none();
+                    } else {
+                        let ended = self.chains.entry(did.clone()).or_default();
+                        held.again = *ended.entry(chain).or_default();
+                    }
                     if !held.again {
-                        self.transactions.entry(of).or_default().push(id);
+                        self.transactions.entry(did.clone()).or_default().push(id);
                     }
                 }
                 if is_boundary(change) {
@@ -329,7 +484,10 @@ impl Histories {
             }
             Kept::Finished(finished) => {
                 for finish in finished.transactions() {
-                    let of = (Arc::clone(&finish.transaction), Arc::clone(&finish.user));
+                    let of = Did {
+                        transaction: Arc::clone(&finish.transaction),
+                        by: Doer::User(Arc::clone(&finish.user)),
+                    };
                     // Nobody's change is in a transaction that can end.
                     if !finish.user.is_empty()
                         && let Some(ended) = self
@@ -341,7 +499,24 @@ impl Histories {
                     }
                 }
             }
-            Kept::Other => {}
+            Kept::FinishedInSession(finished) => {
+                for finish in finished.transactions() {
+                    // NOTE(ts): the chain is here from its start up to this
+                    // entry. So a name of anything else is a false one, and
+                    // nobody waits for it.
+                    let parts =
+                        finish.entries().iter().copied().filter(|part| {
+                            self.held.get(part).is_some_and(|held| held.chain == chain)
+                        });
+                    let ending = self
+                        .endings
+                        .entry((finished.session, Arc::clone(&finish.transaction)))
+                        .or_default();
+                    ending.is_said = true;
+                    ending.parts.extend(parts);
+                }
+            }
+            Kept::Withheld | Kept::Other => {}
         }
         self.held.insert(id, held);
     }
@@ -350,76 +525,191 @@ impl Histories {
         ids.into_iter().flatten().filter_map(|id| self.held.get(id))
     }
 
-    fn parts(&self, whose: Whose<'_>) -> impl Iterator<Item = &Held> {
-        self.all(self.transactions.get(&pair(whose)))
+    fn parts(&self, did: &Did) -> impl Iterator<Item = &Held> {
+        self.all(self.transactions.get(did))
     }
 
-    /// Whether every chain that has a part of `whose` says that it is at its
-    /// end.
+    /// The parts of a person's transaction that nothing took back.
+    fn open_parts(&self, did: &Did) -> BTreeSet<EntryId> {
+        let nothing = BTreeSet::new();
+        self.rows_of(did)
+            .iter()
+            .flat_map(|row| {
+                let taken = self.taken(row, &nothing).0;
+                self.all(self.rows.get(row))
+                    .filter(|held| held.is_part_of(did))
+                    .map(Held::id)
+                    .filter(move |id| !taken.contains(id))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn rows_of(&self, did: &Did) -> BTreeSet<Row> {
+        self.parts(did)
+            .filter_map(Held::change)
+            .map(row_of)
+            .collect()
+    }
+
+    /// What the change `held` takes back: entries of the same person that
+    /// changed the same row.
+    fn takes_back<'h>(&'h self, held: &'h Held) -> impl Iterator<Item = &'h Held> {
+        let change = held.change();
+        change
+            .into_iter()
+            .flat_map(entries_undone)
+            .filter_map(|id| self.held.get(id))
+            .filter(move |named| {
+                held.did.as_ref().is_some_and(|did| named.is_by(&did.by))
+                    && named.change().map(row_of) == change.map(row_of)
+            })
+    }
+
+    /// The changes of `row` that are taken back, and the undos that take
+    /// something back, when nobody made the ones in `without`.
+    ///
+    /// An undo that is itself taken back takes nothing. It is always read
+    /// after what it names, so the last one is looked at first.
+    fn taken(
+        &self,
+        row: &Row,
+        without: &BTreeSet<EntryId>,
+    ) -> (BTreeSet<EntryId>, BTreeSet<EntryId>) {
+        let (mut gone, mut undos) = (BTreeSet::new(), BTreeSet::new());
+        for id in self.rows.get(row).into_iter().flatten().rev() {
+            let Some(held) = self.held.get(id) else {
+                continue;
+            };
+            if without.contains(id) || gone.contains(id) {
+                continue;
+            }
+            let mut takes = self.takes_back(held).map(Held::id).peekable();
+            if takes.peek().is_some() {
+                gone.extend(takes);
+                undos.insert(*id);
+            }
+        }
+        (gone, undos)
+    }
+
+    /// What a node lacks of a person's transaction, by the word of the
+    /// session.
+    fn lacks(&self, did: &Did) -> Vec<EntryId> {
+        let Doer::Person { session, .. } = did.by else {
+            return Vec::new();
+        };
+        let said = self.endings.get(&(session, Arc::clone(&did.transaction)));
+        said.into_iter()
+            .flat_map(|ending| &ending.parts)
+            .filter(|part| {
+                self.held
+                    .get(part)
+                    .is_some_and(|held| matches!(held.content, Kept::Withheld))
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Whether the transaction is at its end. For a user, every chain that has
+    /// a part of it says so. For a person, the session does, or it is over.
     #[must_use]
-    pub fn is_complete(&self, whose: Whose<'_>) -> bool {
+    pub fn is_complete(&self, did: impl Into<Did>) -> bool {
+        self.is_at_its_end(&did.into())
+    }
+
+    fn is_at_its_end(&self, did: &Did) -> bool {
+        if let Doer::Person { session, .. } = did.by {
+            return self.over.contains(&session)
+                || self
+                    .endings
+                    .get(&(session, Arc::clone(&did.transaction)))
+                    .is_some_and(|ending| ending.is_said);
+        }
         self.chains
-            .get(&pair(whose))
+            .get(did)
             .is_some_and(|chains| chains.values().all(|ended| *ended))
     }
 
-    /// Whether a finished undo of `whose` by its user is held.
+    /// Whether the transaction is undone. For a user, a finished undo of it is
+    /// held. For a person, each part that is held was taken back.
     #[must_use]
-    pub fn is_undone(&self, whose: Whose<'_>) -> bool {
-        let receipt = (
-            Arc::from(RECEIPT),
-            Subject::Entity(whose.transaction.into()),
-        );
-        self.all(self.rows.get(&receipt))
-            .any(|held| self.stands(held) && held.whose().is_some_and(|by| by.user == whose.user))
+    pub fn is_undone(&self, did: impl Into<Did>) -> bool {
+        self.was_undone(&did.into())
     }
 
-    /// Whether `held` is the receipt of an undo that is at its end.
+    fn was_undone(&self, did: &Did) -> bool {
+        if did.by.is_person() {
+            return self.parts(did).next().is_some() && self.open_parts(did).is_empty();
+        }
+        let receipt = (
+            Arc::from(RECEIPT),
+            Subject::Entity(Arc::clone(&did.transaction)),
+        );
+        self.all(self.rows.get(&receipt))
+            .any(|held| self.stands(held) && held.is_by(&did.by))
+    }
+
+    /// Whether `held` is the receipt of a user's undo that is at its end.
     fn stands(&self, held: &Held) -> bool {
         !held.again
             && held
                 .change()
                 .is_some_and(|change| receipt_of(change).is_some())
-            && held.whose().is_some_and(|by| self.is_complete(by))
+            && held.did.as_ref().is_some_and(|by| self.is_at_its_end(by))
     }
 
-    fn is_undo(&self, whose: Whose<'_>) -> bool {
-        self.parts(whose)
+    fn is_undo(&self, did: &Did) -> bool {
+        self.parts(did)
             .filter_map(Held::change)
             .any(|change| undoes(change).is_some())
     }
 
-    /// Whether the change `held` cancels out with another, because its
-    /// transaction was undone or is an undo that stands. What an undo still
-    /// does after its end belongs to it too.
+    /// Whether the change `held` of a user cancels out with another, because
+    /// its transaction was undone or is an undo that stands. What an undo
+    /// still does after its end belongs to it too.
     fn is_compensated(&self, held: &Held) -> bool {
         let is_undo = held.change().is_some_and(|change| undoes(change).is_some());
-        held.whose().is_some_and(|whose| {
-            ((!held.again || is_undo) && self.parts(whose).any(|part| self.stands(part)))
-                || (!held.again && self.is_undone(whose))
-        })
+        held.did
+            .as_ref()
+            .filter(|did| !did.by.is_person())
+            .is_some_and(|did| {
+                ((!held.again || is_undo) && self.parts(did).any(|part| self.stands(part)))
+                    || (!held.again && self.was_undone(did))
+            })
     }
 
-    fn predates_boundary(&self, whose: Whose<'_>) -> bool {
+    fn predates_boundary(&self, did: &Did) -> bool {
         self.all(Some(&self.boundaries))
-            .any(|boundary| self.parts(whose).any(|part| boundary.after(part)))
+            .any(|boundary| self.parts(did).any(|part| boundary.after(part)))
     }
 
-    /// Whether `whose` can be undone at all.
+    /// Whether the transaction can be undone at all.
     ///
     /// # Errors
     ///
     /// Says why it cannot.
-    pub fn check(&self, whose: Whose<'_>) -> Result<(), Refusal> {
-        if self.parts(whose).next().is_none() {
+    pub fn check(&self, did: impl Into<Did>) -> Result<(), Refusal> {
+        self.may_undo(&did.into(), Parts::All)
+    }
+
+    fn may_undo(&self, did: &Did, parts: Parts) -> Result<(), Refusal> {
+        let lacks = match parts {
+            Parts::All => self.lacks(did),
+            Parts::Held => Vec::new(),
+        };
+        let is_person = did.by.is_person();
+        if self.parts(did).next().is_none() && lacks.is_empty() {
             Err(Refusal::Unknown)
-        } else if self.is_undo(whose) {
+        } else if !is_person && self.is_undo(did) {
             Err(Refusal::Undo)
-        } else if !self.is_complete(whose) {
+        } else if !self.is_at_its_end(did) {
             Err(Refusal::Unfinished)
-        } else if self.is_undone(whose) {
+        } else if !lacks.is_empty() {
+            Err(Refusal::Lacks(lacks))
+        } else if self.was_undone(did) {
             Err(Refusal::Undone)
-        } else if self.predates_boundary(whose) {
+        } else if !is_person && self.predates_boundary(did) {
             Err(Refusal::BeforeBoundary)
         } else {
             Ok(())
@@ -433,74 +723,142 @@ impl Histories {
     /// the order of their writers' clocks, which only a reader sees.
     #[must_use]
     pub fn undoable(&self, user: &str) -> Vec<Arc<str>> {
+        self.newest_first(|by| matches!(by, Doer::User(held) if **held == *user))
+            .into_iter()
+            .filter(|did| self.may_undo(did, Parts::All).is_ok())
+            .map(|did| Arc::clone(&did.transaction))
+            .collect()
+    }
+
+    /// What `person` did in any session, the newest first, each with why it
+    /// cannot be undone here, if so. An undo is among them, since it can be
+    /// undone too.
+    #[must_use]
+    pub fn done_by(&self, person: &PrincipalId) -> Vec<Done> {
+        self.newest_first(|by| matches!(by, Doer::Person { person: by, .. } if by == person))
+            .into_iter()
+            .map(|did| Done {
+                did: did.clone(),
+                is_undo: self
+                    .parts(did)
+                    .any(|part| self.takes_back(part).next().is_some()),
+                refused: self.may_undo(did, Parts::All).err(),
+            })
+            .collect()
+    }
+
+    fn newest_first(&self, is_theirs: impl Fn(&Doer) -> bool) -> Vec<&Did> {
         let mut found: Vec<_> = self
             .transactions
             .keys()
-            .filter(|(_, held)| **held == *user)
-            .filter_map(|(transaction, _)| {
-                let whose = Whose { transaction, user };
-                self.check(whose).ok()?;
-                Some((self.began(whose)?, transaction))
-            })
+            .filter(|did| is_theirs(&did.by))
+            .filter_map(|did| Some((self.began(did)?, did)))
             .collect();
         found.sort_unstable_by(|left, right| right.cmp(left));
-        found
-            .into_iter()
-            .map(|(_, transaction)| Arc::clone(transaction))
-            .collect()
+        found.into_iter().map(|(_, did)| did).collect()
     }
 
     /// Where a transaction stands in a list. An entry that knew another one
     /// has no lesser time and knew more entries, so it always stands later.
-    fn began(&self, whose: Whose<'_>) -> Option<(u64, u64)> {
-        self.parts(whose)
+    fn began(&self, did: &Did) -> Option<(u64, u64)> {
+        self.parts(did)
             .map(|part| (part.time, part.knew.values().sum()))
             .min()
     }
 
-    /// What an undo of `whose` does to each of its rows. The changes of the
-    /// transactions of the same user in `ignored` are in nobody's way, because
-    /// they are undone together with it.
+    /// What an undo of a transaction does to each of its rows. The changes of
+    /// the transactions in `ignored` that are of the same doer are in nobody's
+    /// way, because they are undone together with it.
     ///
     /// # Errors
     ///
     /// Says why the transaction cannot be undone at all.
     pub fn plan(
         &self,
-        whose: Whose<'_>,
-        ignored: &[Arc<str>],
+        did: impl Into<Did>,
+        ignored: &[Did],
         level: impl Fn(&TypeName) -> Level,
     ) -> Result<Vec<RowPlan>, Refusal> {
-        self.check(whose)?;
-        let rows: BTreeSet<Row> = self
-            .parts(whose)
-            .filter_map(Held::change)
-            .map(|change| (Arc::clone(&change.ty.name), change.subject.clone()))
-            .collect();
-        Ok(rows
+        self.plan_of(&did.into(), ignored, Parts::All, level)
+    }
+
+    fn plan_of(
+        &self,
+        did: &Did,
+        ignored: &[Did],
+        parts: Parts,
+        level: impl Fn(&TypeName) -> Level,
+    ) -> Result<Vec<RowPlan>, Refusal> {
+        self.may_undo(did, parts)?;
+        Ok(self
+            .rows_of(did)
             .iter()
-            .filter_map(|row| self.row(whose, ignored, row, &level))
+            .filter_map(|row| self.row(did, ignored, row, &level))
             .collect())
+    }
+
+    /// The entries that an undo of `did` takes back in `row`. For a person that
+    /// is what nothing took back yet. An undo that was made in two sessions at
+    /// once is taken back whole, or one of the two would still stand.
+    fn takes(&self, did: &Did, row: &Row) -> BTreeSet<EntryId> {
+        let all = || self.all(self.rows.get(row));
+        let parts = all().filter(|held| held.is_part_of(did)).map(Held::id);
+        if !did.by.is_person() {
+            return parts.collect();
+        }
+        let (gone, _) = self.taken(row, &BTreeSet::new());
+        let mut takes: BTreeSet<EntryId> = parts.filter(|id| !gone.contains(id)).collect();
+        if takes.is_empty() {
+            return takes;
+        }
+        let undone: BTreeSet<EntryId> = takes
+            .iter()
+            .filter_map(|id| self.held.get(id))
+            .flat_map(|held| self.takes_back(held))
+            .map(Held::id)
+            .collect();
+        takes.extend(
+            all()
+                .filter(|held| held.is_by(&did.by) && !gone.contains(&held.id()))
+                .filter(|held| {
+                    self.takes_back(held)
+                        .any(|took| undone.contains(&took.id()))
+                })
+                .map(Held::id),
+        );
+        takes
     }
 
     fn row(
         &self,
-        whose: Whose<'_>,
-        ignored: &[Arc<str>],
+        did: &Did,
+        ignored: &[Did],
         row: &Row,
         level: &impl Fn(&TypeName) -> Level,
     ) -> Option<RowPlan> {
-        let is_part = |held: &Held| held.is_part_of(whose);
+        let takes = self.takes(did, row);
+        let is_part = |held: &Held| takes.contains(&held.id());
         let all: Vec<&Held> = self.all(self.rows.get(row)).collect();
         let parts: Vec<&Held> = all.iter().copied().filter(|held| is_part(held)).collect();
         let ty = &parts.first()?.change()?.ty;
         let follows = |held: &Held| parts.iter().any(|part| held.after(part));
         let precedes = |held: &Held| parts.iter().any(|part| part.after(held));
+        let (gone, undos) = self.taken(row, &takes);
         let (major, published) = level(ty);
         let shown = |wanted: &dyn Fn(&Held) -> bool| {
+            // NOTE(ts): an entry that was taken back shows again where the
+            // undo that replaced it is left out, so it is left out with it.
+            let is_back = |held: &Held| {
+                gone.contains(&held.id())
+                    && !all.iter().any(|undo| {
+                        undos.contains(&undo.id())
+                            && wanted(undo)
+                            && self.takes_back(undo).any(|took| took.id() == held.id())
+                    })
+            };
             let records = all
                 .iter()
-                .filter(|held| wanted(held))
+                .filter(|held| wanted(held) && !is_back(held))
                 .map(|held| &held.record);
             shown_by(self.root, ty, &row.1, records, major, &published)
         };
@@ -525,20 +883,25 @@ impl Histories {
                 .any(|(field, shown)| **field == *ID && is_value(shown));
         let part_removes = parts.iter().any(|part| removes(part));
         let meets = |held: &Held| {
-            made || part_removes
-                || removes(held)
-                || held
-                    .change()
-                    .is_some_and(|change| fields_of(change).any(|field| fields.contains(field)))
+            let is_whole = made || part_removes || removes(held);
+            // Of two values that a person wrote without knowing the other, the
+            // undo of one leaves the other.
+            is_whole
+                || !(did.by.is_person() && held.is_by(&did.by))
+                    && held
+                        .change()
+                        .is_some_and(|change| fields_of(change).any(|field| fields.contains(field)))
         };
         let blocking = all.iter().rev().find(|held| {
-            let by = held.whose();
-            let own = !whose.user.is_empty() && by.is_some_and(|by| by.user == whose.user);
+            let own = held.is_by(&did.by);
             let passed = own
                 && !held.again
                 && ignored
                     .iter()
-                    .any(|ignored| by.is_some_and(|by| by.transaction == &**ignored));
+                    .any(|ignored| held.did.as_ref() == Some(ignored));
+            let is_compensated = gone.contains(&held.id())
+                || undos.contains(&held.id())
+                || self.is_compensated(held);
             !held.is_migrated()
                 && !is_part(held)
                 && !passed
@@ -547,16 +910,22 @@ impl Histories {
                 } else {
                     follows(held) || meets(held)
                 }
-                && !self.is_compensated(held)
+                && !is_compensated
         });
         Some(RowPlan {
             ty: ty.clone(),
             subject: row.1.clone(),
             before,
             last,
-            blocking: blocking.map(|held| held.record.header().id()),
+            blocking: blocking.map(|held| held.id()),
+            fields: fields.into_iter().map(Into::into).collect(),
+            takes: takes.into_iter().collect(),
         })
     }
+}
+
+fn row_of(change: &Change) -> Row {
+    (Arc::clone(&change.ty.name), change.subject.clone())
 }
 
 const fn is_value(shown: &Shown) -> bool {
@@ -579,8 +948,10 @@ fn own_origin(change: &Change) -> Option<&Origin> {
         .filter(|_| change.authority.decision().is_none())
 }
 
+/// The transaction of a user that `change` says it undoes.
 fn undoes(change: &Change) -> Option<&str> {
-    own_origin(change)?.operation.as_ref()?.undoes.as_deref()
+    let undoes = own_origin(change)?.operation.as_ref()?.undoes.as_ref()?;
+    undoes.transaction().map(|transaction| &**transaction)
 }
 
 /// The transaction that `change` is the receipt of. Only the command that

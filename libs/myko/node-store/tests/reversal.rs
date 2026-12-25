@@ -26,7 +26,7 @@ use myko_entry::{
     ActsFor, Authority, Change, Content, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finish,
     FoundPrincipal, Keypair, Member, Millis, Motion, NodeList, Opened, Operation, Origin, Payload,
     RecordVersion, Removal, Removed, Roles, Root, Seen, Sequence, Signer as _, Signs, Statement,
-    Subject, TypeName, WallTime,
+    Subject, TypeName, Undoes, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Outcome, Shown, Verdict};
@@ -263,7 +263,10 @@ impl Mesh {
             operation: Some(Operation {
                 command: "Edit".into(),
                 user: Some(by.user.into()),
-                undoes: by.undoes.as_deref().map(Into::into),
+                undoes: by
+                    .undoes
+                    .as_deref()
+                    .map(|id| Undoes::Transaction(id.into())),
                 client: None,
                 lineage: Vec::new(),
             }),
@@ -440,7 +443,7 @@ fn a_list_follows_what_was_known_and_not_the_clocks() {
         let second = histories.plan(whose("second", "ann"), &[], level).unwrap();
         assert!(second[0].blocking.is_none());
         assert_eq!(present(second[0].before.clone()), row(&[("a", "1")]));
-        let ignored = ["second".into()];
+        let ignored = [whose("second", "ann").into()];
         let both = histories
             .plan(whose("first", "ann"), &ignored, level)
             .unwrap();

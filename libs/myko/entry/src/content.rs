@@ -21,11 +21,12 @@ use crate::{
 
 const FOUND_PRINCIPAL: &str = "myko/found-principal/1";
 const FOUND_THING: &str = "myko/found-thing/1";
-const CHANGE: &str = "myko/change/6";
+const CHANGE: &str = "myko/change/7";
 const RECEIPT: &str = "myko/receipt/2";
 const CHANGE_NODES: &str = "myko/change-nodes/1";
 const THROUGH: &str = "myko/through-session/1";
 const FINISHED: &str = "myko/finished/1";
+const FINISHED_IN_SESSION: &str = "myko/finished-in-session/1";
 
 /// A random value hashed with the content, so a holder of the header cannot
 /// confirm a guess at the content. It also keeps two foundings with equal
@@ -105,7 +106,9 @@ impl Sealed {
         match Reader::any(&self.bytes) {
             Ok((FOUND_PRINCIPAL, _)) => founds == Some(RootKind::Principal),
             Ok((FOUND_THING, _)) => founds == Some(RootKind::Thing),
-            Ok((CHANGE | RECEIPT | CHANGE_NODES | FINISHED | THROUGH, _)) => founds.is_none(),
+            Ok((CHANGE | RECEIPT | CHANGE_NODES | FINISHED | FINISHED_IN_SESSION | THROUGH, _)) => {
+                founds.is_none()
+            }
             Ok((other, _)) => founds.is_none() || !Statement::is_kind(other),
             Err(_) => false,
         }
@@ -136,6 +139,7 @@ pub enum Content {
     Receipt(Receipt),
     ChangeNodes(ListChange),
     FinishedTransactions(FinishedTransactions),
+    FinishedInSession(FinishedInSession),
     Statement(Box<Statement>),
     Through(Box<Through>),
 }
@@ -153,6 +157,7 @@ impl Content {
             RECEIPT => Self::Receipt(Receipt::read(reader)?),
             CHANGE_NODES => Self::ChangeNodes(ListChange::read(reader)?),
             FINISHED => Self::FinishedTransactions(FinishedTransactions::read(reader)?),
+            FINISHED_IN_SESSION => Self::FinishedInSession(FinishedInSession::read(reader)?),
             THROUGH => {
                 let session = EntryId::parse(reader.text("the session")?)?;
                 let proof = SignIn::read_proof(reader)?;
@@ -210,6 +215,11 @@ impl Content {
             }
             Self::FinishedTransactions(finished) => {
                 let mut writer = Writer::new(FINISHED);
+                finished.write(&mut writer);
+                writer.finish()
+            }
+            Self::FinishedInSession(finished) => {
+                let mut writer = Writer::new(FINISHED_IN_SESSION);
                 finished.write(&mut writer);
                 writer.finish()
             }
@@ -572,17 +582,109 @@ pub struct Origin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Operation {
     pub command: Arc<str>,
-    /// The user the node had signed in.
+    /// The user the node had signed in. A change in a session names none,
+    /// since the session says whose it is.
     pub user: Option<Arc<str>>,
-    /// The transaction this change reverses a part of.
-    pub undoes: Option<Arc<str>>,
+    /// What this change takes back.
+    pub undoes: Option<Undoes>,
     /// The connection the command came in on. It names no person.
     pub client: Option<Arc<str>>,
     /// The commands that led to this one, the first of them first.
     pub lineage: Vec<Arc<str>>,
 }
 
+/// What a change that undoes another takes back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undoes {
+    /// A part of the transaction that this node knows by this id, for the
+    /// same user.
+    Transaction(Arc<str>),
+    /// These entries of the person's own, which changed the same subject. A
+    /// person may undo at another server and in another session, and the
+    /// servers may hold different parts, so nothing but the entries says what
+    /// is taken back. In order, each once.
+    Entries(Vec<EntryId>),
+}
+
+impl Undoes {
+    /// `None` when no entry is named.
+    #[must_use]
+    pub fn entries(entries: impl IntoIterator<Item = EntryId>) -> Option<Self> {
+        let named: BTreeSet<_> = entries.into_iter().collect();
+        (!named.is_empty()).then(|| Self::Entries(named.into_iter().collect()))
+    }
+
+    /// The transaction undone, for a change of a user's.
+    #[must_use]
+    pub const fn transaction(&self) -> Option<&Arc<str>> {
+        match self {
+            Self::Transaction(transaction) => Some(transaction),
+            Self::Entries(_) => None,
+        }
+    }
+
+    fn write(undoes: Option<&Self>, writer: &mut Writer) {
+        match undoes {
+            None => {
+                writer.tag(0);
+            }
+            Some(Self::Transaction(transaction)) => {
+                writer.tag(1).text(transaction);
+            }
+            Some(Self::Entries(entries)) => write_entries(writer.tag(2), entries),
+        }
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Option<Self>, Malformed> {
+        Ok(match reader.tag("what is undone")? {
+            0 => None,
+            1 => Some(Self::Transaction(
+                reader.text("the transaction undone")?.into(),
+            )),
+            2 => Some(Self::Entries(read_entries(reader)?)),
+            tag => {
+                return Err(Malformed::UnknownTag {
+                    what: "undoes",
+                    tag,
+                });
+            }
+        })
+    }
+}
+
+fn write_entries(writer: &mut Writer, entries: &[EntryId]) {
+    writer.list(entries, |writer, entry| {
+        writer.text(&entry.to_string());
+    });
+}
+
+/// Entries named in order, each once, and at least one.
+fn read_entries(reader: &mut Reader<'_>) -> Result<Vec<EntryId>, Malformed> {
+    let entries = reader.list("the entries", |reader| {
+        EntryId::parse(reader.text("an entry")?)
+    })?;
+    strictly_ascending(&entries, |entry| *entry, "entries named are ordered")?;
+    if entries.is_empty() {
+        return Err(Malformed::Invalid("a list of entries names at least one"));
+    }
+    Ok(entries)
+}
+
 impl Origin {
+    /// Whether it says what a change by `by` may say of where it came from.
+    /// In a session the person is the one who signed in, so a user beside
+    /// them would only contradict it.
+    const fn is_of(&self, by: &ActsBy) -> bool {
+        let Some(operation) = &self.operation else {
+            return true;
+        };
+        if matches!(by, ActsBy::Session { .. }) {
+            operation.user.is_none() && !matches!(operation.undoes, Some(Undoes::Transaction(_)))
+        } else {
+            !matches!(operation.undoes, Some(Undoes::Entries(_)))
+        }
+    }
+
     fn write(&self, writer: &mut Writer) {
         writer.text(&self.transaction);
         let Some(operation) = &self.operation else {
@@ -590,9 +692,9 @@ impl Origin {
             return;
         };
         writer.tag(1).text(&operation.command);
-        for text in [&operation.user, &operation.undoes, &operation.client] {
-            write_text_if(writer, text.as_ref());
-        }
+        write_text_if(writer, operation.user.as_ref());
+        Undoes::write(operation.undoes.as_ref(), writer);
+        write_text_if(writer, operation.client.as_ref());
         writer.list(&operation.lineage, |writer, command| {
             writer.text(command);
         });
@@ -606,7 +708,7 @@ impl Origin {
                 1 => Some(Operation {
                     command: reader.text("the command")?.into(),
                     user: read_text_if(reader, "the user")?,
-                    undoes: read_text_if(reader, "the transaction undone")?,
+                    undoes: Undoes::read(reader)?,
                     client: read_text_if(reader, "the connection")?,
                     lineage: reader.list("the lineage", |reader| {
                         Ok(reader.text("a command of the lineage")?.into())
@@ -712,6 +814,97 @@ impl FinishedTransactions {
     }
 }
 
+/// The statement that transactions of one session are at their end, signed
+/// with the session's key.
+///
+/// It names the parts of each. So a server that holds a part as a header alone
+/// knows that it lacks one, and which. Only what the same key wrote before it
+/// under the same root, in that session and transaction, is a part: a name of
+/// anything else says nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedInSession {
+    pub session: EntryId,
+    transactions: Vec<FinishedParts>,
+}
+
+/// One transaction of a session that is at its end, with its entries.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FinishedParts {
+    pub transaction: Arc<str>,
+    entries: Vec<EntryId>,
+}
+
+impl FinishedParts {
+    /// `None` when no entry is named.
+    #[must_use]
+    pub fn new(transaction: Arc<str>, entries: impl IntoIterator<Item = EntryId>) -> Option<Self> {
+        let entries: BTreeSet<_> = entries.into_iter().collect();
+        (!entries.is_empty()).then(|| Self {
+            transaction,
+            entries: entries.into_iter().collect(),
+        })
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[EntryId] {
+        &self.entries
+    }
+}
+
+impl FinishedInSession {
+    /// `None` when no transaction is named, or one is named twice.
+    #[must_use]
+    pub fn new(session: EntryId, mut transactions: Vec<FinishedParts>) -> Option<Self> {
+        transactions.sort();
+        Self::in_order(&transactions).ok()?;
+        Some(Self {
+            session,
+            transactions,
+        })
+    }
+
+    #[must_use]
+    pub fn transactions(&self) -> &[FinishedParts] {
+        &self.transactions
+    }
+
+    fn in_order(transactions: &[FinishedParts]) -> Result<(), Malformed> {
+        strictly_ascending(
+            transactions,
+            |finished| Arc::clone(&finished.transaction),
+            "finished transactions are ordered",
+        )?;
+        if transactions.is_empty() {
+            return Err(Malformed::Invalid(
+                "a statement names at least one finished transaction",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        writer.text(&self.session.to_string());
+        writer.list(&self.transactions, |writer, finished| {
+            write_entries(writer.text(&finished.transaction), &finished.entries);
+        });
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let session = EntryId::parse(reader.text("the session")?)?;
+        let transactions = reader.list("the transactions", |reader| {
+            Ok(FinishedParts {
+                transaction: reader.text("a transaction")?.into(),
+                entries: read_entries(reader)?,
+            })
+        })?;
+        Self::in_order(&transactions)?;
+        Ok(Self {
+            session,
+            transactions,
+        })
+    }
+}
+
 /// One change to one entity or edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -798,7 +991,7 @@ impl Change {
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
-        Ok(Self {
+        let change = Self {
             writer: NodeId::parse(reader.text("the writer")?)?,
             made_for: PrincipalId::parse(reader.text("whom it was made for")?)?,
             by: match reader.tag("the acting evidence")? {
@@ -857,7 +1050,17 @@ impl Change {
                 }
             },
             time: WallTime(reader.u64("the time")?),
-        })
+        };
+        if change
+            .origin
+            .as_ref()
+            .is_some_and(|origin| !origin.is_of(&change.by))
+        {
+            return Err(Malformed::Invalid(
+                "a change in a session names no user, and only one there names the entries it undoes",
+            ));
+        }
+        Ok(change)
     }
 }
 

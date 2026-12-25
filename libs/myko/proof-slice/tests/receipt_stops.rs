@@ -150,7 +150,7 @@ fn a_stop_says_what_is_missing() -> Outcome {
             let StoppedBy::Awaiting(Awaiting::Reader(form)) = &stop.by else {
                 return Err(format!("it waits for a reader: {stop:?}").into());
             };
-            assert_eq!(form, "myko/change/6 with algorithm blake4");
+            assert_eq!(form, "myko/change/7 with algorithm blake4");
             assert_eq!(stop.entry, id(&entry));
         }
         w.mesh.roll_back(c, disk)?;

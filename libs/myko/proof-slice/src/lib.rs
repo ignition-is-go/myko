@@ -14,6 +14,7 @@ mod forged;
 mod mesh;
 pub mod plain;
 pub mod plain_rounds;
+pub mod plain_undo;
 pub mod provider;
 pub mod reference;
 mod sessions;

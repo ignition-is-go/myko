@@ -7,11 +7,12 @@ use std::{
 
 use myko_entry::{
     ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    Edit, Entry, EntryId, FieldEdit, FieldEdits, Finish, FinishedTransactions, FoundPrincipal,
-    FoundThing, Group, Link, ListVersion, Majors, Mark, MigrationId, NodeId, NodeList, Opened,
-    Opens, Origin, Payload, Place, Placed, PrincipalId, ProofAccepted, PublicKey, Receipt,
-    RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, SessionTerms, Signer, StartId,
-    Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified,
+    Edit, Entry, EntryId, FieldEdit, FieldEdits, Finish, FinishedInSession, FinishedParts,
+    FinishedTransactions, FoundPrincipal, FoundThing, Group, Link, ListVersion, Login, Majors,
+    Mark, MigrationId, NodeId, NodeList, Opened, Opens, Origin, Payload, Place, Placed,
+    PrincipalId, ProofAccepted, PublicKey, Receipt, RecordVersion, Right, Root, RootKind, RuleSet,
+    Salt, Seen, Sequence, SessionTerms, Signer, StartId, Starts, Statement, Subject, ThingId,
+    TypeName, Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
@@ -68,6 +69,11 @@ pub enum WriteError {
     /// The node's own checks did not accept the entry. Nothing was written.
     #[error("the node would not accept its own entry: {0:?}")]
     NotAccepted(Verdict),
+    /// A session would list a right that its person does not hold here now. A
+    /// guard on the writer, never a receiver's verdict: a grant ends later,
+    /// and the write that needs it is judged by it then.
+    #[error("the session's person holds no grant for {0:?}")]
+    BeyondGrants(Right),
     #[error("the chain has used every number")]
     ChainFull,
     #[error("the node built an entry it cannot use: {0}")]
@@ -86,6 +92,14 @@ pub enum WriteError {
     RoundsUsedUp,
     #[error(transparent)]
     Proposal(#[from] ProposalRefused),
+}
+
+impl WriteError {
+    /// This node knows of no session `id` that holds now.
+    #[must_use]
+    pub const fn no_session(id: EntryId) -> Self {
+        Self::NotAccepted(Verdict::Pending(Awaiting::Statement(id)))
+    }
 }
 
 /// Whom a write is made for, and what lets this node make it.
@@ -563,14 +577,79 @@ impl<J: Journal, S: Signer> Node<J, S> {
         session: EntryId,
         draft: Draft,
     ) -> Result<Entry, WriteError> {
+        let group = self.group();
+        let content = self.in_session(root, session, draft, None, group)?;
+        self.append(&Target::Under(root), &content)
+    }
+
+    /// Writes `drafts` under `root` in a session, one change each, as parts of
+    /// the transaction that its origin names. Each names every entry this node
+    /// shows as current for what it touches, as [`Node::write_seen`] does.
+    ///
+    /// Each is checked before the first is written. So a change that the
+    /// session or a grant does not cover leaves nothing half done. A stop in
+    /// between can, since each change is an entry of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write_in_session`].
+    pub fn write_seen_in_session(
+        &mut self,
+        root: Root,
+        session: EntryId,
+        drafts: Vec<(Draft, Origin)>,
+    ) -> Result<Vec<Entry>, WriteError> {
+        self.running()?;
+        let group = self.group();
+        let mut contents = Vec::with_capacity(drafts.len());
+        for (mut draft, origin) in drafts {
+            self.name_current(&root, &mut draft);
+            contents.push(self.in_session(root, session, draft, Some(origin), group)?);
+        }
+        for content in &contents {
+            self.prepare(&Target::Under(root), content)?;
+        }
+        contents
+            .iter()
+            .map(|content| self.append(&Target::Under(root), content))
+            .collect()
+    }
+
+    /// States under `root` that transactions of a session are at their end,
+    /// and names their entries. This node holds the session's key.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`], and when `transactions` is empty or names one
+    /// twice.
+    pub fn finish_in_session(
+        &mut self,
+        root: Root,
+        session: EntryId,
+        transactions: Vec<FinishedParts>,
+    ) -> Result<Entry, WriteError> {
+        let finished = FinishedInSession::new(session, transactions).ok_or(
+            WriteError::Unbuildable("a statement names each finished transaction once"),
+        )?;
+        self.append(&Target::Under(root), &Content::FinishedInSession(finished))
+    }
+
+    /// The change that `draft` is in a session. It names the grant it rests
+    /// on when the person does not own the root.
+    fn in_session(
+        &mut self,
+        root: Root,
+        session: EntryId,
+        draft: Draft,
+        origin: Option<Origin>,
+        group: Group,
+    ) -> Result<Content, WriteError> {
         self.running()?;
         self.at_level(&root, &draft.ty)?;
         self.expire()?;
-        let (_, person) =
-            self.session(&session)
-                .ok_or(WriteError::NotAccepted(Verdict::Pending(
-                    Awaiting::Statement(session),
-                )))?;
+        let (_, person) = self
+            .session(&session)
+            .ok_or_else(|| WriteError::no_session(session))?;
         let grant = if self.owner_or_refuse(&root)? == person {
             None
         } else {
@@ -585,8 +664,28 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 proof: None,
             },
         };
-        let group = self.group();
-        self.change(root, acting, draft, group, None)
+        Ok(self.content(root, acting, draft, group, origin))
+    }
+
+    /// Of what a service `declares` that it writes, what `login` may be given
+    /// in a session with `key`: what the person holds here now. A server asks
+    /// for this and for nothing more, so a stolen session is worth no more
+    /// than the service was.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this node is stopped, as [`Node::failure`] says.
+    pub fn session_rights(
+        &self,
+        login: &Login,
+        key: &PublicKey,
+        declares: impl IntoIterator<Item = Right>,
+    ) -> Result<Vec<Right>, JournalError> {
+        self.running()?;
+        Ok(declares
+            .into_iter()
+            .filter(|right| self.engine.holds_right(&login.principal, key, right))
+            .collect())
     }
 
     /// What a session says and whose it is, while it holds by what this node
@@ -635,7 +734,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// Returns an error if this node may not state it, or could not make it
     /// durable. Nothing is written then. Refuses a session whose token says
-    /// more than a sign-in needs, and the acceptance of a proof that [`Node::accept_proof`]
+    /// more than a sign-in needs, or whose rights go beyond what the person
+    /// holds here now, and the acceptance of a proof that [`Node::accept_proof`]
     /// would not make.
     pub fn state(&mut self, root: Root, statement: Statement) -> Result<Entry, WriteError> {
         self.running()?;
@@ -643,6 +743,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.engine
                 .acceptable(&accepted.entry, self.env.clock.now())
                 .map_err(WriteError::NotAccepted)?;
+        }
+        if let Statement::Session(session) = &statement {
+            self.expire()?;
+            if let Some(right) = self.engine.right_beyond_grants(session) {
+                return Err(WriteError::BeyondGrants(right));
+            }
         }
         self.append(
             &Target::Under(root),
@@ -774,23 +880,29 @@ impl<J: Journal, S: Signer> Node<J, S> {
         origin: Option<Origin>,
     ) -> Result<Entry, WriteError> {
         self.running()?;
+        self.name_current(&root, &mut draft);
+        self.write_from(root, draft, origin)
+    }
+
+    /// Has `draft` name every entry this node shows as current for each field
+    /// it touches, or for the subject it removes.
+    fn name_current(&self, root: &Root, draft: &mut Draft) {
         let Draft {
             ty, subject, edit, ..
-        } = &draft;
-        let at = self.state_level(&root, ty);
+        } = &*draft;
+        let at = self.state_level(root, ty);
         draft.edit = edit.clone().map_seen(|field, _| match (field, at) {
             (_, None) => Seen::default(),
             (Some(field), Some(at)) => Seen::new(
                 self.state
-                    .current(root, ty, subject, field, at)
+                    .current(*root, ty, subject, field, at)
                     .into_iter()
                     .flatten()
                     .map(|alternate| alternate.entry)
                     .collect(),
             ),
-            (None, Some(at)) => self.state.seen_by_removal(root, ty, subject, at),
+            (None, Some(at)) => self.state.seen_by_removal(*root, ty, subject, at),
         });
-        self.write_from(root, draft, origin)
     }
 
     /// States under `root` that `transactions` are at their end: every entry
@@ -883,6 +995,41 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Err(Some(reads)) => LevelReading::Held { reads, root: level },
             Err(None) => LevelReading::NotLinked { root: level },
         }
+    }
+
+    /// The root's level for `package`, and every major that its founding or a
+    /// decision named for it. `None` while the root records none.
+    #[must_use]
+    pub fn majors(&self, root: &Root, package: &str) -> Option<(u32, BTreeSet<u32>)> {
+        let at = self.levels.of(root, package)?;
+        Some((at.level, at.published.clone()))
+    }
+
+    /// Every entry under `root` that this node keeps, chain by chain, on the
+    /// shelf it lies on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    pub fn records(&self, root: &Root) -> Result<Vec<Record>, JournalError> {
+        self.running()?;
+        let mut records = Vec::new();
+        for chain in self.journal.chains()? {
+            if self
+                .engine
+                .opening(&chain)
+                .is_none_or(|(_, under)| under != *root)
+            {
+                continue;
+            }
+            let mut next = Some(Sequence::FIRST);
+            while let Some(number) = next {
+                let found = self.journal.at(&chain, number)?;
+                next = number.next().filter(|_| !found.is_empty());
+                records.extend(found);
+            }
+        }
+        Ok(records)
     }
 
     /// The control types that a decision under `root` used and this build
@@ -1518,6 +1665,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     fn append(&mut self, target: &Target, content: &Content) -> Result<Entry, WriteError> {
+        let (entry, durable, kept) = self.prepare(target, content)?;
+        self.take(durable, kept)?;
+        Ok(entry)
+    }
+
+    /// The next entry of this node's chain with `content`, once the node
+    /// would accept it. Nothing is written.
+    fn prepare(
+        &mut self,
+        target: &Target,
+        content: &Content,
+    ) -> Result<(Entry, Durable, Kept), WriteError> {
         if let Some(refusal) = session::breach(content) {
             return Err(WriteError::NotAccepted(Verdict::Refused(refusal)));
         }
@@ -1567,8 +1726,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let kept = Kept::of(&durable, opening);
         let would = self.engine.would(&kept);
         if would.verdict == Verdict::Accepted {
-            self.take(durable, kept)?;
-            Ok(entry)
+            Ok((entry, durable, kept))
         } else {
             Err(WriteError::NotAccepted(would.verdict))
         }

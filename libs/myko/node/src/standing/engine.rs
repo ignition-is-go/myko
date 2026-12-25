@@ -29,9 +29,9 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ChainHead, ChainId, Change, Content, Decision, Digest, EntryId, FoundPrincipal,
-    Grant, Holder, NodeId, PrincipalId, PublicKey, RecordId, RecordVersion, Removed, Root,
-    Sequence, Session, SignsInFor, Statement, Subject, TypeName, WallTime,
+    Access, ActsBy, CONTROL, ChainHead, ChainId, Change, Content, Decision, Digest, EntryId,
+    FoundPrincipal, Grant, Holder, NodeId, PrincipalId, PublicKey, RecordId, RecordVersion,
+    Removed, Right, Root, Sequence, Session, SignsInFor, Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::Shelf;
 
@@ -466,7 +466,9 @@ impl Facts {
                     self.speakers.entry(root).or_default().insert(speaker);
                 }
             }
-            Content::ChangeNodes(_) | Content::FinishedTransactions(_) => {}
+            Content::ChangeNodes(_)
+            | Content::FinishedTransactions(_)
+            | Content::FinishedInSession(_) => {}
         }
         changed
     }
@@ -1118,9 +1120,10 @@ impl Engine {
             .chain(self.facts.session_keys(&owner.id, &owner.id))
             .collect();
         let used = self.facts.used.get(root);
-        let ends = used.into_iter().flat_map(BTreeMap::values).flat_map(|id| {
-            session::known_ends(&self.facts, id, owner)
-        });
+        let ends = used
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .flat_map(|id| session::known_ends(&self.facts, id, owner));
         // NOTE(ts): a node whose own chain forked signs nothing more in it, so
         // what one of its receipts names, every later one follows.
         let doubtful = self.facts.doubtful.get(root).into_iter().flatten();
@@ -1164,6 +1167,54 @@ impl Engine {
             })
             .max()
             .map(|(_, _, Reverse(id))| id)
+    }
+
+    /// Whether `person` may write some change of the type and root of `right`
+    /// with `key` now: as the owner of the root, or by a grant. Nobody holds a
+    /// control type through a list of rights, since each change of one needs
+    /// a proof.
+    pub(crate) fn holds_right(&self, person: &PrincipalId, key: &PublicKey, right: &Right) -> bool {
+        if &*right.ty.package == CONTROL {
+            return false;
+        }
+        let Ok(owner) = owner(&self.facts, &right.root) else {
+            return false;
+        };
+        owner.id == *person
+            || self.next(key, &right.root).is_some_and(|next| {
+                self.facts
+                    .grants
+                    .get(&(right.root, *person))
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| {
+                        self.facts
+                            .kept
+                            .get(id)
+                            .and_then(Kept::statement)
+                            .is_some_and(|statement| {
+                                matches!(statement, Statement::Grant(grant)
+                                    if grant.reaches(Access::Write, &right.ty))
+                            })
+                    })
+                    .any(|id| {
+                        let mut reads = Reads::default();
+                        under(&self.facts, &next, id, self.now, &mut reads)
+                            .lapse
+                            .is_none()
+                    })
+            })
+    }
+
+    /// The first right of `session` that its person does not hold. A login
+    /// that is not here is refused for that, and not for a right.
+    pub(crate) fn right_beyond_grants(&self, session: &Session) -> Option<Right> {
+        let person = session::person_of(&self.facts, session)?;
+        let key = &session.terms.key;
+        let mut rights = session.terms.rights().iter();
+        rights
+            .find(|right| !self.holds_right(&person, key, right))
+            .cloned()
     }
 
     /// The next entry of the chain of `key` under `root`. Nothing holds it,

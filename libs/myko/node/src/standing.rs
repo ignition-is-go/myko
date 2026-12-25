@@ -595,6 +595,15 @@ fn permit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(
             designated_as(owner.nodes, &finished.writer, key),
             Refusal::NotDesignated,
         ),
+        // NOTE(ts): the end of the session does not touch it. What it says is
+        // of the past, and a session that is over has no open transaction.
+        Content::FinishedInSession(finished) => {
+            let used = session::used(view, kept, &finished.session, owner)?;
+            allowed(
+                used.terms.reaches(&kept.root),
+                Refusal::OutsideSessionRights,
+            )
+        }
         Content::Change(change) => {
             permit_change(view, kept, change, owner)?;
             agreed(change, owner, &kept.root)?;
@@ -1815,14 +1824,7 @@ pub fn under<V: View>(
     if !span.is_bounded() || force.lapse.is_some() {
         return force;
     }
-    force.and(in_span(
-        view,
-        kept,
-        (id, span),
-        Daters::Signers,
-        now,
-        reads,
-    ))
+    force.and(in_span(view, kept, (id, span), Daters::Signers, now, reads))
 }
 
 /// Whose receipts say when an entry was there.

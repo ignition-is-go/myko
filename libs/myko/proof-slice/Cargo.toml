@@ -25,6 +25,7 @@ thiserror = "2"
 
 [dev-dependencies]
 myko-journal-redb = { path = "../journal-redb" }
+myko-node-store = { path = "../node-store" }
 tempfile = "3"
 
 [features]

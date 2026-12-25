@@ -56,13 +56,22 @@ when it came after the last one.
 When the right that a change was written under is withdrawn, the change is no
 part of the history. It is in the way of no undo, and no undo puts its value
 back. A transaction that wrote over it knew the value below only through it. So
-the two show as a collision, and the undo of that transaction is refused until
-somebody writes the field again. An undo that was made before the right was
+the two show as a collision, and the undo of that transaction is refused. It
+stays refused when somebody writes the field again, since that change is in the
+way too. An undo that was made before the right was
 withdrawn stands, with the value it put back, since that is a change of the node
 that made the undo. A node that writes under a statement alone says of no
 transaction that it is at its end, so its changes are never undone (measured,
 `tests/reversal.rs`). The right of a node on the owner's list is no statement,
 and nothing withdraws it yet.
+
+A person who signed in for a session goes by the same rules with other names.
+Their transaction is a session and an id, the session's key says that it is at
+its end, and each change of an undo names the entries that it takes back. So
+the person finds and undoes it from any session and at any node that holds it.
+`reversal::done_by` lists what they did and `reversal::undo` undoes it. Both
+read every entry under the root, and `history.redb` holds none of it. The module
+text of `src/reversal.rs` has the rules.
 
 A write that changes nothing leaves an entry when somebody else wrote the row
 last. That entry says that somebody relies on the row.

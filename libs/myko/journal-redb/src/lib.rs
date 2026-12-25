@@ -65,8 +65,9 @@ pub const FORMAT: &str = "myko-journal-redb";
 /// given to two different tables of notes while they were built apart. Layout 4 holds changes
 /// that do not name their transaction, and layout 5 holds receipts that name no removal. Layout
 /// 6 holds changes that are made in no session, in a kind that this build does not read. Layout 7
-/// is given to another unit of work that is not in this build. None of them is read.
-pub const LAYOUT: u32 = 8;
+/// is given to another unit of work that is not in this build. Layout 8 holds changes whose
+/// undo in a session cannot name its entries. None of them is read.
+pub const LAYOUT: u32 = 9;
 
 /// The environment variable that sets the bytes of page cache of a journal
 /// opened without [`Options::cache_size`].
