@@ -638,7 +638,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 walk.named = self.named(&walk.root);
                 let headers = self.unknown_headers(&walk.root);
                 walk.queue_new(headers);
-                walk.go_to(next);
+                walk.queue = from(next, std::mem::take(&mut walk.queue));
             }
             Stop::Follow(next) => {
                 let followed = self.followed(walk);
@@ -646,12 +646,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 walk.followed = Some(followed.len());
                 let headers = self.to_follow(walk, &followed);
                 walk.queue_new(headers);
-                walk.go_to(next);
+                walk.queue = from(next, std::mem::take(&mut walk.queue));
             }
             Stop::Rests(next) => {
                 walk.stage = Stage::Rests;
-                walk.queue = self.rests(&walk.root, &self.followed(walk));
-                walk.go_to(next);
+                walk.queue = from(next, self.rests(&walk.root, &self.followed(walk)));
             }
         }
     }
@@ -1291,9 +1290,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .opening()
                 .or_else(|| self.opening_of(&chain).filter(|(_, of)| *of == root))
                 .map(|(_, under)| under);
-            if under.is_none_or(|under| under == root) {
-                brought.given.push((chain, entry));
-            }
+            brought.given.push((chain, entry));
             let is_whole = unverified.is_full();
             if brought.unfit.contains(&chain) {
                 walk.unfit = walk.unfit.saturating_add(bytes.len());
@@ -1589,11 +1586,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     }
                 }
                 Item::Lacks(id) => {
-                    if self
-                        .engine
-                        .kept(&id)
-                        .is_some_and(|kept| !kept.is_full() && !is_known(kept))
-                    {
+                    let kept = self.engine.kept(&id);
+                    if kept.is_some_and(|kept| {
+                        kept.root == walk.root && !kept.is_full() && !is_known(kept)
+                    }) {
                         found.add_id(id);
                     }
                 }
@@ -1863,23 +1859,6 @@ impl Walk {
         }
     }
 
-    /// Keeps what of the queue is at `next` or after it. Where that is in the
-    /// middle of a run, an earlier walk was cut while its source was slow.
-    fn go_to(&mut self, next: Next) {
-        for item in std::mem::take(&mut self.queue) {
-            match (item, next) {
-                (Item::Run(chain, from, to), Next::Number(of, number)) if chain == of => {
-                    if to >= number {
-                        self.is_slow |= from < number;
-                        self.queue.push_back(Item::Run(chain, from.max(number), to));
-                    }
-                }
-                _ if item.next() >= next => self.queue.push_back(item),
-                _ => {}
-            }
-        }
-    }
-
     /// The one rule of what a walk may cost. Every reply comes through here,
     /// and `before` is what the walk had come to when the reply came.
     ///
@@ -1990,6 +1969,19 @@ impl Item {
             Self::Lacks(_) | Self::Rests(_) => 1,
         }
     }
+}
+
+/// What of `queue` is at `next` or after it.
+fn from(next: Next, queue: VecDeque<Item>) -> VecDeque<Item> {
+    queue
+        .into_iter()
+        .filter_map(|item| match (item, next) {
+            (Item::Run(chain, from, to), Next::Number(of, number)) if chain == of => {
+                (to >= number).then(|| Item::Run(chain, from.max(number), to))
+            }
+            _ => (item.next() >= next).then_some(item),
+        })
+        .collect()
 }
 
 /// What was asked, by the counts a reply speaks in.

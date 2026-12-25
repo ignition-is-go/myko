@@ -329,7 +329,12 @@ impl Case {
         w.mesh.roll_back(twin, disk)?;
         w.mesh.node_mut(asker)?.want(other, [Part::All])?;
         for entry in &foreign {
-            w.mesh.deliver(asker, entry)?;
+            // Of some it holds the header alone.
+            if entry.header().founds().is_none() && dice.chance(50) {
+                w.mesh.deliver_header(asker, entry)?;
+            } else {
+                w.mesh.deliver(asker, entry)?;
+            }
         }
         let before = records(&w, asker)?;
         let has_removals = removals.iter().all(|id| before.contains_key(id));

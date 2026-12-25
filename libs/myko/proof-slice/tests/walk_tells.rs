@@ -354,3 +354,46 @@ fn what_a_source_holds_of_another_root_changes_no_answer() -> Outcome {
     }
     Ok(())
 }
+
+/// The first walk from a source goes on where one from a node of the owner was.
+/// When that is a chain that the asker keeps nothing of, the new source is told
+/// of the one before it that the asker holds.
+#[test]
+fn a_place_that_is_borrowed_names_a_chain_that_is_held() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let other = guest(&mut w, a, "other")?;
+    for number in 0..4 {
+        Writer::new(&mut w, a, number)?.write(&mut w, &[a], "a")?;
+    }
+    w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+    w.mesh.walk(a, b, w.project)?;
+    let journal = w.mesh.node(b)?.journal();
+    let held: BTreeSet<_> = journal
+        .records()
+        .map(|record| record.header().chain())
+        .collect();
+    let least = *held.first().ok_or("a chain")?;
+    // One that comes after a chain that is held.
+    let given = loop {
+        let (_, all) = elsewhere(&mut w, a, &[], 0)?;
+        let founding = all.into_iter().next().ok_or("a founding")?;
+        if founding.header().chain() > least {
+            break founding;
+        }
+    };
+    let owners = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(b)?.walk(w.project, owners)?;
+    let node = w.mesh.node_mut(b)?;
+    assert!(node.ask(&mut walk, ROOM)?.is_some());
+    let entries = vec![Delivery::Full(given.clone()).encode()];
+    node.take_reply(&mut walk, &page(entries, Vec::new(), true).encode())?;
+    let asks = asks(&mut w, other, b, &[])?;
+    let Some(Ask::Entries { after, .. }) = asks.first() else {
+        return Err("a first ask".into());
+    };
+    assert!(
+        after.is_some_and(|after| held.contains(&after)),
+        "{after:?}"
+    );
+    Ok(())
+}

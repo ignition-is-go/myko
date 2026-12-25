@@ -833,3 +833,43 @@ fn a_charge_goes_once_the_entry_counts() -> Outcome {
     assert_eq!(notes_of(&w, b, b'c')?, 0);
     Ok(())
 }
+
+/// What a source says by number counts up to a head that both hold in the same
+/// place, or that a receipt names. An entry that the asker holds in another
+/// chain says nothing of this one.
+#[test]
+fn a_head_that_is_held_in_another_place_says_nothing() -> Outcome {
+    for is_moved in [false, true] {
+        let (mut w, [a, b]) = World::pair()?;
+        let one = Part::subject(&note(), &Subject::Entity("a".into()));
+        w.mesh.node_mut(b)?.want(w.project, [one])?;
+        let writer = w.mesh.start("writer")?;
+        w.join(writer)?;
+        let grant = w.mesh.grant(a, w.project, writer, "z")?;
+        w.mesh.walk(a, b, w.project)?;
+        for _ in 0..3 {
+            let draft = relaxed("z", "title", b"elsewhere")?;
+            let entry = w.mesh.write_under(writer, &grant, w.project, &draft)?;
+            w.mesh.deliver(a, &entry)?;
+        }
+        let receipt = w.mesh.receipt(a, w.project)?;
+        w.mesh.deliver(b, &receipt)?;
+        let source = w.mesh.node(a)?.key();
+        let mut walk = w.mesh.node(b)?.walk(w.project, source)?;
+        let held = grant.header().id();
+        let lie = |reply: &mut Reply| {
+            if let Reply::Named { by, .. } = reply
+                && is_moved
+            {
+                by.iter_mut().for_each(|head| head.entry = held);
+            }
+        };
+        while w
+            .mesh
+            .step_changed(&mut walk, a, b, ROOM, |_| (), |_, reply| lie(reply))?
+            .is_some()
+        {}
+        assert_eq!(gaps(&w, b)?.is_empty(), !is_moved);
+    }
+    Ok(())
+}
