@@ -122,7 +122,7 @@ fn threads_refuse_what_one_check_after_another_refuses() -> Outcome {
                         *byte ^= 1;
                     }
                 };
-                let taken = w.mesh.step_changed(&mut walk, a, twin, ROOM, |_| (), lie)?;
+                let taken = w.mesh.step_changed(&mut walk, a, twin, ROOM * 4, |_| (), lie)?;
                 verdicts.push(format!("{taken:?}"));
             }
             let held = w.mesh.snapshot(twin)?;

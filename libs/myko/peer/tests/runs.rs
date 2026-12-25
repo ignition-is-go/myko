@@ -550,3 +550,28 @@ fn a_run_makes_way_for_the_walks_that_wait() -> Outcome {
     assert_eq!(net.closings, []);
     Ok(())
 }
+
+/// A source that ends each run before it gave anything. That is as good as a
+/// refusal, so the next ask waits.
+#[test]
+fn a_run_that_ends_with_nothing_is_not_asked_for_at_once() -> Outcome {
+    let (mut net, hand, .., (id, _)) = asker(5)?;
+    let hub = net.hub(1)?;
+    let over = Frame::Answer {
+        id,
+        outcome: Given::Over,
+    };
+    let released = hand.give(hub, &over);
+    let mut asked = asks(&released);
+    asked.retain(|(_, kind, _)| kind == kind::RUN);
+    assert_eq!((asked.len(), closed(&released)), (0, Vec::new()));
+    // It is asked again after a while.
+    let later = small().again_first_ms.saturating_add(2);
+    hub.tick(later);
+    let released = hub.release(later);
+    assert_eq!(closed(&released), []);
+    let mut asked = asks(&released);
+    asked.retain(|(_, kind, _)| kind == kind::RUN);
+    assert_eq!(asked.len(), 1);
+    Ok(())
+}
