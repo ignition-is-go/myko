@@ -108,6 +108,11 @@ pub struct Said {
     /// The chains under the root whose key is named, though it covers nothing
     /// of them or not all. Each with the first entry that it leaves out.
     pub left_out: BTreeMap<ChainId, BTreeSet<EntryId>>,
+    /// The furthest head of each of those chains that the receipts of the
+    /// signer in the set name, and the date of the first that did. It can be
+    /// further than the next receipt says, when the signer went back to an
+    /// older disk and was handed its own later receipts.
+    pub reached: BTreeMap<ChainId, (ChainHead, WallTime)>,
 }
 
 /// What the next receipt of `signer` under `root` says when it holds `kept`.
@@ -231,6 +236,18 @@ impl Set {
                 .filter(|_| self.is_split_at(chain, u64::MAX));
             said.heads
                 .extend(judged.into_iter().chain(before).max_by_key(|it| it.number));
+        }
+        for chain in said.left_out.keys() {
+            let furthest = self
+                .receipts(root)
+                .filter(|(signed, _)| signed.chain == own && !self.past_a_fork(signed))
+                .filter_map(|(signed, receipt)| {
+                    Some((signed.number, Self::head_of(receipt, *chain)?, receipt.time))
+                })
+                .max_by_key(|(signed, head, _)| (head.number, std::cmp::Reverse(*signed)));
+            if let Some((_, head, time)) = furthest {
+                said.reached.insert(*chain, (*head, time));
+            }
         }
         // Whoever may withdraw what a change it holds rests on.
         let mut speakers = BTreeSet::from([owner]);

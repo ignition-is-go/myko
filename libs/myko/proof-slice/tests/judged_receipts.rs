@@ -554,7 +554,7 @@ impl Story {
         let key = self.mesh.key(who)?.public();
         let expected = next_receipt(&disk, key, self.root);
         let own = ChainId::of(&key, &self.root);
-        self.check_stops(who, &own, &expected)?;
+        self.check_stops(who, &expected)?;
         let entry = match self.mesh.receipt(who, self.root) {
             Ok(entry) => entry,
             // A node whose own chain forked signs nothing more.
@@ -588,22 +588,20 @@ impl Story {
     }
 
     /// What the node of a signer says stops its receipts, against the rule. It
-    /// names the chains that the rule leaves short, at the same entries. It may
-    /// also name what no chain links yet.
-    fn check_stops(&mut self, who: Who, own: &ChainId, expected: &Said) -> Outcome {
+    /// names the chains that the rule leaves short, at the same entries, and
+    /// how far its receipts reached. It may also name what no chain links yet.
+    fn check_stops(&mut self, who: Who, expected: &Said) -> Outcome {
         let node = self.mesh.node(who)?;
         let stops = node.receipt_stops(&self.root)?;
         for (chain, first) in &expected.left_out {
             let stop = stops.iter().find(|stop| stop.chain == *chain);
-            let said = expected.heads.iter().find(|head| head.chain == *chain);
             let reached = stop.and_then(|stop| stop.reached);
             if !stop.is_some_and(|stop| stop.is_named && first.contains(&stop.entry))
-                || chain != own
-                    && reached.map_or(0, |(head, _)| head.number.get())
-                        > said.map_or(0, |head| head.number.get())
+                || reached != expected.reached.get(chain).copied()
             {
                 self.wrong.push(format!(
-                    "{chain} stops at {first:?} with {said:?}, and {stop:?}"
+                    "{chain} stops at {first:?} with {:?}, and {stop:?}",
+                    expected.reached.get(chain)
                 ));
             }
         }

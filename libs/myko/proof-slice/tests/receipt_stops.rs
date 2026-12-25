@@ -102,9 +102,11 @@ fn a_stop_says_what_is_missing() -> Outcome {
     let lost = w.mesh.write(a, project, "x", "f", b"2")?;
     let late = w.mesh.write(a, project, "x", "f", b"3")?;
     w.mesh.deliver(c, &first)?;
+    w.mesh.set_now(100);
     w.mesh.deliver(c, &late)?;
+    w.mesh.set_now(200);
     let stop = only(&w, c)?;
-    assert_eq!(stop.entry, id(&late));
+    assert_eq!((stop.entry, stop.since), (id(&late), WallTime(100)));
     assert!(matches!(
         stop.by,
         StoppedBy::Awaiting(Awaiting::Predecessor { .. })
