@@ -186,4 +186,25 @@ older list. None of that is needed here.
 **A sole voter**, which is every store today, still decides with one signature, one commit and no message. A strict entry
 grows by about 190 bytes (computed). Several strict changes can share one commit and one signature, which they cannot today.
 
+## Judgment
+
+**Replace.** Each of the three failed reviews found holes where a change of the list meets the open votes or the receipts
+of other records. Here that meeting does not exist for votes, and for receipts it is one signed statement. The landed
+protocol for a fixed list is kept, for one line. The rate is enough when renewals stay out.
+
+**Keep** the present rules only if strict changes of one owner must be decided side by side over long distances.
+
+**A third way**, a sequence for the list alone, does not help. The list must then settle the open votes of all other
+records when it changes, and that is sentence 10 of ROUNDS.md.
+
+What would change this judgment:
+
+- A need for more decisions than one line carries when changes are put together, or a wait of a quarter of a second at 50
+  ms that a caller cannot bear.
+- A kind of strict change that voters may be unable to take, so that it would block all others.
+- A receipts table that is too large for a change of the list. It has a row for each chain that a voter receipted, as the
+  present rules need it too (inferred).
+
+## Results
+
 RESULTS

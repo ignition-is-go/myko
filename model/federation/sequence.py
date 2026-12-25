@@ -784,6 +784,19 @@ class Restored(Sequence):
         return False
 
 
+# What the text allows a node to be, and the states it allows each to be in. The intended runs must reach all of them.
+VOTING = ("voter", "added voter", "voter that left and came back")
+ALLOWED = {"removed voter", "receipt signer", "node on no list yet", "a list and an ordinary change in one decision",
+           "voter, votes for its own removal", "removed voter, behind by 1", "receipt signer, behind by 1",
+           "node on no list yet, does not know of the newest list", "removed voter, does not know of the newest list",
+           "added voter, after a recovery", "voter, after a recovery"} | set(VOTING) | {
+    f"{role}, {state}" for role in VOTING for state in (
+        "open vote", "promised and has no open vote", "behind by 1")} | {
+    f"{role}, {state}" for role in VOTING[:2] for state in (
+        "open vote for a change of the list", "does not know of the newest list",
+        "stated its receipts for the open place", "its statement lost to another decision or was used")}
+
+
 # =============================================================================
 # registry
 # =============================================================================
@@ -988,7 +1001,10 @@ def main():
     print("\nRoles and states that the intended runs reached:")
     for c in sorted(cover):
         print(f"  {c}")
-    ok = ok and not left and not unused
+    missing = sorted(ALLOWED - cover) if not only and not FILTER else []
+    if missing:
+        print(f"NOT REACHED: {missing}")
+    ok = ok and not left and not unused and not missing
     print(f"\n{'PASS' if ok else 'FAIL'}   {time.time() - t0:.0f}s")
     sys.exit(0 if ok else 1)
 
