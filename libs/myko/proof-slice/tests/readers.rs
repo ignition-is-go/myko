@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use myko_entry::{
     Act, ActsBy, Authority, Change, Content, Control, Cut, Decided, Decision, DecisionId, Delivery,
     Entry, Finished, KeyRemoval, Leaf, Link, ListChange, ListRefused, Majors, Message, Motion,
-    NodeId, NodeList, Opened, Place, Receipt, RecordVersion, Roles, Root, Salt, Signs, Strict,
-    WallTime,
+    NodeId, NodeList, Opened, Place, Receipt, RecordChange, RecordVersion, Roles, Root, Salt,
+    Signs, Strict, WallTime,
 };
 use myko_journal::Journal as _;
 use myko_node::{
@@ -1019,5 +1019,41 @@ fn a_removal_waits_for_the_part_that_places_it() -> Outcome {
     }
     sync(&mut w, c, reader)?;
     assert_eq!(verdict(&w, reader, &row)?, Verdict::Accepted);
+    Ok(())
+}
+
+/// Voters that left signed a version of a record beside the line. The true
+/// version with the same number gets an entry all the same, so everybody
+/// learns of it.
+#[test]
+fn a_version_off_the_line_does_not_hide_the_true_one() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let (owner, project) = (w.owner, w.project);
+    let founding = DecisionId::founding(&owner);
+    w.mesh.change_list(c, owner, &[(c, EVERY_ROLE)], &[a, b])?;
+    let leaf = Leaf {
+        root: project,
+        last_in_root: founding,
+        act: Act::Change(Box::new(RecordChange {
+            last: founding,
+            version: RecordVersion(1),
+            motion: Motion::from(&relaxed("job", "holder", b"made up")?),
+        })),
+    };
+    let forged = signed(&w, founding, founding, vec![leaf], &[a, b])?;
+    for entry in carried(&w, a, &forged)? {
+        assert_eq!(
+            w.mesh.deliver(c, &entry)?,
+            Verdict::Refused(Refusal::OffTheLine)
+        );
+    }
+    let draft = relaxed("job", "holder", b"true")?;
+    w.mesh
+        .commit_strict(c, project, &draft, RecordVersion(1), &[])?;
+    let reader = newcomer(&mut w, "reader")?;
+    sync(&mut w, c, reader)?;
+    for at in [c, reader] {
+        assert_eq!(shown(&w, at)?, Shown::Value(b"true".to_vec()));
+    }
     Ok(())
 }

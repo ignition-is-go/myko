@@ -1054,26 +1054,24 @@ impl Engine {
         self.facts.fork_point(chain)
     }
 
-    /// The entry that carries `version` of `record` first in its chain.
-    pub(crate) fn carrier(&self, record: &RecordId, version: RecordVersion) -> Option<EntryId> {
-        let (_, id) = self.facts.decided.get(record)?.get(&version)?.first()?;
-        Some(*id)
-    }
-
-    /// Whether an entry under `root` carries what `decision` says beside its
-    /// changes of records: the list, the part of a list, or a removal.
+    /// Whether an entry under `root` carries this act of `decision`. An entry of
+    /// another decision does not count, also when it says the same version of
+    /// the same record.
     pub(crate) fn carries(&self, root: &Root, decision: &DecisionId, act: &Act) -> bool {
-        match act {
-            Act::Removal(removal) => self
-                .facts
-                .carrying
-                .get(decision)
-                .into_iter()
-                .flatten()
+        let is_shown = |shows: &dyn Fn(&Kept) -> bool| {
+            Facts::listed(self.facts.carrying.get(decision))
+                .iter()
                 .filter_map(|id| self.facts.kept.get(id))
-                .any(|kept| {
-                    kept.root == *root && kept.key_removal().is_some_and(|it| it.key == removal.key)
-                }),
+                .any(|kept| kept.root == *root && shows(kept))
+        };
+        match act {
+            Act::Change(change) => {
+                let record = change.motion.record(*root);
+                is_shown(&|kept| kept.changes(&record))
+            }
+            Act::Removal(removal) => {
+                is_shown(&|kept| kept.key_removal().is_some_and(|it| it.key == removal.key))
+            }
             Act::Beside(_) => self.facts.beside.contains_key(&(*root, *decision)),
             _ => self.facts.lists.contains_key(decision),
         }

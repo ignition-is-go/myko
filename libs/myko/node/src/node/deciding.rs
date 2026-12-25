@@ -348,9 +348,6 @@ fn is_carried(engine: &Engine, decision: &Decision) -> bool {
 
 fn is_leaf_carried(engine: &Engine, decision: DecisionId, leaf: &Leaf) -> bool {
     match &leaf.act {
-        Act::Change(change) => engine
-            .carrier(&change.motion.record(leaf.root), change.version)
-            .is_some(),
         Act::Unknown(_) => true,
         act => engine.carries(&leaf.root, &decision, act),
     }

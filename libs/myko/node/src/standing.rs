@@ -293,6 +293,12 @@ impl Kept {
         }
     }
 
+    /// Whether this entry changes `record`.
+    pub(crate) fn changes(&self, record: &RecordId) -> bool {
+        matches!(&self.body, Body::Read(Content::Change(change))
+            if RecordId::new(self.root, &change.ty, &change.subject) == *record)
+    }
+
     /// The list that this entry makes. Its name is the hash of the decision,
     /// which is not cheap, so whoever asks often keeps it.
     pub(crate) fn list(&self) -> Option<&NodeList> {
