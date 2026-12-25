@@ -355,10 +355,26 @@ voter holds the round and proposes all that waits.
 
 The large numbers leave out the size of the changes and the checks of what they carry, so they are upper bounds.
 
+The code is slower than the parts (measured, `proof-slice/tests/sequence_cost.rs`, on a machine with a load of 20 to 35).
+All voters share one thread there, and no network is in between. "At 100" is 100 changes asked for at once.
+
+| voters | decisions a second in memory, on disk | changes a second at 100 in memory, on disk | a change of the list in memory, on disk |
+| --- | --- | --- | --- |
+| 1 | 2,100 to 2,500, 400 to 570 | 1,800, 175 | 8 ms, 19 ms |
+| 3 | 440 to 530, 60 to 120 | 860, 140 | 11 ms, 45 ms |
+| 5 | 230 to 260, 60 | 850, 130 | 30 ms, 117 ms |
+
+A change of the list there adds or takes off one voter, after up to 100 such changes, and its time holds the reading of
+its entries by every node. The three rows are a list that goes between 1 and 2 voters, 2 and 3, and 4 and 5.
+
+A reader pays 0.3 to 0.8 ms and 1,756, 2,064 or 2,372 bytes for an entry of a decision with 1, 3 or 5 voters. An entry
+that nobody votes on is 940 bytes. In a decision of 1,000 changes each entry has 414 bytes more, for its path.
+
 - **The delay to the nearest majority sets the rate**, and changes in one decision make up for it. If each voter
   proposed its own changes they would take the round from each other all the time (inferred). So a voter hands its
   changes to the one that holds the round. Claims are put together in one decision.
-- **A sole voter** decides with one signature, one commit and no message. Several strict changes share one commit.
+- **A sole voter** decides with one vote, one commit and no message. The code decides each change when it is asked for,
+  so several share a commit only when the journal puts commits together. The signature of the entry is one more.
 - **A decision that nobody finishes** blocks every strict change of that owner, and nothing else. Any voter with a
   majority in reach finishes it in two round trips.
 
