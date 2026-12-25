@@ -81,31 +81,40 @@ async fn the_wait_before_a_dial_begins_anew_when_there_is_cause() -> Outcome {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_wait_before_a_dial_begins_anew_after_one_that_got_through() -> Outcome {
+async fn the_wait_before_a_dial_begins_anew_when_the_peer_called_during_one() -> Outcome {
     let folder = scratch()?;
     let options = Options {
-        dial_first_ms: 50,
-        dial_most_ms: 4000,
-        dial_try_ms: 100,
-        dial_ms: 100,
+        dial_first_ms: 200,
+        dial_most_ms: 20_000,
+        dial_try_ms: 400,
+        dial_ms: 60_000,
         ..Options::default()
     };
     let one = station(folder.path(), 0, 0, options).await?;
-    let first = station(folder.path(), 1, 0, Options::default()).await?;
-    let to = first.address()?;
+    let two = station(folder.path(), 1, 0, Options::default()).await?;
+    let to = two.address()?;
     let port = to.ip_addrs().next().ok_or("no address")?.port();
-    let key = first.key();
-    first.handle.name(one.key(), About::Everything).await?;
-    first.stop().await?;
-    one.handle.dial(key, at(1, port), About::Everything).await?;
-    // By now it waits for two to four seconds after each dial, and nothing
-    // but such a dial connects the two.
-    tokio::time::sleep(Duration::from_secs(9)).await;
-    let two = station(folder.path(), 1, port, Options::default()).await?;
-    is_in(&one, &two).await?;
+    let key = two.key();
+    two.handle.name(one.key(), About::Everything).await?;
     two.stop().await?;
+    // After ten seconds it is in the fifth dial, which lasts for more than
+    // six, and would wait for one and a half to three after it.
+    let nowhere = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let silent = at(1, nowhere.local_addr()?.port());
+    one.handle
+        .dial(key, silent.clone(), About::Everything)
+        .await?;
+    tokio::time::sleep(Duration::from_secs(10)).await;
     let two = station(folder.path(), 1, port, Options::default()).await?;
-    // The new one knows of nobody until it is dialed.
+    two.handle
+        .dial(one.key(), one.address()?, About::Everything)
+        .await?;
+    is_in(&one, &two).await?;
+    drop(nowhere);
+    two.stop().await?;
+    // The endpoint of the one that is to be dialed is where the dials go now.
+    let port = silent.ip_addrs().next().ok_or("no address")?.port();
+    let two = station(folder.path(), 1, port, Options::default()).await?;
     let took = is_in(&two, &one).await?;
     assert!(took < SOON, "after a loss: {took:?}");
     two.stop().await?;

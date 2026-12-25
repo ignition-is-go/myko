@@ -243,3 +243,37 @@ impl<J: Journal> Journal for Held<J> {
         self.read(Journal::set_aside)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use myko_journal::{Journal as _, JournalError, MemoryJournal, Note, NoteEdit};
+
+    use super::Held;
+
+    #[test]
+    #[allow(clippy::panic_in_result_fn)]
+    fn of_the_edits_of_a_note_that_wait_the_last_one_is_stored() -> Result<(), JournalError> {
+        let keep = |name: &str, value: &str| {
+            NoteEdit::Keep(Note {
+                name: name.into(),
+                value: value.into(),
+            })
+        };
+        let (mut node, hub) = Held::pair(MemoryJournal::default());
+        hub.hold();
+        node.commit_noted(Vec::new(), vec![keep("a", "1"), keep("b", "1")])?;
+        node.commit_noted(
+            Vec::new(),
+            vec![keep("a", "2"), NoteEdit::Remove(b"b".to_vec())],
+        )?;
+        hub.flush()?;
+        let stored = node.notes()?;
+        assert_eq!(stored.len(), 1);
+        assert!(
+            stored
+                .iter()
+                .all(|note| note.name == b"a" && note.value == b"2")
+        );
+        Ok(())
+    }
+}

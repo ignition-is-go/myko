@@ -119,6 +119,8 @@ pub async fn keep<J: Journal, S: Signer>(
         };
         if is_lost {
             pace.begin_anew();
+            // What was to end a wait while it was connected ends none now.
+            nudges.mark_unchanged();
         }
         let wait = tokio::time::sleep(part_of(pace.wait));
         if !is_lost {

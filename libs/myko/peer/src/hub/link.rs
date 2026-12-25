@@ -304,22 +304,6 @@ struct Underway {
     upto: Option<u64>,
 }
 
-/// Which messages in parts may begin.
-#[derive(Clone, Copy)]
-struct Room {
-    /// The longest one that fits. `None` when any does.
-    size: Option<u64>,
-    /// Only one that is older than this. The one with this place waits until
-    /// there is room for it, and would do so for ever if younger ones took it.
-    before: u64,
-}
-
-impl Room {
-    fn fits(self, size: usize) -> bool {
-        self.size.is_none_or(|most| long(size) <= most)
-    }
-}
-
 /// Something that arrives, or came and waits for its turn at the driver.
 #[derive(Clone, Copy)]
 struct Arriving {
@@ -589,29 +573,27 @@ impl Link {
         is_open || self.answers.values().any(|count| *count > 0)
     }
 
-    /// Which messages in parts may begin now. The other end holds no more of
-    /// them than it said, all channels together, and what left counts until
-    /// it says that it came.
-    fn room_for_parts(&self, most: usize) -> Room {
+    /// The place of the oldest message in parts that is to begin and that the
+    /// other end has no room for. It holds no more of them than it said, all
+    /// channels together, and what left counts until it says that it came.
+    ///
+    /// No younger one may begin. That one would wait for ever if they took the
+    /// room.
+    fn first_without_room(&self, most: usize) -> Option<u64> {
         let all = Channel::ALL.into_iter();
         let mut underway = all
             .clone()
             .flat_map(|channel| self.underway.of(channel))
             .map(|one| one.size)
             .peekable();
-        let mut room = Room {
-            size: underway
-                .peek()
-                .is_some()
-                .then(|| underway.fold(long(self.whole_bytes()), u64::saturating_sub)),
-            before: u64::MAX,
-        };
-        for message in all.flat_map(|channel| self.lanes.of(channel).fronts()) {
-            if message.is_to_begin(most) && !room.fits(message.bytes.len()) {
-                room.before = room.before.min(message.place);
-            }
-        }
-        room
+        // Nothing is held there. Then any goes, since each was measured when it
+        // was put here.
+        underway.peek()?;
+        let room = underway.fold(long(self.whole_bytes()), u64::saturating_sub);
+        all.flat_map(|channel| self.lanes.of(channel).fronts())
+            .filter(|message| message.is_to_begin(most) && long(message.bytes.len()) > room)
+            .map(|message| message.place)
+            .min()
     }
 
     /// Gives the driver what it has room for on each channel, from each kind
@@ -625,8 +607,8 @@ impl Link {
         let most = frame.min(ahead);
         for channel in Channel::ALL {
             while self.lanes.of(channel).has_some(ahead) {
-                let room = self.room_for_parts(most);
-                let Some(given) = self.lanes.of_mut(channel).next(most, room) else {
+                let until = self.first_without_room(most).unwrap_or(u64::MAX);
+                let Some(given) = self.lanes.of_mut(channel).next(most, until) else {
                     break;
                 };
                 self.give(id, channel, given);
@@ -796,17 +778,15 @@ impl Lane {
 
     /// The next frame for the driver, from each kind in turn. A message in
     /// parts begins when it is the oldest of all kinds. So an answer waits for
-    /// those that were there before it, and for short ones.
-    fn next(&mut self, most: usize, room: Room) -> Option<Given> {
+    /// those that were there before it, and for short ones. It begins only when
+    /// its place is before `until`.
+    fn next(&mut self, most: usize, until: u64) -> Option<Given> {
         let oldest = self.fronts().map(|message| message.place).min();
         let is_free = self.in_parts.is_none();
         let is_ready = |(_, queue): &(&String, &VecDeque<Message>)| {
             queue.front().is_some_and(|message| {
                 !message.is_to_begin(most)
-                    || is_free
-                        && oldest == Some(message.place)
-                        && message.place < room.before
-                        && room.fits(message.bytes.len())
+                    || is_free && oldest == Some(message.place) && message.place < until
             })
         };
         let mut ready = self.queues.iter().filter(is_ready);
