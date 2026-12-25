@@ -309,6 +309,28 @@ fn an_undo_does_not_store_half_of_a_command_that_still_runs() {
     life.close();
 }
 
+/// Somebody who writes the value that a row has relies on it. Only the history
+/// shows that, once the command is in it.
+#[test]
+fn a_command_that_still_runs_and_wrote_the_same_value_is_in_the_way() {
+    let life = Life::open("hangs-undo-same");
+    life.edit("ann", "t1", "r1", 1);
+    life.store.flush().unwrap();
+    let context = command(&life.server, "bob", "t2");
+    let ((undone, value), unstored) = Operation::run(|| {
+        set(&context, "r1", 1);
+        let undone = life.undo("ann", "t1", "u1");
+        assert!(undone.recv_timeout(QUIET).is_err(), "it did not wait");
+        (undone, life.value("r1"))
+    });
+    unstored.wait().unwrap();
+    assert_eq!(value, Some(1), "it was undone under the command");
+    let error = undone.recv_timeout(LIMIT).unwrap().unwrap_err();
+    assert!(error.contains("conflicts"), "{error}");
+    drop(context);
+    life.close();
+}
+
 /// It says which command it waits for, once the time is over.
 #[test]
 fn an_undo_waits_for_a_command_that_runs_on_no_longer_than_the_limit() {
