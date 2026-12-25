@@ -250,6 +250,39 @@ fn a_row_that_was_deleted_under_its_new_name_does_not_come_back() {
 }
 
 /// Nothing holds the package, and still somebody has to know.
+/// `Page` was another type's name once, and its row was deleted then. That
+/// says nothing of the `Draft` that is a `Page` now.
+#[test]
+fn a_row_deleted_before_its_type_took_the_name_is_no_deletion_of_it() {
+    let folder = folder("deleted-before");
+    let mut one = Running::start(Build::One);
+    one.open(&folder);
+    one.set("Draft", &json!({ "id": "a", "body": "b" }))
+        .unwrap();
+    one.close();
+    let old = TypeName::new("fixture-notes", "Page", 1);
+    common::write_row(&folder, &old, "a", &[("id", "\"a\"")]);
+    {
+        let (mut node, root) =
+            common::node_of(&folder, Reads::opaque().reading("fixture-notes", 1));
+        let draft = myko_node::Draft {
+            ty: old,
+            subject: myko_entry::Subject::Entity("a".into()),
+            edit: myko_entry::Edit::Remove(myko_entry::Seen::default()),
+            authority: myko_entry::Authority::Relaxed,
+        };
+        node.write_seen(root, draft).unwrap();
+    }
+    let mut three = Running::start(Build::Three);
+    let found = three.open(&folder);
+    assert_eq!(
+        found["rows"]["Page"],
+        json!({ "a": { "id": "a", "body": "b", "pinned": false } })
+    );
+    three.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 #[test]
 fn a_row_that_does_not_decode_is_counted_in_the_health() {
     let folder = folder("undecodable");

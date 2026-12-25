@@ -131,7 +131,8 @@ impl Code {
             return None;
         }
         let last = base.latest(name);
-        let is_back = entry.was.contains(last) && (last == name || !self.stored.contains_key(last));
+        // That `last` is not defined beside it is seen to in `takes`.
+        let is_back = entry.was.contains(last);
         let what = if last == name {
             "a type that is gone".to_owned()
         } else {

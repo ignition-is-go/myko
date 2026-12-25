@@ -232,23 +232,10 @@ pub fn item(name: &Ident, reads: &[Reads], was: &[Was], krate: &syn::Path) -> To
 
 /// The crate's file in the program, and the check of its version.
 pub fn types(undefined: &Undefined, krate: &syn::Path) -> Result<TokenStream> {
-    let fail = |why: String| syn::Error::new(Span::call_site(), why);
     let folder = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let path = std::path::Path::new(&folder).join("stored-types.txt");
-    let text = std::fs::read_to_string(&path).map_err(|error| {
-        fail(format!(
-            "{}: {error}. Make an empty file there, and then run: MYKO_STORED_TYPES=write cargo \
-             test --test stored_types",
-            path.display()
-        ))
-    })?;
-    // Cargo writes this file into a package that it publishes.
-    let is_published = std::path::Path::new(&folder)
-        .join(".cargo_vcs_info.json")
-        .exists();
-    if is_published {
-        is_released(&text).map_err(fail)?;
-    }
+    // It is in the program as the file has it. This only checks that it may be.
+    checked_file(std::path::Path::new(&folder))
+        .map_err(|why| syn::Error::new(Span::call_site(), why))?;
     let optional = &undefined.optional;
     let gone = undefined.gone.iter().map(|(name, reads)| {
         let reads = reads_tokens(reads, krate);
@@ -266,6 +253,23 @@ pub fn types(undefined: &Undefined, krate: &syn::Path) -> Result<TokenStream> {
             }
         }
     })
+}
+
+/// Whether the crate in `folder` has a file that it may be built with.
+fn checked_file(folder: &std::path::Path) -> std::result::Result<(), String> {
+    let path = folder.join("stored-types.txt");
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "{}: {error}. Make an empty file there, and then run: MYKO_STORED_TYPES=write cargo \
+             test --test stored_types",
+            path.display()
+        )
+    })?;
+    // Cargo writes this file into a package that it publishes.
+    if folder.join(".cargo_vcs_info.json").exists() {
+        is_released(&text)?;
+    }
+    Ok(())
 }
 
 /// Whether the file of a published crate has no open major. A later change
@@ -785,13 +789,25 @@ fn variant(variant: &ast::Variant<'_>, krate: &syn::Path) -> Result<TokenStream>
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadsThere, is_released, names_each};
+    use super::{ReadsThere, checked_file, names_each};
 
     #[test]
-    fn a_published_crate_has_no_open_major() {
-        assert!(is_released("major 2\n\nat 2\nnot released, since 6.2.0\n").is_err());
-        assert!(is_released("major 2\n\nat 2\nreleased in 7.0.0, sealed x\n").is_ok());
-        assert!(is_released("").is_ok());
+    fn a_published_crate_has_no_open_major() -> std::io::Result<()> {
+        let folder = std::env::temp_dir().join(format!("myko-published-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join("stored-types.txt");
+        assert!(checked_file(&folder).is_err());
+        let open = "major 2\n\nat 2\nnot released, since 6.2.0\n";
+        std::fs::write(&file, open)?;
+        assert!(checked_file(&folder).is_ok());
+
+        std::fs::write(folder.join(".cargo_vcs_info.json"), "{}")?;
+        assert!(checked_file(&folder).is_err());
+        for text in ["major 2\n\nat 2\nreleased in 7.0.0, sealed x\n", ""] {
+            std::fs::write(&file, text)?;
+            assert!(checked_file(&folder).is_ok());
+        }
+        std::fs::remove_dir_all(&folder)
     }
 
     #[test]

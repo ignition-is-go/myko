@@ -305,6 +305,64 @@ fn a_change_of_a_released_major_is_refused() -> Checked {
     Ok(())
 }
 
+#[test]
+fn rows_from_before_the_first_major_are_read_only_at_zero() -> Checked {
+    const NOTE: &[Was] = &[was("Note")];
+    let first = |version| {
+        let code = code(version, vec![item::<One>("Note", &[], &[])], &[]);
+        written(&code, &File::default())
+    };
+    // The crate had no version, so its rows were at 0. They still come along
+    // after a rename.
+    let page = code("0.0.0-dev", vec![item::<One>("Page", &[], NOTE)], &[]);
+    let linked = Linked::new(written(&page, &first("0.0.0-dev")?)?, &page, Vec::new());
+    let sources = linked.sources("notes");
+    let brought = linked.bring(sources.first().unwrap(), 0, "rank", b"3");
+    assert_eq!(brought, Ok(Some(b"3".to_vec())));
+
+    // Another crate starts at 3. No build says what 2 was, or 0.
+    let note = code("3.0.0", vec![item::<One>("Note", &[], &[])], &[]);
+    let linked = Linked::new(first("3.0.0")?, &note, Vec::new());
+    assert_eq!(linked.older(), 3..3);
+    for major in [0, 2] {
+        assert_eq!(linked.read("Note", major, "rank", b"3"), Err(Unread));
+    }
+    assert_eq!(
+        linked.read("Note", 3, "rank", b"3"),
+        Ok(Some(b"3".to_vec()))
+    );
+    Ok(())
+}
+
+/// A release commits the file, so the version it was written on tells whether
+/// a release was made since without closing it.
+#[test]
+fn an_open_major_from_before_a_release_is_written_again() -> Checked {
+    const FIRST: &[Reads] = &[reads(1)];
+    let one = code("1.0.0", vec![item::<One>("Note", &[], &[])], &[]);
+    let at = |version| code(version, vec![item::<Two>("Note", FIRST, &[])], &[]);
+    let open = written(&at("1.0.0"), &written(&one, &File::default())?)?;
+    assert_eq!(at("1.0.0").is_behind(&open), None);
+    let why = at("2.0.0").is_behind(&open).unwrap_or_default();
+    assert!(why.contains("since 1.0.0"), "{why}");
+    let out = released("2.0.0", vec![item::<Two>("Note", FIRST, &[])], &open)?;
+    assert_eq!(at("2.1.0").is_behind(&out), None);
+    Ok(())
+}
+
+/// Two versions of one crate have types of one path.
+#[test]
+fn types_of_one_path_are_named_by_where_they_are() {
+    let named = |places: [&'static str; 2]| {
+        let mut shapes = Shapes::default();
+        for place in places {
+            shapes.define("other::Part", place, "Part", |_| Body::new(place));
+        }
+        shapes.named().0
+    };
+    assert_eq!(named(["1", "2"]), named(["2", "1"]));
+}
+
 /// A store in use has rows from before the file, and its author knows of
 /// which major.
 #[test]

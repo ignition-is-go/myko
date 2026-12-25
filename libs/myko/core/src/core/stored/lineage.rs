@@ -259,7 +259,7 @@ impl Linked {
         let mut line = self.file.line(name, major);
         let end = line
             .iter()
-            .position(|(now, one)| *now == name && one.major == to)
+            .position(|(_, one)| one.major == to)
             .ok_or(Unread)?;
         line.truncate(end.saturating_add(1));
         self.hops(&line)
