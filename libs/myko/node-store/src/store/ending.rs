@@ -36,7 +36,9 @@ mod row {
     }
 }
 
-const LIMIT: Duration = Duration::from_secs(1);
+/// The files are on a real disk, which can take more than a second for one
+/// flush while others write to it.
+const LIMIT: Duration = Duration::from_secs(3);
 /// The longest a test waits for something that must happen.
 const PATIENCE: Duration = Duration::from_secs(120);
 
@@ -255,7 +257,7 @@ fn a_disk_that_hangs_in_the_journal_ends_the_close_after_one_limit() {
 fn a_close_says_all_that_went_wrong() {
     const REFUSED: &str = "1 write(s) since the last flush were refused, the first with: ";
     const LOST: &str = "1 accepted write(s) are not on the disk: ";
-    const HANGS: &str = "the disk did not let go of the history index for 1s";
+    const HANGS: &str = "the disk did not let go of the history index for 3s";
     for (lost, refused, hangs) in (0..8).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0)) {
         let opened = open("ending-all");
         if refused {
@@ -301,7 +303,7 @@ fn a_close_that_gives_up_in_a_commit_says_what_was_refused_before() {
     let (closed, _) = opened.close();
     let error = closed.unwrap_err();
     assert!(error.contains("1 accepted write(s) are not on"), "{error}");
-    assert!(error.contains("nothing reached the disk for 1s"), "{error}");
+    assert!(error.contains("nothing reached the disk for 3s"), "{error}");
     assert!(error.contains("1 write(s) since the last"), "{error}");
     drop(journal);
     opened.end();

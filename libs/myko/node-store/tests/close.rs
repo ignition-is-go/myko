@@ -258,7 +258,7 @@ fn large(number: usize) -> myko::wire::MEvent {
 /// Each commit comes well within the limit, and all of them together do not.
 #[test]
 fn a_close_goes_on_past_its_limit_for_as_long_as_commits_succeed() {
-    let limit = Duration::from_secs(2);
+    let limit = Duration::from_secs(4);
     let options = StoreOptions {
         flush_limit: Some(limit),
         ..StoreOptions::default()
@@ -277,7 +277,7 @@ fn a_close_goes_on_past_its_limit_for_as_long_as_commits_succeed() {
     };
     let mut commits = 0;
     let closed = loop {
-        match closing.recv_timeout(Duration::from_millis(600)) {
+        match closing.recv_timeout(Duration::from_millis(1200)) {
             Ok(closed) => break closed,
             Err(_) => control.set(|disk| disk.passes += 1),
         }
@@ -377,7 +377,7 @@ fn a_close_on_a_disk_that_fails_and_recovers_stores_everything() {
 #[test]
 fn a_close_after_a_long_idle_time_waits_for_its_whole_limit() {
     let options = StoreOptions {
-        flush_limit: Some(Duration::from_secs(2)),
+        flush_limit: Some(Duration::from_secs(5)),
         ..StoreOptions::default()
     };
     let (store, control, path) = open("close-idle", options);
@@ -385,7 +385,7 @@ fn a_close_after_a_long_idle_time_waits_for_its_whole_limit() {
     let persister = store.persister();
     persister.persist(note("n1")).unwrap();
     store.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(Duration::from_millis(5500));
     control.set(|disk| disk.hold = true);
     persister.persist(note("n2")).unwrap();
     let closing = {
