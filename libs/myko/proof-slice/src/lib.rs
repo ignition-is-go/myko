@@ -13,7 +13,7 @@ pub mod finality;
 mod forged;
 mod mesh;
 pub mod plain;
-pub mod plain_rounds;
+pub mod plain_sequence;
 pub mod reference;
 mod unbuilt;
 

@@ -465,6 +465,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Asks the other voters of `owner` for the decisions that this node lacks.
     ///
+    /// A node calls it when it starts, and when an entry tells of a list that
+    /// it does not hold as a voter. Nobody else may know that a new voter was
+    /// never told that it is one.
+    ///
     /// # Errors
     ///
     /// Returns the journal's error once it has failed.
@@ -740,8 +744,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Step::default();
         };
         let asked = attempt.term.round;
+        let is_live = self
+            .deciding
+            .known(&owner)
+            .is_some_and(|voter| attempt.is_live(voter));
         match own {
             Some(own) if own > asked => Outcome::Outranked(own).into(),
+            // This node promised a later round itself, or the list changed.
+            _ if !is_live => Step::default(),
             _ if !attempt.waits_for(&voter) => Step::default(),
             // It gave this promise already, and the promise was lost or is
             // still on its way.
@@ -1173,7 +1183,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let Some(trying) = self.deciding.tries.get(&owner) else {
             return Ok(send);
         };
-        if let Some(attempt) = &trying.attempt {
+        let is_live = |attempt: &&Attempt| {
+            let voter = self.deciding.known(&owner);
+            voter.is_some_and(|voter| attempt.is_live(voter))
+        };
+        if let Some(attempt) = trying.attempt.as_ref().filter(is_live) {
             if attempt.waits_for(&to) {
                 send.push((to, self.prepare(owner, attempt.term)));
             } else if attempt.waits_for_vote(&to)
@@ -1860,6 +1874,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Step::default());
         };
         let line = &voter.line;
+        let list = line.list().0;
         let was_alone = line.list().1.voters() == 1;
         let place = line.height().saturating_add(1);
         let id = self.identity.node;
@@ -1870,8 +1885,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         });
         // NOTE(ts): the first entry is stored with the decision, so a sole
         // voter's change is one commit.
+        let has_its_list = self
+            .engine
+            .newest_list(&owner)
+            .is_some_and(|(named, _)| named == list);
         let (entries, refused) = self.carry_leaves(&finished)?;
+        // NOTE(ts): the entry of a new list may come after the decision. The
+        // voter decides all the same, and `carry` writes the entry later.
         if was_alone
+            && has_its_list
             && entries.is_empty()
             && let Some(verdict) = refused.filter(|verdict| *verdict != Verdict::Held)
         {
@@ -2008,7 +2030,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// The finished decisions that entries do not carry whole, as far as this
     /// node knows. Until one does, nobody but the voters knows of them. The
     /// proposer writes the entries itself, so one that stays here for long was
-    /// finished by a node that is gone, and [`Node::carry`] writes them.
+    /// finished by a node that is gone, and [`Node::carry`] writes them. They
+    /// come in the order they were decided in, which is the one to carry them
+    /// in: the right to write one may rest on the list that one before it made.
     ///
     /// # Errors
     ///
@@ -2019,7 +2043,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.deciding
             .uncarried
             .retain(|_, finished| !is_carried(engine, &finished.decision));
-        Ok(self.deciding.uncarried.keys().copied().collect())
+        let place = |finished: &Finished| {
+            let owner = finished.decision.owner();
+            let voter = self.deciding.known(&owner);
+            let place = voter.and_then(|voter| voter.line.place_of(&finished.decision.id()));
+            (owner, place)
+        };
+        let mut uncarried: Vec<_> = self.deciding.uncarried.values().collect();
+        uncarried.sort_by_key(|finished| place(finished));
+        Ok(uncarried
+            .into_iter()
+            .map(|finished| finished.decision.id())
+            .collect())
     }
 
     /// Writes the entries that carry `decision`, one for each change that none
