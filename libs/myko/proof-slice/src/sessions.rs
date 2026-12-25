@@ -16,7 +16,7 @@ use myko_node::{Awaiting, Draft, Verdict, WriteError};
 use myko_sign_in::talk::begin;
 
 use crate::{
-    mesh::{Mesh, Outcome, Who, note, relaxed},
+    mesh::{Disk, Mesh, Outcome, Who, note, relaxed},
     provider::{Provider, Said},
 };
 
@@ -73,7 +73,7 @@ impl Default for SignIns {
     }
 }
 
-impl Mesh {
+impl<J: Disk> Mesh<J> {
     fn begun(&self, session: &Session) -> Outcome<&Begun> {
         Ok(self
             .sign_ins
@@ -218,7 +218,7 @@ impl Mesh {
                 .sign_in(&client, &Self::account(person), &terms.nonce(), now)?;
         let node = self.node_mut(edge)?;
         let session = begin(
-            node.sign_ins(&owner),
+            node.sign_ins(&owner)?,
             &node.id(),
             (terms, token),
             now,
@@ -247,7 +247,7 @@ impl Mesh {
     /// node holds one.
     fn grant_of(&self, person: PrincipalId, root: Root, draft: &Draft) -> Outcome<Option<EntryId>> {
         for who in self.all() {
-            for record in self.node(who)?.journal().records() {
+            for record in self.node(who)?.journal().everything()? {
                 if let myko_entry::Delivery::Full(entry) = record.delivery()
                     && let Ok(myko_entry::Opened::Content(Content::Statement(statement))) =
                         entry.open()

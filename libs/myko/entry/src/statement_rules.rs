@@ -478,8 +478,17 @@ fn a_statement_cut_short_is_refused() -> Outcome {
     Ok(())
 }
 
+/// Asserts that a later build may read `bytes`, for want of `form`.
+fn assert_unread(bytes: &[u8], form: &str) {
+    assert!(
+        matches!(open(bytes), Ok(Opened::UnknownKind(kind)) if kind.ends_with(&format!(" with {form}"))),
+        "{form}: {:?}",
+        open(bytes)
+    );
+}
+
 #[test]
-fn an_unknown_tag_in_a_statement_is_refused() -> Outcome {
+fn an_unknown_tag_in_a_statement_is_a_later_form() -> Outcome {
     let entry = entry('3')?.to_string();
     let cases: [(Vec<u8>, &'static str, u8); 8] = [
         (
@@ -540,13 +549,13 @@ fn an_unknown_tag_in_a_statement_is_refused() -> Outcome {
         ),
     ];
     for (bytes, what, tag) in cases {
-        assert_eq!(open(&bytes), Err(Malformed::UnknownTag { what, tag }));
+        assert_unread(&bytes, &format!("{what} tag {tag}"));
     }
     Ok(())
 }
 
 #[test]
-fn an_unknown_tag_in_a_start_or_an_end_is_refused() -> Outcome {
+fn an_unknown_tag_in_a_start_or_an_end_is_a_later_form() -> Outcome {
     let principal = principal('1')?.to_string();
     let cases: [(Vec<u8>, &'static str, u8); 6] = [
         (
@@ -599,7 +608,7 @@ fn an_unknown_tag_in_a_start_or_an_end_is_refused() -> Outcome {
         ),
     ];
     for (bytes, what, tag) in cases {
-        assert_eq!(open(&bytes), Err(Malformed::UnknownTag { what, tag }));
+        assert_unread(&bytes, &format!("{what} tag {tag}"));
     }
     Ok(())
 }
@@ -620,10 +629,18 @@ fn an_id_in_a_statement_is_the_text_of_its_own_kind_of_id() -> Outcome {
                 continue;
             };
             edited_any = edited_any.saturating_add(1);
-            assert!(
-                matches!(open(&edited), Err(Malformed::UnknownAlgorithm(_))),
-                "{statement:?} with {to}"
-            );
+            // The text of an id of no kind is garbage. A hash or a key of
+            // another algorithm may be a later one.
+            match to.trim_end_matches(':').rsplit_once('-') {
+                Some((_, "blake3")) => assert!(
+                    matches!(open(&edited), Err(Malformed::UnknownAlgorithm(_))),
+                    "{statement:?} with {to}"
+                ),
+                named => {
+                    let algorithm = named.map_or("ed25518", |(_, algorithm)| algorithm);
+                    assert_unread(&edited, &format!("algorithm {algorithm}"));
+                }
+            }
         }
     }
     assert!(edited_any >= 9, "every vector holds an id");
@@ -637,6 +654,53 @@ fn an_id_in_a_statement_is_the_text_of_its_own_kind_of_id() -> Outcome {
         open(&swapped),
         Err(Malformed::UnknownAlgorithm(_))
     ));
+    Ok(())
+}
+
+/// What separates a form that a later build may read from garbage: the bytes
+/// are in order as far as a tag or an algorithm that this build does not know.
+#[test]
+fn garbage_in_a_known_kind_is_no_later_form() -> Outcome {
+    let entry = entry('3')?.to_string();
+    let removal = |tag: u8, entry: &str| {
+        written("myko/removal/1", |writer| {
+            writer.tag(tag).text(entry).u64(0);
+        })
+    };
+    assert!(matches!(open(&removal(1, &entry)), Ok(Opened::Content(_))));
+    assert_unread(
+        &removal(9, "whatever a later build puts here"),
+        "removal tag 9",
+    );
+    let digits = "0".repeat(64);
+    assert_unread(
+        &removal(1, &format!("entry-sha9:{digits}")),
+        "algorithm sha9",
+    );
+    for garbage in [
+        String::new(),
+        "entry".to_owned(),
+        "entry-".to_owned(),
+        "entry-:".to_owned(),
+        format!("entry-:{digits}"),
+        "entry-sha9:".to_owned(),
+        "entry-sha9:not hexadecimal".to_owned(),
+        format!("entry-SHA9:{digits}"),
+        format!("entry-sha 9:{digits}"),
+        // A known algorithm with a value that is not its own.
+        "entry-blake3:00".to_owned(),
+        format!("entry-ed25519:{digits}"),
+        format!("node-blake3:{digits}"),
+    ] {
+        assert!(open(&removal(1, &garbage)).is_err(), "{garbage}");
+    }
+    // What this build can check before the tag is checked.
+    let mut early = written("myko/acts-for/1", |writer| {
+        writer.text("node").text("principal").tag(9);
+    });
+    assert!(open(&early).is_err());
+    early.truncate(4);
+    assert!(open(&early).is_err());
     Ok(())
 }
 
@@ -1015,10 +1079,9 @@ fn a_statement_through_a_session_has_the_bytes_of_its_vector() -> Outcome {
     let with = |inner: &Spelled, tag| open(&start().tag(tag).bytes(&inner.0).0);
     assert_eq!(
         with(&inner, 2),
-        Err(Malformed::UnknownTag {
-            what: "fresh proof",
-            tag: 2
-        })
+        Ok(Opened::UnknownKind(
+            "myko/through-session/1 with fresh proof tag 2".to_owned()
+        ))
     );
     assert_eq!(
         with(&Spelled::kind("myko/later/1"), 0),

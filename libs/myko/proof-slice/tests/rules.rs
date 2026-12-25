@@ -5,83 +5,20 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, Content, Decision, Delivery, Entry, Keypair, Lifetime, Link,
-    ListVersion, Receipt, RecordVersion, Roles, Root, Sequence, Signer as _, Signs, Unverified,
+    ActsBy, Authority, ChainHead, Change, Content, Decision, Delivery, Entry, Finish,
+    FinishedTransactions, Lifetime, Link, ListVersion, Opened, Place, Receipt, RecordVersion,
+    Roles, Root, Round, Sequence, SignedHeader, Signs, Unverified,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
-use myko_proof_slice::{EVERY_ROLE, Outcome, World, head_of, note, relaxed};
+use myko_proof_slice::{
+    EVERY_ROLE, Outcome, Who, World, garble, head_of, note, relaxed, renew, tamper,
+};
 
 const RECEIPTS_ONLY: Roles = Roles {
     signs: Signs::Receipts,
     hosts_proof_page: false,
 };
-
-fn be(bytes: &[u8], at: usize) -> Outcome<(usize, usize)> {
-    let len: [u8; 8] = bytes
-        .get(at..at.saturating_add(8))
-        .ok_or("short")?
-        .try_into()?;
-    let start = at.saturating_add(8);
-    Ok((
-        start,
-        start.saturating_add(usize::try_from(u64::from_be_bytes(len))?),
-    ))
-}
-
-fn field(out: &mut Vec<u8>, bytes: &[u8]) -> Outcome {
-    out.extend_from_slice(&u64::try_from(bytes.len())?.to_be_bytes());
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
-/// The delivery of `entry` after an attacker who holds the writer's key
-/// edits its header and its content, hashes the content again and signs the
-/// header again.
-fn tamper(
-    entry: &Entry,
-    key: &Keypair,
-    header: impl FnOnce(&mut Vec<u8>),
-    content: impl FnOnce(&mut Vec<u8>),
-) -> Outcome<Vec<u8>> {
-    let bytes = Delivery::Full(entry.clone()).encode();
-    let (_, kind_end) = be(&bytes, 0)?;
-    let header_at = kind_end.saturating_add(1);
-    let (header_start, header_end) = be(&bytes, header_at)?;
-    let (_, signature_end) = be(&bytes, header_end)?;
-    let (salt_start, salt_end) = be(&bytes, signature_end)?;
-    let (content_start, content_end) = be(&bytes, salt_end)?;
-    let salt = bytes.get(salt_start..salt_end).ok_or("short")?;
-    let mut new_content = bytes
-        .get(content_start..content_end)
-        .ok_or("short")?
-        .to_vec();
-    let hash = |content: &[u8]| {
-        let mut hasher = blake3::Hasher::new();
-        hasher
-            .update(b"myko/content/1\n")
-            .update(salt)
-            .update(content);
-        format!("blake3:{}", hasher.finalize().to_hex())
-    };
-    let old_hash = hash(&new_content);
-    content(&mut new_content);
-    let new_hash = hash(&new_content);
-    let mut new_header = bytes.get(header_start..header_end).ok_or("short")?.to_vec();
-    header(&mut new_header);
-    let at = new_header
-        .windows(old_hash.len())
-        .position(|window| window == old_hash.as_bytes())
-        .ok_or("the header does not hold the content hash")?;
-    new_header.splice(at..at.saturating_add(old_hash.len()), new_hash.bytes());
-
-    let mut out = bytes.get(..header_at).ok_or("short")?.to_vec();
-    field(&mut out, &new_header)?;
-    field(&mut out, key.sign(&new_header).to_string().as_bytes())?;
-    field(&mut out, salt)?;
-    field(&mut out, &new_content)?;
-    Ok(out)
-}
 
 #[test]
 fn a_transient_entry_is_answered_and_never_journaled() -> Outcome {
@@ -218,7 +155,7 @@ fn content_of_an_unknown_kind_waits_and_malformed_content_is_refused() -> Outcom
     let rename = |content: &mut Vec<u8>| {
         if let Some(at) = content
             .windows(13)
-            .position(|window| window == b"myko/change/3")
+            .position(|window| window == b"myko/change/6")
         {
             content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
         }
@@ -317,6 +254,36 @@ fn a_writer_off_the_owners_list_is_refused() -> Outcome {
     let forged = w
         .mesh
         .forge(outsider, w.owner, w.project, relaxed("note", "t", b"x")?)?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Refused(Refusal::NotDesignated)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_node_says_only_of_its_own_chain_that_a_transaction_is_at_its_end() -> Outcome {
+    let (mut w, [member, peer]) = World::pair()?;
+    let outsider = w.mesh.start("outsider")?;
+    w.join(outsider)?;
+    let finish = || {
+        vec![Finish {
+            transaction: "tx".into(),
+            user: "ann".into(),
+        }]
+    };
+    let own = w
+        .mesh
+        .node_mut(member)?
+        .finish_transactions(w.project, finish())?;
+    assert_eq!(w.mesh.deliver(peer, &own)?, Verdict::Accepted);
+    let writer = w.mesh.node(member)?.id();
+    let finished = FinishedTransactions::new(writer, finish()).ok_or("one transaction")?;
+    let forged = w.mesh.forge_content(
+        outsider,
+        w.project,
+        &Content::FinishedTransactions(finished),
+    )?;
     assert_eq!(
         w.mesh.deliver(peer, &forged)?,
         Verdict::Refused(Refusal::NotDesignated)
@@ -455,6 +422,10 @@ fn a_decision_under_a_later_list_version_is_not_judged() -> Outcome {
     change.authority = Authority::Strict(Decision::new(
         RecordVersion(1),
         ListVersion::FIRST.next().ok_or("two")?,
+        Round {
+            number: 1,
+            proposer: change.writer,
+        },
         Vec::new(),
     ));
     let forged = w
@@ -544,7 +515,7 @@ fn content_of_an_unknown_kind_is_content_the_node_lacks() -> Outcome {
     let rename = |content: &mut Vec<u8>| {
         if let Some(at) = content
             .windows(13)
-            .position(|window| window == b"myko/change/3")
+            .position(|window| window == b"myko/change/6")
         {
             content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
         }
@@ -563,5 +534,105 @@ fn content_of_an_unknown_kind_is_content_the_node_lacks() -> Outcome {
     assert_eq!(standing.verdict, Verdict::Accepted);
     assert!(standing.provisional);
     assert_eq!(standing.lacks, Some(id));
+    Ok(())
+}
+
+/// Whether the next receipt of `signer` names `entry`, which is the last one of
+/// its chain.
+fn names(w: &mut World, signer: Who, entry: &SignedHeader) -> Outcome<bool> {
+    let receipt = w.mesh.receipt(signer, w.project)?;
+    let Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
+        return Err("a receipt opens as a receipt".into());
+    };
+    let head = receipt.head_in(&entry.chain()).ok_or("the chain")?;
+    Ok(head.entry == entry.id())
+}
+
+/// A receipt goes on past an entry that is refused for good. It ends before one
+/// that this build does not read or does not judge, and before one that waits
+/// for a founding.
+#[test]
+fn a_receipt_ends_before_what_its_signer_cannot_judge() -> Outcome {
+    let (mut w, [writer, granter, signer]) = World::trio()?;
+    let person = w.mesh.start("person")?;
+    w.join(person)?;
+    let (principal, founding) = w.mesh.found_principal(person, &[(person, EVERY_ROLE)])?;
+    let own = |w: &World, value: &[u8]| -> Outcome<Change> {
+        w.mesh
+            .change(writer, w.owner, relaxed("note", "title", value)?)
+    };
+    let first = w.mesh.write(writer, w.project, "note", "title", b"first")?;
+    let place = |entry: &Entry| -> Outcome<Place> {
+        Ok(Place::Next(
+            Link::after(&head_of(entry)?).ok_or("the chain is full")?,
+        ))
+    };
+    let next = |w: &World, change: Change| -> Outcome<Entry> {
+        w.mesh
+            .forge_at(writer, place(&first)?, &Content::Change(Box::new(change)))
+    };
+    let key = w.mesh.key(writer)?;
+    let good = next(&w, own(&w, b"second")?)?;
+    let rename = |content: &mut Vec<u8>| {
+        if let Some(at) = content
+            .windows(13)
+            .position(|window| window == b"myko/change/6")
+        {
+            content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
+        }
+    };
+    let unread = tamper(&good, &key, |_| {}, rename)?;
+    let malformed = tamper(&good, &key, |_| {}, |content| content.push(0))?;
+    let later_form = tamper(&good, &key, |_| {}, renew)?;
+    let garbled = tamper(&good, &key, |_| {}, garble)?;
+    let whole = |entry: Entry| Delivery::Full(entry).encode();
+    let mut on_a_later_list = own(&w, b"later")?;
+    let later = ListVersion::FIRST.next().ok_or("a second list")?;
+    on_a_later_list.by = ActsBy::Designation(later);
+    let on_a_later_list = whole(next(&w, on_a_later_list)?);
+    let grant = w.mesh.grant(granter, w.project, writer, "note")?;
+    let mut outside = w
+        .mesh
+        .change(writer, w.owner, relaxed("other", "title", b"outside")?)?;
+    outside.by = ActsBy::Statement(grant.header().id());
+    let outside = whole(next(&w, outside)?);
+    let mut for_another = own(&w, b"for another")?;
+    for_another.made_for = principal;
+    let for_another = whole(next(&w, for_another)?);
+    for (what, bytes, judged) in [
+        ("a good write", whole(good), true),
+        ("a kind this build does not read", unread, false),
+        ("malformed content", malformed, true),
+        ("a form this build does not read", later_form, false),
+        ("an id of no form", garbled, true),
+        ("a later list", on_a_later_list, false),
+        ("a write outside its grant", outside, true),
+        ("a write for another principal", for_another, true),
+    ] {
+        let disk = w.mesh.snapshot(signer)?;
+        w.mesh.deliver(signer, &first)?;
+        w.mesh.deliver(signer, &grant)?;
+        w.mesh.deliver_bytes(signer, &bytes)?;
+        let header = Unverified::decode(&bytes)?.header().clone();
+        assert_eq!(names(&mut w, signer, &header)?, judged, "{what}");
+        w.mesh.roll_back(signer, disk)?;
+    }
+
+    // A write for a principal waits for the founding of that principal. A
+    // grant to the node itself puts the chain in the receipts.
+    let its_own = w.mesh.grant(granter, w.project, person, "note")?;
+    let theirs = w.mesh.grant_type(granter, w.project, principal, &note())?;
+    let draft = relaxed("note", "title", b"theirs")?;
+    let write = w.mesh.write_under(person, &its_own, w.project, &draft)?;
+    let change = w.mesh.change_as(person, principal, &theirs, draft)?;
+    let waits = w
+        .mesh
+        .forge_at(person, place(&write)?, &Content::Change(Box::new(change)))?;
+    for entry in [&grant, &its_own, &theirs, &write, &waits] {
+        w.mesh.deliver(signer, entry)?;
+    }
+    assert!(!names(&mut w, signer, waits.header())?);
+    w.mesh.deliver(signer, &founding)?;
+    assert!(names(&mut w, signer, waits.header())?);
     Ok(())
 }

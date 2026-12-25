@@ -2,7 +2,7 @@
 
 use myko_entry::{
     ChainHead, ChainId, EntryId, ListChangeRefused, MajorityRefused, Malformed, NodeId,
-    PrincipalId, PublicKey, Root, RuleSet, Sequence, Unsound,
+    PrincipalId, PublicKey, Root, RuleSet, Sequence, Unsound, WallTime,
 };
 use myko_sign_in::token::BadToken;
 
@@ -14,8 +14,6 @@ use myko_sign_in::token::BadToken;
 pub enum Missing {
     #[error("walks: the serving gate, replication by walk, and widening")]
     Walks,
-    #[error("strict commit: gathering votes between nodes, and one line of versions per record")]
-    StrictCommit,
     #[error("node list change: applying a change, and walking through list versions")]
     ListChange,
     #[error("recovery: ranked recovery keys and the undo window")]
@@ -46,7 +44,7 @@ pub enum Awaiting {
     Founding(Root),
     /// A build that applies this rule set.
     Rules(RuleSet),
-    /// A build that reads this kind of content.
+    /// A build that reads this kind of content, or this form of it.
     Reader(String),
     /// The statement the entry names, held with its content and accepted.
     Statement(EntryId),
@@ -123,10 +121,12 @@ pub enum Refusal {
     NotAReceiptSigner,
     #[error("the strict entry does not prove a majority: {0}")]
     NoMajority(MajorityRefused),
+    #[error("the level does not carry a majority that says it reads it: {0}")]
+    NotReady(MajorityRefused),
     #[error("the change of the node list was not agreed: {0}")]
     ListChange(ListChangeRefused),
-    /// A later version of the record has committed, so a change decided at
-    /// this one acts on a view that is gone.
+    /// A later version of the record has committed, and another entry
+    /// carried this one first.
     #[error("a later version of the record has committed")]
     StaleRecordVersion,
     /// A claim or lease with a higher generation has committed.
@@ -197,6 +197,56 @@ pub enum Refusal {
     BeforeCheckpoint,
 }
 
+impl Refusal {
+    /// Whether no arrival lifts it, as the permission rules give it.
+    ///
+    /// The refusals that no rule gives yet are not known to last, so they
+    /// answer no. The unit that gives one says which it is.
+    #[must_use]
+    pub const fn is_for_good(&self) -> bool {
+        match self {
+            Self::Malformed(_)
+            | Self::NotDesignated
+            | Self::NotAReceiptSigner
+            | Self::NoMajority(_)
+            | Self::NotReady(_)
+            | Self::OutsideGrant
+            | Self::NotAStatement
+            | Self::NotTheStatedActor
+            | Self::NotTheirStatement
+            | Self::NotTheirNode
+            | Self::Misplaced
+            | Self::NamesNoGrant
+            // Read from the entry, its session, and the statements that the
+            // sign-in names. None of these changes once it is permitted.
+            | Self::NoFreshProof
+            | Self::OutsideSessionRights
+            | Self::NotTheSessionKey
+            | Self::NotSignedIn(_)
+            | Self::SessionTooLong => true,
+            // Said before an entry has a place in a chain, or not yet said.
+            Self::NoAcceptance
+            | Self::Unsound(_)
+            | Self::UnknownChain(_)
+            | Self::BrokenLink
+            | Self::ListChange(_)
+            | Self::StaleRecordVersion
+            | Self::StaleGeneration
+            // Said by one voter, of what it knows now. Another may accept.
+            | Self::StaleProof
+            | Self::SessionOver
+            | Self::SignInWithdrawn { .. }
+            | Self::NothingToAccept
+            // The node keeps the header alone, so it reads nothing more.
+            | Self::UnexpectedClaim { .. }
+            | Self::WindowClosed
+            | Self::NotOutranked
+            | Self::KeyHandedOver
+            | Self::BeforeCheckpoint => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     /// Every check passed. The entry is held as accepted.
@@ -242,6 +292,47 @@ pub enum HeadReading {
         known: ChainHead,
     },
     Forked(Fork),
+}
+
+/// A chain that the receipts of a node do not cover to its end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainStop {
+    pub chain: ChainId,
+    pub key: PublicKey,
+    /// Whether something permitted names the key under the root. If not, no
+    /// receipt lists the chain at all. The signer may be a stranger, or one
+    /// whose statement or whose principal's founding is missing here.
+    pub is_named: bool,
+    /// The first entry that a receipt leaves out, and its number.
+    pub entry: EntryId,
+    pub number: Sequence,
+    pub by: StoppedBy,
+    /// Since when this node holds that entry and could not go on past it, by
+    /// its clock. It is not stored. After a start it is the time of that start,
+    /// and the stop may be older. [`Self::reached`] stands after a start.
+    pub since: WallTime,
+    /// The furthest head that receipts of this node name in the chain, and the
+    /// date of the first that did. It is read from the journal, so a start
+    /// does not change it. `None` when none names the chain.
+    pub reached: Option<(ChainHead, WallTime)>,
+}
+
+/// What keeps a receipt from covering an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoppedBy {
+    /// The node lacks this. When the entry rests on a statement that waits for
+    /// something itself, it is what that statement waits for.
+    Awaiting(Awaiting),
+    /// The borrower has not accepted this lending.
+    Acceptance(EntryId),
+    /// A rule that is not built decides.
+    Unjudged(Missing),
+    /// The chain forks there. The entry is one of those with that number. A
+    /// fork in any chain of a session's key stops its other chains too, and
+    /// then it is the fork of that other chain.
+    Fork(Fork),
+    /// A refusal that is not for good.
+    Refused(Refusal),
 }
 
 /// How another node's head of a chain compares with this node's copy. Heads

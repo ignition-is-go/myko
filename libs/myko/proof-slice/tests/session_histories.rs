@@ -37,10 +37,10 @@ use std::{
 
 use myko_entry::{
     Access, ActsBy, ActsFor, CONTROL, ChainId, Content, Delivery, Durable, Entry, EntryId, Grant,
-    Group, Holder, IssuerKeys, Keypair, Lending, Link, ListVersion, Login, Millis, NodeId, Opens,
-    Place, Placed, PrincipalId, ProofAccepted, Receipt, Removal, Removed, Right, Roles, Root,
-    Scope, Sequence, Session, SessionTerms, SignIn, SignInPage, Signer as _, Signs, SignsInFor,
-    Statement, Through, TypeName, Unverified, WallTime,
+    Group, Holder, IssuerKeys, Keypair, Lending, Link, ListVersion, Login, Millis, NodeId, Opened,
+    Opens, Place, Placed, PrincipalId, ProofAccepted, Receipt, Removal, Removed, Right, Roles,
+    Root, Scope, Sequence, Session, SessionTerms, SignIn, SignInPage, Signer as _, Signs,
+    SignsInFor, Statement, Through, TypeName, Unverified, WallTime,
 };
 use myko_journal::{Journal, JournalError, Record};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
@@ -50,9 +50,11 @@ use myko_node::{
 };
 use myko_proof_slice::{
     EVERY_ROLE, Mesh, Outcome, Who, World,
-    finality::given_back,
+    finality::{Grown, grow},
     head_of, note,
-    plain::{Plain, accepted_on_withdrawn, plain_with, session_holds, voter_accepts},
+    plain::{
+        Plain, accepted_on_withdrawn, next_receipt_with, plain_with, session_holds, voter_accepts,
+    },
     provider::{Provider, Said},
     relaxed,
 };
@@ -979,9 +981,23 @@ impl History {
                 heads.extend(entry.as_ref().map(head_of).transpose()?);
             }
         }
+        // Some signers know every end, some know a few, and some name an entry
+        // that ends nothing. An end lies under the owner's root, whatever root
+        // the receipt is under.
+        let share = dice.pick(&[0, 0, 50, 100, 100])?;
+        let ends: Vec<EntryId> = self
+            .made
+            .iter()
+            .filter(|made| {
+                made.name.contains("removal") || made.name.contains("again") || dice.chance(2)
+            })
+            .map(|made| made.entry.header().id())
+            .collect();
+        let named: Vec<EntryId> = ends.into_iter().filter(|_| dice.chance(share)).collect();
         let time = WallTime(dice.pick(&TIMES)?);
         let receipt = Receipt::new(owner, ListVersion::FIRST, self.node(by)?, heads, time)
-            .ok_or("a receipt")?;
+            .ok_or("a receipt")?
+            .naming(named);
         self.sign(
             dice,
             (by, at),
@@ -1148,6 +1164,12 @@ struct Tally {
     on_disk: u64,
     failed: u64,
     endings: BTreeMap<&'static str, u64>,
+    /// Why settled answers changed in a set that grew.
+    changed: BTreeMap<&'static str, u64>,
+    /// Receipts that a real voter signed at the end, and the entries they
+    /// named as removals.
+    receipts: u64,
+    named: u64,
 }
 
 impl Tally {
@@ -1165,8 +1187,14 @@ impl Tally {
             (&mut self.said, other.said),
             (&mut self.on_disk, other.on_disk),
             (&mut self.failed, other.failed),
+            (&mut self.receipts, other.receipts),
+            (&mut self.named, other.named),
         ] {
             *into = into.saturating_add(from);
+        }
+        for (why, seen) in other.changed {
+            let count = self.changed.entry(why).or_default();
+            *count = count.saturating_add(seen);
         }
         for (ending, seen) in other.endings {
             let count = self.endings.entry(ending).or_default();
@@ -1229,7 +1257,7 @@ fn against_plain(
     }
     let listed: BTreeMap<_, _> = mesh
         .node(at)?
-        .accepted_on_withdrawn()
+        .accepted_on_withdrawn()?
         .into_iter()
         .map(|(id, on)| (id, on.into_iter().collect::<BTreeSet<_>>()))
         .collect();
@@ -1329,6 +1357,76 @@ fn judge_proofs(history: &mut History, at: Who, tally: &mut Tally) -> Outcome<Ve
         }
     }
     history.w.mesh.set_now(later.0);
+    Ok(failures)
+}
+
+/// A real voter takes the history and signs a receipt under each root of the
+/// owner's. Each says what the rule says, read plainly from the voter's disk.
+fn real_receipts(
+    history: &mut History,
+    dice: &mut Dice,
+    tally: &mut Tally,
+) -> Outcome<Vec<String>> {
+    let by = dice.below(2);
+    let who = *history.cast.get(by).ok_or("a voter")?;
+    let none = BTreeSet::new();
+    let few: BTreeSet<EntryId> = history
+        .made
+        .iter()
+        .filter(|_| dice.chance(8))
+        .map(|made| made.entry.header().id())
+        .collect();
+    let headers = if dice.chance(50) { &few } else { &none };
+    let mut failures = deliver(history, who, headers, dice, tally)?;
+    let key = history.key(by)?.public();
+    for root in history.roots.iter().take(3).copied().collect::<Vec<_>>() {
+        // The founding of a thing may be the entry that reached nobody.
+        if history.w.mesh.node(who)?.owner_of(&root)?.is_none() {
+            continue;
+        }
+        // It names a removal once, and goes on from there in the second.
+        for _ in 0..2 {
+            let set = disk(&history.w.mesh, who)?;
+            let rule = next_receipt_with(&set, key, root, &history.providers);
+            let stops = history.w.mesh.node(who)?.receipt_stops(&root)?;
+            let entry = match history.w.mesh.receipt(who, root) {
+                Ok(entry) => entry,
+                Err(_) if history.w.mesh.node(who)?.is_frozen(&key) => return Ok(failures),
+                Err(error) => return Err(error),
+            };
+            let Opened::Content(Content::Receipt(receipt)) = entry.open()? else {
+                return Err("no receipt".into());
+            };
+            let heads: BTreeSet<_> = receipt.heads().iter().copied().collect();
+            let removals: BTreeSet<_> = receipt.removals().iter().copied().collect();
+            if heads != rule.heads || removals != rule.removals {
+                let node = history.w.mesh.node(who)?;
+                failures.push(format!(
+                    "a receipt under {root} by {by}: heads beside the rule {:?}, removals {:?}",
+                    heads.symmetric_difference(&rule.heads).collect::<Vec<_>>(),
+                    removals
+                        .symmetric_difference(&rule.removals)
+                        .map(|id| (id, removals.contains(id), node.standing_of(id)))
+                        .collect::<Vec<_>>()
+                ));
+            }
+            for (chain, first) in &rule.left_out {
+                let stop = stops.iter().find(|stop| stop.chain == *chain);
+                if !stop.is_some_and(|stop| {
+                    first.contains(&stop.entry) && stop.reached == rule.reached.get(chain).copied()
+                }) {
+                    let node = history.w.mesh.node(who)?;
+                    let stands: Vec<_> = first.iter().map(|id| node.standing_of(id)).collect();
+                    failures.push(format!(
+                        "{chain} stops at {first:?}, which is {stands:?}, and {stop:?}"
+                    ));
+                }
+            }
+            tally.receipts = tally.receipts.saturating_add(1);
+            let named = u64::try_from(removals.len()).unwrap_or(u64::MAX);
+            tally.named = tally.named.saturating_add(named);
+        }
+    }
     Ok(failures)
 }
 
@@ -1475,7 +1573,7 @@ fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec
             *locked(&storage.fails_in) = None;
             if taken.is_err() {
                 if sessions.iter().any(|id| node.session(id).is_some())
-                    || !node.sign_ins(&history.w.owner).is_empty()
+                    || node.sign_ins(&history.w.owner).is_ok()
                 {
                     return Err("a stopped node answered".into());
                 }
@@ -1501,7 +1599,7 @@ fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec
 
 /// Hands the rules the set by one entry at a time. Some come as headers first,
 /// and some as headers alone.
-fn grown(set: &[Durable], ours: &BTreeSet<EntryId>, dice: &mut Dice, now: WallTime) -> Vec<String> {
+fn grown(set: &[Durable], ours: &BTreeSet<EntryId>, dice: &mut Dice, now: WallTime) -> Grown {
     let (mut told, mut arrivals): (Vec<Durable>, Vec<Durable>) = set
         .iter()
         .cloned()
@@ -1518,7 +1616,7 @@ fn grown(set: &[Durable], ours: &BTreeSet<EntryId>, dice: &mut Dice, now: WallTi
         let alone = dice.chance(8);
         arrivals.push(if alone { one.withheld() } else { one });
     }
-    given_back(&arrivals, now)
+    grow(&arrivals, now)
 }
 
 fn durable(made: &Made) -> Outcome<Durable> {
@@ -1649,7 +1747,10 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
         .iter()
         .map(durable)
         .collect::<Outcome<Vec<_>>>()?;
-    let ours: BTreeSet<EntryId> = set.iter().map(|one| one.header().id()).collect();
+    // The same statement made twice at one place is one entry. Kept twice, it
+    // could seem to lose its content when the second arrives as a header.
+    let mut ours = BTreeSet::new();
+    set.retain(|one| ours.insert(one.header().id()));
     set.extend(
         disk(&history.w.mesh, one)?
             .into_iter()
@@ -1693,13 +1794,19 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
         failures.extend(judge_proofs(&mut history, at, tally)?);
     }
     if dice.chance(50) {
-        failures.extend(grown(&set, &ours, &mut dice, now));
+        let grown = grown(&set, &ours, &mut dice, now);
+        failures.extend(grown.wrong);
+        for (why, seen) in grown.changed {
+            let count = tally.changed.entry(why).or_default();
+            *count = count.saturating_add(seen);
+        }
         tally.count("a history grown by one entry at a time");
     }
     if seed.is_multiple_of(10) {
         failures.extend(on_redb(&history, &mut dice, tally)?);
     }
     failures.extend(talk(&history, &mut dice, tally)?);
+    failures.extend(real_receipts(&mut history, &mut dice, tally)?);
     tally.histories = tally.histories.saturating_add(1);
     if failures.is_empty() {
         return Ok(());
@@ -1769,8 +1876,13 @@ fn every_node_judges_sessions_as_the_plain_function_does() -> Outcome {
         tally.failed,
         failures.len()
     );
-    for (ending, seen) in &tally.endings {
+    println!("receipts {}, naming {}", tally.receipts, tally.named);
+    for (ending, seen) in tally.endings.iter().chain(&tally.changed) {
         println!("  {ending}: {seen}");
+    }
+    for failure in &failures {
+        let lines = failure.lines().filter(|line| !line.starts_with("  "));
+        println!("{}", lines.take(4).collect::<Vec<_>>().join("\n"));
     }
     if let Some(shortest) = failures.iter().min_by_key(|failure| failure.len()) {
         println!("{shortest}");

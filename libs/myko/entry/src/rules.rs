@@ -12,18 +12,24 @@ use std::{collections::BTreeMap, error::Error};
 use crate::{
     bytes::{Malformed, Writer},
     content::{
-        ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, FoundPrincipal, Group,
-        Height, Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
+        ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, Finish,
+        FinishedTransactions, FoundPrincipal, Group, Height, Millis, Opened, Operation, Origin,
+        Receipt, Salt, Sealed, Seen, WallTime,
     },
     hash::Digest,
     header::{ChainHead, Link, Opens, Place, RootKind, RuleSet, Sequence, SignedHeader, Starts},
     id::{ChainId, EntryId, MigrationId, NodeId, PrincipalId, Root, ThingId},
     key::{Keypair, PublicKey, Signature, Signer as _},
     level::{CONTROL, Control, Majors},
+    mark::{Mark, StartId},
+    rounds::{
+        Declined, Finished, LatestVote, Memory, Message, Motion, OwnRound, Promise, Promised,
+        Proposal, RecordId, Term,
+    },
     sign_in::SignIn,
     strict::{
         Ballot, Cast, Decision, InvalidList, ListChangeRefused, ListProposal, ListVersion,
-        MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Signs, Vote,
+        MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Round, Signs, Vote,
     },
     subject::{EntityRef, Payload, Subject, TypeName},
 };
@@ -38,6 +44,26 @@ const VOTER: Roles = Roles {
 const RECEIPTS_ONLY: Roles = Roles {
     signs: Signs::Receipts,
     hosts_proof_page: false,
+};
+
+/// Marks of another start, and of another count.
+fn other_marks() -> [Mark; 2] {
+    [
+        Mark {
+            start: StartId([8; 16]),
+            ..MARK
+        },
+        Mark {
+            count: MARK.count.saturating_add(1),
+            ..MARK
+        },
+    ]
+}
+
+/// A signature whose voter nobody asks what it signed.
+const MARK: Mark = Mark {
+    start: StartId([7; 16]),
+    count: std::num::NonZeroU64::MIN,
 };
 
 fn key(seed: u8) -> Keypair {
@@ -113,6 +139,7 @@ fn change(edit: Edit, authority: Authority) -> Content {
         made_for: PrincipalId(digest("owner")),
         by: ActsBy::Designation(ListVersion::FIRST),
         group: Group([0xab; 16]),
+        origin: None,
         ty: TypeName::new("rules-test", "Note", 1),
         subject: Subject::Entity("note".into()),
         edit,
@@ -267,6 +294,119 @@ fn a_group_is_16_bytes() -> Outcome {
     Ok(())
 }
 
+fn from(origin: Origin) -> Result<Content, Box<dyn Error>> {
+    let Content::Change(mut content) = change(
+        fields(vec![field("field-one", Seen::default())])?,
+        Authority::Relaxed,
+    ) else {
+        return Err("a change is a change".into());
+    };
+    content.origin = Some(origin);
+    Ok(Content::Change(content))
+}
+
+/// Vectors: the content hash of one change with everything an origin can
+/// say, and of one statement of two finished transactions, each under a salt
+/// of zeros.
+#[test]
+fn an_origin_and_a_finish_read_back_and_reproduce_their_vectors() -> Outcome {
+    let operation = Operation {
+        command: "Rename".into(),
+        user: Some("user-one".into()),
+        undoes: Some("transaction-zero".into()),
+        client: Some("client-one".into()),
+        lineage: vec!["First".into(), "Rename".into()],
+    };
+    let bare = Operation {
+        user: None,
+        undoes: None,
+        client: None,
+        lineage: Vec::new(),
+        ..operation.clone()
+    };
+    let origin = |operation| Origin {
+        transaction: "transaction-one".into(),
+        operation,
+    };
+    for operation in [None, Some(bare)] {
+        let content = from(origin(operation))?;
+        assert_eq!(
+            Sealed::seal(&content, Salt([0; 32])).open()?,
+            Opened::Content(content)
+        );
+    }
+    let finish = |transaction: &str| Finish {
+        transaction: transaction.into(),
+        user: "user-one".into(),
+    };
+    let finished =
+        FinishedTransactions::new(node(1), vec![finish("two"), finish("one")]).ok_or("distinct")?;
+    for (content, vector) in [
+        (
+            from(origin(Some(operation)))?,
+            "blake3:f9f9cdcb7e67b739106f972c18b01acb7ae5494b3c65090d092773f56fd5848c",
+        ),
+        (
+            Content::FinishedTransactions(finished),
+            "blake3:5e364339abf1acda5cf3880b6b78741c2309d8ce219273bdfee0daa86564f9d0",
+        ),
+    ] {
+        let sealed = Sealed::seal(&content, Salt([0; 32]));
+        assert_eq!(sealed.open()?, Opened::Content(content));
+        assert_eq!(sealed.hash().0.to_string(), vector);
+    }
+    Ok(())
+}
+
+#[test]
+fn finished_transactions_are_named_once_in_order_and_never_none() -> Outcome {
+    let finish = |transaction: &str| Finish {
+        transaction: transaction.into(),
+        user: "user".into(),
+    };
+    assert_eq!(FinishedTransactions::new(node(1), Vec::new()), None);
+    assert_eq!(
+        FinishedTransactions::new(node(1), vec![finish("one"), finish("one")]),
+        None
+    );
+    // Two users can choose one id.
+    let other = Finish {
+        user: "other".into(),
+        ..finish("one")
+    };
+    let two = FinishedTransactions::new(node(1), vec![finish("one"), other.clone()])
+        .ok_or("two users")?;
+    assert_eq!(two.transactions(), [other, finish("one")]);
+    let two = Content::FinishedTransactions(two);
+    assert_eq!(
+        Sealed::seal(&two, Salt([0; 32])).open()?,
+        Opened::Content(two)
+    );
+    let content = Content::FinishedTransactions(
+        FinishedTransactions::new(node(1), vec![finish("aa"), finish("bb")]).ok_or("distinct")?,
+    );
+    assert_eq!(
+        open_edited(&content, |bytes| replace(bytes, b"bb", b"aa"))?,
+        Err(Malformed::Invalid("finished transactions are ordered"))
+    );
+    let one = Content::FinishedTransactions(
+        FinishedTransactions::new(node(1), vec![finish("aa")]).ok_or("one")?,
+    );
+    let listed = raw(|writer| {
+        writer.u64(1).text("aa").text("user");
+    });
+    let none = raw(|writer| {
+        writer.u64(0);
+    });
+    assert_eq!(
+        open_edited(&one, |bytes| replace(bytes, &listed, &none))?,
+        Err(Malformed::Invalid(
+            "a statement names at least one finished transaction"
+        ))
+    );
+    Ok(())
+}
+
 #[test]
 fn a_node_list_is_read_in_node_order() -> Outcome {
     let (one, two) = (member(1, VOTER), member(2, VOTER));
@@ -383,10 +523,18 @@ fn votes_are_named_once_in_voter_order() -> Outcome {
         list: ListVersion::FIRST,
         change: digest("change"),
     };
-    let votes = vec![ballot.vote(node(1), &key(1)), ballot.vote(node(2), &key(2))];
+    let votes = vec![
+        ballot.vote(&round(), node(1), MARK, &key(1)),
+        ballot.vote(&round(), node(2), MARK, &key(2)),
+    ];
     let strict = change(
         fields(vec![field("field-one", Seen::default())])?,
-        Authority::Strict(Decision::new(RecordVersion(1), ListVersion::FIRST, votes)),
+        Authority::Strict(Decision::new(
+            RecordVersion(1),
+            ListVersion::FIRST,
+            round(),
+            votes,
+        )),
     );
     let opened = open_edited(&strict, |bytes| {
         replace(
@@ -431,6 +579,51 @@ fn receipt_heads_are_named_once_in_chain_order() -> Outcome {
         opened,
         Err(Malformed::Invalid("heads are ordered by chain"))
     ));
+    Ok(())
+}
+
+#[test]
+fn a_receipt_names_removals_once_in_id_order() -> Outcome {
+    let mut removals = ["one removal", "another"].map(|name| EntryId(digest(name)));
+    let receipt = Receipt::new(
+        PrincipalId(digest("owner")),
+        ListVersion::FIRST,
+        node(1),
+        Vec::new(),
+        WallTime(7),
+    )
+    .ok_or("no heads")?
+    .naming([removals.as_slice(), &removals].concat());
+    removals.sort_unstable();
+    assert_eq!(receipt.removals(), removals);
+    let [low, high] = removals.map(|removal| removal.to_string());
+    let receipt = Content::Receipt(receipt);
+    // The heads, the removals and the time end the content.
+    let layout = raw(|writer| {
+        writer.u64(0).u64(2).text(&low).text(&high).u64(7);
+    });
+    let sealed = Sealed::seal(&receipt, Salt([0; 32]));
+    assert!(sealed.bytes.ends_with(&layout));
+    assert_eq!(
+        sealed.hash().0.to_string(),
+        "blake3:7ebf06d45c56fd0ca745e380f0afb884e0a24f8ce4071b5e70ca545777af035a"
+    );
+    let swapped = raw(|writer| {
+        writer.text(&high).text(&low);
+    });
+    let twice = raw(|writer| {
+        writer.text(&low).text(&low);
+    });
+    let in_order = raw(|writer| {
+        writer.text(&low).text(&high);
+    });
+    for wrong in [swapped, twice] {
+        let opened = open_edited(&receipt, |bytes| replace(bytes, &in_order, &wrong))?;
+        assert_eq!(
+            opened,
+            Err(Malformed::Invalid("removals are ordered by id"))
+        );
+    }
     Ok(())
 }
 
@@ -615,11 +808,11 @@ fn a_change_and_a_removal_reproduce_their_vectors() -> Outcome {
     for (edit, vector) in [
         (
             fields(vec![field("field-one", seen.clone())])?,
-            "blake3:28c7daecdebe0a8577b706880b347a088275bd3b1d23c2e127bdf562f543fbee",
+            "blake3:dfd168fd82cf3bdea6c1aad492c801f42c8c8f7cc5cf4222e5bb6b42e43814e1",
         ),
         (
             Edit::Remove(seen),
-            "blake3:f949a17b6169d3f9444041aa8a25cb6cc14f4e0bf2661fa1465e4fadf091c5e4",
+            "blake3:efa916e05d90666c2fa9926beec175aa8253b009523d448ed7db8463e520e301",
         ),
     ] {
         let content = change(edit, Authority::Relaxed);
@@ -644,14 +837,14 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(1).u64(2);
             }),
-            "blake3:40bda6b1ad85e0041b2eed4c34af4d53b1dc9833bf6bfd5dff52a0b9232c8584",
+            "blake3:44df785a6f7fc9652208b85150515d4f231a957b3f76c65d29887090250b362e",
         ),
         (
             ActsBy::Statement(statement),
             raw(|writer| {
                 writer.tag(2).text(&named);
             }),
-            "blake3:268c621e83fc9fd8b25c0a144fc6d9b144b1f531eded5d3df224176ec26fc3cf",
+            "blake3:35658e9457ee4471404f447383dbb54438b2f3f0525076bc3804cd79665b087b",
         ),
         (
             ActsBy::Grant {
@@ -661,7 +854,7 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(3).text(&named).u64(2);
             }),
-            "blake3:ac59791a22b97d79fe2edd453d9c6d699c1e278f7c81a32c5da4ffc79fb09b12",
+            "blake3:34f42ae57d4367472ef0196f3fff763447129441c08675f23f1f437392cf5d94",
         ),
         (
             ActsBy::Session {
@@ -672,7 +865,7 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(4).text(&named).tag(0).tag(0);
             }),
-            "blake3:bd791cda90a187f0edc5b132134abc3b89eb1d4cd090f78698435f295b6dec55",
+            "blake3:f6c76bc481f20b1ee3aebeabc49c688024b88d1973f85ca74d34b86463a6c490",
         ),
         (
             ActsBy::Session {
@@ -689,7 +882,7 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
                 writer.tag(4).text(&named).tag(1).text(&named).tag(1);
                 writer.text(&named).text(&named).text(&named).text("a.b.c");
             }),
-            "blake3:6ec34e5d8b8119a0bd46f7a7c5ea740e084783566ff927d72f7491e96c65ace6",
+            "blake3:58f773d9e02ed3a8f3417d74ac040e6f1c47363a11f0d3e46f867eb1779a1fa7",
         ),
     ] {
         let Content::Change(mut change) = change(Edit::Remove(Seen::default()), Authority::Relaxed)
@@ -832,6 +1025,13 @@ fn an_entry_id_covers_the_signature_and_a_founded_id_does_not() -> Outcome {
     Ok(())
 }
 
+fn round() -> Round {
+    Round {
+        number: 1,
+        proposer: node(1),
+    }
+}
+
 fn ballot() -> Ballot {
     Ballot {
         owner: PrincipalId(digest("owner")),
@@ -904,8 +1104,8 @@ fn a_ballot_covers_every_field() -> Outcome {
     ];
     for (field, ballot) in &changed {
         assert_ne!(
-            ballot.signing_bytes(),
-            base.signing_bytes(),
+            ballot.signing_bytes(&round(), &MARK),
+            base.signing_bytes(&round(), &MARK),
             "the ballot does not cover its {field}"
         );
     }
@@ -927,15 +1127,439 @@ fn a_ballot_covers_every_field() -> Outcome {
     );
 
     let list = voters(&[1])?;
-    let vote = base.vote(node(1), &key(1));
-    assert_eq!(list.verify_majority(&base, &[vote]), Ok(()));
+    let vote = base.vote(&round(), node(1), MARK, &key(1));
+    assert_eq!(list.verify_majority(&base, &round(), &[vote]), Ok(()));
     for (field, ballot) in &changed {
         assert_eq!(
-            list.verify_majority(ballot, &[vote]),
+            list.verify_majority(ballot, &round(), &[vote]),
             Err(MajorityRefused::BadSignature(node(1))),
             "a vote held for a ballot with another {field}"
         );
     }
+    for mark in other_marks() {
+        let altered = Vote { mark, ..vote };
+        assert!(!base.is_voted(&round(), &altered, &key(1).public()));
+        assert_eq!(
+            list.verify_majority(&base, &round(), &[altered]),
+            Err(MajorityRefused::BadSignature(node(1)))
+        );
+    }
+    Ok(())
+}
+
+/// A vote cast in one round proves nothing in another, so votes from two
+/// rounds never make one majority.
+#[test]
+fn a_majority_votes_in_one_round() -> Outcome {
+    let list = voters(&[1, 2, 3])?;
+    let ballot = ballot();
+    let two = Round {
+        number: 2,
+        ..round()
+    };
+    let other_proposer = Round {
+        proposer: node(2),
+        ..round()
+    };
+    let one = ballot.vote(&round(), node(1), MARK, &key(1));
+    for other in [two, other_proposer] {
+        let votes = [one, ballot.vote(&other, node(2), MARK, &key(2))];
+        assert_eq!(
+            list.verify_majority(&ballot, &round(), &votes),
+            Err(MajorityRefused::BadSignature(node(2)))
+        );
+        assert_eq!(
+            list.verify_majority(&ballot, &other, &votes),
+            Err(MajorityRefused::BadSignature(node(1)))
+        );
+    }
+    Ok(())
+}
+
+fn motion(subject: &str, value: &str) -> Result<Motion, Box<dyn Error>> {
+    Ok(Motion {
+        ty: TypeName::new("rules-test", "Note", 1),
+        subject: Subject::Entity(subject.into()),
+        edit: fields(vec![FieldEdit {
+            value: Some(Payload::new(value.as_bytes().to_vec())),
+            ..field("field-one", Seen::default())
+        }])?,
+        ready: Vec::new(),
+    })
+}
+
+fn term(motion: &Motion) -> Term {
+    Term {
+        owner: PrincipalId(digest("owner")),
+        record: motion.record(Root::Thing(ThingId(digest("thing")))),
+        list: ListVersion::FIRST,
+        round: round(),
+    }
+}
+
+fn finished(motion: &Motion, version: u64, signers: &[u8]) -> Finished {
+    let term = term(motion);
+    let version = RecordVersion(version);
+    let ballot = motion.ballot(term.owner, term.record.root(), version, term.list);
+    let votes = signers
+        .iter()
+        .map(|seed| ballot.vote(&term.round, node(*seed), MARK, &key(*seed)))
+        .collect();
+    Finished {
+        motion: motion.clone(),
+        decision: Decision::new(version, term.list, term.round, votes),
+    }
+}
+
+/// A finished record is checked from itself and the list it names.
+#[test]
+fn a_finished_record_proves_itself_to_one_list() -> Outcome {
+    let nodes = voters(&[1, 2, 3])?;
+    let motion = motion("note", "x")?;
+    let Term {
+        owner,
+        record,
+        list,
+        ..
+    } = term(&motion);
+    let second = list.next().ok_or("a second list")?;
+    let whole = finished(&motion, 1, &[1, 2]);
+    assert_eq!(whole.verify(owner, record.root(), &nodes, list), Ok(()));
+    assert_eq!(
+        whole.verify(owner, record.root(), &nodes, second),
+        Err(MajorityRefused::OtherList(list))
+    );
+    assert_eq!(
+        finished(&motion, 1, &[1]).verify(owner, record.root(), &nodes, list),
+        Err(MajorityRefused::Minority {
+            signed: 1,
+            voters: 3
+        })
+    );
+    Ok(())
+}
+
+/// A promise is signed over the whole term and the vote it shows.
+#[test]
+fn a_promise_covers_every_field() -> Outcome {
+    let base = term(&motion("note", "x")?);
+    let vote = LatestVote {
+        record: RecordVersion(1),
+        list: base.list,
+        round: base.round,
+        change: digest("change"),
+    };
+    let promise = base.promise(node(1), Some(vote), MARK, &key(1));
+    assert!(base.is_promised(&promise, &key(1).public()));
+    let second = base.list.next().ok_or("a second list")?;
+    let raised = Round {
+        number: 2,
+        ..base.round
+    };
+    let terms = [
+        Term {
+            owner: PrincipalId(digest("other")),
+            ..base.clone()
+        },
+        Term {
+            record: motion("other", "x")?.record(base.record.root()),
+            ..base.clone()
+        },
+        Term {
+            list: second,
+            ..base.clone()
+        },
+        Term {
+            round: raised,
+            ..base.clone()
+        },
+    ];
+    for other in terms {
+        assert!(!other.is_promised(&promise, &key(1).public()), "{other:?}");
+    }
+    let shown = [
+        None,
+        Some(LatestVote {
+            record: RecordVersion(2),
+            ..vote
+        }),
+        Some(LatestVote {
+            list: second,
+            ..vote
+        }),
+        Some(LatestVote {
+            round: raised,
+            ..vote
+        }),
+        Some(LatestVote {
+            change: digest("other"),
+            ..vote
+        }),
+    ];
+    for latest in shown {
+        let altered = Promise { latest, ..promise };
+        assert!(!base.is_promised(&altered, &key(1).public()), "{altered:?}");
+    }
+    for mark in other_marks() {
+        let altered = Promise { mark, ..promise };
+        assert!(!base.is_promised(&altered, &key(1).public()), "{altered:?}");
+    }
+    let lent = Promise {
+        voter: node(2),
+        ..promise
+    };
+    assert!(!base.is_promised(&lent, &key(1).public()));
+
+    let nodes = voters(&[1, 2, 3])?;
+    let two = base.promise(node(2), None, MARK, &key(2));
+    assert_eq!(base.verify_promises(&nodes, &[promise, two]), Ok(()));
+    assert_eq!(
+        base.verify_promises(&nodes, &[promise, promise]),
+        Err(MajorityRefused::VotedTwice(node(1)))
+    );
+    assert_eq!(
+        base.verify_promises(&nodes, &[two]),
+        Err(MajorityRefused::Minority {
+            signed: 1,
+            voters: 3
+        })
+    );
+    Ok(())
+}
+
+/// One record has one line of versions, whatever major a change names it at.
+/// The forms of a control type are records apart.
+#[test]
+fn a_record_has_one_name_at_every_major() -> Outcome {
+    let root = Root::Thing(ThingId(digest("thing")));
+    let id = |package: &str, major| {
+        let ty = TypeName::new(package, "Type", major);
+        let end = EntityRef {
+            ty: ty.clone(),
+            id: "end".into(),
+        };
+        let subject = Subject::Edge {
+            from: end.clone(),
+            to: end,
+        };
+        RecordId::new(root, &ty, &subject)
+    };
+    assert_eq!(id("rules-test", 1), id("rules-test", 2));
+    assert_ne!(id("rules-test", 1), id("other", 1));
+    assert_ne!(id(CONTROL, 1), id(CONTROL, 2));
+    let one = id("rules-test", 7);
+    assert_eq!(RecordId::from_bytes(&one.to_bytes())?, one);
+    let named = raw(|writer| {
+        writer
+            .text(&root.to_string())
+            .text("rules-test")
+            .text("Type")
+            .u32(0);
+    });
+    let mut wrong = one.to_bytes();
+    let at = wrong
+        .windows(named.len())
+        .position(|window| window == named)
+        .ok_or("the record names its type")?;
+    let major = at + named.len() - 1;
+    *wrong.get_mut(major).ok_or("a major")? = 1;
+    assert!(matches!(
+        RecordId::from_bytes(&wrong),
+        Err(Malformed::Invalid("a record is named at no major"))
+    ));
+    Ok(())
+}
+
+fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
+    let (x, y) = (motion("note", "x")?, motion("note", "y")?);
+    let term = term(&x);
+    let latest = LatestVote {
+        record: RecordVersion(2),
+        list: term.list,
+        round: term.round,
+        change: x.hash(),
+    };
+    let below = finished(&y, 1, &[1, 2]);
+    let promise = term.promise(node(2), Some(latest), MARK, &key(2));
+    let vote = x
+        .ballot(term.owner, term.record.root(), RecordVersion(2), term.list)
+        .vote(&term.round, node(1), MARK, &key(1));
+    let declined = [
+        Declined::At(Some(term.round)),
+        Declined::At(None),
+        Declined::Finished(Box::new(below.clone())),
+    ];
+    let level = reads::level(&[("package-one", 2), ("package-two", 3)], &[1, 2])?;
+    let mut all = vec![
+        Message::Prepare { term: term.clone() },
+        Message::Promised {
+            term: term.clone(),
+            promised: Box::new(Promised {
+                promise,
+                motion: Some(x.clone()),
+                finished: Some(below.clone()),
+            }),
+        },
+        Message::Propose(Box::new(Proposal {
+            term: term.clone(),
+            record: RecordVersion(2),
+            motion: x,
+            below: Some(below),
+            promises: vec![promise, term.promise(node(1), None, MARK, &key(1))],
+            vote,
+        })),
+        Message::Voted {
+            term: term.clone(),
+            vote,
+        },
+    ];
+    all.extend(declined.into_iter().map(|why| Message::Declined {
+        term: term.clone(),
+        why,
+    }));
+    let vote = LatestVote {
+        change: level.hash(),
+        ..latest
+    };
+    all.extend([
+        Message::Promised {
+            term: term.clone(),
+            promised: Box::new(Promised {
+                promise: term.promise(node(2), Some(vote), MARK, &key(2)),
+                motion: Some(level.clone()),
+                finished: None,
+            }),
+        },
+        Message::AskReads {
+            term: term.clone(),
+            packages: vec!["package-one".into(), "package-two".into()],
+            below: None,
+        },
+        Message::AskReads {
+            term: term.clone(),
+            packages: vec!["package-one".into()],
+            below: Some(Box::new(finished(&level, 1, &[1, 2]))),
+        },
+        Message::Reads {
+            term: term.clone(),
+            stated: level.ready.first().cloned(),
+        },
+        Message::Reads { term, stated: None },
+    ]);
+    Ok(all)
+}
+
+/// Every message has one form in bytes. The vector is the hash of all of
+/// them, one after another.
+#[test]
+fn messages_reproduce_their_vector() -> Outcome {
+    let mut all = Vec::new();
+    for message in messages()? {
+        let bytes = message.encode();
+        assert_eq!(Message::decode(&bytes)?, message);
+        for end in 0..bytes.len() {
+            assert!(
+                bytes
+                    .get(..end)
+                    .is_some_and(|part| Message::decode(part).is_err())
+            );
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(Message::decode(&longer).is_err());
+        all.extend(bytes);
+    }
+    assert_eq!(
+        Digest::of("vector", &all).to_string(),
+        "blake3:37dc3d4bccf8b9af9bfec2985d5fbeeb382889058a7574a7fbb9251d992ad622"
+    );
+    Ok(())
+}
+
+/// What a voter keeps is read back whole, or not at all.
+#[test]
+fn what_a_voter_keeps_survives_or_is_refused() -> Outcome {
+    let x = motion("note", "x")?;
+    let term = term(&x);
+    let own = OwnRound {
+        list: term.list,
+        round: term.round,
+    };
+    let memory = Memory {
+        promised: Some(own),
+        latest: Some((
+            LatestVote {
+                record: RecordVersion(2),
+                list: term.list,
+                round: term.round,
+                change: x.hash(),
+            },
+            x.clone(),
+            WallTime(7),
+        )),
+        finished: Some(finished(&x, 1, &[1, 2])),
+    };
+    for memory in [memory.clone(), Memory::default()] {
+        assert_eq!(Memory::decode(&memory.encode())?, memory);
+    }
+    let bytes = memory.encode();
+    for at in 0..bytes.len() {
+        let mut damaged = bytes.clone();
+        *damaged.get_mut(at).ok_or("a byte")? ^= 1;
+        assert!(Memory::decode(&damaged).is_err(), "byte {at}");
+    }
+    assert_eq!(
+        Digest::of("vector", &bytes).to_string(),
+        "blake3:5ad8cfb84f5c1a3aa37e6e4543c58f08b76d9aaf8a58388b67a747ca6e5dd816"
+    );
+    // So does the count of what it signed.
+    let bytes = MARK.encode();
+    assert_eq!(Mark::decode(&bytes)?, MARK);
+    for at in 0..bytes.len() {
+        let mut damaged = bytes.clone();
+        *damaged.get_mut(at).ok_or("a byte")? ^= 1;
+        assert!(Mark::decode(&damaged).is_err(), "byte {at}");
+    }
+    assert!(Mark::is_name(&MARK.name()));
+    assert!(
+        !Mark::is_name(&term.record.to_bytes()) && !Mark::is_name(&term.record.round_to_bytes())
+    );
+    let [other_start, later] = other_marks();
+    assert_ne!(MARK.name(), other_start.name());
+    assert_eq!(MARK.name(), later.name());
+    // Its own round stands apart, under a name of its own.
+    let bytes = own.encode();
+    assert_eq!(OwnRound::decode(&bytes)?, own);
+    for at in 0..bytes.len() {
+        let mut damaged = bytes.clone();
+        *damaged.get_mut(at).ok_or("a byte")? ^= 1;
+        assert!(OwnRound::decode(&damaged).is_err(), "byte {at}");
+    }
+    assert!(Memory::decode(&bytes).is_err() && OwnRound::decode(&memory.encode()).is_err());
+    let (memory_name, round_name) = (term.record.to_bytes(), term.record.round_to_bytes());
+    assert_eq!(RecordId::round_from_bytes(&round_name)?, term.record);
+    assert!(RecordId::from_bytes(&round_name).is_err());
+    assert!(RecordId::round_from_bytes(&memory_name).is_err());
+    Ok(())
+}
+
+/// Vectors: what a vote and a promise sign.
+#[test]
+fn a_vote_and_a_promise_reproduce_their_vectors() -> Outcome {
+    let x = motion("note", "x")?;
+    let term = term(&x);
+    let vote = x
+        .ballot(term.owner, term.record.root(), RecordVersion(1), term.list)
+        .vote(&term.round, node(1), MARK, &key(1));
+    assert_eq!(
+        vote.signature.to_string(),
+        "ed25519:1a18dccb9e4e539feb08190b9f219f77e358c96745ec8a56ff533b72117c4322774e27509098635f86258756f3f76e7de96357884d8549269c7d3e6ff901a50e"
+    );
+    let promise = term.promise(node(1), None, MARK, &key(1));
+    assert_eq!(
+        promise.signature.to_string(),
+        "ed25519:f2f048812d37895fbaba844ca62187baf323c44442685045d7cfaf87de26704f560347212b2811f8278d416cc662f2e10551eded65c0b8dc5355f0581fd58e01"
+    );
     Ok(())
 }
 
@@ -943,14 +1567,20 @@ fn a_ballot_covers_every_field() -> Outcome {
 fn only_a_voter_on_the_list_votes() -> Outcome {
     let list = NodeList::new(vec![member(1, VOTER), member(2, RECEIPTS_ONLY)])?;
     let ballot = ballot();
-    let votes = [ballot.vote(node(1), &key(1)), ballot.vote(node(2), &key(2))];
+    let votes = [
+        ballot.vote(&round(), node(1), MARK, &key(1)),
+        ballot.vote(&round(), node(2), MARK, &key(2)),
+    ];
     assert_eq!(
-        list.verify_majority(&ballot, &votes),
+        list.verify_majority(&ballot, &round(), &votes),
         Err(MajorityRefused::NotAVoter(node(2)))
     );
-    let outsider = [ballot.vote(node(1), &key(1)), ballot.vote(node(3), &key(3))];
+    let outsider = [
+        ballot.vote(&round(), node(1), MARK, &key(1)),
+        ballot.vote(&round(), node(3), MARK, &key(3)),
+    ];
     assert_eq!(
-        list.verify_majority(&ballot, &outsider),
+        list.verify_majority(&ballot, &round(), &outsider),
         Err(MajorityRefused::NotAVoter(node(3)))
     );
     Ok(())
@@ -960,17 +1590,17 @@ fn only_a_voter_on_the_list_votes() -> Outcome {
 fn a_voter_votes_once_and_with_its_own_key() -> Outcome {
     let list = voters(&[1, 2, 3])?;
     let ballot = ballot();
-    let once = ballot.vote(node(1), &key(1));
+    let once = ballot.vote(&round(), node(1), MARK, &key(1));
     assert_eq!(
-        list.verify_majority(&ballot, &[once, once]),
+        list.verify_majority(&ballot, &round(), &[once, once]),
         Err(MajorityRefused::VotedTwice(node(1)))
     );
     let borrowed = Vote {
         voter: node(2),
-        signature: once.signature,
+        ..once
     };
     assert_eq!(
-        list.verify_majority(&ballot, &[once, borrowed]),
+        list.verify_majority(&ballot, &round(), &[once, borrowed]),
         Err(MajorityRefused::BadSignature(node(2)))
     );
     Ok(())
@@ -981,7 +1611,7 @@ fn a_voter_votes_once_and_with_its_own_key() -> Outcome {
 #[test]
 fn a_majority_is_more_than_half_of_the_voters() -> Outcome {
     let ballot = ballot();
-    let vote = |seed: u8| ballot.vote(node(seed), &key(seed));
+    let vote = |seed: u8| ballot.vote(&round(), node(seed), MARK, &key(seed));
 
     let few_voters = NodeList::new(vec![
         member(1, VOTER),
@@ -989,18 +1619,21 @@ fn a_majority_is_more_than_half_of_the_voters() -> Outcome {
         member(3, RECEIPTS_ONLY),
     ])?;
     assert_eq!(few_voters.voters(), 1);
-    assert_eq!(few_voters.verify_majority(&ballot, &[vote(1)]), Ok(()));
+    assert_eq!(
+        few_voters.verify_majority(&ballot, &round(), &[vote(1)]),
+        Ok(())
+    );
 
     let four = voters(&[1, 2, 3, 4])?;
     assert_eq!(
-        four.verify_majority(&ballot, &[vote(1), vote(2)]),
+        four.verify_majority(&ballot, &round(), &[vote(1), vote(2)]),
         Err(MajorityRefused::Minority {
             signed: 2,
             voters: 4
         })
     );
     assert_eq!(
-        four.verify_majority(&ballot, &[vote(1), vote(2), vote(3)]),
+        four.verify_majority(&ballot, &round(), &[vote(1), vote(2), vote(3)]),
         Ok(())
     );
     Ok(())
@@ -1051,12 +1684,15 @@ fn every_voter_signs_receipts() {
     assert!(!RECEIPTS_ONLY.votes());
 }
 
-fn strict() -> Authority {
-    Authority::Strict(Decision::new(
-        RecordVersion(1),
-        ListVersion::FIRST,
-        Vec::new(),
-    ))
+fn no_votes() -> Decision {
+    Decision::new(RecordVersion(1), ListVersion::FIRST, round(), Vec::new())
+}
+
+fn a_level() -> Authority {
+    Authority::Level {
+        decision: no_votes(),
+        ready: Vec::new(),
+    }
 }
 
 /// A change of a control type by `node(1)`.
@@ -1066,6 +1702,7 @@ fn control((ty, subject): (TypeName, Subject), edit: Edit, authority: Authority)
         made_for: PrincipalId(digest("owner")),
         by: ActsBy::Designation(ListVersion::FIRST),
         group: Group([0xab; 16]),
+        origin: None,
         ty,
         subject,
         edit,
@@ -1090,7 +1727,7 @@ fn stating(all: &[(&str, u32)]) -> Result<Edit, Box<dyn Error>> {
 fn a_level_is_a_strict_decision_of_the_one_record() -> Outcome {
     let edit = stating(&[("rules-test", 2)])?;
     assert_eq!(
-        Control::of(&control(Control::levels(), edit.clone(), strict()))?,
+        Control::of(&control(Control::levels(), edit.clone(), a_level()))?,
         Some(Control::Levels(majors(&[("rules-test", 2)])?))
     );
     assert_eq!(
@@ -1099,14 +1736,16 @@ fn a_level_is_a_strict_decision_of_the_one_record() -> Outcome {
             edit.clone(),
             Authority::Relaxed
         )),
-        Err(Malformed::Invalid("a level is a strict decision"))
+        Err(Malformed::Invalid(
+            "a level is a decision with what the voters read"
+        ))
     );
     let (ty, _) = Control::levels();
     assert_eq!(
         Control::of(&control(
             (ty, Subject::Entity("other".into())),
             edit,
-            strict()
+            a_level()
         )),
         Err(Malformed::Invalid("a root has one level record"))
     );
@@ -1115,7 +1754,7 @@ fn a_level_is_a_strict_decision_of_the_one_record() -> Outcome {
 
 #[test]
 fn a_stated_major_is_four_bytes_and_is_never_taken_back() -> Outcome {
-    let of = |edit| Control::of(&control(Control::levels(), edit, strict()));
+    let of = |edit| Control::of(&control(Control::levels(), edit, a_level()));
     for value in [None, Some(&b"\0\0\x02"[..]), Some(b"\0\0\0\0\x02")] {
         let edit = fields(vec![FieldEdit {
             field: "rules-test".into(),
@@ -1143,7 +1782,7 @@ fn no_level_governs_the_control_types() -> Outcome {
         seen: Seen::default(),
     }])?;
     assert_eq!(
-        Control::of(&control(Control::levels(), edit, strict())),
+        Control::of(&control(Control::levels(), edit, a_level())),
         Err(Malformed::Invalid("no level governs the control types"))
     );
     Ok(())
@@ -1203,14 +1842,14 @@ fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
     let level = control(
         Control::levels(),
         stating(&[("package-one", 2), ("package-two", 0x0102_0304)])?,
-        strict(),
+        a_level(),
     );
     assert_eq!(
         Sealed::seal(&Content::Change(Box::new(level)), Salt([0; 32]))
             .hash()
             .0
             .to_string(),
-        "blake3:a4e9c8ba106e1af4b9f3bdc6c2fba759080062fa4a76ec3f69637b2ee164b511"
+        "blake3:6b5ad4d1ed5e236df2d241282f9c0e65fb7bb110091f584c89cedba1ee23c306"
     );
     let root = Root::Thing(ThingId(digest("thing")));
     let id = MigrationId::of(&root, "package-one", 2);
@@ -1251,3 +1890,5 @@ fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
     }
     Ok(())
 }
+
+mod reads;

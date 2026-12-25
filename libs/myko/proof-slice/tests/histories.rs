@@ -4,8 +4,9 @@
 //! Each history is a set of entries drawn at random: statements with and
 //! without a start and an end, writes under them, removals that name right
 //! and wrong entries, receipts, lendings and their acceptances, node-key
-//! statements, level decisions with and without a majority, and forks of any
-//! chain. Three nodes take the set, each in its own order, some entries as a
+//! statements, level decisions with and without a majority, versions of a
+//! strict record that several nodes say again, entries in a form of a later
+//! build, garbage, and forks of any chain. Three nodes take the set, each in its own order, some entries as a
 //! header first, with restarts, with restarts on a disk whose shelves are
 //! stale, and with a clock that moves both ways. A fourth is never handed
 //! the content of some entries. A fifth joins last and is handed each entry
@@ -19,7 +20,9 @@
 //! node, so its answer is compared with [`mod@plain`], which shares nothing.
 //! Then, the node that holds headers knows less than the others and never
 //! says otherwise. Last, the set grows by one entry at a time in an order of
-//! its own, and no entry that a removal cut is shown again.
+//! its own. No entry that a removal cut is shown again, and no settled answer
+//! changes but for a removal or a fork, or for a later version when an earlier
+//! copy of the same one is known.
 //!
 //! `MYKO_HISTORIES` sets how many histories run, and `MYKO_HISTORY_THREADS`
 //! on how many threads.
@@ -32,19 +35,21 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, ChainHead, ChainId, Content, Delivery, Durable, Entry, EntryId, Grant,
-    Holder, Lending, LendingAccepted, Link, ListVersion, NodeKey, Opened, Opens, Place, Placed,
-    PrincipalId, PublicKey, Receipt, Removal, Removed, Roles, Root, Scope, Sequence, Signer as _,
-    Signs, Statement, Subject, Unverified, WallTime,
+    Access, ActsBy, ActsFor, Authority, ChainHead, ChainId, Content, Delivery, Durable, Entry,
+    EntryId, Grant, Holder, Lending, LendingAccepted, Link, ListVersion, NodeKey, Opened, Opens,
+    Place, Placed, PrincipalId, PublicKey, Receipt, RecordVersion, Removal, Removed, Roles, Root,
+    Scope, Sequence, Signer as _, Signs, Statement, Subject, Unverified, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
-use myko_node::{HeadReading, Lapse, LevelReading, Refusal, Standing, Verdict, standing};
+use myko_node::{
+    Awaiting, Draft, HeadReading, Lapse, LevelReading, Refusal, Standing, Verdict, standing,
+};
 use myko_proof_slice::{
-    EVERY_ROLE, Outcome, Who, World,
-    finality::given_back,
-    head_of, note,
+    EVERY_ROLE, Outcome, Rewrite, Who, World, edited,
+    finality::grow,
+    garble, head_of, note,
     plain::{Plain, plain},
-    reference, relaxed,
+    reference, relaxed, renew,
 };
 
 /// Histories in an ordinary test run. The evidence run sets many more.
@@ -150,6 +155,8 @@ struct History {
     statements: Vec<Stated>,
     acceptances: Vec<Entry>,
     removals: Vec<(Entry, usize)>,
+    /// The value of each strict version of one record, in order.
+    versions: Vec<Draft>,
     written: u64,
 }
 
@@ -205,6 +212,7 @@ impl History {
             statements: Vec::new(),
             acceptances: Vec::new(),
             removals: Vec::new(),
+            versions: Vec::new(),
             written: 0,
         })
     }
@@ -237,7 +245,14 @@ impl History {
             .entry((by, root))
             .or_insert_with(|| vec![Vec::new()]);
         let chosen = dice.below(branches.len());
-        self.sign_on(chosen, (by, root), content, name)
+        // Now and then a later build writes it in a form of its own, or it is
+        // garbage.
+        let (edit, name): (Option<Rewrite>, _) = match dice.below(100) {
+            0..=2 => (Some(renew), format!("{name}, in a later form")),
+            3..=4 => (Some(garble), format!("{name}, as garbage")),
+            _ => (None, name),
+        };
+        self.sign_on(chosen, (by, root), content, name, edit)
     }
 
     /// Signs `content` at the end of one branch of a chain.
@@ -247,6 +262,7 @@ impl History {
         (by, root): (usize, usize),
         content: &Content,
         name: String,
+        edit: Option<Rewrite>,
     ) -> Outcome<Entry> {
         let who = self.who(by)?;
         let key = self.w.mesh.key(who)?.public();
@@ -260,7 +276,10 @@ impl History {
             None => Place::First { key, opens },
             Some(last) => Place::Next(Link::after(&head_of(last)?).ok_or("the chain is full")?),
         };
-        let entry = self.w.mesh.forge_at(who, place, content)?;
+        let mut entry = self.w.mesh.forge_at(who, place, content)?;
+        if let Some(edit) = edit {
+            entry = edited(&entry, &self.w.mesh.key(who)?, edit)?;
+        }
         branch.push(entry.clone());
         self.made.push(Made {
             name,
@@ -325,6 +344,7 @@ impl History {
             line,
             &Content::Change(Box::new(change)),
             format!("{step}: a second entry beside a removal by {by}"),
+            None,
         )?;
         Ok(())
     }
@@ -593,6 +613,81 @@ impl History {
         Ok(())
     }
 
+    /// A version of a strict record: the next one, or an older one again. A
+    /// voter, a holder or the person carries it, each on its own chain. Most
+    /// have the votes of a majority. Some have one vote, and some name a later
+    /// list. Now and then the voters break their word, and a version has
+    /// another value.
+    fn decide(&mut self, dice: &mut Dice, step: usize) -> Outcome {
+        self.written = self.written.wrapping_add(1);
+        let fresh = relaxed("x", "f", &self.written.to_be_bytes())?;
+        let version = if self.versions.is_empty() || dice.chance(45) {
+            self.versions.push(fresh.clone());
+            self.versions.len()
+        } else {
+            dice.below(self.versions.len()).saturating_add(1)
+        };
+        let mut draft = if dice.chance(4) {
+            fresh
+        } else {
+            self.versions
+                .get(version.saturating_sub(1))
+                .ok_or("a version")?
+                .clone()
+        };
+        let mut voters = VOTERS.to_vec();
+        dice.shuffle(&mut voters);
+        voters.truncate(dice.pick(&[2, 2, 2, 2, 3, 3, 1])?);
+        let cast = voters
+            .iter()
+            .map(|voter| self.who(*voter))
+            .collect::<Outcome<Vec<_>>>()?;
+        let record = RecordVersion(u64::try_from(version)?);
+        draft.authority =
+            self.w
+                .mesh
+                .decide(self.w.owner, self.w.project, &draft, record, &cast)?;
+        let mut list = ListVersion::FIRST;
+        if dice.chance(6) {
+            list = list.next().ok_or("a second list")?;
+        }
+        if let Authority::Strict(decision) = &mut draft.authority {
+            decision.list = list;
+        }
+        let stated = dice.pick(&self.statements)?;
+        let under = stated.entry.header().id();
+        let (by, made_for, acts_by) = match stated.kind {
+            Kind::Node(holder) => (
+                *HOLDERS.get(holder).ok_or("a holder")?,
+                self.w.owner,
+                ActsBy::Statement(under),
+            ),
+            Kind::Person => (
+                PERSON,
+                self.person,
+                ActsBy::Grant {
+                    grant: under,
+                    list: ListVersion::FIRST,
+                },
+            ),
+            Kind::Lending(_) => (
+                dice.pick(&VOTERS)?,
+                self.w.owner,
+                ActsBy::Designation(ListVersion::FIRST),
+            ),
+        };
+        let mut change = self.w.mesh.change(self.who(by)?, made_for, draft)?;
+        change.by = acts_by;
+        self.sign(
+            dice,
+            by,
+            PROJECT,
+            &Content::Change(Box::new(change)),
+            format!("{step}: version {version} by {by} with votes of {voters:?}, {list:?}"),
+        )?;
+        Ok(())
+    }
+
     fn remove(&mut self, dice: &mut Dice, step: usize) -> Outcome {
         // What is removed: a statement most times, an acceptance or an
         // earlier removal sometimes.
@@ -682,6 +777,21 @@ impl History {
                 heads.push(head);
             }
         }
+        // Some signers know every removal under the root, some know a few, and
+        // some name an entry that is no removal.
+        let share = dice.pick(&[0, 0, 50, 100, 100])?;
+        let mut known: Vec<EntryId> = self
+            .removals
+            .iter()
+            .filter(|(_, under)| *under == root)
+            .map(|(removal, _)| removal.header().id())
+            .collect();
+        known.retain(|_| dice.chance(share));
+        if dice.chance(5)
+            && let Ok(other) = dice.pick(&self.made)
+        {
+            known.push(other.entry.header().id());
+        }
         let time = dice.pick(&RECEIPT_TIMES)?;
         let named: Vec<(u64, EntryId)> = heads
             .iter()
@@ -694,13 +804,14 @@ impl History {
             heads,
             WallTime(time),
         )
-        .ok_or("a receipt names each chain once")?;
+        .ok_or("a receipt names each chain once")?
+        .naming(known.clone());
         self.sign(
             dice,
             by,
             root,
             &Content::Receipt(receipt),
-            format!("{step}: receipt at {time} by {by}, naming {named:?}"),
+            format!("{step}: receipt at {time} by {by}, naming {named:?}, knowing {known:?}"),
         )?;
         Ok(())
     }
@@ -717,7 +828,8 @@ impl History {
                 23..=27 => self.accept(dice, step)?,
                 28..=30 => self.state_key(dice, step)?,
                 31..=33 => self.raise(dice, step)?,
-                34..=61 => self.write(dice, step)?,
+                34..=52 => self.write(dice, step)?,
+                53..=61 => self.decide(dice, step)?,
                 62..=79 => {
                     self.remove(dice, step)?;
                     if dice.chance(35) {
@@ -742,6 +854,8 @@ struct Tally {
     forked_histories: u64,
     /// Histories whose set was grown one entry at a time.
     grown: u64,
+    /// How often a settled answer changed there, by what arrived.
+    changed: BTreeMap<&'static str, u64>,
     /// Histories where the node that holds headers lacks the content of
     /// changes alone.
     only_changes_withheld: u64,
@@ -764,7 +878,15 @@ impl Tally {
         *seen = seen.saturating_add(1);
     }
 
+    fn changed(&mut self, changed: &BTreeMap<&'static str, u64>) {
+        for (why, seen) in changed {
+            let total = self.changed.entry(why).or_default();
+            *total = total.saturating_add(*seen);
+        }
+    }
+
     fn add(&mut self, other: &Self) {
+        self.changed(&other.changed);
         self.histories = self.histories.saturating_add(other.histories);
         self.deliveries = self.deliveries.saturating_add(other.deliveries);
         self.restarts = self.restarts.saturating_add(other.restarts);
@@ -800,6 +922,7 @@ const fn ending(standing: &Standing) -> &'static str {
         Verdict::Accepted => "accepted",
         Verdict::Withheld => "withheld",
         Verdict::Duplicate => "duplicate",
+        Verdict::Pending(Awaiting::Reader(_)) => "in a later form",
         Verdict::Pending(_) => "waiting",
         Verdict::Unjudged(_) => "not judged by this build",
         Verdict::Held => "held past a fork",
@@ -809,6 +932,8 @@ const fn ending(standing: &Standing) -> &'static str {
         Verdict::NotInForce(Lapse::SetAside { .. }) => "under a statement set aside",
         Verdict::NotInForce(Lapse::Removed { .. }) => "removed",
         Verdict::NotInForce(Lapse::KeyForked { .. }) => "after a fork of a session key",
+        Verdict::Refused(Refusal::StaleRecordVersion) => "replaced by a later version",
+        Verdict::Refused(Refusal::Malformed(_)) => "garbage",
         Verdict::Refused(_) => "refused",
     }
 }
@@ -1005,7 +1130,10 @@ fn contradictions(
             }
             continue;
         };
-        let shown = more.verdict == Verdict::Accepted;
+        // A full holder may know a later version, or an earlier copy of this
+        // one, that the other holds as a header.
+        let replaced = more.verdict == Verdict::Refused(Refusal::StaleRecordVersion);
+        let shown = more.verdict == Verdict::Accepted || replaced;
         let is_final = less.is_settled();
         let judged = |standing: &Standing| {
             matches!(
@@ -1022,11 +1150,13 @@ fn contradictions(
             && (less.lacks.is_some()
                 || headers.contains(&id)
                 || !judged(less)
+                || replaced
                 || Plain::of(less) == Plain::of(more))
             // What is refused for good is refused.
             && (!matches!(&less.verdict, Verdict::Refused(_)) || less.verdict == more.verdict)
-            // Changes say nothing of other entries.
+            // Changes say nothing of other entries, but for a later version.
             && (!only_changes
+                || replaced
                 || headers.contains(&id)
                 || less.lacks.is_some()
                 || less.verdict == more.verdict
@@ -1148,6 +1278,30 @@ fn against_the_functions(
     Ok(failures)
 }
 
+/// What `node` holds, for a set that grows by one entry at a time: the entries
+/// no history made, some of the others as headers, and then all of them.
+fn one_by_one(w: &World, node: Who, entries: &[Made], dice: &mut Dice) -> Outcome<Vec<Durable>> {
+    let mut arrivals = Vec::new();
+    for record in w.mesh.node(node)?.journal().records() {
+        let id = record.header().id();
+        if entries.iter().all(|made| made.entry.header().id() != id) {
+            arrivals.push(record.durable().clone());
+        }
+    }
+    let mut order = entries.to_vec();
+    dice.shuffle(&mut order);
+    for made in &order {
+        if dice.chance(30) {
+            arrivals.push(header(made)?);
+        }
+    }
+    dice.shuffle(&mut order);
+    for made in &order {
+        arrivals.push(durable(made)?);
+    }
+    Ok(arrivals)
+}
+
 /// Runs one history. An error names what disagreed.
 fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     let mut dice = Dice(seed);
@@ -1214,25 +1368,10 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
 
     failures.extend(against_the_functions(&w, whole, &entries, tally)?);
     if dice.chance(50) {
-        let mut arrivals = Vec::new();
-        for record in w.mesh.node(*one)?.journal().records() {
-            let id = record.header().id();
-            if entries.iter().all(|made| made.entry.header().id() != id) {
-                arrivals.push(record.durable().clone());
-            }
-        }
-        let mut order = entries.clone();
-        dice.shuffle(&mut order);
-        for made in &order {
-            if dice.chance(30) {
-                arrivals.push(header(made)?);
-            }
-        }
-        dice.shuffle(&mut order);
-        for made in &order {
-            arrivals.push(durable(made)?);
-        }
-        failures.extend(given_back(&arrivals, w.mesh.now()));
+        let arrivals = one_by_one(&w, *one, &entries, &mut dice)?;
+        let grown = grow(&arrivals, w.mesh.now());
+        failures.extend(grown.wrong);
+        tally.changed(&grown.changed);
         tally.grown = tally.grown.saturating_add(1);
     }
     tally.histories = tally.histories.saturating_add(1);
@@ -1330,6 +1469,10 @@ fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome
     for (ending, seen) in &tally.endings {
         println!("  {ending}: {seen}");
     }
+    println!("settled answers that changed: {:?}", tally.changed);
+    for failure in &failures {
+        println!("{}", failure.lines().next().unwrap_or_default());
+    }
     if let Some(first) = failures.iter().min_by_key(|failure| failure.len()) {
         println!("{first}");
         return Err(format!("{} histories disagree", failures.len()).into());
@@ -1348,6 +1491,10 @@ fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome
             "under a statement set aside",
             "removed",
             "refused",
+            "replaced by a later version",
+            "garbage",
+            "in a later form",
+            "not judged by this build",
         ] {
             assert!(
                 tally.endings.get(reached).copied().unwrap_or(0) > 0,

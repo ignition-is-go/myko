@@ -201,7 +201,9 @@ impl Removal {
     /// The last entry still accepted in `chain`. `None` when no entry is.
     #[must_use]
     pub fn last_in(&self, chain: &ChainId) -> Option<&ChainHead> {
-        self.last.iter().find(|head| head.chain == *chain)
+        // NOTE(ts): in order of chain, by `Removal::new` and its reader.
+        let at = self.last.binary_search_by_key(chain, |head| head.chain);
+        at.ok().and_then(|at| self.last.get(at))
     }
 }
 
@@ -394,6 +396,24 @@ impl Statement {
             }
             Self::ProofAccepted(accepted) => about(PROOF_ACCEPTED, &accepted.entry),
         }
+    }
+
+    /// Whether `kind` is a statement this build reads.
+    pub(crate) fn is_kind(kind: &str) -> bool {
+        [
+            NODE_KEY,
+            ACTS_FOR,
+            LENDING,
+            LENDING_ACCEPTED,
+            GRANT,
+            REMOVAL,
+            LOGIN,
+            SIGN_IN_PAGE,
+            ISSUER_KEYS,
+            SESSION,
+            PROOF_ACCEPTED,
+        ]
+        .contains(&kind)
     }
 
     /// Reads the fields of a statement of `kind`. `None` when `kind` is not

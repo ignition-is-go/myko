@@ -15,6 +15,9 @@ mod header;
 mod id;
 mod key;
 mod level;
+mod mark;
+mod reads;
+mod rounds;
 #[cfg(test)]
 mod rules;
 mod sign_in;
@@ -26,8 +29,9 @@ mod subject;
 
 pub use bytes::{Malformed, Reader, Writer};
 pub use content::{
-    ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, FoundPrincipal, FoundThing,
-    Group, Height, Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
+    ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, Finish, FinishedTransactions,
+    FoundPrincipal, FoundThing, Group, Height, Millis, Opened, Operation, Origin, Receipt, Salt,
+    Sealed, Seen, WallTime,
 };
 pub use entry::{
     Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified, stored,
@@ -40,6 +44,12 @@ pub use header::{
 pub use id::{ChainId, EntryId, KeylessId, MigrationId, NodeId, PrincipalId, Root, ThingId};
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
 pub use level::{CONTROL, Control, Majors};
+pub use mark::{Mark, StartId};
+pub use reads::{Following, SignedReads};
+pub use rounds::{
+    Declined, Finished, LatestVote, Memory, Message, Motion, OwnRound, Promise, Promised, Proposal,
+    RecordId, Term,
+};
 pub use sign_in::{
     IssuerKey, IssuerKeys, Login, ProofAccepted, Right, Session, SessionTerms, SignIn, SignInPage,
     SignsInFor, Through,
@@ -49,7 +59,8 @@ pub use statement::{
     Span, Statement,
 };
 pub use strict::{
-    Ballot, Cast, Decision, InvalidList, ListChange, ListChangeRefused, ListProposal, ListVersion,
-    MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Signs, Vote, is_majority,
+    Ballot, Cast, Decision, Incoming, InvalidList, ListChange, ListChangeRefused, ListProposal,
+    ListVersion, MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Round, Signs,
+    Vote, is_majority,
 };
 pub use subject::{EntityRef, Payload, Subject, TypeName};

@@ -25,6 +25,7 @@ thiserror = "2"
 
 [dev-dependencies]
 myko-journal-redb = { path = "../journal-redb" }
+tempfile = "3"
 
 [features]
 # flux runs every crate's tests with `--features ci`.

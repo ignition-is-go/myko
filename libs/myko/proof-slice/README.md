@@ -2,7 +2,7 @@
 
 The proof slice is the smallest end-to-end version of the federated model. Its thirty-one failure cases gate the entry format. Nothing else is built on the format until they pass.
 
-This is the first unit of it. It holds the shape of the code and the cases as tests. Fourteen cases pass. Seventeen are ignored, and each names the unit of work it waits for.
+This is the first unit of it. It holds the shape of the code and the cases as tests. 15 cases pass. 16 are ignored, and each names the unit of work it waits for.
 
 | Crate | Holds |
 | --- | --- |
@@ -74,12 +74,16 @@ A `Delivery` is `Full(Entry)` or `Withheld(SignedHeader)`. A holder that is refu
 | `FoundPrincipal` | The first node list, the ranked recovery keys and the undo window. |
 | `FoundThing` | The owner and the type. |
 | `Change` | Writer, made-for, acting evidence, group, type, subject, the edit, the authority and a time. |
-| `Receipt` | Owner, list version, signer, chain heads and a time. |
+| `Receipt` | Owner, list version, signer, chain heads, the removals its signer holds and had not named, and a time. |
 | `ChangeNodes` | A change of the owner's node list. |
 | `Statement` | One of the eleven statement kinds below. |
 | `Through` | A statement a person makes through a session: the session, a fresh proof and the statement. Kind text `myko/through-session/1`. |
 
 A node stores and passes on content of a kind it does not read. It checks the signature, keeps the entry in quarantine as it was written, and hands on the same bytes (measured, `a_node_stores_and_passes_on_a_statement_of_a_kind_it_does_not_read`). The entries after it in that chain do not wait for it, since the chain goes on past what a node cannot judge (read from code).
+
+**A later form of a known kind counts as an unknown kind.** A published kind takes a new form by a new kind text, a new tag or a new algorithm. The bytes of the forms that exist never change. So what separates a later form from garbage is where reading stops. When the content is in order as far as a tag or a well-formed algorithm name that the build does not know, a later build may read it. The node names it, such as `myko/removal/1 with removal tag 9`, and it waits for a build that reads it (`Awaiting::Reader`). It may be a removal, so it holds back what a removal could cut, and receipts end before it. Content that ends early, that has bytes after its last field, that is out of order or out of bounds, or that has text which names no algorithm is garbage to every build. So is a known algorithm with a value that is not its own. It is refused for good, and receipts go on past it (measured, `garbage_in_a_known_kind_is_no_later_form`, `a_receipt_ends_before_what_its_signer_cannot_judge`). A writer that invents a tag does what one that invents a kind could do before. It stops its own chain in the receipts, and when its key could remove something it leaves the answers for now. Bytes after an unknown tag are not checked, since no rule of this build says what they are.
+
+A node keeps the bytes and reads them again when it opens, so the build that reads the form judges it with what comes after it (measured, `a_form_that_an_older_build_could_not_read_is_judged_after_an_upgrade`). That test stores the shelf that an older build leaves. No older build was run.
 
 An edit is a set of fields or a removal. Each field names the entries its writer had seen for it, and states a height. A removal names entries once and states one height. Fields are named, so a node that does not know a field keeps it.
 
@@ -103,7 +107,7 @@ The first field of the acting evidence says what a change was written under. Eve
 | `Grant` | tag 3, the grant's entry id, the version of the holder's node list | A node of a principal that holds a grant, for that principal. |
 | `Session` | tag 4, the session's entry id, the person's grant (tag 0, or tag 1 and its entry id), a fresh proof (tag 0, or tag 1, the entry ids of the page, the login and the issuer's keys, and the token) | The key of a session, for the person who signed in. The grant is left out only when the person owns the root. |
 
-This is change kind `myko/change/3`. A build reads no earlier one. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all four.
+This is change kind `myko/change/6`. A build reads no earlier one. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all four.
 
 ### Statements
 
@@ -139,7 +143,7 @@ Where a statement sits and who signs it:
 - A session is signed by the node its page names, under the owner's own root. See Sessions.
 - An acceptance of a proof speaks for the owner. A voter's own key signs it, under the root of the entry it names. Nobody makes one through a session, and nobody removes one.
 
-One voter's signature is enough until strict commit (unit 5) asks for a majority.
+One voter's signature is enough. Whether a majority should be asked for is not settled (see below).
 
 ### How an entry stands
 
@@ -153,7 +157,8 @@ How an entry stands is a function of three things: the entries the node holds, t
 
 **A holder of a header knows less and never says otherwise.** It answers `Withheld` for that entry. Where the content it lacks could change an answer, `Standing::lacks` names one entry whose content is missing.
 
-- **Whatever rests on a statement is provisional** while the node holds a header from a voter that could have withdrawn the statement. A receipt of a voter that covers the entry ends that. `lacks` still names the header, because it may be a removal, and a removal cuts for a full holder whatever a receipt says.
+- **Whatever rests on a statement is provisional** while the node holds a header from a voter that could have withdrawn the statement. A receipt of a voter that covers the entry ends that. `lacks` still names the header, because it may be a removal, and a removal can cut for a full holder whatever a receipt says.
+- **A removal that waits is named too.** The node may hold a removal, or a header that may be one, whose earlier entries it lacks, or the removal of an acceptance it lacks. It cuts nothing yet. `lacks` names the missing entry, which may be one the node does not hold at all, so the write is not settled.
 - **A missing acceptance is not a refusal.** A lent write waits with `Awaiting::Content` while a header from a voter of the borrower may be the acceptance.
 - **A missing receipt is named too.** A write that is held as expired or as forked names a header from a receipt signer that may be the receipt it needs.
 
@@ -163,19 +168,30 @@ So `provisional` says whether to wait for more, and `Standing::is_settled` says 
 
 - **A fork.** An entry below the fork of its chain is judged as if there were no fork, whenever its grant arrives. An entry at or past it stands only when receipts from a majority of the owner's voters cover it. Otherwise it is held. Key replacement (unit 4) decides the branches.
 - **Two reasons at once.** An entry may lapse for two reasons that different people could undo. It names a header that could give it back only while somebody of each kind hides one.
-- **Evidence past a fork.** A statement or a receipt at or past an uncovered fork of its own chain is in force for nothing. A write under such a statement is held with `Lapse::SetAside`. A receipt past the fork of its signer's chain covers nothing and dates nothing.
+- **A voter speaks for one branch.** That is the branch of the first head it names past the fork, as far as its later heads follow it. So at most one branch stands, though a voter names both, and a later receipt that names less or another branch takes nothing back.
+- **Evidence past a fork.** A statement at or past an uncovered fork of its own chain is in force for nothing. A write under such a statement is held with `Lapse::SetAside`. A receipt past the fork of its signer's chain counts toward no branch. What it says of finished work still counts, as told below.
+- **What a fork does to a date.** A receipt of a voter past the fork of the voter's chain dates nothing unless a majority of the voters covers it. So a voter can expire by a fork what it dated, as it can withdraw the statement. A receipt of a signer with no vote dates as soon as one voter speaks for its branch. So such a signer expires nothing by a fork once a voter has named its receipt. When the voter named a later entry of that chain, the write shows as expired until that entry arrives. Before that it still can, since nobody else says which branch came first.
 - **A removal is final.** A permitted removal that a node holds cuts, wherever it lies in its signer's chain. Whether its signer may remove is read from the owner's node list and from the statement it names, and never from the fork. So a fork can take away more than was meant, and it gives nothing back. The thief of a voter's key can withdraw every statement of that principal for good, with all the work that rests on it, and each new statement as well until the key is retired (unit 4). What designated nodes wrote for the owner rests on no statement and stays.
-- **A removal names an entry by id.** For each chain a removal names, the entries that stand are the named entry and those it links back to. While the node does not hold the named entry, entries at or below its number stand for now, and the answer is provisional. When the named entry arrives, its branch decides. A name whose id belongs to another number or another chain covers nothing in that chain. A chain the removal does not name keeps nothing written under the removed statement, except as the next rule says. Every removal of a statement cuts, so two removals leave what both leave.
-- **A lender's removal that names no last entry leaves finished work.** Finished means that a receipt of the borrower covers the write, and that the signer of the receipt had not seen the removal. A signer has seen what its own chain holds up to that receipt, and what any receipt in its chain up to that one names or reaches. So a signer that named a removal once has seen it in every later receipt. A receipt that names a head this node cannot link counts as having seen the removal until the head arrives. A receipt at or past the fork of its signer's chain finishes nothing, though a majority covers it, because its signer may have seen the removal on the other branch. No clock is read. A borrower's signer that never named the removal can still finish work by a later receipt, and nobody can tell.
-- **Only a voter of the owner cuts what a voter of the owner confirmed.** A removal by anybody else leaves the work that a receipt in force of such a voter covers, when that voter had not seen the removal. This holds for a lender's removal that names an entry too. It holds for a removal made through a session, since a session's key signed it.
-- **A start and an end.** A write under a statement with a start or an end stands for good when a receipt in force covers it and is dated from the start through the end. The receipt is from a receipt signer of the root's owner, under the same root. Failing that, the write is held as expired when such a receipt is dated after the end. Failing both, the node's clock answers: held before the start, held after the end, accepted for now between them. A receipt dated before the start decides nothing. The writer's own date is never read.
+- **A removal names an entry by id.** For each chain a removal names, the entries that stand are the named entry and those it links back to. While the node does not hold the named entry, entries at or below its number stand for now, and the answer is provisional. When the named entry arrives, its branch decides. A name whose id belongs to another number or another chain covers nothing in that chain. It cuts everything after that entry, whatever receipts say. Every removal of a statement cuts, so two removals leave what both leave.
+- **A removal that names no last entry of a chain leaves finished work there.** That holds for a grant, an acts-for, a lending and an acceptance. Work is finished when a receipt of a voter of the root's owner covers it, and neither that receipt nor one before it on its own branch names the removal. For a lending the root's owner is the borrower, which may vouch for data in its own root. What a voter knew is read from the removals its receipts name, and never from the heads they name or from where the removal lies. No clock is read. A fork of the voter's chain plays no part, because a voter that went back to an older disk is a voter that is behind, and the thief of its key could state a new grant.
+- **A receipt covers what its signer can judge.** The head of a chain in a receipt ends before the first entry whose right the signer cannot judge yet. That is an entry held as a header, one that waits for its statement, for the acceptance of its lending or for a founding, one of a kind the build does not read, and one that needs a rule this build does not have. An entry that is refused for good is judged, and the chain goes on past it. A permitted entry is judged. So a receipt never vouches for work by silence. The rule asks step two and lists no kind of right, so a new kind needs nothing here (`is_judged` in `node/src/standing.rs`).
+- **What that costs.** A signer that lacks one entry covers less of one chain. Its next receipt after the entry arrives goes on from there, also when the chain forked in the meantime, as far as the fork. Only a node on the owner's list signs receipts, and such a node may read every entry under the root, which Walks (unit 3) is to hand over whole. So no signer stays behind for an entry that it may not read. A writer whose write names a statement that never arrives, or a lending that nobody accepts, or whose content is lost, stops its own chain in every receipt for good, and no other chain. What it wrote after that still shows, and is never finished work. A write that a late receipt covers can expire, when no other signer dated it in time.
+- **A node says where its receipts stop.** `Node::receipt_stops` gives each chain under a root that a receipt of the node does not cover to its end, with the first entry it leaves out and what is missing. A write that waits for a statement passes on what the statement waits for. It says since when the node holds that entry and could not go on. That date is not stored, so after a start it is the date of the start. It also gives the last head that the node's receipts name in that chain, with the date of the first receipt that did. That is read from the journal and stands after a start. A chain of a key that nothing names is given too, and marked, since a lost statement can be the reason. The node logs nothing for it. A service asks when it wants to show it, and pays for one look at each chain the node holds.
+- **How late that makes receipts.** Two voters of three followed a guest whose grant was renewed after every ten writes. When entries arrived in the order they were made, no write was covered later than it was held. When each entry took up to 3 rounds on its own, 12 of 240 writes were covered later, by at most 2 rounds. With up to 10 rounds it was 19 of 240, by at most 4 (measured, `an_ordinary_history_is_covered_as_it_arrives`).
+- **A signer names what it holds.** `Node::sign_receipt` names each removal under the root that no earlier receipt in its chain names. It names one on either branch of a forked chain, one that waits for another entry, and the header of an entry whose key may remove something there, since it may be a removal. The keys that may are those of the voters of the owner, and of each principal that a statement speaks for on which a permitted write rests. A receipt covers no other write, so nobody else can withdraw what it covers. It leaves out what a stranger signed. A name costs 85 bytes, once in a signer's chain. A receipt that names 1,000 removals is 85,000 bytes longer, and the next one is not (measured, `a_removal_is_named_once_in_a_signers_chain`).
+- **The window.** A voter that has not heard of a removal that names no last entry can still finish work until it hears. So can a voter that was restored from a backup, until it is handed the removal again. Whoever needs an end with no window names the last entry of each chain. A chain from which nothing should stand has no such form yet, since a removal can name no entry before the first.
+- **A start and an end.** A write under a statement with a start or an end stands for good when a receipt in force covers it and is dated from the start through the end. The receipt is from a receipt signer of the root's owner, under the same root. Such a receipt counts past the fork of its signer's chain as told above. Failing that, the write is held as expired when such a receipt is dated after the end. Failing both, the node's clock answers: held before the start, held after the end, accepted for now between them. A receipt dated before the start decides nothing. The writer's own date is never read.
+- **Whose removal binds.** The two rules above hold for a removal by a voter of the root's owner, and for one by which the voters of a lender withdraw what they lent. Anybody else who ends something ends a session: the browser, the node that began it, the person from a node of theirs, or anybody through a session. One key is all that takes. So such an end leaves finished work whatever last entry it names.
+- **What a receipt says of sessions.** A change made in a session rests on what lies under its owner's own root. So a receipt under any root names every end that its signer holds of the sessions used there. It names an end that waits for an entry or for a voter to accept its proof, and the header of an entry whose key may end the session. An end can also be made by stating a session again under keys that the owner withdrew. Then the receipt names that statement too.
+- **What does not stop a receipt.** A change or a statement that waits only for a voter to accept its proof is covered. Its signer knows whose word ends the session. If it stopped the chain, one proof that no voter accepts would keep every later write of the session from being dated, and all of them would lapse when the session ends.
+- **A fork of a session's key.** After a fork in any chain of the key, a receipt goes no further in any of them than its signer went before. `Node::receipt_stops` names the fork.
 - **A lending** needs both halves in force: the lender's statement and one acceptance by the borrower. A lent write that arrives before the acceptance waits for it, so one delivery of each entry ends the same in every order. One acceptance in force is enough. The removal of any acceptance ends the lending for the borrower, past the entries it names, whoever else accepted. So no acceptance that is signed or delivered later brings the lent node back, and the lender lends again with a new statement.
 - **A grant of a whole root reaches no control type for writing.** A control type decides who decides, so only a grant that names the type lets its holder write one (`Grant::allows`).
 - **A grant to a principal** lets that principal's designated nodes write. Each write names one grant, and only that grant is asked. A renewal is a new grant, and it brings back nothing written under the old one. A writer that holds several names the one in force that ends last.
 
 The roadmap lists `not-before` in the statement format and says nothing of how to judge it (read from the roadmap). The rule above is this unit's proposal. It treats the start as the end is treated, and it keeps the roadmap's bound for a lying receipt signer: one can let a write in, and none can keep one out. A receipt dated before the start is ignored for that reason. If it held the write, one signer could keep any write out.
 
-An entry that is held for a removal, a start, an end or a statement set aside answers `NotInForce(Lapse)` and goes to the held shelf for the owner. It is never dropped.
+An entry that is held for a removal, a start, an end or a statement set aside answers `NotInForce(Lapse)` and goes to the held shelf for the owner. It is never dropped. When more than one of these holds an entry, the answer gives the removal first, then the statement or the acceptance that is set aside, and the time last. `lacks` names only what could undo the one that is given.
 
 A node keeps the same answer up to date without making it again (`node/src/standing/engine.rs`). It keeps indexes over the permitted entries, and for each entry the list of entries whose standing rests on it. An arrival is linked and tried for permission, then every entry it can change is judged again: the writes under a statement, the entries a receipt or a removal names, the entries past a new fork, and what rests on each of those in turn. The clock judges again only the entries whose answer changes at a moment it crossed, and it may move either way. Content that arrives for a held header only adds to what the node knows, so nothing is ever made again from the start while a node runs.
 
@@ -187,9 +203,9 @@ A node opens by making the answer again from its journal and correcting any shel
 
 An arrival and every entry it moves to another shelf are stored in one journal commit (measured, `an_arrival_and_what_it_moves_are_stored_together_or_not_at_all`).
 
-The test harness compares the two after every delivery, every restart and every clock move. `Mesh::audit` reads a node's disk whole, applies the standing function, and fails the test when the node's answer or a stored shelf differs. `tests/histories.rs` adds random histories, and at the end compares each node with the function applied to the whole set of entries, and the function with `src/plain.rs`, a second form of the rules that shares no code with the node. `tests/lendings.rs` does the same for lendings alone, with duplicate acceptances, receipts that forget, forks and headers. Both also grow a set by one entry at a time, and fail when an entry that a removal cut is shown again (`src/finality.rs`).
+The test harness compares the two after every delivery, every restart and every clock move. `Mesh::audit` reads a node's disk whole, applies the standing function, and fails the test when the node's answer or a stored shelf differs. `tests/histories.rs` adds random histories, and at the end compares each node with the function applied to the whole set of entries, and the function with `src/plain.rs`, a second form of the rules that shares no code with the node. `tests/lendings.rs` does the same for lendings alone, with duplicate acceptances, receipts that forget, forks and headers. In `tests/judged_receipts.rs` real nodes sign the receipts, and each holds any part of the history, whole or as headers, with restarts and older disks. Each receipt is compared with the rule in `src/plain.rs`. The harness also remembers what each signer held, which no rule reads, and fails when withdrawn work is shown though each voter that covered it held the removal. `tests/dated_by_signers.rs` holds what a fork does to a date. The first three also grow a set by one entry at a time, and fail when an entry that a removal cut is shown again with no receipt that says it was finished, when a settled answer changes for no reason the rules give, and when two branches of one chain stand (`src/finality.rs`).
 
-A later kind of removal, such as one that retires a key after a fork, is a new tag in `Removed` with its own fields after the tag. The bytes of tag 1 do not change, and a node that does not know the new tag refuses to read it as tag 1 (measured, `an_unknown_tag_in_a_statement_is_refused`). What such a removal must carry is for unit 4 to settle.
+A later kind of removal, such as one that retires a key after a fork, is a new tag in `Removed` with its own fields after the tag. The bytes of tag 1 do not change, and a node that does not know the new tag never reads it as tag 1, and waits for a build that reads it (measured, `an_unknown_tag_in_a_statement_is_a_later_form`). What such a removal must carry is for unit 4 to settle.
 
 ### Sessions
 
@@ -238,19 +254,48 @@ One voter is enough, as for any statement until strict commit (unit 5). A voter 
 
 **Ending is final.** A session is its terms, not the entry that states them. An end counts as soon as its signer may make it. It counts past a fork of its signer's chain, as every removal does. It ends every statement of the same terms, held already or stated later, with the same keys of the provider or with others. A person who comes back signs in for new terms.
 
-**What stays.** Each end names the last entry of each chain it leaves, and what those reach stands. Every end cuts, so two leave what both leave. An end by a voter of the owner decides by those names alone. An end by the session's key, by the edge or by the person also leaves what a voter of the owner confirmed before it heard of that end. An edge can state the same terms again with keys of the provider that the owner withdrew before. That ends the session, and it counts as an end by the edge.
+**What stays.** Each end names the last entry of each chain it leaves, and what those reach stands. Every end cuts, so two leave what both leave. An end by a voter of the owner cuts everything after the entry it names, and in a chain that it does not name it leaves finished work. An end by the session's key, by the edge or by the person leaves finished work whatever it names. Work is finished when a receipt of a voter covers it, and neither that receipt nor one before it on its own branch names the end. An edge can state the same terms again with keys of the provider that the owner withdrew before. That ends the session, and it counts as an end by the edge.
 
 A fork names nothing. After one, a write of the key below the fork of its chain stands when a receipt of one voter covers it, under every root. A write from the fork up needs a majority, as in any chain. A voter that knows of the fork names no later head for any chain of that key, once the key has written in a session. Terms can name any key without a word of its holder, so naming alone changes nothing for a key.
 
-What a voter had heard of is read today from the heads its receipts name and from where they lie in its chain. That is not sound after a fork, since an honest signer repeats an old head there and never names the removal (measured in a review of the base). The next change makes a receipt name each removal its signer holds. The rule above and the next one then read those names alone.
-
-**A voter confirms nothing past an end it knows.** An end lies under the owner's root and the writes under others. So nobody can read from a receipt which of the two its signer heard of first. The signer knows. Its receipts stop before the first entry past an end, for each chain of the session's key. An entry that it holds as a header is measured against every session of the key. An end that waits for the entry before it counts here too. One that waits for a voter to accept its proof does not. Old keys of a provider can prove such an end, and it would stop every voter from confirming the session's work though each of them refuses it. So a voter that holds such an end goes on confirming until one voter accepts it (read from code).
+**A voter says which ends it knows.** An end lies under the owner's root and the writes under others. So nobody can read from a receipt which of the two its signer heard of first, and the receipt says it by name. Then the voter goes on covering the chain. What it covers after it named the end is not finished by its word. A name binds nobody. An end that waits for a voter to accept its proof is named too, and cuts nothing until one voter accepts it. So old keys of a provider, which can prove such an end, stop no voter from confirming the session's work.
 
 Until an offline node hears of an end it shows what a stolen session writes, and no longer than the session's time.
 
 A statement made through a session rests on its proof and its acceptance, and not on the session. It stands after the session ends.
 
 **What a hostile edge can do.** It serves the page, so it runs in the browser while the person is signed in there. It can write what the terms list, until their end, as the person. It can ask for more than the person expects, since the provider's page shows no rights, up to what the person holds and the longest session the page's statement allows. It can hide writes and show false data. It can start a session with a silent sign-in, whenever the browser opens its page and the provider still remembers the person. It cannot start one without the provider's word for that page, last longer, make a statement, or change a control type.
+
+Each row is held by a test in `tests/sessions.rs`.
+
+| A hostile server | | Test |
+| --- | --- | --- |
+| Writes what the terms list, as the person | Can, until the end | `a_session_is_never_worth_more_than_its_list_or_than_the_person` |
+| Is believed after the end by a node that has not heard of it | Can, until the session's time | `an_offline_node_shows_a_stolen_sessions_writes_until_it_hears_of_the_end` |
+| Has a voter confirm such a write | Can, until that voter names the end | `a_receipt_counts_until_its_signer_names_the_end` |
+| Takes back what no voter confirmed, by ending the session early | Can | `only_a_voter_of_the_owner_ends_what_a_voter_confirmed` |
+| Begins a session while the provider remembers the person | Can, on its own page | `a_silent_sign_in_begins_a_session_and_proves_nothing` |
+| Keeps the newest writes to itself | Can | `a_server_hides_the_end_of_a_chain_and_no_gap_in_it` |
+| Leaves a gap out of what it shows | Never | The same |
+| Begins a session without the provider's word | Never | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` |
+| Makes a session longer than the page allows | Never | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` |
+| Writes outside the list, or more than the person may | Never | `a_session_is_never_worth_more_than_its_list_or_than_the_person` |
+| States something, or proves it on the page the session began on | Never | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place`, `no_proof_is_made_where_sessions_begin_unless_the_owner_has_one_node` |
+| Changes a control type | Never without a proof | `a_control_change_needs_a_proof_though_the_person_owns_the_root` |
+| Uses a proof again | Never | `a_proof_does_not_serve_twice` |
+| Speaks for another person | Never | `a_proof_is_the_word_of_the_sessions_own_person` |
+| Cuts what a voter confirmed | Never | `only_a_voter_of_the_owner_ends_what_a_voter_confirmed` |
+| Brings an ended session back | Never | `an_ended_session_does_not_come_back_when_it_is_stated_again` |
+| Begins one after the owner withdrew its page | Never | `a_server_that_is_withdrawn_takes_its_open_sessions_with_it` |
+| Uses a copied request at another server | Never | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` |
+
+An owner with one node is let off the rule about the proof page. Then the same machine serves both pages, and a hostile one can get a proof from a person that signs in there.
+
+**What a stolen session is worth.** Its thief writes what the terms list and the person may, and ends the session. It lasts to its end, and that is at most the longest session of the page after the token's date. A withdrawal ends it sooner, at each node when that node hears. What a voter confirmed before it named the end stays, and the owner writes over it.
+
+**A decision and a session.** The voters of a strict change decide a motion, and a motion names no person. So the end of a session does not stop a decision that was asked for in it. A server asks `Node::session` before it proposes.
+
+**Undo.** Only a designated node says that a transaction is at its end. So a change made in a session is part of no transaction, and undo does not list it. The person takes it back with a write that names it, from any session of theirs.
 
 **What the token shows.** An entry is kept for good, and a token cannot be cut without breaking its signature. So the page asks the provider for `openid` alone, and a token holds the claims in this table and no other. A list of the claims that name a person would never be whole, since a provider may call a name whatever it likes.
 
@@ -264,7 +309,7 @@ A statement made through a session rests on its proof and its acceptance, and no
 | `sid` | OpenID Connect Front-Channel Logout 1.0, section 3 | Visible ASCII without `@` |
 | `nbf`, `jti` | RFC 7519, sections 4.1.5 and 4.1.7 | A whole number, and visible ASCII without `@` |
 
-The head of a token holds `alg`, `kid`, `x5t`, `x5t#S256` and `typ` (RFC 7515). A name that is written twice is refused. A node states no session and accepts no proof with any other token, and the error names the claim to turn off at the provider. Every receiver checks as well. It answers `Refused(UnexpectedClaim)`, keeps the header alone, and writes no byte of the content to its journal, so the entries after it still link. A provider that puts a person's name into an allowed claim, such as a user name in `sub`, is not caught when the text fits. Every holder of the owner's root reads the issuer and the subject.
+The head of a token holds `alg`, `kid`, `x5t`, `x5t#S256` and `typ` (RFC 7515). A name that is written twice is refused. A node states no session and accepts no proof with any other token, and the error names the claim to turn off at the provider. Every receiver checks as well. It answers `Refused(UnexpectedClaim)`, keeps the header alone, and writes no byte of the content to its journal, so the entries after it still link. A receipt covers no header, so the receipts of every voter stop before that entry. That hurts the chain of whoever signed it and no other. A provider that puts a person's name into an allowed claim, such as a user name in `sub`, is not caught when the text fits. Every holder of the owner's root reads the issuer and the subject.
 
 **Requests.** `myko_sign_in::talk` turns messages into messages and does no I/O. The node opens with its id and a random challenge. The session's key signs every message over those two and a number that only grows. A copy is refused at another node, on another connection and a second time. `Node::session` says whether a session holds at this moment, by the clock as it reads now.
 
@@ -282,6 +327,8 @@ What is left open:
 - A statement of a login asks one proof. Whether a second provider needs two is not settled.
 - A provider's old key, once stolen, begins sessions with tokens dated before the end of the keys' statement. The last of them ends the longest session after that date. A proof with such a token is refused by its age. Withdrawing the statement ends what rests on it.
 - A principal that is not the owner states nothing under the owner's root through a session, not even by a login of its own root. A person who lends hardware does so from a node.
+- A node that lacks the founding of a session's person cannot tell which headers are by the person's nodes, so it names none of those. It names a removal that it reads.
+- A stranger can write a removal that seems to wait for a founding or a session. Each signer that keeps it names it once, for 85 bytes in its chain.
 - Whoever may end a session says where it ended. So a stolen session key can take back what the session wrote and no voter of the owner had confirmed, by an end that names an early entry. It cannot add anything.
 - A provider that never says when it asked for the person gives no fresh proofs.
 - A session founds no thing. The roadmap lets one do so when its list names the type under the owner, and a founding is signed by a designated node of the owner today.
@@ -292,9 +339,9 @@ What is left open:
 
 A `Link` names the chain, the entry's number and the id of the entry before it. A `ChainHead` is a chain, a number and an entry id. Two nodes compare heads by entry id, because equal numbers do not show a fork.
 
-A `Receipt` is an entry in its signer's own chain under the same root. So it travels beside the entries it covers. It names its signer, the list version it was signed under, one head for each chain, and a time.
+A `Receipt` is an entry in its signer's own chain under the same root. So it travels beside the entries it covers. It names its signer, the list version it was signed under, one head for each chain, the removals its signer holds, and a time. It is kind `myko/receipt/2`, and a build reads no `myko/receipt/1`. The removals are a count and then each entry id as text, in id order, between the heads and the time.
 
-A forked entry stands only if receipts from a majority of the owner's voters cover it. The node counts voters. It does not keep a flag. Two majorities share a voter, and a signer names one entry at one number, so at most one branch stands in any order of arrival. A receipt from a signer with no vote shows that entries were seen. It never counts toward a fork.
+A forked entry stands only if receipts from a majority of the owner's voters cover it. The node counts voters. It does not keep a flag. Two majorities share a voter, and a voter speaks for one branch, so at most one branch stands in any order of arrival. A receipt from a signer with no vote shows that entries were seen. It never counts toward a fork.
 
 ### Strict record
 
@@ -304,8 +351,15 @@ A strict record is one subject with one line of versions.
 | --- | --- |
 | `Roles` | What a member signs, and whether it hosts the proof page. `Signs` is `Nothing`, `Receipts` or `Votes`. A voter that signs no receipts cannot be written. |
 | `NodeList` | Members with roles. Sorted, with no node or key twice and at least one voter. A majority counts voters only. |
-| `Ballot` | Owner, root, type, subject, record version, list version and a hash of the edit. It is what a voter signs. |
-| `Decision` | The votes, the record version and the list version. A strict change carries it. |
+| `Motion` | Type, subject and edit. It is what is voted on, and it names no carrier. A change of a level also carries what a majority of the voters reads. That stands outside its hash. |
+| `SignedReads` | A voter, the greatest major its build reads of each package it was asked for, and its mark, and its signature over a `Following` and those. |
+| `Following` | Owner, root and the finished version of the level that a change follows, 0 for the first. It names the one change that a statement is for. |
+| `Ballot` | Owner, root, type, subject, record version, list version and the motion's hash. A voter signs it with the round and a mark. |
+| `Mark` | The start of the voter that a signature was made in, 16 random bytes, and its count in that start, from 1. |
+| `Round` | A number and the proposer's node id. The higher number is higher, then the greater id. |
+| `Decision` | Record version, list version, round and votes. A strict change carries it. |
+| `Finished` | A motion and its decision. Its votes and the list they name prove it, with nothing else. |
+| `RecordId` | Root, type and subject. A type is one record at every major. |
 | `ListChange` | The new list, each old signer's signature with its own votes, and the new voters' signatures. |
 
 The model checker's four rules are expressible in these.
@@ -313,13 +367,146 @@ The model checker's four rules are expressible in these.
 1. A claim and its result are two versions of one record, since a record has one line of versions.
 2. An old voter's signature on a list change covers the votes it cast under the old list (`Outgoing`). A new voter's signature covers what every old signer carried. So a new voter cannot sign before it holds that.
 3. Every vote names the list version it was cast under. A voter that signed a change can be held to signing nothing more under the older list.
-4. A receipt names its signer and one entry for each chain. Coverage of a forked entry is a count over voters.
+4. A receipt names its signer, its list version and one entry for each chain. Coverage of a forked entry is a count over voters. A receipt under another list version than the one being counted adds nothing.
+
+#### The fifteen sentences
+
+The protocol is fifteen sentences, checked by a model. `node/src/strict.rs` and `node/src/node/deciding.rs` do the first eight.
+
+| Sentence | Where | Tests that fail without it |
+| --- | --- | --- |
+| 1. A vote signs owner, record, version, list version, round and hash, and its mark | `Ballot::signing_bytes` | `a_vote_and_a_promise_reproduce_their_vectors`, `a_majority_votes_in_one_round` |
+| 2. A round is a number and its proposer. A voter goes up by one number at most, from 1 under each list | `Seat::take_round` | `a_voter_goes_up_by_one_number_at_most`, `a_lying_proposer_pays_a_request_for_each_number` |
+| 3. The own round, the newest finished version and the kept vote are on disk | `Memory`, `OwnRound`, `Node::keep`, `Node::keep_round`, `Deciding::memory` | `a_killed_voter_never_contradicts_what_it_sent`, `what_a_voter_keeps_survives_or_is_refused` |
+| 4. Read, check and write are one step, and nothing is sent before it is on disk | `Node::answer`, `Node::keep` | `a_voter_whose_disk_failed_is_silent_until_it_is_opened_again`, `a_killed_voter_never_contradicts_what_it_sent`, `a_node_leaves_the_trace_of_a_broken_rule_where_the_rule_is_broken` |
+| 5. A promise is for one record, list version and round above the own one, and shows the kept vote and the newest finished version, whole | `Seat::promise`, `Term::promise` | `a_promise_holds_within_one_list_version`, `a_promise_covers_every_field`, `nodes_do_what_the_model_does` |
+| 6. The version after the newest finished one, with the change of the highest vote shown for it. A sole voter too | `choose`, `is_borne_out`, `Seat::decide_alone` | `a_proposer_checks_what_a_promise_shows`, `a_proposal_follows_the_highest_vote_shown`, `a_sole_voter_is_bound_to_the_highest_vote_it_holds` |
+| 7. What a voter checks before it signs, the proposer first. A level needs statements of a majority that it reads it, made for the change after the version below | `Seat::check`, `Attempt::propose`, `Motion::verify_ready` | `a_voter_refuses_a_proposal_that_breaks_a_rule`, `a_voter_signs_one_change_in_a_round`, `a_proposer_obeys_its_own_promise`, `a_change_is_judged_by_itself_and_the_version_below`, `a_voter_signs_a_level_that_a_majority_reads`, `statements_made_before_a_level_was_decided_raise_no_later_one` |
+| 8. A majority of one list signed one version, round and hash, and the finished version carries the votes. A finished level carries those statements too, and proves nothing without them | `Attempt::voted`, `Finished::verify`, `Motion::verify_ready` | `votes_of_two_rounds_are_no_decision`, `a_finished_record_proves_itself_to_one_list`, `a_proposer_counts_votes_for_its_own_proposal`, `statements_prove_one_change` |
+| 9. Change of the list | Not built. Unit 6 | |
+| 10. What a vote for it carries | Not built. Unit 6 | |
+| 11. Move to the next list | Not built. Unit 6 | |
+| 12. Receipts of one branch, under one list | Not built. Unit 4, and unit 6 for receipts that are carried | |
+| 13. Removal of a key | Not built. Unit 4 | |
+| 14. No more receipts after the first promise for it, and a cut that covers those shown | Not built. Unit 4 | |
+| 15. Old votes for a removal | Not built. Unit 4 | |
+
+**What the later units need.** The text that is signed and the note on disk stay as they are for every record but two types.
+
+| Sentence | What it adds | What is there for it |
+| --- | --- | --- |
+| 9 | The type of the node list, whose change is one `Edit`. Its acceptances travel beside the edit, so that the hash leaves them out | The hash covers type, subject and edit. The list version is in every vote, promise, own round and finished version |
+| 10 | A tail after the hash in the vote text, for this type alone: kept votes, the hash of the table, receipts | The type is written before the tail, so a reader knows whether one follows. Every other vote keeps its bytes |
+| 10 | A frozen voter: no promise and no other vote under the old list | The kept vote of the list record says so. It is one more check in `Seat::take_round` and `Seat::check` |
+| 11 | A note that says which list the owner's voter moved to, and all votes taken over, in one commit | `commit_noted` takes any number of notes. A note's name starts with its kind, and `Deciding::load` tells the kinds there are apart by it |
+| 11 | The list a finished version names, which may be an older one | `Seat::verify` takes the current list. `seat` is the one place that says which that is, and answers `ListVersion::FIRST` now |
+| 13 | A tail after the kept vote in the promise text, for this type alone: receipts, each with its list version. The entries of the cut travel beside the edit | As for the vote text. `Promised` and `Proposal` carry them as they carry a motion |
+| 14 | A check before a receipt is signed, and one in `choose` for the cut | `Deciding` holds the note of the removal's record, in the same node and journal as the receipts |
+| 15 | A filter before the highest vote is taken, in `choose` and in `is_borne_out` | Both take the promises whole |
+
+`ListChange`, `ListProposal`, `Outgoing` and `Cast` in `entry/src/strict.rs` are an older form of sentences 9 and 10 with no round. Unit 6 replaces them.
+
+**No message fits between two steps of a voter.** Every call takes the node by `&mut self`, so the compiler lets no second call in before the first returns (read from code). A clock, a random source, a key and a journal are all a call reaches, and none of them holds the node. The journal belongs to one node, and a second handle on its file is refused as `Locked` (`tests/refusals.rs` in the redb journal). So a message arrives before a step or after it, and never within. The model splits the steps in the traces `torn-promise` and `torn-vote`. Run on real nodes, each leaves its trace at the step where the split would show.
+
+**The bound on rounds.** A voter goes up by one number for each request, so one that lags is brought up. Of three voters one is at number 5, one at 1, and the third is off (measured, `a_voter_far_behind_is_brought_up_and_the_two_decide`).
+
+| Proposer | Calls of `decide` | Trips | Rounds asked for |
+| --- | --- | --- | --- |
+| The voter at 5 | 1 | 7 | 6, then 2, 3, 4, 5, 6, then the proposal |
+| The voter at 1 | 5 | 6 | 2, 3, 4, 5, 6, then the proposal |
+
+The voter at 5 brings the other up by itself. The voter at 1 tells its caller each time that it is outranked, and the caller tries again. No wait is needed between those tries. A vote is under no bound, since the promises of a majority come with the proposal. So a vote brings a voter to the round at once.
+
+**What a proposer that lies can cost.** Each request it sends moves one voter up by one number, for one signature and one commit there. A later honest proposer pays one trip for each number of the gap (measured, `a_lying_proposer_pays_a_request_for_each_number`). A request that goes further costs no signature and no commit. An answer that names a false high round costs the proposer one refused try, since it believes no number it is told. The rate of requests is for the transport to bound.
+
+#### How a version is decided
+
+The voters of the root's owner decide each version of a record by numbered rounds. It is single-value Paxos for each version, with signed promises and votes. `node/src/strict.rs` holds the rules. They are functions from what a voter keeps and one message to what it must keep and its answer. They store nothing, send nothing and read no clock.
+
+1. A proposer asks every voter for a promise in the round one number above its own. When it wants to change a level, it asks each voter beside that what its build reads.
+2. A voter's own round is the highest it promised or signed in. It promises a round above that whose number is at most one more, and answers any other with its own round. It shows its latest vote, that vote's motion, and the newest finished version it knows. It signs all but the last two, which prove themselves by hash and by votes.
+3. With promises from a majority, its own among them, the proposer proposes one motion at the version after the newest finished one. The motion is the one of the highest vote it was shown at that version. When there is none it is its own, and its own change of a level waits for a majority that reads it.
+4. A voter signs when the promises are a majority for this round, when the motion is the one they oblige, when the version below is proven, when it promised no higher round, and when it signed no other motion for this version, list and round. Signing in a round promises the round.
+5. Votes of a majority in one round are the decision. The proposer writes the entry that carries it.
+
+A promise covers the record and not one version. So a proposer whose version was decided proposes the next one in the same round, while that is still its own round. A promise, and a round held, count under one list version only.
+
+An owner with one voter signs one vote and writes one entry. Nothing is sent, and nothing else is kept. It still proposes the highest vote it holds first. For a level it signs what it reads as well. When its own chain is forked it cannot write the entry. It then keeps the finished version on disk, and any other designated node may carry it (measured, `a_sole_voter_whose_chain_is_forked_decides`).
+
+| Message | Fields, in order |
+| --- | --- |
+| `Prepare` | term |
+| `Promised` | term, promise (voter, latest vote or none, mark, signature), the latest vote's motion or none, newest finished record or none |
+| `Propose` | term, record version, motion, the finished record below or none, promises, the proposer's vote |
+| `Voted` | term, vote (voter, mark, signature) |
+| `Declined` | term, then one of: the voter's own round or none, the newest finished record |
+| `AskReads` | term, the names of the packages in order, the finished record that the change follows or none |
+| `Reads` | term, then what the voter reads of those, signed, or none when it reads none |
+
+A term is owner, record, list version and round. A latest vote is record version, list version, round and motion hash. `Prepare`, `Declined` and `AskReads` carry no signature, so the transport must say truthfully who sent a message. Every vote, promise and finished record is checked by its signatures.
+
+A node uses it through six calls. `Node::decide` asks for a motion at a version. `Node::finish` completes what another proposer left. `Node::answer` takes a message. Each returns a `Step`: messages to send, and an `Outcome` when there is one. `Node::newest` gives the newest finished version. `Node::waiting` lists every version that waits, with its motion, its round, since when, and which voters did not answer. `Node::carry` writes the entry for a finished record whose proposer could not. No call has a timeout. A caller that wants to try again calls `decide` again, and waits a random time first so that two proposers do not keep outranking each other.
+
+**A voter judges a change by the change and by the version below it, and by nothing else.** After a promise a refusal could leave the version half decided for good. So no voter refuses a level because its own build does not read it. `Node::willing` guards only what a node asks for itself.
+
+**A change of a level carries who reads it.** The proposer asks the voters what they read, and each signs the greatest major of each package asked for. The change carries such statements of a majority of the voters, and each must reach the new level. Everybody checks that, voters before they sign and receivers before they accept. A change without them is refused as `NotReady`, whoever voted for it.
+
+- **They stand outside the hash of the change**, as the acceptances of a list change do. So the same change with other statements is the same version, and votes for it add up.
+- **A half-finished level is carried onward with the statements it came with.** Whoever finishes it asks nobody, and may read nothing of it (measured, `a_half_decided_level_is_finished_by_voters_that_do_not_read_it`). A promise that shows a level without its statements is not counted.
+- **A statement is for one change.** It names the finished version that the change follows. It counts for the change after that one and for no other, so what a build said before a level was decided raises nothing after it (measured, `statements_made_before_a_level_was_decided_raise_no_later_one`). A later try for the same version uses it again, for every level it covers.
+- **A voter is shown the version below.** It checks that this version is finished, since it may not know it yet. When it knows a newer one it signs nothing and answers with that (measured, `a_voter_speaks_only_for_the_change_that_is_next`). So a proposer asks only once the version below is finished (measured, `nobody_speaks_for_a_change_that_follows_an_open_one`).
+- **A statement says what ran when it was signed.** One that an older build made does not reach a newer level, so that voter is asked again after its upgrade (measured, `a_statement_says_what_ran_when_it_was_signed`).
+- **A build that is put back after it signed takes nothing back.** Its voter still votes, and holds the package once the level is decided. So does a voter that never stated it.
+- **A voter answers only the proposer of a round on that root's level.** It answers for the packages it is asked about and signs nothing else.
+- **`Outcome::NotReady` tells the proposer** which voter does not read the level, and what it reads. `Node::waiting` lists it among those that are missing.
+
+**What a message costs.** A node takes a small multiple of a message's bytes to read and check it, and what its answer carries. A request for a promise costs its own bytes and those of the answer, and stores only the round (measured, `a_small_question_costs_what_its_answer_carries`). A vote stores the change once. A list of votes, promises or statements may hold no more than the list has voters and one for each. The names are checked before the first signature, and one signed text is held at a time. So the bound comes from the list, and no number is fixed (measured, `tests/message_cost.rs`, from 4 kB to 8 MB for each kind of message and entry). It checks at most one signature of each voter in each list, and each covers a text that names the subject.
+
+**On disk before it is sent.** For each record it voted on, a voter keeps the round it promised with its list version, its latest vote with the motion and the time it first voted for that version, and the newest finished version. The round alone moves far more often than the rest, so it has a small note of its own. The other note is written again only when the vote or the finished version changes. Both are sealed with their own hash, and the higher round of the two counts at open. A note that does not read stops the node at open. A note is replaced in one transaction, and the message is handed out after it. A failed commit may be on disk whole or not at all. So after one the node answers no voter and asks nothing until it is opened again. `tests/strict_kill.rs` kills voters on disk before and after every commit.
+
+**Every signature is counted.** A promise, a vote and a statement of readiness each carry a mark: which start of the voter made it, and which one of that start it is. A start is random and new at each open of the journal. The count is a note of its own, one for each start that signed, and is committed with what was signed, before anything leaves (measured, `every_signature_counts_one_and_every_start_has_a_name`).
+
+- **A voter that was put back is told.** A message or an entry may show it a signature of its own that its journal does not count. To the message it answers `Outcome::Forgotten` with the mark and sends nothing. The entry stands as on every other node. In both cases `Node::forgotten` names the mark (measured, `a_restored_voter_is_told_by_its_own_signature`). The signature is checked first, since anybody can write a mark.
+- **A crash is no rollback.** A signature that was not committed never left, so nothing can show it (measured, `a_signature_that_never_left_is_no_rollback`, and in the random histories).
+- **What it does then is not built.** `Node::forgot` in `node/src/node/deciding.rs` is the place for unit 6. Until then such a voter answers whatever does not show it such a signature.
+- **An entry needs no mark.** Its number in the chain and the hash of the entry before are signed. So a receipt of a voter that was put back forks its chain, and the fork shows it. `Outgoing` and `Incoming` have none, since no node signs them and unit 6 replaces them.
+
+**What each decision does to state.** The newest decided version of a record rules each field it sets. A relaxed change to that field is accepted and takes no part, whatever it names and whenever it arrives. Fields that no decision set stay relaxed. A decision counts while its carrier is held for a fork or a lapse, since the voters made it.
+
+**A field that moved while votes were gathered changes nothing.** Versions order a strict record, and heights and names in a strict change decide nothing there. A caller that must not overwrite what it did not see names the version after the one it saw.
+
+**Two carriers of one version.** Any designated node may carry a finished record. Once a later version is known, every carrier but the one lowest in its chain is refused as `StaleRecordVersion`. This is the same on every node.
+
+| Voters | Version | Signatures | Trips | Messages | Journal commits |
+| --- | --- | --- | --- | --- | --- |
+| 1 | any | 2 | 0 | 0 | 1 |
+| 3 | first | 5 | 2 | 4 | 4 |
+| 3 | next | 3 | 1 | 2 | 3 |
+| 5 | first | 7 | 2 | 8 | 6 |
+| 5 | next | 4 | 1 | 4 | 4 |
+
+The table counts the least majority, and the signature of the carrying entry (measured, `what_a_decision_costs` in `tests/strict.rs`). A trip is a message to the voters and their answers. The commits are those of all nodes together.
+
+A level costs more by what the voters state.
+
+| Voters | Level | Signatures | Trips | Messages | Journal commits |
+| --- | --- | --- | --- | --- | --- |
+| 1 | any | 3 | 0 | 0 | 1 |
+| 3 | first | 7 | 2 | 6 | 5 |
+| 3 | next | 5 | 2 | 4 | 4 |
+| 5 | first | 10 | 2 | 12 | 8 |
+| 5 | next | 7 | 2 | 8 | 6 |
+
+The question goes out beside the request for a promise when there is one. For the next level the proposer still holds its round and needs no promise, so the question is a trip of its own.
 
 ### Journal
 
 ```text
 start()              count one more start, durably
 commit(batch)        store every record or none, durable before it returns
+commit_noted(batch, notes)
+                     the same, and replace the notes with these names, all in one step
+notes()              every note, by name
 entry(id)            one record
 at(chain, number)    every record at that place, and more than one is a fork
 top(chain)           the highest number stored
@@ -329,6 +516,8 @@ set_aside()          every record that is not on the accepted shelf
 ```
 
 A `Record` is a `Durable` and a `Shelf`. The shelves are accepted, quarantined and held. The journal stores and indexes. The node judges. Reads go by id and by place, so nothing loads the whole history.
+
+A `Note` is a name and a value that the node may replace. It holds what a voter must remember, which is no entry. The redb journal keeps notes in a table of their own. That is layout 6, and a file of any other layout is refused. Layout 3 was given to two different tables of notes that were built apart. Layout 4 held changes that did not name their transaction, and layout 5 held receipts that named no removal.
 
 ### Node
 
@@ -378,7 +567,7 @@ So state is a function of the set of accepted entries. `the_same_entries_give_th
 
 `Node::write` names what its draft names. `Node::write_seen` names every entry the node shows as current for each field, so it replaces what its writer saw and settles a collision it saw.
 
-The votes of a strict change cover its edit with the heights. So votes are gathered on the edit as `Node::write` will state it.
+The votes of a strict change cover its edit with the heights. The carrier writes the edit as it was voted on.
 
 #### What Merge does not decide
 
@@ -401,9 +590,9 @@ A type's version is the major of the package that defines it. A root has one lev
 
 **The level is a function of the entries held.** `Levels` in `node/src/level.rs` judges nothing. It asks the standing function whether each entry is permitted. The shelf does not say, since a refused entry is held. `reference::level` in `myko-proof-slice` is the plain form. It applies the standing function to the whole set, reads no shelf, and shares no code with the node's index of levels. The order tests and the random histories compare the two after every delivery and after every restart.
 
-**A level decision is a strict change.** It is one record for each root, of the control type `myko-control/Levels`, with one field for each package. One decision can name several packages, and they rise in one step. It uses the same bytes as every other change, so the signed format is unchanged, and a node of any version can read the decision that leaves it behind. `Control` in `myko-entry` holds the form and a vector.
+**A level decision is a strict change.** It is one record for each root, of the control type `myko-control/Levels`, with one field for each package. One decision can name several packages, and they rise in one step. Its proof is a form of its own. It holds the decision and what a majority of the voters reads. Every other change keeps its bytes. The edit and that proof name no shape of a package, so a node of any version that knows this form can read the decision that leaves it behind. `Control` in `myko-entry` holds the form and a vector.
 
-**The voters decide a level, whoever carries it.** A decision needs the signatures of a majority of the owner's voters over that one edit. A node that acts for the owner may carry it, by its designation or under a statement that covers the control type, and its own signature decides nothing. A grant of an ordinary type covers no control type. Votes on a later node list wait for the unit that changes the list (unit 6). So today no voter can be removed, and a decision that names such a list gives no level.
+**The voters decide a level, whoever carries it.** A decision needs the signatures of a majority of the owner's voters over that one edit, and signed statements of a majority that they read it. A node that acts for the owner may carry it, by its designation or under a statement that covers the control type, and its own signature decides nothing. A grant of an ordinary type covers no control type. Votes on a later node list wait for the unit that changes the list (unit 6). So today no voter can be removed, and a decision that names such a list gives no level.
 
 **A decision outlives what carried it.** The carrier's chain can fork, or the statement it wrote under can end or be removed. The decision is held then and still counts, because the voters made it and their votes are in it. If it did not count, a fork or a removal would take a level down.
 
@@ -413,7 +602,7 @@ A type's version is the major of the package that defines it. A root has one lev
 
 #### What a node writes
 
-`Node::write` takes a change only in the shape of the level. It never changes the major a draft states, since only the caller knows what shape the bytes are in. A strict draft whose level rose while its votes were gathered is voted on again.
+`Node::write` takes a change only in the shape of the level. It never changes the major a draft states, since only the caller knows what shape the bytes are in. `Node::decide` asks only for a motion in that shape too. When the level rises while votes are gathered, the change is carried in the shape it was decided in, and reads as `Shown::Older`.
 
 **A grant covers a type at every major.** The major that a grant names is kept in its bytes and compared with nothing, so a grant holds on when a level rises. It lifts no level: a build that does not read the level writes nothing, whatever it was granted. Each form of a control type is a type of its own, and a grant of one covers no other.
 
@@ -436,7 +625,7 @@ A type's version is the major of the package that defines it. A root has one lev
 
 `Node::draft_levels` drafts the decision. It refuses while values are left to migrate, when this build does not read the new major or does not state that it does, when the level would not rise, and when it would break what one package needs of another. An owner whose build has no reader can raise a level by hand with no migration. The old values then show as `Shown::Older`.
 
-**A voter signs only a level its own build reads.** `Node::vote` refuses any other with `LevelRefused::NeedsNewer`. A build reads a package as a whole, so this covers every type in it. `Build::opaque` hands out bytes and does not know what its caller reads. So it states the majors with `Build::reading`, and drafts and signs nothing above them. Without a statement the answer is `LevelRefused::Unstated`. A receiver cannot check what another build reads, so it refuses nothing for this.
+**A level needs a majority whose builds read it.** Each of them signs that, and the decision carries it. So every receiver can check it, and refuses a level without it. A voter votes for a level that its own build does not read, and holds the package from then on. A node asks only for a level that its own build reads, and `Node::willing` refuses any other with `LevelRefused::NeedsNewer`. A build reads a package as a whole, so this covers every type in it. `Build::opaque` hands out bytes and does not know what its caller reads. So it states the majors with `Build::reading`, and drafts, asks for and signs a statement of nothing above them. Without a statement the answer is `LevelRefused::Unstated`.
 
 **`Node::ready` says what is in the way.** Each designated node says which majors it reads, with `Node::state_reads`. For each package `ready` gives the level, the major it can rise to, and each designated node that keeps it from the newest major any of them reads, with what that node last said. One that has said nothing is listed as such. `Mesh::raise_when_ready` migrates and publishes for a test.
 
@@ -458,8 +647,9 @@ A type's version is the major of the package that defines it. A root has one lev
 - **A reader maps one field to itself.** A major that renames, splits or joins fields needs a wider reader.
 - **The rule set version is not in the level record yet.** There is one rule set.
 - **A type that moves to another package is not built.** Its values stay under the package they were written in, and no migration takes them across.
-- **Two level decisions that race are not ordered.** Each can name a major the other's writer did not know of. The level is the greatest, and one node publishing 2 while another that does not know publishes 3 leaves both migrated values in a collision (measured). One line of versions for the record, which Strict commit brings, rules this out (inferred).
-- **A dishonest majority can still name a level that no build reads.** Every node then holds that package under that root for good. No data is lost, since every entry is kept and passed on. The way out is a new root.
+- **Two level decisions that race are ordered.** They are two versions of one record. The later one is voted on over the earlier, and a voter refuses it when it lowers a level that the version below decided.
+- **A dishonest majority can still name a level that no build reads.** Its voters sign that they read it, and nobody can check that. Every node then holds that package under that root for good. No data is lost, since every entry is kept and passed on. The way out is a new root.
+- **A level that is half decided when the list changes may wait.** Its statements are by voters of the older list. The next voters are obliged to it and must show statements of their own majority. Until that many read it, the record of levels stands still (inferred, since no list can change yet). Unit 6 must judge the statements by the list of the vote that obliges, or put the list in the statement.
 
 ### The test mesh
 
@@ -498,18 +688,27 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **A chain holder knows the chain's root and key.** The first header of a chain names both. The chain id of later headers hides them only from a holder that lacks the first one.
 - **Ids are text inside signed bytes.** That follows the decision to use the text form everywhere. It costs size. A linked header is 290 bytes and a withheld delivery is 466 bytes (measured).
 - **The byte layout of the entry id is this crate's own.** The rule says the id covers the header and the signature. The exact bytes are not in the id rules yet, so there is no vector to test against (read from the id rules).
-- **A strict entry is checked for a majority and no more.** The node does not yet track the line of versions of a record.
+- **A majority assumes honest voters.** A voter that signs two motions in one round can have a version decided two ways. So can one that hides from a promise a vote that it cast in a lower round. In both cases two of its signatures contradict each other and prove it (measured, `tests/rounds.rs`). Nothing collects that proof yet. A voter that lies about what it reads can only add its own name to the readers. It splits nothing.
+- **A voter restored from an old copy of its disk forgets its promises.** It can then sign against them, and one version is decided two ways. Its own disk cannot show this. It learns of it once it is shown a signature that its journal does not count, which may be too late (inferred). So a restore must mark the journal, or the start must compare its count with what other nodes last saw of it. To ask the others for its highest round is not enough (inferred), since a proposer that it does not hear may still hold a promise of its own. So it must sign no promise, vote or proposal under that version of the list, and return under a later one, with a new key or with the votes that the change of the list carries. A sole voter has nobody to compare with, so its backup needs a rule of its own.
+- **Two notes stay on disk for each record that several voters decided, and one for each start that signed.** Nothing removes one.
+- **A relaxed write to a decided field is accepted and shows nothing.** `Node::write` does not refuse it.
 - **The journal trait is synchronous.** Whether that fits a browser store is not determined.
 - **`reach` walks a forked chain one step at a time**, from the entry a head names down to the entry asked about. Below the fork it walks nothing.
 - **The node list comes only from the founding entry.** Node list change (unit 6) adds later versions.
-- **A relaxed change that names a strict entry replaces it in what is shown.** Strict commit (unit 5) settles that.
+- **A relaxed change that names a decision its reader does not hold is shown until the decision arrives.** The reader cannot know which kind of entry a name is of.
 - **Both branches of a fork are held until receipts from a majority cover one.** Which branch stands after that is decided by key replacement (unit 4). A fork holds back one chain from the forked number up. It no longer holds the key's other chains, and `Node::is_frozen` only reports that a key forked.
 - **A read of a field scans every write the field ever had.** A later performance unit bounds it.
 - **`chains`, `forks` and `set_aside` return whole lists with no limit.** The unit that needs paging adds it.
-- **A statement stands on one voter's signature.** The roadmap lists grants and removals as strict records. The majority proof belongs to strict commit (unit 5), and a statement then carries a `Decision` like any strict change.
+- **A statement stands on one voter's signature.** The roadmap lists grants and removals as strict records. A statement carries no `Decision`, and whether it must is not decided. `Node::decide` decides changes only.
 - **Quarantine has no limit.** An entry that waits is kept, with no bound on how many a key may leave, how large they are, or how long they stay. The limits are a unit of their own, which is not built. That unit may drop a whole entry only when its signer is not named or it is not linked. In a named chain it may drop content and must keep the header, since the shape of the chain is judged from headers. It can count by the key that signed. `Standing::in_chain` tells the two apart.
 - **A lender can cut finished work by naming an early entry.** A lender's removal that names a last entry decides by that entry, and nothing compares it with the receipts.
-- **A fork at a removal brings back what the removal cut.** A removal past an uncovered fork of its own chain is in force for nothing, like any evidence there. So a voter that forks its chain at its own removal undoes it until a branch is covered. Strict commit (unit 5) and key replacement (unit 4) settle it.
+- **A later version takes back a settled copy.** Two nodes can each carry one strict version. Both copies are accepted until a later version is known. Then only the copy that is lowest in its chain counts, and the others are refused as `StaleRecordVersion`, also when the lowest one is cut by a removal. So a settled answer changes though no removal and no fork arrived, and a node that holds the lowest copy as a header calls the other one settled when a full holder refuses it. The value that is shown is the same either way (measured, `a_version_stands_through_any_copy_of_it`). Two ways out are to keep every copy accepted, or to say in `is_settled` that a copy of a version is not settled. Neither is chosen.
+- **A fork still takes back a settled answer.** A second entry with one number holds back what lies past it. So a settled write can be held again when a twin of it arrives, of the statement it rests on, or of a receipt it needs. The shortest history is a write and its twin.
+- **A fork can bring back an expired write.** A receipt dated after the end holds a write as expired. A fork of its signer's chain takes that receipt out of force, unless a majority covers it, or a voter named it and its signer has no vote. Then the node's clock answers again. A node whose clock is before the end then shows the write for now. No removal is undone by it.
+- **A holder of headers names more than removals.** It cannot tell a voter's withheld write from a removal, so its receipts name each such header once, at 85 bytes.
+- **The end of something under another root.** A name in a receipt is an entry id and no root. So a receipt can name an entry that ends work here and lies under another root. No rule in this crate needs that yet.
+- **A write that waits for good stops the receipts of its chain.** Nothing tells a statement that is lost from one that is late. The unit that limits quarantine may settle when to give up.
+- **A signer with no vote can expire by a fork what no voter saw.** It forks its chain before a voter named the receipt that dated a write. The write then stands by the clock, or by the next receipt in time.
 - **A lending is accepted under the borrower's root because it is well formed.** Its signer is a voter of the lender it names, and nothing asks whether the borrower knows that lender. It lets nobody act until the borrower accepts it, but it sits in the borrower's root without waiting, as a node key statement did before this round.
 - **A node of a principal that acts for it by an acts-for statement cannot use that principal's grant under another root.** Such a write names a statement under another root and is refused. No unit is named for it.
 - **A node's indexes are in memory.** They are made again from the journal at open, which reads every entry the node holds. The journal has no shelf for them.
@@ -540,7 +739,7 @@ Read from the code of `archive/federation-prior-art`.
 | An entry with no signature and no link | The envelope is new. The prior entry could not show a fork. |
 | `replay()` of the whole log | A node never loads its whole history. |
 | Whole-row ranking by height and id | State is by field, from the entries each change had seen. |
-| The ballot and promise code of the control quorum | Only its verification rule is carried. Voting between nodes is a later unit. |
+| The ballot and promise code of the control quorum | Only its verification rule is carried. The rounds here are new. |
 | Tests on real sockets with a polling helper | A case must choose each delivery and its order. |
 
 ## The rules and the tests that hold them
@@ -713,7 +912,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 162 | myko-node | A migration replaces an earlier one never published, whoever ran which step and wherever it stopped | `a_migration_replaces_an_earlier_one_never_published` (`tests/levels.rs`) | yes |
 | 163 | myko-node | A migration change names its source and what it supersedes of that source, and the same run gives the same ids | `a_migration_change_names_what_it_is_made_from` (`tests/levels.rs`) | yes |
 | 164 | myko-node | Values and names of a migration never published take no part above its major | `a_migration_never_published_takes_no_part_above` (`tests/levels.rs`) | yes |
-| 165 | myko-node | A voter drafts and signs only a level its build reads or states | `a_voter_signs_only_a_level_its_build_reads` (`tests/levels.rs`) | yes |
+| 165 | myko-node | A node asks for and drafts only a level its build reads or states | `a_node_asks_only_for_a_level_its_build_reads` (`tests/levels.rs`) | yes |
 | 166 | myko-node | A late edit in the old shape is lifted in a fresh field or subject, and left beside a migrated value | `an_offline_edit_in_the_old_shape_is_lifted` (`tests/levels.rs`) | yes |
 | 167 | myko-node | A node that said two things reads the least of them | `a_node_that_said_two_things_reads_the_least` (`tests/levels.rs`) | yes |
 | 168 | myko-node | A migrated edge names an end of another package at that package's level | `a_migrated_edge_names_the_other_package_at_its_level` (`tests/levels.rs`) | yes |
@@ -721,12 +920,12 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 170 | myko-node | A migrated value whose source is out of date is written over, though an earlier migrated value it names is not held | `an_earlier_migration_not_held_does_not_keep_an_outdated_value` (`tests/levels.rs`) | yes |
 | 171 | myko-entry | Each statement kind has one byte form | `each_statement_kind_has_the_bytes_of_its_vector` (entry `src/statement_rules.rs`) | yes |
 | 172 | myko-entry | A byte after a statement's last field is refused | `a_statement_with_bytes_after_its_last_field_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 173 | myko-entry | An unknown tag for an end is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 174 | myko-entry | An unknown tag for an endpoint is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 175 | myko-entry | An unknown tag for a holder is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 176 | myko-entry | An unknown tag for an access is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 177 | myko-entry | An unknown tag for a scope is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 178 | myko-entry | An unknown tag for what a removal removes is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
+| 173 | myko-entry | An unknown tag for an end makes a later form | `an_unknown_tag_in_a_statement_is_a_later_form` (entry `src/statement_rules.rs`) | yes |
+| 174 | myko-entry | An unknown tag for an endpoint makes a later form | `an_unknown_tag_in_a_statement_is_a_later_form` (entry `src/statement_rules.rs`) | yes |
+| 175 | myko-entry | An unknown tag for a holder makes a later form | `an_unknown_tag_in_a_statement_is_a_later_form` (entry `src/statement_rules.rs`) | yes |
+| 176 | myko-entry | An unknown tag for an access makes a later form | `an_unknown_tag_in_a_statement_is_a_later_form` (entry `src/statement_rules.rs`) | yes |
+| 177 | myko-entry | An unknown tag for a scope makes a later form | `an_unknown_tag_in_a_statement_is_a_later_form` (entry `src/statement_rules.rs`) | yes |
+| 178 | myko-entry | An unknown tag for what a removal removes makes a later form | `an_unknown_tag_in_a_statement_is_a_later_form` (entry `src/statement_rules.rs`) | yes |
 | 179 | myko-entry | A removal's last entries are read once, in chain order | `a_removal_names_one_last_entry_for_each_chain_in_chain_order` (entry `src/statement_rules.rs`) | yes |
 | 180 | myko-entry | A removal is built with one last entry for each chain | `a_removal_names_one_last_entry_for_each_chain_in_chain_order` (entry `src/statement_rules.rs`) | yes |
 | 181 | myko-entry | A removal's last entry numbers from 1 | `a_removal_names_one_last_entry_for_each_chain_in_chain_order` (entry `src/statement_rules.rs`) | yes |
@@ -902,9 +1101,9 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 351 | myko-node | An accepted lending names the lender's voters and no other member | `an_accepted_lending_names_no_member_without_a_vote` (`tests/standing.rs`) | yes |
 | 352 | myko-node | A header from a voter of the lender keeps what rests on the lending provisional | `a_lenders_header_keeps_what_rests_on_the_lending_provisional` (`tests/standing.rs`) | yes |
 | 353 | myko-node | A refused change is no source that was set aside | `a_migrated_value_of_a_refused_change_is_left_alone` (`tests/standing_levels.rs`) | yes |
-| 354 | myko-node | A signer that named a removal has seen it in every later receipt | `a_signer_that_named_a_removal_has_seen_it_in_every_later_receipt` (`tests/seen.rs`) | yes |
-| 355 | myko-node | A receipt that names a head not held counts as having seen the removal | `a_receipt_that_names_a_head_not_held_may_have_seen_the_removal` (`tests/seen.rs`) | yes |
-| 356 | myko-node | A receipt past the fork of its signer's chain finishes no work, covered or not | `a_signer_with_two_branches_finishes_no_work_a_removal_cut` (`tests/seen.rs`) | yes |
+| 354 | myko-node | A signer that named a removal knows of it in every later receipt on that branch | `a_signer_that_named_a_removal_knows_of_it_in_every_later_receipt` (`tests/seen.rs`) | yes |
+| 355 | myko-node | The heads a receipt names say nothing of a removal | `a_head_that_a_receipt_names_tells_nothing_of_a_removal` (`tests/seen.rs`) | yes |
+| 356 | myko-node | A signer with no vote finishes no work | `a_signer_with_no_vote_finishes_no_work` (`tests/seen.rs`) | yes |
 | 357 | myko-node | The removal of one of two acceptances ends the lending | `the_removal_of_one_of_two_acceptances_ends_the_lending` (`tests/seen.rs`) | yes |
 | 358 | myko-node | An acceptance by a voter that saw the removal brings nothing back | `an_acceptance_by_a_voter_that_saw_the_removal_brings_back_nothing` (`tests/seen.rs`) | yes |
 | 359 | myko-node | A receipt of a voter, and of no other signer, ends the wait beside a header, and the header is still named | `a_voters_receipt_ends_the_wait_beside_a_header` (`tests/seen.rs`) | yes |
@@ -922,6 +1121,62 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 371 | myko-node | That holds for a level decision | `a_level_decision_that_is_not_stored_raises_nothing` (`tests/journal_failure.rs`) | yes |
 | 372 | myko-node | That holds for what the clock moves | `a_clock_whose_moves_are_not_stored_ends_nothing` (`tests/journal_failure.rs`) | yes |
 | 373 | myko-node | A node signs nothing after an own entry that may not be stored | `an_own_write_that_is_not_stored_is_no_head_to_sign_after` (`tests/journal_failure.rs`) | yes |
+| 374 | myko-node | A signature in a round promises that round | `signing_in_a_round_promises_it` (node `src/strict/rules.rs`) | yes |
+| 375 | myko-node | A promise is kept, and a lower round is neither promised nor signed after it | `a_promise_holds_within_one_list_version` (node `src/strict/rules.rs`) | yes |
+| 376 | myko-node | A promise and a signed round hold within one list version | `a_promise_holds_within_one_list_version` (node `src/strict/rules.rs`) | yes |
+| 377 | myko-node | One change is signed per version in one round | `a_voter_signs_one_change_in_a_round` (node `src/strict/rules.rs`) | yes |
+| 378 | myko-node | A proposer's own vote passes the checks of every voter | `a_proposer_obeys_its_own_promise` (node `src/strict/rules.rs`) | yes |
+| 379 | myko-node | A proposal is for its record, and carries its proposer's vote and a majority of promises | `a_voter_refuses_a_proposal_that_breaks_a_rule` (node `src/strict/rules.rs`) | yes |
+| 380 | myko-node | A version is proposed over the proven one below it, and none is skipped or signed again | `a_version_is_proposed_over_the_finished_one_below_it` (node `src/strict/rules.rs`) | yes |
+| 381 | myko-node | A voter checks that the proposal follows the highest vote shown | `a_proposal_follows_the_highest_vote_shown` (node `src/strict/rules.rs`) | yes |
+| 382 | myko-node | A level is not lowered, and an unsound change is not signed, by a voter, a sole voter or a proposer | `a_change_is_judged_by_itself_and_the_version_below` (node `src/strict/rules.rs`) | yes |
+| 383 | myko-node | A proposer follows the highest vote and the newest version it was shown or kept | `a_proposer_checks_what_a_promise_shows` (node `src/strict/rules.rs`) | yes |
+| 384 | myko-node | A promise counts by its signature, its motion and its proof, and a majority is needed | `a_proposer_checks_what_a_promise_shows` (node `src/strict/rules.rs`) | yes |
+| 385 | myko-node | A sole voter follows the highest vote it holds | `a_sole_voter_is_bound_to_the_highest_vote_it_holds` (node `src/strict/rules.rs`) | yes |
+| 386 | myko-node | A version waits since the first vote for it | `a_version_waits_since_its_first_vote` (node `src/strict/rules.rs`) | yes |
+| 387 | myko-node | A vote counts once, from a voter, by its signature, and a majority decides | `a_proposer_counts_votes_for_its_own_proposal` (node `src/strict/rules.rs`) | yes |
+| 388 | myko-node | A held round is used again only after a decision | `no_version_is_decided_two_ways_and_every_one_can_be_decided` (`tests/rounds.rs`) | yes |
+| 389 | myko-node | Promise and vote are in the journal before the message leaves, and are read at open | `a_killed_voter_never_contradicts_what_it_sent` (`tests/strict_kill.rs`) | yes |
+| 390 | myko-node | After a failed commit a voter says nothing and shows nothing new | `a_voter_whose_disk_failed_is_silent_until_it_is_opened_again` (`tests/strict.rs`) | yes |
+| 391 | myko-node | Only voters take part, and only the round's proposer asks | `only_voters_take_part` (`tests/strict.rs`) | yes |
+| 392 | myko-node | A voter signs a level it does not read when a majority reads it | `a_level_is_decided_once_a_majority_reads_it` (`tests/readiness.rs`) | yes |
+| 393 | myko-node | A motion has the shape of the root's level | `a_motion_is_asked_for_in_the_shape_of_the_level` (`tests/strict.rs`) | yes |
+| 394 | myko-node | A finished version from a voter that declines is checked | `a_finished_record_from_a_voter_is_checked` (`tests/strict.rs`) | yes |
+| 395 | myko-node | The next round is one number above the node's own, whatever it is told | `a_proposer_goes_up_by_one_number_for_each_try` (`tests/strict.rs`) | yes |
+| 396 | myko-node | A proposer that finished another's version goes on to its own change | `a_proposer_finishes_a_version_and_goes_on_to_its_own` (`tests/strict.rs`) | yes |
+| 397 | myko-node | A half-decided version is shown until it is finished | `a_half_decided_version_is_seen_and_finished_by_another` (`tests/strict.rs`) | yes |
+| 398 | myko-node | A decided version rules its field over a relaxed change | `a_decided_version_rules_its_field` (`tests/strict.rs`) | yes |
+| 399 | myko-node | A decision counts when its carrier's chain is forked | `a_decision_outlives_the_chain_that_carries_it` (`tests/strict.rs`) | yes |
+| 400 | myko-node | A late copy of an old version is refused | `a_late_copy_of_an_old_version_is_refused` (`tests/strict.rs`) | yes |
+| 401 | myko-entry | A finished record proves itself to the list it names | `a_finished_record_proves_itself_to_one_list` (entry `src/rules.rs`) | yes |
+| 402 | myko-entry | A promise covers its latest vote and its list version | `a_promise_covers_every_field` (entry `src/rules.rs`) | yes |
+| 403 | myko-entry | A damaged note is refused at open | `what_a_voter_keeps_survives_or_is_refused` (entry `src/rules.rs`) | yes |
+| 404 | myko-node | A voter promises a number at most one above its own, and none below 1 | `a_voter_goes_up_by_one_number_at_most` (node `src/strict/rules.rs`) | yes |
+| 405 | myko-node | A voter that is behind is asked for each number up to the try's | `a_voter_far_behind_is_brought_up_and_the_two_decide` (`tests/strict.rs`) | yes |
+| 406 | myko-node | Votes of two rounds are not added | `votes_of_two_rounds_are_no_decision` (`tests/model_traces.rs`) | yes |
+| 407 | myko-node | A level without signed statements of a majority that reads it is refused by every node | `a_level_without_its_statements_is_refused_by_everybody` (`tests/readiness.rs`) | yes |
+| 408 | myko-node | A voter signs a level only with those statements, and other statements are no other change | `a_voter_signs_a_level_that_a_majority_reads` (node `src/strict/rules.rs`) | yes |
+| 409 | myko-node | A proposer waits for the statements, and counts no promise that shows a level without them | `a_proposer_needs_the_statements_of_a_level` (node `src/strict/rules.rs`) | yes |
+| 410 | myko-node | A half-decided level is finished by voters that do not read it | `a_half_decided_level_is_finished_by_voters_that_do_not_read_it` (`tests/readiness.rs`) | yes |
+| 411 | myko-node | A statement serves every try for its change, after the build is put back too | `a_statement_says_what_ran_when_it_was_signed` (`tests/readiness.rs`) | yes |
+| 412 | myko-node | A statement counts whenever it comes | `a_statement_counts_whenever_it_comes` (`tests/readiness.rs`) | yes |
+| 413 | myko-node | A voter tells what it reads only to the proposer of a round on the level | `only_a_voter_that_proposes_a_level_is_told` (`tests/readiness.rs`) | yes |
+| 414 | myko-node | A sole voter states it for itself and asks nobody | `a_sole_voter_says_it_for_itself` (`tests/readiness.rs`) | yes |
+| 415 | myko-node | A vote that comes after a later version is learned is no error | `a_vote_that_comes_too_late_is_no_error` (`tests/strict.rs`) | yes |
+| 416 | myko-node | A sole voter whose chain is forked keeps what it decided | `a_sole_voter_whose_chain_is_forked_decides` (`tests/strict.rs`) | yes |
+| 417 | myko-node | A message costs a small multiple of its bytes | `a_message_costs_a_small_multiple_of_its_bytes` (`tests/message_cost.rs`) | yes |
+| 418 | myko-node | An entry costs a small multiple of its bytes | `an_entry_costs_a_small_multiple_of_its_bytes` (`tests/message_cost.rs`) | yes |
+| 419 | myko-node | A migration writes no new form of what the voters decided | `a_migration_leaves_a_decided_value_to_the_voters` (`tests/strict.rs`) | yes |
+| 420 | myko-entry | A statement counts for the change after the version it names, and for no other | `statements_prove_one_change` (entry `src/rules/reads.rs`) | yes |
+| 421 | myko-node | Statements made before a level was decided raise no later one | `statements_made_before_a_level_was_decided_raise_no_later_one` (`tests/readiness.rs`) | yes |
+| 422 | myko-node | A voter speaks only for the change that is next, and is shown that the one below is finished | `a_voter_speaks_only_for_the_change_that_is_next` (`tests/readiness.rs`) | yes |
+| 423 | myko-node | Nobody is asked about a change that follows an open one | `nobody_speaks_for_a_change_that_follows_an_open_one` (`tests/readiness.rs`) | yes |
+| 424 | myko-node | A small question costs its bytes and those of its answer, and rewrites no change | `a_small_question_costs_what_its_answer_carries` (`tests/message_cost.rs`) | yes |
+| 425 | myko-entry | A mark is signed with a vote, a promise and a statement | `a_ballot_covers_every_field`, `a_promise_covers_every_field` (entry `src/rules.rs`), `a_statement_of_what_a_voter_reads_covers_every_field` (entry `src/rules/reads.rs`) | yes |
+| 426 | myko-node | Every signature counts one, on disk before it leaves, under a start that is new at each open | `every_signature_counts_one_and_every_start_has_a_name` (`tests/marks.rs`) | yes |
+| 427 | myko-node | A voter that is shown its own signature that its journal does not count says so | `a_restored_voter_is_told_by_its_own_signature`, `a_restored_sole_voter_is_told_by_its_entry` (`tests/marks.rs`) | yes |
+| 428 | myko-node | A signature that never left is no sign of a rollback | `a_signature_that_never_left_is_no_rollback` (`tests/marks.rs`) | yes |
+| 429 | myko-node | A level travels with its statements | `a_level_never_travels_without_its_statements` (`tests/marks.rs`) | yes |
 | 600 | myko-node | A copy of a voter's disk that writes on brings back nothing the voter took away | `a_copy_of_a_voters_disk_brings_back_nothing_the_voter_took_away` (`tests/removal_is_final.rs`) | yes |
 | 601 | myko-node | Receipts on either branch of a fork bring nothing back | `receipts_on_either_branch_bring_back_nothing` (`tests/removal_is_final.rs`) | yes |
 | 602 | myko-node | A voter restored from a backup brings nothing back | `a_voter_restored_from_a_backup_brings_back_nothing` (`tests/removal_is_final.rs`) | yes |
@@ -930,8 +1185,38 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 605 | myko-node | A fork leaves the last entry that each removal names | `a_fork_leaves_the_last_entry_of_each_removal` (`tests/removal_is_final.rs`) | yes |
 | 606 | myko-node | A lender's fork brings back no lent node | `a_lenders_fork_brings_back_no_lent_node` (`tests/removal_is_final.rs`) | yes |
 | 607 | myko-node | A lending whose acceptance was removed is not accepted again | `a_removed_acceptance_is_not_given_again` (`tests/removal_is_final.rs`) | yes |
-| 608 | myko-node | A receipt on a branch of its signer finishes no withdrawn work, wherever the removal is named | `a_receipt_on_another_branch_finishes_no_withdrawn_work` (`tests/removal_is_final.rs`) | yes |
+| 608 | myko-node | A voter's receipt on a branch that never named the removal finishes work, whoever covers that branch | `a_voter_that_has_not_heard_finishes_work_beside_its_fork` (`tests/removal_is_final.rs`) | yes |
 | 609 | myko-node | A removal is the reason that is given, though the statement expired too | `an_expired_lending_shows_that_its_acceptance_was_removed` (`tests/removal_is_final.rs`) | yes |
+| 610 | myko-node | A signer that holds a removal on a forked chain names it, and finishes nothing after it, for a grant and for a lending | `a_signer_that_holds_a_removal_on_a_forked_chain_finishes_nothing_after_it` (`tests/named_removals.rs`) | yes |
+| 611 | myko-node | A removal that names the last entry cuts what comes after it, whatever a receipt covers. One that names none leaves finished work | `only_a_removal_that_names_no_entry_leaves_finished_work` (`tests/named_removals.rs`) | yes |
+| 612 | myko-node | The removal of an acceptance leaves finished work too | `a_removed_acceptance_leaves_finished_work` (`tests/named_removals.rs`) | yes |
+| 613 | myko-node | A signer names a removal that it holds as a header or that waits | `a_signer_names_a_removal_that_it_cannot_read_or_place_yet` (`tests/named_removals.rs`) | yes |
+| 614 | myko-node | A signer that lacks the acceptance of a lending finishes nothing under it | `a_signer_finishes_nothing_under_a_lending_whose_acceptance_it_lacks` (`tests/named_removals.rs`) | yes |
+| 615 | myko-node | A receipt names nothing that a stranger signed | `a_strangers_removal_is_in_no_receipt` (`tests/named_removals.rs`) | yes |
+| 616 | myko-node | A removal is named once in a signer's chain | `a_removal_is_named_once_in_a_signers_chain` (`tests/named_removals.rs`) | yes |
+| 617 | myko-node | A write is not settled while a removal that could withdraw it waits for an entry | `a_removal_that_waits_for_an_entry_leaves_the_write_unsettled` (`tests/seen.rs`) | yes |
+| 618 | myko-node | A voter speaks for the first branch it names, and for no other | `receipts_on_either_branch_bring_back_nothing` (`tests/removal_is_final.rs`) | yes |
+| 619 | myko-entry | A receipt names removals once each, in id order | `a_receipt_names_removals_once_in_id_order` (entry `src/rules.rs`) | yes |
+| 620 | myko-node | An entry past a fork is not settled while a header of a voter waits, though it rests on no statement | `a_header_that_waits_leaves_an_entry_past_a_fork_unsettled` (`tests/removal_is_final.rs`) | yes |
+| 621 | myko-node | Of an acceptance set aside and an end that passed, the acceptance is the reason that is given | `an_acceptance_past_a_fork_is_the_reason_before_the_time` (`tests/seen.rs`) | yes |
+| 622 | myko-node | A receipt ends before a write whose content, statement or acceptance its signer lacks, and covers it and names the removal once those arrive | `a_signer_covers_no_write_whose_right_it_cannot_judge` (`tests/named_removals.rs`) | yes |
+| 623 | myko-node | A receipt goes on past an entry that is refused for good, and ends before one that the build does not read or judge, or that waits for a founding | `a_receipt_ends_before_what_its_signer_cannot_judge` (`tests/rules.rs`) | yes |
+| 624 | myko-node | A write under a statement that is refused for good is judged, and one under a statement that is lost is not | `a_chain_goes_on_past_a_right_that_is_refused_for_good` (`tests/named_removals.rs`) | yes |
+| 625 | myko-node | A signer that could not judge an entry below a fork covers the chain as far as the fork once it can | `a_signer_catches_up_as_far_as_a_fork` (`tests/named_removals.rs`) | yes |
+| 626 | myko-node | A node that is not on the owner's list signs no receipt | `a_node_that_is_not_on_the_owners_list_signs_no_receipt` (`tests/named_removals.rs`) | yes |
+| 627 | myko-node | A signer with no vote expires nothing by a fork once a voter named its receipt, and a voter does | `a_signer_with_no_vote_expires_nothing_by_a_fork_once_a_voter_named_its_receipt` (`tests/spans.rs`) | yes |
+| 628 | myko-node | A signer that went back to an older disk covers what it can judge now, whatever its own later receipt says | `a_restored_signer_covers_what_it_can_judge_now` (`tests/named_removals.rs`) | yes |
+| 629 | myko-entry | A tag or a well-formed algorithm that the build does not know makes content a later form. Anything else that it cannot read is garbage | `garbage_in_a_known_kind_is_no_later_form` (entry `src/statement_rules.rs`) | yes |
+| 630 | myko-node | A later form of a known kind waits for a reader, is named, holds back what a removal could cut, and is judged by the build that reads it | `a_form_that_an_older_build_could_not_read_is_judged_after_an_upgrade` (`tests/receipt_stops.rs`) | yes |
+| 631 | myko-node | A node says at which entry its receipts stop, since when, and how far they came | `a_node_says_where_its_receipts_stop_and_since_when` (`tests/receipt_stops.rs`) | yes |
+| 632 | myko-node | A stop names a lost entry, a lost statement, a form that is not read, or a fork. Garbage stops nothing | `a_stop_says_what_is_missing` (`tests/receipt_stops.rs`) | yes |
+| 633 | myko-node | A stop follows a statement that waits to what it waits for, and names a lending that nobody accepted | `a_stop_follows_a_statement_to_what_that_waits_for` (`tests/receipt_stops.rs`) | yes |
+| 634 | myko-node | A decided version stands when the right of its carrier is withdrawn | `a_decided_version_outlives_the_right_it_was_written_under` and `a_version_carried_under_a_grant_outlives_the_grant` (`tests/strict_removals.rs`) | yes |
+| 635 | myko-node | Votes count on when every statement for the nodes that gave them is removed | `votes_outlive_the_rights_of_the_nodes_that_gave_them` (`tests/strict_removals.rs`) | yes |
+| 636 | myko-node | A change of the node list is not judged, takes back no decided version, and stops a receipt | `a_change_of_the_list_takes_back_no_decided_version` (`tests/strict_removals.rs`) | yes |
+| 637 | myko-node | A version stands through any copy, and once a later one is known only the lowest copy counts, cut or not | `a_version_stands_through_any_copy_of_it` (`tests/strict_removals.rs`) | yes |
+| 638 | myko-node | A receipt says nothing of promises and votes. It goes past a decided version, one without a majority and a level nobody states to read, and ends before one of a later list | `a_receipt_goes_past_what_its_signer_can_judge_of_a_decision` (`tests/strict_removals.rs`) | yes |
+| 639 | myko-node | A right that rests on a statement refused for good is judged, though a statement between them lacks its place, and a receipt covers it | `a_right_that_is_refused_for_good_waits_for_no_place` (`tests/receipt_stops.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
@@ -968,237 +1253,257 @@ Rows 354 to 373 came from a second review, from the lead's answer to it and from
 
 After that change histories 0 to 119,999 ended with no disagreement (measured). 82,337 held a fork, and they made 20,670,144 deliveries, 827,315 restarts and 551,139 restarts on a stale disk. A fourth node is never given the content of some entries, and a fifth joins last and is given each entry once. No answer of the fourth contradicted a full holder.
 
-Rows 600 to 609, and the reworded rows 223, 279, 356, 357 and 362, came when a removal was made final. 20 rules were broken alone against that code, with the random histories switched off, and each made a rule test fail (measured). Histories 0 to 61,999 then ended with no disagreement (measured). 49,841 held a fork, and they made 11,326,572 deliveries, 453,970 restarts and 303,234 restarts on a stale disk. 31,049 of them were also grown by one entry at a time, and none showed a cut entry again. 20,000 histories of `tests/lendings.rs`, with 339,648 entries, gave no disagreement (measured).
+Rows 600 to 610, and the reworded rows 223, 279, 356, 357 and 362, came when a removal was made final. 22 rules were broken alone against that code, with the random histories switched off, and each made a rule test fail (measured). Histories 0 to 61,999 then ended with no disagreement (measured). 49,841 held a fork, and they made 11,326,572 deliveries, 453,970 restarts and 303,234 restarts on a stale disk. 31,049 of them were also grown by one entry at a time, and none showed a cut entry again. 20,000 histories of `tests/lendings.rs`, with 339,648 entries, gave no disagreement (measured).
+
+Rows 354 to 356, 601, 608 and 610 to 621 came when receipts began to name removals. 37 rules were broken alone against that code, with the random histories switched off, and each made a rule test fail (measured). Histories 0 to 31,999 then ended with no disagreement (measured). 25,775 held a fork, and they made 5,849,832 deliveries, 234,122 restarts and 156,881 restarts on a stale disk. 15,846 of them were also grown by one entry at a time. 36,000 histories of `tests/lendings.rs`, with 600,382 entries, gave no disagreement (measured). `tests/lendings.rs` also has a voter sign receipts through its own node, first when it holds part of a history and then when it holds all of it. None of them showed a write again that a removal cut which that node held (measured).
+
+Rows 622 to 628, and the reworded row 614, came when a receipt was cut to what its signer can judge and one voter's word began to hold a date. 35 rules were broken alone against that code, and 34 breaks made a test fail (measured). The one left keeps an entry on the list of the unjudged after it was permitted. The next receipt takes it off, so no answer changes (read from code). Only the random histories catch a receipt that names what a node of a lender with no vote signed. Histories 0 to 53,999 of `tests/judged_receipts.rs` ended with no disagreement (measured). In the first 48,000 real signers made receipts over 1,443,669 chains and cut 87,524 of those short. None let work through that every voter that covered it knew to be withdrawn. 20,000 histories of `tests/dated_by_signers.rs`, 8,000 of `tests/histories.rs` and 20,000 of `tests/lendings.rs` gave no disagreement either (measured). Times against the code before stay within the noise of a shared machine up to 3,000 grants with 3,000 writes each (measured, `tests/removal_cost.rs`). `MYKO_JUDGED` and `MYKO_DATED` set how many run, and `MYKO_HISTORY_FROM` the first.
+
+Rows 629 to 639 came when strict versions, undo and final removals were joined. 25 rules were broken alone against that code, with the random histories switched off, and each made a test fail (measured). Row 639 came last, from 1 of 16,000 histories. Histories 1 to 16,000 of `tests/judged_receipts.rs`, in which real voters decided 13,555 strict versions, and 32,000 of `tests/histories.rs` then ended with no disagreement (measured). Opening 1,500 writes beside 1,500 removals takes 0.8 to 2.3 s before that and 0.9 to 3.2 s after (measured, ten sets of keys each on a shared machine). The keys decide the order in which chains are read, and with it how often a write is judged again.
+
+Growing a set one entry at a time showed four ways in which a settled answer changed though no removal and no fork arrived, before that code (measured). A removal was held and waited for the entry before it, or for the acceptance it removes. A header that may be a removal waited in the same way. A voter that had covered a branch named an older head later, and its cover was gone. The first two now leave the write unsettled. The third no longer happens, since the first word of a voter counts. The fourth came last, in 3 of 32,000 histories. An entry past a fork that rests on no statement turned unsettled when a header of a voter was linked, and not when that header arrived. It is unsettled from the arrival on. What still changes a settled answer is a removal or a fork.
+
+1,000 removals of 1,000 grants take 91 to 319 ms, and 300 removals of one grant over 300 writes that receipts cover take 191 to 506 ms (measured, five runs of `tests/removal_cost.rs` on a shared machine under changing load). The second took 5.1 s while each removal judged each write again against every earlier removal. A new removal is now looked at alone.
 
 `tests/combined.rs` holds no row. Its random histories hold grants, removals, acts-for statements, writes under them, migrations, raises, receipts, restarts, a moving clock and forks. Three receivers take each in orders of their own, and a fourth joins at the end. The reference is made of the standing function and `reference::level`. Histories 0 to 4,999 gave no mismatch in 492,920 deliveries, and no pair was left out (measured). 1,374 of them held a fork, and 946 of those a raise too. `COMBINED_HISTORIES`, `COMBINED_FROM` and `COMBINED_THREADS` set a run, as for `tests/histories.rs`.
 
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
 
-Rows 354 to 434 came with the first build of unit 10, Sessions. Each names what was broken, alone, in a scratch copy, and a test that then failed (measured, against that build). Rows whose test is the random histories failed no rule test. Rows 354, 362 and 404 have a rule test now.
+Rows 374 to 406 hold the decisions by rounds. 79 rules were broken alone in a scratch copy, and each break made a test fail (measured). About seventy of them ran before one flag was taken out of the proposer, and no other rule changed with it. That flag was the eightieth. Nothing failed without it, since a proposal that is refused ends the round anyway. Two breaks needed a new test or a bound in one: a try that is over and stays open, and a lift that jumps, which had only made a test run without end.
 
-Rows 435 to 523 came when an end was made final, a voter was made to judge each proof, and a login was made to count only under the root that states it. 89 rules were broken alone against that code, with the random histories switched off. 88 made a rule test fail (measured). Among them are the nine that an earlier review found held by nothing. Seventeen passed at first, and a test was added or made stricter for each. Row 474 is the one left. A session that lists a root names its key there, so an entry nothing names is refused by the check of the session's list before a voter looks at its name (read from code).
+`tests/rounds.rs` holds a row and compares more. Voters exchange messages in any order. Messages are lost, repeated and late, nodes restart, disks fail with all or none of a commit stored, chains fork, and in some histories one voter lies. After every message the node is compared with a plain account in `src/plain_rounds.rs`. One history of ten runs on redb, on storage that forgets at a stop what was not synced. Histories 1,000 to 64,999 ended with no disagreement (measured). They made 4,725,796 deliveries, 318,211 restarts and 50,016 failed commits, and 6,400 of them ran on redb. 60,118 versions were half decided at the end, and trying again decided all of them, in at most 9 tries. The widest gap between two voters at the end was 8 numbers. In 210 histories a voter that signed two changes in one round split a version. There the two signatures are the evidence, and the test asks for them. An earlier run of the same histories ended with 2 disagreements. Both were faults of the account, which expected a stored vote where the node had refused to lower a level.
 
-Rows 524 to 565 came when a removal was made final for sessions too, only a voter was let cut what a voter confirmed, the list of allowed claims replaced the list of bad ones, a voter was made to count withdrawals that wait, and a grant of a whole root stopped at control types. 42 rules were broken alone against that code, with the random histories switched off, and each made a rule test fail (measured). Five of them were caught only by the random histories at first, and three by nothing. Seven tests were added for those eight, and one was made stricter. Session histories 0 to 61,999 then ended with no disagreement (measured). They made 36,593,000 deliveries and 365,707 restarts. 30,877 of them were also grown by one entry at a time, with headers among the entries, and none showed a cut entry again where the rules forbid it.
+`tests/model_traces.rs` runs schedules of the model checker through real nodes. `faults.txt` holds the shortest trace of each of 14 broken rules, one of them at two versions. In 12 of the 15 traces a node leaves at a step the test names. The other three break no step, and the version is decided one way after them. `walks.txt` holds 60 random schedules in which the model breaks no rule. With 5,000 more from `generate.py`, nodes did what the model did at each of 95,108 steps (measured).
+
+`tests/strict_kill.rs` kills a voter on the redb journal while it promises and votes, opens it again, and compares it with what it had sent. 1,656 kills gave no contradiction (measured).
+
+
+Rows S354 to S434 came with the first build of unit 10, Sessions. Each names what was broken, alone, in a scratch copy, and a test that then failed (measured, against that build). Rows whose test is the random histories failed no rule test. Rows S354, S362 and S404 have a rule test now.
+
+Rows S435 to S523 came when an end was made final, a voter was made to judge each proof, and a login was made to count only under the root that states it. 89 rules were broken alone against that code, with the random histories switched off. 88 made a rule test fail (measured). Among them are the nine that an earlier review found held by nothing. Seventeen passed at first, and a test was added or made stricter for each. Row S474 is the one left. A session that lists a root names its key there, so an entry nothing names is refused by the check of the session's list before a voter looks at its name (read from code).
+
+Rows S524 to S565 came when a removal was made final for sessions too, only a voter was let cut what a voter confirmed, the list of allowed claims replaced the list of bad ones, a voter was made to count withdrawals that wait, and a grant of a whole root stopped at control types. 42 rules were broken alone against that code, with the random histories switched off, and each made a rule test fail (measured). Five of them were caught only by the random histories at first, and three by nothing. Seven tests were added for those eight, and one was made stricter. Session histories 0 to 61,999 then ended with no disagreement (measured). They made 36,593,000 deliveries and 365,707 restarts. 30,877 of them were also grown by one entry at a time, with headers among the entries, and none showed a cut entry again where the rules forbid it.
 
 | # | Crate | What was broken | What failed |
 | --- | --- | --- | --- |
-| 354 | myko-node | Session key not checked | `a_session_is_used_by_its_own_key_alone` (`tests/sessions.rs`) |
-| 355 | myko-node | Session of any root | `a_session_under_another_principal_is_worth_nothing_here` (`tests/sessions.rs`) |
-| 356 | myko-node | Page keys of another issuer | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
-| 357 | myko-node | Login of another provider | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
-| 358 | myko-node | Login of another account | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
-| 359 | myko-node | A proofs page begins sessions | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
-| 360 | myko-node | Any node signs a session | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
-| 361 | myko-node | Session of any length | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
-| 362 | myko-node | Length off by one | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
-| 363 | myko-node | Missing proof is fine | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
-| 364 | myko-node | Sessions page proves | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
-| 365 | myko-node | Proof page role | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
-| 366 | myko-node | Proof page off the list | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
-| 367 | myko-node | Proof of another person | `a_proof_is_the_word_of_the_sessions_own_person` (`tests/sessions.rs`) |
-| 368 | myko-node | Silent proof | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
-| 369 | myko-node | Proof after the end | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
-| 370 | myko-node | Anyone ends by key | `the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else` (`tests/sessions.rs`) |
-| 371 | myko-node | Any person ends | `a_person_does_not_end_the_session_of_another` (`tests/sessions.rs`) |
-| 372 | myko-node | Person may not end through a session | `a_proof_does_not_serve_twice` (`tests/sessions.rs`) |
-| 373 | myko-node | No sign-out | `the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else` (`tests/sessions.rs`) |
-| 374 | myko-node | Edge may not end | `the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else` (`tests/sessions.rs`) |
-| 375 | myko-node | Owner may not end | `an_offline_node_shows_a_stolen_sessions_writes_until_it_hears_of_the_end` (`tests/sessions.rs`) |
-| 376 | myko-node | Does not rest on the page | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 377 | myko-node | Does not rest on the login | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
-| 378 | myko-node | Does not rest on the keys | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 379 | myko-node | Hidden edge | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
-| 380 | myko-node | Hidden person | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
-| 381 | myko-node | Hidden owner | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
-| 382 | myko-node | Sessions hide nothing | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
-| 383 | myko-node | Through reaches any root | `a_person_says_in_a_session_only_what_is_theirs_to_say` (`tests/sessions.rs`) |
-| 384 | myko-node | Through without a proof | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
-| 385 | myko-node | Through speaks for all | `a_person_says_in_a_session_only_what_is_theirs_to_say` (`tests/sessions.rs`) |
-| 386 | myko-node | Sign-in statements anywhere | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
-| 387 | myko-node | Anyone states logins | `a_person_says_in_a_session_only_what_is_theirs_to_say` (`tests/sessions.rs`) |
-| 388 | myko-node | Session sign-in not checked | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
-| 389 | myko-node | Writer is not the session key | `a_change_in_a_session_names_the_browser_and_its_person` (`tests/sessions.rs`) |
-| 390 | myko-node | Made for another | `a_change_in_a_session_names_the_browser_and_its_person` (`tests/sessions.rs`) |
-| 391 | myko-node | Control needs no proof | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
-| 392 | myko-node | Types beyond the rights | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
-| 393 | myko-node | No grant needed | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
-| 394 | myko-node | Grant of another person | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
-| 395 | myko-node | Grant scope in a session | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
-| 396 | myko-node | Grant withdrawn, session goes on | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
-| 397 | myko-node | Session never lapses | `a_receipt_does_not_carry_a_write_past_the_end_of_its_session` (`tests/sessions.rs`) |
-| 398 | myko-node | Not refused at once | `a_session_opens_the_chains_of_its_key` (`tests/sessions.rs`) |
-| 399 | myko-node | Session opens no chain | `a_session_opens_the_chains_of_its_key` (`tests/sessions.rs`) |
-| 400 | myko-node | Engine: forked session holds | `a_session_whose_key_signed_two_things_in_one_place_holds_no_more` (`tests/sessions.rs`) |
-| 401 | myko-node | Engine: ended session holds | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 402 | myko-node | Engine: withdrawn logins listed | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
-| 403 | myko-node | Engine: unpermitted session holds | the random histories (`tests/session_histories.rs`) |
-| 404 | myko-node | Engine: dependents of the session's parts | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 405 | myko-node | Login names nobody | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
-| 406 | myko-sign-in | Algorithm | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
-| 407 | myko-sign-in | Critical extensions | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
-| 408 | myko-sign-in | No key id, several keys | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
-| 409 | myko-sign-in | Signature | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
-| 410 | myko-sign-in | Small keys | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
-| 411 | myko-sign-in | Issuer in the token | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
-| 412 | myko-sign-in | Audience | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
-| 413 | myko-sign-in | Authorized party | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
-| 414 | myko-sign-in | Several audiences | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
-| 415 | myko-sign-in | Nonce | `a_page_without_a_key_reads_on_the_one_connection_it_signed_in_for` (`tests/sessions.rs`) |
-| 416 | myko-sign-in | Stale keys | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
-| 417 | myko-sign-in | Person seen when | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
-| 418 | myko-sign-in | Talk: elsewhere | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
-| 419 | myko-sign-in | Talk: repeated | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
-| 420 | myko-sign-in | Talk: signature | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
-| 421 | myko-sign-in | Talk: any node's page | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
-| 422 | myko-sign-in | Talk: expired token | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
-| 423 | myko-sign-in | Talk: token ahead | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
-| 424 | myko-sign-in | Talk: account of several | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
-| 425 | myko-sign-in | Talk: old keys begin | `a_provider_that_changes_its_keys_ends_no_session_and_old_keys_begin_none` (`tests/sessions.rs`) |
-| 426 | myko-sign-in | Talk: too long | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
-| 427 | myko-sign-in | Talk: over already | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
-| 428 | myko-sign-in | Talk: connection nonce | `a_page_without_a_key_reads_on_the_one_connection_it_signed_in_for` (`tests/sessions.rs`) |
-| 429 | myko-entry | Entry: nonce covers the place | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
-| 430 | myko-entry | Entry: nonce covers the content | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
-| 431 | myko-entry | Entry: rights by major | `a_session_covers_a_type_under_a_root_at_any_major` (entry `src/statement_rules.rs`) |
-| 432 | myko-entry | Entry: rights at any root | `a_session_covers_a_type_under_a_root_at_any_major` (entry `src/statement_rules.rs`) |
-| 433 | myko-entry | Entry: rights ordered | `the_terms_of_a_session_have_one_form_and_one_nonce` (entry `src/statement_rules.rs`) |
-| 434 | myko-entry | Entry: session has no end | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) |
-| 435 | myko-entry | Terms without the login in their hash | `the_terms_of_a_session_have_one_form_and_one_nonce` (entry `src/statement_rules.rs`) |
-| 436 | myko-entry | Proof nonce without the login | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
-| 437 | myko-entry | Proof nonce without the chain | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
-| 438 | myko-entry | Kind of a proof's acceptance | `each_statement_kind_has_the_bytes_of_its_vector` (entry `src/statement_rules.rs`) |
-| 439 | myko-sign-in | Talk: a login of somebody else in the terms | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
-| 440 | myko-sign-in | Talk: a token that names its person | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
-| 441 | myko-sign-in | Talk: an account of several people | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
-| 442 | myko-sign-in | Talk: the page of another node | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
-| 443 | myko-sign-in | Talk: the last moment of the keys | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
-| 444 | myko-sign-in | Talk: the last moment of the token | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
-| 445 | myko-sign-in | Talk: the furthest a token may be ahead | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
-| 446 | myko-sign-in | Talk: terms that end now | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
-| 447 | myko-sign-in | Talk: the longest terms | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
-| 448 | myko-sign-in | Talk: a sign-in for reading names its page | `a_sign_in_for_reading_is_good_for_its_own_page` (`tests/sessions.rs`) |
-| 449 | myko-sign-in | A claim in capitals is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
-| 450 | myko-sign-in | A claim under a web address is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
-| 451 | myko-sign-in | A mail address in an allowed claim is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
-| 452 | myko-sign-in | A mail address in `sub` is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
-| 453 | myko-sign-in | The last moment of the keys in the rules | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
-| 454 | myko-node | The longest session in the rules | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
-| 455 | myko-node | The key of another session | `a_session_is_used_by_its_own_key_alone` (`tests/sessions.rs`) |
-| 456 | myko-node | Page of another provider than the keys | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
-| 457 | myko-node | A session signed by another node than its page's | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
-| 458 | myko-node | Login at another provider | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
-| 459 | myko-node | Login of another account | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
-| 460 | myko-node | A proof on the page that began the session | `no_proof_is_made_where_sessions_begin_unless_the_owner_has_one_node` (`tests/sessions.rs`) |
-| 461 | myko-node | An owner with one node makes its proofs there | `a_sole_node_accepts_the_proofs_made_on_its_own_page` (`tests/sessions.rs`) |
-| 462 | myko-node | A proof page on a node without the role | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
-| 463 | myko-node | A proof of another person | `a_proof_is_the_word_of_the_sessions_own_person` (`tests/sessions.rs`) |
-| 464 | myko-node | A proof with no person there | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
-| 465 | myko-node | A proof at the last moment of its session | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
-| 466 | myko-node | A proof after the end of its session | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
-| 467 | myko-node | An acceptance under another root | `a_voter_accepts_under_the_root_of_the_entry` (`tests/sessions.rs`) |
-| 468 | myko-node | A proof with no acceptance | `a_control_change_waits_for_a_voter_too` (`tests/sessions.rs`) |
-| 469 | myko-node | An acceptance past a fork counts | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
-| 470 | myko-node | The worst acceptance is taken, not the best | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
-| 471 | myko-node | A sign-in statement that was withdrawn | `a_provider_that_changes_its_keys_ends_no_session_and_old_keys_begin_none` (`tests/sessions.rs`) |
-| 472 | myko-node | A sign-in statement that is set aside | `a_voter_accepts_no_proof_on_a_page_that_is_set_aside` (`tests/sessions.rs`) |
-| 473 | myko-node | Voter: an entry with no place yet | `a_voter_accepts_no_proof_of_an_entry_with_no_place_yet` (`tests/sessions.rs`) |
-| 474 | myko-node | Voter: an entry whose signer nothing names | nothing, see below |
-| 475 | myko-node | Voter: a session that is over | `a_voter_accepts_no_proof_that_rests_on_what_was_withdrawn` (`tests/sessions.rs`) |
-| 476 | myko-node | Voter: a page that was withdrawn | `a_voter_accepts_no_proof_that_rests_on_what_was_withdrawn` (`tests/sessions.rs`) |
-| 477 | myko-node | Voter: a login that was withdrawn | `a_voter_judges_the_login_and_the_keys_of_the_proof_itself` (`tests/sessions.rs`) |
-| 478 | myko-node | Voter: keys that were withdrawn | `a_voter_judges_the_login_and_the_keys_of_the_proof_itself` (`tests/sessions.rs`) |
-| 479 | myko-node | Voter: a page on a node that serves sessions | `no_proof_is_made_where_sessions_begin_unless_the_owner_has_one_node` (`tests/sessions.rs`) |
-| 480 | myko-node | Voter: the one node of an owner | `a_sole_node_accepts_the_proofs_made_on_its_own_page` (`tests/sessions.rs`) |
-| 481 | myko-node | Voter: the last moment a proof is fresh | `a_voter_accepts_a_proof_only_while_it_is_fresh_by_its_own_clock` (`tests/sessions.rs`) |
-| 482 | myko-node | Voter: a proof that is too old | `a_control_change_waits_for_a_voter_too` (`tests/sessions.rs`) |
-| 483 | myko-node | Voter: a proof dated ahead | `a_voter_accepts_a_proof_only_while_it_is_fresh_by_its_own_clock` (`tests/sessions.rs`) |
-| 484 | myko-node | Voter: a proof that names the person | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
-| 485 | myko-node | An end reaches the same terms stated again | `an_ended_session_does_not_come_back_when_it_is_stated_again` (`tests/sessions.rs`) |
-| 486 | myko-node | An end by the page | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 487 | myko-node | An end by the login | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 488 | myko-node | An end by the keys | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 489 | myko-node | An end counts past a fork of its maker's chain | `an_end_counts_past_a_fork_of_the_chain_of_whoever_made_it` (`tests/sessions.rs`) |
-| 490 | myko-node | An end that names an entry not held | `a_write_below_an_end_not_held_stands_for_now` (`tests/sessions.rs`) |
-| 491 | myko-node | A fork of the key ends the session | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
-| 492 | myko-node | What most voters saw before the fork stands | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
-| 493 | myko-node | A forked key still opens the node | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
-| 494 | myko-node | The last moment of a session on an idle node | `an_idle_node_holds_no_session_past_its_time` (`tests/sessions.rs`) |
-| 495 | myko-node | An ended session still opens the node | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 496 | myko-node | A session on a statement set aside opens the node | `a_session_stated_past_a_fork_holds_nowhere` (`tests/sessions.rs`) |
-| 497 | myko-node | A write in a session that is set aside | `a_session_stated_past_a_fork_holds_nowhere` (`tests/sessions.rs`) |
-| 498 | myko-node | A header of the edge that began the session | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
-| 499 | myko-node | An owner speaks for another principal | `an_owner_does_not_speak_for_another_principal` (`tests/sessions.rs`) |
-| 500 | myko-node | An acceptance said in a session | `a_statement_waits_for_the_word_of_one_voter_in_any_order` (`tests/sessions.rs`) |
-| 501 | myko-node | An acceptance by a node with no vote | `a_statement_waits_for_the_word_of_one_voter_in_any_order` (`tests/sessions.rs`) |
-| 502 | myko-node | The removal of an acceptance | `a_statement_waits_for_the_word_of_one_voter_in_any_order` (`tests/sessions.rs`) |
-| 503 | myko-node | A control change under a root off the list | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
-| 504 | myko-node | A control change with a bad proof | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
-| 505 | myko-node | A control change with no acceptance | `a_control_change_waits_for_a_voter_too` (`tests/sessions.rs`) |
-| 506 | myko-node | A statement whose acceptance is set aside | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
-| 507 | myko-node | A removal whose acceptance is set aside counts for nothing | `a_removal_cuts_though_the_acceptance_of_its_proof_lies_past_a_fork` (`tests/sessions.rs`) |
-| 508 | myko-node | Two lapses, and a header that could undo one | `a_write_lost_twice_waits_for_nobody_who_could_undo_one` (`tests/sessions.rs`) |
-| 509 | myko-node | A header that may be the acceptance | `a_header_from_a_voter_may_be_the_acceptance_a_proof_waits_for` (`tests/sessions.rs`) |
-| 510 | myko-node | Engine: who waits for an acceptance | `what_is_not_stored_begins_ends_and_accepts_nothing_in_a_session` (`tests/journal_failure.rs`) |
-| 511 | myko-node | Engine: an acceptance arrives | `what_is_not_stored_begins_ends_and_accepts_nothing_in_a_session` (`tests/journal_failure.rs`) |
-| 512 | myko-node | Engine: what rests on an acceptance | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
-| 513 | myko-node | Engine: writes that rest on the page | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 514 | myko-node | Engine: writes that rest on the login | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 515 | myko-node | Engine: writes that rest on the keys | `an_end_reaches_a_session_stated_with_other_keys` (`tests/sessions.rs`) |
-| 516 | myko-node | Engine: a fork reaches the key's other chains | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
-| 517 | myko-node | Engine: receipts for a forked session key | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
-| 518 | myko-node | Engine: a key that wrote nothing in a session | `nobody_freezes_a_voter_by_naming_its_key_in_a_session` (`tests/sessions.rs`) |
-| 519 | myko-node | Engine: logins that were withdrawn are listed | `a_provider_that_changes_its_keys_ends_no_session_and_old_keys_begin_none` (`tests/sessions.rs`) |
-| 520 | myko-node | Node: a receipt for a forked session key | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
-| 521 | myko-node | Node: the clock is read when asked | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
-| 522 | myko-node | Node: a voter states an acceptance unasked | `a_voter_accepts_no_proof_that_rests_on_what_was_withdrawn` (`tests/sessions.rs`) |
-| 523 | myko-node | Node: a session that names the person | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
-| 524 | myko-node | Everybody cuts what a voter confirmed | `a_voter_that_heard_of_the_end_confirms_nothing_past_it` (`tests/sessions.rs`) |
-| 525 | myko-node | A voter leaves confirmed work too | `a_fork_anywhere_in_the_voters_chain_brings_back_nothing` (`tests/removal_is_final.rs`) |
-| 526 | myko-node | Any receipt signer confirms | `a_receipt_signer_with_no_vote_confirms_nothing_against_an_end` (`tests/sessions.rs`) |
-| 527 | myko-node | For a lender that names no entry only voters finish work | `a_signer_that_named_a_removal_has_seen_it_in_every_later_receipt` (`tests/seen.rs`) |
-| 528 | myko-node | An end that an edge made by stating the session again counts as the voter's | `an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew` (`tests/sessions.rs`) |
-| 529 | myko-node | A receipt whose signer had not seen the restated session does not count | `an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew` (`tests/sessions.rs`) |
-| 530 | myko-node | Session: a removal must be in force | `an_end_counts_past_a_fork_of_the_chain_of_whoever_made_it` (`tests/sessions.rs`) |
-| 531 | myko-node | Session: other statements of the terms are not asked | `an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew` (`tests/sessions.rs`) |
-| 532 | myko-node | Session: login withdrawal ends nothing | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 533 | myko-node | Session: keys withdrawal ends nothing | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
-| 534 | myko-node | Session: page withdrawal ends nothing | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
-| 535 | myko-node | Fork of the key ends nothing | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
-| 536 | myko-node | Fork of the key cuts confirmed work | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
-| 537 | myko-node | Any receipt confirms below a fork | `a_receipt_signer_with_no_vote_confirms_nothing_against_a_fork` (`tests/sessions.rs`) |
-| 538 | myko-node | Receipt names entries past an end | `a_voter_that_heard_of_the_end_confirms_nothing_past_it` (`tests/sessions.rs`) |
-| 539 | myko-node | A receipt names nothing new for a chain of a session's key | `a_receipt_signer_with_no_vote_confirms_nothing_against_an_end` (`tests/sessions.rs`) |
-| 540 | myko-node | Token: receivers keep all | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
-| 541 | myko-node | Token: receivers read it | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
-| 542 | myko-node | Token: node states anything | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
-| 543 | myko-node | Token: proofs are not looked at | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
-| 544 | myko-node | Token: through proofs are not looked at | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
-| 545 | myko-sign-in | Token: unknown claims pass | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
-| 546 | myko-node | A receipt names an entry held as a header past an end | `a_voter_confirms_nothing_past_an_end_it_holds_in_any_form` (`tests/sessions.rs`) |
-| 547 | myko-sign-in | Token: the head is not looked at | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
-| 548 | myko-sign-in | Token: signature may be text | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
-| 549 | myko-node | Token: duplicates answer as if fine | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
-| 550 | myko-node | Withdrawal: a waiting withdrawal does not count for the proof | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
-| 551 | myko-node | Withdrawal: a waiting withdrawal does not count for the session | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
-| 552 | myko-node | Withdrawal: one that waits for a voter does not count | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
-| 553 | myko-node | Withdrawal: waiting withdrawals block each other | `two_withdrawals_that_wait_do_not_stop_each_other` (`tests/sessions.rs`) |
-| 554 | myko-node | Withdrawal: a stranger counts | `a_withdrawal_by_a_stranger_stops_no_voter` (`tests/sessions.rs`) |
-| 555 | myko-node | Withdrawal: a withdrawal blocks itself | `a_withdrawal_is_not_listed_for_what_it_withdrew` (`tests/sessions.rs`) |
-| 556 | myko-node | Withdrawal: the list has sign-outs | `a_sign_out_puts_nothing_on_the_list` (`tests/sessions.rs`) |
-| 557 | myko-node | Withdrawal: the list leaves the session out | `a_node_lists_what_was_accepted_on_a_sign_in_that_is_withdrawn` (`tests/sessions.rs`) |
-| 558 | myko-node | Withdrawal: the list leaves the proof out | `a_node_lists_what_was_accepted_on_a_sign_in_that_is_withdrawn` (`tests/sessions.rs`) |
-| 559 | myko-node | Withdrawal: the list has what was never accepted | `a_refused_statement_is_not_listed_though_a_voter_accepted_it` (`tests/sessions.rs`) |
-| 560 | myko-entry | Grant: a root grant reaches control types | `a_grant_of_a_whole_root_reaches_no_control_type` (`tests/sessions.rs`) |
-| 561 | myko-entry | Grant: a named control type is not reached | `a_grant_of_a_whole_root_reaches_no_control_type` (`tests/sessions.rs`) |
-| 562 | myko-node | A receipt names entries past an end that waits for the entry before it | `a_voter_confirms_nothing_past_an_end_it_holds_in_any_form` (`tests/sessions.rs`) |
-| 563 | myko-entry | Grant: reading is cut too | `a_grant_of_a_whole_root_reads_a_control_type_and_writes_none` (entry `src/statement_rules.rs`) |
-| 564 | myko-sign-in | Token: values are not looked at | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
-| 565 | myko-sign-in | Token: two claims of one name pass | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| S354 | myko-node | Session key not checked | `a_session_is_used_by_its_own_key_alone` (`tests/sessions.rs`) |
+| S355 | myko-node | Session of any root | `a_session_under_another_principal_is_worth_nothing_here` (`tests/sessions.rs`) |
+| S356 | myko-node | Page keys of another issuer | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| S357 | myko-node | Login of another provider | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| S358 | myko-node | Login of another account | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| S359 | myko-node | A proofs page begins sessions | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| S360 | myko-node | Any node signs a session | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| S361 | myko-node | Session of any length | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| S362 | myko-node | Length off by one | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
+| S363 | myko-node | Missing proof is fine | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
+| S364 | myko-node | Sessions page proves | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
+| S365 | myko-node | Proof page role | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
+| S366 | myko-node | Proof page off the list | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
+| S367 | myko-node | Proof of another person | `a_proof_is_the_word_of_the_sessions_own_person` (`tests/sessions.rs`) |
+| S368 | myko-node | Silent proof | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| S369 | myko-node | Proof after the end | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| S370 | myko-node | Anyone ends by key | `the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else` (`tests/sessions.rs`) |
+| S371 | myko-node | Any person ends | `a_person_does_not_end_the_session_of_another` (`tests/sessions.rs`) |
+| S372 | myko-node | Person may not end through a session | `a_proof_does_not_serve_twice` (`tests/sessions.rs`) |
+| S373 | myko-node | No sign-out | `the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else` (`tests/sessions.rs`) |
+| S374 | myko-node | Edge may not end | `the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else` (`tests/sessions.rs`) |
+| S375 | myko-node | Owner may not end | `an_offline_node_shows_a_stolen_sessions_writes_until_it_hears_of_the_end` (`tests/sessions.rs`) |
+| S376 | myko-node | Does not rest on the page | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S377 | myko-node | Does not rest on the login | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
+| S378 | myko-node | Does not rest on the keys | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S379 | myko-node | Hidden edge | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
+| S380 | myko-node | Hidden person | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
+| S381 | myko-node | Hidden owner | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
+| S382 | myko-node | Sessions hide nothing | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
+| S383 | myko-node | Through reaches any root | `a_person_says_in_a_session_only_what_is_theirs_to_say` (`tests/sessions.rs`) |
+| S384 | myko-node | Through without a proof | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
+| S385 | myko-node | Through speaks for all | `a_person_says_in_a_session_only_what_is_theirs_to_say` (`tests/sessions.rs`) |
+| S386 | myko-node | Sign-in statements anywhere | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| S387 | myko-node | Anyone states logins | `a_person_says_in_a_session_only_what_is_theirs_to_say` (`tests/sessions.rs`) |
+| S388 | myko-node | Session sign-in not checked | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| S389 | myko-node | Writer is not the session key | `a_change_in_a_session_names_the_browser_and_its_person` (`tests/sessions.rs`) |
+| S390 | myko-node | Made for another | `a_change_in_a_session_names_the_browser_and_its_person` (`tests/sessions.rs`) |
+| S391 | myko-node | Control needs no proof | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
+| S392 | myko-node | Types beyond the rights | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
+| S393 | myko-node | No grant needed | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
+| S394 | myko-node | Grant of another person | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
+| S395 | myko-node | Grant scope in a session | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
+| S396 | myko-node | Grant withdrawn, session goes on | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
+| S397 | myko-node | Session never lapses | `a_receipt_does_not_carry_a_write_past_the_end_of_its_session` (`tests/sessions.rs`) |
+| S398 | myko-node | Not refused at once | `a_session_opens_the_chains_of_its_key` (`tests/sessions.rs`) |
+| S399 | myko-node | Session opens no chain | `a_session_opens_the_chains_of_its_key` (`tests/sessions.rs`) |
+| S400 | myko-node | Engine: forked session holds | `a_session_whose_key_signed_two_things_in_one_place_holds_no_more` (`tests/sessions.rs`) |
+| S401 | myko-node | Engine: ended session holds | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S402 | myko-node | Engine: withdrawn logins listed | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
+| S403 | myko-node | Engine: unpermitted session holds | the random histories (`tests/session_histories.rs`) |
+| S404 | myko-node | Engine: dependents of the session's parts | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S405 | myko-node | Login names nobody | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
+| S406 | myko-sign-in | Algorithm | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| S407 | myko-sign-in | Critical extensions | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| S408 | myko-sign-in | No key id, several keys | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| S409 | myko-sign-in | Signature | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| S410 | myko-sign-in | Small keys | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| S411 | myko-sign-in | Issuer in the token | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| S412 | myko-sign-in | Audience | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| S413 | myko-sign-in | Authorized party | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| S414 | myko-sign-in | Several audiences | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| S415 | myko-sign-in | Nonce | `a_page_without_a_key_reads_on_the_one_connection_it_signed_in_for` (`tests/sessions.rs`) |
+| S416 | myko-sign-in | Stale keys | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| S417 | myko-sign-in | Person seen when | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| S418 | myko-sign-in | Talk: elsewhere | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
+| S419 | myko-sign-in | Talk: repeated | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
+| S420 | myko-sign-in | Talk: signature | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
+| S421 | myko-sign-in | Talk: any node's page | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| S422 | myko-sign-in | Talk: expired token | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| S423 | myko-sign-in | Talk: token ahead | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| S424 | myko-sign-in | Talk: account of several | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
+| S425 | myko-sign-in | Talk: old keys begin | `a_provider_that_changes_its_keys_ends_no_session_and_old_keys_begin_none` (`tests/sessions.rs`) |
+| S426 | myko-sign-in | Talk: too long | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| S427 | myko-sign-in | Talk: over already | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| S428 | myko-sign-in | Talk: connection nonce | `a_page_without_a_key_reads_on_the_one_connection_it_signed_in_for` (`tests/sessions.rs`) |
+| S429 | myko-entry | Entry: nonce covers the place | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
+| S430 | myko-entry | Entry: nonce covers the content | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
+| S431 | myko-entry | Entry: rights by major | `a_session_covers_a_type_under_a_root_at_any_major` (entry `src/statement_rules.rs`) |
+| S432 | myko-entry | Entry: rights at any root | `a_session_covers_a_type_under_a_root_at_any_major` (entry `src/statement_rules.rs`) |
+| S433 | myko-entry | Entry: rights ordered | `the_terms_of_a_session_have_one_form_and_one_nonce` (entry `src/statement_rules.rs`) |
+| S434 | myko-entry | Entry: session has no end | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) |
+| S435 | myko-entry | Terms without the login in their hash | `the_terms_of_a_session_have_one_form_and_one_nonce` (entry `src/statement_rules.rs`) |
+| S436 | myko-entry | Proof nonce without the login | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
+| S437 | myko-entry | Proof nonce without the chain | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
+| S438 | myko-entry | Kind of a proof's acceptance | `each_statement_kind_has_the_bytes_of_its_vector` (entry `src/statement_rules.rs`) |
+| S439 | myko-sign-in | Talk: a login of somebody else in the terms | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
+| S440 | myko-sign-in | Talk: a token that names its person | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
+| S441 | myko-sign-in | Talk: an account of several people | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
+| S442 | myko-sign-in | Talk: the page of another node | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| S443 | myko-sign-in | Talk: the last moment of the keys | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
+| S444 | myko-sign-in | Talk: the last moment of the token | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| S445 | myko-sign-in | Talk: the furthest a token may be ahead | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| S446 | myko-sign-in | Talk: terms that end now | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
+| S447 | myko-sign-in | Talk: the longest terms | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| S448 | myko-sign-in | Talk: a sign-in for reading names its page | `a_sign_in_for_reading_is_good_for_its_own_page` (`tests/sessions.rs`) |
+| S449 | myko-sign-in | A claim in capitals is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| S450 | myko-sign-in | A claim under a web address is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| S451 | myko-sign-in | A mail address in an allowed claim is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| S452 | myko-sign-in | A mail address in `sub` is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| S453 | myko-sign-in | The last moment of the keys in the rules | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
+| S454 | myko-node | The longest session in the rules | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
+| S455 | myko-node | The key of another session | `a_session_is_used_by_its_own_key_alone` (`tests/sessions.rs`) |
+| S456 | myko-node | Page of another provider than the keys | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| S457 | myko-node | A session signed by another node than its page's | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| S458 | myko-node | Login at another provider | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| S459 | myko-node | Login of another account | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| S460 | myko-node | A proof on the page that began the session | `no_proof_is_made_where_sessions_begin_unless_the_owner_has_one_node` (`tests/sessions.rs`) |
+| S461 | myko-node | An owner with one node makes its proofs there | `a_sole_node_accepts_the_proofs_made_on_its_own_page` (`tests/sessions.rs`) |
+| S462 | myko-node | A proof page on a node without the role | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
+| S463 | myko-node | A proof of another person | `a_proof_is_the_word_of_the_sessions_own_person` (`tests/sessions.rs`) |
+| S464 | myko-node | A proof with no person there | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| S465 | myko-node | A proof at the last moment of its session | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
+| S466 | myko-node | A proof after the end of its session | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| S467 | myko-node | An acceptance under another root | `a_voter_accepts_under_the_root_of_the_entry` (`tests/sessions.rs`) |
+| S468 | myko-node | A proof with no acceptance | `a_control_change_waits_for_a_voter_too` (`tests/sessions.rs`) |
+| S469 | myko-node | An acceptance past a fork counts | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
+| S470 | myko-node | The worst acceptance is taken, not the best | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
+| S471 | myko-node | A sign-in statement that was withdrawn | `a_provider_that_changes_its_keys_ends_no_session_and_old_keys_begin_none` (`tests/sessions.rs`) |
+| S472 | myko-node | A sign-in statement that is set aside | `a_voter_accepts_no_proof_on_a_page_that_is_set_aside` (`tests/sessions.rs`) |
+| S473 | myko-node | Voter: an entry with no place yet | `a_voter_accepts_no_proof_of_an_entry_with_no_place_yet` (`tests/sessions.rs`) |
+| S474 | myko-node | Voter: an entry whose signer nothing names | nothing, see below |
+| S475 | myko-node | Voter: a session that is over | `a_voter_accepts_no_proof_that_rests_on_what_was_withdrawn` (`tests/sessions.rs`) |
+| S476 | myko-node | Voter: a page that was withdrawn | `a_voter_accepts_no_proof_that_rests_on_what_was_withdrawn` (`tests/sessions.rs`) |
+| S477 | myko-node | Voter: a login that was withdrawn | `a_voter_judges_the_login_and_the_keys_of_the_proof_itself` (`tests/sessions.rs`) |
+| S478 | myko-node | Voter: keys that were withdrawn | `a_voter_judges_the_login_and_the_keys_of_the_proof_itself` (`tests/sessions.rs`) |
+| S479 | myko-node | Voter: a page on a node that serves sessions | `no_proof_is_made_where_sessions_begin_unless_the_owner_has_one_node` (`tests/sessions.rs`) |
+| S480 | myko-node | Voter: the one node of an owner | `a_sole_node_accepts_the_proofs_made_on_its_own_page` (`tests/sessions.rs`) |
+| S481 | myko-node | Voter: the last moment a proof is fresh | `a_voter_accepts_a_proof_only_while_it_is_fresh_by_its_own_clock` (`tests/sessions.rs`) |
+| S482 | myko-node | Voter: a proof that is too old | `a_control_change_waits_for_a_voter_too` (`tests/sessions.rs`) |
+| S483 | myko-node | Voter: a proof dated ahead | `a_voter_accepts_a_proof_only_while_it_is_fresh_by_its_own_clock` (`tests/sessions.rs`) |
+| S484 | myko-node | Voter: a proof that names the person | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
+| S485 | myko-node | An end reaches the same terms stated again | `an_ended_session_does_not_come_back_when_it_is_stated_again` (`tests/sessions.rs`) |
+| S486 | myko-node | An end by the page | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S487 | myko-node | An end by the login | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S488 | myko-node | An end by the keys | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S489 | myko-node | An end counts past a fork of its maker's chain | `an_end_counts_past_a_fork_of_the_chain_of_whoever_made_it` (`tests/sessions.rs`) |
+| S490 | myko-node | An end that names an entry not held | `a_write_below_an_end_not_held_stands_for_now` (`tests/sessions.rs`) |
+| S491 | myko-node | A fork of the key ends the session | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| S492 | myko-node | What most voters saw before the fork stands | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| S493 | myko-node | A forked key still opens the node | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| S494 | myko-node | The last moment of a session on an idle node | `an_idle_node_holds_no_session_past_its_time` (`tests/sessions.rs`) |
+| S495 | myko-node | An ended session still opens the node | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S496 | myko-node | A session on a statement set aside opens the node | `a_session_stated_past_a_fork_holds_nowhere` (`tests/sessions.rs`) |
+| S497 | myko-node | A write in a session that is set aside | `a_session_stated_past_a_fork_holds_nowhere` (`tests/sessions.rs`) |
+| S498 | myko-node | A header of the edge that began the session | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
+| S499 | myko-node | An owner speaks for another principal | `an_owner_does_not_speak_for_another_principal` (`tests/sessions.rs`) |
+| S500 | myko-node | An acceptance said in a session | `a_statement_waits_for_the_word_of_one_voter_in_any_order` (`tests/sessions.rs`) |
+| S501 | myko-node | An acceptance by a node with no vote | `a_statement_waits_for_the_word_of_one_voter_in_any_order` (`tests/sessions.rs`) |
+| S502 | myko-node | The removal of an acceptance | `a_statement_waits_for_the_word_of_one_voter_in_any_order` (`tests/sessions.rs`) |
+| S503 | myko-node | A control change under a root off the list | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
+| S504 | myko-node | A control change with a bad proof | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
+| S505 | myko-node | A control change with no acceptance | `a_control_change_waits_for_a_voter_too` (`tests/sessions.rs`) |
+| S506 | myko-node | A statement whose acceptance is set aside | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
+| S507 | myko-node | A removal whose acceptance is set aside counts for nothing | `a_removal_cuts_though_the_acceptance_of_its_proof_lies_past_a_fork` (`tests/sessions.rs`) |
+| S508 | myko-node | Two lapses, and a header that could undo one | `a_write_lost_twice_waits_for_nobody_who_could_undo_one` (`tests/sessions.rs`) |
+| S509 | myko-node | A header that may be the acceptance | `a_header_from_a_voter_may_be_the_acceptance_a_proof_waits_for` (`tests/sessions.rs`) |
+| S510 | myko-node | Engine: who waits for an acceptance | `what_is_not_stored_begins_ends_and_accepts_nothing_in_a_session` (`tests/journal_failure.rs`) |
+| S511 | myko-node | Engine: an acceptance arrives | `what_is_not_stored_begins_ends_and_accepts_nothing_in_a_session` (`tests/journal_failure.rs`) |
+| S512 | myko-node | Engine: what rests on an acceptance | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
+| S513 | myko-node | Engine: writes that rest on the page | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S514 | myko-node | Engine: writes that rest on the login | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S515 | myko-node | Engine: writes that rest on the keys | `an_end_reaches_a_session_stated_with_other_keys` (`tests/sessions.rs`) |
+| S516 | myko-node | Engine: a fork reaches the key's other chains | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| S517 | myko-node | Engine: receipts for a forked session key | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| S518 | myko-node | Engine: a key that wrote nothing in a session | `nobody_freezes_a_voter_by_naming_its_key_in_a_session` (`tests/sessions.rs`) |
+| S519 | myko-node | Engine: logins that were withdrawn are listed | `a_provider_that_changes_its_keys_ends_no_session_and_old_keys_begin_none` (`tests/sessions.rs`) |
+| S520 | myko-node | Node: a receipt for a forked session key | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| S521 | myko-node | Node: the clock is read when asked | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
+| S522 | myko-node | Node: a voter states an acceptance unasked | `a_voter_accepts_no_proof_that_rests_on_what_was_withdrawn` (`tests/sessions.rs`) |
+| S523 | myko-node | Node: a session that names the person | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
+| S524 | myko-node | Everybody cuts what a voter confirmed | `a_voter_that_heard_of_the_end_confirms_nothing_past_it` (`tests/sessions.rs`) |
+| S525 | myko-node | A voter leaves confirmed work too | `a_fork_anywhere_in_the_voters_chain_brings_back_nothing` (`tests/removal_is_final.rs`) |
+| S526 | myko-node | Any receipt signer confirms | `a_receipt_signer_with_no_vote_confirms_nothing_against_an_end` (`tests/sessions.rs`) |
+| S527 | myko-node | For a lender that names no entry only voters finish work | `a_signer_that_named_a_removal_has_seen_it_in_every_later_receipt` (`tests/seen.rs`) |
+| S528 | myko-node | An end that an edge made by stating the session again counts as the voter's | `an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew` (`tests/sessions.rs`) |
+| S529 | myko-node | A receipt whose signer had not seen the restated session does not count | `an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew` (`tests/sessions.rs`) |
+| S530 | myko-node | Session: a removal must be in force | `an_end_counts_past_a_fork_of_the_chain_of_whoever_made_it` (`tests/sessions.rs`) |
+| S531 | myko-node | Session: other statements of the terms are not asked | `an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew` (`tests/sessions.rs`) |
+| S532 | myko-node | Session: login withdrawal ends nothing | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S533 | myko-node | Session: keys withdrawal ends nothing | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
+| S534 | myko-node | Session: page withdrawal ends nothing | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| S535 | myko-node | Fork of the key ends nothing | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| S536 | myko-node | Fork of the key cuts confirmed work | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| S537 | myko-node | Any receipt confirms below a fork | `a_receipt_signer_with_no_vote_confirms_nothing_against_a_fork` (`tests/sessions.rs`) |
+| S538 | myko-node | Receipt names entries past an end | `a_voter_that_heard_of_the_end_confirms_nothing_past_it` (`tests/sessions.rs`) |
+| S539 | myko-node | A receipt names nothing new for a chain of a session's key | `a_receipt_signer_with_no_vote_confirms_nothing_against_an_end` (`tests/sessions.rs`) |
+| S540 | myko-node | Token: receivers keep all | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
+| S541 | myko-node | Token: receivers read it | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
+| S542 | myko-node | Token: node states anything | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
+| S543 | myko-node | Token: proofs are not looked at | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
+| S544 | myko-node | Token: through proofs are not looked at | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
+| S545 | myko-sign-in | Token: unknown claims pass | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
+| S546 | myko-node | A receipt names an entry held as a header past an end | `a_voter_confirms_nothing_past_an_end_it_holds_in_any_form` (`tests/sessions.rs`) |
+| S547 | myko-sign-in | Token: the head is not looked at | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| S548 | myko-sign-in | Token: signature may be text | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| S549 | myko-node | Token: duplicates answer as if fine | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
+| S550 | myko-node | Withdrawal: a waiting withdrawal does not count for the proof | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
+| S551 | myko-node | Withdrawal: a waiting withdrawal does not count for the session | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
+| S552 | myko-node | Withdrawal: one that waits for a voter does not count | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
+| S553 | myko-node | Withdrawal: waiting withdrawals block each other | `two_withdrawals_that_wait_do_not_stop_each_other` (`tests/sessions.rs`) |
+| S554 | myko-node | Withdrawal: a stranger counts | `a_withdrawal_by_a_stranger_stops_no_voter` (`tests/sessions.rs`) |
+| S555 | myko-node | Withdrawal: a withdrawal blocks itself | `a_withdrawal_is_not_listed_for_what_it_withdrew` (`tests/sessions.rs`) |
+| S556 | myko-node | Withdrawal: the list has sign-outs | `a_sign_out_puts_nothing_on_the_list` (`tests/sessions.rs`) |
+| S557 | myko-node | Withdrawal: the list leaves the session out | `a_node_lists_what_was_accepted_on_a_sign_in_that_is_withdrawn` (`tests/sessions.rs`) |
+| S558 | myko-node | Withdrawal: the list leaves the proof out | `a_node_lists_what_was_accepted_on_a_sign_in_that_is_withdrawn` (`tests/sessions.rs`) |
+| S559 | myko-node | Withdrawal: the list has what was never accepted | `a_refused_statement_is_not_listed_though_a_voter_accepted_it` (`tests/sessions.rs`) |
+| S560 | myko-entry | Grant: a root grant reaches control types | `a_grant_of_a_whole_root_reaches_no_control_type` (`tests/sessions.rs`) |
+| S561 | myko-entry | Grant: a named control type is not reached | `a_grant_of_a_whole_root_reaches_no_control_type` (`tests/sessions.rs`) |
+| S562 | myko-node | A receipt names entries past an end that waits for the entry before it | `a_voter_confirms_nothing_past_an_end_it_holds_in_any_form` (`tests/sessions.rs`) |
+| S563 | myko-entry | Grant: reading is cut too | `a_grant_of_a_whole_root_reads_a_control_type_and_writes_none` (entry `src/statement_rules.rs`) |
+| S564 | myko-sign-in | Token: values are not looked at | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| S565 | myko-sign-in | Token: two claims of one name pass | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
 
 `tests/session_histories.rs` makes random histories of accounts at two providers, pages, keys, sessions, writes and statements with right and wrong proofs, grants, removals, receipts and forks. Sessions are stated again with the same or another login and keys. Voters and others accept proofs, before and after what they accept. Accounts pass on, owners name somebody else in a login, and lendings are said through one. Three nodes take each history in orders of their own, a fourth never sees some of the content, and a fifth is offline until the end. One history in ten also goes to a node on redb, whose storage fails now and then. Every answer is compared with `src/plain.rs`, which asks the test provider whether it issued a token and checks no signature of one. Each node is asked as a voter to accept proofs, by its own clock. Pages then talk to the nodes, and any message may be said again anywhere.
 
 Histories 0 to 59,999 ended with no disagreement (measured), in 35,413,610 deliveries, 353,955 restarts and 720,000 messages. 6,000 of them were on redb, where 17,443 commits failed. An earlier run of the same range had three disagreements. The one it printed was between the engine and the slow reference: of several hidden entries that could each change an answer, they named different ones. The verdicts agreed. The reference now asks a person's session keys in the same order, and `of_several_hidden_entries_every_node_names_the_same` holds it.
 
+The rows with an S and the counts beside them were measured before this branch took in rounds, undo and removals that are named.
 ## The cases
 
 The last column is what each body asserts of its roadmap text.
@@ -1219,8 +1524,8 @@ The last column is what each body asserts of its roadmap text.
 | Partial copy with local children | ignored | Walks. | The copy never holds the child's content. Its edit stands, the child is intact, and it swept nothing. |
 | Late old-shape write | passing |  | The migrated and the old-shape values collide on the migrator and on the writer. |
 | Hostile edge | passing |  | The five changes without a proof are refused for no fresh proof, and so is a grant change that carries a silent sign-in's proof or a proof from the edge's own page. Each of the five is accepted with a proof made on a designated node's page for that change. A proof for a grant does not carry to an owner change. A strict role write under a standing grant stands inside the grant and is refused beyond it. |
-| Three-voter handover | ignored | Strict commit, then node list change. | A's action at the version it committed is refused as stale and accepted by a node that holds neither version. A shows the new term after healing. After the replacement A votes under the new list and not the old. |
-| Two separate groups | ignored | Strict commit. | In both orders one of two racing groups wins, the shared voter declines the second, and every node shows the winner. |
+| Three-voter handover | ignored | Node list change. | A's action at the version it committed is refused as stale and accepted by a node that holds neither version. A shows the new term after healing. After the replacement A votes under the new list and not the old. |
+| Two separate groups | passing |  | In both orders one of two racing groups wins, the shared voter declines the second, and every node shows the winner. |
 | Crash mid-migration | passing |  | The resumed migration has the same id. The reader shows the old value at level 1 and the migrated value at level 2. |
 | Header privacy | passing |  | No subject, type, type hash, reader or writer in the header. No guess confirmed with a derived salt. The salt is in no header and differs between two seals. |
 | New holder | ignored | Leases. | Unknown before the last state, then that state. |
@@ -1237,7 +1542,7 @@ The last column is what each body asserts of its roadmap text.
 | Dead writer | ignored | Transient entries, then work. | The status lapses at its deadline on every reader, a relayed copy included. After restarts the generation is known, the next claim is one higher, and the dead holder is refused for a stale generation. |
 | Offline writer across a checkpoint | ignored | Checkpoints. | Replaced and collided fields as the rule says, and a stray fork refused as before the checkpoint and kept as evidence. |
 
-Passing 14, ignored 17, failing 0 (measured). Run with `--ignored`, each of the 17 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
+Passing 15, ignored 16, failing 0 (measured). Run with `--ignored`, each of the 16 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
 
 A refusal in a case names its reason, never any refusal. Where an actor could be refused for something else, the case shows the same attempt accepted with its one fault put right.
 
@@ -1262,7 +1567,7 @@ Setups a correct build may not get through (inferred):
 
 - Recovery inside the undo window (Node list change and recovery). `kept` never received `void` before `later_theft` (`voting.rs:469`), and `replaced` signs a receipt after accepting its own replacement (`voting.rs:451`). Deliver `void` to `kept` first, and sign the replaced receipt before the replacement is accepted.
 - Cloned machine (Key replacement). The pair has two voters, the removal needs both, and one is frozen (roadmap line 941). Use three voters (`chain.rs:436`).
-- Three-voter handover (Strict commit). `c` is never handed `term`, and the comment at `voting.rs:108` says the fresh node holds neither version while it holds version 1 (`voting.rs:102` to `voting.rs:112`). Hand `term` to `c` and correct the comment.
+- Three-voter handover (Node list change). `Mesh::commit_strict` hands the entry to the voters it reached, and the comment at `voting.rs:108` says the fresh node holds neither version while it holds version 1 (`voting.rs:102` to `voting.rs:112`). Hand `term` to `c` and correct the comment.
 
 Closed by unit 1, Statements, each by strengthening the body in its own commit:
 
@@ -1288,9 +1593,9 @@ Each unit is small and turns a few cases green. A later unit builds on the earli
 | 1. Statements (built) | Node key, acts-for, lending with both halves, grant and removal as content kinds, each with a start and an end where it has one. Standing as a function of the entries held. Start and end judged by receipts. | Unwilling borrower, Late write, Removal and replay order |
 | 2. Merge | State by field from what each change had seen. Collisions. Writes that name what they saw. | Reverse replay, Concurrent offline edits |
 | 3. Walks | The serving gate, widening and a partial copy. Needs 1 and 2. | Filtered replay, Widening, Partial copy with local children |
-| 4. Key replacement | The start check, a new key under the same node id, and the removal that closes a fork. Needs 1 and 2. | Forked chain, Restore then write, Cloned machine |
-| 5. Strict commit | Votes gathered between nodes. A voter's promise kept durably. One line of versions for each record. Needs 2. | Two separate groups |
-| 6. Node list change and recovery | Applying a `ListChange`, walking list versions, recovery keys and the undo window. Needs 5. | Designated-node change, Three-voter handover, Recovery inside the undo window |
+| 4. Key replacement | The start check, a new key under the same node id, and the removal that closes a fork, by sentences 12 to 15. Needs 1, 2 and 5. | Forked chain, Restore then write, Cloned machine |
+| 5. Strict commit (built) | Votes gathered between nodes. A voter's promise kept durably. One line of versions for each record. Needs 2. | Two separate groups |
+| 6. Node list change and recovery | Sentences 9 to 11 in place of `ListChange`, walking list versions, recovery keys and the undo window. Needs 5. | Designated-node change, Three-voter handover, Recovery inside the undo window |
 | 7. Leases, work and transient entries | A lease and its generation. A claim and its result as one strict record. Lifetimes. Needs 5. | New holder, Competing workers, Crash after effect, Stale completion, Dead writer |
 | 8. Checkpoints | A cut as a strict record, a link to a cut, trimming, and a fork rule that stops at the newest cut. Needs 2 and 5. | Offline writer across a checkpoint |
 | 9. Levels (built) | Type versions for each root, migration, and a node that holds. Needs 2. | Mixed versions, Late old-shape write, Crash mid-migration |
@@ -1312,6 +1617,8 @@ cargo test -p myko-entry -p myko-journal -p myko-node -p myko-sign-in -p myko-pr
 cargo test -p myko-proof-slice --features ci --test cases -- --ignored
 MYKO_HISTORIES=70000 MYKO_HISTORY_THREADS=6 cargo test --release -p myko-proof-slice --features ci --test histories -- --nocapture
 MYKO_HISTORIES=60000 MYKO_HISTORY_THREADS=10 cargo test --release -p myko-proof-slice --features ci --test session_histories -- --nocapture
+MYKO_JUDGED=30000 MYKO_HISTORY_THREADS=6 cargo test --release -p myko-proof-slice --features ci --test judged_receipts -- --nocapture
+MYKO_ROUNDS=64000 MYKO_ROUNDS_THREADS=6 cargo test --release -p myko-proof-slice --features ci --test rounds -- --nocapture
 ```
 
-The first line runs 400 random histories. The last two run as many as they are told and print what they tried.
+The first line runs 400 random histories of `tests/histories.rs`. The last four run as many as they are told and print what they tried.

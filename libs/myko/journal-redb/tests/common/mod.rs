@@ -120,6 +120,7 @@ impl Chain {
                 made_for: self.owner,
                 by: ActsBy::Designation(ListVersion::FIRST),
                 group: Group([0; 16]),
+                origin: None,
                 ty: TypeName::new("journal-redb-test", "Note", 1),
                 subject: Subject::Entity("note".into()),
                 edit,

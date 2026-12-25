@@ -16,7 +16,6 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use myko::server::WriteAuthority;
 use myko::{
-    WS_MAX_FRAME_SIZE_BYTES, WS_MAX_MESSAGE_SIZE_BYTES,
     client::MykoProtocol,
     command::{CommandContext, CommandHandlerRegistration},
     entities::client::{Client, ClientId},
@@ -39,12 +38,7 @@ use tokio::{
     sync::{mpsc, watch},
     time::{MissedTickBehavior, interval},
 };
-use tokio_tungstenite::{
-    accept_async_with_config,
-    tungstenite::{
-        Error as WebSocketError, Message, error::ProtocolError, protocol::WebSocketConfig,
-    },
-};
+use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message, error::ProtocolError};
 use uuid::Uuid;
 
 use crate::{
@@ -53,6 +47,7 @@ use crate::{
     delivery_diagnostics::DeliveryDiagnostics,
     inbound_events::{EventFrame, RawEvent, prepare_incoming_event},
     outbound_queue::{self, Pushed},
+    router::{self, AdmittedRequest},
     subscription_authorization::{Delivery, Rebind, SubscriptionAuthorization},
     view_sampling::{ViewDelivery, ViewDeliveryControl},
     ws_liveness::{Liveness, PING_INTERVAL, Verdict, record_liveness_disconnect},
@@ -1757,20 +1752,36 @@ impl WsHandler {
         );
     }
 
-    /// Handle a new WebSocket connection (performs the handshake).
+    /// Handle a new WebSocket connection. Reads the request, admits it and
+    /// performs the handshake.
     /// # Errors
     ///
     /// Returns an error when the WebSocket connection cannot be upgraded or handled.
     pub async fn handle_connection(
-        stream: TcpStream,
+        mut stream: TcpStream,
         addr: SocketAddr,
         ctx: Arc<MykoServerContext>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut ws_config = WebSocketConfig::default();
-        ws_config.max_message_size = Some(WS_MAX_MESSAGE_SIZE_BYTES);
-        ws_config.max_frame_size = Some(WS_MAX_FRAME_SIZE_BYTES);
-        let ws_stream = accept_async_with_config(stream, Some(ws_config)).await?;
-        Self::handle_upgraded(ws_stream, addr, ctx).await
+        let Some(head) = router::read_request_head(&mut stream).await? else {
+            return Ok(());
+        };
+        let Some(head) = router::admit(&mut stream, addr, &ctx, head, None).await? else {
+            return Ok(());
+        };
+        // A client sends no frame before it has the answer to its handshake.
+        let refusal = if !head.is_websocket_upgrade() {
+            Some((426, "Upgrade Required"))
+        } else if !head.leftover_body.is_empty() {
+            Some((400, "Bad Request"))
+        } else {
+            None
+        };
+        if let Some((code, reason)) = refusal {
+            router::write_status(&mut stream, code, reason).await?;
+            router::shutdown_cleanly(stream).await;
+            return Ok(());
+        }
+        crate::mcp::ws::handle_myko_ws_upgrade(stream, addr, ctx, head).await
     }
 
     /// Handle a WebSocket connection whose HTTP/1.1 handshake has already
@@ -1778,16 +1789,18 @@ impl WsHandler {
     ///
     /// Used by the front-door router when it pre-parses the HTTP request
     /// (to dispatch between `/myko` WS and `/myko/mcp` HTTP/WS) and then
-    /// completes the WS handshake itself.
+    /// completes the WS handshake itself. `request` is the request that asked
+    /// for the upgrade, let in by [`router::admit`].
     /// # Errors
     ///
     /// Returns an error when the upgraded WebSocket session fails.
     pub async fn handle_upgraded(
         ws_stream: tokio_tungstenite::WebSocketStream<TcpStream>,
+        request: &AdmittedRequest,
         addr: SocketAddr,
         ctx: Arc<MykoServerContext>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Self::handle_upgraded_with_access(ws_stream, addr, ctx, GatewayAccess::Full).await
+        Self::handle_upgraded_with_access(ws_stream, request, addr, ctx, GatewayAccess::Full).await
     }
 
     /// Handle an upgraded gateway with immutable inbound capabilities.
@@ -1795,11 +1808,13 @@ impl WsHandler {
     /// Returns an error when the WebSocket session fails.
     pub async fn handle_upgraded_with_access(
         ws_stream: tokio_tungstenite::WebSocketStream<TcpStream>,
+        request: &AdmittedRequest,
         addr: SocketAddr,
         ctx: Arc<MykoServerContext>,
         access: GatewayAccess,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Self::handle_upgraded_with_access_and_auth(ws_stream, addr, ctx, access, None).await
+        Self::handle_upgraded_with_access_and_auth(ws_stream, request, addr, ctx, access, None)
+            .await
     }
 
     /// Run a gateway with verified authority and an independent access ceiling.
@@ -1808,6 +1823,7 @@ impl WsHandler {
     #[allow(clippy::too_many_lines)]
     pub async fn handle_upgraded_with_access_and_auth(
         ws_stream: tokio_tungstenite::WebSocketStream<TcpStream>,
+        request: &AdmittedRequest,
         addr: SocketAddr,
         ctx: Arc<MykoServerContext>,
         access: GatewayAccess,
@@ -1815,6 +1831,10 @@ impl WsHandler {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(session) = &auth {
             session.check()?;
+        }
+        // For a caller with its own handshake. It is too late for an answer.
+        if !request.serves(auth.as_ref()) {
+            return Ok(());
         }
         let (write, read) = ws_stream.split();
 

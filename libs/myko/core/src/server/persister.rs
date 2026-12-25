@@ -286,6 +286,13 @@ pub enum CheckedPersistError {
     Failed(PersistError),
 }
 
+/// One write of a group that [`Persister::persist_whole`] takes.
+pub struct GroupedWrite {
+    pub record: super::EventRecord,
+    /// As [`Persister::persist_record_with_preview`] takes it.
+    pub preview: Option<Arc<crate::entities::undo::UndoPreviewInput>>,
+}
+
 /// Trait for persisting events to a durable store.
 pub trait Persister: Send + Sync + 'static {
     /// Persist a single event.
@@ -352,6 +359,29 @@ pub trait Persister: Send + Sync + 'static {
     /// Returns an error when durable acknowledgement is unavailable or fails.
     fn flush(&self) -> Result<(), String> {
         Err("durable persistence acknowledgement is unsupported".into())
+    }
+
+    /// Write a group of records and return once they are durable. `finished`
+    /// names the transaction and the user that the group is all of, and says
+    /// that the transaction is at its end.
+    ///
+    /// A backend that can must store all of it in one step, so that a crash
+    /// leaves the whole group or none of it. This default writes one record
+    /// after the other, and leaves the end to [`Self::complete_transaction`].
+    ///
+    /// # Errors
+    /// Returns an error when a record is refused or durable acknowledgement
+    /// fails. The backend can still store the group later.
+    fn persist_whole(
+        &self,
+        writes: Vec<GroupedWrite>,
+        _finished: Option<(&str, &crate::identity::UserId)>,
+    ) -> Result<(), String> {
+        for write in writes {
+            self.persist_record_with_preview(write.record, write.preview)
+                .map_err(|error| error.to_string())?;
+        }
+        self.flush()
     }
 
     /// Write `records` together, durably, only if `guard` still holds in the

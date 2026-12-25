@@ -15,7 +15,7 @@ use myko_entry::{
     Opens, Place, PrincipalId, Receipt, Removal, Removed, Roles, Root, Sequence, Signer as _,
     Signs, Starts, Statement, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record, Shelf};
 use myko_node::{
     Awaiting, Clock, Entropy, Env, HeadReading, Identity, Lapse, Node, Refusal, Verdict, WriteError,
 };
@@ -467,12 +467,16 @@ impl Journal for Failing {
         self.inner.start()
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
         let Some(left) = self.commits_left.get().checked_sub(1) else {
             return Err(JournalError("the disk stopped".to_owned()));
         };
         self.commits_left.set(left);
-        self.inner.commit(batch)
+        self.inner.commit_noted(batch, notes)
+    }
+
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        self.inner.notes()
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -949,6 +953,10 @@ fn a_write_under_a_statement_still_carries_its_strict_proof() -> Outcome {
     change.authority = myko_entry::Authority::Strict(myko_entry::Decision::new(
         myko_entry::RecordVersion(1),
         ListVersion::FIRST,
+        myko_entry::Round {
+            number: 1,
+            proposer: change.writer,
+        },
         Vec::new(),
     ));
     let forged = w
@@ -1341,6 +1349,27 @@ impl Lent {
         };
         receipt(&self.b.w, self.b.guest, (borrower, self.under), heads, 1)
     }
+
+    /// The borrower's receipt over `heads`, by a signer that holds
+    /// `removals`.
+    fn receipt_knowing(&self, heads: &[&Entry], removals: &[&Entry]) -> Outcome<Entry> {
+        let Root::Principal(borrower) = self.under else {
+            return Err("a principal".into());
+        };
+        let heads = heads
+            .iter()
+            .map(|entry| head_of(entry))
+            .collect::<Outcome<Vec<_>>>()?;
+        let guest = self.b.guest;
+        let signer = self.b.w.mesh.node(guest)?.id();
+        let receipt = Receipt::new(borrower, ListVersion::FIRST, signer, heads, WallTime(1))
+            .ok_or("a receipt names each chain once")?
+            .naming(removals.iter().map(|entry| entry.header().id()).collect());
+        self.b
+            .w
+            .mesh
+            .forge_content(guest, self.under, &Content::Receipt(receipt))
+    }
 }
 
 fn lent() -> Outcome<Lent> {
@@ -1579,6 +1608,9 @@ fn an_unnamed_signers_entries_wait_until_something_accepted_names_it() -> Outcom
         assert_eq!(stands(&w, node, second_write)?, FINAL);
         assert_eq!(stands(&w, node, third)?, Some((Verdict::Withheld, false)));
     }
+    // A receipt covers no entry that its signer holds as a header.
+    assert!(!names(&w.mesh.receipt(second, w.project)?, chain)?);
+    w.mesh.deliver(second, first)?;
     assert!(names(&w.mesh.receipt(second, w.project)?, chain)?);
     Ok(())
 }
@@ -1624,8 +1656,8 @@ fn a_lenders_removal_that_names_no_entry_leaves_finished_work() -> Outcome {
     let open = l.write(b"open")?;
     let seen = l.receipt(&[&finished])?;
     let removal = l.withdraw(Vec::new())?;
-    // The borrower's signer saw the removal, and covers all of the chain.
-    let too_late = l.receipt(&[&open, &removal])?;
+    // The borrower's signer holds the removal, and covers all of the chain.
+    let too_late = l.receipt_knowing(&[&open], &[&removal])?;
     let [one, other] = l.b.receivers;
     let cut = Some(lapsed(Lapse::Removed {
         statement: l.lending.header().id(),
@@ -1666,51 +1698,34 @@ fn a_lenders_removal_that_names_no_entry_leaves_finished_work() -> Outcome {
     Ok(())
 }
 
-/// A removal that names an entry says where the work ends. The lender is not
-/// a voter of the borrower, so work past it that one of those confirmed
-/// before it heard of the removal stays.
+/// D5. A removal that names an entry says itself where the work ends, and no
+/// receipt carries a write past it.
 #[test]
-fn a_lenders_removal_that_names_an_entry_leaves_what_the_borrower_confirmed() -> Outcome {
-    for heard in [false, true] {
-        let mut l = lent()?;
-        let first = l.write(b"1")?;
-        let second = l.write(b"2")?;
-        let seen = l.receipt(&[&second])?;
-        let removal = l.withdraw(vec![head_of(&first)?])?;
-        let seen = if heard {
-            l.receipt(&[&second, &removal])?
-        } else {
-            seen
-        };
-        let one = l.b.receivers[0];
-        hand(
-            &mut l.b.w,
-            one,
-            &[
-                &l.founding,
-                &l.lending,
-                &l.accepted,
-                &first,
-                &second,
-                &removal,
-            ],
-        )?;
-        assert_eq!(stands(&l.b.w, one, &first)?, FINAL);
-        assert!(matches!(
-            stands(&l.b.w, one, &second)?,
-            Some((Verdict::NotInForce(Lapse::Removed { .. }), false))
-        ));
-        l.b.w.mesh.deliver(one, &seen)?;
-        let second = stands(&l.b.w, one, &second)?;
-        if heard {
-            assert!(matches!(
-                second,
-                Some((Verdict::NotInForce(Lapse::Removed { .. }), false))
-            ));
-        } else {
-            assert_eq!(second, FINAL);
-        }
-    }
+fn a_lenders_removal_that_names_an_entry_ends_the_work_there() -> Outcome {
+    let mut l = lent()?;
+    let first = l.write(b"1")?;
+    let second = l.write(b"2")?;
+    let seen = l.receipt(&[&second])?;
+    let removal = l.withdraw(vec![head_of(&first)?])?;
+    let one = l.b.receivers[0];
+    hand(
+        &mut l.b.w,
+        one,
+        &[
+            &l.founding,
+            &l.lending,
+            &l.accepted,
+            &first,
+            &second,
+            &seen,
+            &removal,
+        ],
+    )?;
+    assert_eq!(stands(&l.b.w, one, &first)?, FINAL);
+    assert!(matches!(
+        stands(&l.b.w, one, &second)?,
+        Some((Verdict::NotInForce(Lapse::Removed { .. }), false))
+    ));
     Ok(())
 }
 

@@ -13,7 +13,7 @@ use myko_entry::{
     ChainId, Delivery, Entry, EntryId, Keypair, Receipt, Removal, Removed, Root, Sequence,
     Signer as _, Starts, Statement, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
 use myko_node::{
     Clock, Entropy, Env, Identity, LevelReading, LevelRefused, Node, Shown, WriteError,
 };
@@ -45,7 +45,7 @@ impl Journal for FailsOnce {
     fn start(&mut self) -> Result<Starts, JournalError> {
         self.inner.start()
     }
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
         self.commits.set(self.commits.get().saturating_add(1));
         match self.fault.get() {
             Some(Fault::Lost) => {
@@ -54,11 +54,14 @@ impl Journal for FailsOnce {
             }
             Some(Fault::Stored) => {
                 self.fault.set(None);
-                self.inner.commit(batch)?;
+                self.inner.commit_noted(batch, notes)?;
                 Err(broken())
             }
-            _ => self.inner.commit(batch),
+            _ => self.inner.commit_noted(batch, notes),
         }
+    }
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        self.inner.notes()
     }
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
         if self.fault.get() == Some(Fault::Read) {
@@ -205,7 +208,7 @@ impl<'a> Bench<'a> {
         let subject = myko_entry::Subject::Entity("note".into());
         Ok(format!(
             "{entries:?} {:?} {:?} {:?}",
-            node.sign_ins(&self.w.owner),
+            node.sign_ins(&self.w.owner)?,
             node.level(&self.root, &note().package),
             node.shown(self.root, &note(), &subject, "title"),
         ))
@@ -223,7 +226,8 @@ impl<'a> Bench<'a> {
         for held in self.w.mesh.node(self.who)?.journal().records() {
             assert_eq!(node.session(&held.header().id()), None);
         }
-        assert_eq!(node.sign_ins(&self.w.owner), Vec::new());
+        assert!(node.sign_ins(&self.w.owner).is_err());
+        assert!(node.accepted_on_withdrawn().is_err());
         assert_eq!(node.shown(root, &note(), &subject, "title"), Shown::Stopped);
         assert_eq!(node.level(&root, &note().package), LevelReading::Stopped);
         assert!(!node.serves(&root));
@@ -243,6 +247,7 @@ impl<'a> Bench<'a> {
                 .map(drop),
             Err(LevelRefused::Stopped)
         );
+        assert!(node.receipt_stops(&root).is_err());
         let draft = relaxed("note", "title", b"more")?;
         let writes = [
             node.write(root, draft.clone()).map(drop),

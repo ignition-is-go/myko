@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 blake3 = { version = "1", default-features = false }
+chrono.workspace = true
 flume.workspace = true
 getrandom = "0.3"
 myko.workspace = true
@@ -21,13 +22,19 @@ myko-entry.workspace = true
 myko-journal.workspace = true
 myko-journal-redb.workspace = true
 myko-node.workspace = true
+redb = "4.6"
 serde_json.workspace = true
 thiserror = "2"
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
+dashmap.workspace = true
+myko-auth.workspace = true
 myko-server.workspace = true
+# Exact, as in `myko-journal-redb`, whose files a test changes.
+redb = "=4.6.0"
 # `#[myko_item]` derives name the crate.
 serde.workspace = true
 tokio.workspace = true

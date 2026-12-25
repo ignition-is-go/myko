@@ -1,3 +1,5 @@
+mod deciding;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -5,17 +7,18 @@ use std::{
 
 use myko_entry::{
     ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    Edit, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link,
-    ListVersion, Majors, MigrationId, NodeId, NodeList, Opened, Opens, Payload, Place, Placed,
-    PrincipalId, ProofAccepted, PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt,
-    Seen, Sequence, SessionTerms, Signer, Starts, Statement, Subject, ThingId, TypeName, Unsigned,
-    Unverified, Vote,
+    Edit, Entry, EntryId, FieldEdit, FieldEdits, Finish, FinishedTransactions, FoundPrincipal,
+    FoundThing, Group, Link, ListVersion, Majors, Mark, MigrationId, NodeId, NodeList, Opened,
+    Opens, Origin, Payload, Place, Placed, PrincipalId, ProofAccepted, PublicKey, Receipt,
+    RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, SessionTerms, Signer, StartId,
+    Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
 use crate::{
     env::Env,
     level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness},
+    marks::Marks,
     standing::{
         Kept, Standing,
         engine::{Engine, Moves},
@@ -23,8 +26,11 @@ use crate::{
         session,
     },
     state::{Shown, State},
-    verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
+    strict::ProposalRefused,
+    verdict::{Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
+
+pub use deciding::{Outcome, Step, Waiting};
 
 /// Who a node is: its id and the key it signs with now.
 ///
@@ -74,6 +80,12 @@ pub enum WriteError {
     /// writer, never a receiver's verdict.
     #[error(transparent)]
     Level(#[from] LevelRefused),
+    #[error("only a voter of the root's owner proposes a strict change")]
+    NotAVoter,
+    #[error("a voter promised the highest round there is")]
+    RoundsUsedUp,
+    #[error(transparent)]
+    Proposal(#[from] ProposalRefused),
 }
 
 /// Whom a write is made for, and what lets this node make it.
@@ -108,6 +120,13 @@ pub struct Node<J, S> {
     /// The entries this node keeps and last answered as refused. The sender
     /// of one is told how it stands when it hands it over again.
     refused: BTreeSet<EntryId>,
+    /// What this node promised and voted, and the versions it tries to
+    /// decide.
+    deciding: deciding::Deciding,
+    /// Which signatures toward decisions it made.
+    marks: Marks,
+    /// One that it was shown and did not know.
+    forgotten: Option<Mark>,
     /// Why the journal failed, once it has. The node is stopped then.
     failure: Option<JournalError>,
 }
@@ -175,9 +194,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
         identity: Identity<S>,
         mut journal: J,
         build: Build,
-        env: Env,
+        mut env: Env,
     ) -> Result<Self, JournalError> {
         let starts = journal.start()?;
+        let mut start = [0; 16];
+        env.entropy.fill(&mut start);
+        let mut notes = journal.notes()?;
+        let marks = Marks::new(StartId(start), Marks::take_from(&mut notes)?);
+        let deciding = deciding::Deciding::load(notes)?;
         let records = load(&journal)?;
         let mut engine = Engine::new(env.clock.now());
         let openings = openings(&records.iter().map(Record::durable).collect::<Vec<_>>());
@@ -217,6 +241,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             build,
             levels,
             refused: BTreeSet::new(),
+            deciding,
+            marks,
+            forgotten: None,
             failure: None,
         })
     }
@@ -251,6 +278,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.state = State::default();
             self.levels = Levels::default();
             self.refused = BTreeSet::new();
+            self.deciding = deciding::Deciding::default();
         }
         result
     }
@@ -435,8 +463,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// its designated nodes. The entry is durable before this returns.
     ///
     /// The node states the height of each field, or of the removal, from the
-    /// entries the draft names there. A height in the draft is replaced. The
-    /// votes of a strict draft cover the edit with its heights.
+    /// entries the draft names there. A height in the draft is replaced. A
+    /// strict draft is written as it was voted. [`Node::decide`] makes one.
     ///
     /// The draft's type names the major its values are in, and that must be
     /// the root's level. The node never relabels a value.
@@ -446,11 +474,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns an error if this node would not accept the entry from another,
     /// or could not make it durable. Nothing is written then.
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
+        self.write_from(root, draft, None)
+    }
+
+    fn write_from(
+        &mut self,
+        root: Root,
+        draft: Draft,
+        origin: Option<Origin>,
+    ) -> Result<Entry, WriteError> {
         self.running()?;
         self.at_level(&root, &draft.ty)?;
         let acting = self.for_owner(&root)?;
         let group = self.group();
-        self.change(root, acting, draft, group)
+        self.change(root, acting, draft, group, origin)
     }
 
     /// Writes one change under `root` for `made_for`, a principal that this
@@ -488,7 +525,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             },
         };
         let group = self.group();
-        self.change(root, acting, draft, group)
+        self.change(root, acting, draft, group, None)
     }
 
     /// Writes one change under `root` for the root's owner, resting on a
@@ -510,7 +547,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.at_level(&root, &draft.ty)?;
         let acting = self.under(&root, statement)?;
         let group = self.group();
-        self.change(root, acting, draft, group)
+        self.change(root, acting, draft, group, None)
     }
 
     /// Writes one change under `root` in a session, as the person who signed
@@ -549,13 +586,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
             },
         };
         let group = self.group();
-        self.change(root, acting, draft, group)
+        self.change(root, acting, draft, group, None)
     }
 
     /// What a session says and whose it is, while it holds by what this node
     /// has heard and by its clock now. A stopped node knows of none.
     #[must_use]
     pub fn session(&self, session: &EntryId) -> Option<(&SessionTerms, PrincipalId)> {
+        self.running().ok()?;
         self.engine
             .session(session, self.env.clock.now())
             .map(|(session, person)| (&session.terms, person))
@@ -563,9 +601,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The pages, logins and providers' keys that `owner` stated and did not
     /// withdraw. A sign-in is checked against these.
-    #[must_use]
-    pub fn sign_ins(&self, owner: &PrincipalId) -> Vec<(EntryId, &Statement)> {
-        self.engine.sign_ins(owner)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this node is stopped, as [`Node::failure`] says.
+    pub fn sign_ins(
+        &self,
+        owner: &PrincipalId,
+    ) -> Result<Vec<(EntryId, &Statement)>, JournalError> {
+        self.running()?;
+        Ok(self.engine.sign_ins(owner))
     }
 
     /// The statements and control changes that stand on a voter's acceptance
@@ -575,9 +620,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// They stand all the same, since one acceptance is enough. Whoever made
     /// a bad one may have reached a voter that had not heard. So the owner
     /// looks at these, and withdraws what it did not mean.
-    #[must_use]
-    pub fn accepted_on_withdrawn(&self) -> Vec<(EntryId, Vec<EntryId>)> {
-        self.engine.accepted_on_withdrawn()
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this node is stopped, as [`Node::failure`] says.
+    pub fn accepted_on_withdrawn(&self) -> Result<Vec<(EntryId, Vec<EntryId>)>, JournalError> {
+        self.running()?;
+        Ok(self.engine.accepted_on_withdrawn())
     }
 
     /// Writes a statement under `root`.
@@ -657,18 +706,30 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The content of the change that `draft` is, as `acting` writes it.
-    fn content(&self, root: Root, acting: Acting, draft: Draft, group: Group) -> Content {
-        let edit = draft.edit.map_seen(|field, seen| {
-            let height = self
-                .state
-                .height_above(root, &draft.ty, &draft.subject, field, seen);
-            seen.clone().at(height)
-        });
+    fn content(
+        &self,
+        root: Root,
+        acting: Acting,
+        draft: Draft,
+        group: Group,
+        origin: Option<Origin>,
+    ) -> Content {
+        let edit = match draft.authority {
+            // The votes cover the edit with its heights.
+            Authority::Strict(_) | Authority::Level { .. } => draft.edit,
+            Authority::Relaxed => draft.edit.map_seen(|field, seen| {
+                let height = self
+                    .state
+                    .height_above(root, &draft.ty, &draft.subject, field, seen);
+                seen.clone().at(height)
+            }),
+        };
         Content::Change(Box::new(Change {
             writer: self.identity.node,
             made_for: acting.made_for,
             by: acting.by,
             group,
+            origin,
             ty: draft.ty,
             subject: draft.subject,
             edit,
@@ -683,8 +744,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         acting: Acting,
         draft: Draft,
         group: Group,
+        origin: Option<Origin>,
     ) -> Result<Entry, WriteError> {
-        let content = self.content(root, acting, draft, group);
+        let content = self.content(root, acting, draft, group, origin);
         self.append(&Target::Under(root), &content)
     }
 
@@ -695,7 +757,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// # Errors
     ///
     /// As [`Node::write`].
-    pub fn write_seen(&mut self, root: Root, mut draft: Draft) -> Result<Entry, WriteError> {
+    pub fn write_seen(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
+        self.write_seen_from(root, draft, None)
+    }
+
+    /// As [`Node::write_seen`], for a change that is part of the transaction
+    /// `origin` names. The node signs for what it says there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`].
+    pub fn write_seen_from(
+        &mut self,
+        root: Root,
+        mut draft: Draft,
+        origin: Option<Origin>,
+    ) -> Result<Entry, WriteError> {
         self.running()?;
         let Draft {
             ty, subject, edit, ..
@@ -713,7 +790,28 @@ impl<J: Journal, S: Signer> Node<J, S> {
             ),
             (None, Some(at)) => self.state.seen_by_removal(root, ty, subject, at),
         });
-        self.write(root, draft)
+        self.write_from(root, draft, origin)
+    }
+
+    /// States under `root` that `transactions` are at their end: every entry
+    /// of them before this one in this node's chain is all there is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`], and when `transactions` is empty or names one
+    /// twice.
+    pub fn finish_transactions(
+        &mut self,
+        root: Root,
+        transactions: Vec<Finish>,
+    ) -> Result<Entry, WriteError> {
+        let finished = FinishedTransactions::new(self.identity.node, transactions).ok_or(
+            WriteError::Unbuildable("a statement names each finished transaction once"),
+        )?;
+        self.append(
+            &Target::Under(root),
+            &Content::FinishedTransactions(finished),
+        )
     }
 
     /// What this node shows for one field of one subject under `root`, at
@@ -918,7 +1016,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if to >= at.level {
             let acting = self.for_owner(&root)?;
             for (draft, group) in self.rewrites(root, &package, at, to)? {
-                self.change(root, acting.clone(), draft, group)?;
+                self.change(root, acting.clone(), draft, group, None)?;
             }
         }
         let mut values = Vec::new();
@@ -1034,8 +1132,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The one change that raises each of these packages, and the version of
-    /// the level record it takes. The owner's voters vote on it, and
-    /// [`Node::write`] writes it with their votes.
+    /// the level record it takes. [`Node::decide`] puts it to the
+    /// owner's voters.
     ///
     /// # Errors
     ///
@@ -1090,41 +1188,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
         ))
     }
 
-    /// This node's vote for `draft` as `record` of its subject. It counts when
-    /// the node is a voter of the root's owner.
-    ///
-    /// # Errors
-    ///
-    /// Refuses a level that this build does not read, or does not state that
-    /// it reads. A receiver cannot check what a voter's build reads, so this
-    /// is the only place that can.
-    pub fn vote(
-        &self,
-        root: Root,
-        draft: &Draft,
-        record: RecordVersion,
-    ) -> Result<Vote, WriteError> {
-        self.running()?;
-        let owner = self.owner_or_refuse(&root)?;
-        if draft.ty == Control::levels().0 {
-            let majors = Majors::read(&draft.edit).map_err(|_| LevelRefused::NothingToRaise)?;
-            for (package, major) in majors.get() {
-                self.build.may_sign(package, *major)?;
-            }
-        }
-        Ok(draft
-            .edit
-            .ballot(
-                owner,
-                root,
-                &draft.ty,
-                &draft.subject,
-                record,
-                ListVersion::FIRST,
-            )
-            .vote(self.identity.node, &self.identity.key))
-    }
-
     /// Every field of one subject that this node holds an accepted change of,
     /// ordered by name, with what it shows for each. A field that was deleted
     /// is there, and so is one whose subject was removed. Nothing is there
@@ -1166,8 +1229,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(self.state.subjects(root))
     }
 
-    /// Signs a receipt for every chain head this node holds under `root`. A
-    /// chain whose key nothing permitted names is left out.
+    /// Signs a receipt for every chain this node holds under `root`. A chain
+    /// whose key nothing permitted names is left out.
+    ///
+    /// The receipt covers what this node can judge. The head of a chain ends
+    /// before the first entry whose right it cannot judge yet, because it lacks
+    /// the content or something that the right rests on. A later receipt goes
+    /// on from there once that arrives.
+    ///
+    /// The receipt also names each removal under `root` that this node holds
+    /// and that no earlier receipt in its chain names, so that what it covers
+    /// from now on is not taken for work that was finished before.
     ///
     /// # Errors
     ///
@@ -1181,22 +1253,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .engine
             .chains_under(&root)
             .into_iter()
-            .filter_map(|chain| match self.read_head(&chain) {
-                // NOTE(ts): a fork ends a session under every root, so a
-                // signer vouches for nothing more of its key.
-                HeadReading::Current(_) | HeadReading::Behind { .. }
-                    if self.engine.is_session_forked(&chain) =>
-                {
-                    self.engine.counted_head(&own, &chain)
-                }
-                HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => {
-                    self.engine.before_an_end(&own, &chain, head)
-                }
-                // NOTE(ts): a signer names one entry at one number, so for a
-                // forked chain it repeats what it named before the fork.
-                HeadReading::Forked(_) => self.engine.counted_head(&own, &chain),
-                HeadReading::Unknown => None,
-            })
+            .filter_map(|chain| self.engine.head_to_name(&own, &chain))
             .collect();
         let receipt = Receipt::new(
             owner,
@@ -1205,8 +1262,29 @@ impl<J: Journal, S: Signer> Node<J, S> {
             heads,
             self.env.clock.now(),
         )
-        .ok_or(WriteError::Unbuildable("a receipt names each chain once"))?;
+        .ok_or(WriteError::Unbuildable("a receipt names each chain once"))?
+        .naming(self.engine.removals_to_name(&root, &own));
         self.append(&Target::Under(root), &Content::Receipt(receipt))
+    }
+
+    /// The chains under `root` that a receipt of this node does not cover to
+    /// their end: at which entry each stops, since when, and what is missing.
+    /// Work past such an entry is never finished by this node's word. An
+    /// operator reads it. Nothing is logged for it. An entry that is refused for
+    /// good stops nothing, with or without its place in its chain.
+    ///
+    /// It says the same on a node that signs no receipts, of the receipts that
+    /// one would sign that holds what this node does. It looks at every chain
+    /// the node holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed. A stopped node holds
+    /// nothing, and an empty answer would read as nothing in the way.
+    pub fn receipt_stops(&self, root: &Root) -> Result<Vec<ChainStop>, JournalError> {
+        self.running()?;
+        let own = ChainId::of(&self.key(), root);
+        Ok(self.engine.stops(root, &own))
     }
 
     /// Takes an entry, or a withheld header, from another node.
@@ -1276,6 +1354,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if let Some(refusal) = breach {
             return Ok(Verdict::Refused(refusal));
         }
+        self.look_for_forgotten(&opening.1, &id);
         let verdict = self
             .standing_of(&id)
             .map_or(Verdict::Duplicate, |standing| standing.verdict);
@@ -1367,7 +1446,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 number,
             });
         }
-        // NOTE(ts): the latest head each receipt signer of the root's owner
+        // NOTE(ts): the furthest head each receipt signer of the root's owner
         // named, below the fork of the signer's own chain.
         let known = self.engine.owner(&root).ok().and_then(|owner| {
             owner
@@ -1376,7 +1455,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .iter()
                 .filter_map(|member| {
                     self.engine
-                        .counted_head(&ChainId::of(&member.key, &root), chain)
+                        .furthest_head(&ChainId::of(&member.key, &root), chain)
                 })
                 .max_by_key(|head| head.number)
         });
@@ -1527,7 +1606,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if batch.is_empty() {
             return Ok(());
         }
-        self.journal.commit(batch.clone())?;
+        // A sole voter signs its decision and writes it in one commit.
+        match self.marks.unstored() {
+            Some(note) => self.journal.commit_noted(batch.clone(), vec![note])?,
+            None => self.journal.commit(batch.clone())?,
+        }
+        self.marks.are_stored();
         for record in &batch {
             if let Some((_, root)) = self.engine.opening(&record.header().chain())
                 && let Some(standing) = self.engine.standing(&record.header().id())

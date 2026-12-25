@@ -35,6 +35,15 @@ impl TypeName {
             && (self.major == other.major || &*self.package != CONTROL)
     }
 
+    /// The one name of this type at every major. Each form of a control type
+    /// keeps its own.
+    pub(crate) fn at_any_major(mut self) -> Self {
+        if &*self.package != CONTROL {
+            self.major = 0;
+        }
+        self
+    }
+
     pub(crate) fn write(&self, writer: &mut Writer) {
         writer.text(&self.package).text(&self.name).u32(self.major);
     }
@@ -99,6 +108,17 @@ impl Subject {
             }
             _ => false,
         }
+    }
+
+    /// The one name of this subject, whatever major the ends of an edge are
+    /// named at.
+    pub(crate) fn at_any_major(mut self) -> Self {
+        if let Self::Edge { from, to } = &mut self {
+            for end in [from, to] {
+                end.ty = end.ty.clone().at_any_major();
+            }
+        }
+        self
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) {

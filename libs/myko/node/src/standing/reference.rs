@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     ChainHead, ChainId, Content, Durable, EntryId, Grant, Holder, NodeId, NodeList, PrincipalId,
-    PublicKey, Root, Sequence, Session, Statement, WallTime,
+    PublicKey, RecordId, RecordVersion, Root, Sequence, Session, Statement, WallTime,
 };
 
 use super::{
@@ -139,6 +139,21 @@ impl Set {
         self.kept
             .values()
             .filter(|kept| self.permitted.contains(&kept.id))
+    }
+
+    /// The permitted entries that carry a decision of `record`.
+    fn decisions<'a>(
+        &'a self,
+        record: &'a RecordId,
+    ) -> impl Iterator<Item = (EntryId, RecordVersion)> + 'a {
+        self.permitted().filter_map(|kept| {
+            let super::Body::Read(Content::Change(change)) = &kept.body else {
+                return None;
+            };
+            let decision = change.authority.decision()?;
+            (RecordId::new(kept.root, &change.ty, &change.subject) == *record)
+                .then_some((kept.id, decision.record))
+        })
     }
 
     fn statements(&self) -> impl Iterator<Item = (&Kept, &Statement)> {
@@ -312,20 +327,42 @@ impl View for Set {
         })
     }
 
-    fn counted_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
-        let fork = self.fork_point(signer);
-        self.permitted()
-            .filter(|kept| kept.chain == *signer && fork.is_none_or(|fork| kept.number < fork))
-            .filter_map(|kept| {
-                let head = kept
-                    .receipt()?
-                    .heads()
-                    .iter()
-                    .find(|head| head.chain == *chain)?;
-                Some((kept.number, *head))
+    fn waiting(&self, root: &Root, key: &PublicKey) -> Vec<EntryId> {
+        self.kept
+            .values()
+            .filter(|kept| kept.root == *root && kept.key == *key)
+            .filter(|kept| {
+                kept.removes().is_some() && !self.permitted.contains(&kept.id)
+                    || kept.is_hidden() && !self.in_chain.contains(&kept.id)
             })
-            .max_by_key(|(number, _)| *number)
-            .map(|(_, head)| head)
+            .map(|kept| kept.id)
+            .collect()
+    }
+
+    fn words(
+        &self,
+        signer: &ChainId,
+        chain: &ChainId,
+        from: Sequence,
+        to: Sequence,
+    ) -> Vec<ChainHead> {
+        let fork = self.fork_point(signer);
+        let mut said: Vec<(Sequence, ChainHead)> = self
+            .permitted()
+            .filter(|kept| kept.chain == *signer && fork.is_none_or(|fork| kept.number < fork))
+            .filter_map(|kept| Some((kept.number, *kept.receipt()?.head_in(chain)?)))
+            .collect();
+        said.sort_unstable();
+        let mut words: Vec<ChainHead> = Vec::new();
+        for (_, head) in said {
+            if words.last().is_none_or(|last| last.number < head.number) {
+                words.push(head);
+            }
+        }
+        words.retain(|head| head.number >= from);
+        let end = words.iter().position(|head| head.number >= to);
+        words.truncate(end.map_or(words.len(), |end| end.saturating_add(1)));
+        words
     }
 
     fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
@@ -343,12 +380,12 @@ impl View for Set {
             .collect()
     }
 
-    fn receipts_by(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
+    fn namings(&self, signer: &ChainId, removal: &EntryId) -> Vec<EntryId> {
         self.permitted()
-            .filter(|kept| kept.chain == *signer && kept.number <= number)
+            .filter(|kept| kept.chain == *signer)
             .filter(|kept| {
                 kept.receipt()
-                    .is_some_and(|receipt| receipt.heads().iter().any(|head| head.chain == *chain))
+                    .is_some_and(|receipt| receipt.removals().contains(removal))
             })
             .map(|kept| kept.id)
             .collect()
@@ -361,5 +398,16 @@ impl View for Set {
             .filter(|kept| self.in_chain.contains(&kept.id))
             .min_by_key(|kept| (kept.number, kept.id))
             .map(|kept| kept.id)
+    }
+
+    fn newest_version(&self, record: &RecordId) -> Option<RecordVersion> {
+        self.decisions(record).map(|(_, version)| version).max()
+    }
+
+    fn carriers(&self, record: &RecordId, version: RecordVersion) -> Vec<EntryId> {
+        self.decisions(record)
+            .filter(|(_, decided)| *decided == version)
+            .map(|(id, _)| id)
+            .collect()
     }
 }

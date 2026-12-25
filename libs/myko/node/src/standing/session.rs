@@ -18,15 +18,15 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use myko_entry::{
-    ActsBy, CONTROL, Content, Digest, EntryId, Login, PrincipalId, PublicKey, Removal, Root,
-    Session, SessionTerms, SignIn, SignInPage, SignsInFor, Statement, WallTime,
+    ActsBy, CONTROL, Content, Digest, EntryId, Login, PrincipalId, PublicKey, Root, Session,
+    SessionTerms, SignIn, SignInPage, SignsInFor, Statement, WallTime,
 };
 use myko_sign_in::token::{BadToken, Claims, check, unexpected_claim};
 
 use super::{
-    Admission, Body, Force, Kept, NodeId, Owner, Reads, Rests, View, admit, confirmed, counts,
-    designated_as, hidden_word_of, in_force, in_span, is_past_fork, leaves, link, named, owner,
-    permit, principal, removals, votes,
+    Admission, Body, Cut, Force, Kept, NodeId, Owner, Reads, Rests, View, admit, before_it_links,
+    confirmed, counts, designated_as, hidden_word_of, in_force, in_span, is_past_fork, link, named,
+    obstacle, owner, permit, principal, removals, uncut, votes, voting_keys, waiting,
 };
 use crate::verdict::{Awaiting, Lapse, Refusal, Verdict};
 
@@ -441,28 +441,35 @@ fn stated<'a, V: View>(view: &'a V, id: &EntryId) -> Option<&'a Session> {
     }
 }
 
-/// One end of a session: the removal, and the entry that made it one when the
-/// removal is of a provider's keys that only another statement of the same
-/// terms names. Whoever stated that one ended the session.
-struct End<'a> {
-    removal: (&'a Kept, &'a Removal),
-    since: Option<&'a Kept>,
-}
-
 /// Every end of the session that `id` states: the removals of any statement
 /// of its terms, and of what each of those rests on.
 ///
 /// The removals are permitted, and nothing asks whether they are in force.
 /// So a fork of the signer's chain undoes no end.
-fn ends<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<End<'a>> {
+///
+/// A removal of a provider's keys that only another statement of the same
+/// terms names says so in [`Cut::since`]. Whoever stated that one ended the
+/// session.
+fn ends<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<Cut<'a>> {
     ends_among(view, id, |on| removals(view, on))
+}
+
+/// The ends of the session `id` that the one removal `removing` makes.
+pub fn ends_by<'a, V: View>(view: &'a V, id: &EntryId, removing: &'a Kept) -> Vec<Cut<'a>> {
+    let removed = removing.removes();
+    ends_among(view, id, |on| {
+        Cut::of(removing)
+            .filter(|_| removed.as_ref() == Some(on))
+            .into_iter()
+            .collect()
+    })
 }
 
 fn ends_among<'a, V: View>(
     view: &'a V,
     id: &EntryId,
-    removals: impl Fn(&EntryId) -> Vec<(&'a Kept, &'a Removal)>,
-) -> Vec<End<'a>> {
+    removals: impl Fn(&EntryId) -> Vec<Cut<'a>>,
+) -> Vec<Cut<'a>> {
     let own = stated(view, id).map(|session| session.keys);
     view.same_session(id)
         .into_iter()
@@ -474,17 +481,180 @@ fn ends_among<'a, V: View>(
         .flat_map(|(on, since)| {
             removals(&on)
                 .into_iter()
-                .map(move |removal| End { removal, since })
+                .map(move |cut| Cut { since, ..cut })
         })
         .collect()
 }
 
+/// The keys whose word may end the session `id`: those of its owner's and its
+/// person's voters, those of the sessions of both, and the one that began it.
+///
+/// A person whose founding this node lacks has nodes that it cannot name.
+fn enders<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> BTreeSet<PublicKey> {
+    let same = view.same_session(id);
+    let began = same
+        .iter()
+        .filter_map(|same| view.kept(same))
+        .map(|began| began.key);
+    let person = stated(view, id).and_then(|session| person_of(view, session));
+    let theirs = person.into_iter().chain([owner.id]).flat_map(|id| {
+        principal(view, &id)
+            .into_iter()
+            .flat_map(|founding| voting_keys(&founding.nodes))
+            .chain(view.session_keys(&owner.id, &id))
+            .collect::<Vec<_>>()
+    });
+    began.chain(theirs).collect()
+}
+
+/// Every entry this node holds that ends the session `id`, or that may do so
+/// for all it can tell. A receipt that covers what was written in the session
+/// names these, so that everybody can read what its signer knew.
+///
+/// A removal that waits for the entry before it, for what it removes, or for a
+/// voter to accept its proof is among them. So is a header that a key which
+/// may end the session signed. A name binds nobody: one that never ends the
+/// session says nothing.
+///
+/// NOTE(ts): of a removal that waits, nobody can always tell whether its signer
+/// may end the session, since the founding or the session that says so can be
+/// what it waits for. So a stranger can have an entry named here, once in the
+/// chain of each signer that keeps it.
+///
+/// `hidden` gives the headers in the chain of a key under the owner's root.
+pub fn known_ends<V: View>(
+    view: &V,
+    id: &EntryId,
+    owner: Owner<'_>,
+    hidden: impl Fn(&Root, &PublicKey) -> Vec<EntryId>,
+) -> Vec<EntryId> {
+    let root = Root::Principal(owner.id);
+    let same: Vec<(EntryId, &Session)> = view
+        .same_session(id)
+        .into_iter()
+        .filter_map(|same| Some((same, stated(view, &same)?)))
+        .collect();
+    let on: BTreeSet<EntryId> = same
+        .iter()
+        .flat_map(|(same, session)| rests_on(*same, session))
+        .collect();
+    let refused = |removal: &Kept| {
+        obstacle(view, removal).is_none()
+            && !matches!(
+                permit(view, removal),
+                Ok(()) | Err(Verdict::Pending(Awaiting::ProofAcceptance(_)))
+            )
+    };
+    let said = |on: &EntryId| {
+        view.removals_said(on)
+            .into_iter()
+            .filter(|removal| view.kept(removal).is_some_and(|removal| !refused(removal)))
+            .collect::<Vec<_>>()
+    };
+    // A statement of the same terms under other keys makes an end of what
+    // withdrew those keys, so whoever knows of one says that too.
+    let keys: BTreeSet<EntryId> = same.iter().map(|(_, session)| session.keys).collect();
+    let restated = same
+        .iter()
+        .filter(|(_, session)| keys.len() > 1 && !said(&session.keys).is_empty())
+        .map(|(same, _)| *same);
+    let waits = enders(view, id, owner).into_iter().flat_map(|key| {
+        let hidden = hidden(&root, &key);
+        waiting(view, &root, std::iter::once(key))
+            .filter(|removal| {
+                removal.is_hidden()
+                    || removal
+                        .removes()
+                        .is_some_and(|removed| may_state(view, &removed, id))
+            })
+            .map(|removal| removal.id)
+            .chain(hidden)
+            .collect::<Vec<_>>()
+    });
+    on.iter()
+        .flat_map(said)
+        .chain(restated)
+        .chain(waits)
+        .collect()
+}
+
+/// Whether `removed`, for all this node can tell, states the session `id`
+/// again. It does not hold that entry, or not what it says, or it holds one of
+/// the same terms that nothing permits yet.
+fn may_state<V: View>(view: &V, removed: &EntryId, id: &EntryId) -> bool {
+    view.kept(removed).is_none_or(|kept| {
+        let is_beside = view.kept(id).is_some_and(|began| began.root == kept.root);
+        is_beside
+            && (kept.is_hidden()
+                || match (kept.statement(), stated(view, id)) {
+                    (Some(Statement::Session(other)), Some(session)) => {
+                        other.terms == session.terms
+                    }
+                    _ => false,
+                })
+    })
+}
+
+/// The entry that an end of the session `id` waits for, when this node holds
+/// that end, or a header that may be one.
+///
+/// NOTE(ts): an end that waits for a voter to accept its proof is not among
+/// these. No entry that anybody could name would show it, and old keys of a
+/// provider can make one that no voter accepts.
+pub fn awaited<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> Option<EntryId> {
+    let root = Root::Principal(owner.id);
+    let on: BTreeSet<EntryId> = view
+        .same_session(id)
+        .into_iter()
+        .filter_map(|same| Some(rests_on(same, stated(view, &same)?)))
+        .flatten()
+        .collect();
+    let unlinked = |kept: &Kept| (!view.is_linked(&kept.id)).then(|| before_it_links(view, kept));
+    // Without the founding of the session's person nobody can tell whether a
+    // removal is by a node of theirs.
+    let maybe_theirs = on
+        .iter()
+        .flat_map(|on| view.removals_said(on))
+        .filter_map(|removal| view.kept(&removal))
+        .filter(|removal| {
+            matches!(
+                permit(view, removal),
+                Err(Verdict::Pending(Awaiting::Founding(_)))
+            )
+        })
+        .find(|removal| removal.root == root && unlinked(removal) != Some(None));
+    if let Some(removal) = maybe_theirs {
+        return Some(removal.id);
+    }
+    let keys = enders(view, id, owner).into_iter();
+    waiting(view, &root, keys).find_map(|removal| {
+        let waits = unlinked(removal);
+        // It never links, so it never says anything.
+        if waits == Some(None) {
+            return None;
+        }
+        let Some(removed) = removal.removes().filter(|removed| !on.contains(removed)) else {
+            return waits.flatten();
+        };
+        if !may_state(view, &removed, id) {
+            return None;
+        }
+        let Some(stated) = view.kept(&removed) else {
+            return waits.flatten().or(Some(removed));
+        };
+        match unlinked(stated) {
+            Some(None) => None,
+            stated => waits.or(stated).flatten(),
+        }
+    })
+}
+
 /// Whether the session `id` allowed `kept` at its point in its chain.
 ///
-/// Every end cuts what it does not reach, but for what [`leaves`] says. After
-/// a fork of the session's key, whatever the root, only what a receipt of a
-/// voter covers stands, since a fork says nothing of which entries came
-/// before it. The entries from the fork up need a majority, as in any chain.
+/// Every end cuts what [`uncut`] says. After a fork of the session's key,
+/// whatever the root, only what a receipt of a voter covers stands, since a
+/// fork says nothing of which entries came before it. The entries from the
+/// fork up need a majority, as in any chain.
 pub fn holds<V: View>(
     view: &V,
     kept: &Kept,
@@ -501,13 +671,18 @@ pub fn holds<V: View>(
         // A permitted change names a session, so this is never reached.
         return set_aside(*id);
     };
-    let mut force = Force {
-        rests: doubtful,
-        ..Force::FINAL
+    let ends = ends(view, id);
+    let rests = if ends.is_empty() {
+        doubtful
+    } else {
+        // It stands by what the voters named, and a header may be a receipt
+        // that names more.
+        doubtful.or(Rests::VOTERS)
     };
-    for end in ends(view, id) {
-        force = force.and(leaves(view, kept, end.removal, end.since, reads));
-    }
+    let mut force = uncut(view, kept, &ends, reads).and(Force {
+        rests,
+        ..Force::FINAL
+    });
     if view.is_key_forked(&session.terms.key) {
         force = force.and(if confirmed(view, kept) {
             Force {
@@ -525,45 +700,6 @@ pub fn holds<V: View>(
     }
     let span = Statement::Session(session.clone()).span();
     force.and(in_span(view, kept, id, span, now, reads))
-}
-
-/// The removals of the statement `id` by whoever may make them, those that
-/// wait for the entry before them among these.
-///
-/// NOTE(ts): one that waits for a voter to accept its proof is left out. Old
-/// keys of a provider can prove one, and it would then keep every voter from
-/// confirming the work of the session, though each voter refuses it.
-fn heard<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &'a Removal)> {
-    view.removals_said(id)
-        .into_iter()
-        .filter_map(|removal| view.kept(&removal))
-        .filter(|removal| permit(view, removal).is_ok())
-        .filter_map(|removing| match removing.statement()? {
-            Statement::Removal(removal) => Some((removing, removal)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Whether `kept` was made in a session, past an end of it that this node
-/// holds, and no voter confirmed it before it heard of the end. An entry
-/// this node cannot read may be of any of `sessions`, those of its key.
-pub fn is_past_an_end<V: View>(view: &V, kept: &Kept, sessions: &BTreeSet<EntryId>) -> bool {
-    let is_past = |session: &EntryId| {
-        let ends = ends_among(view, session, |on| heard(view, on));
-        ends.into_iter().any(|end| {
-            leaves(view, kept, end.removal, end.since, &mut Reads::default())
-                .lapse
-                .is_some()
-        })
-    };
-    match &kept.body {
-        Body::Read(Content::Change(change)) => match &change.by {
-            ActsBy::Session { session, .. } => is_past(session),
-            _ => false,
-        },
-        _ => kept.is_hidden() && sessions.iter().any(is_past),
-    }
 }
 
 /// Whether the session `id` holds at `now`: nobody ended it, its key signed

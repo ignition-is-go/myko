@@ -21,12 +21,13 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, ChainId, Edit, EntryId, FoundPrincipal, Keypair, Member, Millis, NodeId, NodeList,
-    Roles, Root, Seen, Sequence, Signer as _, Signs, Starts, Subject, TypeName, WallTime,
+    Authority, ChainId, Declined, Delivery, Edit, EntryId, FieldEdit, FieldEdits, FoundPrincipal,
+    Keypair, Member, Message, Millis, Motion, NodeId, NodeList, Payload, RecordVersion, Roles,
+    Root, Round, Seen, Sequence, Signer as _, Signs, Starts, Subject, TypeName, WallTime,
 };
-use myko_journal::{Journal, JournalError, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record, Shelf};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
-use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, WriteError};
+use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Outcome, WriteError};
 
 /// Storage that fails one step, counted from when it is armed, and works
 /// again after it.
@@ -187,13 +188,16 @@ impl Journal for Noting {
     fn start(&mut self) -> Result<Starts, JournalError> {
         self.inner.start()
     }
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
         self.asked.borrow_mut().extend(
             batch
                 .iter()
                 .map(|record| (record.number(), record.header().id())),
         );
-        self.inner.commit(batch)
+        self.inner.commit_noted(batch, notes)
+    }
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        self.inner.notes()
     }
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
         self.inner.entry(id)
@@ -335,4 +339,266 @@ fn a_node_signs_no_second_entry_for_the_number_of_a_failed_write() {
         back += u32::from(stored);
     }
     assert!(back > 0, "no failed write came back");
+}
+
+fn node_on<J: Journal>(seed: u8, journal: J, count: &Rc<RefCell<u64>>) -> Node<J, Keypair> {
+    let env = Env {
+        clock: Box::new(Still),
+        entropy: Box::new(Counting(Rc::clone(count))),
+    };
+    let build = Build::storing().reading("journal-redb-test", 1);
+    Node::open(
+        Identity::first(Keypair::from_seed(&[seed; 32])),
+        journal,
+        build,
+        env,
+    )
+    .unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn only(step: myko_node::Step) -> Option<Message> {
+    step.send.into_iter().next().map(|(_, message)| message)
+}
+
+/// Two of three voters: one on `disk`, and one that proposes to it.
+fn two_voters(
+    disk: &Faulty,
+    count: &Rc<RefCell<u64>>,
+    ty: &TypeName,
+) -> (
+    Node<RedbJournal, Keypair>,
+    Node<MemoryJournal, Keypair>,
+    Root,
+) {
+    let mut voter = node_on(7, opened(disk), count);
+    let mut proposer = node_on(8, MemoryJournal::new(), count);
+    let members = [7, 8, 9].map(|seed| {
+        let key = Keypair::from_seed(&[seed; 32]).public();
+        Member {
+            node: NodeId::of_first_key(&key),
+            key,
+            roles: Roles {
+                signs: Signs::Votes,
+                hosts_proof_page: false,
+            },
+        }
+    });
+    let founding = FoundPrincipal {
+        nodes: NodeList::new(members.to_vec()).unwrap_or_else(|error| panic!("{error}")),
+        recovery: Vec::new(),
+        undo_window: Millis(0),
+    };
+    let (owner, first) = voter
+        .found_principal(founding)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let (thing, second) = voter
+        .found_thing(owner, ty.clone())
+        .unwrap_or_else(|error| panic!("{error}"));
+    for entry in [first, second] {
+        proposer
+            .receive(&Delivery::Full(entry).encode())
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    (voter, proposer, Root::Thing(thing))
+}
+
+/// A voter whose commit failed says nothing. Opened again it holds the whole
+/// promise or vote, or nothing of it, and what it kept before in any case.
+#[test]
+fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
+    let motion = Motion {
+        ty: TypeName::new("journal-redb-test", "Note", 1),
+        subject: Subject::Entity("note".into()),
+        edit: Edit::Remove(Seen::default()),
+        ready: Vec::new(),
+    };
+    for is_vote in [false, true] {
+        let (mut back, mut gone) = (0, 0);
+        for step in 0.. {
+            let disk = Faulty::new();
+            let count = Rc::new(RefCell::new(0));
+            let (mut voter, mut proposer, root) = two_voters(&disk, &count, &motion.ty);
+            let (voter_id, proposer_id) = (voter.id(), proposer.id());
+            let asks = proposer
+                .decide(root, motion.clone(), RecordVersion(1))
+                .unwrap_or_else(|error| panic!("{error}"));
+            let mut asked = only(asks).unwrap_or_else(|| panic!("it asks"));
+            let round = asked.term().round;
+            if is_vote {
+                let promised = voter
+                    .answer(proposer_id, asked)
+                    .unwrap_or_else(|error| panic!("{error}"));
+                let promised = only(promised).unwrap_or_else(|| panic!("a promise"));
+                let step = proposer
+                    .answer(voter_id, promised)
+                    .unwrap_or_else(|error| panic!("{error}"));
+                asked = only(step).unwrap_or_else(|| panic!("a proposal"));
+            }
+            disk.arm(Some(step));
+            let answer = voter.answer(proposer_id, asked.clone());
+            if disk.armed() {
+                assert!(answer.is_ok());
+                break;
+            }
+            disk.arm(None);
+            assert!(answer.is_err(), "step {step} failed and it answered");
+            assert!(voter.answer(proposer_id, asked.clone()).is_err());
+            assert!(voter.waiting().is_err());
+            drop(voter);
+
+            let mut voter = node_on(7, opened(&disk), &count);
+            let mut term = asked.term().clone();
+            term.round = Round {
+                number: u64::MAX,
+                ..round
+            };
+            let own = voter
+                .answer(proposer_id, Message::Prepare { term })
+                .unwrap_or_else(|error| panic!("{error}"));
+            let Some(Message::Declined {
+                why: Declined::At(own),
+                ..
+            }) = only(own)
+            else {
+                panic!("it says its own round");
+            };
+            let is_stored = if is_vote {
+                assert_eq!(own, Some(round), "step {step}: it forgot its promise");
+                voter.waiting().is_ok_and(|waiting| !waiting.is_empty())
+            } else {
+                assert!(own.is_none_or(|own| own == round), "step {step}: {own:?}");
+                own.is_some()
+            };
+            let again = voter
+                .answer(proposer_id, asked)
+                .unwrap_or_else(|error| panic!("{error}"));
+            // What it signed and never sent is no sign that it was put back.
+            assert_eq!(voter.forgotten(), None, "step {step}");
+            match only(again) {
+                Some(Message::Voted { .. }) => assert!(is_vote),
+                Some(Message::Promised { .. }) => assert!(!is_vote && !is_stored),
+                Some(Message::Declined { .. }) => assert!(!is_vote && is_stored),
+                other => panic!("step {step}: {other:?}"),
+            }
+            if is_stored {
+                back += 1;
+            } else {
+                gone += 1;
+            }
+        }
+        assert!(
+            back > 0 && gone > 0,
+            "vote {is_vote}: {back} back, {gone} gone"
+        );
+    }
+}
+
+/// A sole voter whose chain is forked decides without an entry. When that
+/// commit fails it answers an error, and opened again it holds the whole
+/// finished version or nothing of it. Either way it never signs another
+/// change for a version that it stored.
+#[test]
+fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
+    let ty = TypeName::new("journal-redb-test", "Note", 1);
+    let draft = || Draft {
+        ty: ty.clone(),
+        subject: Subject::Entity("other".into()),
+        edit: Edit::Remove(Seen::default()),
+        authority: Authority::Relaxed,
+    };
+    let motion = |value: &str| {
+        let edit = FieldEdit {
+            field: "holder".into(),
+            value: Some(Payload::new(value.as_bytes().to_vec())),
+            seen: Seen::default(),
+        };
+        Motion {
+            ty: ty.clone(),
+            subject: Subject::Entity("note".into()),
+            edit: FieldEdits::new(vec![edit]).map_or_else(|| panic!("one field"), Edit::Fields),
+            ready: Vec::new(),
+        }
+    };
+    let (mut back, mut gone) = (0, 0);
+    for step in 0.. {
+        let disk = Faulty::new();
+        let count = Rc::new(RefCell::new(0));
+        let mut voter = node_on(7, opened(&disk), &count);
+        let mut twin = node_on(7, MemoryJournal::new(), &count);
+        let key = Keypair::from_seed(&[7; 32]).public();
+        let founding = FoundPrincipal {
+            nodes: NodeList::new(vec![Member {
+                node: NodeId::of_first_key(&key),
+                key,
+                roles: Roles {
+                    signs: Signs::Votes,
+                    hosts_proof_page: false,
+                },
+            }])
+            .unwrap_or_else(|error| panic!("{error}")),
+            recovery: Vec::new(),
+            undo_window: Millis(0),
+        };
+        let (owner, first) = voter
+            .found_principal(founding)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let (thing, second) = voter
+            .found_thing(owner, ty.clone())
+            .unwrap_or_else(|error| panic!("{error}"));
+        for entry in [first, second] {
+            twin.receive(&Delivery::Full(entry).encode())
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        let root = Root::Thing(thing);
+        // Two programs with one key wrote at one number.
+        voter
+            .write(root, draft())
+            .unwrap_or_else(|error| panic!("{error}"));
+        let other = twin
+            .write(root, draft())
+            .unwrap_or_else(|error| panic!("{error}"));
+        voter
+            .receive(&Delivery::Full(other).encode())
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(voter.write(root, draft()).is_err(), "its chain is forked");
+
+        let wish = motion("x");
+        let job = wish.record(root);
+        disk.arm(Some(step));
+        let result = voter.decide(root, wish.clone(), RecordVersion(1));
+        if disk.armed() {
+            let decided = result.unwrap_or_else(|error| panic!("{error}"));
+            assert!(matches!(
+                decided.outcome,
+                Some(Outcome::Decided { entry: None, .. })
+            ));
+            break;
+        }
+        disk.arm(None);
+        assert!(result.is_err(), "step {step} failed and it decided");
+        assert!(voter.decide(root, wish.clone(), RecordVersion(1)).is_err());
+        drop(voter);
+
+        let mut voter = node_on(7, opened(&disk), &count);
+        let kept = voter.newest(&job).unwrap_or_else(|error| panic!("{error}"));
+        // It wants something else now, at the same version.
+        let step = voter
+            .decide(root, motion("y"), RecordVersion(1))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let newest = voter
+            .newest(&job)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .unwrap_or_else(|| panic!("a version is finished"));
+        assert_eq!(newest.version(), RecordVersion(1));
+        if let Some(kept) = kept {
+            assert_eq!(kept.motion.hash(), wish.hash());
+            assert_eq!(newest, kept, "it decided one version twice");
+            assert!(!matches!(step.outcome, Some(Outcome::Decided { .. })));
+            back += 1;
+        } else {
+            assert_eq!(newest.motion.hash(), motion("y").hash());
+            gone += 1;
+        }
+    }
+    assert!(back > 0 && gone > 0, "{back} back, {gone} gone");
 }

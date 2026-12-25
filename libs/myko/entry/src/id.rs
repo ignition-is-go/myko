@@ -21,6 +21,12 @@ macro_rules! hash_id {
                     .and_then(Digest::parse)
                     .map(Self)
             }
+
+            /// The hash itself.
+            #[must_use]
+            pub const fn as_bytes(&self) -> &[u8; 32] {
+                self.0.as_bytes()
+            }
         }
 
         impl fmt::Display for $name {
@@ -125,9 +131,13 @@ pub enum Root {
 
 impl Root {
     pub(crate) fn parse(text: &str) -> Result<Self, Malformed> {
-        PrincipalId::parse(text)
-            .map(Self::Principal)
-            .or_else(|_| ThingId::parse(text).map(Self::Thing))
+        // NOTE(ts): asked by its kind, so an id whose hash is of a later
+        // algorithm is named as that and not as an id of no kind.
+        if text.starts_with("principal-") {
+            PrincipalId::parse(text).map(Self::Principal)
+        } else {
+            ThingId::parse(text).map(Self::Thing)
+        }
     }
 }
 

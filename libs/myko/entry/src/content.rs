@@ -9,9 +9,10 @@ use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
     hash::Digest,
-    header::{ChainHead, ContentHash, Sequence},
+    header::{ChainHead, ContentHash, RootKind, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId, Root},
     key::PublicKey,
+    reads::{SignedReads, read_ready, write_ready},
     sign_in::{SignIn, Through},
     statement::Statement,
     strict::{Ballot, Decision, ListChange, ListVersion, NodeList, RecordVersion},
@@ -20,10 +21,11 @@ use crate::{
 
 const FOUND_PRINCIPAL: &str = "myko/found-principal/1";
 const FOUND_THING: &str = "myko/found-thing/1";
-const CHANGE: &str = "myko/change/3";
-const RECEIPT: &str = "myko/receipt/1";
+const CHANGE: &str = "myko/change/6";
+const RECEIPT: &str = "myko/receipt/2";
 const CHANGE_NODES: &str = "myko/change-nodes/1";
 const THROUGH: &str = "myko/through-session/1";
+const FINISHED: &str = "myko/finished/1";
 
 /// A random value hashed with the content, so a holder of the header cannot
 /// confirm a guess at the content. It also keeps two foundings with equal
@@ -55,8 +57,10 @@ pub struct Sealed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opened {
     Content(Content),
-    /// A kind this build does not read. The entry is still stored and passed
-    /// on as written.
+    /// A kind this build does not read, or a form of one that it does: bytes
+    /// in order as far as a tag or an algorithm it does not know. The text says
+    /// which, such as `myko/removal/1 with removal tag 9`. The entry is still
+    /// stored and passed on as written, and a later build may read it.
     UnknownKind(String),
 }
 
@@ -78,39 +82,33 @@ impl Sealed {
 
     /// # Errors
     ///
-    /// Refuses content of a known kind that is not in that kind's one form.
+    /// Refuses content of a known kind that no build reads. See
+    /// [`Malformed::unknown_form`].
     pub fn open(&self) -> Result<Opened, Malformed> {
         let (kind, mut reader) = Reader::any(&self.bytes)?;
-        let content = match kind {
-            FOUND_PRINCIPAL => Content::FoundPrincipal(FoundPrincipal::read(&mut reader)?),
-            FOUND_THING => Content::FoundThing(FoundThing {
-                owner: PrincipalId::parse(reader.text("the owner")?)?,
-                ty: TypeName::read(&mut reader)?,
-            }),
-            CHANGE => Content::Change(Box::new(Change::read(&mut reader)?)),
-            RECEIPT => Content::Receipt(Receipt::read(&mut reader)?),
-            CHANGE_NODES => Content::ChangeNodes(ListChange::read(&mut reader)?),
-            THROUGH => {
-                let session = EntryId::parse(reader.text("the session")?)?;
-                let proof = SignIn::read_proof(&mut reader)?;
-                let (kind, mut inner) = Reader::any(reader.bytes("the statement")?)?;
-                let Some(statement) = Statement::read(kind, &mut inner)? else {
-                    return Ok(Opened::UnknownKind(kind.to_owned()));
-                };
-                inner.finish()?;
-                Content::Through(Box::new(Through {
-                    session,
-                    proof,
-                    statement,
-                }))
+        match Content::read(kind, &mut reader) {
+            Ok(Opened::Content(content)) => {
+                reader.finish()?;
+                Ok(Opened::Content(content))
             }
-            other => match Statement::read(other, &mut reader)? {
-                Some(statement) => Content::Statement(Box::new(statement)),
-                None => return Ok(Opened::UnknownKind(other.to_owned())),
-            },
-        };
-        reader.finish()?;
-        Ok(Opened::Content(content))
+            Ok(unknown) => Ok(unknown),
+            Err(malformed) => malformed.unknown_form().map_or(Err(malformed), |form| {
+                Ok(Opened::UnknownKind(format!("{kind} with {form}")))
+            }),
+        }
+    }
+
+    /// Whether this kind of content may lie at a place that founds `founds`.
+    /// A kind that this build does not read may be a later founding, or not be
+    /// one, so it may lie at any place.
+    pub(crate) fn may_found(&self, founds: Option<RootKind>) -> bool {
+        match Reader::any(&self.bytes) {
+            Ok((FOUND_PRINCIPAL, _)) => founds == Some(RootKind::Principal),
+            Ok((FOUND_THING, _)) => founds == Some(RootKind::Thing),
+            Ok((CHANGE | RECEIPT | CHANGE_NODES | FINISHED | THROUGH, _)) => founds.is_none(),
+            Ok((other, _)) => founds.is_none() || !Statement::is_kind(other),
+            Err(_) => false,
+        }
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) {
@@ -137,11 +135,47 @@ pub enum Content {
     Change(Box<Change>),
     Receipt(Receipt),
     ChangeNodes(ListChange),
+    FinishedTransactions(FinishedTransactions),
     Statement(Box<Statement>),
     Through(Box<Through>),
 }
 
 impl Content {
+    /// Reads the fields of `kind`, when this build reads it.
+    fn read(kind: &str, reader: &mut Reader<'_>) -> Result<Opened, Malformed> {
+        Ok(Opened::Content(match kind {
+            FOUND_PRINCIPAL => Self::FoundPrincipal(FoundPrincipal::read(reader)?),
+            FOUND_THING => Self::FoundThing(FoundThing {
+                owner: PrincipalId::parse(reader.text("the owner")?)?,
+                ty: TypeName::read(reader)?,
+            }),
+            CHANGE => Self::Change(Box::new(Change::read(reader)?)),
+            RECEIPT => Self::Receipt(Receipt::read(reader)?),
+            CHANGE_NODES => Self::ChangeNodes(ListChange::read(reader)?),
+            FINISHED => Self::FinishedTransactions(FinishedTransactions::read(reader)?),
+            THROUGH => {
+                let session = EntryId::parse(reader.text("the session")?)?;
+                let proof = SignIn::read_proof(reader)?;
+                let (kind, mut inner) = Reader::any(reader.bytes("the statement")?)?;
+                let Some(statement) = Statement::read(kind, &mut inner)? else {
+                    return Ok(Opened::UnknownKind(kind.to_owned()));
+                };
+                inner.finish()?;
+                Self::Through(Box::new(Through {
+                    session,
+                    proof,
+                    statement,
+                }))
+            }
+            other => {
+                return Ok(Statement::read(other, reader)?.map_or_else(
+                    || Opened::UnknownKind(other.to_owned()),
+                    |statement| Opened::Content(Self::Statement(Box::new(statement))),
+                ));
+            }
+        }))
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         match self {
             Self::FoundPrincipal(founding) => {
@@ -172,6 +206,11 @@ impl Content {
             Self::ChangeNodes(change) => {
                 let mut writer = Writer::new(CHANGE_NODES);
                 change.write(&mut writer);
+                writer.finish()
+            }
+            Self::FinishedTransactions(finished) => {
+                let mut writer = Writer::new(FINISHED);
+                finished.write(&mut writer);
                 writer.finish()
             }
             Self::Statement(statement) => statement.encode(),
@@ -399,7 +438,7 @@ impl Edit {
         self
     }
 
-    fn write(&self, writer: &mut Writer) {
+    pub(crate) fn write(&self, writer: &mut Writer) {
         match self {
             Self::Fields(fields) => {
                 writer.tag(1).list(&fields.0, |writer, edit| {
@@ -418,7 +457,7 @@ impl Edit {
         }
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         match reader.tag("the edit")? {
             1 => {
                 let edits = reader.list("the fields", |reader| {
@@ -461,8 +500,6 @@ impl Edit {
         record: RecordVersion,
         list: ListVersion,
     ) -> Ballot {
-        let mut writer = Writer::new("myko/edit/1");
-        self.write(&mut writer);
         Ballot {
             owner,
             root,
@@ -470,8 +507,18 @@ impl Edit {
             subject: subject.clone(),
             record,
             list,
-            change: Digest::of("myko/edit-hash/1", &writer.finish()),
+            change: self.hash(ty, subject),
         }
+    }
+
+    /// The hash of this edit of `subject`. It covers the type and the subject
+    /// as well: a promise shows the hash alone, and it must name one change.
+    pub(crate) fn hash(&self, ty: &TypeName, subject: &Subject) -> Digest {
+        let mut writer = Writer::new("myko/motion/1");
+        ty.write(&mut writer);
+        subject.write(&mut writer);
+        self.write(&mut writer);
+        Digest::of("myko/motion-hash/1", &writer.finish())
     }
 }
 
@@ -480,6 +527,189 @@ impl Edit {
 pub enum Authority {
     Relaxed,
     Strict(Decision),
+    /// A decision of a root's level, with what the voters said they read. The
+    /// votes cover the change and not the statements, which prove themselves.
+    Level {
+        decision: Decision,
+        ready: Vec<SignedReads>,
+    },
+}
+
+impl Authority {
+    /// What the voters decided. `None` for a relaxed change.
+    #[must_use]
+    pub const fn decision(&self) -> Option<&Decision> {
+        match self {
+            Self::Relaxed => None,
+            Self::Strict(decision) | Self::Level { decision, .. } => Some(decision),
+        }
+    }
+
+    /// What the voters said they read.
+    #[must_use]
+    pub fn ready(&self) -> &[SignedReads] {
+        match self {
+            Self::Relaxed | Self::Strict(_) => &[],
+            Self::Level { ready, .. } => ready,
+        }
+    }
+}
+
+/// Where a change came from, as the node that wrote it says.
+///
+/// The node signs for all of it. Nothing here proves that the person asked
+/// for the change: a reader trusts it as far as it trusts the node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The transaction the change is part of. Its changes may be in several
+    /// entries, and it is the same transaction in every chain that names it.
+    pub transaction: Arc<str>,
+    /// `None` for a change that no command made.
+    pub operation: Option<Operation>,
+}
+
+/// The command that made a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Operation {
+    pub command: Arc<str>,
+    /// The user the node had signed in.
+    pub user: Option<Arc<str>>,
+    /// The transaction this change reverses a part of.
+    pub undoes: Option<Arc<str>>,
+    /// The connection the command came in on. It names no person.
+    pub client: Option<Arc<str>>,
+    /// The commands that led to this one, the first of them first.
+    pub lineage: Vec<Arc<str>>,
+}
+
+impl Origin {
+    fn write(&self, writer: &mut Writer) {
+        writer.text(&self.transaction);
+        let Some(operation) = &self.operation else {
+            writer.tag(0);
+            return;
+        };
+        writer.tag(1).text(&operation.command);
+        for text in [&operation.user, &operation.undoes, &operation.client] {
+            write_text_if(writer, text.as_ref());
+        }
+        writer.list(&operation.lineage, |writer, command| {
+            writer.text(command);
+        });
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
+            transaction: reader.text("the transaction")?.into(),
+            operation: match reader.tag("the operation")? {
+                0 => None,
+                1 => Some(Operation {
+                    command: reader.text("the command")?.into(),
+                    user: read_text_if(reader, "the user")?,
+                    undoes: read_text_if(reader, "the transaction undone")?,
+                    client: read_text_if(reader, "the connection")?,
+                    lineage: reader.list("the lineage", |reader| {
+                        Ok(reader.text("a command of the lineage")?.into())
+                    })?,
+                }),
+                tag => {
+                    return Err(Malformed::UnknownTag {
+                        what: "operation",
+                        tag,
+                    });
+                }
+            },
+        })
+    }
+}
+
+fn write_text_if(writer: &mut Writer, text: Option<&Arc<str>>) {
+    match text {
+        Some(text) => writer.tag(1).text(text),
+        None => writer.tag(0),
+    };
+}
+
+fn read_text_if(
+    reader: &mut Reader<'_>,
+    what: &'static str,
+) -> Result<Option<Arc<str>>, Malformed> {
+    match reader.tag(what)? {
+        0 => Ok(None),
+        1 => Ok(Some(reader.text(what)?.into())),
+        tag => Err(Malformed::UnknownTag { what, tag }),
+    }
+}
+
+/// A node's statement that transactions it carried out are at their end.
+///
+/// It covers every entry of each transaction that is before it in its own
+/// chain, and it is final there. A later entry with the same id and user is no
+/// part of the transaction, and a later statement about it says nothing. It
+/// says nothing of entries in other chains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedTransactions {
+    pub writer: NodeId,
+    transactions: Vec<Finish>,
+}
+
+/// One transaction that is at its end, and the user it was for.
+///
+/// Clients choose the ids, so two users can choose the same one. A transaction
+/// is known by both together.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Finish {
+    pub transaction: Arc<str>,
+    pub user: Arc<str>,
+}
+
+impl FinishedTransactions {
+    /// `None` when no transaction is named, or one is named twice.
+    #[must_use]
+    pub fn new(writer: NodeId, mut transactions: Vec<Finish>) -> Option<Self> {
+        transactions.sort();
+        strictly_ascending(&transactions, Clone::clone, "once").ok()?;
+        (!transactions.is_empty()).then_some(Self {
+            writer,
+            transactions,
+        })
+    }
+
+    #[must_use]
+    pub fn transactions(&self) -> &[Finish] {
+        &self.transactions
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        writer.text(&self.writer.to_string());
+        writer.list(&self.transactions, |writer, finish| {
+            writer.text(&finish.transaction).text(&finish.user);
+        });
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let writer = NodeId::parse(reader.text("the writer")?)?;
+        let transactions = reader.list("the transactions", |reader| {
+            Ok(Finish {
+                transaction: reader.text("a transaction")?.into(),
+                user: reader.text("its user")?.into(),
+            })
+        })?;
+        strictly_ascending(
+            &transactions,
+            Clone::clone,
+            "finished transactions are ordered",
+        )?;
+        if transactions.is_empty() {
+            return Err(Malformed::Invalid(
+                "a statement names at least one finished transaction",
+            ));
+        }
+        Ok(Self {
+            writer,
+            transactions,
+        })
+    }
 }
 
 /// One change to one entity or edge.
@@ -489,6 +719,8 @@ pub struct Change {
     pub made_for: PrincipalId,
     pub by: ActsBy,
     pub group: Group,
+    /// `None` for a change the node made by itself, as a migration does.
+    pub origin: Option<Origin>,
     pub ty: TypeName,
     pub subject: Subject,
     pub edit: Edit,
@@ -497,6 +729,12 @@ pub struct Change {
 }
 
 impl Change {
+    /// The hash a vote for this change covers.
+    #[must_use]
+    pub fn motion_hash(&self) -> Digest {
+        self.edit.hash(&self.ty, &self.subject)
+    }
+
     /// What a voter signs to agree to this change as `record` of its subject.
     #[must_use]
     pub fn ballot(
@@ -533,6 +771,12 @@ impl Change {
             }
         };
         writer.bytes(&self.group.0);
+        match &self.origin {
+            Some(origin) => origin.write(writer.tag(1)),
+            None => {
+                writer.tag(0);
+            }
+        }
         self.ty.write(writer);
         self.subject.write(writer);
         self.edit.write(writer);
@@ -543,6 +787,11 @@ impl Change {
             Authority::Strict(decision) => {
                 writer.tag(1);
                 decision.write(writer);
+            }
+            Authority::Level { decision, ready } => {
+                writer.tag(2);
+                decision.write(writer);
+                write_ready(writer, ready);
             }
         }
         writer.u64(self.time.0);
@@ -580,12 +829,26 @@ impl Change {
                 .try_into()
                 .map(Group)
                 .map_err(|_| Malformed::Invalid("a group is 16 bytes"))?,
+            origin: match reader.tag("the origin")? {
+                0 => None,
+                1 => Some(Origin::read(reader)?),
+                tag => {
+                    return Err(Malformed::UnknownTag {
+                        what: "origin",
+                        tag,
+                    });
+                }
+            },
             ty: TypeName::read(reader)?,
             subject: Subject::read(reader)?,
             edit: Edit::read(reader)?,
             authority: match reader.tag("the authority")? {
                 0 => Authority::Relaxed,
                 1 => Authority::Strict(Decision::read(reader)?),
+                2 => Authority::Level {
+                    decision: Decision::read(reader)?,
+                    ready: read_ready(reader)?,
+                },
                 tag => {
                     return Err(Malformed::UnknownTag {
                         what: "authority",
@@ -604,12 +867,19 @@ impl Change {
 /// It is an entry in the signer's own chain under that root, so it travels
 /// beside the entries it covers, and two receipts that disagree are a fork of
 /// the signer's chain.
+///
+/// It also names the removals its signer holds. A signer names each of them
+/// once in its chain, in the next receipt it signs, so what it knew at a
+/// receipt is what that receipt and those before it name. An id it cannot
+/// read may be named as well, since it may be a removal. A name is an id
+/// alone, so it may be of an entry under another root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     pub owner: PrincipalId,
     pub list: ListVersion,
     pub signer: NodeId,
     heads: Vec<ChainHead>,
+    removals: Vec<EntryId>,
     pub time: WallTime,
 }
 
@@ -630,13 +900,40 @@ impl Receipt {
             list,
             signer,
             heads,
+            removals: Vec::new(),
             time,
         })
+    }
+
+    /// This receipt, naming `removals` as those its signer holds and had not
+    /// named before.
+    #[must_use]
+    pub fn naming(mut self, mut removals: Vec<EntryId>) -> Self {
+        removals.sort();
+        removals.dedup();
+        self.removals = removals;
+        self
     }
 
     #[must_use]
     pub fn heads(&self) -> &[ChainHead] {
         &self.heads
+    }
+
+    /// The head this receipt names for `chain`.
+    #[must_use]
+    pub fn head_in(&self, chain: &ChainId) -> Option<&ChainHead> {
+        let at = self
+            .heads
+            .binary_search_by(|head| head.chain.cmp(chain))
+            .ok()?;
+        self.heads.get(at)
+    }
+
+    /// The removals this receipt names, in the order of their ids.
+    #[must_use]
+    pub fn removals(&self) -> &[EntryId] {
+        &self.removals
     }
 
     fn write(&self, writer: &mut Writer) {
@@ -649,6 +946,9 @@ impl Receipt {
                 .text(&head.chain.to_string())
                 .u64(head.number.get())
                 .text(&head.entry.to_string());
+        });
+        writer.list(&self.removals, |writer, removal| {
+            writer.text(&removal.to_string());
         });
         writer.u64(self.time.0);
     }
@@ -666,11 +966,16 @@ impl Receipt {
             })
         })?;
         strictly_ascending(&heads, |head| head.chain, "heads are ordered by chain")?;
+        let removals = reader.list("the removals", |reader| {
+            EntryId::parse(reader.text("a removal")?)
+        })?;
+        strictly_ascending(&removals, |removal| *removal, "removals are ordered by id")?;
         Ok(Self {
             owner,
             list,
             signer,
             heads,
+            removals,
             time: WallTime(reader.u64("the time")?),
         })
     }
