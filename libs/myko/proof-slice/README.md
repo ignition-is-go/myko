@@ -1261,8 +1261,8 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 517 | myko-node | Where a walk is is noted after each reply | `walks_that_are_always_cut_bring_a_thousand_chains` (`tests/walk_cuts.rs`) | yes |
 | 518 | myko-node | A walk that began in the middle goes through all of it before it is through | `a_walk_that_went_on_is_through_only_after_every_chain` (`tests/walk_cuts.rs`) | yes |
 | 519 | myko-node | A source goes on from its own place, though another one is further | `a_source_that_never_came_back_hides_no_chain_of_another` (`tests/walk_cuts.rs`) | yes |
-| 520 | myko-node | A source that was not asked before goes on where the furthest one is | `another_source_goes_on_where_the_first_one_was` (`tests/walk_cuts.rs`) | yes |
-| 521 | myko-node | A place taken over from a source that is not believed makes no part sure | `a_part_is_not_sure_by_the_word_of_a_source_that_is_not_believed` (`tests/walk_cuts.rs`) | yes |
+| 520 | myko-node | A source that was not asked before goes on where the furthest one of the owner is | `another_source_goes_on_where_the_first_one_was` (`tests/walk_cuts.rs`) | yes |
+| 521 | myko-node | The place of a source that is not believed makes no part sure | `a_part_is_not_sure_by_the_word_of_a_source_that_is_not_believed` (`tests/walk_cuts.rs`) | yes |
 | 522 | myko-node | Each reply that moves a walk on says which parts the source knows | `a_part_is_not_sure_by_the_word_of_a_source_that_is_not_believed` (`tests/walk_cuts.rs`) | yes |
 | 523 | myko-node | A page moves the walk past the chains before the one it ends in | `chains_that_nothing_names_are_passed_like_any_other` (`tests/walk_cuts.rs`) | yes |
 | 524 | myko-node | A page moves the walk past no chain that it broke off in | `a_walk_that_was_cut_goes_on_and_gives_nothing_twice` (`tests/walks.rs`) | yes |
@@ -1289,6 +1289,31 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 545 | myko-node | The notes of walks and those of a voter are told apart | `a_voter_that_walks_keeps_both_kinds_of_notes` (`tests/walk_decisions.rs`) | yes |
 | 546 | myko-node | A sweep leaves what the voters decided | `a_sweep_leaves_what_the_voters_decided` (`tests/walk_decisions.rs`) | yes |
 | 547 | myko-journal | A note that is removed is gone, in the order of the edits | `the_memory_journal_keeps_the_journal_contract` (journal `src/memory.rs`), `the_redb_journal_keeps_the_journal_contract` (journal-redb) | yes |
+| 548 | myko-node | A walk ends when more replies than its limit brought nothing | `a_far_number_is_not_walked_to_one_by_one` (`tests/walk_liars.rs`) | yes |
+| 549 | myko-node | An entry of a stranger pays for no reply | `strangers_do_not_pay_for_replies_that_bring_nothing` (`tests/walk_liars.rs`) | yes |
+| 550 | myko-node | An entry that is believed pays for one reply | `entries_that_are_believed_pay_for_replies_that_bring_nothing` (`tests/walk_liars.rs`) | yes |
+| 551 | myko-node | What is kept and not believed stays within the room of its source, over walks and restarts | `many_walks_from_one_source_share_its_room` (`tests/walk_liars.rs`) | yes |
+| 552 | myko-node | An entry that is believed later gives its room back | `an_entry_that_is_believed_later_leaves_its_room_to_others` (`tests/walk_liars.rs`) | yes |
+| 553 | myko-node | What a node of the owner gives takes up no room | `a_node_of_the_owner_is_charged_for_nothing` (`tests/walk_liars.rs`) | yes |
+| 554 | myko-node | What an unbelieved source says of headers takes up room | `a_header_is_not_placed_by_the_word_of_a_source_that_is_not_believed` (`tests/walks.rs`) | yes |
+| 555 | myko-node | A node that stops copying gives the room back | `a_node_that_stops_copying_gives_the_room_back` (`tests/walk_liars.rs`) | yes |
+| 556 | myko-node | A walk that had no room for something is not through | `whatever_a_source_says_a_walk_ends_and_keeps_a_bounded_amount` (`tests/walk_liar_histories.rs`) | yes |
+| 557 | myko-node | An entry that was given and not taken has to come again before a walk is through | `whatever_a_source_says_a_walk_ends_and_keeps_a_bounded_amount` (`tests/walk_liar_histories.rs`) | yes |
+| 558 | myko-node | The same holds over a cut | `an_entry_that_was_not_taken_is_remembered_over_a_cut` (`tests/walk_liars.rs`) | yes |
+| 559 | myko-node | The replies that brought nothing are counted over cuts | `replies_that_bring_nothing_are_counted_over_walks_that_are_cut` (`tests/walk_liars.rs`) | yes |
+| 560 | myko-node | The place of a source that is not believed is lent to no other, and says nothing of the parts | `the_place_of_a_source_that_is_not_believed_is_its_own` (`tests/walk_liars.rs`) | yes |
+| 561 | myko-node | Only a header that is held, or the end of a run, is passed for free | `a_far_number_is_not_walked_to_one_by_one` (`tests/walk_liars.rs`), `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
+| 562 | myko-node | Only a chain that was listed is listed further back | `a_source_that_always_has_one_more_stranger_is_left` (`tests/walk_liars.rs`) | yes |
+| 563 | myko-node | A reply after the end changes nothing | `a_reply_that_comes_late_leaves_the_end_as_it_was` (`tests/walk_liars.rs`) | yes |
+| 564 | myko-node | An answer that fits no ask is a fault, and no refusal | `an_answer_about_nothing_that_was_asked_is_a_fault` (`tests/walk_liars.rs`) | yes |
+| 565 | myko-node | A last page that came damaged is asked for again | `a_last_page_that_came_damaged_is_asked_for_again` (`tests/walk_liars.rs`) | yes |
+| 566 | myko-node | What is said twice of a header is looked at once | `counts_that_are_said_again_cost_nothing` (`tests/walk_liars.rs`) | yes |
+| 567 | myko-node | The pass that ends a walk goes on over cuts | `walks_that_are_always_cut_come_to_the_end` (`tests/walk_cuts.rs`) | yes |
+| 568 | myko-node | A walk that was left with nothing to ask begins again | `a_walk_that_was_left_with_nothing_to_ask_begins_again` (`tests/walk_cuts.rs`) | yes |
+| 569 | myko-node | A chain that is named after the walk passed it is asked for | `whatever_a_source_says_a_walk_ends_and_keeps_a_bounded_amount` (`tests/walk_liar_histories.rs`) | yes |
+| 570 | myko-node | An entry of another chain says nothing of the one it is listed for | `an_entry_of_another_chain_says_nothing_of_the_one_it_is_listed_for` (`tests/walks.rs`) | yes |
+| 571 | myko-node | Every read of a stopped node answers the error of its journal | `every_read_of_a_node_can_answer_with_an_error` (`tests/journal_failure.rs`) | yes |
+| 572 | myko-node | The end of a transaction is shown only to one who reads all of the root | `the_end_of_a_transaction_is_not_shown_to_one_who_reads_a_part` (`tests/walks.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
@@ -1332,6 +1357,8 @@ Rows 430 to 516 came with Walks, and were written again when it stopped taking a
 Rows 517 to 538 came when a walk that is cut began to go on, and when Walks met a node that stops. 32 changes were made one at a time, and 31 made a test fail (measured). Row 538 came from 10 of 60,000 random histories, where a whole walk left its parts unsure. Row 535 is ten of them, one for each question. The one left lists a subject that holds no field and no removal. The state drops such a subject, so the check is a second guard (inferred).
 
 Rows 539 to 547 came when Walks and Strict commit were joined. 43 changes to that code were made one at a time, 32 of them the ones of rows 517 to 538 again. 42 made a test fail (measured). The one left is the second guard named above, and its run was stopped before it ended. Rows 527, 539 and 543 needed a new fixed test. Before, row 527 failed only for some orders of the chain ids, and row 539 only in the random rounds.
+
+Rows 548 to 572 came when a source that lies was found to keep a walk going for ever, and when the undo was joined. 44 rules were broken one at a time, and 42 made a test fail (measured). Seventeen of them were caught only after a fixed test was added. The two left are second guards: a chain that had no room is not listed at once, and an entry that the walk passed is not taken for the end of a branch again. What each saves is a reply, and replies are bounded without them (inferred).
 
 `tests/walk_histories.rs` compares a node with a plain statement of what its parts should hold and answer. Its histories hold grants, also to principals that no source knows, removals, lendings, level decisions, moves, forks, parts that change, ends of copying and restarts. The sources are partial, behind, or handed what they hold without ever walking, and some lie. Replies have room for one entry or for thousands. Several walks run at once, and their replies cross. Commits fail. Histories 100,000 to 179,999 ended with no failure in 5,146,271 walks (measured). 155,484 walks were cut, 254,104 replies crossed others, 56,231 walks were from a liar and 58,728 commits failed. 616,076 answers were complete and 765,898 said what they lacked. An earlier generator had each reply arrive before the next ask of any walk, so it missed the fault that row 490 holds.
 

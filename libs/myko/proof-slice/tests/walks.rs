@@ -2679,34 +2679,42 @@ fn a_header_is_not_placed_by_the_word_of_a_source_that_is_not_believed() -> Outc
     };
     assert_eq!(noted(&w)?, 0);
     let source = w.mesh.node(liar)?.key();
-    let node = w.mesh.node_mut(asker)?;
-    let mut walk = node.walk(w.project, source)?;
-    let mut said = 0_u32;
-    while let Some(ask) = node.ask(&mut walk, ROOM)? {
-        let answer = match Ask::decode(&ask)? {
-            Ask::Entries { .. } => last_page(Vec::new(), &[0, 1, 2]),
-            Ask::Named { runs, .. } => {
-                said = said.saturating_add(1);
-                let by = runs
-                    .iter()
-                    .filter_map(|(chain, _)| match node.head(chain) {
-                        Ok(myko_node::HeadReading::Current(head)) => Some(head),
-                        _ => None,
-                    })
-                    .collect();
-                Reply::Named {
-                    entries: Vec::new(),
-                    by,
-                    outside: (0..3).map(|part| (part, vec![(0, 99)])).collect(),
-                    labels: vec![(None, vec![(0, 99)])],
-                    done: 100,
-                }
-                .encode()
-            }
+    // It takes up room while the walk is open, though all of it is dropped then.
+    for (unproved, is_full) in [(0, true), (1 << 20, false)] {
+        let limits = Limits {
+            idle: 100,
+            unproved,
         };
-        node.take_reply(&mut walk, &answer)?;
+        let node = w.mesh.node_mut(asker)?;
+        let mut walk = node.walk_within(w.project, source, limits)?;
+        let mut said = 0_u32;
+        while let Some(ask) = node.ask(&mut walk, ROOM)? {
+            let answer = match Ask::decode(&ask)? {
+                Ask::Entries { .. } => last_page(Vec::new(), &[0, 1, 2]),
+                Ask::Named { runs, .. } => {
+                    said = said.saturating_add(1);
+                    let by = runs
+                        .iter()
+                        .filter_map(|(chain, _)| match node.head(chain) {
+                            Ok(myko_node::HeadReading::Current(head)) => Some(head),
+                            _ => None,
+                        })
+                        .collect();
+                    Reply::Named {
+                        entries: Vec::new(),
+                        by,
+                        outside: (0..3).map(|part| (part, vec![(0, 99)])).collect(),
+                        labels: vec![(None, vec![(0, 99)])],
+                        done: 100,
+                    }
+                    .encode()
+                }
+            };
+            node.take_reply(&mut walk, &answer)?;
+        }
+        assert!(said > 0);
+        assert_eq!(walk.end() == Some(End::Full), is_full, "{:?}", walk.end());
     }
-    assert!(said > 0);
     assert_eq!(noted(&w)?, 0);
     assert_eq!(gaps(&w, asker, &part)?, before);
     walk_to_end(&mut w, a, asker)?;

@@ -26,6 +26,11 @@ use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
 const DEFAULT_HISTORIES: u64 = 400;
+/// Histories that found a fault once. They run each time.
+///
+/// In these, entries came out of their place before anything named their
+/// signer, and the honest walk that then named it did not ask for the rest.
+const ONCE_FAILED: [u64; 1] = [131_561];
 
 /// What a source does instead of an honest answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -770,8 +775,11 @@ fn whatever_a_source_says_a_walk_ends_and_keeps_a_bounded_amount() -> Outcome {
         workers.push(std::thread::spawn(move || {
             let mut tallies: BTreeMap<Lie, Tally> = BTreeMap::new();
             let mut failures = Vec::new();
-            for number in (0..histories).filter(|number| number % threads == thread) {
-                let number = first.saturating_add(number);
+            let all = (0..histories).map(|number| first.saturating_add(number));
+            for number in all
+                .chain(ONCE_FAILED)
+                .filter(|number| number % threads == thread)
+            {
                 let kind = usize::try_from(number % 19).unwrap_or(0);
                 let Some(lie) = LIES.get(kind).copied() else {
                     continue;

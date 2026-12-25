@@ -785,6 +785,9 @@ fn a_walk_that_was_left_with_nothing_to_ask_begins_again() -> Outcome {
         let everything = Part::Of(Scope::Root);
         s.w.mesh.node_mut(relay)?.want(root, [everything])?;
         uncut(&mut s.w, one, relay)?;
+        // The grants, without which it answers the asker nothing.
+        let signer = ChainId::of(&s.w.mesh.node(one)?.key(), &root);
+        s.w.mesh.relay(one, relay, &signer, None)?;
         let part = Part::subject(&note(), &Subject::Entity("a".into()));
         s.w.mesh.node_mut(to)?.want(root, [part])?;
         let source = s.w.mesh.node(relay)?.key();
@@ -793,6 +796,7 @@ fn a_walk_that_was_left_with_nothing_to_ask_begins_again() -> Outcome {
             // So little room that one ask names a few headers.
             let mesh = &mut s.w.mesh;
             mesh.step(&mut walk, relay, to, 300, |_| ())?;
+            assert_ne!(walk.end(), Some(End::Refused));
         }
         uncut(&mut s.w, one, to)?;
         let node = s.w.mesh.node(to)?;

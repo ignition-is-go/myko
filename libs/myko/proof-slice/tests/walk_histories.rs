@@ -1536,7 +1536,11 @@ impl History {
         };
         let node = self.w.mesh.node(to)?;
         let mut walk: Walk = node.walk_within(project, source, limits)?;
+        let is_empty = node.wants(&project)?.next().is_none();
         self.note(format!("{to:?} walks {from:?}, {most} replies of {room}"));
+        if walk.end() == Some(End::Through) && !is_empty {
+            return Err(format!("{to:?} is through with {from:?} without a reply").into());
+        }
         tally.walks = tally.walks.saturating_add(1);
         self.arm(to)?;
         let trip = Trip {
