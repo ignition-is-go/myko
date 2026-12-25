@@ -1219,6 +1219,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if link.answers(place) >= self.options.asks {
             return self.close(id, Closing::TooMany);
         }
+        // NOTE(ts): the number says what is enough, so no two runs have one.
+        if is_run
+            && let Stage::Open(open) = &link.stage
+            && open.runs.contains_key(&ask)
+        {
+            return self.close(id, Closing::Garbage);
+        }
         let space = self.options.reply_bytes.min(link.reply_bytes());
         if let Err(wait) = self.meters.pass(kind, peer, self.now) {
             return self.put_answer(id, (kind, place), ask, Outcome::Later(wait));

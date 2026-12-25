@@ -100,7 +100,8 @@ pub struct Options {
     pub channels: BTreeMap<String, Channel>,
     /// The bytes of entries in one reply, whether this node gives it or asks
     /// for it. The smaller of what the two nodes say holds. A single entry
-    /// that is longer goes alone.
+    /// that is longer goes alone. A source that goes on by itself holds one
+    /// reply past `ahead_bytes`, and the peer holds what its window takes.
     pub reply_bytes: usize,
     /// How many asks of each kind one peer may have open here, and this node
     /// there. The kinds take no places from each other.
@@ -170,7 +171,8 @@ impl Default for Options {
             hello_ms: 10_000,
             frame_bytes: 8 * 1024 * 1024,
             guest_bytes: 64 * 1024,
-            reply_bytes: 256 * 1024,
+            // With what is around it, it goes to the driver in one part.
+            reply_bytes: 240 * 1024,
             whole_bytes: 64 * 1024 * 1024,
             ahead_bytes: 256 * 1024,
             short_bytes: 16 * 1024,

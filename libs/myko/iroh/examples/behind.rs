@@ -361,6 +361,15 @@ async fn node(number: u8, folder: &Path, own: &Path, settings: &Settings) -> Out
             if front.is_some_and(|front| front.whole) {
                 break;
             }
+            if of(settings, "poll", 0) > 0 {
+                // What it costs to ask for all that there is again and again.
+                one.with(move |node| {
+                    drop(node.gaps(&project, &Part::All));
+                    drop(node.list(project, &Part::All));
+                })
+                .await?;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let whole = started.elapsed();

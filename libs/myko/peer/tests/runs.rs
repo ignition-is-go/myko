@@ -1,0 +1,547 @@
+//! A walk of which the source goes on by itself: what it may give without
+//! being asked, how much of that waits, and how it ends.
+
+#![allow(clippy::panic_in_result_fn)]
+
+mod common;
+
+use common::{
+    Net, Outcome, given_in,
+    hand::{Hand, LINK, alone, asks, closed, frames, terms, walk_of},
+    options,
+};
+use myko_entry::{
+    Access, Ask, Grant, Holder, NodeId, Part, PublicKey, Removal, Removed, Reply, Root, Statement,
+};
+use myko_peer::{
+    About, Channel, Closing, Frame, Limit, Options, Out, Outcome as Given, Released, kind,
+};
+
+const ROOM: usize = 4000;
+
+/// Replies of a few entries each, and room for a few of them.
+fn small() -> Options {
+    Options {
+        reply_bytes: 1500,
+        ahead_bytes: ROOM,
+        ..options()
+    }
+}
+
+/// One node with a project of many notes, and a peer that may read them, with
+/// its ask for all of them.
+fn source(options: Options, notes: usize) -> Outcome<(Net, Hand, Vec<u8>)> {
+    let (mut net, project) = alone(options)?;
+    for note in 0..notes {
+        net.write(0, project, &format!("note {note}"), &[7; 100])?;
+    }
+    let from = net.key(0)?;
+    let ask = walk_of(&net, 1, project, from)?;
+    let hand = Hand::new("server 1");
+    let hub = net.hub(0)?;
+    hand.enter(hub);
+    let mut terms = terms();
+    terms.kinds.clear();
+    hand.give(hub, &Frame::Terms(terms));
+    Ok((net, hand, ask))
+}
+
+fn run(id: u64, body: &[u8]) -> Frame {
+    Frame::Ask {
+        id,
+        kind: kind::RUN.into(),
+        body: body.to_vec(),
+    }
+}
+
+/// The answers among what was released, by the number of their asks.
+fn answers(released: &Released) -> Vec<(u64, Given)> {
+    let answers = frames(released)
+        .into_iter()
+        .filter_map(|frame| match frame {
+            Frame::Answer { id, outcome } => Some((id, outcome)),
+            _ => None,
+        });
+    answers.collect()
+}
+
+/// Gives a frame without the driver writing any that come of it.
+fn give(net: &mut Net, frame: &Frame) -> Outcome<Released> {
+    let hub = net.hub(0)?;
+    hub.received(LINK, Channel::Walk, &frame.encode(), 1);
+    Ok(hub.release(1))
+}
+
+/// Gives a run its turns for as long as it goes on by itself.
+fn turns(net: &mut Net) -> Outcome<Vec<Released>> {
+    let hub = net.hub(0)?;
+    let mut all = Vec::new();
+    while hub.goes_on(LINK) {
+        hub.go_on_with(LINK, 1);
+        all.push(hub.release(1));
+        if all.len() > 1000 {
+            return Err("it never waits".into());
+        }
+    }
+    Ok(all)
+}
+
+fn bytes(all: &[Released]) -> usize {
+    let out = all.iter().flat_map(|released| &released.out);
+    out.map(|out| match out {
+        Out::Send(_, _, bytes) => bytes.len(),
+        _ => 0,
+    })
+    .sum()
+}
+
+/// Everything a run gives when the driver writes all of it.
+fn whole_run(net: &mut Net, first: Released) -> Outcome<Vec<Given>> {
+    let mut all = vec![first];
+    loop {
+        let hub = net.hub(0)?;
+        for channel in Channel::ALL {
+            for _ in 0..8 {
+                hub.sent(LINK, channel);
+            }
+        }
+        let more = hub.release(1);
+        let is_more = !more.out.is_empty();
+        all.push(more);
+        let turns = turns(net)?;
+        if turns.is_empty() && !is_more {
+            break;
+        }
+        all.extend(turns);
+    }
+    Ok(all
+        .iter()
+        .flat_map(answers)
+        .map(|(_, given)| given)
+        .collect())
+}
+
+/// Two owners' nodes, where the second lacks all that the first has.
+fn behind(asker: Options, notes: usize) -> Outcome<(Net, Root)> {
+    let mut net = Net::default();
+    let source = net.add("source", options())?;
+    let asker = net.add("asker", asker)?;
+    let (_, project) = net.found(&[source, asker])?;
+    for note in 0..notes {
+        net.write(source, project, &format!("note {note}"), &[7; 100])?;
+    }
+    net.name(source, asker, About::Everything)?;
+    net.name(asker, source, About::Everything)?;
+    Ok((net, project))
+}
+
+fn count(sent: &[(usize, Vec<u8>)], is_it: impl Fn(&Frame) -> bool) -> usize {
+    let frames = sent
+        .iter()
+        .filter_map(|(_, bytes)| Frame::decode(bytes).ok());
+    frames.filter(|frame| is_it(frame)).count()
+}
+
+const fn is_run_reply(frame: &Frame) -> bool {
+    matches!(
+        frame,
+        Frame::Answer {
+            outcome: Given::Run { .. },
+            ..
+        }
+    )
+}
+
+fn is_walk_ask(frame: &Frame) -> bool {
+    matches!(frame, Frame::Ask { kind, .. } if kind == kind::RUN || kind == kind::WALK)
+}
+
+#[test]
+fn one_ask_brings_all_the_replies() -> Outcome {
+    let (mut net, _) = behind(small(), 200)?;
+    net.spy = Some(Vec::new());
+    net.dial(1, 0)?;
+    net.settle()?;
+    assert_eq!(net.stored(1)?, net.stored(0)?);
+    let sent = net.spy.take().unwrap_or_default();
+    let (replies, asks) = (count(&sent, is_run_reply), count(&sent, is_walk_ask));
+    assert!(replies > 40, "{replies} replies");
+    assert!(asks < 20, "{asks} asks");
+    let enough = count(&sent, |frame| matches!(frame, Frame::Enough(_)));
+    assert_eq!(enough, 0);
+    Ok(())
+}
+
+/// Both ends work out the same next ask, for each reply.
+#[test]
+fn a_reply_names_the_ask_that_the_next_one_answers() -> Outcome {
+    let (mut net, _, ask) = source(small(), 30)?;
+    let key = net.key(1)?;
+    let mut next = Some(Ask::decode(&ask)?);
+    let first = give(&mut net, &run(1, &ask))?;
+    let given = whole_run(&mut net, first)?;
+    assert!(given.len() > 5, "{}", given.len());
+    for given in given {
+        let ask = next.take().ok_or("more than there is")?;
+        let node = net.hub(0)?;
+        let (reply, then) = node.local(|node| node.serve_on(&key, &ask, 1500))??;
+        match given {
+            Given::Run {
+                reply: got,
+                next: digest,
+            } => {
+                assert_eq!(got, reply);
+                let then = then.ok_or("it goes on")?;
+                assert_eq!(digest, then.digest());
+                next = Some(then);
+            }
+            Given::Body(got) => {
+                assert_eq!(got, reply);
+                assert!(then.is_none());
+            }
+            other => return Err(format!("{other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+/// The peer does not read, so nothing more is made for it.
+#[test]
+fn a_run_waits_for_room() -> Outcome {
+    let (mut net, _, ask) = source(small(), 100)?;
+    let mut all = vec![give(&mut net, &run(1, &ask))?];
+    all.extend(turns(&mut net)?);
+    let before = bytes(&all);
+    assert!(before < ROOM + 2000, "{before} bytes");
+    assert!(!net.hub(0)?.goes_on(LINK));
+    for _ in 0..50 {
+        net.hub(0)?.go_on_with(LINK, 1);
+        assert!(net.hub(0)?.release(1).out.is_empty());
+    }
+    // One is written, so there is room for about one.
+    net.hub(0)?.sent(LINK, Channel::Walk);
+    let more = turns(&mut net)?;
+    assert!((1..=2).contains(&more.len()), "{}", more.len());
+    Ok(())
+}
+
+#[test]
+fn a_turn_gives_one_reply() -> Outcome {
+    let (mut net, _, ask) = source(small(), 100)?;
+    give(&mut net, &run(1, &ask))?;
+    give(&mut net, &run(2, &ask))?;
+    for channel in Channel::ALL {
+        for _ in 0..4 {
+            net.hub(0)?.sent(LINK, channel);
+        }
+    }
+    let mut of = Vec::new();
+    for _ in 0..2 {
+        let hub = net.hub(0)?;
+        assert!(hub.goes_on(LINK));
+        hub.go_on_with(LINK, 1);
+        let given = answers(&hub.release(1));
+        let [(id, _)] = given.as_slice() else {
+            return Err(format!("{} replies", given.len()).into());
+        };
+        of.push(*id);
+    }
+    of.sort_unstable();
+    assert_eq!(of, [1, 2], "the runs take turns");
+    Ok(())
+}
+
+#[test]
+fn enough_ends_a_run_with_one_last_answer() -> Outcome {
+    let (mut net, _, ask) = source(small(), 100)?;
+    let first = give(&mut net, &run(1, &ask))?;
+    let after = give(&mut net, &Frame::Enough(1))?;
+    let given: Vec<_> = answers(&first).into_iter().chain(answers(&after)).collect();
+    assert!(
+        matches!(given.as_slice(), [(1, Given::Run { .. }), (1, Given::Over)]),
+        "{given:?}"
+    );
+    assert!(!net.hub(0)?.goes_on(LINK));
+    // One that is over, or never was, is no fault.
+    let more = give(&mut net, &Frame::Enough(1))?;
+    assert_eq!((answers(&more).len(), closed(&more)), (0, Vec::new()));
+    Ok(())
+}
+
+/// A run is an ask that is not answered to its end, and takes a place.
+#[test]
+fn runs_count_as_asks() -> Outcome {
+    let few = Options { asks: 2, ..small() };
+    let (mut net, _, ask) = source(few, 100)?;
+    for id in 1..=2 {
+        assert_eq!(closed(&give(&mut net, &run(id, &ask))?), []);
+        net.hub(0)?.sent(LINK, Channel::Walk);
+    }
+    assert_eq!(closed(&give(&mut net, &run(3, &ask))?), [Closing::TooMany]);
+    Ok(())
+}
+
+#[test]
+fn a_number_names_one_run() -> Outcome {
+    let (mut net, _, ask) = source(small(), 100)?;
+    give(&mut net, &run(1, &ask))?;
+    assert_eq!(closed(&give(&mut net, &run(1, &ask))?), [Closing::Garbage]);
+    Ok(())
+}
+
+/// Each reply passes the limit on walks, as an ask for it would.
+#[test]
+fn a_run_costs_as_much_as_its_asks() -> Outcome {
+    let limits = [(
+        kind::WALK.to_owned(),
+        Limit {
+            count: 3,
+            every_ms: 60_000,
+        },
+    )];
+    let (mut net, _, ask) = source(
+        Options {
+            limits: limits.into(),
+            ..small()
+        },
+        100,
+    )?;
+    let first = give(&mut net, &run(1, &ask))?;
+    let given = whole_run(&mut net, first)?;
+    assert!(
+        matches!(
+            given.as_slice(),
+            [
+                Given::Run { .. },
+                Given::Run { .. },
+                Given::Run { .. },
+                Given::Later(1..)
+            ]
+        ),
+        "{}",
+        given.len()
+    );
+    Ok(())
+}
+
+/// The right to read ends in the middle of a run. None of the rest is given.
+#[test]
+fn a_run_ends_with_the_right_to_it() -> Outcome {
+    let (mut net, project) = alone(small())?;
+    let reader = net.add("reader", options())?;
+    let key = net.key(reader)?;
+    let grant = Grant {
+        holder: Holder::Node(NodeId::of_first_key(&key)),
+        access: Access::Read,
+        scope: myko_entry::Scope::Root,
+        not_before: None,
+        not_after: None,
+    };
+    let grant = net.local(0, |node| node.state(project, Statement::Grant(grant)))??;
+    for note in 0..200 {
+        net.write(0, project, &format!("note {note}"), &[7; 100])?;
+    }
+    net.local(reader, |node| node.want(project, [Part::All]))??;
+    net.name(reader, 0, About::Everything)?;
+    net.dial(reader, 0)?;
+    for _ in 0..60 {
+        for (link, end) in net.ready() {
+            net.step(link, end)?;
+        }
+        if net.stored(reader)?.len() > 20 {
+            break;
+        }
+    }
+    let before = net.stored(reader)?.len();
+    assert!((20..150).contains(&before), "{before} entries");
+    net.spy = Some(Vec::new());
+    let removed = Removed::Statement(grant.header().id());
+    let removal = Removal::new(removed, Vec::new()).ok_or("no removal")?;
+    net.local(0, |node| node.state(project, Statement::Removal(removal)))??;
+    for _ in 0..5 {
+        net.settle()?;
+        net.pass(100)?;
+    }
+    let sent = net.spy.take().unwrap_or_default();
+    let more = sent.iter().filter(|(at, _)| *at == 0);
+    let given: usize = more.map(|(_, bytes)| given_in(bytes).len()).sum();
+    assert_eq!(given, 0);
+    Ok(())
+}
+
+/// The hub with an empty node, and a peer that has a project it wants. Gives
+/// the first ask for it.
+fn asker(notes: usize) -> Outcome<(Net, Hand, PublicKey, Root, (u64, Ask))> {
+    let (mut net, project) = behind(small(), notes)?;
+    let key = net.key(1)?;
+    let hand = Hand::new("source");
+    let hub = net.hub(1)?;
+    hand.enter(hub);
+    let mut terms = terms();
+    terms.kinds.push(kind::RUN.into());
+    let mut waiting = asks(&hand.give(hub, &Frame::Terms(terms)));
+    while let Some((id, kind, body)) = waiting.pop() {
+        let ask = Ask::decode(&body);
+        if let Ok(ask) = &ask
+            && *ask.root() == project
+        {
+            assert_eq!(kind, kind::RUN);
+            return Ok((net, hand, key, project, (id, ask.clone())));
+        }
+        let body = match ask {
+            Ok(ask) => {
+                net.hub(0)?
+                    .local(|node| node.serve_on(&key, &ask, 1500))??
+                    .0
+            }
+            Err(_) => Vec::new(),
+        };
+        let outcome = Given::Body(body);
+        let answer = Frame::Answer { id, outcome };
+        waiting.extend(asks(&hand.give(net.hub(1)?, &answer)));
+    }
+    Err("no ask for the project".into())
+}
+
+/// The source goes on with something else than what this node would ask. It is
+/// told to stop, what still comes is passed over, and the next ask is its own.
+#[test]
+fn a_run_that_goes_elsewhere_is_left() -> Outcome {
+    let (mut net, hand, key, project, (id, ask)) = asker(60)?;
+    let (reply, next) = net
+        .hub(0)?
+        .local(|node| node.serve_on(&key, &ask, 1500))??;
+    let next = next.ok_or("it goes on")?;
+    let (second, _) = net
+        .hub(0)?
+        .local(|node| node.serve_on(&key, &next, 1500))??;
+    let outcome = Given::Run {
+        reply,
+        next: [0; 32],
+    };
+    let hub = net.hub(1)?;
+    let released = hand.give(hub, &Frame::Answer { id, outcome });
+    assert!(frames(&released).contains(&Frame::Enough(id)));
+    let mut own = asks(&released);
+    own.retain(|(_, kind, _)| kind == kind::RUN);
+    let [(other, _, body)] = own.as_slice() else {
+        return Err(format!("{} asks", own.len()).into());
+    };
+    assert_ne!(*other, id);
+    // It lists what it was given, and its own chain too.
+    let (
+        Ask::Entries {
+            root, tips: own, ..
+        },
+        Ask::Entries { tips: given, .. },
+    ) = (Ask::decode(body)?, next)
+    else {
+        return Err("another ask".into());
+    };
+    assert_eq!(root, project);
+    assert!(!given.is_empty() && given.iter().all(|tip| own.contains(tip)));
+    // One that was on its way.
+    let held = hub.known_front(&project)?;
+    let outcome = Given::Run {
+        reply: second,
+        next: [0; 32],
+    };
+    let released = hand.give(hub, &Frame::Answer { id, outcome });
+    assert_eq!(
+        (frames(&released), closed(&released)),
+        (Vec::new(), Vec::new())
+    );
+    assert_eq!(hub.known_front(&project)?, held);
+    let outcome = Given::Over;
+    let released = hand.give(hub, &Frame::Answer { id, outcome });
+    assert_eq!(
+        (asks(&released), closed(&released)),
+        (Vec::new(), Vec::new())
+    );
+    Ok(())
+}
+
+/// The same entries again and again, each time as what this node would ask
+/// next. Each reply costs the walk, so it ends.
+#[test]
+fn a_run_that_repeats_itself_is_not_taken_for_ever() -> Outcome {
+    let (mut net, hand, key, _, (id, ask)) = asker(60)?;
+    let (reply, next) = net
+        .hub(0)?
+        .local(|node| node.serve_on(&key, &ask, 1500))??;
+    let next = next.ok_or("it goes on")?.digest();
+    let hub = net.hub(1)?;
+    for count in 0..100 {
+        let reply = reply.clone();
+        let outcome = Given::Run { reply, next };
+        let released = hand.give(hub, &Frame::Answer { id, outcome });
+        if frames(&released).contains(&Frame::Enough(id)) || !closed(&released).is_empty() {
+            println!("left after {count}");
+            return Ok(());
+        }
+    }
+    Err("it is taken for ever".into())
+}
+
+#[test]
+fn only_a_walk_is_answered_with_a_run() -> Outcome {
+    let (mut net, project) = behind(small(), 1)?;
+    let hand = Hand::new("asker");
+    let hub = net.hub(0)?;
+    hand.enter(hub);
+    let mut open = asks(&hand.give(hub, &Frame::Terms(terms())));
+    let draft = myko_proof_slice::relaxed("own", "title", b"1")?;
+    hub.local(|node| node.write_seen(project, draft))??;
+    open.extend(asks(&hub.release(2)));
+    let news = open.into_iter().find(|(_, kind, _)| kind == kind::NEWS);
+    let (id, ..) = news.ok_or("no news")?;
+    let outcome = Given::Run {
+        reply: Reply::Nothing.encode(),
+        next: [0; 32],
+    };
+    let released = hand.give(net.hub(0)?, &Frame::Answer { id, outcome });
+    assert_eq!(closed(&released), [Closing::Garbage]);
+    Ok(())
+}
+
+/// More roots than places. The long ones make way, so each has something long
+/// before any is whole.
+#[test]
+fn a_run_makes_way_for_the_walks_that_wait() -> Outcome {
+    const ROOTS: usize = 6;
+    let mut net = Net::default();
+    let source = net.add("source", options())?;
+    let few = Options { asks: 2, ..small() };
+    let asker = net.add("asker", few)?;
+    let mut projects = Vec::new();
+    for _ in 0..ROOTS {
+        let (_, project) = net.found(&[source, asker])?;
+        for note in 0..100 {
+            net.write(source, project, &format!("note {note}"), &[7; 100])?;
+        }
+        projects.push(project);
+    }
+    net.name(source, asker, About::Everything)?;
+    net.name(asker, source, About::Everything)?;
+    net.dial(asker, source)?;
+    loop {
+        let mut begun = 0;
+        for root in &projects {
+            let listed = net.node(asker)?.list(*root, &Part::All)?.value.len();
+            assert!(listed < 100, "whole after {begun} begun");
+            begun += usize::from(listed > 0);
+        }
+        if begun == ROOTS {
+            break;
+        }
+        let ready = net.ready();
+        assert!(!ready.is_empty());
+        for (link, end) in ready {
+            net.step(link, end)?;
+        }
+    }
+    net.settle()?;
+    assert_eq!(net.stored(asker)?, net.stored(source)?);
+    assert_eq!(net.closings, []);
+    Ok(())
+}

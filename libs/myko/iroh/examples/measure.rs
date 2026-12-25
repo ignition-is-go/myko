@@ -262,20 +262,15 @@ async fn catch_up(folder: &Path, count: u32) -> Outcome {
     two.handle
         .dial(one.key(), one.address()?, About::Everything)
         .await?;
-    let whole = usize::try_from(count)?;
-    loop {
-        let (listed, gaps) = two
-            .handle
-            .with(move |node| {
-                let gaps = node.gaps(&project, &Part::All)?.len();
-                let listed = node.list(project, &Part::All)?.value.len();
-                Ok::<_, myko_journal::JournalError>((listed, gaps))
-            })
-            .await??;
-        if listed == whole && gaps == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    // NOTE(ts): asking for all that is listed would take the node's thread for
+    // longer than the copy does.
+    while !two
+        .handle
+        .known_front(project)
+        .await?
+        .is_some_and(|front| front.whole)
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let took = started.elapsed();
     let (held, _) = cost()?;
@@ -286,6 +281,8 @@ async fn catch_up(folder: &Path, count: u32) -> Outcome {
         .iter()
         .map(|peer| peer.received.1)
         .sum();
+    let (listed, gaps, _) = two.answers(project).await?;
+    assert_eq!((listed, gaps), (usize::try_from(count)?, 0));
     println!(
         "  copied in {took:?}, {bytes} bytes received; {before} kB held before, {held} kB after"
     );

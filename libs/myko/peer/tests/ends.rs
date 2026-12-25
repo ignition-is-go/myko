@@ -196,7 +196,7 @@ fn a_peer_that_lost_data_in_a_crash_comes_back() -> Outcome {
 #[test]
 fn what_a_source_got_while_a_walk_was_cut_is_not_missed() -> Outcome {
     const WRITERS: usize = 24;
-    for cut in (81..).step_by(2) {
+    for cut in (1..).step_by(2) {
         let mut net = Net::default();
         let source = net.add("source", options())?;
         let writers: Vec<_> = (0..WRITERS)
@@ -225,7 +225,7 @@ fn what_a_source_got_while_a_walk_was_cut_is_not_missed() -> Outcome {
         // One that was never cut goes past all of it once. The second cut is
         // in the pass over all that follows the rest.
         let mut is_over = false;
-        for most in [30, cut] {
+        for most in [12, cut] {
             let own = net.dial(asker, source)?;
             let mut steps = 0;
             while steps < most
@@ -258,7 +258,7 @@ fn what_a_source_got_while_a_walk_was_cut_is_not_missed() -> Outcome {
         let is_same = net.stored(asker)? == net.stored(source)?;
         assert!(is_same, "cut after {cut} frames");
         if is_over {
-            assert!(cut > 100, "{cut}");
+            assert!(cut > 30, "{cut}");
             println!("{cut} frames");
             break;
         }
