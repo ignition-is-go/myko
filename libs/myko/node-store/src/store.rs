@@ -2617,7 +2617,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
             match work {
                 Work::Write(write) => self.write(write),
                 Work::Whole(whole) => {
-                    let written = whole.writes.iter().try_for_each(|write| self.write(write));
+                    // Each one shows that this goes on, as in a group that
+                    // is alone.
+                    let written = whole.writes.iter().try_for_each(|write| {
+                        self.gate.lock().stored_at = Instant::now();
+                        self.write(write)
+                    });
                     if let (Ok(()), Some(finish)) = (&written, &whole.finish) {
                         self.end(finish.clone());
                     }
