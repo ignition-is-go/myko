@@ -23,6 +23,9 @@ const MOST: usize = 64;
 /// Reads the rows of one type. `None` when nothing does.
 type Decode<'a> = &'a dyn Fn(&str, &Row) -> Option<Result<(), String>>;
 
+/// Gives a value as the readers do. `None` when it is of a field that is gone.
+type Read<'a> = &'a dyn Fn(&str, &Value) -> Result<Option<Vec<u8>>, String>;
+
 type Row = Map<String, Value>;
 
 /// Each older shape with rows that a reader gives a value for and the type
@@ -55,10 +58,9 @@ pub(super) fn misread(
             if source.now != now {
                 continue;
             }
-            let there = match source.moved_from() {
-                Some(from) => others.get(from),
-                None => Some(file),
-            };
+            let there = source
+                .moved_from()
+                .map_or(Some(file), |from| others.get(from));
             let until = source.until.unwrap_or(u32::MAX);
             for before in there
                 .into_iter()
@@ -91,7 +93,7 @@ fn first_misfit(
     before: &Recorded<'_>,
     whole: &Row,
     now: &str,
-    read: &dyn Fn(&str, &Value) -> Result<Option<Vec<u8>>, String>,
+    read: Read<'_>,
     decode: Decode<'_>,
 ) -> Option<String> {
     // A field whose reader refuses a value takes one that it did not refuse,

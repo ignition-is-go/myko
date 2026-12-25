@@ -474,9 +474,11 @@ impl Version {
     }
 }
 
-/// Checks the file in `directory` against the types of `package`. With
-/// `MYKO_STORED_TYPES=write` it records what changed first, and with `release`
-/// it compares the file with the last release and closes the newest major.
+/// Checks the file in `directory` against the types of `package`.
+///
+/// With `MYKO_STORED_TYPES=write` it records what changed first, and with
+/// `release` it compares the file with the last release and closes the newest
+/// major.
 ///
 /// It also reads rows of every shape that the file has, so it finds a reader
 /// whose values the type does not take.

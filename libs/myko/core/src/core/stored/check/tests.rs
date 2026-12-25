@@ -1033,15 +1033,15 @@ fn a_released_type_is_closed_wherever_its_seal_is() -> Checked {
         &code(version, vec![item::<One>("Note", &[], &[])], &[]),
         &File::default(),
     )?;
-    let some = || vec![item::<SomeRank>("Note", FIRST, &[])];
-    let branch = written(&code(version, some(), &[]), &branch)?;
-    let out = last("5.0.0", Some(released("5.0.0", some(), &branch)?));
+    let optional = || vec![item::<SomeRank>("Note", FIRST, &[])];
+    let branch = written(&code(version, optional(), &[]), &branch)?;
+    let out = last("5.0.0", Some(released("5.0.0", optional(), &branch)?));
     let then = out.file.as_ref().unwrap();
     assert_eq!((branch.major(), then.major()), (Some(2), Some(2)));
     assert!(then.open().is_none());
 
     // Nothing changed since, so the next one takes the seals of the last.
-    let same = code(version, some(), &[]).release(&branch, Some(&out), "5.1.0")?;
+    let same = code(version, optional(), &[]).release(&branch, Some(&out), "5.1.0")?;
     assert_eq!(&same, then);
 
     let text = |reads| code(version, vec![item::<TextRank>("Note", reads, &[])], &[]);
@@ -1291,7 +1291,7 @@ fn a_type_names_one_that_the_other_crate_had() -> Checked {
     assert!(asked(WRONG_MAJOR, &others).contains("no Note from major 2 on"));
     // The version of the crate that is linked has it still.
     let there = releases(vec![(vec![item::<One>("Note", &[], &[])], &[])])?;
-    let still = BTreeMap::from([("before", there.clone())]);
+    let still = BTreeMap::from([("before", there)]);
     assert_eq!(asked(RIGHT, &still), "");
     const TOO_LOW: &[Was] = &[from("Note", 1)];
     assert!(asked(TOO_LOW, &still).contains("still has Note at major 1"));
@@ -1342,6 +1342,7 @@ enum Beside {
 
 #[derive(Serialize, Deserialize, Stored)]
 #[serde(untagged)]
+#[allow(dead_code, reason = "serde leaves one out")]
 enum Untagged {
     Number(i64),
     Named {
@@ -1367,6 +1368,7 @@ struct Part {
 }
 
 #[derive(Serialize, Deserialize, Stored)]
+#[allow(dead_code, reason = "serde leaves one out")]
 struct Everything {
     beside: Beside,
     untagged: Untagged,

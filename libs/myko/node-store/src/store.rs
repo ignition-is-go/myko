@@ -736,7 +736,6 @@ impl NodeStore {
                 // NOTE(ts): the node is built here because its clock and
                 // random source need not be `Send`. It never leaves this
                 // thread.
-                let retry_delay = options.retry_delay;
                 let gate = Arc::clone(&intake.gate);
                 match Worker::open(
                     journal,
@@ -748,7 +747,7 @@ impl NodeStore {
                     options.takes_unreleased,
                     worker_health,
                     gate,
-                    retry_delay,
+                    options.retry_delay,
                     until,
                     path,
                 ) {
