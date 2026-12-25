@@ -1340,7 +1340,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         } else {
             Sent::Answer(ask)
         };
-        let bytes = frame.len();
+        let (bytes, most) = (frame.len(), self.options.run_wait_ms);
         link.put(channel, kind::WALK, frame, what);
         if let Some(next) = next
             && let Some(open) = self.opened(id)
@@ -1351,7 +1351,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 space,
             };
             open.runs.insert(ask, run);
-            open.pace.gives(ask, bytes, now);
+            open.pace.gives(ask, bytes, now, most);
         }
     }
 
