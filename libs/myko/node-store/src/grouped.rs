@@ -253,6 +253,10 @@ impl<J: Journal> Journal for Shared<J> {
         self.0.take_in(batch, notes)
     }
 
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        self.0.note(name)
+    }
+
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.0.notes()
     }
@@ -289,6 +293,10 @@ impl<J: Journal> Journal for Grouped<J> {
 
     fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
         self.take_in(batch, notes)
+    }
+
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        self.read(|journal| journal.note(name))
     }
 
     fn notes(&self) -> Result<Vec<Note>, JournalError> {

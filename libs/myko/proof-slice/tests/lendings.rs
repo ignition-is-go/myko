@@ -27,9 +27,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    ActsBy, ChainHead, Content, Delivery, Durable, Entry, EntryId, Lending, LendingAccepted, Link,
-    ListVersion, Opens, Place, Placed, PrincipalId, Receipt, Removal, Removed, Roles, Root,
-    Signer as _, Signs, Statement, Unverified, WallTime,
+    ActsBy, ChainHead, Content, DecisionId, Delivery, Durable, Entry, EntryId, Lending,
+    LendingAccepted, Link, Opens, Place, Placed, PrincipalId, Receipt, Removal, Removed, Roles,
+    Root, Signer as _, Signs, Statement, Unverified, WallTime,
 };
 use myko_node::{Lapse, Refusal, Standing, Verdict, standing};
 use myko_proof_slice::{
@@ -297,7 +297,7 @@ impl Loan {
         let name = format!("receipt at {time} naming {heads:?}, knowing {known:?}");
         let receipt = Receipt::new(
             self.borrower,
-            ListVersion::FIRST,
+            DecisionId::founding(&self.borrower),
             self.mesh.node(self.who(by)?)?.id(),
             heads,
             WallTime(time),
@@ -320,7 +320,7 @@ impl Loan {
         for by in voters.into_iter().filter(|by| *by != of).take(2) {
             let receipt = Receipt::new(
                 self.borrower,
-                ListVersion::FIRST,
+                DecisionId::founding(&self.borrower),
                 self.mesh.node(self.who(by)?)?.id(),
                 vec![head],
                 WallTime(20),

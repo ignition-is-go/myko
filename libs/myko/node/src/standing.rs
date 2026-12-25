@@ -418,14 +418,12 @@ fn agreed(change: &Change, owner: &Owner<'_>, root: &Root) -> Result<(), Verdict
         root: *root,
         last: strict.last,
     };
-    motion
-        .verify_ready(&following, nodes)
-        .map_err(|refused| Verdict::Refused(Refusal::NotReady(refused)))?;
+    let ready = motion.verify_ready(&following, nodes);
     strict
         .backing
         .verify(owner.id, &strict.leaf(*root, motion), nodes)
-        .map(|_| ())
-        .map_err(|refused| Verdict::Refused(Refusal::NoMajority(refused)))
+        .map_err(|refused| Verdict::Refused(Refusal::NoMajority(refused)))?;
+    ready.map_err(|refused| Verdict::Refused(Refusal::NotReady(refused)))
 }
 
 /// Whether a majority of the list that it names decided what `decided` says of

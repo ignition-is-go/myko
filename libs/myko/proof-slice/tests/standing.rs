@@ -11,9 +11,9 @@
 use std::{cell::Cell, rc::Rc};
 
 use myko_entry::{
-    ActsBy, ChainHead, ChainId, Content, Delivery, Entry, EntryId, Link, ListVersion, Opened,
-    Opens, Place, PrincipalId, Receipt, Removal, Removed, Roles, Root, Sequence, Signer as _,
-    Signs, Starts, Statement, WallTime,
+    ActsBy, ChainHead, ChainId, Content, DecisionId, Delivery, Entry, EntryId, Link, Opened, Opens,
+    Place, PrincipalId, Receipt, RecordVersion, Removal, Removed, Roles, Root, Sequence,
+    Signer as _, Signs, Starts, Statement, WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record, Shelf};
 use myko_node::{
@@ -100,7 +100,7 @@ fn receipt(
         .collect::<Outcome<Vec<_>>>()?;
     let receipt = Receipt::new(
         owner,
-        ListVersion::FIRST,
+        DecisionId::founding(&owner),
         w.mesh.node(by)?.id(),
         heads,
         WallTime(time),
@@ -473,6 +473,10 @@ impl Journal for Failing {
         };
         self.commits_left.set(left);
         self.inner.commit_noted(batch, notes)
+    }
+
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        self.inner.note(name)
     }
 
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
@@ -948,17 +952,14 @@ fn a_write_under_a_statement_still_carries_its_strict_proof() -> Outcome {
     } = base()?;
     let grant = w.mesh.grant(granter, w.project, guest, "note")?;
     w.mesh.deliver(one, &grant)?;
-    let mut change = w.mesh.change(guest, w.owner, note_of(b"1")?)?;
+    let mut draft = note_of(b"1")?;
+    let list = DecisionId::founding(&w.owner);
+    let first = RecordVersion(1);
+    draft.authority = w
+        .mesh
+        .decide_on(granter, list, w.project, &draft, first, &[])?;
+    let mut change = w.mesh.change(guest, w.owner, draft)?;
     change.by = ActsBy::Statement(grant.header().id());
-    change.authority = myko_entry::Authority::Strict(myko_entry::Decision::new(
-        myko_entry::RecordVersion(1),
-        ListVersion::FIRST,
-        myko_entry::Round {
-            number: 1,
-            proposer: change.writer,
-        },
-        Vec::new(),
-    ));
     let forged = w
         .mesh
         .forge_content(guest, w.project, &Content::Change(Box::new(change)))?;
@@ -1362,9 +1363,15 @@ impl Lent {
             .collect::<Outcome<Vec<_>>>()?;
         let guest = self.b.guest;
         let signer = self.b.w.mesh.node(guest)?.id();
-        let receipt = Receipt::new(borrower, ListVersion::FIRST, signer, heads, WallTime(1))
-            .ok_or("a receipt names each chain once")?
-            .naming(removals.iter().map(|entry| entry.header().id()).collect());
+        let receipt = Receipt::new(
+            borrower,
+            DecisionId::founding(&borrower),
+            signer,
+            heads,
+            WallTime(1),
+        )
+        .ok_or("a receipt names each chain once")?
+        .naming(removals.iter().map(|entry| entry.header().id()).collect());
         self.b
             .w
             .mesh
@@ -1745,7 +1752,7 @@ fn a_receipt_is_signed_with_the_key_the_list_gives_its_signer() -> Outcome {
     // The third node signs, and names the second as the signer. Both vote.
     let stolen = Receipt::new(
         w.owner,
-        ListVersion::FIRST,
+        DecisionId::founding(&w.owner),
         w.mesh.node(second)?.id(),
         vec![head_of(&write)?],
         WallTime(1),

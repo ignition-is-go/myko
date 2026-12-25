@@ -134,6 +134,10 @@ impl Journal for Faulty {
         )
     }
 
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        self.read(|journal| journal.note(name))
+    }
+
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.read(Journal::notes)
     }

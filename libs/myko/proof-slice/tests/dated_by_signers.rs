@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 use myko_entry::{
-    Access, ActsBy, Content, Delivery, Durable, Entry, EntryId, Grant, Holder, Link, ListVersion,
+    Access, ActsBy, Content, DecisionId, Delivery, Durable, Entry, EntryId, Grant, Holder, Link,
     Opens, Place, Placed, Receipt, Roles, Root, Scope, Signer as _, Signs, Statement, Unverified,
     WallTime,
 };
@@ -156,7 +156,7 @@ impl Story {
             }
             let time = WallTime(dice.pick(&[50, 50, 150]).ok_or("a time")?);
             let node = story.mesh.node(story.who(by)?)?.id();
-            let receipt = Receipt::new(owner, ListVersion::FIRST, node, heads, time)
+            let receipt = Receipt::new(owner, DecisionId::founding(&owner), node, heads, time)
                 .ok_or("each chain once")?;
             story.sign(dice, by, &Content::Receipt(receipt), 25)?;
         }

@@ -182,6 +182,10 @@ impl Journal for RedbDisk {
         }
     }
 
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        self.journal.note(name)
+    }
+
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.journal.notes()
     }

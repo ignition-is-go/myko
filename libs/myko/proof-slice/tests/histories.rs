@@ -35,10 +35,10 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, Authority, ChainHead, ChainId, Content, Delivery, Durable, Entry,
-    EntryId, Grant, Holder, Lending, LendingAccepted, Link, ListVersion, NodeKey, Opened, Opens,
-    Place, Placed, PrincipalId, PublicKey, Receipt, RecordVersion, Removal, Removed, Roles, Root,
-    Scope, Sequence, Signer as _, Signs, Statement, Subject, Unverified, WallTime,
+    Access, ActsBy, ActsFor, Authority, ChainHead, ChainId, Content, DecisionId, Delivery, Durable,
+    Entry, EntryId, Grant, Holder, Lending, LendingAccepted, Link, NodeKey, Opened, Opens, Place,
+    Placed, PrincipalId, PublicKey, Receipt, RecordVersion, Removal, Removed, Roles, Root, Scope,
+    Sequence, Signer as _, Signs, Statement, Subject, Unverified, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{
@@ -550,11 +550,11 @@ impl History {
                 PROJECT,
                 // Now and then a person's write names no grant.
                 if dice.chance(6) {
-                    ActsBy::Designation(ListVersion::FIRST)
+                    ActsBy::Designation(DecisionId::founding(&self.person))
                 } else {
                     ActsBy::Grant {
                         grant: under,
-                        list: ListVersion::FIRST,
+                        list: DecisionId::founding(&self.person),
                     }
                 },
             ),
@@ -599,7 +599,10 @@ impl History {
                 *HOLDERS.get(holder).ok_or("a holder")?,
                 ActsBy::Statement(stated.entry.header().id()),
             ),
-            _ => (dice.pick(&VOTERS)?, ActsBy::Designation(ListVersion::FIRST)),
+            _ => (
+                dice.pick(&VOTERS)?,
+                ActsBy::Designation(DecisionId::founding(&self.w.owner)),
+            ),
         };
         let mut change = self.w.mesh.change(self.who(by)?, self.w.owner, draft)?;
         change.by = acts_by;
@@ -647,12 +650,12 @@ impl History {
             self.w
                 .mesh
                 .decide(self.w.owner, self.w.project, &draft, record, &cast)?;
-        let mut list = ListVersion::FIRST;
+        let mut list = DecisionId::founding(&self.w.owner);
         if dice.chance(6) {
-            list = list.next().ok_or("a second list")?;
+            list = DecisionId::founding(&self.person);
         }
         if let Authority::Strict(decision) = &mut draft.authority {
-            decision.list = list;
+            decision.backing.proof.list = list;
         }
         let stated = dice.pick(&self.statements)?;
         let under = stated.entry.header().id();
@@ -667,13 +670,13 @@ impl History {
                 self.person,
                 ActsBy::Grant {
                     grant: under,
-                    list: ListVersion::FIRST,
+                    list: DecisionId::founding(&self.person),
                 },
             ),
             Kind::Lending(_) => (
                 dice.pick(&VOTERS)?,
                 self.w.owner,
-                ActsBy::Designation(ListVersion::FIRST),
+                ActsBy::Designation(DecisionId::founding(&self.w.owner)),
             ),
         };
         let mut change = self.w.mesh.change(self.who(by)?, made_for, draft)?;
@@ -799,7 +802,7 @@ impl History {
             .collect();
         let receipt = Receipt::new(
             owner,
-            ListVersion::FIRST,
+            DecisionId::founding(&owner),
             self.w.mesh.node(self.who(by)?)?.id(),
             heads,
             WallTime(time),
@@ -931,6 +934,7 @@ const fn ending(standing: &Standing) -> &'static str {
         Verdict::NotInForce(Lapse::NotYet { .. }) => "not yet started",
         Verdict::NotInForce(Lapse::SetAside { .. }) => "under a statement set aside",
         Verdict::NotInForce(Lapse::Removed { .. }) => "removed",
+        Verdict::NotInForce(Lapse::KeyRemoved { .. }) => "of a removed key",
         Verdict::Refused(Refusal::StaleRecordVersion) => "replaced by a later version",
         Verdict::Refused(Refusal::Malformed(_)) => "garbage",
         Verdict::Refused(_) => "refused",

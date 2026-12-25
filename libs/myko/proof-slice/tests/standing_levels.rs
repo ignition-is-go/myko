@@ -6,13 +6,17 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, Authority, Content, Decision, Edit, Entry, EntryId, FieldEdit,
-    FieldEdits, Grant, Holder, ListVersion, MigrationId, Payload, PrincipalId, Removal, Removed,
+    Access, ActsBy, ActsFor, Authority, Content, Decision, DecisionId, Edit, Entry, EntryId,
+    FieldEdit, FieldEdits, Grant, Holder, MigrationId, Payload, PrincipalId, Removal, Removed,
     Scope, Seen, Statement, Subject, TypeName,
 };
 use myko_journal::{MemoryJournal, Shelf};
-use myko_node::{Build, Draft, LevelReading, LevelRefused, Missing, Refusal, Verdict, WriteError};
-use myko_proof_slice::{EVERY_ROLE, Outcome, Shown, UNSEEN, Who, World, head_of, note, reference};
+use myko_node::{
+    Awaiting, Build, Draft, LevelReading, LevelRefused, Missing, Refusal, Verdict, WriteError,
+};
+use myko_proof_slice::{
+    EVERY_ROLE, Outcome, Shown, UNSEEN, Who, World, head_of, note, reference, unknown_list,
+};
 
 fn at(major: u32) -> TypeName {
     TypeName { major, ..note() }
@@ -175,32 +179,12 @@ fn decision(
     statement: &Entry,
     to: u32,
     signers: &[Who],
-    list: ListVersion,
+    list: DecisionId,
 ) -> Outcome<Entry> {
     let (root, owner) = (w.project, w.owner);
     let raises = BTreeMap::from([(note().package, to)]);
     let (mut draft, record) = w.mesh.node(by)?.draft_levels(root, &raises)?;
-    let ballot = draft
-        .edit
-        .ballot(owner, root, &draft.ty, &draft.subject, record, list);
-    let round = myko_entry::Round {
-        number: 1,
-        proposer: w.mesh.node(by)?.id(),
-    };
-    let votes = signers
-        .iter()
-        .map(|who| Ok(ballot.vote(&round, w.mesh.node(*who)?.id(), UNSEEN, &w.mesh.key(*who)?)))
-        .collect::<Outcome<Vec<_>>>()?;
-    let ready = if signers.is_empty() {
-        Vec::new()
-    } else {
-        let whole = w.mesh.decide(owner, root, &draft, record, signers)?;
-        whole.ready().to_vec()
-    };
-    draft.authority = Authority::Level {
-        decision: Decision::new(record, list, round, votes),
-        ready,
-    };
+    draft.authority = w.mesh.decide_on(by, list, root, &draft, record, signers)?;
     let mut change = w.mesh.change(by, owner, draft)?;
     change.by = ActsBy::Statement(id(statement));
     w.mesh
@@ -227,7 +211,14 @@ fn only_the_voters_decide_a_level_whoever_carries_it() -> Outcome {
     let other = outsider(&mut w, "other", Build::opaque())?;
     take(&mut w, other, &[&acts])?;
     for signers in [vec![], vec![a], vec![carrier], vec![a, carrier]] {
-        let alone = decision(&w, carrier, &acts, 7, &signers, ListVersion::FIRST)?;
+        let alone = decision(
+            &w,
+            carrier,
+            &acts,
+            7,
+            &signers,
+            DecisionId::founding(&w.owner),
+        )?;
         w.mesh.deliver(other, &alone)?;
         assert!(matches!(
             w.mesh.deliver(b, &alone)?,
@@ -236,11 +227,11 @@ fn only_the_voters_decide_a_level_whoever_carries_it() -> Outcome {
     }
     // Votes on a node list this build does not know decide nothing. A voter
     // leaves the list by such a change of it.
-    let second = ListVersion::FIRST.next().ok_or("a second list")?;
+    let second = unknown_list()?;
     let later = decision(&w, carrier, &acts, 7, &[a, c], second)?;
     assert_eq!(
         w.mesh.deliver(other, &later)?,
-        Verdict::Unjudged(Missing::ListChange)
+        Verdict::Pending(Awaiting::List(second))
     );
     for who in [b, other] {
         assert_eq!(level(&w, who)?, LevelReading::At(1));
@@ -248,7 +239,14 @@ fn only_the_voters_decide_a_level_whoever_carries_it() -> Outcome {
 
     // The chain goes on past every decision that was refused.
     w.mesh.deliver(b, &later)?;
-    let raised = decision(&w, carrier, &acts, 2, &[a, c], ListVersion::FIRST)?;
+    let raised = decision(
+        &w,
+        carrier,
+        &acts,
+        2,
+        &[a, c],
+        DecisionId::founding(&w.owner),
+    )?;
     take(&mut w, b, &[&raised])?;
     assert_eq!(level(&w, b)?, LevelReading::At(2));
     let removal = Removal::new(Removed::Statement(id(&acts)), Vec::new()).ok_or("no heads")?;
@@ -521,7 +519,14 @@ fn a_type_grant_covers_no_level_decision() -> Outcome {
     let to_holder = Holder::Node(w.mesh.node(holder)?.id());
     let granted = grant(&mut w, a, to_holder, Scope::Type(at(1)))?;
     take(&mut w, holder, &[&granted])?;
-    let raise = decision(&w, holder, &granted, 2, &[a, b], ListVersion::FIRST)?;
+    let raise = decision(
+        &w,
+        holder,
+        &granted,
+        2,
+        &[a, b],
+        DecisionId::founding(&w.owner),
+    )?;
     assert_eq!(
         w.mesh.deliver(a, &raise)?,
         Verdict::Refused(Refusal::OutsideGrant)

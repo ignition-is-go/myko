@@ -9,7 +9,7 @@ use std::{
 
 use myko_entry::{
     ActsBy, Authority, Change, Content, Delivery, Edit, Entry, FieldEdit, FieldEdits,
-    FoundPrincipal, Group, Keypair, Link, ListVersion, Member, Millis, NodeId, NodeList, Opens,
+    FoundPrincipal, Group, Keypair, Link, DecisionId, Member, Millis, NodeId, NodeList, Opens,
     Payload, Place, Placed, PrincipalId, PublicKey, Roles, Root, RootKind, RuleSet, Salt, Seen,
     Signer as _, Signs, Starts, Subject, TypeName, Unsigned, Unverified, WallTime,
 };

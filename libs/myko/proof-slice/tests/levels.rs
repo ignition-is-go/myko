@@ -218,13 +218,13 @@ fn a_level_is_the_greatest_decided_and_never_goes_down() -> Outcome {
     let Authority::Level { decision, .. } = change_of(&four)?.authority else {
         return Err("a level is strict".into());
     };
-    assert_eq!(decision.record, RecordVersion(3));
+    assert_eq!(decision.version, RecordVersion(3));
     for (major, record) in [(5, 4), (6, 5), (7, 6), (8, 7)] {
         let raised = w.mesh.raise(late, project, &[(&notes(), major)])?;
         let Authority::Level { decision, .. } = change_of(&raised)?.authority else {
             return Err("a level is strict".into());
         };
-        assert_eq!(decision.record, RecordVersion(record));
+        assert_eq!(decision.version, RecordVersion(record));
     }
     Ok(())
 }
@@ -1036,6 +1036,8 @@ fn cut_disk(w: &World, by: Who, disk: &MemoryJournal, cut: u64) -> Outcome<Memor
             number = at.next();
         }
     }
+    // It stopped there and forgot nothing, so it is the voter it was.
+    before.commit_noted(Vec::new(), disk.notes()?)?;
     Ok(before)
 }
 
@@ -1058,6 +1060,7 @@ fn a_migration_stopped_at_any_point_ends_the_same() -> Outcome {
         .ok_or("a wrote")?
         .get();
     let untouched = w.mesh.snapshot(b)?;
+    let read = w.mesh.snapshot(reader)?;
     let whole = migrate(&mut w, a, 2)?;
     assert_eq!(whole.id, MigrationId::of(&project, &notes(), 2));
     // One for each note and task with a value, and one more for the second
@@ -1071,6 +1074,7 @@ fn a_migration_stopped_at_any_point_ends_the_same() -> Outcome {
         for other in [false, true] {
             w.mesh.roll_back(a, cut.clone())?;
             w.mesh.roll_back(b, untouched.clone())?;
+            w.mesh.roll_back(reader, read.clone())?;
             sync(&mut w, a, b)?;
             let by = if other { b } else { a };
             assert_eq!(plain(&w, by)?, before, "no reader sees a mixed state");
@@ -1106,6 +1110,7 @@ fn a_migration_stopped_at_any_point_ends_the_same() -> Outcome {
     // Two nodes that ran it apart, neither holding what the other wrote.
     w.mesh.roll_back(a, cut_disk(&w, a, &disk, start)?)?;
     w.mesh.roll_back(b, untouched)?;
+    w.mesh.roll_back(reader, read)?;
     let (left, right) = (migrate(&mut w, a, 2)?, migrate(&mut w, b, 2)?);
     assert_eq!(left.id, right.id);
     w.mesh.publish_level(a, &left)?;

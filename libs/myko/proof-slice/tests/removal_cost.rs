@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use myko_entry::{
-    Content, Entry, EntryId, Link, ListVersion, Place, Receipt, Removal, Removed, Statement,
+    Content, DecisionId, Entry, EntryId, Link, Place, Receipt, Removal, Removed, Statement,
     WallTime,
 };
 use myko_proof_slice::{Outcome, Who, World, head_of, relaxed};
@@ -160,7 +160,7 @@ fn what_a_receipt_with_many_names_costs() -> Outcome {
         for (by, who) in [(b.granter, "a voter"), (stranger, "a stranger")] {
             let receipt = Receipt::new(
                 b.w.owner,
-                ListVersion::FIRST,
+                DecisionId::founding(&b.w.owner),
                 b.w.mesh.node(by)?.id(),
                 Vec::new(),
                 WallTime(0),

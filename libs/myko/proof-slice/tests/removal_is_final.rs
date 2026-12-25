@@ -5,7 +5,7 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, Content, Entry, Lending, LendingAccepted, Link, ListVersion, Opens, Place, PrincipalId,
+    ActsBy, Content, DecisionId, Entry, Lending, LendingAccepted, Link, Opens, Place, PrincipalId,
     Receipt, Removal, Removed, Root, Signer as _, Statement, WallTime,
 };
 use myko_node::{Lapse, Refusal, Standing, Verdict};
@@ -43,7 +43,7 @@ fn receipt_of(w: &World, by: Who, owner: PrincipalId, heads: &[&Entry]) -> Outco
     Ok(Content::Receipt(
         Receipt::new(
             owner,
-            ListVersion::FIRST,
+            DecisionId::founding(&owner),
             w.mesh.node(by)?.id(),
             heads,
             WallTime(1),

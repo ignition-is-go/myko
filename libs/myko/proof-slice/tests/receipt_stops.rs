@@ -5,11 +5,11 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, Content, Entry, Grant, Holder, Lending, Link, Opened, Opens, Place, Removal, Removed,
-    Scope, Statement, Subject, WallTime,
+    ActsBy, ActsFor, Content, Entry, Grant, Holder, Lending, Link, Opened, Opens, Place, Removal,
+    Removed, Scope, Statement, Subject, WallTime,
 };
 use myko_journal::{Journal as _, Record, Shelf};
-use myko_node::{Awaiting, ChainStop, Lapse, StoppedBy, Verdict};
+use myko_node::{Awaiting, ChainStop, Lapse, Refusal, StoppedBy, Verdict};
 use myko_proof_slice::{
     EVERY_ROLE, Outcome, Rewrite, Who, World, edited, garble, head_of, note, relaxed, renew,
 };
@@ -150,7 +150,7 @@ fn a_stop_says_what_is_missing() -> Outcome {
             let StoppedBy::Awaiting(Awaiting::Reader(form)) = &stop.by else {
                 return Err(format!("it waits for a reader: {stop:?}").into());
             };
-            assert_eq!(form, "myko/change/5 with algorithm blake4");
+            assert_eq!(form, "myko/change/6 with algorithm blake4");
             assert_eq!(stop.entry, id(&entry));
         }
         w.mesh.roll_back(c, disk)?;
@@ -177,13 +177,64 @@ fn a_right_that_is_refused_for_good_waits_for_no_place() -> Outcome {
     let stranger = w.mesh.start("stranger")?;
     w.join(stranger)?;
     let project = w.project;
-    let grant = stated(
+    let (principal, _) = w
+        .mesh
+        .found_principal(stranger, &[(stranger, EVERY_ROLE)])?;
+    let misplaced = stated(
         &w,
         stranger,
         Place::First {
             key: w.mesh.node(stranger)?.key(),
             opens: Opens::Under(project),
         },
+        Statement::ActsFor(ActsFor {
+            node: w.mesh.node(stranger)?.id(),
+            principal,
+            not_before: None,
+            not_after: None,
+        }),
+    )?;
+    // A grant names the key, so the chain is in the receipts.
+    let naming = w.mesh.grant(a, project, stranger, "note")?;
+    let lost = w.mesh.write(a, project, "x", "f", b"lost")?;
+    let removal = Removal::new(Removed::Statement(misplaced.header().id()), Vec::new())
+        .ok_or("a removal names each chain once")?;
+    let removal = stated(&w, a, after(&lost)?, Statement::Removal(removal))?;
+    let mut change = w
+        .mesh
+        .change(stranger, w.owner, relaxed("x", "f", b"no")?)?;
+    change.by = ActsBy::Statement(removal.header().id());
+    let change = Content::Change(Box::new(change));
+    let write = w.mesh.forge_at(stranger, after(&misplaced)?, &change)?;
+    for entry in [&naming, &misplaced, &removal, &write] {
+        w.mesh.deliver(c, entry)?;
+    }
+    assert_eq!(stops(&w, c)?, Vec::new());
+    let receipt = w.mesh.receipt(c, project)?;
+    let Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
+        return Err("a receipt".into());
+    };
+    assert!(receipt.heads().contains(&head_of(&write)?));
+    Ok(())
+}
+
+/// A statement is signed by a voter of any list, and a list to come may name
+/// the signer. So one from somebody who is on none stops the receipts of its
+/// chain, until a list names that node. Nobody else's chain waits for it.
+#[test]
+fn a_statement_of_somebody_on_no_list_waits_for_a_list() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let stranger = w.mesh.start("stranger")?;
+    w.join(stranger)?;
+    let project = w.project;
+    let first = Place::First {
+        key: w.mesh.node(stranger)?.key(),
+        opens: Opens::Under(project),
+    };
+    let grant = stated(
+        &w,
+        stranger,
+        first,
         Statement::Grant(Grant {
             holder: Holder::Node(w.mesh.node(stranger)?.id()),
             access: myko_entry::Access::Write,
@@ -195,27 +246,32 @@ fn a_right_that_is_refused_for_good_waits_for_no_place() -> Outcome {
             not_after: None,
         }),
     )?;
-    // A grant names the key, so the chain is in the receipts.
     let naming = w.mesh.grant(a, project, stranger, "note")?;
-    let lost = w.mesh.write(a, project, "x", "f", b"lost")?;
-    let removal = Removal::new(Removed::Statement(grant.header().id()), Vec::new())
-        .ok_or("a removal names each chain once")?;
-    let removal = stated(&w, a, after(&lost)?, Statement::Removal(removal))?;
-    let mut change = w
-        .mesh
-        .change(stranger, w.owner, relaxed("x", "f", b"no")?)?;
-    change.by = ActsBy::Statement(removal.header().id());
-    let change = Content::Change(Box::new(change));
-    let write = w.mesh.forge_at(stranger, after(&grant)?, &change)?;
-    for entry in [&naming, &grant, &removal, &write] {
+    for entry in [&naming, &grant] {
         w.mesh.deliver(c, entry)?;
     }
-    assert_eq!(stops(&w, c)?, Vec::new());
-    let receipt = w.mesh.receipt(c, project)?;
-    let Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
-        return Err("a receipt".into());
+    let stop = only(&w, c)?;
+    assert_eq!(stop.entry, grant.header().id());
+    assert_eq!(stop.by, StoppedBy::Refused(Refusal::NotTheirStatement));
+    let heads = |receipt: &Entry| -> Outcome<Vec<_>> {
+        let Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
+            return Err("a receipt".into());
+        };
+        Ok(receipt.heads().to_vec())
     };
-    assert!(receipt.heads().contains(&head_of(&write)?));
+    let receipt = heads(&w.mesh.receipt(c, project)?)?;
+    assert!(receipt.contains(&head_of(&naming)?));
+    assert!(!receipt.contains(&head_of(&grant)?));
+    let nodes = [
+        (a, EVERY_ROLE),
+        (b, EVERY_ROLE),
+        (c, EVERY_ROLE),
+        (stranger, EVERY_ROLE),
+    ];
+    w.mesh.change_list(a, w.owner, &nodes, &[b, c, stranger])?;
+    assert_eq!(stops(&w, c)?, Vec::new());
+    let receipt = heads(&w.mesh.receipt(c, project)?)?;
+    assert!(receipt.contains(&head_of(&grant)?));
     Ok(())
 }
 

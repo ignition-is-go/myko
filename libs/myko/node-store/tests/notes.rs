@@ -38,6 +38,10 @@ impl Journal for Watched {
         seen.commits.push((batch.len(), notes.len()));
         self.disk.commit_noted(batch, notes)
     }
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        self.disk.note(name)
+    }
+
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.disk.notes()
     }

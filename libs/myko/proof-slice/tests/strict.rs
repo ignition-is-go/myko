@@ -7,25 +7,32 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::{cell::Cell, collections::VecDeque, rc::Rc, sync::Arc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use myko_entry::{
-    ChainId, Content, Control, Decision, Declined, Delivery, Entry, EntryId, Finished,
-    FoundPrincipal, Keypair, Link, ListVersion, Majors, Member, Message, Millis, Motion, NodeId,
-    NodeList, Place, PublicKey, Receipt, RecordId, RecordVersion, Roles, Root, Round, Sequence,
-    Signature, Signer, Signs, Starts, Term, WallTime,
+    ChainId, Content, Control, Delivery, Entry, EntryId, Finished, FoundPrincipal, Keypair, Link,
+    Majors, Member, Message, Motion, NodeId, NodeList, Place, PrincipalId, PublicKey, Receipt,
+    RecordId, RecordVersion, Roles, Root, Round, Sequence, Signature, Signer, Signs, Starts, Term,
+    WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
 use myko_node::{
     Build, Clock, Draft, Entropy, Env, Identity, Node, Outcome as Learned, Refusal, Shown, Step,
     Verdict, WriteError,
 };
-use myko_proof_slice::{EVERY_ROLE, Outcome, UNSEEN, Who, World, head_of, named, note, relaxed};
+use myko_proof_slice::{
+    EVERY_ROLE, Outcome, Who, World, decided as decision_of, head_of, named, note, relaxed,
+};
 
 const JOB: &str = "job";
 const HOLDER: &str = "holder";
 
 const LAMPS: &str = "proof-slice-lamps";
+
+const RECEIPTS: Roles = Roles {
+    signs: Signs::Receipts,
+    hosts_proof_page: false,
+};
 
 fn holds(who: &str) -> Outcome<Draft> {
     relaxed(JOB, HOLDER, who.as_bytes())
@@ -50,51 +57,49 @@ fn value(text: &str) -> Shown {
 /// `by` has its peers decide `who` as version `version`, and hands the entry
 /// to nobody.
 fn decided(w: &mut World, by: Who, voters: &[Who], who: &str, version: u64) -> Outcome<Entry> {
-    let step = w.mesh.node_mut(by)?.decide(
-        w.project,
-        Motion::from(&holds(who)?),
-        RecordVersion(version),
-    )?;
-    match carried(w, by, voters, step)? {
-        Some(Learned::Decided {
-            entry: Some(entry), ..
-        }) => Ok(*entry),
-        other => Err(format!("not decided: {other:?}").into()),
+    let draft = holds(who)?;
+    let version = RecordVersion(version);
+    let step = w
+        .mesh
+        .node_mut(by)?
+        .decide(w.project, Motion::from(&draft), version)?;
+    let learned = w.mesh.carry_messages(by, step, voters)?;
+    match decision_of(&learned, w.project, &draft, Some(version)) {
+        Some((_, Some(entry))) => Ok(entry),
+        _ => Err(format!("not decided: {learned:?}").into()),
     }
 }
 
-/// Carries every message among `up` until none is left. Answers what `by`
-/// learned last.
-fn carried(w: &mut World, by: Who, up: &[Who], step: Step) -> Outcome<Option<Learned>> {
-    let mut learned = step.outcome;
-    let from = w.mesh.node(by)?.id();
-    let mut wire: VecDeque<(NodeId, NodeId, Message)> = step
-        .send
-        .into_iter()
-        .map(|(to, message)| (from, to, message))
-        .collect();
-    while let Some((from, to, message)) = wire.pop_front() {
-        for who in up {
-            if w.mesh.node(*who)?.id() == to {
-                let step = w.mesh.node_mut(*who)?.answer(from, message.clone())?;
-                if *who == by && step.outcome.is_some() {
-                    learned = step.outcome;
-                }
-                wire.extend(step.send.into_iter().map(|(next, one)| (to, next, one)));
-            }
+/// The finished decision and the entries of the last one in `learned`.
+fn last_decided(learned: Vec<Learned>) -> Outcome<(Finished, Vec<Entry>)> {
+    let mut found = Err(format!("nothing is decided: {learned:?}").into());
+    for one in learned {
+        if let Learned::Decided { finished, entries } = one {
+            found = Ok((*finished, entries));
         }
     }
-    Ok(learned)
+    found
 }
 
-/// A proposer stops after one voter signed. Every voter that took part shows
+/// The only change of a record in a decision.
+fn motion_of(finished: &Finished) -> Outcome<(RecordVersion, Motion)> {
+    match finished.decision.leaves() {
+        [leaf] => match &leaf.act {
+            myko_entry::Act::Change(change) => Ok((change.version, change.motion.clone())),
+            other => Err(format!("another act: {other:?}").into()),
+        },
+        leaves => Err(format!("{} changes", leaves.len()).into()),
+    }
+}
+
+/// A proposer stops after one voter signed. Every voter that voted shows
 /// what waits, for whom, and since when, also after a restart. Another
 /// proposer finishes it without wanting anything itself, and then nothing
 /// waits.
 #[test]
 fn a_half_decided_version_is_seen_and_finished_by_another() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
-    let (project, job) = (w.project, record(w.project)?);
+    let (project, job, owner) = (w.project, record(w.project)?, w.owner);
     let ids = [a, b, c].map(|who| w.mesh.node(who).map(Node::id));
     let [a_id, b_id, c_id] = ids;
     let (a_id, b_id, c_id) = (a_id?, b_id?, c_id?);
@@ -107,7 +112,8 @@ fn a_half_decided_version_is_seen_and_finished_by_another() -> Outcome {
     // Asked for and not yet proposed, it waits as well.
     let waiting = w.mesh.node(a)?.waiting()?;
     assert_eq!(waiting.len(), 1);
-    assert_eq!(waiting[0].motion, Some(motion.clone()));
+    assert_eq!(waiting[0].wanted, [job]);
+    assert_eq!(waiting[0].voted, None);
     assert_eq!(waiting[0].missing.len(), 2);
     let ask = step
         .send
@@ -135,37 +141,39 @@ fn a_half_decided_version_is_seen_and_finished_by_another() -> Outcome {
         let waiting = w.mesh.node(who)?.waiting()?;
         assert_eq!(waiting.len(), 1);
         let one = &waiting[0];
-        assert_eq!((&one.record, one.version), (&job, RecordVersion(1)));
-        assert_eq!(one.motion, Some(motion.clone()));
+        assert_eq!(one.owner, owner);
+        assert_eq!(one.below, myko_entry::DecisionId::founding(&owner));
+        let voted = one.voted.as_ref().ok_or("it voted")?;
+        assert!(matches!(&voted.leaves()[0].act,
+            myko_entry::Act::Change(change) if change.motion == motion));
         assert_eq!(one.since, WallTime(since));
-        assert_eq!(one.round.proposer, a_id);
+        assert_eq!(one.round.ok_or("a round")?.proposer, a_id);
         assert_eq!(one.answered, [w.mesh.node(who)?.id()]);
         assert_eq!(one.missing.len(), 2);
         assert!(one.missing.contains(&c_id));
     }
     // a stays down. c only wants what is there to be finished.
-    let step = w.mesh.node_mut(c)?.finish(job.clone())?;
-    let Some(Learned::Decided {
-        finished,
-        entry: Some(entry),
-    }) = carried(&mut w, c, &[b, c], step)?
-    else {
-        return Err("c finishes it".into());
-    };
-    assert_eq!(finished.motion, motion);
+    let step = w.mesh.node_mut(c)?.finish(owner)?;
+    let learned = w.mesh.carry_messages(c, step, &[b])?;
+    let (finished, entries) = last_decided(learned)?;
+    assert_eq!(motion_of(&finished)?, (RecordVersion(1), motion));
+    let step = w.mesh.node_mut(a)?.catch_up(owner)?;
+    w.mesh.carry_messages(a, step, &[b, c])?;
     for who in [a, b] {
-        w.mesh.deliver(who, &entry)?;
+        w.mesh.deliver(who, &entries[0])?;
     }
     for who in [a, b, c] {
         assert!(w.mesh.node(who)?.waiting()?.is_empty());
         assert_eq!(shown(&w, who)?, value("a"));
+        assert!(w.mesh.node_mut(who)?.uncarried()?.is_empty());
     }
-    // With nothing to finish, nothing is decided.
-    let step = w.mesh.node_mut(c)?.finish(job)?;
-    assert_eq!(
-        carried(&mut w, c, &[a, b, c], step)?,
-        Some(Learned::NotNext(Some(finished)))
-    );
+    // With nothing left half decided, the place is finished with nothing in
+    // it, and no entry carries that.
+    let step = w.mesh.node_mut(c)?.finish(owner)?;
+    let learned = w.mesh.carry_messages(c, step, &[a, b])?;
+    let (finished, entries) = last_decided(learned)?;
+    assert_eq!(finished.decision.leaves(), []);
+    assert!(entries.is_empty());
     Ok(())
 }
 
@@ -186,12 +194,8 @@ fn a_decided_version_rules_its_field() -> Outcome {
     // The field moves on a and on b before anybody signed.
     let during = w.mesh.write(b, project, JOB, HOLDER, b"during")?;
     w.mesh.deliver(a, &during)?;
-    let Some(Learned::Decided {
-        entry: Some(one), ..
-    }) = carried(&mut w, a, &[a, b, c], step)?
-    else {
-        return Err("it is decided".into());
-    };
+    let learned = w.mesh.carry_messages(a, step, &[b, c])?;
+    let one = last_decided(learned)?.1.remove(0);
     let after = w
         .mesh
         .node_mut(a)?
@@ -276,22 +280,20 @@ fn a_decision_outlives_the_chain_that_carries_it() -> Outcome {
         ));
         assert_eq!(shown(&w, who)?, value("a"));
     }
-    // a can still have a version decided. Another node carries it.
+    // a can still have a version decided. Another voter carries it.
     let step =
         w.mesh
             .node_mut(a)?
             .decide(project, Motion::from(&holds("a again")?), RecordVersion(2))?;
-    let Some(Learned::Decided {
-        finished,
-        entry: None,
-    }) = carried(&mut w, a, &[a, b, c], step)?
-    else {
-        return Err("it is decided, and a cannot carry it".into());
-    };
+    let learned = w.mesh.carry_messages(a, step, &[b, c])?;
+    let (finished, entries) = last_decided(learned)?;
+    assert!(entries.is_empty(), "a cannot carry it");
     w.mesh.restart(a)?;
-    let newest: Option<Finished> = w.mesh.node(a)?.newest(&record(project)?)?;
-    assert_eq!(newest.as_ref(), Some(&*finished));
-    let two = w.mesh.node_mut(b)?.carry(project, &finished)?;
+    let id = finished.decision.id();
+    assert_eq!(w.mesh.node(a)?.newest_decision(w.owner)?.0, id);
+    assert_eq!(w.mesh.node(a)?.finished(w.owner, &id)?, Some(finished));
+    assert_eq!(w.mesh.node_mut(a)?.uncarried()?, [id]);
+    let two = w.mesh.node_mut(b)?.carry(&id)?.remove(0);
     for who in [a, c] {
         w.mesh.deliver(who, &two)?;
         assert_eq!(shown(&w, who)?, value("a again"));
@@ -299,12 +301,12 @@ fn a_decision_outlives_the_chain_that_carries_it() -> Outcome {
     Ok(())
 }
 
-/// A vote comes to its proposer after others finished that version and the
-/// one after it. The version is decided, and there is nothing to write.
+/// A vote comes to its proposer after others finished that place and the one
+/// after it. The proposer learned both, and the vote changes nothing.
 #[test]
 fn a_vote_that_comes_too_late_is_no_error() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
-    let (project, job) = (w.project, record(w.project)?);
+    let project = w.project;
     let (a_id, b_id) = (w.mesh.node(a)?.id(), w.mesh.node(b)?.id());
     let to_b = |step: Step| {
         let mut sent = step.send.into_iter().filter(|(to, _)| *to == b_id);
@@ -321,34 +323,18 @@ fn a_vote_that_comes_too_late_is_no_error() -> Outcome {
         .answer(b_id, promise.send[0].1.clone())?;
     let late = w.mesh.node_mut(b)?.answer(a_id, to_b(step)?)?;
 
-    let step = w.mesh.node_mut(c)?.finish(job)?;
-    let Some(Learned::Decided {
-        finished: first,
-        entry: Some(one),
-    }) = carried(&mut w, c, &[b, c], step)?
-    else {
-        return Err("c finishes version 1".into());
-    };
-    let two = decided(&mut w, c, &[b, c], "c", 2)?;
-    // One more copy would be higher in its chain than the first, so that no
-    // node would take it.
-    for _ in 0..4 {
-        w.mesh.write(a, project, "other", "title", b"own")?;
-    }
-    for entry in [&one, &two] {
+    let step = w.mesh.node_mut(c)?.finish(w.owner)?;
+    let learned = w.mesh.carry_messages(c, step, &[b])?;
+    let (first, one) = last_decided(learned)?;
+    let two = decided(&mut w, c, &[b], "c", 2)?;
+    let step = w.mesh.node_mut(a)?.catch_up(w.owner)?;
+    let learned = w.mesh.carry_messages(a, step, &[b, c])?;
+    assert_eq!(last_decided(learned)?.0.decision, first.decision);
+    for entry in [&one[0], &two] {
         assert_eq!(w.mesh.deliver(a, entry)?, Verdict::Accepted);
     }
     let step = w.mesh.node_mut(a)?.answer(b_id, late.send[0].1.clone())?;
-    let Some(Learned::Decided {
-        finished,
-        entry: None,
-    }) = step.outcome
-    else {
-        return Err(format!("it is decided and carried: {:?}", step.outcome).into());
-    };
-    assert_eq!(finished.motion, first.motion);
-    assert_eq!(finished.version(), RecordVersion(1));
-    assert!(step.send.is_empty());
+    assert!(step.send.is_empty() && step.outcomes.is_empty());
     // It goes on from version 2.
     assert_eq!(shown(&w, a)?, value("c"));
     // Its round is below theirs, so the first try only brings it up.
@@ -368,11 +354,7 @@ fn a_vote_that_comes_too_late_is_no_error() -> Outcome {
 /// the same, keeps the finished version on disk, and another node carries it.
 #[test]
 fn a_sole_voter_whose_chain_is_forked_decides() -> Outcome {
-    let helper = Roles {
-        signs: Signs::Receipts,
-        hosts_proof_page: false,
-    };
-    let (mut w, [a, b]) = World::with([("a", EVERY_ROLE), ("b", helper)])?;
+    let (mut w, [a, b]) = World::with([("a", EVERY_ROLE), ("b", RECEIPTS)])?;
     let project = w.project;
     let first = w.mesh.write(a, project, "other", "title", b"1")?;
     w.mesh.write(a, project, "other", "title", b"2")?;
@@ -392,23 +374,24 @@ fn a_sole_voter_whose_chain_is_forked_decides() -> Outcome {
             Motion::from(&holds(who)?),
             RecordVersion(version),
         )?;
-        let Some(Learned::Decided {
-            finished,
-            entry: None,
-        }) = step.outcome
-        else {
-            return Err(format!("it is decided: {:?}", step.outcome).into());
-        };
         assert!(step.send.is_empty());
+        let (finished, entries) = last_decided(step.outcomes)?;
+        assert!(entries.is_empty());
         w.mesh.restart(a)?;
-        assert_eq!(
-            w.mesh.node(a)?.newest(&record(project)?)?.as_ref(),
-            Some(&*finished)
-        );
-        let entry = w.mesh.node_mut(b)?.carry(project, &finished)?;
+        let id = finished.decision.id();
+        assert_eq!(w.mesh.node(a)?.newest_decision(w.owner)?.0, id);
+        // Only a voter may bring a decision out, and b is told of it.
+        let told = Message::Decisions {
+            owner: w.owner,
+            above: vec![finished],
+        };
+        let from = w.mesh.node(a)?.id();
+        let _ = w.mesh.node_mut(b)?.answer(from, told)?;
+        let entry = w.mesh.node_mut(b)?.carry(&id)?.remove(0);
         assert_eq!(shown(&w, b)?, value(who));
         w.mesh.deliver(a, &entry)?;
         assert_eq!(shown(&w, a)?, value(who));
+        assert!(w.mesh.node_mut(a)?.uncarried()?.is_empty());
     }
     Ok(())
 }
@@ -455,19 +438,16 @@ fn a_late_copy_of_an_old_version_is_refused() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
     let project = w.project;
     let one = decided(&mut w, a, &[a, b, c], "a", 1)?;
-    let finished = w
-        .mesh
-        .node(a)?
-        .newest(&record(project)?)?
-        .ok_or("version 1")?;
-    let two = decided(&mut w, a, &[a, b, c], "b", 2)?;
-    // c learns of version 1 alone, and says it again. The copy that is lowest
-    // in its chain is the one that counts, so that every node picks the same.
+    let first = w.mesh.node(c)?.newest_decision(w.owner)?.0;
+    // c holds the decision and no entry of it, and says it again. The copy
+    // that is lowest in its chain is the one that counts, so that every node
+    // picks the same.
     for _ in 0..4 {
         let own = w.mesh.write(c, project, "other", "title", b"own")?;
         w.mesh.deliver(b, &own)?;
     }
-    let copy = w.mesh.node_mut(c)?.carry(project, &finished)?;
+    let copy = w.mesh.node_mut(c)?.carry(&first)?.remove(0);
+    let two = decided(&mut w, a, &[a, b, c], "b", 2)?;
     for entry in [&one, &two] {
         w.mesh.deliver(b, entry)?;
     }
@@ -513,34 +493,52 @@ fn receipts_under_different_lists_never_add_up() -> Outcome {
         w.mesh
             .forge_content(by, project, &Content::Receipt(receipt))
     };
-    let next = ListVersion::FIRST.next().ok_or("a second list")?;
+    let founding = myko_entry::DecisionId::founding(&w.owner);
+    // The voters change the list, and it names the same voters.
+    let members = [
+        (a, EVERY_ROLE),
+        (b, EVERY_ROLE),
+        (c, EVERY_ROLE),
+        (reader, RECEIPTS),
+    ];
+    let changed = w.mesh.change_list(a, w.owner, &members, &[b, c, reader])?;
+    assert!(!changed.is_empty());
+    let next = w.mesh.list_known(reader, w.owner)?;
+    assert_ne!(next, founding);
     let held = |w: &World| -> Outcome<bool> {
         let standing = w.mesh.node(reader)?.standing_of(&covered.header().id());
         Ok(standing.ok_or("held")?.verdict == Verdict::Accepted)
     };
-    let (one, other) = (receipt(&w, a, ListVersion::FIRST)?, receipt(&w, b, next)?);
+    let (one, other) = (receipt(&w, a, founding)?, receipt(&w, b, next)?);
     for entry in [&first, &covered, &twin, &one, &other] {
         w.mesh.deliver(reader, entry)?;
     }
     assert!(!held(&w)?);
-    let same = receipt(&w, b, ListVersion::FIRST)?;
+    let same = receipt(&w, b, founding)?;
     w.mesh.deliver(reader, &same)?;
     assert!(held(&w)?);
     Ok(())
 }
 
+fn term_of(message: &Message) -> Outcome<Term> {
+    match message {
+        Message::Prepare { term, .. }
+        | Message::Promised { term, .. }
+        | Message::Voted { term, .. }
+        | Message::Outranked { term, .. } => Ok(*term),
+        Message::Propose(proposal) => Ok(proposal.term),
+        other => Err(format!("no term: {other:?}").into()),
+    }
+}
+
 /// Only a voter asks for a decision, and nobody else is answered.
 #[test]
 fn only_voters_take_part() -> Outcome {
-    let receipts = myko_entry::Roles {
-        signs: myko_entry::Signs::Receipts,
-        hosts_proof_page: false,
-    };
     let (mut w, [a, b, _, outsider]) = World::with([
         ("a", EVERY_ROLE),
         ("b", EVERY_ROLE),
         ("c", EVERY_ROLE),
-        ("d", receipts),
+        ("d", RECEIPTS),
     ])?;
     let project = w.project;
     let motion = Motion::from(&holds("d")?);
@@ -561,28 +559,31 @@ fn only_voters_take_part() -> Outcome {
     for from in [outsider, b] {
         let from = w.mesh.node(from)?.id();
         let answer = w.mesh.node_mut(b)?.answer(from, ask.clone())?;
-        assert!(answer.send.is_empty() && answer.outcome.is_none());
+        assert!(answer.send.is_empty() && answer.outcomes.is_empty());
     }
     let from = w.mesh.node(a)?.id();
     let answer = w.mesh.node_mut(outsider)?.answer(from, ask.clone())?;
-    assert!(answer.send.is_empty() && answer.outcome.is_none());
+    assert!(answer.send.is_empty() && answer.outcomes.is_empty());
     // Nor may a node that is no voter ask in a round of its own, or decline.
     let stranger = w.mesh.node(outsider)?.id();
-    let term = ask.term().clone();
-    let mut own = term.clone();
+    let term = term_of(&ask)?;
+    let mut own = term;
     own.round.proposer = stranger;
     let above = Round {
         number: own.round.number + 1,
         ..own.round
     };
-    let prepare = Message::Prepare { term: own };
-    let declined = Message::Declined {
+    let prepare = Message::Prepare {
+        term: own,
+        finished: myko_entry::DecisionId::founding(&w.owner),
+    };
+    let declined = Message::Outranked {
         term,
-        why: Declined::At(Some(above)),
+        own: Some(above),
     };
     for (to, message) in [(b, prepare), (a, declined)] {
         let answer = w.mesh.node_mut(to)?.answer(stranger, message)?;
-        assert!(answer.send.is_empty() && answer.outcome.is_none());
+        assert!(answer.send.is_empty() && answer.outcomes.is_empty());
     }
     Ok(())
 }
@@ -606,7 +607,7 @@ fn a_proposer_goes_up_by_one_number_for_each_try() -> Outcome {
     for number in 1..=3 {
         let node = w.mesh.node_mut(c)?;
         let ask = asks(&node.decide(project, motion.clone(), version)?, second)?;
-        assert_eq!(ask.term().round.number, number);
+        assert_eq!(term_of(&ask)?.round.number, number);
         let _ = w.mesh.node_mut(b)?.answer(third, ask)?;
     }
     let (mut tries, mut is_restarted) = (0, false);
@@ -614,31 +615,30 @@ fn a_proposer_goes_up_by_one_number_for_each_try() -> Outcome {
         tries += 1;
         let node = w.mesh.node_mut(a)?;
         let ask = asks(&node.decide(project, motion.clone(), version)?, second)?;
-        assert_eq!(ask.term().round.number, tries);
+        assert_eq!(term_of(&ask)?.round.number, tries);
         let answer = asks(&w.mesh.node_mut(b)?.answer(first, ask)?, first)?;
         if matches!(answer, Message::Promised { .. }) {
             break;
         }
         // The answer names the highest number there is. The voter lies.
-        let Message::Declined { term, .. } = answer else {
+        let Message::Outranked { term, .. } = answer else {
             return Err("it declines".into());
         };
         let own = Round {
             number: u64::MAX,
             proposer: third,
         };
-        let lie = Message::Declined {
+        let lie = Message::Outranked {
             term,
-            why: Declined::At(Some(own)),
+            own: Some(own),
         };
         let step = w.mesh.node_mut(a)?.answer(second, lie)?;
-        assert_eq!(step.outcome, Some(Learned::Outranked(own)));
+        assert_eq!(step.outcomes, [Learned::Outranked(own)]);
         assert!(step.send.is_empty());
         if tries == 2 && !is_restarted {
             is_restarted = true;
-            // It left round 1 when it tried again, and that is on disk.
+            // Its own round is on its disk, so it goes on from there.
             w.mesh.restart(a)?;
-            tries -= 1;
         }
         assert!(tries < 5);
     }
@@ -682,71 +682,75 @@ fn a_proposer_finishes_a_version_and_goes_on_to_its_own() -> Outcome {
         .decide(project, own.clone(), RecordVersion(2))?;
     let proposal = to_second(turn(&mut w, to_second(step)?)?)?;
     let step = turn(&mut w, proposal)?;
-    assert_eq!(outcome_of(&step), Some((RecordVersion(1), &theirs)));
-    let step = turn(&mut w, to_second(step)?)?;
-    assert_eq!(outcome_of(&step), Some((RecordVersion(2), &own)));
-    Ok(())
-}
-
-fn outcome_of(step: &myko_node::Step) -> Option<(RecordVersion, &Motion)> {
-    match step.outcome.as_ref()? {
-        myko_node::Outcome::Decided { finished, .. } => {
-            Some((finished.version(), &finished.motion))
+    let decided = |step: &Step| motion_of(&last_decided(step.outcomes.clone())?.0);
+    assert_eq!(decided(&step)?, (RecordVersion(1), theirs));
+    // It hands the decision over before it proposes above it.
+    for (to, message) in step.send {
+        if to == second {
+            let answer = w.mesh.node_mut(b)?.answer(first, message)?;
+            if let Some((_, answer)) = answer.send.into_iter().next() {
+                let step = w.mesh.node_mut(a)?.answer(second, answer)?;
+                assert_eq!(decided(&step)?, (RecordVersion(2), own));
+                return Ok(());
+            }
         }
-        _ => None,
     }
+    Err("it goes on to its own".into())
 }
 
-/// A voter that declines says which version is finished. The proposer takes it
-/// only with its proof, and only for the record it asked about.
+/// Whoever brings a finished decision, a node takes it only with its proof,
+/// and only as the next one of its owner's sequence.
 #[test]
-fn a_finished_record_from_a_voter_is_checked() -> Outcome {
+fn a_finished_decision_from_another_is_checked() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
-    let project = w.project;
-    let (one, job) = (Motion::from(&holds("a")?), record(project)?);
-    let step = w
-        .mesh
-        .node_mut(a)?
-        .decide(project, one.clone(), RecordVersion(1))?;
-    let term = step.send[0].1.term().clone();
+    let (project, owner) = (w.project, w.owner);
     let from = w.mesh.node(b)?.id();
-    let finished = |w: &World, motion: &Motion, voters: &[Who]| -> Outcome<Finished> {
-        let ballot = motion.ballot(w.owner, project, RecordVersion(1), ListVersion::FIRST);
-        let votes = voters
-            .iter()
-            .map(|who| {
-                Ok(ballot.vote(
-                    &term.round,
-                    w.mesh.node(*who)?.id(),
-                    UNSEEN,
-                    &w.mesh.key(*who)?,
-                ))
-            })
-            .collect::<Outcome<Vec<_>>>()?;
-        Ok(Finished {
-            motion: motion.clone(),
-            decision: Decision::new(RecordVersion(1), ListVersion::FIRST, term.round, votes),
-        })
+    let founding = myko_entry::DecisionId::founding(&owner);
+    let finished = |w: &World, value: &str, voters: &[Who]| -> Outcome<Finished> {
+        let leaf = w
+            .mesh
+            .leaf(b, owner, project, &holds(value)?, RecordVersion(1))?;
+        let decision = w.mesh.next_decision(b, owner, vec![leaf])?;
+        let proof = w.mesh.proof(b, &decision, founding, voters)?;
+        Ok(Finished { decision, proof })
     };
-    let other = Motion::from(&relaxed("other", HOLDER, b"a")?);
+    let one = finished(&w, "a", &[b, c])?;
+    // The votes are for another decision.
+    let mut other = finished(&w, "b", &[b, c])?;
+    other.proof = one.proof.clone();
+    // It lies above a decision that nobody holds.
+    let mut higher = finished(&w, "c", &[b, c])?;
+    higher.decision = myko_entry::Decision::new(
+        owner,
+        one.decision.id(),
+        myko_entry::Salt([1; 32]),
+        higher.decision.leaves().to_vec(),
+    )
+    .ok_or("one change")?;
+    higher.proof = w.mesh.proof(b, &higher.decision, founding, &[b, c])?;
     for (told, is_taken) in [
-        (finished(&w, &one, &[b])?, false),
-        (finished(&w, &other, &[b, c])?, false),
-        (finished(&w, &one, &[b, c])?, true),
+        (finished(&w, "a", &[b])?, false),
+        (other, false),
+        (higher, false),
+        (one, true),
     ] {
-        let declined = Message::Declined {
-            term: term.clone(),
-            why: Declined::Finished(Box::new(told)),
+        let id = told.decision.id();
+        let message = Message::Decisions {
+            owner,
+            above: vec![told],
         };
-        let step = w.mesh.node_mut(a)?.answer(from, declined)?;
-        assert_eq!(step.outcome.is_some(), is_taken);
-        assert_eq!(w.mesh.node(a)?.newest(&job)?.is_some(), is_taken);
+        let step = w.mesh.node_mut(a)?.answer(from, message)?;
+        assert_eq!(!step.outcomes.is_empty(), is_taken);
+        let newest = w.mesh.node(a)?.newest_decision(owner)?.0;
+        assert_eq!(newest == id, is_taken);
     }
     Ok(())
 }
 
-/// A motion is asked for in the shape of the root's level. When the level
-/// rises before it is decided, it is carried in the shape it was voted in.
+/// A motion is asked for in the shape of the root's level. When it is half
+/// decided and another raises the level, it comes first in the sequence, in
+/// the shape it was voted in. One that nobody voted for is not decided in its
+/// old shape after that.
 #[test]
 fn a_motion_is_asked_for_in_the_shape_of_the_level() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
@@ -758,18 +762,33 @@ fn a_motion_is_asked_for_in_the_shape_of_the_level() -> Outcome {
         .node_mut(a)?
         .decide(project, later.clone(), RecordVersion(1));
     assert!(matches!(early, Err(WriteError::Level(_))), "{early:?}");
+    let old = Motion::from(&holds("a")?);
+    let (a_id, b_id) = (w.mesh.node(a)?.id(), w.mesh.node(b)?.id());
+    let to_b = |step: Step| {
+        let mut sent = step.send.into_iter().filter(|(to, _)| *to == b_id);
+        sent.next().map(|(_, message)| message).ok_or("nothing")
+    };
     let step = w
         .mesh
         .node_mut(a)?
-        .decide(project, Motion::from(&holds("a")?), RecordVersion(1))?;
+        .decide(project, old.clone(), RecordVersion(1))?;
+    let promise = w.mesh.node_mut(b)?.answer(a_id, to_b(step)?)?;
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .answer(b_id, promise.send[0].1.clone())?;
+    let _ = w.mesh.node_mut(b)?.answer(a_id, to_b(step)?)?;
+    // b voted, and its vote is lost. It wants the level, and finishes the
+    // version first.
     let raise = w.mesh.raise(b, project, &[(&note().package, 2)])?;
-    for who in [a, c] {
-        w.mesh.deliver(who, &raise)?;
+    for chain in w.mesh.snapshot(b)?.chains()? {
+        for who in [a, c] {
+            w.mesh.relay(b, who, &chain, None)?;
+        }
     }
-    assert!(matches!(
-        carried(&mut w, a, &[a, b, c], step)?,
-        Some(Learned::Decided { .. })
-    ));
+    assert_eq!(w.mesh.deliver(a, &raise)?, Verdict::Duplicate);
+    let again = w.mesh.node_mut(a)?.decide(project, old, RecordVersion(2));
+    assert!(matches!(again, Err(WriteError::Level(_))), "{again:?}");
     assert_eq!(
         shown(&w, a)?,
         Shown::Older {
@@ -781,7 +800,8 @@ fn a_motion_is_asked_for_in_the_shape_of_the_level() -> Outcome {
         .mesh
         .node_mut(a)?
         .decide(project, later, RecordVersion(2))?;
-    carried(&mut w, a, &[a, b, c], step)?;
+    let learned = w.mesh.carry_messages(a, step, &[b, c])?;
+    last_decided(learned)?;
     assert_eq!(shown(&w, a)?, value("a"));
     Ok(())
 }
@@ -821,6 +841,10 @@ impl Journal for Disk {
         }
         self.commits.set(self.commits.get().saturating_add(1));
         self.inner.commit_noted(batch, notes)
+    }
+
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        self.inner.note(name)
     }
 
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
@@ -891,14 +915,9 @@ impl Counted {
         let mut nodes = Vec::new();
         for voter in 1..=voters {
             let key = Keypair::from_seed(&[voter; 32]);
-            members.push(Member {
-                node: NodeId::of_first_key(&key.public()),
-                key: key.public(),
-                roles: EVERY_ROLE,
-            });
-            nodes.push(Node::open(
+            let node = Node::open(
                 Identity::first(Pen {
-                    key,
+                    key: Keypair::from_seed(&[voter; 32]),
                     signed: Rc::clone(&signed),
                 }),
                 Disk {
@@ -911,12 +930,17 @@ impl Counted {
                     clock: Box::new(Still),
                     entropy: Box::new(Still),
                 },
-            )?);
+            )?;
+            members.push(Member {
+                node: node.id(),
+                key: key.public(),
+                roles: EVERY_ROLE,
+                admission: node.admission(),
+            });
+            nodes.push(node);
         }
         let (owner, first) = nodes[0].found_principal(FoundPrincipal {
             nodes: NodeList::new(members)?,
-            recovery: Vec::new(),
-            undo_window: Millis(0),
         })?;
         let (thing, second) = nodes[0].found_thing(owner, note())?;
         for node in nodes.iter_mut().skip(1) {
@@ -941,28 +965,33 @@ impl Counted {
         let mut step = self.nodes[0].decide(self.root, motion, RecordVersion(version))?;
         let first = self.nodes[0].id();
         let (mut trips, mut messages) = (0, 0);
+        let mut learned = step.outcomes;
         let others = self.nodes.len().div_ceil(2).saturating_sub(1);
+        // A trip is what the first node has to say at once, and the answers.
         while !step.send.is_empty() {
-            trips += 1;
-            assert!(trips < 100, "it asks without end");
             let mut answers = Vec::new();
+            let mut is_asked = false;
             for (to, message) in step.send {
                 let at = self.nodes.iter().position(|node| node.id() == to);
                 let at = at.ok_or("a stranger")?;
                 if at <= others {
-                    messages += 2;
+                    messages += 1;
                     let answer = self.nodes[at].answer(first, message)?;
+                    is_asked |= !answer.send.is_empty();
                     answers.extend(answer.send.into_iter().map(|(_, one)| (to, one)));
                 }
             }
-            step = Step::default();
+            trips += u64::from(is_asked);
+            assert!(trips < 100, "it asks without end");
+            step.send = Vec::new();
             for (from, answer) in answers {
+                messages += 1;
                 let next = self.nodes[0].answer(from, answer)?;
                 step.send.extend(next.send);
-                step.outcome = next.outcome.or(step.outcome);
+                learned.extend(next.outcomes);
             }
         }
-        assert!(matches!(step.outcome, Some(Learned::Decided { .. })));
+        last_decided(learned)?;
         Ok(Cost {
             signatures: self.signed.get().saturating_sub(signed),
             trips,
@@ -994,27 +1023,30 @@ fn what_a_decision_costs() -> Outcome {
     };
     for (voters, first, next) in [
         (1, cost(2, 0, 0, 1), cost(2, 0, 0, 1)),
-        (3, cost(5, 2, 4, 4), cost(3, 1, 2, 3)),
-        (5, cost(7, 2, 8, 6), cost(4, 1, 4, 4)),
+        (3, cost(5, 2, 5, 6), cost(3, 1, 3, 4)),
+        (5, cost(7, 2, 10, 9), cost(4, 1, 6, 6)),
     ] {
         let mut counted = Counted::new(voters)?;
         assert_eq!(counted.decide(1, numbered(1)?)?, first, "{voters} voters");
         assert_eq!(counted.decide(2, numbered(2)?)?, next, "{voters} voters");
-        // A sole voter keeps the count of its signatures beside the entry, and
-        // a proposer of several keeps its round and its vote as well.
+        // Its admission, the count of its signatures, its round and its two
+        // decisions. A proposer of several keeps its vote as well.
         let notes = counted.nodes[0].journal().notes()?;
-        assert_eq!(notes.len(), if voters == 1 { 1 } else { 2 });
+        assert_eq!(notes.len(), if voters == 1 { 5 } else { 6 });
     }
     // Each voter of the majority signs what it reads as well, for each change
     // anew.
     for (voters, first, next) in [
         (1, cost(3, 0, 0, 1), cost(3, 0, 0, 1)),
-        (3, cost(7, 2, 6, 5), cost(5, 2, 4, 4)),
-        (5, cost(10, 2, 12, 8), cost(7, 2, 8, 6)),
+        (3, cost(7, 2, 7, 7), cost(5, 2, 5, 5)),
+        (5, cost(10, 2, 14, 11), cost(7, 2, 10, 8)),
     ] {
         let mut counted = Counted::new(voters)?;
-        assert_eq!(counted.decide(1, level(1)?)?, first, "{voters} voters");
-        assert_eq!(counted.decide(2, level(2)?)?, next, "{voters} voters");
+        let both = (
+            counted.decide(1, level(1)?)?,
+            counted.decide(2, level(2)?)?,
+        );
+        assert_eq!(both, (first, next), "{voters} voters");
     }
     Ok(())
 }
@@ -1030,6 +1062,25 @@ fn asks(messages: &[(NodeId, Message)]) -> Vec<u64> {
         .collect()
 }
 
+impl Counted {
+    fn owner(&self) -> Outcome<PrincipalId> {
+        Ok(self.nodes[0].owner_of(&self.root)?.ok_or("the owner")?)
+    }
+
+    fn prepare(&self, number: u64, proposer: NodeId) -> Outcome<Message> {
+        let owner = self.owner()?;
+        let list = myko_entry::DecisionId::founding(&owner);
+        Ok(Message::Prepare {
+            term: Term {
+                owner,
+                list,
+                round: Round { number, proposer },
+            },
+            finished: list,
+        })
+    }
+}
+
 /// Two voters of three are up, one with a round of number 5 and one with a
 /// round of number 1. They decide, whichever of them proposes. The one ahead
 /// asks the other for each number between, in one try. The one behind goes up
@@ -1038,22 +1089,10 @@ fn asks(messages: &[(NodeId, Message)]) -> Vec<u64> {
 fn a_voter_far_behind_is_brought_up_and_the_two_decide() -> Outcome {
     for (by, tries, trips) in [(0, 1, 7), (1, 5, 6)] {
         let mut counted = Counted::new(3)?;
-        let owner = counted.nodes[0]
-            .owner_of(&counted.root)?
-            .ok_or("the owner")?;
         let third = counted.nodes[2].id();
         for (at, highest) in [(0, 5), (1, 1)] {
             for number in 1..=highest {
-                let term = Term {
-                    owner,
-                    record: record(counted.root)?,
-                    list: ListVersion::FIRST,
-                    round: Round {
-                        number,
-                        proposer: third,
-                    },
-                };
-                let prepare = Message::Prepare { term };
+                let prepare = counted.prepare(number, third)?;
                 let answer = counted.nodes[at].answer(third, prepare)?;
                 assert!(matches!(answer.send[0].1, Message::Promised { .. }));
             }
@@ -1069,7 +1108,7 @@ fn a_voter_far_behind_is_brought_up_and_the_two_decide() -> Outcome {
                 counted.nodes[by].decide(counted.root, motion.clone(), RecordVersion(1))?;
             loop {
                 step.send.retain(|(to, _)| *to == ids[other]);
-                if let Some(Learned::Decided { finished, .. }) = step.outcome {
+                if let Ok((finished, _)) = last_decided(step.outcomes.clone()) {
                     break 'tries finished;
                 }
                 let Some((_, message)) = step.send.first().cloned() else {
@@ -1084,8 +1123,8 @@ fn a_voter_far_behind_is_brought_up_and_the_two_decide() -> Outcome {
             }
         };
         assert_eq!((tried, there_and_back), (tries, trips), "proposer {by}");
-        assert_eq!(decided.motion, motion);
-        assert_eq!(decided.decision.round.number, 6);
+        assert_eq!(motion_of(&decided)?.1, motion);
+        assert_eq!(decided.proof.round.number, 6);
         let all: &[u64] = if by == 0 {
             &[6, 2, 3, 4, 5, 6]
         } else {
@@ -1097,27 +1136,41 @@ fn a_voter_far_behind_is_brought_up_and_the_two_decide() -> Outcome {
 }
 
 /// A voter that asks to finish what others left, when nothing was left,
-/// learns the newest version. Its try is over then and waits for nobody.
+/// finishes the place with nothing in it, since another voter may wait for
+/// that. Its try is over then and waits for nobody. A sole voter that waits
+/// for nothing decides nothing.
 #[test]
 fn a_try_with_nothing_to_finish_is_over() -> Outcome {
     let mut counted = Counted::new(3)?;
     counted.decide(1, numbered(1)?)?;
-    let record = record(counted.root)?;
-    let ids = [0, 1].map(|at| counted.nodes[at].id());
-    let mut asks = counted.nodes[1].finish(record.clone())?;
-    let mut learned = None;
-    while learned.is_none() {
-        asks.send.retain(|(to, _)| *to == ids[0]);
-        let (_, message) = asks.send.pop().ok_or("it asks nobody")?;
-        let answer = counted.nodes[0].answer(ids[1], message)?;
-        let (_, answer) = answer.send.into_iter().next().ok_or("no answer")?;
-        asks = counted.nodes[1].answer(ids[0], answer)?;
-        learned = asks.outcome.take();
+    let owner = counted.owner()?;
+    let place = counted.nodes[0].newest_decision(owner)?.0;
+    let mut wire: std::collections::VecDeque<_> = counted.nodes[1]
+        .finish(owner)?
+        .send
+        .into_iter()
+        .map(|(to, message)| (counted.nodes[1].id(), to, message))
+        .collect();
+    while let Some((from, to, message)) = wire.pop_front() {
+        let Some(node) = counted.nodes[..2].iter_mut().find(|node| node.id() == to) else {
+            continue;
+        };
+        let step = node.answer(from, message)?;
+        wire.extend(step.send.into_iter().map(|(next, one)| (to, next, one)));
     }
-    let newest = counted.nodes[0].newest(&record)?.map(Box::new);
-    assert!(newest.is_some());
-    assert_eq!(learned, Some(Learned::NotNext(newest)));
-    assert_eq!(counted.nodes[1].waiting()?, []);
+    for node in &counted.nodes[..2] {
+        let newest = node.newest_decision(owner)?.0;
+        let finished = node.finished(owner, &newest)?.ok_or("it is held")?;
+        assert_eq!(finished.decision.below(), place);
+        assert_eq!(finished.decision.leaves(), []);
+        assert_eq!(node.waiting()?, []);
+    }
+    let mut alone = Counted::new(1)?;
+    let owner = alone.owner()?;
+    let before = alone.commits.get();
+    let step = alone.nodes[0].finish(owner)?;
+    assert_eq!(step.outcomes, [Learned::Nothing]);
+    assert_eq!(alone.commits.get(), before);
     Ok(())
 }
 
@@ -1129,21 +1182,10 @@ fn a_try_with_nothing_to_finish_is_over() -> Outcome {
 fn a_lying_proposer_pays_a_request_for_each_number() -> Outcome {
     const REQUESTS: u64 = 40;
     let mut counted = Counted::new(3)?;
-    let owner = counted.nodes[0]
-        .owner_of(&counted.root)?
-        .ok_or("the owner")?;
     let liar = counted.nodes[2].id();
     let ask = |counted: &mut Counted, number| -> Outcome<bool> {
-        let term = Term {
-            owner,
-            record: record(counted.root)?,
-            list: ListVersion::FIRST,
-            round: Round {
-                number,
-                proposer: liar,
-            },
-        };
-        let answer = counted.nodes[0].answer(liar, Message::Prepare { term })?;
+        let prepare = counted.prepare(number, liar)?;
+        let answer = counted.nodes[0].answer(liar, prepare)?;
         Ok(matches!(answer.send[0].1, Message::Promised { .. }))
     };
     let (signed, commits) = (counted.signed.get(), counted.commits.get());
@@ -1175,7 +1217,7 @@ fn a_lying_proposer_pays_a_request_for_each_number() -> Outcome {
 fn a_voter_whose_disk_failed_is_silent_until_it_is_opened_again() -> Outcome {
     for failing in 0..4 {
         let mut counted = Counted::new(3)?;
-        let job = record(counted.root)?;
+        let owner = counted.owner()?;
         let motion = Motion::from(&holds("a")?);
         let first = counted.nodes[0].id();
         let step = counted.nodes[0].decide(counted.root, motion.clone(), RecordVersion(1))?;
@@ -1209,10 +1251,7 @@ fn a_voter_whose_disk_failed_is_silent_until_it_is_opened_again() -> Outcome {
                 node.answer(from, message),
                 Err(WriteError::Journal(_))
             ));
-            assert!(matches!(
-                node.finish(job.clone()),
-                Err(WriteError::Journal(_))
-            ));
+            assert!(matches!(node.finish(owner), Err(WriteError::Journal(_))));
             assert!(matches!(
                 node.decide(counted.root, motion, RecordVersion(1)),
                 Err(WriteError::Journal(_))
@@ -1220,7 +1259,7 @@ fn a_voter_whose_disk_failed_is_silent_until_it_is_opened_again() -> Outcome {
             // It shows nothing, neither what it kept before nor what failed.
             assert!(node.failure().is_some());
             assert!(node.waiting().is_err());
-            assert!(node.newest(&job).is_err());
+            assert!(node.newest_decision(owner).is_err());
             break;
         }
     }

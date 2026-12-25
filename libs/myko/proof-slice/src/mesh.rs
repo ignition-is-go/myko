@@ -7,19 +7,20 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, Authority, Ballot, CONTROL, ChainHead, ChainId, Change, Content,
-    Decision, Declined, Delivery, Edit, Entry, FieldEdit, FieldEdits, Following, FoundPrincipal,
-    FoundThing, Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link,
-    ListVersion, MajorityRefused, Mark, Member, Message, Millis, Motion, NodeList, Opens, Payload,
-    Place, PrincipalId, RecordId, RecordVersion, Removal, Removed, Roles, Root, RootKind, Round,
-    RuleSet, Salt, Scope, Seen, Sequence, SignedReads, Signer as _, Signs, StartId, Statement,
-    Subject, Term, ThingId, TypeName, Unsigned, Vote, WallTime,
+    Access, Act, ActsBy, ActsFor, Authority, Ballot, CONTROL, ChainHead, ChainId, Change, Content,
+    Decision, DecisionId, Delivery, Edit, Entry, FieldEdit, FieldEdits, Finished, Following,
+    FoundPrincipal, FoundThing, Grant, Group, Holder, Keypair, Leaf, Lending, LendingAccepted,
+    Lifetime, Link, MajorityRefused, Mark, Member, Message, Motion, NodeId, NodeList, Opened,
+    Opens, Payload, Place, PrincipalId, Promise, Proof, Proposal, PublicKey, RecordChange,
+    RecordId, RecordVersion, Removal, Removed, Roles, Root, RootKind, Round, RuleSet, Salt, Scope,
+    Seen, Sequence, SignedReads, Signer as _, Signs, StartId, Statement, Strict, Subject, Term,
+    ThingId, TypeName, Unsigned, Vote, WallTime, is_majority,
 };
 use myko_journal::{Failure, Journal, MemoryJournal, Record, Shelf};
 use myko_node::{
     Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
-    Migration, Node, Outcome as Learned, Refusal, Shown, Standing, Step, Verdict, WriteError,
-    standing,
+    Migration, Node, Outcome as Learned, Refusal, Removing, Shown, Standing, Step, Verdict,
+    WriteError, standing,
 };
 
 /// What a case returns. A case that reaches a part of the model this build
@@ -260,6 +261,7 @@ impl<J: Disk> Mesh<J> {
             node: node.id(),
             key: node.key(),
             roles,
+            admission: node.admission(),
         })
     }
 
@@ -324,8 +326,6 @@ impl<J: Disk> Mesh<J> {
             .collect::<Outcome<Vec<_>>>()?;
         Ok(self.node_mut(founder)?.found_principal(FoundPrincipal {
             nodes: NodeList::new(members)?,
-            recovery: Vec::new(),
-            undo_window: Millis(0),
         })?)
     }
 
@@ -468,9 +468,90 @@ impl<J: Disk> Mesh<J> {
         Ok(verdicts)
     }
 
+    /// The change `draft` as `record` of its subject, for the next decision of
+    /// `owner` as `at` knows its sequence.
+    pub fn leaf(
+        &self,
+        at: Who,
+        owner: PrincipalId,
+        root: Root,
+        draft: &Draft,
+        record: RecordVersion,
+    ) -> Outcome<Leaf> {
+        let founding = DecisionId::founding(&owner);
+        let motion = Motion::from(draft);
+        let subject = motion.record(root);
+        let (mut last, mut last_in_root) = (None, None);
+        let node = self.node(at)?;
+        let mut below = node.newest_decision(owner)?.0;
+        while let Some(finished) = node.finished(owner, &below)? {
+            for leaf in finished
+                .decision
+                .leaves()
+                .iter()
+                .filter(|leaf| leaf.root == root)
+            {
+                last_in_root.get_or_insert(below);
+                if leaf.record().as_ref() == Some(&subject) {
+                    last.get_or_insert(below);
+                }
+            }
+            below = finished.decision.below();
+        }
+        Ok(Leaf {
+            root,
+            last_in_root: last_in_root.unwrap_or(founding),
+            act: Act::Change(Box::new(RecordChange {
+                last: last.unwrap_or(founding),
+                version: record,
+                motion,
+            })),
+        })
+    }
+
+    /// The decision with these changes that would be next for `owner` as `at`
+    /// knows its sequence.
+    pub fn next_decision(
+        &self,
+        at: Who,
+        owner: PrincipalId,
+        leaves: Vec<Leaf>,
+    ) -> Outcome<Decision> {
+        let below = self.node(at)?.newest_decision(owner)?.0;
+        Ok(Decision::new(owner, below, Salt([6; 32]), leaves)
+            .ok_or("each thing is changed once")?)
+    }
+
+    /// Votes of `voters` for `decision` in round 1, signed with their keys and
+    /// without asking the nodes. It is what voters that break their promises
+    /// sign.
+    pub fn proof(
+        &self,
+        proposer: Who,
+        decision: &Decision,
+        list: DecisionId,
+        voters: &[Who],
+    ) -> Outcome<Proof> {
+        let round = Round {
+            number: 1,
+            proposer: self.node(proposer)?.id(),
+        };
+        let ballot = Ballot {
+            owner: decision.owner(),
+            list,
+            round,
+            decision: decision.id(),
+        };
+        let cast = voters
+            .iter()
+            .map(|who| Ok(ballot.vote(self.node(*who)?.id(), UNSEEN, &self.key(*who)?)))
+            .collect::<Outcome<Vec<_>>>()?;
+        Ok(Proof::new(list, round, cast))
+    }
+
     /// Votes of `voters` for `draft` as `record` of its subject, signed with
-    /// their keys and without asking the nodes. It is what voters that break
-    /// their promises sign. [`Mesh::commit_strict`] asks the nodes.
+    /// their keys and without asking the nodes. [`Mesh::commit_strict`] asks
+    /// the nodes.
     pub fn decide(
         &self,
         owner: PrincipalId,
@@ -479,43 +560,67 @@ impl<J: Disk> Mesh<J> {
         record: RecordVersion,
         voters: &[Who],
     ) -> Outcome<Authority> {
-        let ballot = draft.edit.ballot(
-            owner,
-            root,
-            &draft.ty,
-            &draft.subject,
-            record,
-            ListVersion::FIRST,
-        );
-        let proposer = *voters.first().ok_or("nobody votes")?;
-        let round = Round {
-            number: 1,
-            proposer: self.node(proposer)?.id(),
-        };
-        let cast = voters
-            .iter()
-            .map(|who| Ok(ballot.vote(&round, self.node(*who)?.id(), UNSEEN, &self.key(*who)?)))
-            .collect::<Outcome<Vec<_>>>()?;
-        let decision = Decision::new(record, ListVersion::FIRST, round, cast);
-        let Some(levels) = Motion::from(draft).levels() else {
-            return Ok(Authority::Strict(decision));
-        };
-        let following = Following::below(owner, root, record);
-        let mut ready = voters
-            .iter()
-            .map(|who| {
+        let first = *voters.first().ok_or("nobody votes")?;
+        let list = self.node(first)?.newest_decision(owner)?.1;
+        self.decide_on(first, list, root, draft, record, voters)
+    }
+
+    /// As [`Mesh::decide`] for the owner of `root`, proposed by `first`, with
+    /// votes that are cast as if `list` were in force. `voters` may be empty.
+    pub fn decide_on(
+        &self,
+        first: Who,
+        list: DecisionId,
+        root: Root,
+        draft: &Draft,
+        record: RecordVersion,
+        voters: &[Who],
+    ) -> Outcome<Authority> {
+        let owner = self.owner_of(first, root)?;
+        let mut is_level = false;
+        let mut leaf = self.leaf(first, owner, root, draft, record)?;
+        let mut ready = Vec::new();
+        if let Act::Change(change) = &mut leaf.act
+            && let Some(levels) = change.motion.levels()
+        {
+            is_level = true;
+            let following = Following {
+                owner,
+                root,
+                last: change.last,
+            };
+            for who in voters {
                 let (voter, key) = (self.node(*who)?.id(), self.key(*who)?);
-                Ok(SignedReads::sign(
-                    &following,
-                    voter,
-                    levels.clone(),
-                    UNSEEN,
-                    &key,
-                ))
-            })
-            .collect::<Outcome<Vec<_>>>()?;
-        ready.sort_by_key(|stated| stated.voter);
-        Ok(Authority::Level { decision, ready })
+                ready.push(
+                    SignedReads::sign(&following, voter, levels.clone(), UNSEEN, &key).sealed(),
+                );
+            }
+            ready.sort_by_key(|stated| stated.voter);
+            change.motion.ready.clone_from(&ready);
+        }
+        let decision = self.next_decision(first, owner, vec![leaf])?;
+        let proof = self.proof(first, &decision, list, voters)?;
+        let (leaf, backing) = decision
+            .shown(&proof)
+            .pop()
+            .ok_or("a decision of one change")?;
+        let Act::Change(change) = leaf.act else {
+            return Err("a decision of a change".into());
+        };
+        let strict = Box::new(Strict {
+            last_in_root: leaf.last_in_root,
+            last: change.last,
+            version: change.version,
+            backing,
+        });
+        Ok(if is_level {
+            Authority::Level {
+                decision: strict,
+                ready,
+            }
+        } else {
+            Authority::Strict(strict)
+        })
     }
 
     /// A change signed with `by`'s key that did not pass `by`'s own checks,
@@ -526,13 +631,22 @@ impl<J: Disk> Mesh<J> {
         self.forge_content(by, root, &content)
     }
 
+    /// The name of the newest list of `owner` that an entry at `at` makes. The
+    /// founding when it holds none.
+    pub fn list_known(&self, at: Who, owner: PrincipalId) -> Outcome<DecisionId> {
+        Ok(self
+            .node(at)?
+            .newest_list_of(&owner)?
+            .map_or_else(|| DecisionId::founding(&owner), |(list, _)| list))
+    }
+
     /// The change `by` would write for the root's `owner` as a designated
     /// node.
     pub fn change(&self, by: Who, owner: PrincipalId, draft: Draft) -> Outcome<Change> {
         Ok(Change {
             writer: self.node(by)?.id(),
             made_for: owner,
-            by: ActsBy::Designation(ListVersion::FIRST),
+            by: ActsBy::Designation(self.list_known(by, owner)?),
             group: Group([0; 16]),
             origin: None,
             ty: draft.ty,
@@ -556,7 +670,7 @@ impl<J: Disk> Mesh<J> {
         let mut change = self.change(by, person, draft)?;
         change.by = ActsBy::Grant {
             grant: grant.header().id(),
-            list: ListVersion::FIRST,
+            list: self.list_known(by, person)?,
         };
         Ok(change)
     }
@@ -568,7 +682,7 @@ impl<J: Disk> Mesh<J> {
         owner: PrincipalId,
         root: Root,
         draft: Draft,
-        list: ListVersion,
+        list: DecisionId,
     ) -> Outcome<Entry> {
         let mut change = self.change(by, owner, draft)?;
         change.by = ActsBy::Designation(list);
@@ -650,7 +764,7 @@ impl<J: Disk> Mesh<J> {
         let content = Content::Change(Box::new(Change {
             writer: node.id(),
             made_for: owner,
-            by: ActsBy::Designation(ListVersion::FIRST),
+            by: ActsBy::Designation(self.list_known(by, owner)?),
             group: Group([0; 16]),
             origin: None,
             ty: draft.ty,
@@ -733,9 +847,47 @@ impl<J: Disk> Mesh<J> {
         Ok(self.node(at)?.serves(&root))
     }
 
-    /// Has `proposer` ask for `draft` as `record` and carries every message
-    /// between it and the voters in `reachable`, until none is left. Answers
-    /// what the proposer learned last.
+    /// Carries `step` of `from`, and every message that comes of it, between
+    /// the nodes in `reachable`, until none is left. Answers what `from`
+    /// learned.
+    pub fn carry_messages(
+        &mut self,
+        from: Who,
+        step: Step,
+        reachable: &[Who],
+    ) -> Outcome<Vec<Learned>> {
+        let mut learned = step.outcomes;
+        let start = self.node(from)?.id();
+        let mut wire: VecDeque<_> = step
+            .send
+            .into_iter()
+            .map(|(to, message)| (start, to, message))
+            .collect();
+        let mut nodes = BTreeMap::from([(start, from)]);
+        for who in reachable {
+            nodes.insert(self.node(*who)?.id(), *who);
+        }
+        while let Some((sender, to, message)) = wire.pop_front() {
+            let Some(who) = nodes.get(&to).copied() else {
+                continue;
+            };
+            let message = Message::decode(&message.encode())?;
+            let step = self.node_mut(who)?.answer(sender, message)?;
+            self.audited(who)?;
+            wire.extend(
+                step.send
+                    .into_iter()
+                    .map(|(next, message)| (to, next, message)),
+            );
+            if who == from {
+                learned.extend(step.outcomes);
+            }
+        }
+        Ok(learned)
+    }
+
+    /// Has `proposer` ask for `draft` as `record`, among the nodes in
+    /// `reachable`.
     fn exchange(
         &mut self,
         proposer: Who,
@@ -743,36 +895,67 @@ impl<J: Disk> Mesh<J> {
         draft: &Draft,
         record: RecordVersion,
         reachable: &[Who],
-    ) -> Outcome<Option<Learned>> {
-        let Step { send, outcome } =
-            self.node_mut(proposer)?
-                .decide(root, Motion::from(draft), record)?;
-        let mut learned = outcome;
-        let from = self.node(proposer)?.id();
-        let mut wire: VecDeque<_> = send
-            .into_iter()
-            .map(|(to, message)| (from, to, message))
-            .collect();
-        while let Some((from, to, message)) = wire.pop_front() {
-            for who in reachable.iter().chain([&proposer]) {
-                if self.node(*who)?.id() != to {
-                    continue;
+    ) -> Outcome<Vec<Learned>> {
+        let step = self
+            .node_mut(proposer)?
+            .decide(root, Motion::from(draft), record)?;
+        self.audited(proposer)?;
+        self.carry_messages(proposer, step, reachable)
+    }
+
+    /// Hands every entry of `learned` to each of `to`.
+    fn hand_out(&mut self, learned: &[Learned], from: Who, to: &[Who]) -> Outcome {
+        for outcome in learned {
+            let Learned::Decided { entries, .. } = outcome else {
+                continue;
+            };
+            for who in to.iter().filter(|who| **who != from) {
+                for entry in entries {
+                    self.deliver(*who, entry)?;
                 }
-                let message = Message::decode(&message.encode())?;
-                let step = self.node_mut(*who)?.answer(from, message)?;
-                self.audited(*who)?;
-                wire.extend(
-                    step.send
-                        .into_iter()
-                        .map(|(next, message)| (to, next, message)),
-                );
-                if *who == proposer && step.outcome.is_some() {
-                    learned = step.outcome;
-                }
-                break;
             }
         }
-        Ok(learned)
+        Ok(())
+    }
+
+    /// `by` changes the list of `owner` to `nodes`, among the nodes in
+    /// `reachable`, and hands them the entries. Answers the entries, none when
+    /// it was not decided.
+    pub fn change_list(
+        &mut self,
+        by: Who,
+        owner: PrincipalId,
+        nodes: &[(Who, Roles)],
+        reachable: &[Who],
+    ) -> Outcome<Vec<Entry>> {
+        let nodes = nodes
+            .iter()
+            .map(|(who, roles)| self.member(*who, *roles))
+            .collect::<Outcome<Vec<_>>>()?;
+        let step = self
+            .node_mut(by)?
+            .change_list(owner, NodeList::new(nodes)?)?;
+        self.audited(by)?;
+        let learned = self.carry_messages(by, step, reachable)?;
+        self.hand_out(&learned, by, reachable)?;
+        Ok(entries_of(learned))
+    }
+
+    /// `by` has `key` removed under `root`, among the nodes in `reachable`, and
+    /// hands them the entries.
+    pub fn remove_key(
+        &mut self,
+        by: Who,
+        root: Root,
+        key: PublicKey,
+        removing: Removing,
+        reachable: &[Who],
+    ) -> Outcome<Vec<Entry>> {
+        let step = self.node_mut(by)?.remove_key(root, key, removing)?;
+        self.audited(by)?;
+        let learned = self.carry_messages(by, step, reachable)?;
+        self.hand_out(&learned, by, reachable)?;
+        Ok(entries_of(learned))
     }
 
     /// `proposer` gathers votes from the nodes it can reach and writes the
@@ -786,17 +969,9 @@ impl<J: Disk> Mesh<J> {
         record: RecordVersion,
         reachable: &[Who],
     ) -> Outcome<Commit> {
-        if let Some(Learned::Decided { finished, entry }) =
-            self.exchange(proposer, root, draft, record, reachable)?
-            && finished.version() == record
-            && finished.motion.hash() == Motion::from(draft).hash()
-        {
-            let entry = entry.map(|entry| *entry);
-            for voter in reachable.iter().filter(|voter| **voter != proposer) {
-                if let Some(entry) = &entry {
-                    self.deliver(*voter, entry)?;
-                }
-            }
+        let learned = self.exchange(proposer, root, draft, record, reachable)?;
+        self.hand_out(&learned, proposer, reachable)?;
+        if let Some((_, entry)) = decided(&learned, root, draft, Some(record)) {
             return Ok(Commit {
                 verdict: Verdict::Accepted,
                 entry,
@@ -814,64 +989,84 @@ impl<J: Disk> Mesh<J> {
         })
     }
 
-    /// `voter` votes, or declines because of an earlier vote or because
-    /// the version is finished. The voter is asked for a promise by another
-    /// one, and its answer says what it may vote for.
-    pub fn vote(&mut self, voter: Who, ballot: &Ballot) -> Outcome<Option<Vote>> {
+    /// `voter` votes for `decision`, or answers nothing because of an earlier
+    /// vote or because the place is finished. Another voter asks it for a
+    /// promise and then shows it a whole proposal. The other promises and the
+    /// proposer's vote are signed here without asking their nodes.
+    pub fn vote(&mut self, voter: Who, decision: &Decision) -> Outcome<Option<Vote>> {
+        let owner = decision.owner();
         let node = self.node(voter)?;
-        let list = node.designated(&ballot.owner)?.ok_or("no owner")?;
-        let asks = list
-            .members()
-            .iter()
-            .find(|member| member.roles.votes() && member.node != node.id())
-            .ok_or("no other voter")?
-            .node;
-        let record = RecordId::new(ballot.root, &ballot.ty, &ballot.subject);
-        let mut round = Round {
-            number: 1,
-            proposer: asks,
+        let (id, list) = (node.id(), node.newest_decision(owner)?.1);
+        let nodes = node.list_of(owner)?.ok_or("no owner")?;
+        let mut others: Vec<(NodeId, Keypair)> = Vec::new();
+        for seat in &self.seats {
+            let other = seat.node.id();
+            if other != id
+                && nodes.voter(&other).is_some()
+                && others.iter().all(|(of, _)| *of != other)
+            {
+                others.push((other, Keypair::from_seed(&seat.seed)));
+            }
+        }
+        let (asks, asks_key) = others.first().ok_or("no other voter")?;
+        let mut term = Term {
+            owner,
+            list,
+            round: Round {
+                number: 1,
+                proposer: *asks,
+            },
         };
-        let promised = loop {
-            let term = Term {
-                owner: ballot.owner,
-                record: record.clone(),
-                list: ballot.list,
-                round,
+        let own: Promise = loop {
+            let prepare = Message::Prepare {
+                term,
+                finished: decision.below(),
             };
-            let step = self
-                .node_mut(voter)?
-                .answer(asks, Message::Prepare { term })?;
-            match step.send.into_iter().next() {
-                Some((_, Message::Promised { promised, .. })) => break promised,
-                Some((
-                    _,
-                    Message::Declined {
-                        why: Declined::At(Some(own)),
-                        ..
-                    },
-                )) if own.number >= round.number => {
-                    round.number = own.number.checked_add(1).ok_or("the last round")?;
+            let step = self.node_mut(voter)?.answer(*asks, prepare)?;
+            let mut next = None;
+            for (_, message) in step.send {
+                match message {
+                    Message::Promised { promise, .. } => next = Some(Ok(promise)),
+                    Message::Outranked { own: Some(own), .. } => next = Some(Err(own)),
+                    _ => {}
+                }
+            }
+            match next {
+                Some(Ok(promise)) => break promise,
+                Some(Err(own)) if own.number >= term.round.number => {
+                    term.round.number = own.number.checked_add(1).ok_or("the last round")?;
                 }
                 _ => return Ok(None),
             }
         };
-        let finished = promised
-            .finished
-            .map_or(RecordVersion(0), |finished| finished.version());
-        let is_free = finished < ballot.record
-            && promised.promise.latest.is_none_or(|latest| {
-                latest.record < ballot.record
-                    || latest.record == ballot.record && latest.change == ballot.change
-            });
-        // Its journal counts the promise, so it knows this mark again.
-        let mark = promised.promise.mark;
-        let (id, key) = (self.node(voter)?.id(), self.key(voter)?);
-        Ok(is_free.then(|| ballot.vote(&round, id, mark, &key)))
+        let mut promises = vec![own];
+        for (other, key) in &others {
+            if !is_majority(promises.len(), nodes.voters()) || other == asks {
+                promises.push(term.promise(*other, decision.below(), None, UNSEEN, key));
+            }
+        }
+        promises.sort_by_key(|promise| promise.voter);
+        let proposal = Proposal {
+            term,
+            decision: decision.clone(),
+            promises,
+            vote: term.ballot(decision.id()).vote(*asks, UNSEEN, asks_key),
+        };
+        let step = self
+            .node_mut(voter)?
+            .answer(*asks, Message::Propose(Box::new(proposal)))?;
+        Ok(step
+            .send
+            .into_iter()
+            .find_map(|(_, message)| match message {
+                Message::Voted { vote, .. } => Some(vote),
+                _ => None,
+            }))
     }
 
     /// `draft` decided as `record`, or as the next version that is free, by
-    /// every voter of the root's owner that is a node of this mesh, and
-    /// written by `by`.
+    /// every voter of the root's owner that is a node of this mesh. The entry
+    /// is the proposer's, which is `by` when it is a voter, and `by` holds it.
     ///
     /// Fails with a voter's reason when too few vote.
     pub fn write_decided(
@@ -905,22 +1100,21 @@ impl<J: Disk> Mesh<J> {
         };
         let mut at = record;
         for _ in 0..2 {
-            match self.exchange(proposer, root, draft, at, &voters)? {
-                Some(Learned::Decided {
-                    finished,
-                    entry: Some(entry),
-                }) if finished.motion.hash() == motion.hash() => {
-                    return if proposer == by {
-                        Ok(*entry)
-                    } else {
-                        Ok(self.node_mut(by)?.carry(root, &finished)?)
-                    };
+            let learned = self.exchange(proposer, root, draft, at, &voters)?;
+            if let Some((_, Some(entry))) = decided(&learned, root, draft, None) {
+                if proposer != by {
+                    self.deliver(by, &entry)?;
                 }
-                Some(Learned::NotNext(Some(newest))) => {
-                    at = newest.version().next().ok_or("the last version")?;
-                }
-                _ => break,
+                return Ok(entry);
             }
+            let newest = learned.iter().find_map(|learned| match learned {
+                Learned::NotNext { last, .. } => Some(last.version),
+                _ => None,
+            });
+            let Some(newest) = newest else {
+                break;
+            };
+            at = newest.next().ok_or("the last version")?;
         }
         Err(reason.map_or_else(
             || "the voters did not decide it".into(),
@@ -1236,6 +1430,51 @@ impl<J: Disk> Mesh<J> {
         change.by = ActsBy::Statement(evidence.header().id());
         self.forge_content(by, root, &Content::Change(Box::new(change)))
     }
+}
+
+fn entries_of(learned: Vec<Learned>) -> Vec<Entry> {
+    learned
+        .into_iter()
+        .filter_map(|learned| match learned {
+            Learned::Decided { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The decision in `learned` that makes `draft` the change of its record, and
+/// the entry that carries it.
+pub fn decided(
+    learned: &[Learned],
+    root: Root,
+    draft: &Draft,
+    version: Option<RecordVersion>,
+) -> Option<(Finished, Option<Entry>)> {
+    let motion = Motion::from(draft);
+    let record: RecordId = motion.record(root);
+    learned.iter().find_map(|learned| {
+        let Learned::Decided { finished, entries } = learned else {
+            return None;
+        };
+        let is_it = finished.decision.leaves().iter().any(|leaf| {
+            leaf.record().as_ref() == Some(&record)
+                && matches!(&leaf.act, Act::Change(change)
+                    if version.is_none_or(|version| change.version == version)
+                        && change.motion.edit == motion.edit)
+        });
+        let entry = entries.iter().find(|entry| {
+            matches!(entry.open(), Ok(Opened::Content(Content::Change(change)))
+                if Motion::of(&change).record(root) == record)
+        });
+        is_it.then(|| ((**finished).clone(), entry.cloned()))
+    })
+}
+
+/// The name of a list that no node of a mesh ever holds.
+pub fn unknown_list() -> Outcome<DecisionId> {
+    let nobody = format!("principal-blake3:{}", "ee".repeat(32));
+    Ok(DecisionId::founding(&PrincipalId::parse(&nobody)?))
 }
 
 /// An entry as the head of its chain.

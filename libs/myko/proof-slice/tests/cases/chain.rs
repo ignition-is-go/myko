@@ -1,5 +1,5 @@
 use myko_entry::{
-    Content, Delivery, Entry, Link, ListVersion, Opened, Place, Receipt, Root, Salt, Sealed,
+    Content, DecisionId, Delivery, Entry, Link, Opened, Place, Receipt, Root, Salt, Sealed,
     WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
@@ -580,7 +580,7 @@ fn relay_hiding_newest_entries() -> Outcome {
         &Content::Receipt(
             Receipt::new(
                 w.owner,
-                ListVersion::FIRST,
+                DecisionId::founding(&w.owner),
                 w.mesh.node(stranger)?.id(),
                 vec![head_of(&newest)?],
                 WallTime(0),

@@ -8,9 +8,9 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, Content, EntityRef, Entry, EntryId, Grant, Holder, Lending,
-    LendingAccepted, Link, ListVersion, NodeKey, Opens, Place, PrincipalId, Receipt, Removal,
-    Removed, Root, Scope, Statement, Subject, TypeName, WallTime,
+    Access, ActsBy, ActsFor, Content, DecisionId, EntityRef, Entry, EntryId, Grant, Holder,
+    Lending, LendingAccepted, Link, NodeKey, Opens, Place, PrincipalId, Receipt, Removal, Removed,
+    Root, Scope, Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Draft, Lapse, Missing, Refusal, Verdict, WriteError};
@@ -98,7 +98,7 @@ fn receipt_at(w: &World, by: Who, heads: &[&Entry], time: u64) -> Outcome<Entry>
         .collect::<Outcome<Vec<_>>>()?;
     let receipt = Receipt::new(
         w.owner,
-        ListVersion::FIRST,
+        DecisionId::founding(&w.owner),
         w.mesh.node(by)?.id(),
         heads,
         WallTime(time),

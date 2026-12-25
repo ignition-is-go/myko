@@ -43,6 +43,10 @@ impl Journal for Counting {
         self.inner.commit_noted(batch, notes)
     }
 
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        self.inner.note(name)
+    }
+
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.inner.notes()
     }

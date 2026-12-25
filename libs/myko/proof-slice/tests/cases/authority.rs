@@ -1,4 +1,4 @@
-use myko_entry::{Content, ListVersion, Opened, Receipt, RecordVersion, Root, TypeName, WallTime};
+use myko_entry::{Content, DecisionId, Opened, Receipt, RecordVersion, Root, TypeName, WallTime};
 use myko_journal::Shelf;
 use myko_node::{Draft, Lapse, Refusal, Verdict};
 use myko_proof_slice::{EVERY_ROLE, EdgeAttempt, Outcome, World, head_of, note, relaxed};
@@ -297,7 +297,7 @@ fn late_write() -> Outcome {
         &Content::Receipt(
             Receipt::new(
                 w.owner,
-                ListVersion::FIRST,
+                DecisionId::founding(&w.owner),
                 w.mesh.node(stranger)?.id(),
                 vec![head_of(&late)?],
                 WallTime(950),

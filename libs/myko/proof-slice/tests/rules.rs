@@ -5,14 +5,14 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, Change, Content, Decision, Delivery, Entry, Finish,
-    FinishedTransactions, Lifetime, Link, ListVersion, Opened, Place, Receipt, RecordVersion,
-    Roles, Root, Round, Sequence, SignedHeader, Signs, Unverified,
+    ActsBy, Authority, ChainHead, Change, Content, Decision, DecisionId, Delivery, Entry, Finish,
+    FinishedTransactions, Lifetime, Link, Opened, Place, Receipt, RecordVersion, Roles, Root,
+    Round, Sequence, SignedHeader, Signs, Unverified,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
 use myko_proof_slice::{
-    EVERY_ROLE, Outcome, Who, World, garble, head_of, note, relaxed, renew, tamper,
+    EVERY_ROLE, Outcome, Who, World, garble, head_of, note, relaxed, renew, tamper, unknown_list,
 };
 
 const RECEIPTS_ONLY: Roles = Roles {
@@ -54,7 +54,7 @@ fn a_nodes_own_write_that_it_would_not_accept_is_not_kept() -> Outcome {
     assert_eq!(
         error.downcast_ref::<WriteError>(),
         Some(&WriteError::NotAccepted(Verdict::Refused(
-            Refusal::NotDesignated
+            Refusal::NotOnAnyList
         )))
     );
     let journal = w.mesh.node(outsider)?.journal();
@@ -155,7 +155,7 @@ fn content_of_an_unknown_kind_waits_and_malformed_content_is_refused() -> Outcom
     let rename = |content: &mut Vec<u8>| {
         if let Some(at) = content
             .windows(13)
-            .position(|window| window == b"myko/change/5")
+            .position(|window| window == b"myko/change/6")
         {
             content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
         }
@@ -286,7 +286,7 @@ fn a_node_says_only_of_its_own_chain_that_a_transaction_is_at_its_end() -> Outco
     )?;
     assert_eq!(
         w.mesh.deliver(peer, &forged)?,
-        Verdict::Refused(Refusal::NotDesignated)
+        Verdict::Refused(Refusal::NotOnAnyList)
     );
     Ok(())
 }
@@ -316,7 +316,7 @@ fn a_receipt_from_a_member_that_signs_none_is_refused() -> Outcome {
     let receipt = Content::Receipt(
         Receipt::new(
             w.owner,
-            ListVersion::FIRST,
+            DecisionId::founding(&w.owner),
             w.mesh.node(silent)?.id(),
             Vec::new(),
             myko_entry::WallTime(0),
@@ -334,7 +334,7 @@ fn a_receipt_from_a_member_that_signs_none_is_refused() -> Outcome {
 #[test]
 fn evidence_under_a_later_list_version_is_not_judged() -> Outcome {
     let (mut w, [writer, peer]) = World::pair()?;
-    let later = ListVersion::FIRST.next().ok_or("two")?;
+    let later = unknown_list()?;
     let receipt = Content::Receipt(
         Receipt::new(
             w.owner,
@@ -348,7 +348,7 @@ fn evidence_under_a_later_list_version_is_not_judged() -> Outcome {
     let forged = w.mesh.forge_content(writer, w.project, &receipt)?;
     assert_eq!(
         w.mesh.deliver(peer, &forged)?,
-        Verdict::Unjudged(Missing::ListChange)
+        Verdict::Pending(Awaiting::List(unknown_list()?))
     );
     Ok(())
 }
@@ -402,13 +402,13 @@ fn a_designation_under_a_later_list_version_is_not_judged() -> Outcome {
     let mut change = w
         .mesh
         .change(writer, w.owner, relaxed("note", "t", b"x")?)?;
-    change.by = ActsBy::Designation(ListVersion::FIRST.next().ok_or("two")?);
+    change.by = ActsBy::Designation(unknown_list()?);
     let forged = w
         .mesh
         .forge_content(writer, w.project, &Content::Change(Box::new(change)))?;
     assert_eq!(
         w.mesh.deliver(peer, &forged)?,
-        Verdict::Unjudged(Missing::ListChange)
+        Verdict::Pending(Awaiting::List(unknown_list()?))
     );
     Ok(())
 }
@@ -416,24 +416,18 @@ fn a_designation_under_a_later_list_version_is_not_judged() -> Outcome {
 #[test]
 fn a_decision_under_a_later_list_version_is_not_judged() -> Outcome {
     let (mut w, [writer, peer]) = World::pair()?;
-    let mut change = w
-        .mesh
-        .change(writer, w.owner, relaxed("note", "t", b"x")?)?;
-    change.authority = Authority::Strict(Decision::new(
-        RecordVersion(1),
-        ListVersion::FIRST.next().ok_or("two")?,
-        Round {
-            number: 1,
-            proposer: change.writer,
-        },
-        Vec::new(),
-    ));
+    let mut draft = relaxed("note", "t", b"x")?;
+    let first = RecordVersion(1);
+    draft.authority =
+        w.mesh
+            .decide_on(writer, unknown_list()?, w.project, &draft, first, &[writer])?;
+    let change = w.mesh.change(writer, w.owner, draft)?;
     let forged = w
         .mesh
         .forge_content(writer, w.project, &Content::Change(Box::new(change)))?;
     assert_eq!(
         w.mesh.deliver(peer, &forged)?,
-        Verdict::Unjudged(Missing::ListChange)
+        Verdict::Pending(Awaiting::List(unknown_list()?))
     );
     Ok(())
 }
@@ -445,7 +439,7 @@ fn a_receipt_for_another_owner_is_refused() -> Outcome {
     let receipt = Content::Receipt(
         Receipt::new(
             other,
-            ListVersion::FIRST,
+            DecisionId::founding(&other),
             w.mesh.node(writer)?.id(),
             Vec::new(),
             myko_entry::WallTime(0),
@@ -515,7 +509,7 @@ fn content_of_an_unknown_kind_is_content_the_node_lacks() -> Outcome {
     let rename = |content: &mut Vec<u8>| {
         if let Some(at) = content
             .windows(13)
-            .position(|window| window == b"myko/change/5")
+            .position(|window| window == b"myko/change/6")
         {
             content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
         }
@@ -576,7 +570,7 @@ fn a_receipt_ends_before_what_its_signer_cannot_judge() -> Outcome {
     let rename = |content: &mut Vec<u8>| {
         if let Some(at) = content
             .windows(13)
-            .position(|window| window == b"myko/change/5")
+            .position(|window| window == b"myko/change/6")
         {
             content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
         }
@@ -587,7 +581,7 @@ fn a_receipt_ends_before_what_its_signer_cannot_judge() -> Outcome {
     let garbled = tamper(&good, &key, |_| {}, garble)?;
     let whole = |entry: Entry| Delivery::Full(entry).encode();
     let mut on_a_later_list = own(&w, b"later")?;
-    let later = ListVersion::FIRST.next().ok_or("a second list")?;
+    let later = unknown_list()?;
     on_a_later_list.by = ActsBy::Designation(later);
     let on_a_later_list = whole(next(&w, on_a_later_list)?);
     let grant = w.mesh.grant(granter, w.project, writer, "note")?;

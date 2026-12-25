@@ -680,6 +680,10 @@ pub mod held {
             Ok(())
         }
 
+        fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+            self.read(|journal| journal.note(name))
+        }
+
         fn notes(&self) -> Result<Vec<Note>, JournalError> {
             self.read(MemoryJournal::notes)
         }

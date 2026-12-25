@@ -5,8 +5,8 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    Access, ActsBy, Content, Delivery, Entry, EntryId, Grant, Holder, Lending, LendingAccepted,
-    Link, Opened, Place, PrincipalId, Removal, Removed, Root, Scope, Statement,
+    Access, ActsBy, ActsFor, Content, Delivery, Entry, EntryId, Grant, Holder, Lending,
+    LendingAccepted, Link, Opened, Place, PrincipalId, Removal, Removed, Root, Scope, Statement,
 };
 use myko_node::{Awaiting, Lapse, Refusal, Standing, Verdict, WriteError};
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
@@ -527,11 +527,21 @@ fn a_chain_goes_on_past_a_right_that_is_refused_for_good() -> Outcome {
         }))))
     };
     let content = grant(writer)?;
-    // The writer grants itself what it wants. A stranger does so as well, and
-    // nothing here names the stranger.
-    let own = s.w.mesh.forge_content(writer, root, &content)?;
+    // The writer says under this root that it speaks for a principal that does
+    // not own it. A stranger does so as well, and nothing here names the
+    // stranger.
     let stranger = s.w.mesh.start("stranger")?;
-    let strange = s.w.mesh.forge_content(stranger, root, &content)?;
+    let (principal, _) =
+        s.w.mesh
+            .found_principal(stranger, &[(stranger, EVERY_ROLE)])?;
+    let misplaced = Content::Statement(Box::new(Statement::ActsFor(ActsFor {
+        node: s.w.mesh.node(writer)?.id(),
+        principal,
+        not_before: None,
+        not_after: None,
+    })));
+    let own = s.w.mesh.forge_content(writer, root, &misplaced)?;
+    let strange = s.w.mesh.forge_content(stranger, root, &misplaced)?;
     let between = after(&s.w, s.remover, &s.statement, &content)?;
     let lost = after(&s.w, s.remover, &between, &content)?;
     let under = |s: &Allowed, last: &Entry, on: &Entry| -> Outcome<Entry> {

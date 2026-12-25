@@ -11,7 +11,7 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    Access, ActsFor, Content, Entry, Grant, Holder, Lending, Link, ListVersion, Opens, Place,
+    Access, ActsFor, Content, DecisionId, Entry, Grant, Holder, Lending, Link, Opens, Place,
     PrincipalId, Receipt, Roles, Root, Scope, Signer as _, Signs, Statement, WallTime,
 };
 use myko_journal::Shelf;
@@ -172,7 +172,7 @@ impl Timed {
     fn receipt(&mut self, time: u64) -> Outcome<Entry> {
         let receipt = Receipt::new(
             self.owner,
-            ListVersion::FIRST,
+            DecisionId::founding(&self.owner),
             self.w.mesh.node(self.signer)?.id(),
             vec![head_of(&self.write)?],
             WallTime(time),
@@ -318,7 +318,7 @@ fn a_receipt_under_another_root_decides_no_expiry() -> Outcome {
     // sits under the owner's own root, and the write under the project.
     let receipt = Receipt::new(
         t.owner,
-        ListVersion::FIRST,
+        DecisionId::founding(&t.owner),
         t.w.mesh.node(t.signer)?.id(),
         vec![head_of(&t.write)?],
         WallTime(START + 50),
@@ -438,8 +438,14 @@ fn a_signer_with_no_vote_expires_nothing_by_a_fork_once_a_voter_named_its_receip
             .map(|entry| head_of(entry))
             .collect::<Outcome<Vec<_>>>()?;
         let node = w.mesh.node(by)?.id();
-        let receipt = Receipt::new(w.owner, ListVersion::FIRST, node, heads, WallTime(time))
-            .ok_or("a receipt names each chain once")?;
+        let receipt = Receipt::new(
+            w.owner,
+            DecisionId::founding(&w.owner),
+            node,
+            heads,
+            WallTime(time),
+        )
+        .ok_or("a receipt names each chain once")?;
         Ok(Content::Receipt(receipt))
     };
     let after = |by: Who, last: &Entry, content: &Content| -> Outcome<Entry> {

@@ -11,10 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Access, ActsBy, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    EntityRef, EntryId, Following, FoundPrincipal, Holder, ListVersion, Member, NodeId, NodeList,
-    Opened, Place, PrincipalId, PublicKey, Receipt, RecordVersion, Removal, Removed, Root, RuleSet,
-    Sequence, Statement, Subject, TypeName, WallTime,
+    Access, Act, ActsBy, CONTROL, ChainHead, ChainId, Change, Content, Control, Decided,
+    DecisionId, Delivery, Durable, EntityRef, EntryId, Following, FoundPrincipal, Holder,
+    KeyRemoval, Member, Motion, NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Receipt,
+    Removal, Removed, Root, RuleSet, Sequence, Statement, Subject, TypeName, WallTime,
 };
 use myko_node::{Standing, Verdict};
 
@@ -130,10 +130,19 @@ pub fn next_receipt<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Right {
     Yes,
-    /// Whatever arrives.
+    /// Whatever arrives, and whatever later list is made.
     Never,
     /// An entry that is lacking decides, or a rule that is not built.
     Unknown,
+}
+
+/// Where an entry lies against the decided removals of its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    No,
+    /// An entry that is not linked here decides.
+    Unknown,
+    Yes,
 }
 
 impl Set {
@@ -198,6 +207,7 @@ impl Set {
             .all
             .values()
             .filter(|one| one.root == root && self.in_chain.contains(&one.id) && self.names(one))
+            .filter(|one| self.key_removals(one.chain).is_empty())
             .map(|one| one.chain)
             .collect();
         for chain in chains {
@@ -231,7 +241,7 @@ impl Set {
             // that is more.
             let before = self
                 .receipts(root)
-                .filter(|(signed, _)| signed.chain == own && !self.past_a_fork(signed))
+                .filter(|(signed, _)| signed.chain == own && self.speaks(signed))
                 .filter_map(|(_, receipt)| Self::head_of(receipt, chain).copied())
                 .filter(|_| self.is_split_at(chain, u64::MAX));
             said.heads
@@ -240,7 +250,7 @@ impl Set {
         for chain in said.left_out.keys() {
             let furthest = self
                 .receipts(root)
-                .filter(|(signed, _)| signed.chain == own && !self.past_a_fork(signed))
+                .filter(|(signed, _)| signed.chain == own && self.speaks(signed))
                 .filter_map(|(signed, receipt)| {
                     Some((signed.number, Self::head_of(receipt, *chain)?, receipt.time))
                 })
@@ -297,39 +307,46 @@ impl Set {
         {
             return Right::Never;
         }
-        let knows = |principal| self.principal(principal).is_some();
-        if let Content::FoundThing(founding) = says {
-            return if knows(founding.owner) {
-                Right::Never
-            } else {
-                Right::Unknown
-            };
+        // A founding names no list, so a later one may name its signer.
+        if matches!(says, Content::FoundThing(_)) {
+            return Right::Unknown;
         }
         let Some(owner) = self.owner(one.root) else {
             return Right::Unknown;
         };
         match says {
-            Content::Receipt(receipt) if receipt.list == ListVersion::FIRST => Right::Never,
-            Content::Statement(statement) => match &**statement {
-                Statement::Grant(_) | Statement::ActsFor(_) => Right::Never,
-                Statement::Lending(lending)
-                    if lending.borrower != owner || knows(lending.lender) =>
-                {
+            Content::Receipt(receipt)
+                if receipt.owner != owner || self.list(owner, receipt.list).is_some() =>
+            {
+                Right::Never
+            }
+            Content::Decided(decided) => {
+                let is_misplaced = decided.owner != owner
+                    || decided.leaf.root != one.root
+                    || matches!(decided.leaf.act, Act::List(_))
+                        && one.root != Root::Principal(owner);
+                let can_tell = !matches!(decided.leaf.act, Act::Unknown(_))
+                    && self.list(owner, decided.backing.proof.list).is_some();
+                if is_misplaced || can_tell {
                     Right::Never
+                } else {
+                    Right::Unknown
                 }
-                Statement::LendingAccepted(_) if !self.votes(owner, one.key) => Right::Never,
-                Statement::LendingAccepted(accepted) => {
+            }
+            // Who signs a statement is asked of every list, so a later one may
+            // still allow it.
+            Content::Statement(statement) => match &**statement {
+                Statement::ActsFor(acts) if acts.principal != owner => Right::Never,
+                Statement::Lending(lending) if lending.borrower != owner => Right::Never,
+                Statement::LendingAccepted(accepted) if self.votes(owner, one.key) => {
                     self.never_a_statement(one, accepted.lending)
                 }
                 Statement::Removal(removal) => {
                     let Removed::Statement(removed) = removal.removes;
-                    if matches!(
-                        self.statement(one.root, removed),
-                        Some(Statement::NodeKey(_))
-                    ) {
-                        Right::Unknown
-                    } else {
-                        self.never_a_statement(one, removed)
+                    match self.statement(one.root, removed) {
+                        Some(Statement::Removal(_)) => Right::Never,
+                        Some(_) => Right::Unknown,
+                        None => self.never_a_statement(one, removed),
                     }
                 }
                 _ => Right::Unknown,
@@ -357,30 +374,27 @@ impl Set {
 
     fn right_to_change(&self, one: &One, change: &Change, owner: PrincipalId) -> Right {
         let its_first_key = NodeId::of_first_key(&one.key) == change.writer;
-        let listed = |principal| {
-            self.member(principal, one.key)
-                .is_some_and(|member| member.node == change.writer)
-        };
-        let decided = change
-            .authority
-            .decision()
-            .is_some_and(|decision| decision.list != ListVersion::FIRST);
+        let listed = |principal| self.lists_key(principal, one.key, |it| it.node == change.writer);
         if self.may_change(one, change, owner) {
-            // The votes are lacking, or are of a later list.
-            return if decided {
-                Right::Unknown
-            } else {
+            // The votes are lacking, or are of a list that is not held.
+            let can_tell = change
+                .authority
+                .decision()
+                .is_none_or(|strict| self.list(owner, strict.backing.proof.list).is_some());
+            return if can_tell {
                 Right::Never
+            } else {
+                Right::Unknown
             };
         }
         match change.by {
             ActsBy::Designation(_) if change.made_for != owner => Right::Never,
-            ActsBy::Designation(list) if list != ListVersion::FIRST => Right::Unknown,
+            ActsBy::Designation(list) if self.list(owner, list).is_none() => Right::Unknown,
             ActsBy::Designation(_) => Right::Never,
             ActsBy::Grant { grant, list } => {
-                if list != ListVersion::FIRST || self.principal(change.made_for).is_none() {
+                if self.list(change.made_for, list).is_none() {
                     Right::Unknown
-                } else if listed(change.made_for) {
+                } else if self.on_list(change.made_for, list, one.key, change.writer) {
                     self.never_a_statement(one, grant)
                 } else {
                     Right::Never
@@ -523,29 +537,71 @@ impl Set {
         }
     }
 
-    fn member(&self, principal: PrincipalId, key: PublicKey) -> Option<&Member> {
-        self.principal(principal)?
-            .nodes
-            .members()
-            .iter()
-            .find(|member| member.key == key)
+    /// Every list of `principal` that something permitted makes, by the
+    /// decision that made it.
+    fn lists(&self, principal: PrincipalId) -> BTreeMap<DecisionId, &NodeList> {
+        let Some(founding) = self.principal(principal) else {
+            return BTreeMap::new();
+        };
+        self.said()
+            .filter(|(one, _)| one.root == Root::Principal(principal))
+            .filter_map(|(_, content)| match content {
+                Content::Decided(decided) => match &decided.leaf.act {
+                    Act::List(change) => Some((decided.decision(), &change.nodes)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .chain([(DecisionId::founding(&principal), &founding.nodes)])
+            .collect()
+    }
+
+    fn list(&self, principal: PrincipalId, name: DecisionId) -> Option<&NodeList> {
+        self.lists(principal).get(&name).copied()
+    }
+
+    /// Whether this list names `key` as the key of `node`.
+    fn on_list(&self, of: PrincipalId, name: DecisionId, key: PublicKey, node: NodeId) -> bool {
+        self.list(of, name).is_some_and(|nodes| {
+            nodes
+                .members()
+                .iter()
+                .any(|member| member.key == key && member.node == node)
+        })
+    }
+
+    /// Whether any list of `principal` names `key` as such a member.
+    fn lists_key(&self, of: PrincipalId, key: PublicKey, which: impl Fn(&Member) -> bool) -> bool {
+        self.lists(of)
+            .values()
+            .flat_map(|nodes| nodes.members())
+            .any(|member| member.key == key && which(member))
     }
 
     fn votes(&self, principal: PrincipalId, key: PublicKey) -> bool {
-        self.member(principal, key)
-            .is_some_and(|member| member.roles.votes())
+        self.lists_key(principal, key, |member| member.roles.votes())
+    }
+
+    /// Whether a voter of the list that the receipt names signed it.
+    fn is_a_voters(&self, signed: &One, receipt: &Receipt) -> bool {
+        self.list(receipt.owner, receipt.list).is_some_and(|nodes| {
+            nodes
+                .members()
+                .iter()
+                .any(|member| member.key == signed.key && member.roles.votes())
+        })
     }
 
     /// Whether something permitted under the entry's root names its signer.
     fn names(&self, one: &One) -> bool {
         let node = NodeId::of_first_key(&one.key);
         self.owner(one.root)
-            .is_some_and(|owner| self.member(owner, one.key).is_some())
+            .is_some_and(|owner| self.lists_key(owner, one.key, |_| true))
             || self.stated(one.root).any(|(_, statement)| match statement {
                 Statement::ActsFor(acts) => acts.node == node,
                 Statement::Grant(grant) => match grant.holder {
                     Holder::Node(holder) => holder == node,
-                    Holder::Principal(holder) => self.member(holder, one.key).is_some(),
+                    Holder::Principal(holder) => self.lists_key(holder, one.key, |_| true),
                 },
                 Statement::LendingAccepted(accepted) => {
                     match self.statement(one.root, accepted.lending) {
@@ -564,6 +620,7 @@ impl Set {
     fn names_itself(&self, one: &One) -> bool {
         match &one.says {
             Some(Content::FoundPrincipal(_) | Content::FoundThing(_)) => true,
+            Some(Content::Decided(decided)) => matches!(decided.leaf.act, Act::List(_)),
             Some(Content::Statement(statement)) => match &**statement {
                 Statement::Lending(_) => true,
                 Statement::Removal(removal) => {
@@ -585,7 +642,9 @@ impl Set {
         };
         match says {
             Content::FoundPrincipal(_) => return true,
-            Content::FoundThing(founding) => return self.member(founding.owner, one.key).is_some(),
+            Content::FoundThing(founding) => {
+                return self.lists_key(founding.owner, one.key, |_| true);
+            }
             _ => {}
         }
         let Some(owner) = self.owner(one.root) else {
@@ -594,15 +653,17 @@ impl Set {
         match says {
             Content::Receipt(receipt) => {
                 receipt.owner == owner
-                    && receipt.list == ListVersion::FIRST
-                    && self.member(owner, one.key).is_some_and(|member| {
-                        member.node == receipt.signer && member.roles.signs_receipts()
-                    })
+                    && self.on_list(owner, receipt.list, one.key, receipt.signer)
+                    && self
+                        .list(owner, receipt.list)
+                        .and_then(|nodes| nodes.member(&receipt.signer))
+                        .is_some_and(|member| member.roles.signs_receipts())
             }
+            Content::Decided(decided) => self.may_carry(one, decided, owner),
             Content::Statement(statement) => self.may_state(one, statement, owner),
-            Content::FinishedTransactions(finished) => self
-                .member(owner, one.key)
-                .is_some_and(|member| member.node == finished.writer),
+            Content::FinishedTransactions(finished) => {
+                self.lists_key(owner, one.key, |member| member.node == finished.writer)
+            }
             Content::Change(change) => {
                 change.is_at_one_level()
                     && Control::of(change).is_ok()
@@ -624,8 +685,9 @@ impl Set {
                 lending.borrower == owner
                     && self.votes(lending.lender, one.key)
                     && self
-                        .principal(lending.lender)
-                        .is_some_and(|lender| lender.nodes.member(&lending.node).is_some())
+                        .lists(lending.lender)
+                        .values()
+                        .any(|nodes| nodes.member(&lending.node).is_some())
             }
             Statement::LendingAccepted(accepted) => {
                 self.votes(owner, one.key)
@@ -645,18 +707,29 @@ impl Set {
         }
     }
 
-    fn may_change(&self, one: &One, change: &Change, owner: PrincipalId) -> bool {
-        let listed = |principal| {
-            self.member(principal, one.key)
-                .is_some_and(|member| member.node == change.writer)
+    /// Whether the votes of a majority stand behind what a decision says of
+    /// this root, whoever signed the entry.
+    fn may_carry(&self, one: &One, decided: &Decided, owner: PrincipalId) -> bool {
+        let is_in_place = match &decided.leaf.act {
+            Act::Unknown(_) => false,
+            Act::List(_) => one.root == Root::Principal(owner),
+            _ => true,
         };
+        is_in_place
+            && decided.owner == owner
+            && decided.leaf.root == one.root
+            && self
+                .list(owner, decided.backing.proof.list)
+                .is_some_and(|nodes| decided.backing.verify(owner, &decided.leaf, nodes).is_ok())
+    }
+
+    fn may_change(&self, one: &One, change: &Change, owner: PrincipalId) -> bool {
+        let listed = |principal| self.lists_key(principal, one.key, |it| it.node == change.writer);
+        let on = |principal, list| self.on_list(principal, list, one.key, change.writer);
         match change.by {
-            ActsBy::Designation(list) => {
-                list == ListVersion::FIRST && change.made_for == owner && listed(owner)
-            }
+            ActsBy::Designation(list) => change.made_for == owner && on(owner, list),
             ActsBy::Grant { grant, list } => {
-                list == ListVersion::FIRST
-                    && listed(change.made_for)
+                on(change.made_for, list)
                     && matches!(self.statement(one.root, grant), Some(Statement::Grant(grant))
                         if grant.holder == Holder::Principal(change.made_for)
                             && grant.allows(Access::Write, &change.ty, &change.subject))
@@ -686,14 +759,11 @@ impl Set {
         let Some(decision) = change.authority.decision() else {
             return true;
         };
-        let ballot = change.ballot(owner, one.root, decision.record, decision.list);
-        decision.list == ListVersion::FIRST
-            && self.principal(owner).is_some_and(|founding| {
-                founding
-                    .nodes
-                    .verify_majority(&ballot, &decision.round, decision.votes())
-                    .is_ok()
-                    && says_who_reads(change, owner, one.root, &founding.nodes)
+        let leaf = decision.leaf(one.root, Motion::of(change));
+        self.list(owner, decision.backing.proof.list)
+            .is_some_and(|nodes| {
+                decision.backing.verify(owner, &leaf, nodes).is_ok()
+                    && says_who_reads(change, owner, one.root, nodes)
             })
     }
 
@@ -712,7 +782,7 @@ impl Set {
             .filter_map(|(other, content)| match content {
                 Content::Change(other_change) => match other_change.authority.decision() {
                     Some(decision) if same_record(change, other_change) => {
-                        Some((other, other_change, decision.record))
+                        Some((other, other_change, decision.version))
                     }
                     _ => None,
                 },
@@ -721,9 +791,9 @@ impl Set {
             .collect();
         others
             .iter()
-            .any(|(_, _, version)| *version > decision.record)
+            .any(|(_, _, version)| *version > decision.version)
             && others.iter().any(|(other, other_change, version)| {
-                *version == decision.record
+                *version == decision.version
                     && (other.number, other.id) < (one.number, one.id)
                     && other_change.ty == change.ty
                     && other_change.subject == change.subject
@@ -753,76 +823,140 @@ impl Set {
         receipt.heads().iter().find(|head| head.chain == chain)
     }
 
-    /// Below the fork of its chain, or covered by a majority of the owner's
-    /// voters, each of which speaks for the first branch it named there.
-    fn counts(&self, one: &One) -> bool {
-        if !self.past_a_fork(one) {
-            return true;
+    fn key_removals(&self, chain: ChainId) -> Vec<&KeyRemoval> {
+        self.said()
+            .filter_map(|(one, content)| match content {
+                Content::Decided(decided) => match &decided.leaf.act {
+                    Act::Removal(removal) if ChainId::of(&removal.key, &one.root) == chain => {
+                        Some(&**removal)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether a decided removal of its key leaves the entry out. One leaves
+    /// everything up to any of the last entries it names, and of several each
+    /// has to leave it.
+    fn cut(&self, one: &One) -> Cut {
+        let each: Vec<Cut> = self
+            .key_removals(one.chain)
+            .iter()
+            .map(|removal| {
+                let leaves: Vec<_> = removal
+                    .last()
+                    .iter()
+                    .map(|last| self.reaches(last, one))
+                    .collect();
+                if leaves.contains(&Some(true)) {
+                    Cut::No
+                } else if leaves.contains(&None) {
+                    Cut::Unknown
+                } else {
+                    Cut::Yes
+                }
+            })
+            .collect();
+        if each.contains(&Cut::Yes) {
+            Cut::Yes
+        } else if each.contains(&Cut::Unknown) {
+            Cut::Unknown
+        } else {
+            Cut::No
         }
-        let Some(owner) = self.owner(one.root).and_then(|owner| self.principal(owner)) else {
-            return false;
-        };
-        self.speaking_for(one, owner) > owner.nodes.voters() / 2
+    }
+
+    /// Whether a receipt counts toward a majority: it is below the fork of its
+    /// chain, and each removal of its key names a linked entry that is as far.
+    fn speaks(&self, signed: &One) -> bool {
+        !self.past_a_fork(signed)
+            && self.key_removals(signed.chain).iter().all(|removal| {
+                removal.last().iter().any(|last| {
+                    last.number.get() >= signed.number && self.linked.contains(&last.entry)
+                })
+            })
+    }
+
+    /// Left by every removal of its key, and below the fork of its chain or
+    /// covered by a majority of the voters of one list, each of which speaks
+    /// for the first branch it named there.
+    fn counts(&self, one: &One) -> bool {
+        self.cut(one) != Cut::Yes
+            && (!self.past_a_fork(one)
+                || self
+                    .speaking_for(one)
+                    .iter()
+                    .any(|(speaking, voters)| speaking > &(voters / 2)))
     }
 
     /// Whether what a receipt says of the time counts. The word of a signer
     /// with no vote counts past a fork as soon as one voter spoke for it.
-    fn dates(&self, signed: &One) -> bool {
+    fn dates(&self, signed: &One, receipt: &Receipt) -> bool {
         self.counts(signed)
-            || self.owner(signed.root).is_some_and(|id| {
-                !self.votes(id, signed.key)
-                    && self
-                        .principal(id)
-                        .is_some_and(|owner| self.speaking_for(signed, owner) > 0)
-            })
+            || !self.is_a_voters(signed, receipt)
+                && self
+                    .speaking_for(signed)
+                    .iter()
+                    .any(|(speaking, _)| *speaking > 0)
     }
 
-    /// How many voters speak for the branch of the entry, past the fork of its
-    /// chain, and name it or a later one there.
-    fn speaking_for(&self, one: &One, owner: &FoundPrincipal) -> usize {
-        let voters: Vec<&Member> = owner
-            .nodes
-            .members()
-            .iter()
-            .filter(|member| member.roles.votes())
-            .collect();
+    /// For each list of the owner, how many of its voters speak for the branch
+    /// of the entry, past the fork of its chain, and name it or a later one
+    /// there, and how many voters the list has.
+    fn speaking_for(&self, one: &One) -> Vec<(usize, usize)> {
+        let Some(owner) = self.owner(one.root) else {
+            return Vec::new();
+        };
         let line: Vec<EntryId> = self.back_from(one).iter().map(|before| before.id).collect();
-        voters
+        self.lists(owner)
             .iter()
-            .filter(|voter| {
-                let mut named: Vec<(u64, &ChainHead)> = self
-                    .receipts(one.root)
-                    .filter(|(signed, _)| signed.key == voter.key && !self.past_a_fork(signed))
-                    .filter_map(|(signed, receipt)| {
-                        Some((signed.number, Self::head_of(receipt, one.chain)?))
-                    })
-                    .collect();
-                named.sort_by_key(|(number, _)| *number);
-                let mut furthest = 0;
-                for (_, head) in named {
-                    let number = head.number.get();
-                    if number <= furthest {
-                        continue;
-                    }
-                    furthest = number;
-                    if number >= one.number {
-                        return self.reaches(head, one) == Some(true);
-                    }
-                    // What it named before lies past the fork, on another
-                    // branch than this entry.
-                    if self.is_split_at(one.chain, number) && !line.contains(&head.entry) {
-                        return false;
-                    }
-                }
-                false
+            .map(|(list, nodes)| {
+                let voters = nodes.members().iter().filter(|member| member.roles.votes());
+                let speaking = voters
+                    .filter(|voter| self.speaks_for(one, voter.key, *list, &line))
+                    .count();
+                (speaking, nodes.voters())
             })
-            .count()
+            .collect()
+    }
+
+    fn speaks_for(&self, one: &One, voter: PublicKey, list: DecisionId, line: &[EntryId]) -> bool {
+        let mut named: Vec<(u64, &ChainHead)> = self
+            .receipts(one.root)
+            .filter(|(signed, receipt)| {
+                signed.key == voter && receipt.list == list && self.speaks(signed)
+            })
+            .filter_map(|(signed, receipt)| {
+                Some((signed.number, Self::head_of(receipt, one.chain)?))
+            })
+            .collect();
+        named.sort_by_key(|(number, _)| *number);
+        let mut furthest = 0;
+        for (_, head) in named {
+            let number = head.number.get();
+            if number <= furthest {
+                continue;
+            }
+            furthest = number;
+            if number >= one.number {
+                return self.reaches(head, one) == Some(true);
+            }
+            // What it named before lies past the fork, on another branch than
+            // this entry.
+            if self.is_split_at(one.chain, number) && !line.contains(&head.entry) {
+                return false;
+            }
+        }
+        false
     }
 
     /// The receipts that cover the entry, with the entry each is, whether or
     /// not they count.
     fn covering(&self, one: &One) -> Vec<(&One, &Receipt)> {
         self.receipts(one.root)
+            .filter(|(signed, _)| self.cut(signed) != Cut::Yes)
             .filter(|(_, receipt)| {
                 Self::head_of(receipt, one.chain)
                     .is_some_and(|head| self.reaches(head, one) == Some(true))
@@ -838,7 +972,7 @@ impl Set {
                 && !other.malformed
                 && other.root == root
                 && self.in_chain.contains(&other.id)
-                && self.member(principal, other.key).is_some_and(which)
+                && self.lists_key(principal, other.key, which)
         })
     }
 
@@ -863,7 +997,11 @@ impl Set {
             };
         }
         let forked = self.past_a_fork(one);
+        let cut = self.cut(one);
         let Some(says) = &one.says else {
+            if one.is_header && cut == Cut::Yes {
+                return Plain::Held;
+            }
             return match (one.is_header, self.counts(one)) {
                 (false, _) => Plain::Refused,
                 (true, true) => Plain::Header,
@@ -873,11 +1011,15 @@ impl Set {
         if self.is_old_news(one, says) {
             return Plain::Refused;
         }
+        // No arrival gives back what the removal of its key took.
+        if cut == Cut::Yes {
+            return Plain::Held;
+        }
         if !self.counts(one) {
             return down(voters_hide);
         }
         let mut unread = forked && (voters_hide || self.a_header_waits(one.root, owner));
-        let mut for_now = false;
+        let mut for_now = cut == Cut::Unknown;
         if let Content::Change(change) = says
             && let ActsBy::Statement(under) | ActsBy::Grant { grant: under, .. } = change.by
         {
@@ -896,7 +1038,7 @@ impl Set {
                     let named = removal.last().iter().find(|head| head.chain == one.chain);
                     match named {
                         None => {
-                            if !self.was_finished(one, signed, owner) {
+                            if !self.was_finished(one, signed) {
                                 cuts.push(voters_hide);
                             }
                         }
@@ -931,7 +1073,7 @@ impl Set {
         let a_voter_covers = || {
             self.covering(one)
                 .iter()
-                .any(|(signed, _)| self.votes(owner, signed.key) && self.counts(signed))
+                .any(|(signed, receipt)| self.is_a_voters(signed, receipt) && self.counts(signed))
         };
         match (for_now, unread) {
             (false, false) => Plain::Final,
@@ -950,9 +1092,7 @@ impl Set {
             return false;
         };
         let its_key = NodeId::of_first_key(&one.key) == change.writer
-            || self
-                .member(owner, one.key)
-                .is_some_and(|member| member.node == change.writer);
+            || self.lists_key(owner, one.key, |member| member.node == change.writer);
         change.is_at_one_level()
             && Control::of(change).is_ok()
             && its_key
@@ -964,6 +1104,7 @@ impl Set {
 
     fn removals(&self, root: Root, statement: EntryId) -> Vec<(&One, &Removal)> {
         self.stated(root)
+            .filter(|(one, _)| self.cut(one) != Cut::Yes)
             .filter_map(|(one, stated)| match stated {
                 Statement::Removal(removal) if removal.removes == Removed::Statement(statement) => {
                     Some((one, removal))
@@ -986,9 +1127,9 @@ impl Set {
 
     /// Whether a voter's receipt covers the entry, and neither that receipt
     /// nor one before it names the removal.
-    fn was_finished(&self, one: &One, removal: &One, owner: PrincipalId) -> bool {
-        self.covering(one).iter().any(|(signed, _)| {
-            self.votes(owner, signed.key)
+    fn was_finished(&self, one: &One, removal: &One) -> bool {
+        self.covering(one).iter().any(|(signed, receipt)| {
+            self.is_a_voters(signed, receipt)
                 && !self.back_from(signed).iter().any(|earlier| {
                     self.permitted.contains(&earlier.id)
                         && matches!(&earlier.says, Some(Content::Receipt(receipt))
@@ -1093,7 +1234,7 @@ impl Set {
         let times: Vec<WallTime> = self
             .covering(one)
             .iter()
-            .filter(|(signed, _)| self.dates(signed))
+            .filter(|(signed, receipt)| self.dates(signed, receipt))
             .map(|(_, receipt)| receipt.time)
             .collect();
         if times.iter().any(|time| !early(*time) && !late(*time)) {
@@ -1133,17 +1274,13 @@ fn says_who_reads(change: &Change, owner: PrincipalId, root: Root, nodes: &NodeL
     let Ok(Some(Control::Levels(levels))) = Control::of(change) else {
         return change.authority.ready().is_empty();
     };
-    let Some(before) = change
-        .authority
-        .decision()
-        .and_then(|decision| decision.record.0.checked_sub(1))
-    else {
+    let Some(strict) = change.authority.decision() else {
         return false;
     };
     let following = Following {
         owner,
         root,
-        version: RecordVersion(before),
+        last: strict.last,
     };
     let mut readers = BTreeSet::new();
     for stated in change.authority.ready() {

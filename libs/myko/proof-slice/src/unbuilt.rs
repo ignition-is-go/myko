@@ -6,12 +6,12 @@
 //! and give them bodies in `mesh.rs`.
 
 use myko_entry::{
-    ChainHead, ChainId, Entry, EntryId, FreshProof, KeylessId, Keypair, ListChange, ListProposal,
-    ListVersion, NodeId, Outgoing, PrincipalId, PublicKey, Roles, Root, Sequence, TypeName, Vote,
+    ChainHead, ChainId, Entry, EntryId, FreshProof, KeylessId, Keypair, NodeId, PrincipalId,
+    PublicKey, Roles, Root, Sequence, TypeName,
 };
 use myko_journal::MemoryJournal;
 pub use myko_node::Shown;
-use myko_node::{Draft, Fork, Missing, Verdict};
+use myko_node::{Draft, Missing, Verdict};
 pub use myko_node::{LevelReading, Migration};
 
 use crate::mesh::{Mesh, Who};
@@ -156,25 +156,11 @@ unbuilt! {
     /// How many times `at` swept for children that lost their parent.
     Walks: fn sweeps(at: Who) -> usize;
 
-    /// The entry `by` signs for `change`, without `by`'s own checks.
-    ListChange: fn change_nodes(by: Who, change: &ListChange) -> Entry;
-    ListChange: fn list_version(at: Who, owner: PrincipalId) -> ListVersion;
-    /// `voter`, an old voter, signs `proposal` with the votes it cast. From
-    /// then on it signs nothing under the older list, before it has received
-    /// any entry that carries the change.
-    ListChange: fn sign_outgoing(voter: Who, proposal: &ListProposal) -> Outgoing;
-    /// A new voter's signature on `proposal`, or `None` when it does not
-    /// hold what the old signers voted for.
-    ListChange: fn sign_incoming(voter: Who, proposal: &ListProposal, outgoing: &[Outgoing]) -> Option<Vote>;
-
     /// A recovery key of the owner's founding replaces the designated nodes.
     Recovery: fn recover(key: &Keypair, owner: PrincipalId, members: &[(Who, Roles)]) -> Entry;
     /// A higher recovery key voids a recovery.
     Recovery: fn void(key: &Keypair, recovery: &Entry) -> Entry;
 
-    /// The owner's removal of a forked key. It names the last accepted entry
-    /// of each branch, and the node that continues with the new key it took.
-    KeyReplacement: fn remove_key(by: Who, fork: Fork, last_accepted: &[EntryId], successor: Who) -> Entry;
     /// `who` takes a new key and keeps its node id. Its next entry under each
     /// root is the new key's first, and it carries the handover.
     KeyReplacement: fn replace_key(who: Who) -> Replacement;

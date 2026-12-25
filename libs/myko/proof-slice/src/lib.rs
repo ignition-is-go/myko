@@ -19,8 +19,8 @@ mod unbuilt;
 
 pub use forged::{Rewrite, edited, garble, renew, tamper};
 pub use mesh::{
-    Disk, EVERY_ROLE, Mesh, Outcome, TestNode, UNSEEN, Who, World, draft, head_of, named, note,
-    relaxed, removal,
+    Disk, EVERY_ROLE, Mesh, Outcome, TestNode, UNSEEN, Who, World, decided, draft, head_of, named,
+    note, relaxed, removal, unknown_list,
 };
 pub use unbuilt::{
     Claim, Client, Commit, Cursor, EdgeAttempt, EffectRun, Handover, Job, JobResult, LevelReading,

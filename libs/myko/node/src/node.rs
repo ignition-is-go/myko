@@ -437,6 +437,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(self.engine.owner(root).ok().map(|owner| owner.id))
     }
 
+    /// The newest list of `owner` that this node holds an entry of, and its
+    /// name, which an entry gives as the list it rests on.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn newest_list_of(
+        &self,
+        owner: &PrincipalId,
+    ) -> Result<Option<(DecisionId, NodeList)>, JournalError> {
+        self.running()?;
+        Ok(self
+            .engine
+            .newest_list(owner)
+            .map(|(name, nodes)| (name, nodes.clone())))
+    }
+
     /// The nodes this node takes as designated for `owner`: those on the
     /// newest list that it holds an entry of.
     ///

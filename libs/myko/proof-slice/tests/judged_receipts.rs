@@ -32,8 +32,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, ChainHead, ChainId, Content, Delivery, Durable, Edit, Entry, EntryId,
-    Grant, Holder, Lending, LendingAccepted, Link, ListVersion, Opened, Opens, Place, Placed,
+    Access, ActsBy, ActsFor, ChainHead, ChainId, Content, DecisionId, Delivery, Durable, Edit,
+    Entry, EntryId, Grant, Holder, Lending, LendingAccepted, Link, Opened, Opens, Place, Placed,
     PrincipalId, Receipt, RecordId, RecordVersion, Removal, Removed, Roles, Root, Scope,
     Signer as _, Signs, Statement, Subject, Unverified, WallTime,
 };
@@ -124,6 +124,8 @@ struct Story {
     lendings: Vec<EntryId>,
     /// Older disks of the real signers.
     disks: Vec<(usize, MemoryJournal)>,
+    /// The signers that went back to one.
+    put_back: BTreeSet<usize>,
     /// The one value of each strict version that the voters decided.
     versions: BTreeMap<RecordVersion, Edit>,
     wrong: Vec<String>,
@@ -183,6 +185,7 @@ impl Story {
             stated: Vec::new(),
             lendings: Vec::new(),
             disks: Vec::new(),
+            put_back: BTreeSet::new(),
             versions: BTreeMap::new(),
             wrong: Vec::new(),
         };
@@ -418,7 +421,7 @@ impl Story {
         change.by = if through.is_some() {
             ActsBy::Grant {
                 grant: on,
-                list: ListVersion::FIRST,
+                list: DecisionId::founding(&through.unwrap_or(borrower)),
             }
         } else {
             ActsBy::Statement(on)
@@ -481,7 +484,7 @@ impl Story {
         for by in STATERS.into_iter().filter(|by| *by != of) {
             let receipt = Receipt::new(
                 borrower,
-                ListVersion::FIRST,
+                DecisionId::founding(&borrower),
                 self.mesh.node(self.who(by)?)?.id(),
                 vec![head],
                 WallTime(20),
@@ -559,6 +562,14 @@ impl Story {
             Ok(entry) => entry,
             // A node whose own chain forked signs nothing more.
             Err(_) if self.mesh.node(who)?.is_frozen(&key) => return Ok(()),
+            // A voter that was put back, and was shown a vote it no longer
+            // knows of, signs no receipt until a new list names it again.
+            Err(error)
+                if self.put_back.contains(&by)
+                    && matches!(error.downcast_ref(), Some(WriteError::NotAdmitted)) =>
+            {
+                return Ok(());
+            }
             Err(error) => return Err(error),
         };
         let held: BTreeSet<EntryId> = disk.iter().map(|entry| entry.header().id()).collect();
@@ -618,22 +629,22 @@ impl Story {
     }
 
     /// A real voter has the next version of a record decided by those it
-    /// reaches, or says again the newest version that it knows.
+    /// reaches, or carries a finished one that no entry it holds does.
     fn decide(&mut self, dice: &mut Dice, tally: &mut Tally) -> Outcome {
         let by = dice.pick(&VOTERS).ok_or("a voter")?;
         let who = self.who(by)?;
         let value = u64::try_from(self.made.len())?.to_be_bytes();
         let draft = relaxed("strict", "f", &value)?;
         let record = RecordId::new(self.root, &draft.ty, &draft.subject);
-        let newest = self.mesh.node(who)?.newest(&record)?;
-        let next = newest
-            .as_ref()
-            .map_or(Some(RecordVersion(1)), |newest| newest.version().next())
-            .ok_or("the last version")?;
-        let entry = match newest {
+        let node = self.mesh.node_mut(who)?;
+        let next = (node.last_change(&record)?.version.next()).ok_or("the last version")?;
+        let entry = match node.uncarried()?.first().copied() {
             Some(newest) if dice.chance(35) => {
-                match self.mesh.node_mut(who)?.carry(self.root, &newest) {
-                    Ok(entry) => entry,
+                match self.mesh.node_mut(who)?.carry(&newest) {
+                    Ok(entries) => match entries.into_iter().next() {
+                        Some(entry) => entry,
+                        None => return Ok(()),
+                    },
                     // Its chain forked, or it holds a copy that counts.
                     Err(WriteError::Journal(error)) => return Err(error.into()),
                     Err(_) => return Ok(()),
@@ -658,7 +669,7 @@ impl Story {
         if let Content::Change(change) = &content
             && let Some(decision) = change.authority.decision()
         {
-            let version = decision.record;
+            let version = decision.version;
             let value = self
                 .versions
                 .entry(version)
@@ -684,6 +695,7 @@ impl Story {
             92..=95 => self.disks.push((by, self.mesh.snapshot(who)?)),
             _ => {
                 if let Some((by, disk)) = dice.pick(&self.disks) {
+                    self.put_back.insert(by);
                     self.mesh.roll_back(self.who(by)?, disk)?;
                 }
             }
@@ -836,6 +848,9 @@ impl Story {
                     Verdict::Pending(Awaiting::Statement(_)) => {
                         "its statement waits for one that is lost"
                     }
+                    Verdict::Refused(
+                        Refusal::NotOnAnyList | Refusal::NotTheirStatement | Refusal::NotTheirNode,
+                    ) => "a list to come may name its signer",
                     Verdict::Pending(Awaiting::Reader(_)) => "it is in a later form",
                     Verdict::Withheld if !self.at.contains_key(id) => "its content is lost",
                     _ => "another reason",

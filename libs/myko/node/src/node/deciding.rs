@@ -874,7 +874,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if voter.line.newest() != finished {
             return Ok(self.brings_only(owner, from, finished)?.into());
         }
-        let said = self.states(owner, wants)?;
+        let said = self.states(owner, wants);
+        self.store(Vec::new())?;
         Ok(Step::sending(
             from,
             Message::Stated {
@@ -885,9 +886,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         ))
     }
 
-    /// What this node states for the next place of `owner`, stored before it is
-    /// handed out.
-    fn states(&mut self, owner: PrincipalId, wants: &Wants) -> Result<Said, JournalError> {
+    /// What this node states for the next place of `owner`. The next commit
+    /// stores that it did, and nothing of it is handed out before.
+    fn states(&mut self, owner: PrincipalId, wants: &Wants) -> Said {
         let mut said = Said::default();
         let mut parts = Vec::new();
         let votes = self.seat(owner).is_some_and(|seat| seat.votes());
@@ -895,7 +896,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             parts = self.own_receipts(roots);
         }
         let Some(seat) = self.seat(owner) else {
-            return Ok(said);
+            return said;
         };
         let line = &seat.voter.line;
         let below = line.newest();
@@ -941,21 +942,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 seat.key,
             ));
         }
-        let notes = if said.receipts.is_some() {
-            vec![Note {
-                name: Keeps::Statement.name(owner),
-                value: below.encode(),
-            }]
-        } else {
-            Vec::new()
-        };
-        self.store(notes)?;
         if said.receipts.is_some()
             && let Some(voter) = self.deciding.voters.get_mut(&owner)
         {
             voter.statement = Some(below);
+            self.deciding.with_next.push(Note {
+                name: Keeps::Statement.name(owner),
+                value: below.encode(),
+            });
         }
-        Ok(said)
+        said
     }
 
     /// The newest receipts of this node, for each of `roots` and for each root
@@ -1417,6 +1413,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         owner: PrincipalId,
         outcomes: &mut Vec<Outcome>,
     ) -> Result<Built, WriteError> {
+        let is_alone = self
+            .seat(owner)
+            .is_some_and(|seat| seat.votes() && seat.is_alone());
         let mut reads = BTreeMap::new();
         let mut leaves = Vec::new();
         {
@@ -1428,6 +1427,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
             };
             let line = &voter.line;
             let nodes = line.list().1;
+            // NOTE(ts): a promise may still show an open decision with the
+            // version before the one that is wanted. So a version is too high
+            // only for a proposer that is free.
+            let is_free = is_alone
+                || trying
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.may_propose(voter));
             let ahead: Vec<RecordId> = trying
                 .wishes
                 .changes
@@ -1438,6 +1445,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .map(|(record, _)| record.clone())
                 .collect();
             for record in ahead {
+                if !is_free {
+                    return Ok(Built::Nothing);
+                }
                 trying.wishes.changes.remove(&record);
                 let last = line.last_of(&record);
                 outcomes.push(Outcome::NotNext { record, last });
@@ -1526,7 +1536,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             if let Some(trying) = self.deciding.tries.get_mut(&owner) {
                 trying.asked.insert(id, (above, wants.clone()));
             }
-            let said = self.states(owner, wants)?;
+            // NOTE(ts): it leaves in a proposal or in an entry, and the
+            // commit before that stores it.
+            let said = self.states(owner, wants);
             if let (Some(voter), Some(trying)) = (
                 self.deciding.voters.get(&owner),
                 self.deciding.tries.get_mut(&owner),
@@ -2027,6 +2039,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .map_or((founding, founding), |voter| {
                 (voter.line.newest(), voter.line.list().0)
             }))
+    }
+
+    /// The list that is in force for the next decision of `owner`, as far as
+    /// this node knows as a voter.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn list_of(&self, owner: PrincipalId) -> Result<Option<NodeList>, JournalError> {
+        self.running()?;
+        Ok(self
+            .deciding
+            .known(&owner)
+            .map(|voter| voter.line.list().1)
+            .or_else(|| self.engine.founding_list(&owner))
+            .cloned())
     }
 
     /// The finished decision with this name, from the journal. `None` when this

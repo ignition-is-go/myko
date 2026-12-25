@@ -60,6 +60,10 @@ impl Journal for FailsOnce {
             _ => self.inner.commit_noted(batch, notes),
         }
     }
+    fn note(&self, name: &[u8]) -> Result<Option<Vec<u8>>, JournalError> {
+        self.inner.note(name)
+    }
+
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.inner.notes()
     }
@@ -386,7 +390,7 @@ fn a_receipt_that_is_not_stored_settles_nothing() -> Outcome {
     let mut s = setting()?;
     let receipt = Receipt::new(
         s.w.owner,
-        myko_entry::ListVersion::FIRST,
+        myko_entry::DecisionId::founding(&s.w.owner),
         s.w.mesh.node(s.granter)?.id(),
         vec![head_of(&s.write)?],
         WallTime(50),

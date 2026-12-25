@@ -4,13 +4,13 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, ChainHead, Content, Entry, EntryId, Grant, Holder, Lending, LendingAccepted, Link,
-    ListVersion, Opens, Place, PrincipalId, Receipt, Removal, Removed, Roles, Root, Scope,
-    Signer as _, Signs, Statement, WallTime,
+    ActsBy, ChainHead, Content, DecisionId, Entry, EntryId, Grant, Holder, Lending,
+    LendingAccepted, Link, Opens, Place, PrincipalId, Receipt, Removal, Removed, Roles, Root,
+    Scope, Signer as _, Signs, Statement, WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Lapse, Missing, Refusal, Standing, Verdict};
-use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, relaxed};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, relaxed, unknown_list};
 
 const RECEIPTS_ONLY: Roles = Roles {
     signs: Signs::Receipts,
@@ -131,7 +131,7 @@ impl Loan {
     ) -> Outcome<Entry> {
         let receipt = Receipt::new(
             self.borrower,
-            ListVersion::FIRST,
+            DecisionId::founding(&self.borrower),
             self.w.mesh.node(by)?.id(),
             heads,
             WallTime(time),
@@ -313,7 +313,7 @@ fn a_write_cut_past_a_fork_stays_cut_when_the_receipts_turn() -> Outcome {
     let covers = |w: &World, by: Who, branch: &Entry| -> Outcome<Entry> {
         let receipt = Receipt::new(
             w.owner,
-            ListVersion::FIRST,
+            DecisionId::founding(&w.owner),
             w.mesh.node(by)?.id(),
             vec![head_of(branch)?],
             WallTime(1),
@@ -648,14 +648,14 @@ fn a_write_under_a_grant_names_a_list_this_build_judges() -> Outcome {
     let mut change = w.mesh.change_as(person, id, &grant, draft)?;
     change.by = ActsBy::Grant {
         grant: grant.header().id(),
-        list: ListVersion::FIRST.next().ok_or("a second list")?,
+        list: unknown_list()?,
     };
     let write = w
         .mesh
         .forge_content(person, w.project, &Content::Change(Box::new(change)))?;
     assert_eq!(
         w.mesh.deliver(reader, &write)?,
-        Verdict::Unjudged(Missing::ListChange)
+        Verdict::Pending(Awaiting::List(unknown_list()?))
     );
     Ok(())
 }
