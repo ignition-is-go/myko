@@ -25,8 +25,21 @@ shapes! {
     Three { id: String, rank: u32, #[serde(default)] note: Option<String> }
     Tag { id: String }
     Wrapped { inner: Kind }
+    HoldsPlain { id: String, inner: Plain }
+    HoldsTagged { id: String, inner: Tagged }
     Grade { id: String, #[serde(alias = "rank")] grade: i64 }
     GradeOnly { id: String, grade: i64 }
+}
+
+#[derive(Serialize, Deserialize, Stored)]
+enum Plain {
+    On { a: i64 },
+}
+
+#[derive(Serialize, Deserialize, Stored)]
+#[serde(tag = "kind")]
+enum Tagged {
+    On { a: i64 },
 }
 
 #[derive(Serialize, Deserialize, Stored)]
@@ -259,6 +272,21 @@ fn the_types_inside_are_part_of_a_shape() -> Checked {
     Ok(())
 }
 
+/// The variants are the same, and the values are not.
+#[test]
+fn how_an_enum_is_tagged_is_part_of_its_shape() -> Checked {
+    let file = written(
+        &code("1.0.0", vec![item::<HoldsPlain>("Note", &[], &[])], &[]),
+        &File::default(),
+    )?;
+    let tagged = code("1.0.0", vec![item::<HoldsTagged>("Note", &[], &[])], &[]);
+    let file = written(&tagged, &file)?;
+    assert_eq!(file.major(), Some(2));
+    let wrong = tagged.problems(&file).concat();
+    assert!(wrong.contains("changed from major 1 to 2"), "{wrong}");
+    Ok(())
+}
+
 #[test]
 fn a_file_that_is_not_understood_is_refused() {
     for text in [
@@ -314,5 +342,39 @@ fn rows_go_through_the_reader_of_each_change() -> Checked {
     assert_eq!(read(4, "id"), same());
     assert_eq!(linked.read("Note", 3, "rank", b"\"x\""), Err(Unread));
     assert_eq!(linked.older(), 0..5);
+    Ok(())
+}
+
+/// Each row goes through the readers from the shape it has, and no other.
+#[test]
+fn rows_of_another_crate_start_at_their_own_shape() -> Checked {
+    const WAS: &[Was] = &[Was {
+        name: "Note",
+        moved: Some(MovedFrom {
+            package: "before",
+            until: 5,
+            reads: &[
+                Reads {
+                    from: 1,
+                    read: doubled,
+                },
+                reads(3),
+            ],
+        }),
+    }];
+    let here = code("1.0.0", vec![item::<One>("Note", &[], WAS)], &[]);
+    let file = written(&here, &File::default())?;
+    assert_eq!(here.problems(&file), Vec::<String>::new());
+    let linked = Linked::new(file, &here, Vec::new());
+    let sources = linked.sources("notes");
+    let [source] = sources.as_slice() else {
+        return Err(vec![format!("{} sources", sources.len())]);
+    };
+    let read = |major| linked.bring(source, major, "rank", b"3");
+    assert_eq!(read(1), Ok(Some(b"6".to_vec())));
+    assert_eq!(read(2), Ok(Some(b"6".to_vec())), "nothing changed at 2");
+    assert_eq!(read(3), Ok(Some(b"3".to_vec())));
+    assert_eq!(read(4), Ok(Some(b"3".to_vec())));
+    assert!(read(0).is_err());
     Ok(())
 }

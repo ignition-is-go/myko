@@ -146,6 +146,16 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
         assert_eq!(found["health"], "None");
         running.close();
     }
+    // `note` is gone at major 3. A later major may take the name again, and
+    // must not find what an older one meant by it.
+    {
+        let reads = Reads::opaque().reading("fixture-notes", 3);
+        let (node, root) = common::node_of(&folder, reads);
+        let ty = TypeName::new("fixture-notes", "Ranked", 3);
+        let subject = myko_entry::Subject::Entity("a".into());
+        let shown = node.shown(root, &ty, &subject, "note");
+        assert_eq!(shown, myko_node::Shown::Absent);
+    }
     // The crate that `Mark` left is not linked any more, and a build that
     // knows it there says so all the same.
     let found = one.open(&folder);
@@ -199,6 +209,32 @@ fn a_row_that_arrives_at_an_older_major_or_under_an_older_name_is_taken_in() {
         );
         three.close();
     }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The crate the row is under is not linked, and the one that takes it is held.
+#[test]
+fn a_row_that_cannot_be_moved_is_held_and_told() {
+    let folder = folder("stuck");
+    let mut one = Running::start(Build::One);
+    one.open(&folder);
+    one.close();
+    let old = TypeName::new("fixture-first", "Mark", 1);
+    let fields = [("id", "\"a\""), ("at", "\"no number\"")];
+    common::write_row(&folder, &old, "a", &fields);
+
+    let mut three = Running::start(Build::Three);
+    let found = three.open(&folder);
+    assert_eq!(found["rows"], json!({}));
+    assert_eq!(found["held"], json!({ "fixture-first/Mark@1": 1 }));
+    assert_eq!(found["unregistered"], json!({}));
+    let health = found["health"].as_str().unwrap();
+    assert!(health.contains("1 of fixture-first/Mark@1"), "{health}");
+    let why = three
+        .set("Mark", &json!({ "id": "a", "at": "9" }))
+        .unwrap_err();
+    assert!(why.contains("cannot take the row a"), "{why}");
+    three.close();
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
