@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use myko_entry::{
-    Act, ChainId, Content, Decided, Decision, DecisionId, Entry, FoundPrincipal, Keypair, ListChange,
-    MajorityRefused, Message, NodeId, NodeList, Opened, RecordVersion, Roles, Root, Signer as _,
-    Signs,
+    Act, ChainId, Content, Decided, Decision, DecisionId, Entry, FoundPrincipal, Keypair,
+    ListChange, MajorityRefused, Message, NodeId, NodeList, Opened, RecordVersion, Roles, Root,
+    Signer as _, Signs,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Draft, Refusal, Verdict, WriteError};

@@ -2,7 +2,8 @@
 
 An owner has one sequence of decisions for all its strict records. This text is what the code is written from. The
 checker is [sequence.py](sequence.py), with the searches in [search.py](search.py) and the time of a claim in
-[lease.py](lease.py). [rate.py](rate.py) computes the rates. An earlier design with votes for each record is in the
+[lease.py](lease.py) and what a node believes that votes on nothing in [reader.py](reader.py). [rate.py](rate.py)
+computes the rates. An earlier design with votes for each record is in the
 history of this branch, up to 4196af8f. It is not built.
 
 `python3 model/federation/sequence.py [-v] [--filter=TEXT] [--jobs=N] [--cap=STATES] [--slow] [group ...]`
@@ -13,8 +14,9 @@ Statements are marked measured, computed, read (from code), argued (a proof by h
 
 1. **Sequence.** An owner's strict changes are one sequence of decisions. A decision holds the hash of the one below it
    and any number of changes, also none, and at most one for each record. For each root that it changes it names the
-   last decision that changed that root. The founding is at the bottom. A node keeps a finished decision only with
-   every one below it.
+   last decision that changed that root. The founding is at the bottom. A voter keeps a finished decision only with
+   every one below it. A node asks for the decisions above its own when it starts, and when it hears of one that it
+   lacks. That is how a node learns that it became a voter.
 2. **List.** The newest change of the node list below a place says who votes on that place. The hash of the decision
    that made the change is the name of the list. The list names each voter with an admission, 16 random bytes that the
    voter keeps in its journal. It also names the recovery keys in order of rank, two by default. A voter signs only
@@ -66,11 +68,14 @@ Statements are marked measured, computed, read (from code), argued (a proof by h
     branch of a fork stands when a majority of the voters of one list signed receipts for it. Receipts under two lists
     do not add up. A voter signs receipts for one branch only, and is bound by the receipts that a change of the list
     or a recovery names as by its own. A voter bound to receipts on two branches signs for neither.
-15. **Removal of a key.** It names the cut, which is the last accepted entry of each branch, or none. It carries
-    statements of receipts for that key from a majority of the voters in force. It says one of two things. "Keep what
-    was finished" is valid only when the cut covers every receipt that the statements show, and every one that a change
-    of the list or a recovery below names. "Cut here" may cut before them, and then lists each entry named there that
-    it cuts. The entries of the cut travel with the decision. No receipts for the key follow it.
+15. **Removal of a key.** It names the cut by hash, which is the last accepted entry of each branch, or none. It
+    carries statements of receipts for that key from a majority of the voters in force. It says one of two things.
+    "Keep what was finished" is valid only when the cut covers every receipt that the statements show, and every one
+    that a change of the list or a recovery below names. "Cut here" may cut before them, and then lists each entry
+    named there that it cuts. The entries of the cut are not in the decision. A voter signs only when it holds them. One
+    that lacks them asks the voters that signed. No receipts for the key follow the removal. It holds under every root
+    of the owner. A founding above the cut has no effect, also when it comes later. A key may be removed again. An
+    entry then stands only when every removal of its key leaves it.
 16. **Level.** A raise of a package's level carries statements from a majority of the voters in force that their builds
     read the major. A statement names the decision that set the level before, and counts for the next change of that
     level only. A level is never lowered.
@@ -102,6 +107,15 @@ Statements are marked measured, computed, read (from code), argued (a proof by h
     acknowledgment, but an acceptance under its new admission. It returns as an added voter by a decision made without
     it.
 
+21. **What a node believes.** This is for every node, whether it votes or not. A decision counts only under the list in
+    force at its place, on the line that the node holds. When a list ended, only what lies below the change that ended
+    it was decided under it. While the node cannot tell whether a place lies there, the decision waits, and nothing
+    rests on it. Of two finished changes of one list a node keeps the first that it held. It keeps the other as proof,
+    names both to the owner, and never changes over by itself. Only a recovery settles it. After the end of a list a
+    receipt under it counts only up to what its signer stated for that change (12). A node that left the list keeps
+    what it was allowed to write. It founds nothing new for the owner, and a thing of its own stands when the change of
+    the list or a decision below it names the thing.
+
 "Refuse" always means that a voter could judge a change and found it invalid. A voter that cannot read a form refuses
 nothing. It waits for a newer build.
 
@@ -120,6 +134,8 @@ nothing. It waits for a newer build.
 | One voter to two, to three and back | Each is one decision of the list before it. The next place belongs to the new list |
 | A lost voter | The others are a majority and go on. They remove it by a decision |
 | A removed voter returns after a year | Its promises and votes name an old list and count for nothing. It takes the decisions that it lacks. To vote it must be added |
+| Removed voters go on signing together | Whoever holds the change of the list refuses it (21). A node that was never told of the change believes them until it is told, and then takes it back |
+| Removed voters also signed another change of their list | A node keeps the change that it held first and shows both to the owner (21) |
 | Two changes at once | One wins the place. The other is proposed again for the next place, to the new voters, and judged again. If both are for one record, the other is refused, because it does not name the last change |
 | A thief wrote entries that were receipted | "Cut here" before them. The decision lists what it cuts, and the owner sees the list |
 | An older backup | Rule 20. A list of one or two voters needs a recovery key |
@@ -147,6 +163,7 @@ There are two kinds of removal and one kind of receipt.
   order them. It also names a last entry for each branch and cuts everything after it. "Cut here" is rule M for a key.
   "Keep what was finished" is the same cut, chosen so that it covers all receipts. A reader treats both alike. The word
   decides only what the voters demand, and what the owner is shown.
+- **A second removal of a key** only takes more away (15). It is made when more of the chain turns out to be a thief's.
 - **The cut of a removed key covers its receipts too**, because they are entries of its chain. So a receipt that a
   removed voter signs later finishes nothing.
 - **Which receipts count** depends on the line that a node holds. The list that the receipt names must be on that line,
@@ -188,6 +205,9 @@ number of a place, and no step of the proof uses one (argued).
 
 - **It gets** the changes of its root with their paths in the tree, the hashes and votes of those decisions, and every
   change of the list from the founding with the same proof. It gets no decision between them.
+- **It believes** a decision when it can place it (21). The change that ended a list names the last decision of each
+  root below it. So a reader of one root tells what came before the end from its own entries, and what it cannot
+  place waits.
 - **To see a gap** each change also names the last decision that changed anything under its root. A change of the list
   and a recovery have one leaf for each root, with that decision in it. So a recovery that dropped a decision of its
   root is seen too.
@@ -273,6 +293,14 @@ decisions choose the same line. A stolen lower key loses to every line that a hi
 **A recovery with receipts.** Above a recovery only the receipts that it names count from below (18). They bind the new
 voters and every later cut like a change of the list (14, 15). So two branches cannot both stand on one line.
 
+**A reader follows the voters.** Take a node that holds the change that ended a list as the voters in force made it. A
+decision of voters that were taken off is under a list that ended, and it does not lie below that change, because the
+hash of the change covers everything below it (1). So the node refuses it, or it waits (21). A decision of the line that
+the node waits for is placed when it holds what lies between. A node that holds only part of the line can be told
+something false by voters of the newest list that it knows. It cannot know better, and takes that back when it holds the
+change. Two finished changes of one list need two majorities of it, so one of its voters broke the rules or was taken
+off and signed again. No node can tell which from the signatures. So it keeps what it had, and a person decides (18).
+
 **A level is read.** A majority of the list in force stated that its builds read the major, after the level before was
 set (16). A lower level would hide what was written (16).
 
@@ -289,6 +317,13 @@ Each history is a run with one part of the text left out. `-v` prints it.
 | 4. A stolen lower key signs at an old place | `recovery-by-place` | THIEF-STANDS | pass, 208,362 states |
 | 4, with the sentence of the review | `unlisting-blocks` | PARTED | the same |
 | 5. The entries of the cut stay behind | `cut-stays-behind` | STUCK in 2 steps | pass, 6,423,732 states |
+| Third review. Voters that left decide for a reader | `any-known-list` | FOOLED in 2 steps | pass, 106,496 states |
+| The same. What the reader cannot place counts | `place-unknown-counts` | FOOLED in 2 steps | the same |
+| Third review. A reader changes over to another list by its name | `turns-by-name` | TURNED in 2 steps | the same |
+| Third review. Receipts of voters that left go on counting | `late-receipts-count` | FOOLED in 3 steps | the same |
+| Third review. A node that left founds a thing | `founds-after-leaving` | FOOLED in 2 steps | the same |
+| Third review. The newest of two removals of a key counts alone | `last-removal-counts` | RETURNED in 6 steps | pass, 1,476 states |
+| Third review. Nobody tells a new voter, and it does not ask | `nobody-asks` | STUCK in 3 steps | pass, 127,518 states |
 | 5. A level is lowered | `level-lowered` | LOWERED in 11 steps | pass, 1,212,496 states |
 | A voter refuses a content that another one signed | `judges-by-own` | STUCK | pass, 134,650 states |
 | Second review. A voter bound to two branches picks one | `bound-to-two-picks` | BOTH-STAND in 11 steps | pass, 223,771 states |
@@ -395,7 +430,7 @@ that a build reads. The first form that is added later brings its own statement 
 | Leaf `change` | last change of the record as hash, record version, type, subject, edit, and for a level the statements of what the voters read | |
 | Leaf `list` | the new list, acceptances, statements of receipts | |
 | Leaf `beside-a-list`, one for each other root | for each voter that stated, its receipt and its heads under that root | |
-| Leaf `removal-of-a-key` | key, "keep" or "cut here" with the entries that it cuts, the last entry of each branch, statements of receipts and their parts for this root, the entries that lead to the cut | |
+| Leaf `removal-of-a-key` | key, "keep" or "cut here" with the entries that it cuts, the last entry of each branch, statements of receipts and their parts for this root. One for the owner itself, one for each root where a voter stated receipts for the key, and one for each root where the proposer holds a chain of it | |
 | Node list `myko/node-list/2` | members (node, key, roles, admission), recovery keys in order of rank | in a leaf, or in the founding |
 | Vote `myko/vote/4` | owner, list, round (number, proposer), hash | voter |
 | Promise `myko/promise/3` | owner, list, round, hash of the newest finished decision, kept vote (round, hash) or none | voter |
@@ -452,7 +487,9 @@ exclude each other in one transaction (13).
 | `node/src/line.rs` | the finished decisions of one owner, and what the next one has to fit (1, 2, 10 to 16) |
 | `node/src/strict.rs` | a voter and a proposer of one owner, on pages alone (4 to 9, 20) |
 | `node/src/node/deciding.rs` | the same on disk, with messages, wishes, statements and the entries that carry a decision |
-| `node/src/standing.rs` | what a reader accepts: receipts by their list, cuts of removed keys, decided changes (9, 14, 15) |
+| `node/src/standing/lines.rs` | which list is in force at a place, on the line that a node holds. Every other file asks here (2, 21) |
+| `node/src/standing.rs` | what a reader accepts: receipts by their list, cuts of removed keys, decided changes (9, 14, 15, 21) |
+| `node/src/node/handing.rs` | decisions and entries handed over in parts, and the way down from a change of the list (1, 15, 21) |
 | `proof-slice/src/plain_sequence.rs` | the voter of `sequence.py` once more, which `proof-slice/tests/sequences.rs` compares every answer with |
 
 A node does four things that the sentences leave open.
@@ -461,9 +498,11 @@ A node does four things that the sentences leave open.
 - A voter that is shown a list or a decision that it lacks asks for the decisions, and asks again only after it learned
   something. Otherwise two nodes that wait for each other's decisions could send without end (measured, by the kills in
   `proof-slice/tests/strict_kill.rs`).
-- A node that starts asks for the decisions above its own. A new voter learns this way that it is one. So does a node
-  that is told a decision before the ones below it (measured, by `proof-slice/tests/sequences.rs`).
-- A key may be removed a second time. An entry then stands only when every removal of its key leaves it.
+- Decisions and entries go out in parts. A part ends at the first one that makes it larger than a size that the program
+  sets, 1 MiB at first. A message says that there is more, and the other side then asks for the next part.
+- A voter that is behind may know from an entry that its list ended before it holds the decisions. It then takes a
+  decision under that list only when the decision lies below the end. When it cannot tell, it asks for the way down from
+  the change, which is one hash and one tree hash for each decision and needs no trust.
 
 `ActsBy::Grant` names the list of another principal. A node that judges it needs the changes of the list of that
 principal, which it gets as a reader of one root does.
@@ -483,7 +522,11 @@ principal, which it gets as a reader of one root does.
 - **What only a person ends.** A new form while a voter in force cannot read it, voters that stopped for a recovery that
   nobody signs, voters whose build was put back below a finished form, and a removal whose statements never come. That
   removal goes first, so it blocks every other change until a majority states its receipts.
-- **By hand only:** the tree, the reader of one root, the margin of the clocks, two keys or packages at once, who
+- **A voter that took decisions of voters that left before it heard of the change** holds another line than the others.
+  It says so and signs nothing with them until a recovery (18).
+- **A node that left the list without a removal of its key** can still sign grants and other statements under the roots
+  that it could write to. Remove the key when the node is not trusted any more (12).
+- **By hand only:** the tree, which roots an entry names, the margin of the clocks, two keys or packages at once, who
   holds the round, and how long a voter waits before it proposes an empty decision.
 - **Receipts over a change of three voters**, ABC to BCD, did not end in one run. It was stopped at 40,000,000 states at
   4196af8f, without a failure. It ends in five parts, one for each pair of proposers, with every voter promised at the

@@ -6,7 +6,8 @@ A scenario marked slow did not end within 40,000,000 states. Its rule breaks are
 
 The rules are stated in SEQUENCE.md beside this file, and RULES names every part of a sentence that a run can drop. A
 message is never removed, so it may arrive late, twice or never, and every interleaving is explored breadth first. The
-searches (safe and live) are in search.py, and the time of a claim is in lease.py.
+searches (safe and live) are in search.py, the time of a claim is in lease.py, and what a node believes that votes on
+nothing is in reader.py.
 
 A decision is a value: a tuple of changes, at most one of a kind. The empty tuple is an empty decision.
   ("x",), ("z",)          two ordinary changes
@@ -31,6 +32,7 @@ import sys
 import time
 
 import lease
+import reader
 import search
 from search import Capped, bfs_live, bfs_safe, tag
 
@@ -40,6 +42,7 @@ JOBS = int(next((a[7:] for a in sys.argv if a.startswith("--jobs=")), "1"))
 
 RULES = {
     "holds-only-the-top": (1, "a node keeps a finished decision only with every one below it"),
+    "nobody-asks": (1, "a node that votes under no list that it holds asks for the decisions above its own"),
     "above-unfinished": (1, "a place is decided only on a finished one below"),
     "old-list-goes-on": (2, "the newest change of the list below a place says who decides it"),
     "list-names-no-admission": (2, "the list names each voter with its admission"),
@@ -97,7 +100,8 @@ RULES = {
     "cut-ignores-statements": (15, "a cut that keeps what was finished covers every receipt stated"),
     "cut-ignores-bound": (15, "it covers the receipts that changes of the list below name"),
     "cut-lists-nothing": (15, "a removal that cuts receipted entries lists them"),
-    "cut-stays-behind": (15, "the entries of the cut travel with the decision"),
+    "cut-stays-behind": (15, "a voter that lacks the entries of the cut gets them from one that signed the removal"),
+    "last-removal-counts": (15, "an entry stands only when every removal of its key leaves it"),
     "level-without-majority": (16, "a majority of the current list stated that it reads the major"),
     "old-list-reads": (16, "it is a majority of the list that decides the place"),
     "readiness-ages": (16, "a statement of readiness counts for the change that follows the level it names"),
@@ -131,6 +135,12 @@ RULES = {
     "restore-unnoticed": (20, "the tool that puts a disk back writes a new admission"),
     "restore-own-vote": (20, "a voter signs nothing under a list that does not name its present admission"),
     "shown-ignored": (20, "a voter that is shown a signature of its own that its journal lacks writes a new admission"),
+    "any-known-list": (21, "a decision counts under the list in force at its place, not under any list that is known"),
+    "place-unknown-counts": (21, "a decision waits while the node cannot tell whether the list had ended before it"),
+    "turns-by-name": (21, "of two changes of one list a node keeps the first that it held"),
+    "second-list-unsaid": (21, "it names both to the owner"),
+    "late-receipts-count": (21, "after the end of a list a receipt counts up to what its signer stated"),
+    "founds-after-leaving": (21, "a node that left the list founds nothing new"),
     "shown-any-admission": (20, "only a signature under its present admission makes it do so"),
 }
 FIELDS = "LINE P W ACC READ PROM VOTES PROPS RCPT STMT BUILD SAID GAP ADM COPY".split()
@@ -214,7 +224,7 @@ class Sequence:
     """One scenario. `then` maps a list to those that may follow it. `later` is the number of rounds under every list
     but the first. Without `learn` nobody takes over a finished decision, which only leaves out states. The key is
     removed at place `key_from` or later. `extra` is what else may be decided: "both" for two changes in one decision,
-    "K" for the removal that keeps what was finished, "here" for the one that cuts it, "M" for the level, "J" for a job,
+    "K" for the removal that keeps what was finished, "here" for the one that cuts it, "again" for a second one, "M" for the level, "J" for a job,
     "N" for a form that the voters in `old` do not read. `accept` is True when every new voter must accept, and "back"
     when only one that was put back is looked at. `wants` are the only nodes with a wish of their own. `restores` are
     the nodes whose disk may be saved once and put back once. `start` makes the first state. `proposers` names who may
@@ -426,7 +436,8 @@ class Sequence:
                 out.append((("L", new, r),))
                 if "both" in self.extra:
                     out += [(c, ("L", new, r)) for c in words]
-        if self.receipts and len(line) + 1 >= self.key_from and not any(part(v, "K") for v in line):
+        if self.receipts and len(line) + 1 >= self.key_from and \
+                sum(1 for v in line if part(v, "K")) < 1 + ("again" in self.extra):
             for need in stated:
                 if "cut-ignores-statements" in D:
                     need = (0, 0)
@@ -564,6 +575,8 @@ class Sequence:
             if {e[0] > 0 for e in stand} == {True, False}:
                 return "BOTH-STAND: both branches hold receipts from a majority of voters"
             for line in among:
+                if self.returned(line):
+                    return self.returned(line)
                 for cut in (part(v, "K") for v in line):
                     for e in stand if cut else ():
                         if covers(cut[1], e):
@@ -573,6 +586,16 @@ class Sequence:
                         if not covers(cut[2], e):
                             return (f"SILENT-CUT: the cut {cut[1]} drops {e}, which a majority receipted, and says "
                                     f"nothing")
+        return None
+
+    def returned(self, line):
+        """What one removal of the key took stays away after the next one (15)."""
+        left = None
+        for cut in (part(v, "K")[1] for v in line if part(v, "K")):
+            now = cut if left is None or "last-removal-counts" in self.drop else tuple(map(min, left, cut))
+            if left and not covers(left, now):
+                return f"RETURNED: {show(line)} left {left} standing, and then {now}"
+            left = now
         return None
 
     def worked(self, s, lines):
@@ -692,7 +715,8 @@ class Sequence:
                 continue
 
             # Sentences 1 and 9: learn finished decisions, from a holder or from votes.
-            for j, u in enumerate(s if self.learn or top else ()):
+            deaf = "nobody-asks" in D and i not in self.list(line)
+            for j, u in enumerate(s if (self.learn or top) and not deaf else ()):
                 if not u[GAP] and (self.beats(u[LINE], line) or me[GAP] and u[LINE] == line):
                     go(f"{nm[i]} gets {show(u[LINE])} from {nm[j]}", 1 << j, i,
                        self.holds(me, u[LINE], i, GAP=False))
@@ -702,7 +726,7 @@ class Sequence:
                     if below == line or "no-hash-below" in D and len(below) == len(line) and \
                             len(self.lid(below)) == len(self.lid(line)):
                         tally.setdefault((0 if "mixed-rounds" in D else n, value), set()).add(q)
-            for (n, value), qs in tally.items() if self.learn or top else ():
+            for (n, value), qs in tally.items() if (self.learn or top) and not deaf else ():
                 groups = [frozenset((q,)) for q in qs] if "minority-decides" in D else self.quorums(self.list(line))
                 for Q in groups:
                     if Q <= qs:
@@ -1163,7 +1187,7 @@ scenario("3 voters, 1 place, 3 rounds", "live", ("refuse-second",), live=True, V
 scenario("3 voters, 2 places, 2 rounds", "live", live=True, V=2, K=2, **ABC)
 scenario("3 voters, 3 places, 2 rounds", "live", ("holds-only-the-top",), live=True, V=3, K=2, ordinary=("x",), **ABC)
 scenario("5 voters, 1 place, 2 rounds", "live", live=True, V=1, K=2, nodes="ABCDE", base="ABCDE")
-scenario("AB to BC, 2 places, 3 rounds", "live", ("refuse-second",), live=True, V=2, K=3, **SMALL)
+scenario("AB to BC, 2 places, 3 rounds", "live", ("refuse-second", "nobody-asks"), live=True, V=2, K=3, **SMALL)
 scenario("ABC to ABD, 2 places, 2 rounds", "live", ("hash-only",), live=True, V=2, K=2, **SWAP)
 scenario("ABC to ABD, 1 place, 3 rounds", "live", live=True, V=1, K=3, **SWAP)
 scenario("ABC to BCD or ABD, 2 places, 2 rounds", "live", ("refuse-second",), live=True, V=2, K=2, **RIVAL)
@@ -1240,6 +1264,14 @@ scenario("AB to AC to A, 3 places, round 1", "removal", V=3, K=1, nodes="ABC", b
          then={"AB": ("AC",), "AC": ("A",)}, **BARE)
 scenario("asked for, ABC, 2 places, round 1", "removal", ("removal-waits",), V=2, K=1, nodes="ABC", base="ABC",
          proposers=("A", "A"), start=promised, ordinary=("x",), extra=("K", "ask"))
+scenario("A removes the key twice, 2 places, rounds 1-2", "removal", ("last-removal-counts",), V=2, K=2, nodes="A",
+         base="A", ordinary=(), extra=("K", "here", "again"))
+scenario("AB, the key twice, 2 places, round 1", "removal", ("last-removal-counts",), V=2, K=1, nodes="AB", base="AB",
+         ordinary=(), extra=("K", "here", "again"))
+scenario("AB to B, the key twice, 3 places, round 1", "removal", V=3, K=1, nodes="AB", base="AB", ordinary=(),
+         then={"AB": ("B",)}, extra=("K", "here", "again"))
+scenario("live, AB, the key twice, 2 places, 2 rounds", "removal", live=True, V=2, K=2, nodes="AB", base="AB",
+         ordinary=(), extra=("K", "here", "again"))
 scenario("live, ABC, 1 place, 3 rounds", "removal", ("refuse-at-vote", "cut-stays-behind"), live=True, V=1, K=3,
          learn=False, **BARE, **ABC)
 scenario("live, AB to BC, 2 places, 2 rounds", "removal", live=True, V=2, K=2, **{**SMALL, **ONE_KEY})
@@ -1345,6 +1377,9 @@ scenario("finished decisions, every signer subset", "record", (
     "mix-rounds", "mix-hashes", "other-list", "count-non-voter", "half-counts", "no-new-accept", "added-missing",
     "old-minority", "new-minority", "accept-other-list", "accept-other-admission"),
     call=lambda m: search.record_check(m or "intended"))
+scenario("a reader, everything in every order", "reader", (
+    "any-known-list", "place-unknown-counts", "turns-by-name", "second-list-unsaid", "late-receipts-count",
+    "founds-after-leaving"), call=reader.check)
 scenario("ABC, one restart", "lease", (
     "silence-in-memory", "acks-after-silence", "silence-by-minority", "acks-by-minority", "restart-counts-as-silence",
     "holder-counts-from-arrival", "holder-clock-stops", "voter-clock-jumps"), call=lambda m: lease.check(m, "ABC"))

@@ -1276,7 +1276,10 @@ impl Set {
             Founded::Cut => return Plain::Held,
         }
         let forked = self.past_a_fork(one);
-        let cut = self.cut(one);
+        let cut = match &one.says {
+            Some(Content::Decided(_)) => Cut::No,
+            _ => self.cut(one),
+        };
         if cut == Cut::Waits && !matches!(&one.says, Some(says) if self.is_old_news(one, says)) {
             return Plain::Refused;
         }

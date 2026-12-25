@@ -24,6 +24,14 @@
 //! every node onto the list, and removes the key. Every node, and one that was
 //! not there, then says the same.
 //!
+//! Nodes that vote on nothing listen all along: one that hears what is true,
+//! one that is behind, one that hears only voters that were taken off, and one
+//! that hears both. Voters that were taken off go on signing: versions, lists
+//! of their own and removals of keys, above the end of their list and beside
+//! it. A node believes a decision only when it is finished on the line that the
+//! node holds. In the end every node that heard everything says the same of
+//! every entry, or names the two lists that it holds.
+//!
 //! One history of ten runs on redb. A node that stops there finds what was
 //! synced and nothing after it, as after a power cut.
 //!
@@ -39,13 +47,14 @@
 )]
 
 mod redb_disk;
+mod sequence_readers;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Act, ChainId, Content, Control, Decision, DecisionId, Delivery, Entry, EntryId, Finished,
-    Keeps, KeptVote, Leaf, Majors, Message, Motion, NodeId, NodeList, Opened, OwnRound, Place,
-    PrincipalId, Promise, RecordVersion, Root, Round, TypeName,
+    Act, ChainHead, ChainId, Content, Control, Cut, Decision, DecisionId, Delivery, Entry, EntryId,
+    Finished, Keeps, KeptVote, Leaf, Majors, Message, Motion, NodeId, NodeList, Opened, OwnRound,
+    Place, PrincipalId, Promise, RecordVersion, Root, Round, TypeName,
 };
 use myko_journal::{Failure, MemoryJournal, Shelf};
 use myko_node::{
@@ -54,10 +63,12 @@ use myko_node::{
 };
 use myko_proof_slice::{
     Disk, EVERY_ROLE, Mesh, Outcome, Who, note,
+    plain::Plain,
     plain_sequence::{Cast, Change, Decision as Page, List, Proposed, Says, Shown, Voter},
     relaxed,
 };
 use redb_disk::RedbDisk;
+use sequence_readers::{Hears, Lie, RECEIPTS, Reader, Readers, Says as Untrue};
 
 /// Histories in an ordinary test run. The evidence run sets many more.
 const DEFAULT_HISTORIES: u64 = 300;
@@ -164,6 +175,11 @@ struct History<J> {
     receipts: BTreeMap<String, BTreeMap<usize, BTreeSet<EntryId>>>,
     before: BTreeMap<EntryId, Option<EntryId>>,
     backups: Vec<Option<J>>,
+    readers: Readers,
+    /// It is on some lists and only signs receipts.
+    witness: Who,
+    /// Whether a message of each node holds a part of what it hands over.
+    in_parts: Vec<bool>,
     values: u64,
     disks_fail: bool,
     tally: Tally,
@@ -203,12 +219,26 @@ impl<J: Disk> History<J> {
             .map(|at| mesh.start(&format!("node {at}")))
             .collect::<Outcome<Vec<_>>>()?;
         let writer = mesh.start("writer")?;
-        let members: Vec<_> = nodes[..size].iter().map(|who| (*who, EVERY_ROLE)).collect();
+        let witness = mesh.start("witness")?;
+        let carrier = mesh.start("carrier")?;
+        let mut members: Vec<_> = nodes[..size].iter().map(|who| (*who, EVERY_ROLE)).collect();
+        members.extend([(witness, RECEIPTS), (carrier, RECEIPTS)]);
+        let mut all = Vec::new();
+        for (name, hears) in [
+            ("reader", Hears::Truth),
+            ("reader behind", Hears::TheStart),
+            ("reader misled", Hears::Lies),
+            ("reader of both", Hears::Both),
+        ] {
+            all.push(Reader::new(mesh.start(name)?, hears));
+        }
         let (owner, first) = mesh.found_principal(nodes[0], &members)?;
         let (thing, second) = mesh.found_thing(nodes[0], owner, &note())?;
         let root = Root::Thing(thing);
         let grant = mesh.grant(nodes[0], root, writer, "job")?;
-        for who in nodes.iter().skip(1).chain([&writer]) {
+        let listeners = all.iter().map(|reader| reader.who);
+        let listeners: Vec<_> = listeners.chain([witness, carrier, writer]).collect();
+        for who in nodes.iter().skip(1).chain(&listeners) {
             for entry in [&first, &second, &grant] {
                 mesh.deliver(*who, entry)?;
             }
@@ -231,6 +261,12 @@ impl<J: Disk> History<J> {
             .map(|rank| Voter::new(*rank, (founding.clone(), list.clone())))
             .collect();
         let chain = ChainId::of(&mesh.node(writer)?.key(), &root);
+        let mut in_parts = Vec::new();
+        for who in &nodes {
+            let part = [1, 2000, 1 << 20, 1 << 20][dice.below(4)];
+            mesh.node_mut(*who)?.set_part(part);
+            in_parts.push(part < 1 << 20);
+        }
         let mut history = Self {
             dice,
             owner,
@@ -252,6 +288,9 @@ impl<J: Disk> History<J> {
             receipts: BTreeMap::new(),
             before: BTreeMap::new(),
             backups: (0..NODES).map(|_| None).collect(),
+            readers: Readers::new(owner, root, carrier, all),
+            witness,
+            in_parts,
             values: 0,
             disks_fail: true,
             tally: Tally::default(),
@@ -260,7 +299,7 @@ impl<J: Disk> History<J> {
         };
         history.tally.one("histories");
         for entry in [first, second, grant, third] {
-            history.keep_entry(entry);
+            history.keep_entry(entry)?;
         }
         for at in 0..NODES {
             let reads = u32::try_from(history.dice.below(7))?.min(LAST_LEVEL);
@@ -284,6 +323,7 @@ impl<J: Disk> History<J> {
         nodes
             .members()
             .iter()
+            .filter(|member| member.roles.votes())
             .map(|member| {
                 let at = self.place(&member.node)?;
                 let admission = self.admission_number(at, member.admission)?;
@@ -329,6 +369,7 @@ impl<J: Disk> History<J> {
         if let Some(list) = &page.list {
             self.lists.insert(name.clone(), list.clone());
         }
+        self.readers.follows(decision);
         self.decisions.insert(name.clone(), decision.clone());
         self.pages.insert(name, page.clone());
         Ok(page)
@@ -581,7 +622,7 @@ impl<J: Disk> History<J> {
                     }
                     self.alone(at, finished)?;
                     for entry in entries {
-                        self.keep_entry(entry.clone());
+                        self.keep_entry(entry.clone())?;
                     }
                     self.tally.one(if page.list.is_some() {
                         "changes of the list told"
@@ -787,7 +828,7 @@ impl<J: Disk> History<J> {
             if let Delivery::Full(entry) = record.delivery()
                 && record.shelf == Shelf::Accepted
             {
-                self.keep_entry(entry.clone());
+                self.keep_entry(entry.clone())?;
             }
         }
         Ok(())
@@ -943,7 +984,15 @@ impl<J: Disk> History<J> {
         self.learned(to, &step)?;
         let says = self.sends(to, &step)?;
         if let Some(expected) = expected {
-            if says != expected {
+            let is_part = |(said, all): (&Says, &Says)| match (said, all) {
+                (Says::Hands(some), Says::Hands(all)) => {
+                    self.in_parts[to] && !some.is_empty() && all.starts_with(some)
+                }
+                _ => said == all,
+            };
+            if says.len() != expected.len()
+                || says != expected && !says.iter().zip(&expected).all(is_part)
+            {
                 return Err(format!("{to} says {says:?}, not {expected:?}, to {message:?}").into());
             }
             for one in &says {
@@ -981,7 +1030,7 @@ impl<J: Disk> History<J> {
             })
             .flatten()
             .collect();
-        let may_have_all = page.list().1.contains_key(&self.rank[to]);
+        let may_have_all = page.list().1.contains_key(&self.rank[to]) && !self.in_parts[at];
         if handed != above && (may_have_all || !above.starts_with(&handed)) {
             return Err(format!("{at} hands over {handed:?} of {above:?}").into());
         }
@@ -990,17 +1039,19 @@ impl<J: Disk> History<J> {
 
     // Entries and receipts.
 
-    fn keep_entry(&mut self, entry: Entry) {
+    fn keep_entry(&mut self, entry: Entry) -> Outcome {
         let id = entry.header().id();
         if self.before.contains_key(&id) {
-            return;
+            return Ok(());
         }
+        self.readers.reads(&entry)?;
         let before = match &entry.header().fields().place {
             Place::Next(link) => Some(link.previous()),
             Place::First { .. } | Place::Transient { .. } => None,
         };
         self.before.insert(id, before);
         self.entries.push(entry);
+        Ok(())
     }
 
     /// `head` and every entry before it.
@@ -1040,7 +1091,7 @@ impl<J: Disk> History<J> {
                     .entry(rank)
                     .or_default();
                 all.extend(covered);
-                self.keep_entry(entry);
+                self.keep_entry(entry)?;
                 self.tally.one("receipts");
             }
             (Err(WriteError::ReceiptsStated), _) if is_stating => {
@@ -1156,11 +1207,14 @@ impl<J: Disk> History<J> {
         self.asks(at, |node| node.decide(root, motion, version))
     }
 
-    fn members(&self, on: &BTreeSet<usize>) -> Outcome<NodeList> {
-        let members = on
+    fn members(&mut self, on: &BTreeSet<usize>) -> Outcome<NodeList> {
+        let mut members = on
             .iter()
             .map(|at| self.mesh.member(self.nodes[*at], EVERY_ROLE))
             .collect::<Outcome<Vec<_>>>()?;
+        if self.dice.chance(50) {
+            members.push(self.mesh.member(self.witness, RECEIPTS)?);
+        }
         Ok(NodeList::new(members)?)
     }
 
@@ -1191,6 +1245,279 @@ impl<J: Disk> History<J> {
         })
     }
 
+    /// Has the key removed after a row that the owner chose.
+    fn cuts_the_key(&mut self, at: usize) -> Outcome {
+        let rows: Vec<ChainHead> = self
+            .entries
+            .iter()
+            .map(Entry::header)
+            .filter(|header| header.chain() == self.chain)
+            .filter_map(|header| {
+                Some(ChainHead {
+                    chain: header.chain(),
+                    number: header.number()?,
+                    entry: header.id(),
+                })
+            })
+            .collect();
+        let row = rows[self.dice.below(rows.len())];
+        if self.paper[at].votes() {
+            self.wishes[at].removes = true;
+        }
+        let root = self.root;
+        let key = self.mesh.node(self.writer[0])?.key();
+        self.asks(at, |node| {
+            node.remove_key(root, key, Removing::Here(vec![row]))
+        })?;
+        self.tally.one("removals at a chosen row asked for");
+        Ok(())
+    }
+
+    // Readers, and voters that were taken off.
+
+    /// The lists that ended, each with the change that ended it.
+    fn ended_lists(&self) -> Vec<(DecisionId, DecisionId)> {
+        let line = &self.furthest().line;
+        let mut list = DecisionId::founding(&self.owner);
+        let mut ended = Vec::new();
+        for page in line.iter().filter(|page| page.list.is_some()) {
+            let next = self.decisions[&page.name].id();
+            ended.push((list, next));
+            list = next;
+        }
+        ended
+    }
+
+    /// A majority of a list that ended signs one more decision under it.
+    fn voters_taken_off_sign(&mut self) -> Outcome {
+        let ended = self.ended_lists();
+        if ended.is_empty() {
+            return Ok(());
+        }
+        let (list, end) = ended[self.dice.below(ended.len())];
+        let on = self.lists.get(&named(list)).ok_or("a list")?.clone();
+        let mut voters: Vec<usize> = (0..NODES)
+            .filter(|at| on.contains_key(&self.rank[*at]))
+            .collect();
+        while voters.len() > on.len() / 2 + 1 {
+            voters.swap_remove(self.dice.below(voters.len()));
+        }
+        let signers: Vec<Who> = voters.iter().map(|at| self.nodes[*at]).collect();
+        let mut places = vec![end, self.decisions[&named(end)].below()];
+        places.push(DecisionId::founding(&self.owner));
+        places.extend(self.readers.false_ones.iter().next_back());
+        places.extend(self.decisions.values().map(Decision::id));
+        let below = places[self.dice.below(places.len())];
+        let says = match self.dice.below(10) {
+            0..6 => {
+                let record = self.dice.below(NOTES);
+                let motion = self.motion(record)?;
+                let version = RecordVersion(u64::try_from(self.dice.below(6))? + 1);
+                Untrue::Version(Box::new(motion), version)
+            }
+            6..9 => {
+                let mut on = signers.clone();
+                on.truncate(self.dice.below(on.len()) + 1);
+                Untrue::List(on)
+            }
+            _ => Untrue::Removal(self.nodes[self.dice.below(NODES)]),
+        };
+        let lie = Lie {
+            list,
+            below,
+            says,
+            voters: &signers,
+        };
+        let finished = self.readers.lie(&self.mesh, lie)?;
+        self.tally.one("decisions of voters that were taken off");
+        // One of them hands it to a voter that knows of the end.
+        let to = self.dice.below(NODES);
+        let node = self.mesh.node(self.nodes[to])?;
+        if voters.contains(&to) || !node.next_lists()?.contains_key(&list) {
+            return Ok(());
+        }
+        let message = Message::Decisions {
+            owner: self.owner,
+            above: vec![finished],
+            more: self.dice.chance(50),
+        };
+        let from = voters[0];
+        let step = self
+            .mesh
+            .node_mut(self.nodes[to])?
+            .answer(self.ids[from], message)?;
+        if step
+            .outcomes
+            .iter()
+            .any(|one| matches!(one, Learned::Decided { .. } | Learned::Learned(_)))
+        {
+            return Err(format!("{to} takes a decision of voters that were taken off").into());
+        }
+        self.tally.one("such decisions handed to a voter");
+        self.sends(to, &step)?;
+        self.holds_what_the_page_says(to)
+    }
+
+    fn a_reader_hears(&mut self) -> Outcome {
+        let at = self.dice.below(self.readers.all.len());
+        let hears = self.readers.all[at].hears;
+        let is_true = match hears {
+            Hears::Truth | Hears::TheStart => true,
+            Hears::Lies => false,
+            Hears::Both => self.dice.chance(60),
+        };
+        let from = if is_true {
+            &self.entries
+        } else {
+            &self.readers.lies
+        };
+        let length = match hears {
+            Hears::TheStart => from.len().div_ceil(2),
+            _ => from.len(),
+        };
+        if length == 0 {
+            return Ok(());
+        }
+        // One of them, or all in the order that they were written.
+        let one = self.dice.below(length);
+        let heard = if self.dice.chance(60) {
+            vec![from[one].clone()]
+        } else {
+            from[..=one].to_vec()
+        };
+        for entry in &heard {
+            self.readers.hand(&mut self.mesh, at, entry)?;
+        }
+        if self.dice.chance(10) {
+            self.mesh.restart(self.readers.all[at].who)?;
+        }
+        if self.dice.chance(10) {
+            self.says_what_the_rules_say(self.readers.all[at].who)?;
+        }
+        Ok(())
+    }
+
+    fn says_what_the_rules_say(&mut self, who: Who) -> Outcome {
+        let disagreements = self.mesh.audit(who)?;
+        if !disagreements.is_empty() {
+            return Err(format!("{who:?}: {disagreements:#?}").into());
+        }
+        Ok(())
+    }
+
+    /// A voter that knows of the end of the list is handed such an entry.
+    fn a_voter_hears_a_lie(&mut self, at: usize) -> Outcome {
+        if self.readers.lies.is_empty() {
+            return Ok(());
+        }
+        let lie = self.readers.lies[self.dice.below(self.readers.lies.len())].clone();
+        self.hand_lie(at, &lie)
+    }
+
+    fn hand_lie(&mut self, at: usize, lie: &Entry) -> Outcome {
+        let who = self.nodes[at];
+        let list = self.readers.list_of(lie).ok_or("it carries a decision")?;
+        let knows = self.mesh.node(who)?.next_lists()?.contains_key(&list);
+        if knows && self.readers.is_for(who, lie) {
+            self.hand(at, lie)?;
+            self.readers.judges(&self.mesh, who)?;
+        }
+        Ok(())
+    }
+
+    /// The node that only signs receipts hears an entry, or signs.
+    fn witness_acts(&mut self) -> Outcome {
+        let entry = self.entries[self.dice.below(self.entries.len())].clone();
+        self.mesh.deliver(self.witness, &entry)?;
+        if self.dice.chance(20) {
+            let root = self.root;
+            match self.mesh.node_mut(self.witness)?.sign_receipt(root) {
+                Ok(receipt) => {
+                    self.keep_entry(receipt)?;
+                    self.tally.one("receipts of a node that does not vote");
+                }
+                Err(WriteError::NotAdmitted | WriteError::NotAccepted(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Every node that heard everything says the same as `joiner` of every
+    /// entry, or names the two lists that it holds.
+    fn readers_agree(&mut self, joiner: Who, live: &BTreeSet<usize>) -> Outcome {
+        for lie in self
+            .readers
+            .lies
+            .clone()
+            .iter()
+            .cycle()
+            .take(self.readers.lies.len() * 2)
+        {
+            self.mesh.deliver(joiner, lie)?;
+        }
+        if self.readers.was_misled(&self.mesh, joiner)? {
+            return Err("the lists that came first are not kept".into());
+        }
+        for at in live {
+            for lie in self.readers.lies.clone() {
+                self.hand_lie(*at, &lie)?;
+            }
+        }
+        let all: Vec<Entry> = self
+            .entries
+            .iter()
+            .chain(&self.readers.lies)
+            .cloned()
+            .collect();
+        for at in 0..self.readers.all.len() {
+            let who = self.readers.all[at].who;
+            let mut order: Vec<usize> = (0..all.len()).collect();
+            for last in (1..order.len()).rev() {
+                order.swap(last, self.dice.below(last + 1));
+            }
+            // The last pass is in the order of the chains.
+            for next in order
+                .into_iter()
+                .chain((0..all.len()).cycle().take(all.len() * 2))
+            {
+                self.readers.hand(&mut self.mesh, at, &all[next])?;
+            }
+            if self.dice.chance(30) {
+                self.says_what_the_rules_say(who)?;
+            }
+            if self.readers.was_misled(&self.mesh, who)? {
+                if self.mesh.node(who)?.two_lists()?.is_empty() {
+                    return Err(format!("{who:?} holds two lists and does not say so").into());
+                }
+                self.tally.one("readers that name two lists");
+                continue;
+            }
+            self.tally.one("readers that say what everybody says");
+            self.compare(who, joiner, &all)?;
+        }
+        for at in live {
+            let mut heard = all.clone();
+            heard.retain(|entry| self.readers.is_for(self.nodes[*at], entry));
+            self.compare(self.nodes[*at], joiner, &heard)?;
+        }
+        Ok(())
+    }
+
+    fn compare(&self, who: Who, other: Who, entries: &[Entry]) -> Outcome {
+        for entry in entries {
+            let id = entry.header().id();
+            let [one, two] = [who, other].map(|who| {
+                let standing = self.mesh.node(who).ok()?.standing_of(&id)?;
+                Some((Plain::of(&standing), standing.verdict.clone()))
+            });
+            if one.as_ref().map(|one| one.0) != two.as_ref().map(|two| two.0) {
+                return Err(format!("of {id} {who:?} says {one:?}, and {other:?} {two:?}").into());
+            }
+        }
+        Ok(())
+    }
+
     fn some_nodes(&mut self) -> BTreeSet<usize> {
         let size = self.dice.below(NODES) + 1;
         let mut on = BTreeSet::new();
@@ -1211,7 +1538,7 @@ impl<J: Disk> History<J> {
         )?;
         let grant = self.entries[2].clone();
         let entry = self.mesh.write_under(who, &grant, self.root, &draft)?;
-        self.keep_entry(entry);
+        self.keep_entry(entry)?;
         Ok(())
     }
 
@@ -1229,6 +1556,7 @@ impl<J: Disk> History<J> {
                 let removes = self.dice.chance(15);
                 self.asks_for_list(at, &on, removes)?;
             }
+            16..17 if self.dice.chance(30) => self.cuts_the_key(at)?,
             16..17 => self.removes_the_key(at)?,
             17..19 => {
                 let owner = self.owner;
@@ -1250,6 +1578,10 @@ impl<J: Disk> History<J> {
                 let entry = self.entries[self.dice.below(self.entries.len())].clone();
                 self.hand(at, &entry)?;
             }
+            41..45 => self.voters_taken_off_sign()?,
+            45..53 => self.a_reader_hears()?,
+            53..54 => self.a_voter_hears_a_lie(at)?,
+            54..56 => self.witness_acts()?,
             _ if !self.wire.is_empty() => {
                 // Late in the wire is more likely, so that a try gets on.
                 let length = self.wire.len();
@@ -1467,7 +1799,7 @@ impl<J: Disk> History<J> {
                 match self.mesh.node_mut(self.nodes[*at])?.carry(&decision) {
                     Ok(entries) => {
                         for entry in entries {
-                            self.keep_entry(entry);
+                            self.keep_entry(entry)?;
                         }
                     }
                     // Its chain forked when its disk was put back.
@@ -1497,7 +1829,15 @@ impl<J: Disk> History<J> {
         let truth = self.furthest().clone();
         let finished = self.finished_rows();
         let cut = self.last_accepted(&truth)?;
-        if let Some(lost) = finished.difference(&cut).next() {
+        let was_cut_at_a_row = truth.line.iter().any(|one| {
+            let leaves = self.decisions[&one.name].leaves().iter();
+            leaves
+                .map(|leaf| &leaf.act)
+                .any(|act| matches!(act, Act::Removal(gone) if matches!(gone.cut, Cut::Here(_))))
+        });
+        if was_cut_at_a_row {
+            self.tally.one("keys removed at a chosen row");
+        } else if let Some(lost) = finished.difference(&cut).next() {
             return Err(format!("a removal cuts {lost}, which a majority receipted").into());
         }
         let everyone = live.iter().map(|at| self.nodes[*at]).chain([joiner]);
@@ -1542,6 +1882,7 @@ impl<J: Disk> History<J> {
                 return Err(format!("{disagreements:#?}").into());
             }
         }
+        self.readers_agree(joiner, live)?;
         self.tally
             .most("most finished rows", u64::try_from(finished.len())?);
         self.tally
@@ -1555,7 +1896,9 @@ impl<J: Disk> History<J> {
         let mut left: Option<BTreeSet<EntryId>> = None;
         for one in &truth.line {
             for leaf in self.decisions[&one.name].leaves() {
-                if let Act::Removal(removal) = &leaf.act {
+                if leaf.root == self.root
+                    && let Act::Removal(removal) = &leaf.act
+                {
                     let last = removal.last().iter();
                     let by_this = last.flat_map(|head| self.up_to(head.entry)).collect();
                     left = Some(left.map_or_else(
@@ -1582,7 +1925,7 @@ impl<J: Disk> History<J> {
     }
 
     fn run(mut self) -> Outcome<Tally> {
-        for _ in 0..self.dice.below(250) + 10 {
+        for _ in 0..self.dice.below(300) + 10 {
             self.act()?;
         }
         self.finish()?;

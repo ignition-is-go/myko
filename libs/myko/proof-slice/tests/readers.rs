@@ -28,8 +28,7 @@ fn signed(
     leaves: Vec<Leaf>,
     by: &[Who],
 ) -> Outcome<Finished> {
-    let decision =
-        Decision::new(w.owner, below, Salt([9; 32]), leaves).ok_or("each thing once")?;
+    let decision = Decision::new(w.owner, below, Salt([9; 32]), leaves).ok_or("each thing once")?;
     let first = *by.first().ok_or("nobody votes")?;
     let proof = w.mesh.proof(first, &decision, list, by)?;
     Ok(Finished { decision, proof })
@@ -136,22 +135,17 @@ fn voters_that_left_decide_for_nobody() -> Outcome {
     // A change of the list, by the voters that left, to a node of their own.
     let thief = newcomer(&mut w, "thief")?;
     let other = signed(&w, founding, second, vec![hands_over(&w, thief)?], &[a, b])?;
+    let mut entries = carried(&w, a, &above)?;
+    entries.extend(carried(&w, a, &beside)?);
+    entries.extend(carried(&w, thief, &other)?);
     for at in [c, reader] {
-        for finished in [&above, &beside] {
-            for entry in carried(&w, a, finished)? {
-                assert_eq!(
-                    w.mesh.deliver(at, &entry)?,
-                    Verdict::Refused(Refusal::OffTheLine)
-                );
-            }
-        }
-        assert_eq!(shown(&w, at)?, Shown::Unknown);
-        for entry in carried(&w, thief, &other)? {
+        for entry in &entries {
             assert_eq!(
-                w.mesh.deliver(at, &entry)?,
+                w.mesh.deliver(at, entry)?,
                 Verdict::Refused(Refusal::OffTheLine)
             );
         }
+        assert_eq!(shown(&w, at)?, Shown::Unknown);
         assert_eq!(w.mesh.list_known(at, owner)?, second);
         let two = TwoLists {
             owner,
@@ -223,9 +217,7 @@ fn a_decision_waits_for_the_part_that_places_it() -> Outcome {
     for version in 1..=2 {
         let draft = relaxed("job", "holder", b"in time")?;
         let version = RecordVersion(version);
-        let commit = w
-            .mesh
-            .commit_strict(a, project, &draft, version, &[b, c])?;
+        let commit = w.mesh.commit_strict(a, project, &draft, version, &[b, c])?;
         entries.push(commit.entry.ok_or("it is written")?);
     }
     let keeps = [(a, EVERY_ROLE), (c, EVERY_ROLE)];
@@ -353,6 +345,34 @@ fn a_cut_founding_takes_its_thing_along() -> Outcome {
         Verdict::NotInForce(Lapse::KeyRemoved { .. })
     ));
     w.mesh.audited(c)
+}
+
+/// A voter carries the removal of its own key. The entries that show it are
+/// past the cut, and they count all the same, since the voters decided them.
+#[test]
+fn a_key_shows_its_own_removal() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let project = w.project;
+    let row = w.mesh.write(a, project, "note", "title", b"kept")?;
+    for who in [b, c] {
+        w.mesh.deliver(who, &row)?;
+    }
+    let key = w.mesh.node(a)?.key();
+    let cut = Removing::Here(vec![head_of(&row)?]);
+    let removed = w.mesh.remove_key(a, project, key, cut, &[b, c])?;
+    assert_eq!(removed.len(), 2, "the project and the owner's own root");
+    let reader = newcomer(&mut w, "reader")?;
+    for entry in std::iter::once(&row).chain(&removed) {
+        assert_eq!(w.mesh.deliver(reader, entry)?, Verdict::Accepted);
+    }
+    assert_eq!(verdict(&w, reader, &row)?, Verdict::Accepted);
+    assert!(matches!(
+        w.mesh
+            .node_mut(a)?
+            .write(project, relaxed("note", "title", b"late")?),
+        Err(WriteError::NotAccepted(Verdict::NotInForce(_)))
+    ));
+    w.mesh.audited(reader)
 }
 
 /// A key is removed twice. An entry stands when both removals leave it, on
@@ -499,7 +519,13 @@ fn a_voter_keeps_a_second_change_of_a_list_as_proof() -> Outcome {
     let owner = w.owner;
     let founding = DecisionId::founding(&owner);
     let thief = newcomer(&mut w, "thief")?;
-    let other = signed(&w, founding, founding, vec![hands_over(&w, thief)?], &[a, b])?;
+    let other = signed(
+        &w,
+        founding,
+        founding,
+        vec![hands_over(&w, thief)?],
+        &[a, b],
+    )?;
     let keeps = [(b, EVERY_ROLE), (c, EVERY_ROLE)];
     w.mesh.change_list(a, owner, &keeps, &[b, c])?;
     let second = w.mesh.list_known(c, owner)?;
@@ -645,23 +671,19 @@ fn a_refusal_for_one_owner_keeps_what_was_signed_for_another() -> Outcome {
     Ok(())
 }
 
-/// Another owner whose only voter is `who`, with a thing at its first level.
+/// Another owner whose only voter is `who`, with a thing.
 fn second_owner(w: &mut World, who: Who) -> Outcome<(PrincipalId, Root)> {
     let (owner, _) = w.mesh.found_principal(who, &[(who, EVERY_ROLE)])?;
     let (thing, _) = w.mesh.found_thing(who, owner, &note())?;
-    let root = Root::Thing(thing);
-    w.mesh.raise_level(who, root, &[note()], 1)?;
-    Ok((owner, root))
+    Ok((owner, Root::Thing(thing)))
 }
 
 fn refused_alone(w: &mut World, who: Who, owner: PrincipalId, root: Root) -> Outcome {
     let _ = owner;
     let key = w.mesh.node(who)?.key();
-    let removed = w
-        .mesh
-        .node_mut(who)?
-        .remove_key(root, key, Removing::Here(Vec::new()));
-    assert!(removed.is_ok());
+    let last = w.mesh.write(who, root, "note", "title", b"the last one")?;
+    let cut = Removing::Here(vec![head_of(&last)?]);
+    w.mesh.node_mut(who)?.remove_key(root, key, cut)?;
     let draft = relaxed("job", "holder", b"alone")?;
     let refused = w
         .mesh
@@ -673,4 +695,3 @@ fn refused_alone(w: &mut World, who: Who, owner: PrincipalId, root: Root) -> Out
     );
     Ok(())
 }
-

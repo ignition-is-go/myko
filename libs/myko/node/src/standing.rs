@@ -1311,7 +1311,12 @@ pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
     if is_outdated_copy(view, kept) {
         return Judged::of(true, Verdict::Refused(Refusal::StaleRecordVersion));
     }
-    let kept_by_the_cut = key_cut(view, kept);
+    // NOTE(ts): what the voters decided stands on their votes, whoever carries
+    // it. A key that removes itself could not show its own removal otherwise.
+    let kept_by_the_cut = match &kept.body {
+        Body::Read(Content::Decided(_)) => KeyCut::Before,
+        _ => key_cut(view, kept),
+    };
     match kept_by_the_cut {
         KeyCut::After(removal) => {
             return Judged::of(true, Verdict::NotInForce(Lapse::KeyRemoved { removal }));

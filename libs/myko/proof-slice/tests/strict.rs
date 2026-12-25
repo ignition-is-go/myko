@@ -11,9 +11,9 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use myko_entry::{
     ChainId, Content, Control, Delivery, Entry, EntryId, Finished, FoundPrincipal, Keypair, Link,
-    Majors, Member, Message, Motion, NodeId, NodeList, Opens, Place, PrincipalId, PublicKey, Receipt,
-    RecordId, RecordVersion, Roles, Root, Round, Sequence, Signature, Signer, Signs, Starts, Term,
-    WallTime,
+    Majors, Member, Message, Motion, NodeId, NodeList, Opens, Place, PrincipalId, PublicKey,
+    Receipt, RecordId, RecordVersion, Roles, Root, Round, Sequence, Signature, Signer, Signs,
+    Starts, Term, WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
 use myko_node::{
