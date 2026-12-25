@@ -179,7 +179,7 @@ impl Default for Options {
             // One is taken and stored in each round, and what must not wait
             // waits for that. The replies do not wait for each other, so short
             // ones cost little. The driver has room for some.
-            reply_bytes: 80 * 1024,
+            reply_bytes: 120 * 1024,
             run_wait_ms: 50,
             whole_bytes: 64 * 1024 * 1024,
             ahead_bytes: 256 * 1024,
