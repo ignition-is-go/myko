@@ -6,6 +6,8 @@
 //! how old each was when it showed.
 //!
 //! `cargo run --release -p myko-iroh --example measure -- [folder]`
+//!
+//! `MYKO_BEHIND` has it only copy so many entries to a node that has none.
 
 #![allow(clippy::print_stdout)]
 
@@ -255,6 +257,7 @@ async fn catch_up(folder: &Path, count: u32) -> Outcome {
         "{count} entries written one by one in {:?}",
         started.elapsed()
     );
+    let (before, _) = cost()?;
     let started = Instant::now();
     two.handle
         .dial(one.key(), one.address()?, About::Everything)
@@ -275,6 +278,7 @@ async fn catch_up(folder: &Path, count: u32) -> Outcome {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let took = started.elapsed();
+    let (held, _) = cost()?;
     let bytes: u64 = two
         .handle
         .peers()
@@ -282,7 +286,9 @@ async fn catch_up(folder: &Path, count: u32) -> Outcome {
         .iter()
         .map(|peer| peer.received.1)
         .sum();
-    println!("  copied in {took:?}, {bytes} bytes received");
+    println!(
+        "  copied in {took:?}, {bytes} bytes received; {before} kB held before, {held} kB after"
+    );
     // Both write as fast as they can.
     let started = Instant::now();
     for number in 0..500 {
@@ -319,6 +325,9 @@ fn main() -> Outcome {
         Some(folder) => tempfile::tempdir_in(folder)?,
         None => common::scratch()?,
     };
+    if let Ok(behind) = std::env::var("MYKO_BEHIND") {
+        return runtime.block_on(catch_up(folder.path(), behind.parse()?));
+    }
     for count in [1, 10, 50] {
         let own = folder.path().join(count.to_string());
         std::fs::create_dir(&own)?;

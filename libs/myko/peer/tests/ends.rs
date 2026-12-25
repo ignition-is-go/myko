@@ -99,15 +99,23 @@ fn a_source_that_does_not_answer_as_a_node_is_named_and_not_asked_again() -> Out
     let other = count.keys().next().copied().ok_or("no other root")?;
     let released = news(hub, &liar, 50, other);
     assert_eq!(answer_walks(hub, &liar, &released, lie)?.len(), 1);
-    // On a new connection it is asked once more. The name stays until it
-    // answers as it should.
+    // On a new connection it is asked once more. The name stays while it says
+    // nothing of the root, and goes when it answers a walk to its end.
     hub.closed(LINK, 1_000_001);
     assert_eq!(faults_of(hub, &peer)?, named);
-    let first = liar.come(hub);
-    let honest = |_| Reply::Nothing.encode();
-    let count = answer_walks(hub, &liar, &first, honest)?;
-    assert!(count.contains_key(&project));
-    assert_eq!(faults_of(hub, &peer)?, BTreeMap::new());
+    let empty = Reply::Entries {
+        entries: Vec::new(),
+        walked: Vec::new(),
+        heads: Vec::new(),
+        more: false,
+    };
+    for (reply, left) in [(Reply::Nothing, named), (empty, BTreeMap::new())] {
+        let first = liar.come(hub);
+        let count = answer_walks(hub, &liar, &first, |_| reply.encode())?;
+        assert!(count.contains_key(&project));
+        assert_eq!(faults_of(hub, &peer)?, left);
+        hub.closed(LINK, 1_000_001);
+    }
     Ok(())
 }
 
