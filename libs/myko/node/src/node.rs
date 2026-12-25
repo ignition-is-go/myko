@@ -1397,6 +1397,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(None);
         }
         self.take(durable, kept)?;
+        self.end_left_out(root, &id)?;
         self.look_for_forgotten(&opening.1, &id);
         self.end_overtaken()?;
         let verdict = self

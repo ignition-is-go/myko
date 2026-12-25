@@ -735,9 +735,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.engine.right(&next) == Right::No
     }
 
+    /// The chains of which this node holds less than it saw, because their
+    /// signer had no right to write.
     fn left_out(&self, root: &Root) -> impl Iterator<Item = &LeftOut> {
         let left = self.walks.left_out.get(root);
-        left.into_iter().flat_map(BTreeMap::values)
+        // NOTE(ts): a node that stopped before it dropped a note can hold all
+        // that the note is of.
+        left.into_iter().flat_map(BTreeMap::values).filter(|left| {
+            let last = self.engine.last(&left.head.chain);
+            last.is_none_or(|last| last.number < left.head.number)
+        })
     }
 
     fn gap_set(&self, root: &Root, part: &Part) -> (BTreeSet<Gap>, BTreeSet<ChainId>) {

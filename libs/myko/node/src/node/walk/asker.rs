@@ -452,16 +452,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Forgets that `chain` is left out, once all that was seen of it is held.
-    fn end_left_out(&mut self, root: Root, id: &EntryId) -> Result<(), JournalError> {
+    pub(in crate::node) fn end_left_out(
+        &mut self,
+        root: Root,
+        id: &EntryId,
+    ) -> Result<(), JournalError> {
         let Some(kept) = self.engine.kept(id) else {
             return Ok(());
         };
         let (chain, number) = (kept.chain, kept.number);
         let noted = self.walks.left_out.get(&root);
-        if noted
-            .and_then(|noted| noted.get(&chain))
-            .is_none_or(|left| left.head.number > number)
-        {
+        let noted = noted.and_then(|noted| noted.get(&chain));
+        if noted.is_none_or(|left| left.head.number > number) || !self.engine.is_linked(id) {
             return Ok(());
         }
         self.note(vec![NoteEdit::Remove(left_key(&root, chain))], |node| {
@@ -1325,7 +1327,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     };
                     *count = count.saturating_add(1);
                 }
-                self.end_left_out(root, &entry)?;
             } else if matches!(verdict, Verdict::Refused(_)) {
                 brought.is_bad = true;
                 if matches!(verdict, Verdict::Refused(Refusal::BrokenLink)) {
