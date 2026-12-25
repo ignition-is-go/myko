@@ -244,22 +244,33 @@ fn a_restored_voter_is_told_by_its_own_signature() -> Outcome {
 
     // An entry stands on this node as on every other, and tells it as well.
     let now = w.mesh.snapshot(b)?;
-    w.mesh.roll_back(b, backup)?;
     assert_eq!(w.mesh.deliver(c, &entry)?, Verdict::Accepted);
     assert_eq!(w.mesh.node(c)?.forgotten(), None);
-    assert_eq!(w.mesh.deliver(b, &entry)?, Verdict::Accepted);
-    let mark = w.mesh.node(b)?.forgotten().ok_or("the entry shows it")?;
-    assert!(marks.contains(&mark.sealed()));
-    // It is handed the decision too, so it has nothing to ask for. It tells its
-    // new admission all the same.
-    let handed = told(&w, finished.clone());
-    let step = answer(&mut w, b, a, &handed)?;
-    w.mesh.carry_messages(b, step, &[a])?;
-    // The others list it anew, and it votes again.
-    let nodes = [a, b, c].map(|who| (who, EVERY_ROLE));
-    let listed = w.mesh.change_list(a, w.owner, &nodes, &[b, c])?;
-    assert!(!listed.is_empty());
-    decided(&mut w, [b, c], change("again")?, 1)?;
+    for is_handed in [true, false] {
+        w.mesh.roll_back(b, backup.clone())?;
+        assert_eq!(w.mesh.deliver(b, &entry)?, Verdict::Accepted);
+        let mark = w.mesh.node(b)?.forgotten().ok_or("the entry shows it")?;
+        assert!(marks.contains(&mark.sealed()));
+        if is_handed {
+            // It is handed the decision too, so it has nothing to ask for. It
+            // tells its new admission all the same.
+            let handed = told(&w, finished.clone());
+            let step = answer(&mut w, b, a, &handed)?;
+            w.mesh.carry_messages(b, step, &[a])?;
+        }
+        // The others list it anew, and it votes again. What the proposer heard
+        // from it before does not count against the list.
+        let nodes = [a, b, c].map(|who| (who, EVERY_ROLE));
+        let mut listed = w.mesh.change_list(a, w.owner, &nodes, &[b, c])?;
+        if listed.is_empty() {
+            // The other one promised a higher round before.
+            listed = w.mesh.change_list(a, w.owner, &nodes, &[b, c])?;
+        }
+        assert!(!listed.is_empty());
+        if is_handed {
+            decided(&mut w, [b, c], change("again")?, 1)?;
+        }
+    }
     w.mesh.roll_back(b, now)?;
 
     // A mark alone tells nothing. Anybody can write one.

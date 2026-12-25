@@ -914,6 +914,8 @@ fn an_acceptance_is_void_once_its_voter_was_put_back() -> Outcome {
         let mut step = Step::default();
         for message in sent {
             step.join(w.mesh.node_mut(a)?.answer(from, message)?);
+            // The word or the acceptance settles it, whichever comes first.
+            assert_eq!(step.outcomes.len(), 1);
         }
         let is_replaced = |refused: &DecisionRefused| matches!(refused, DecisionRefused::List(ListRefused::AdmissionReplaced(node)) if *node == from);
         let alone = Motion::from(&relaxed("job", "holder", b"on its own")?);
