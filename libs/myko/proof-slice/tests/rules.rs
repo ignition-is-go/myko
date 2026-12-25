@@ -5,12 +5,13 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, Content, Decision, Delivery, Entry, Keypair, Lifetime, Link,
-    ListVersion, Receipt, RecordVersion, Roles, Root, Sequence, Signer as _, Signs, Unverified,
+    ActsBy, Authority, ChainHead, Change, Content, Decision, Delivery, Entry, Keypair, Lifetime,
+    Link, ListVersion, Opened, Place, Receipt, RecordVersion, Roles, Root, Sequence, SignedHeader,
+    Signer as _, Signs, Unverified,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
-use myko_proof_slice::{EVERY_ROLE, Outcome, World, head_of, note, relaxed};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
 
 const RECEIPTS_ONLY: Roles = Roles {
     signs: Signs::Receipts,
@@ -563,5 +564,101 @@ fn content_of_an_unknown_kind_is_content_the_node_lacks() -> Outcome {
     assert_eq!(standing.verdict, Verdict::Accepted);
     assert!(standing.provisional);
     assert_eq!(standing.lacks, Some(id));
+    Ok(())
+}
+
+/// Whether the next receipt of `signer` names `entry`, which is the last one of
+/// its chain.
+fn names(w: &mut World, signer: Who, entry: &SignedHeader) -> Outcome<bool> {
+    let receipt = w.mesh.receipt(signer, w.project)?;
+    let Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
+        return Err("a receipt opens as a receipt".into());
+    };
+    let head = receipt.head_in(&entry.chain()).ok_or("the chain")?;
+    Ok(head.entry == entry.id())
+}
+
+/// A receipt goes on past an entry that is refused for good. It ends before one
+/// that this build does not read or does not judge, and before one that waits
+/// for a founding.
+#[test]
+fn a_receipt_ends_before_what_its_signer_cannot_judge() -> Outcome {
+    let (mut w, [writer, granter, signer]) = World::trio()?;
+    let person = w.mesh.start("person")?;
+    w.join(person)?;
+    let (principal, founding) = w.mesh.found_principal(person, &[(person, EVERY_ROLE)])?;
+    let own = |w: &World, value: &[u8]| -> Outcome<Change> {
+        w.mesh
+            .change(writer, w.owner, relaxed("note", "title", value)?)
+    };
+    let first = w.mesh.write(writer, w.project, "note", "title", b"first")?;
+    let place = |entry: &Entry| -> Outcome<Place> {
+        Ok(Place::Next(
+            Link::after(&head_of(entry)?).ok_or("the chain is full")?,
+        ))
+    };
+    let next = |w: &World, change: Change| -> Outcome<Entry> {
+        w.mesh
+            .forge_at(writer, place(&first)?, &Content::Change(Box::new(change)))
+    };
+    let key = w.mesh.key(writer)?;
+    let good = next(&w, own(&w, b"second")?)?;
+    let rename = |content: &mut Vec<u8>| {
+        if let Some(at) = content
+            .windows(13)
+            .position(|window| window == b"myko/change/2")
+        {
+            content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
+        }
+    };
+    let unread = tamper(&good, &key, |_| {}, rename)?;
+    let malformed = tamper(&good, &key, |_| {}, |content| content.push(0))?;
+    let whole = |entry: Entry| Delivery::Full(entry).encode();
+    let mut on_a_later_list = own(&w, b"later")?;
+    let later = ListVersion::FIRST.next().ok_or("a second list")?;
+    on_a_later_list.by = ActsBy::Designation(later);
+    let on_a_later_list = whole(next(&w, on_a_later_list)?);
+    let grant = w.mesh.grant(granter, w.project, writer, "note")?;
+    let mut outside = w
+        .mesh
+        .change(writer, w.owner, relaxed("other", "title", b"outside")?)?;
+    outside.by = ActsBy::Statement(grant.header().id());
+    let outside = whole(next(&w, outside)?);
+    let mut for_another = own(&w, b"for another")?;
+    for_another.made_for = principal;
+    let for_another = whole(next(&w, for_another)?);
+    for (what, bytes, judged) in [
+        ("a good write", whole(good), true),
+        ("a kind this build does not read", unread, false),
+        ("malformed content", malformed, true),
+        ("a later list", on_a_later_list, false),
+        ("a write outside its grant", outside, true),
+        ("a write for another principal", for_another, true),
+    ] {
+        let disk = w.mesh.snapshot(signer)?;
+        w.mesh.deliver(signer, &first)?;
+        w.mesh.deliver(signer, &grant)?;
+        w.mesh.deliver_bytes(signer, &bytes)?;
+        let header = Unverified::decode(&bytes)?.header().clone();
+        assert_eq!(names(&mut w, signer, &header)?, judged, "{what}");
+        w.mesh.roll_back(signer, disk)?;
+    }
+
+    // A write for a principal waits for the founding of that principal. A
+    // grant to the node itself puts the chain in the receipts.
+    let its_own = w.mesh.grant(granter, w.project, person, "note")?;
+    let theirs = w.mesh.grant_type(granter, w.project, principal, &note())?;
+    let draft = relaxed("note", "title", b"theirs")?;
+    let write = w.mesh.write_under(person, &its_own, w.project, &draft)?;
+    let change = w.mesh.change_as(person, principal, &theirs, draft)?;
+    let waits = w
+        .mesh
+        .forge_at(person, place(&write)?, &Content::Change(Box::new(change)))?;
+    for entry in [&grant, &its_own, &theirs, &write, &waits] {
+        w.mesh.deliver(signer, entry)?;
+    }
+    assert!(!names(&mut w, signer, waits.header())?);
+    w.mesh.deliver(signer, &founding)?;
+    assert!(names(&mut w, signer, waits.header())?);
     Ok(())
 }

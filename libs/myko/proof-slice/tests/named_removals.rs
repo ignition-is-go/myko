@@ -332,10 +332,10 @@ fn a_signer_names_a_removal_that_it_cannot_read_or_place_yet() -> Outcome {
 }
 
 /// The signer holds a lent write and the lender's removal, and no acceptance.
-/// A grant puts the writer's chain in its receipts all the same. So it names
-/// what the lender signed, whom nothing else it holds names.
+/// A grant puts the writer's chain in its receipts all the same. They end
+/// before the write.
 #[test]
-fn a_signer_names_the_removal_of_a_lending_whose_acceptance_it_lacks() -> Outcome {
+fn a_signer_finishes_nothing_under_a_lending_whose_acceptance_it_lacks() -> Outcome {
     for as_header in [true, false] {
         let mut s = Allowed::by_a_lending()?;
         let signer = s.signer;
