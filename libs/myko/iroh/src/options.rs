@@ -16,7 +16,8 @@ pub struct Options {
     pub dial_most_ms: u64,
     /// How long the first dial may take. It doubles in the same way. A dial
     /// into a line that is cut sends less and less often, so a new one gets
-    /// through sooner when the line is back.
+    /// through sooner when the line is back. An endpoint sends its first
+    /// packet again after a second, so one that is shorter is lost with it.
     pub dial_try_ms: u64,
     /// How long one dial may take at the most. The endpoint has a limit of
     /// its own.
@@ -51,7 +52,7 @@ impl Default for Options {
             peer: myko_peer::Options::default(),
             dial_first_ms: 200,
             dial_most_ms: 30_000,
-            dial_try_ms: 1000,
+            dial_try_ms: 2000,
             dial_ms: 10_000,
             frame_ms: 30_000,
             window_bytes: 1024 * 1024,

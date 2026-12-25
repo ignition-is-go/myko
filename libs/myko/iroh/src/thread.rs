@@ -81,6 +81,31 @@ struct Comers {
 }
 
 impl Comers {
+    /// Gives a new connection a place, and answers which ones lose theirs, by
+    /// the rules that the hub has for the same after the first turn.
+    fn come(
+        &mut self,
+        id: LinkId,
+        from: EndpointId,
+        is_stranger: bool,
+        places: usize,
+    ) -> Vec<(LinkId, Closing)> {
+        let mut out = Vec::new();
+        if let Some(older) = self.from.insert(from, id) {
+            self.strangers.remove(&older);
+            out.push((older, Closing::Again));
+        }
+        if is_stranger {
+            self.strangers.insert(id);
+        }
+        while self.strangers.len() > places
+            && let Some(oldest) = self.strangers.pop_first()
+        {
+            out.push((oldest, Closing::Busy));
+        }
+        out
+    }
+
     fn leave(&mut self, id: LinkId, from: EndpointId) {
         self.strangers.remove(&id);
         if self.from.get(&from) == Some(&id) {
@@ -234,7 +259,11 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                 class = Class::Named;
             } else {
                 class = self.hub.class_of(Some(Origin(*from.as_bytes())));
-                self.make_room(id, from, class);
+                let places = self.shared.options.peer.strangers;
+                let is_stranger = class == Class::Proving;
+                for (id, why) in self.comers.come(id, from, is_stranger, places) {
+                    self.turn_away(id, why);
+                }
             }
         } else if !self.lines.contains_key(&id) && !self.lanes.contains_key(&id) {
             // It was closed here, and its task did not know yet.
@@ -252,23 +281,6 @@ impl<J: Journal, S: Signer> Owner<J, S> {
         lane.broke = new.broke.or(lane.broke);
         lane.closed |= new.closed;
         self.turns.wait(class, id);
-    }
-
-    /// Makes room for a connection that did not have its first turn, by the
-    /// rules that the hub has for the same after it.
-    fn make_room(&mut self, id: LinkId, from: EndpointId, class: Class) {
-        if let Some(older) = self.comers.from.insert(from, id) {
-            self.comers.strangers.remove(&older);
-            self.turn_away(older, Closing::Again);
-        }
-        if class == Class::Proving {
-            self.comers.strangers.insert(id);
-        }
-        while self.comers.strangers.len() > self.shared.options.peer.strangers
-            && let Some(oldest) = self.comers.strangers.pop_first()
-        {
-            self.turn_away(oldest, Closing::Busy);
-        }
     }
 
     /// Closes a connection that the hub never heard of.
@@ -438,7 +450,28 @@ impl<J: Journal, S: Signer> Owner<J, S> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::Clock;
+    use iroh::SecretKey;
+    use myko_peer::{Closing, LinkId};
+
+    use super::{Clock, Comers};
+
+    #[test]
+    fn those_that_wait_for_a_first_turn_have_the_places_of_strangers() {
+        let from = |number: u8| SecretKey::from_bytes(&[number; 32]).public();
+        let mut comers = Comers::default();
+        let mut come =
+            |id, number, is_stranger| comers.come(LinkId(id), from(number), is_stranger, 2);
+        assert_eq!(come(1, 1, true), []);
+        assert_eq!(come(2, 2, false), []);
+        assert_eq!(come(3, 3, true), []);
+        // The oldest stranger goes, and not the one from a known endpoint.
+        assert_eq!(come(4, 4, true), [(LinkId(1), Closing::Busy)]);
+        // An endpoint has one place.
+        assert_eq!(come(5, 3, true), [(LinkId(3), Closing::Again)]);
+        assert_eq!(come(6, 2, false), [(LinkId(2), Closing::Again)]);
+        comers.leave(LinkId(5), from(3));
+        assert_eq!(comers.come(LinkId(7), from(7), true, 2), []);
+    }
 
     #[test]
     fn the_time_that_the_thread_was_kept_counts_against_nobody() {

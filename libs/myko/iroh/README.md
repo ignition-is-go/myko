@@ -47,7 +47,7 @@ What someone with many keys and addresses can still do:
 | --- | --- | --- |
 | `peer` | | The options of `myko-peer` |
 | `dial_first_ms`, `dial_most_ms` | 200 ms, 30 s | The first and the longest wait before a dial |
-| `dial_try_ms`, `dial_ms` | 1 s, 10 s | How long the first dial and a later one may take. The endpoint has a limit of its own |
+| `dial_try_ms`, `dial_ms` | 2 s, 10 s | How long the first dial and a later one may take. The endpoint has a limit of its own |
 | `frame_ms` | 30 s | The rest of a frame after its length |
 | `window_bytes` | 1 MiB | Bytes on their way from one peer |
 | `stranger_window_bytes` | 16 KiB | The same before its proof, with `transport()` |

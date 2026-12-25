@@ -176,6 +176,31 @@ async fn guests_that_send_without_end_keep_no_newcomer_waiting() -> Outcome {
             assert!(took < Duration::from_secs(3), "{count} guests: {took:?}");
         }
         assert!(guests.answered.load(Ordering::Relaxed) > 0);
+        // One that is in waits for a few guests at the most, and not for a
+        // turn of each. Those take half a second.
+        if count == 64 && round_ms > 0 {
+            let named = station(folder.path(), 9, 0, Options::default()).await?;
+            one.handle.name(named.key(), About::Everything).await?;
+            named
+                .handle
+                .dial(one.key(), one.address()?, About::Everything)
+                .await?;
+            let ask = || named.handle.ask(one.key(), "test/echo/1", vec![1]);
+            until("the named node is answered", MOST, || async {
+                Ok(ask().await?.is_some())
+            })
+            .await?;
+            let mut waits = Vec::new();
+            for _ in 0..11 {
+                let asked = Instant::now();
+                assert!(ask().await?.is_some());
+                waits.push(asked.elapsed());
+            }
+            waits.sort_unstable();
+            let median = *waits.get(5).ok_or("no median")?;
+            assert!(median < Duration::from_millis(200), "{waits:?}");
+            named.stop().await?;
+        }
         drop(guests);
         one.stop().await?;
     }

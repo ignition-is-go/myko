@@ -541,6 +541,44 @@ fn a_partial_reader_hears_of_what_it_may_read_and_of_nothing_else() -> Outcome {
     Ok(())
 }
 
+/// A walk has questions that bring nothing to store, before the last ones. One
+/// that began anew after each `later` would spend what it is allowed on the
+/// first ones for ever.
+#[test]
+fn a_walk_gets_to_its_last_question_though_only_one_is_allowed_at_a_time() -> Outcome {
+    let (mut net, project) = alone(options())?;
+    net.seat(0)?.options.limits.insert(
+        kind::WALK.into(),
+        Limit {
+            count: 1,
+            every_ms: 300,
+        },
+    );
+    net.kill(0)?;
+    net.start(0)?;
+    let guest = net.add("guest", options())?;
+    let key = net.key(guest)?;
+    state(&mut net, 0, project, grant(&key, one("a"), None))?;
+    for number in 0..5_u8 {
+        net.write(0, project, "b", &[number])?;
+    }
+    net.write(0, project, "a", b"last")?;
+    net.write(0, project, "b", b"more")?;
+    let part = Part::Of(one("a"));
+    let wanted = part.clone();
+    net.local(guest, |node| node.want(project, [wanted]))??;
+    net.name(guest, 0, About::Everything)?;
+    net.dial(guest, 0)?;
+    let shown = myko_node::Shown::Value(b"last".to_vec());
+    for _ in 0..200 {
+        net.settle()?;
+        net.pass(50)?;
+    }
+    assert_eq!(values(&net, guest, project, "a")?, shown);
+    assert_eq!(net.node(guest)?.gaps(&project, &part)?, []);
+    Ok(())
+}
+
 #[test]
 fn a_partial_reader_hears_when_its_source_knows_more() -> Outcome {
     // Node 1 is behind node 0, and the guest asks only node 1.

@@ -231,6 +231,9 @@ async fn throw(number: u8, to: &Station, bytes: &[u8]) -> Outcome<iroh::endpoint
     let kept = connection.clone();
     tokio::spawn(async move {
         kept.closed().await;
+        // Whoever waits for the end is to read its cause first, which is lost
+        // with the endpoint.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         drop((send, mine));
     });
     Ok(connection)
@@ -243,6 +246,17 @@ fn reason(error: &iroh::endpoint::ConnectionError) -> String {
             String::from_utf8_lossy(&closed.reason).into_owned()
         }
         other => format!("{other:?}"),
+    }
+}
+
+/// The next connection that somebody dials to the end. A dial can be given up
+/// just as it is taken.
+async fn next_of(endpoint: &iroh::Endpoint) -> Outcome<iroh::endpoint::Connection> {
+    loop {
+        let incoming = endpoint.accept().await.ok_or("closed")?;
+        if let Ok(connection) = incoming.await {
+            return Ok(connection);
+        }
     }
 }
 
@@ -259,8 +273,8 @@ async fn a_peer_that_drops_each_connection_is_dialed_ever_less() -> Outcome {
     rude.set_alpns(vec![ALPN.to_vec()]);
     let port = rude.bound_sockets().first().ok_or("no socket")?.port();
     let next = async || {
-        let incoming = rude.accept().await.ok_or("closed")?;
-        Outcome::Ok((incoming.await?, Instant::now()))
+        let connection = next_of(&rude).await?;
+        Outcome::Ok((connection, Instant::now()))
     };
     one.handle
         .dial(keys(9).public(), at(9, port), About::Everything)
@@ -299,10 +313,66 @@ async fn a_peer_that_drops_each_connection_is_dialed_ever_less() -> Outcome {
         }
     };
     rude.set_alpns(vec![ALPN.to_vec()]);
-    let incoming = tokio::time::timeout(MOST, rude.accept()).await?;
-    incoming.ok_or("closed")?.await?;
+    tokio::time::timeout(MOST, next_of(&rude)).await??;
     let took = gone.elapsed();
     assert!(took < Duration::from_millis(1000), "{took:?}");
+    one.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dial_that_got_through_makes_the_next_ones_quick_again() -> Outcome {
+    let folder = scratch()?;
+    let options = Options {
+        dial_first_ms: 20,
+        dial_most_ms: 60_000,
+        ..Options::default()
+    };
+    let one = station(folder.path(), 0, 0, options).await?;
+    let bind = async |port| {
+        // The socket is closed a moment after the endpoint.
+        let started = Instant::now();
+        loop {
+            match endpoint(9, port).await {
+                Ok(rude) => {
+                    rude.set_alpns(vec![ALPN.to_vec()]);
+                    return Outcome::Ok(rude);
+                }
+                Err(error) if started.elapsed() > MOST => return Err(error),
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    };
+    let rude = bind(0).await?;
+    let port = rude.bound_sockets().first().ok_or("no socket")?.port();
+    one.handle
+        .dial(keys(9).public(), at(9, port), About::Everything)
+        .await?;
+    for _ in 0..7 {
+        let connection = tokio::time::timeout(MOST, next_of(&rude)).await??;
+        connection.close(VarInt::from_u32(1), b"");
+    }
+    rude.close().await;
+    drop(rude);
+    // The next wait is of 2560 ms, or half of that. Then it is let in.
+    drop(bind(port).await?);
+    let two = loop {
+        if let Ok(two) = station(folder.path(), 9, port, quick()).await {
+            break two;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let is_in = async || {
+        let peers = one.handle.peers().await?;
+        Outcome::Ok(peers.iter().any(|peer| peer.link.is_some()))
+    };
+    until("it is dialed", MOST, &is_in).await?;
+    two.stop().await?;
+    until("it is gone", MOST, async || Ok(!is_in().await?)).await?;
+    let gone = Instant::now();
+    let rude = bind(port).await?;
+    tokio::time::timeout(MOST, next_of(&rude)).await??;
+    let took = gone.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
     one.stop().await
 }
 

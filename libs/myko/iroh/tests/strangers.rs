@@ -175,7 +175,12 @@ async fn a_guest_that_is_dialed_keeps_the_connection_it_has() -> Outcome {
         let peers = one.handle.peers().await?;
         Outcome::Ok(peers.iter().map(|peer| peer.link).collect::<Vec<_>>())
     };
-    until("it is a guest", MOST, async || Ok(links().await?.len() == 1)).await?;
+    until(
+        "it is a guest",
+        MOST,
+        async || Ok(links().await?.len() == 1),
+    )
+    .await?;
     let before = links().await?;
     let mut events = one.handle.events();
     one.handle
