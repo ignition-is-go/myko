@@ -17,7 +17,7 @@ use std::{sync::Arc, time::Duration};
 
 use asks::{CountPlacesTwice, ReadThings, ThingsView};
 use common::{
-    held::{Control, LIMIT, open, open_again, spawn},
+    held::{Control, LIMIT, Release, open, open_again, spawn},
     tag::{GetAllStoreTags, StoreTag},
     user::command,
 };
@@ -578,6 +578,49 @@ fn nobody_waits_for_ever() {
     outer.wait().unwrap();
     drop((server, ctx));
     common::held::close(store, &path);
+}
+
+/// While the disk is late the store keeps only the last value that a device
+/// sent. Who read that one is stored after it, also a part of a command.
+#[test]
+fn a_value_that_is_kept_back_is_stored_before_who_read_it() {
+    for stands in [false, true] {
+        let options = StoreOptions {
+            max_pending: std::num::NonZeroU64::new(1),
+            ..StoreOptions::default()
+        };
+        let (store, control, path) = open("seen-kept", options);
+        let server = serve(&store);
+        server.set(&place("p0", "barn")).unwrap();
+        store.flush().unwrap();
+        let release = Release(Arc::clone(&control));
+        control.set(|disk| disk.hold = true);
+        server.set(&place("p1", "one")).unwrap();
+        control.until_holds(1);
+        for size in 0..5 {
+            server.set(&thing("t1", "p0", size)).unwrap();
+        }
+        let ctx = context(&server, "ann");
+        let ((), unstored) = server.operate(|| {
+            let row = server.entity_snapshot::<Thing>(&thing_id("t1")).unwrap();
+            assert_eq!(row.size, 4);
+            ctx.emit_set(&place("p2", "two")).unwrap();
+            if stands {
+                ctx.what_i_wrote_stands();
+            }
+        });
+        drop(release);
+        unstored.wait().unwrap();
+        let ids = control.ids();
+        let of = |id: &str| ids.iter().rposition(|held| held == id).unwrap();
+        assert!(of("t1") < of("p2"), "{stands}: {ids:?}");
+        assert!(
+            ids.iter().filter(|id| *id == "t1").count() < 5,
+            "none was kept"
+        );
+        drop((server, ctx));
+        common::held::close(store, &path);
+    }
 }
 
 /// A saga writes a row because of an event. It read nothing, and rests on the
