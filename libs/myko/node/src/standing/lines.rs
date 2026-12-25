@@ -227,8 +227,8 @@ impl Lines {
             .any(|decision| self.place(decision) == Place::InForce)
     }
 
-    /// Takes what an entry shows. Answers the other decisions whose place that
-    /// changes.
+    /// Takes what an entry shows. Answers the decisions whose place that
+    /// changes. One that this is the first entry of is not among them.
     pub fn take(&mut self, shows: &Shows) -> BTreeSet<DecisionId> {
         let Shows {
             decision,
@@ -236,6 +236,10 @@ impl Lines {
             root,
             ..
         } = *shows;
+        let was = self
+            .made
+            .contains_key(&decision)
+            .then(|| self.place(&decision));
         let made = self.made.entry(decision).or_insert_with(|| Made {
             owner: shows.owner,
             list,
@@ -267,7 +271,13 @@ impl Lines {
                 }
             }
         }
-        moved.remove(&decision);
+        // NOTE(ts): an entry under one more root can place the decision, and
+        // others that carry it are judged already.
+        if was.is_some_and(|was| was != self.place(&decision)) {
+            moved.insert(decision);
+        } else {
+            moved.remove(&decision);
+        }
         moved
     }
 

@@ -14,7 +14,7 @@ use myko_entry::{
     Finished, KeyRemoval, Leaf, ListChange, Motion, NodeList, Opened, PrincipalId, RecordChange,
     RecordVersion, Roles, Root, Salt, Signs, Strict,
 };
-use myko_node::{Draft, Verdict};
+use myko_node::{Awaiting, Draft, Verdict};
 use myko_proof_slice::{Disk, EVERY_ROLE, Mesh, Outcome, Who};
 
 /// A node that signs receipts and votes on nothing.
@@ -44,7 +44,7 @@ struct Carried {
 pub struct Reader {
     pub who: Who,
     pub hears: Hears,
-    /// For each list, the changes of it that this node held first. More than
+    /// For each list, the changes of it that this node could check first. More than
     /// one when one entry gave several of them their place.
     first: BTreeMap<DecisionId, BTreeSet<DecisionId>>,
 }
@@ -245,7 +245,7 @@ impl Readers {
             if self.is_on_the_line(node.next_lists()?, one.list)
                 && node
                     .standing_of(id)
-                    .is_some_and(|standing| standing.in_chain)
+                    .is_some_and(|standing| standing.in_chain && !lacks_the_list(&standing.verdict))
             {
                 new.entry(one.list).or_default().insert(one.decision);
             }
@@ -318,4 +318,9 @@ impl Readers {
             .values()
             .any(|held| self.false_ones.contains(held)))
     }
+}
+
+/// Whether the node knows the name of the list and not yet who is on it.
+const fn lacks_the_list(verdict: &Verdict) -> bool {
+    matches!(verdict, Verdict::Pending(Awaiting::List(_)))
 }

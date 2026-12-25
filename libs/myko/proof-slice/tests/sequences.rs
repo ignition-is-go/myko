@@ -978,7 +978,16 @@ impl<J: Disk> History<J> {
             (Err(error), None) => return Err(error.into()),
         };
         self.cannot_fail(to)?;
-        if is_a_voters || is_told {
+        // It judges a removal when it holds the entries of the cut, and is
+        // asked again then.
+        let lacks_a_cut = step
+            .send
+            .iter()
+            .any(|(_, message)| matches!(message, Message::Lacks { .. }));
+        let expected = expected.map(|says| if lacks_a_cut { Vec::new() } else { says });
+        if lacks_a_cut {
+            self.tally.one("voters that lacked an entry of a cut");
+        } else if is_a_voters || is_told {
             self.paper[to] = after;
         }
         self.learned(to, &step)?;
@@ -1511,6 +1520,14 @@ impl<J: Disk> History<J> {
                 let standing = self.mesh.node(who).ok()?.standing_of(&id)?;
                 Some((Plain::of(&standing), standing.verdict.clone()))
             });
+            // A chain ends for a voter before the first entry with a vote of its own
+            // that it never gave.
+            if one.as_ref().is_none_or(|one| one.0 == Plain::Waiting)
+                && self.readers.list_of(entry).is_some()
+                && self.nodes.contains(&who)
+            {
+                continue;
+            }
             if one.as_ref().map(|one| one.0) != two.as_ref().map(|two| two.0) {
                 return Err(format!("of {id} {who:?} says {one:?}, and {other:?} {two:?}").into());
             }
