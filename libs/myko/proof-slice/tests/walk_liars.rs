@@ -453,7 +453,7 @@ fn the_place_of_a_source_that_is_not_believed_is_its_own() -> Outcome {
     assert!(node.ask(&mut walk, ROOM)?.is_some());
     let reply = Reply::Entries {
         entries: vec![held],
-        walked: vec![u64::MAX],
+        walked: vec![0],
         heads: Vec::new(),
         more: true,
     };

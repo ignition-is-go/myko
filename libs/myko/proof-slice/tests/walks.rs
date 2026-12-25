@@ -7,9 +7,9 @@
 use std::collections::BTreeSet;
 
 use myko_entry::{
-    Access, ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Grant,
-    Holder, ListVersion, Part, Placing, PrincipalId, Reply, Root, Scope, Sequence, Statement,
-    Subject,
+    Access, ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Finish,
+    Grant, Holder, ListVersion, Part, Placing, PrincipalId, Reply, Root, Scope, Sequence,
+    Statement, Subject,
 };
 use myko_journal::Journal as _;
 use myko_node::{Awaiting, Build, Draft, End, Fault, Gap, Limits, Refusal, Verdict};
@@ -419,6 +419,31 @@ fn a_chain_that_nobody_named_leaves_every_answer_as_sure_as_it_was() -> Outcome 
     Ok(())
 }
 
+/// A statement that transactions are at their end names users. One who reads a
+/// part of the root is told of its header that it is no change, and no more.
+#[test]
+fn the_end_of_a_transaction_is_not_shown_to_one_who_reads_a_part() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let guest = guest(&mut w, a, "guest", &["a"])?;
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    let finish = Finish {
+        transaction: "t".into(),
+        user: "someone".into(),
+    };
+    let end = w
+        .mesh
+        .node_mut(a)?
+        .finish_transactions(w.project, vec![finish])?;
+    w.mesh.write(a, w.project, "a", "title", b"two")?;
+    want(&mut w, guest, &[one("a")])?;
+    walk(&mut w, a, guest)?;
+    assert_eq!(whole(&w, guest, &end)?, Some(false));
+    assert_eq!(gaps(&w, guest, &one("a"))?, []);
+    walk_servers(&mut w, a, b)?;
+    assert_eq!(whole(&w, b, &end)?, Some(true));
+    Ok(())
+}
+
 /// An entry can come out of its place before anything names its signer. The
 /// walk that names the signer asks for what comes before the entry, though it
 /// went past the chain already.
@@ -431,18 +456,21 @@ fn a_chain_that_is_named_after_the_walk_passed_it_is_asked_for() -> Outcome {
         let writer = w.mesh.start(&format!("writer {number}"))?;
         w.join(writer)?;
         let grant = w.mesh.grant(a, w.project, writer, "c")?;
-        let mut last = None;
-        for value in [b"one", b"two"] {
+        let mut all = Vec::new();
+        for value in [b"1", b"2", b"3"] {
             let draft = relaxed("c", "title", value)?;
             let entry = w.mesh.write_under(writer, &grant, w.project, &draft)?;
             assert_eq!(w.mesh.deliver(a, &entry)?, Verdict::Accepted);
-            last = Some(entry);
+            all.push(entry);
         }
-        let last = last.ok_or("written")?;
+        let last = all.last().ok_or("written")?;
         let owner = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
         early += u32::from(last.header().chain() < owner);
         want(&mut w, guest, &[Part::All])?;
-        w.mesh.deliver(guest, &last)?;
+        // The first one waits for the grant, and so brings it in.
+        for entry in all.iter().step_by(2) {
+            w.mesh.deliver(guest, entry)?;
+        }
         walk(&mut w, a, guest)?;
         let gaps = gaps(&w, guest, &Part::All)?;
         let is_apart = |gap: &Gap| matches!(gap, Gap::Unjudged(_));

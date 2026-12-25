@@ -776,8 +776,8 @@ fn walks_that_are_always_cut_come_to_the_end() -> Outcome {
 /// without a reply, wherever it was cut.
 #[test]
 fn a_walk_that_was_left_with_nothing_to_ask_begins_again() -> Outcome {
-    for replies in 0..40 {
-        let mut s = setting(24)?;
+    for replies in (0..240).step_by(3) {
+        let mut s = setting(9)?;
         s.w.mesh.unaudited = true;
         let (root, [one, _]) = (s.w.project, s.sources);
         let relay = guest(&mut s.w, one, "relay")?;
@@ -790,7 +790,9 @@ fn a_walk_that_was_left_with_nothing_to_ask_begins_again() -> Outcome {
         let source = s.w.mesh.node(relay)?.key();
         for _ in 0..replies {
             let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
-            window(&mut s.w, &mut walk, relay, to)?;
+            // So little room that one ask names a few headers.
+            let mesh = &mut s.w.mesh;
+            mesh.step(&mut walk, relay, to, 300, |_| ())?;
         }
         uncut(&mut s.w, one, to)?;
         let node = s.w.mesh.node(to)?;
