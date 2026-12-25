@@ -12,6 +12,7 @@ use myko_entry::{
     Statement, WallTime,
 };
 use myko_node::{Lapse, Refusal, Standing, Verdict, standing};
+use myko_sign_in::token::unexpected_claim;
 
 type Set<'a> = BTreeMap<EntryId, &'a Durable>;
 
@@ -280,6 +281,24 @@ fn accepted_with(set: &Set<'_>, arrival: &Durable) -> BTreeSet<EntryId> {
         .collect()
 }
 
+/// Whether a token in the entry carries a claim that is not allowed, or is no
+/// token. Whoever receives the entry keeps its header alone.
+fn says_too_much(entry: &Durable) -> bool {
+    let token = match content(entry) {
+        Some(Content::Statement(statement)) => match *statement {
+            Statement::Session(session) => Some(session.token),
+            _ => None,
+        },
+        Some(Content::Through(through)) => through.proof.map(|proof| proof.token),
+        Some(Content::Change(change)) => match change.by {
+            ActsBy::Session { proof, .. } => proof.map(|proof| proof.token),
+            _ => None,
+        },
+        _ => None,
+    };
+    token.is_some_and(|token| !matches!(unexpected_claim(&token), Ok(None)))
+}
+
 /// Whether `key` signed the entry `id`, under any root that the set knows.
 fn signs(set: &Set<'_>, key: &PublicKey, id: &EntryId) -> bool {
     let Some(entry) = set.get(id) else {
@@ -299,9 +318,7 @@ fn doubt(
     stands: &Standing,
     opened: &BTreeSet<PublicKey>,
 ) -> Option<&'static str> {
-    // What the answer lacks is an entry that this arrival is a header of, for
-    // whoever keeps the header alone of a token that says too much.
-    if stands.lacks == Some(arrival.header().id()) {
+    if says_too_much(arrival) {
         return Some("still shown, beside a header");
     }
     if accepted_with(set, arrival)
