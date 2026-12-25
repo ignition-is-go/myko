@@ -937,6 +937,7 @@ impl Gate {
             waiting.behind = Some(running);
         }
         self.wake(&mut state);
+        drop(state);
     }
 
     /// Notes since when writes wait, once their number changed. `last` is when
@@ -1532,8 +1533,9 @@ impl NodeStore {
             requests: requests.clone(),
             gate: Arc::clone(&gate),
         });
+        let operations: Arc<dyn StoresOperations> = ends.clone();
         let persister = Arc::new(NodePersister {
-            operations: Arc::clone(&ends) as Arc<dyn StoresOperations>,
+            operations,
             ends,
             requests,
             history: report.history.identity(),
@@ -3191,12 +3193,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 };
             }
         }
-        match unit {
-            Some(unit) => self.go_on(unit),
-            None => {
-                let running = self.units.running_before(id);
-                self.gate.waits_behind(id, running);
-            }
+        if let Some(unit) = unit {
+            self.go_on(unit);
+        } else {
+            let running = self.units.running_before(id);
+            self.gate.waits_behind(id, running);
         }
     }
 

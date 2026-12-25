@@ -82,8 +82,8 @@ fn a_flush_a_load_and_a_close_wait_for_the_end_of_an_operation() {
     runs(["b1", "b2"], Box::new(loading));
     assert_eq!(load.recv_timeout(LIMIT), Ok(true));
     let closes = Arc::clone(&store);
-    let (closed, close_is) = flume::bounded(1);
-    let closing = move || closed.send(closes.close()).is_ok();
+    let (ended, close_is) = flume::bounded(1);
+    let closing = move || ended.send(closes.close()).is_ok();
     runs(["c1", "c2"], Box::new(closing));
     assert_eq!(close_is.recv_timeout(LIMIT), Ok(Ok(())));
     assert_eq!(control.ids(), ["a1", "a2", "b1", "b2", "c1", "c2"]);

@@ -293,16 +293,14 @@ impl StoreRegistry {
         &self,
         rows: impl Iterator<Item = &'a Arc<dyn crate::item::AnyItem>>,
     ) -> Vec<std::sync::MutexGuard<'_, ()>> {
-        use std::hash::{BuildHasher, Hash, Hasher};
         if let Some(partition) = &self.partition {
             return partition.root.in_order(rows);
         }
         // Always in this order, so nobody waits for another who waits for it.
         let locks: std::collections::BTreeSet<usize> = rows
             .map(|item| {
-                let mut hash = self.stores.hasher().build_hasher();
-                (item.entity_type(), item.id()).hash(&mut hash);
-                usize::try_from(hash.finish() % 64).unwrap_or(0)
+                let row = (item.entity_type(), item.id());
+                usize::try_from(self.stores.hasher().hash_one(row) % 64).unwrap_or(0)
             })
             .collect();
         let locks = locks.into_iter().filter_map(|lock| self.order.get(lock));

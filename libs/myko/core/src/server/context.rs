@@ -3981,8 +3981,8 @@ impl MykoServerContext {
         let first = |item: &Arc<dyn AnyItem>| {
             !prepersisted && origin.should_persist() && self.hands_over_first(item.entity_type())
         };
-        let changed = effective_deletes.iter().chain(upserts);
-        let order = self.registry.in_order(changed.filter(|item| first(item)));
+        let rows = effective_deletes.iter().chain(upserts);
+        let order = self.registry.in_order(rows.filter(|item| first(item)));
         let mut handed_over = 0_usize;
         let mut refused = Ok(());
         let changes = effective_deletes
@@ -4337,7 +4337,6 @@ impl MykoServerContext {
     /// memory, so it is stored all the same, and the transaction is not at its
     /// end.
     pub(crate) fn persist_whole<T, E>(
-        &self,
         (tx, user): (&str, &crate::identity::UserId),
         emit: impl FnOnce() -> Result<T, E>,
         failed: impl Fn(String) -> E,

@@ -270,7 +270,7 @@ fn reverse(
     let undo = ctx.clone().for_undo(target);
     // The reversal, its receipt and its end are stored as one, so a crash
     // cannot leave a part that nobody could undo or finish.
-    ctx.__server_ctx().persist_whole(
+    crate::server::MykoServerContext::persist_whole(
         (undo.tx(), user),
         || undo.emit_replace_any_batch(upserts, deletes),
         |error| failure(&undo, error),

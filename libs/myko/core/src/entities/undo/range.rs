@@ -333,7 +333,7 @@ pub fn undo_range_matching(
             .ok_or_else(|| failure(ctx, "select at least one transaction"))?;
         let undo = ctx.clone().for_undo(primary.clone());
         // One group, as in `reverse`.
-        ctx.__server_ctx().persist_whole(
+        crate::server::MykoServerContext::persist_whole(
             (ctx.tx(), &user),
             || {
                 undo.emit_replace_any_batch(upserts, deletes)?;

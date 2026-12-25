@@ -330,8 +330,12 @@ impl Operation {
 
     /// Says that what the operation wrote so far is a whole of its own.
     pub(crate) fn stands(&self) {
-        let stores = self.0.stores.lock();
-        let stores = stores.unwrap_or_else(PoisonError::into_inner).clone();
+        let stores = self
+            .0
+            .stores
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         if stores.is_empty() {
             return;
         }

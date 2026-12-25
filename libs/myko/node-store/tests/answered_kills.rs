@@ -497,6 +497,7 @@ fn run(
 /// clients count the rows of that type as well.
 #[test]
 #[ignore = "a measurement"]
+#[allow(clippy::too_many_lines)]
 fn delay() {
     let number = |name: &str, or: u64| {
         std::env::var(format!("MYKO_NODE_STORE_DELAY_{name}"))

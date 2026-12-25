@@ -331,8 +331,7 @@ mod tests {
 
     #[test]
     fn a_panic_puts_back_who_read_before() {
-        let reads = Arc::new(Reads::default());
-        reading_for(Some(reads.clone()), || {
+        reading_for(Some(Arc::new(Reads::default())), || {
             let panics = || reading_for(None, || std::panic::resume_unwind(Box::new(())));
             assert!(std::panic::catch_unwind(panics).is_err());
             assert!(is_noted());

@@ -328,7 +328,7 @@ fn check(
     common::held::close(store, &path);
 }
 
-fn nothing(_: &mut Life) {}
+const fn nothing(_: &mut Life) {}
 
 fn thing_id(id: &str) -> ThingId {
     Arc::<str>::from(id).into()
@@ -391,7 +391,7 @@ fn a_query_a_count_a_view_and_a_report() {
 #[test]
 fn what_was_built_for_somebody_else() {
     let watched = |life: &mut Life| {
-        let request = context(&life.server, "ben").req.clone();
+        let request = context(&life.server, "ben").req;
         let server = &life.server;
         let report = server.report(CountPlacesTwice {}, request.clone());
         let count = server.report(CountAllThings {}, request.clone());
@@ -474,7 +474,7 @@ fn another_command_the_permissions_and_what_a_command_says_itself() {
     check("permissions", Change::SetsTag, nothing, |_, _| true);
     let (held, cell) = flume::bounded(1);
     let watch = move |life: &mut Life| {
-        let request = context(&life.server, "ben").req.clone();
+        let request = context(&life.server, "ben").req;
         let count = life.server.report(CountAllThings {}, request);
         held.send(count).unwrap();
     };

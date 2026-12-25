@@ -21,6 +21,7 @@
     clippy::expect_used,
     clippy::panic,
     clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
     clippy::print_stdout
 )]
 
@@ -220,11 +221,9 @@ impl Trace {
     /// `n` is what the row shows, `None` when it is not there.
     fn saw(&mut self, by: &Actor, row: &Row, n: Option<u64>) {
         let last = self.last.get(row).copied();
-        let n = match (n, last) {
-            (Some(n), _) => n,
-            (None, Some((n, true))) => n,
+        let ((Some(n), _) | (None, Some((n, true)))) = (n, last) else {
             // It was never there, or an undo took it away.
-            (None, _) => return,
+            return;
         };
         self.push(Event::Saw {
             by: by.tx.clone(),
@@ -326,12 +325,12 @@ impl Scene {
                 self.saw_type(&mut trace, by, "Whole");
             }
             4 => {
-                drop(ctx.exec_report(part::CountAllParts {}).unwrap());
+                ctx.exec_report(part::CountAllParts {}).unwrap();
                 self.saw_type(&mut trace, by, "Part");
             }
             5 => {
                 if self.draws.below(2) == 0 {
-                    drop(ctx.exec_report(CountAllEditedRows {}).unwrap());
+                    ctx.exec_report(CountAllEditedRows {}).unwrap();
                 } else {
                     drop(ctx.exec_query(GetAllEditedRows {}).unwrap());
                 }
@@ -361,11 +360,11 @@ impl Scene {
                 drop(trace);
                 std::thread::sleep(Duration::from_micros(self.draws.below(1500)));
             }
-            _ => self.set(ctx, &mut trace, by, row),
+            _ => self.set(ctx, &mut trace, by, &row),
         }
     }
 
-    fn set(&self, ctx: &CommandContext, trace: &mut Trace, by: &Actor, row: Row) {
+    fn set(&self, ctx: &CommandContext, trace: &mut Trace, by: &Actor, row: &Row) {
         let id = row.1.as_str();
         match row.0 {
             "Whole" => {
@@ -405,7 +404,8 @@ impl Scene {
         };
         // Its parts go with it.
         if row.0 == "Whole" {
-            for part in trace.last.keys().cloned().collect::<Vec<_>>() {
+            let rows: Vec<Row> = trace.last.keys().cloned().collect();
+            for part in rows {
                 let is_of = |item: Arc<dyn AnyItem>| {
                     let part = item.as_any().downcast_ref::<Part>();
                     part.is_some_and(|part| part.whole_id.0.as_ref() == row.1)
@@ -488,6 +488,7 @@ impl Scene {
         };
         let event = MEvent::from_item(&row, MEventType::SET, "device");
         self.server.apply_event(event).unwrap();
+        drop(trace);
     }
 
     /// A few commands at the same time.
@@ -514,14 +515,12 @@ impl Scene {
 /// The number of the write that a row shows.
 fn number(row: &dyn AnyItem) -> u64 {
     let any = row.as_any();
-    if let Some(row) = any.downcast_ref::<Whole>() {
-        row.n
-    } else if let Some(row) = any.downcast_ref::<Part>() {
-        row.n
-    } else {
+    let whole = any.downcast_ref::<Whole>().map(|row| row.n);
+    let part = any.downcast_ref::<Part>().map(|row| row.n);
+    whole.or(part).unwrap_or_else(|| {
         let row = any.downcast_ref::<EditedRow>().unwrap();
         u64::try_from(row.value).unwrap()
-    }
+    })
 }
 
 /// A change on the disk.
@@ -597,6 +596,10 @@ fn check(events: &[Event], disk: &[Found], what: &str) {
     }
 }
 
+/// The writes of a part, each with its number and the commit it is in.
+type Writes = Vec<(u64, Option<usize>)>;
+
+#[allow(clippy::too_many_lines)]
 fn check_all(events: &[Event], disk: &[Found], what: &str) {
     // The commit of each write. A removal has no number on the disk, so those
     // of a command are taken in their order.
@@ -607,13 +610,12 @@ fn check_all(events: &[Event], disk: &[Found], what: &str) {
         if let Some(tx) = &found.tx {
             undone.entry(tx).or_default().push(found.commit);
         }
-        match found.n {
+        if let Some(n) = found.n {
             // An undo writes a number again.
-            Some(n) => drop(commits.entry(n).or_insert(found.commit)),
-            None => {
-                let key = (found.tx.as_deref(), &*found.row.0, &*found.row.1);
-                removals.entry(key).or_default().push(found.commit);
-            }
+            commits.entry(n).or_insert(found.commit);
+        } else {
+            let key = (found.tx.as_deref(), &*found.row.0, &*found.row.1);
+            removals.entry(key).or_default().push(found.commit);
         }
     }
     for removal in removals.values_mut() {
@@ -632,7 +634,7 @@ fn check_all(events: &[Event], disk: &[Found], what: &str) {
         };
         disk.iter().find(removes).map(|found| found.commit)
     };
-    let mut parts: HashMap<(&str, u64), Vec<(u64, Option<usize>)>> = HashMap::new();
+    let mut parts: HashMap<(&str, u64), Writes> = HashMap::new();
     let mut rows: HashMap<&Row, Vec<(u64, Option<&str>)>> = HashMap::new();
     for event in events {
         if let Event::Write {

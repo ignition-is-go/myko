@@ -161,9 +161,8 @@ impl<O: Copy + Eq + Hash, K: Clone + Eq + Hash, G: Clone + Eq + Hash, T> Units<O
             held.keys.insert(key);
         }
         for group in groups {
-            if !held.groups.contains(&group) {
-                self.by_group.entry(group.clone()).or_default().insert(into);
-                held.groups.insert(group);
+            if held.groups.insert(group.clone()) {
+                self.by_group.entry(group).or_default().insert(into);
             }
         }
         None
@@ -361,7 +360,11 @@ impl<O: Copy + Eq + Hash, K: Clone + Eq + Hash, G: Clone + Eq + Hash, T> Units<O
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
 
     use super::*;
 
@@ -375,7 +378,7 @@ mod tests {
 
     /// Rows with an upper-case name are in the group `true`.
     fn write(units: &mut Test, operation: Option<u32>, keys: &str, item: u32) -> bool {
-        let groups = keys.chars().map(|key| key.is_uppercase()).collect();
+        let groups = keys.chars().map(char::is_uppercase).collect();
         units
             .add(operation, keys.chars().collect(), groups, vec![item])
             .is_none()
@@ -512,6 +515,7 @@ mod tests {
     /// order, those of a part of an operation in one unit, and none before
     /// what it rests on.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn random_arrivals_keep_every_rule() {
         let mut state = 7_u64;
         let mut roll = |below: u64| {
