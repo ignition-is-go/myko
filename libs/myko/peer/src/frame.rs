@@ -111,8 +111,11 @@ pub enum Frame {
     /// its way.
     Enough(u64),
     /// The asker took one more reply of the run with this number, and takes
-    /// what follows.
-    Took(u64),
+    /// what follows. The next ones should have so many bytes.
+    Took {
+        ask: u64,
+        space: u64,
+    },
     /// A frame of a kind this version does not know.
     Unknown(String),
 }
@@ -177,9 +180,9 @@ impl Frame {
                 writer = Writer::new(ENOUGH);
                 writer.u64(*id);
             }
-            Self::Took(id) => {
+            Self::Took { ask, space } => {
                 writer = Writer::new(TOOK);
-                writer.u64(*id);
+                writer.u64(*ask).u64(*space);
             }
             Self::Unknown(kind) => writer = Writer::new(kind),
         }
@@ -253,7 +256,10 @@ impl Frame {
                 Self::Hearing(came)
             }
             ENOUGH => Self::Enough(reader.u64("the id")?),
-            TOOK => Self::Took(reader.u64("the id")?),
+            TOOK => Self::Took {
+                ask: reader.u64("the id")?,
+                space: reader.u64("the size of a reply")?,
+            },
             kind => return Ok(Self::Unknown(kind.to_owned())),
         };
         reader.finish()?;

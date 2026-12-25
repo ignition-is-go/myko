@@ -274,6 +274,7 @@ pub struct Hub<J: Journal, S: Signer> {
     options: Options,
     run: [u8; 16],
     now: u64,
+    disk: pace::Disk,
     named: BTreeMap<PublicKey, About>,
     places: Places,
     links: BTreeMap<LinkId, Link>,
@@ -341,6 +342,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             options,
             run,
             now: 0,
+            disk: pace::Disk::default(),
             named: BTreeMap::new(),
             places: Places::default(),
             links: BTreeMap::new(),
@@ -673,6 +675,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             // NOTE(ts): a failure stops everything, and `release` says so.
             self.store().ok();
         }
+    }
+
+    /// How long the last [`Hub::flush`] took. The driver has the clock. See
+    /// [`Options::slow_ms`].
+    pub fn stored(&mut self, millis: u64) {
+        self.disk.took(millis);
     }
 
     /// Stores what was written, and gives out what may leave now.
@@ -1201,10 +1209,16 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 }
             }
             Frame::Enough(ask) => self.end_run(id, ask),
-            Frame::Took(ask) => {
+            Frame::Took { ask, space } => {
                 let (now, most) = (self.now, self.options.run_wait_ms);
+                let own = self.options.run_bytes.max(self.options.reply_bytes);
+                let longest = self.links.get(&id).map_or(0, Link::reply_most);
                 if let Some(open) = self.opened(id) {
                     open.pace.took(ask, now, most);
+                    if let Some(run) = open.runs.get_mut(&ask) {
+                        let space = usize::try_from(space).unwrap_or(usize::MAX);
+                        run.space = space.min(own).min(longest);
+                    }
                 }
             }
             Frame::Hearing(_) | Frame::Unknown(_) => {}
@@ -1239,7 +1253,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return self.put_answer(id, (kind, place), ask, Outcome::Later(wait));
         }
         if is_run && let Ok(what) = Ask::decode(body) {
-            return self.give_run(id, peer, (ask, None), &what);
+            return self.give_run(id, peer, (ask, None), &what, space);
         }
         let given = match kind {
             kind::WALK => {
@@ -1290,11 +1304,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         peer: &PublicKey,
         (ask, on): (u64, Option<Channel>),
         what: &Ask,
+        space: usize,
     ) {
-        let Some(link) = self.links.get(&id) else {
-            return;
-        };
-        let space = self.options.reply_bytes.min(link.reply_bytes());
         let served = self.node.serve_on(peer, what, space);
         let Some((reply, next)) = self.or_stop(served) else {
             return;
@@ -1333,7 +1344,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if let Some(next) = next
             && let Some(open) = self.opened(id)
         {
-            let run = Run { ask: next, channel };
+            let run = Run {
+                ask: next,
+                channel,
+                space,
+            };
             open.runs.insert(ask, run);
             open.pace.gives(ask, bytes, now);
         }
@@ -1379,7 +1394,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if let Err(wait) = self.meters.pass(kind::WALK, &peer, now) {
             return self.put_last(id, ask, run.channel, Outcome::Later(wait));
         }
-        self.give_run(id, &peer, (ask, Some(run.channel)), &run.ask);
+        self.give_run(id, &peer, (ask, Some(run.channel)), &run.ask, run.space);
     }
 
     /// The peer wants no more of a run, and says no more what it took of it.
@@ -1464,7 +1479,16 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         // NOTE(ts): only of one that gets the walk on. A source could send
         // others without end and read nothing of this.
         if self.take_walk(id, peer, root, Outcome::Body(reply), Some(next)) {
-            return self.hand(id, &Frame::Took(ask));
+            self.disk.runs();
+            let Options {
+                reply_bytes,
+                slow_ms,
+                run_bytes,
+                ..
+            } = self.options;
+            let wish = self.disk.wish(reply_bytes, slow_ms, run_bytes);
+            let space = u64::try_from(wish).unwrap_or(u64::MAX);
+            return self.hand(id, &Frame::Took { ask, space });
         }
         let pending = self.opened(id).and_then(|open| open.pending.get_mut(&ask));
         if let Some(pending) = pending {

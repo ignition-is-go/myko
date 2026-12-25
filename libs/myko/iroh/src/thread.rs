@@ -56,6 +56,7 @@ struct Owner<J: Journal, S: Signer> {
     hub: Hub<J, S>,
     clock: Clock,
     ticked: Instant,
+    rest: Rest,
     works: VecDeque<Work<J, S>>,
     /// What waits of each connection. One that is in here waits for its turn.
     lanes: BTreeMap<LinkId, Lane>,
@@ -83,6 +84,40 @@ impl Clock {
         self.looked = Instant::now();
         self.now = self.now.saturating_add(passed.min(self.most));
         u64::try_from(self.now.as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// The time after a slow round with a walk in it, in which no walk is heard.
+///
+/// A peer that catches up has the next reply here before the last one is
+/// stored. Without this each thing that must not wait would come behind a
+/// reply, on its way out and once more on its way back.
+#[derive(Default)]
+struct Rest {
+    until: Option<Instant>,
+    /// Whether this round heard something of a walk.
+    is_walk: bool,
+    /// Whether this round did anything for a connection.
+    has_done: bool,
+}
+
+impl Rest {
+    /// How much of it is left.
+    fn left(&mut self) -> Option<Duration> {
+        let left = self.until?.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.until = None;
+        }
+        self.until.map(|_| left)
+    }
+
+    /// A round ended, and its flush took so long. The rest is one part of so
+    /// many of that, and there is none for 0.
+    fn ended(&mut self, flush: Duration, slow: Duration, part: u32) {
+        if std::mem::take(&mut self.is_walk) && flush >= slow {
+            let rest = flush.checked_div(part);
+            self.until = rest.and_then(|rest| Instant::now().checked_add(rest));
+        }
     }
 }
 
@@ -198,6 +233,7 @@ pub async fn start<J: Journal + 'static, S: Signer + 'static>(
                         most: tick.saturating_mul(2),
                     },
                     ticked: now,
+                    rest: Rest::default(),
                     works: VecDeque::new(),
                     lanes: BTreeMap::new(),
                     comers: Comers::default(),
@@ -226,12 +262,15 @@ impl<J: Journal, S: Signer> Owner<J, S> {
     fn run(mut self) {
         let every = Duration::from_millis(self.shared.options.tick_ms.max(1));
         loop {
-            let rest = if self.turns.is_empty() && self.works.is_empty() {
-                every.saturating_sub(self.ticked.elapsed())
-            } else {
-                Duration::ZERO
+            let tick = every.saturating_sub(self.ticked.elapsed());
+            let has_done = std::mem::take(&mut self.rest.has_done);
+            let wait = match self.rest.left() {
+                _ if !self.works.is_empty() => Duration::ZERO,
+                _ if self.turns.is_empty() => tick,
+                Some(left) if !has_done => left.min(tick),
+                _ => Duration::ZERO,
             };
-            let batch = self.shared.inbox.take(rest);
+            let batch = self.shared.inbox.take(wait);
             let started = Instant::now();
             let mut load = Load::default();
             let mut read = Taken::new();
@@ -262,6 +301,11 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             let flushed = Instant::now();
             self.hub.flush();
             load.flush = flushed.elapsed();
+            let millis = u64::try_from(load.flush.as_millis()).unwrap_or(u64::MAX);
+            self.hub.stored(millis);
+            let slow = Duration::from_millis(self.hub.options().slow_ms);
+            let part = self.shared.options.rest_part;
+            self.rest.ended(load.flush, slow, part);
             // NOTE(ts): everybody waits for the disk, so those who had it
             // write pay for that with their next turns.
             for class in &writers {
@@ -398,6 +442,7 @@ impl<J: Journal, S: Signer> Owner<J, S> {
     /// Answers whether it has more to do.
     fn serve(&mut self, id: LinkId, mut lane: Lane, read: &mut Taken) -> bool {
         let now = self.clock.now();
+        let is_resting = self.rest.left().is_some();
         if let Some(fresh) = lane.fresh.take() {
             let from = fresh.connection.remote_id();
             self.comers.leave(id, from);
@@ -425,7 +470,9 @@ impl<J: Journal, S: Signer> Owner<J, S> {
         let Some(open) = self.lines.get_mut(&id) else {
             return false;
         };
-        let has_some = |channel| lane.frames.of(channel).is_some();
+        let is_walk = |channel| matches!(channel, Channel::Walk | Channel::Bulk);
+        let has_some =
+            |channel| lane.frames.of(channel).is_some() && !(is_resting && is_walk(channel));
         let next = Channel::next(open.was_first, open.last, has_some);
         // NOTE(ts): a run and the frames take turns, and what must not wait
         // goes before both, though not twice in a row.
@@ -436,6 +483,8 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                 Some(_) => !open.was_run,
             };
         open.was_run = is_run;
+        self.rest.has_done |= is_run || next.is_some();
+        self.rest.is_walk |= !is_run && next.is_some_and(is_walk);
         if is_run {
             open.was_first = false;
             self.hub.go_on_with(id, now);
@@ -582,7 +631,7 @@ mod tests {
     use iroh::SecretKey;
     use myko_peer::{Closing, LinkId};
 
-    use super::{Clock, Comers};
+    use super::{Clock, Comers, Rest};
 
     #[test]
     fn those_that_wait_for_a_first_turn_have_the_places_of_strangers() {
@@ -600,6 +649,29 @@ mod tests {
         assert_eq!(come(6, 2, false), [(LinkId(2), Closing::Again)]);
         comers.leave(LinkId(5), from(3));
         assert_eq!(comers.come(LinkId(7), from(7), true, 2), []);
+    }
+
+    #[test]
+    fn walks_rest_after_a_slow_round_with_one() {
+        let (slow, minute) = (Duration::from_millis(20), Duration::from_mins(1));
+        let mut rest = Rest::default();
+        let mut ends = |is_walk, flush, part| {
+            rest.is_walk = is_walk;
+            rest.ended(flush, slow, part);
+            let left = rest.left();
+            rest.until = None;
+            left
+        };
+        assert_eq!(ends(true, Duration::from_millis(19), 1), None);
+        assert_eq!(ends(false, minute, 4), None);
+        assert_eq!(ends(true, minute, 0), None);
+        let left = ends(true, minute, 4).unwrap_or_default();
+        assert!(left > Duration::from_secs(14) && left <= Duration::from_secs(15));
+        // It is over by itself.
+        rest.is_walk = true;
+        rest.ended(slow, slow, 20);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(rest.left(), None);
     }
 
     #[test]

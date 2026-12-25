@@ -114,9 +114,38 @@ impl Pace {
     }
 }
 
+/// How long this node's own disk takes for a round with a reply of a run.
+#[derive(Default)]
+pub(super) struct Disk {
+    millis: u64,
+    is_run: bool,
+}
+
+impl Disk {
+    pub(super) const fn runs(&mut self) {
+        self.is_run = true;
+    }
+
+    /// One slow round says little, so each counts for a fourth.
+    pub(super) fn took(&mut self, millis: u64) {
+        if std::mem::take(&mut self.is_run) {
+            let all = self.millis.saturating_mul(3).saturating_add(millis);
+            self.millis = all.div_ceil(4);
+        }
+    }
+
+    /// How long the replies should be.
+    pub(super) fn wish(&self, reply: usize, slow: u64, most: usize) -> usize {
+        let more = self.millis.checked_div(slow).unwrap_or(0);
+        let more = usize::try_from(more).unwrap_or(usize::MAX);
+        let wish = reply.saturating_mul(more.saturating_add(1));
+        wish.min(most.max(reply))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Pace;
+    use super::{Disk, Pace};
 
     const REPLY: usize = 80_000;
 
@@ -181,6 +210,27 @@ mod tests {
         pace.gives(1, REPLY, 0);
         pace.forget();
         assert!(pace.has_room(50));
+    }
+
+    #[test]
+    fn a_slow_disk_wishes_for_long_replies() {
+        let mut disk = Disk::default();
+        let wish = |disk: &Disk| disk.wish(100, 20, 400);
+        assert_eq!(wish(&disk), 100);
+        for (millis, size) in [(10, 100), (45, 300), (500, 400), (0, 100)] {
+            for _ in 0..40 {
+                disk.runs();
+                disk.took(millis);
+            }
+            assert_eq!(wish(&disk), size, "{millis} ms");
+        }
+        // Rounds without a reply say nothing.
+        disk.took(1000);
+        assert_eq!(wish(&disk), 100);
+        disk.runs();
+        disk.took(1000);
+        assert_eq!(disk.wish(100, 20, 50), 100);
+        assert_eq!(disk.wish(100, u64::MAX, 400), 100);
     }
 
     /// The peer's disk is slow, and the line is not.

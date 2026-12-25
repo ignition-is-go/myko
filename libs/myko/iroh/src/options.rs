@@ -46,6 +46,11 @@ pub struct Options {
     /// stored together. Without a limit it is all that had arrived when the
     /// round began.
     pub round_ms: u64,
+    /// After a round with a reply of a walk that took the disk longer than
+    /// [`myko_peer::Options::slow_ms`], no walk is heard for one part of so
+    /// many of that time. What must not wait then finds the thread free. 0 is
+    /// no rest.
+    pub rest_part: u32,
     /// How many threads check the signatures of what a walk brings, the node's
     /// own among them. Nothing else of the node is done meanwhile. 0 is as many
     /// as the machine has.
@@ -69,6 +74,7 @@ impl Default for Options {
             tick_ms: 250,
             work_ms: 20,
             round_ms: 5,
+            rest_part: 4,
             check_threads: 4,
             events: 1024,
         }

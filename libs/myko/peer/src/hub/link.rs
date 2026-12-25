@@ -50,6 +50,8 @@ pub(super) struct Run {
     /// What it answers next.
     pub ask: Ask,
     pub channel: Channel,
+    /// How many bytes the reply may have.
+    pub space: usize,
 }
 
 /// Where an ask is among what this node sent.
@@ -472,9 +474,13 @@ impl Link {
     }
 
     pub(super) fn reply_bytes(&self) -> usize {
-        self.terms().map_or(0, |terms| {
-            small(terms.reply_bytes).min(small(terms.frame_bytes).saturating_sub(OVERHEAD))
-        })
+        let most = self.terms().map_or(0, |terms| small(terms.reply_bytes));
+        most.min(self.reply_most())
+    }
+
+    /// The longest reply that goes in one frame.
+    pub(super) fn reply_most(&self) -> usize {
+        self.frame_bytes().saturating_sub(OVERHEAD)
     }
 
     /// The longest message the peer takes, whole or in parts.

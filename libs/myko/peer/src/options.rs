@@ -103,6 +103,12 @@ pub struct Options {
     /// that is longer goes alone. A source that goes on by itself holds one
     /// reply past `ahead_bytes`, and the peer holds what its window takes.
     pub reply_bytes: usize,
+    /// The longest reply of a run, for a peer whose disk is slow. Each reply is
+    /// stored for itself, and a disk takes about as long for a long one as for
+    /// a short one. So this node wishes for replies that are longer the longer
+    /// its disk takes: one more `reply_bytes` for each `slow_ms`.
+    pub run_bytes: usize,
+    pub slow_ms: u64,
     /// How much longer the line may take there and back with the replies of
     /// runs on it than with one of them. A source that sees it take longer has
     /// less on its way, so that a slow line has no long queue in which all else
@@ -181,6 +187,8 @@ impl Default for Options {
             // waits for that. The replies do not wait for each other, so short
             // ones cost little. The driver has room for some.
             reply_bytes: 120 * 1024,
+            run_bytes: 480 * 1024,
+            slow_ms: 20,
             run_wait_ms: 10,
             whole_bytes: 64 * 1024 * 1024,
             ahead_bytes: 256 * 1024,
@@ -220,6 +228,7 @@ impl Options {
             &mut self.ahead_bytes,
             &mut self.short_bytes,
             &mut self.reply_bytes,
+            &mut self.run_bytes,
             &mut self.asks,
             &mut self.tell_bytes,
             &mut self.strangers,
@@ -235,6 +244,7 @@ impl Options {
         for count in [
             &mut self.hello_ms,
             &mut self.answer_ms,
+            &mut self.slow_ms,
             &mut self.run_wait_ms,
             &mut self.refresh_ms,
             &mut self.seen_ms,

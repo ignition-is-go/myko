@@ -264,6 +264,7 @@ fn options(settings: &Settings) -> Outcome<Options> {
     let mut options = Options::default();
     for (name, option) in [
         ("reply", &mut options.peer.reply_bytes),
+        ("run", &mut options.peer.run_bytes),
         ("asks", &mut options.peer.asks),
         ("ahead", &mut options.peer.ahead_bytes),
     ] {
@@ -272,6 +273,8 @@ fn options(settings: &Settings) -> Outcome<Options> {
         }
     }
     options.peer.run_wait_ms = of(settings, "wait", options.peer.run_wait_ms);
+    options.rest_part =
+        u32::try_from(of(settings, "rest", u64::from(options.rest_part))).unwrap_or(4);
     options.round_ms = of(settings, "round", options.round_ms);
     options.window_bytes = u32::try_from(of(settings, "window", options.window_bytes.into()))?;
     Ok(options)

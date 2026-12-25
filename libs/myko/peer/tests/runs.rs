@@ -246,11 +246,15 @@ fn given_for(net: &mut Net, frame: &Frame, now: u64) -> Outcome<usize> {
     }
 }
 
+const fn took(ask: u64) -> Frame {
+    Frame::Took { ask, space: 1500 }
+}
+
 /// The peer takes so many replies at once. Gives how many it is given for them.
 fn taken(net: &mut Net, count: usize, now: u64) -> Outcome<usize> {
     let mut more = 0_usize;
     for _ in 0..count {
-        more = more.saturating_add(given_for(net, &Frame::Took(1), now)?);
+        more = more.saturating_add(given_for(net, &took(1), now)?);
     }
     Ok(more)
 }
@@ -288,7 +292,67 @@ fn a_run_that_was_left_takes_no_room() -> Outcome {
     // The last answer of the one, and the first of the next.
     assert_eq!(given_for(&mut net, &Frame::Enough(1), 20)?, 1);
     assert_eq!(given_for(&mut net, &run(2, &ask), 30)?, 1);
-    assert!(given_for(&mut net, &Frame::Took(2), 40)? > 0);
+    assert!(given_for(&mut net, &took(2), 40)? > 0);
+    Ok(())
+}
+
+/// The peer says how long the next replies should be, and this node gives them
+/// so long, up to what it gives at most.
+#[test]
+fn a_peer_with_a_slow_disk_is_given_long_replies() -> Outcome {
+    let options = Options {
+        ahead_bytes: usize::MAX,
+        run_bytes: 6000,
+        ..small()
+    };
+    let (mut net, _, ask) = source(options, 200)?;
+    give(&mut net, &run(1, &ask))?;
+    let mut longest = |space: u64| -> Outcome<usize> {
+        let frame = Frame::Took { ask: 1, space }.encode();
+        let hub = net.hub(0)?;
+        hub.received(LINK, Channel::First, &frame, 1);
+        hub.go_on_with(LINK, 1);
+        Ok(bytes(&[hub.release(1)]))
+    };
+    assert!((500..2000).contains(&longest(1500)?));
+    assert!((3000..4500).contains(&longest(4000)?));
+    assert!((4500..6500).contains(&longest(u64::MAX)?));
+    assert!((500..2000).contains(&longest(1500)?));
+    Ok(())
+}
+
+/// The driver says how long the disk took, and the source is told a length.
+#[test]
+fn a_node_with_a_slow_disk_wishes_for_long_replies() -> Outcome {
+    for (millis, least) in [(0, 1500), (1000, 6000)] {
+        let slow = Options {
+            run_bytes: 6000,
+            slow_ms: 20,
+            ..small()
+        };
+        let (mut net, _) = behind(slow, 200)?;
+        net.spy = Some(Vec::new());
+        net.dial(1, 0)?;
+        for _ in 0..2000 {
+            let ready = net.ready();
+            if ready.is_empty() {
+                break;
+            }
+            for (link, end) in ready {
+                net.step(link, end)?;
+                net.hub(1)?.stored(millis);
+            }
+        }
+        let sent = net.spy.take().unwrap_or_default();
+        let spaces = sent
+            .iter()
+            .filter_map(|(_, bytes)| match Frame::decode(bytes).ok()? {
+                Frame::Took { space, .. } => Some(space),
+                _ => None,
+            });
+        assert_eq!(spaces.max(), Some(least));
+        assert_eq!(net.stored(1)?, net.stored(0)?);
+    }
     Ok(())
 }
 
