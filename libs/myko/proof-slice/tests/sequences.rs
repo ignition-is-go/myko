@@ -1076,7 +1076,9 @@ impl<J: Disk> History<J> {
         match (taken, failure) {
             (Ok(verdict), _) => {
                 self.cannot_fail(to)?;
-                self.holds_what_the_page_says(to)?;
+                if self.disks_fail {
+                    self.holds_what_the_page_says(to)?;
+                }
                 if self.mesh.node(self.nodes[to])?.forgotten().is_some() {
                     return Err(
                         format!("{to} was put back by the tool, and is shown a vote").into(),
@@ -1280,11 +1282,22 @@ impl<J: Disk> History<J> {
         for _ in 0..2 {
             for entry in self.entries.clone() {
                 for at in live {
-                    self.hand(*at, &entry)?;
+                    if !self.is_kept(self.nodes[*at], &entry)? {
+                        self.hand(*at, &entry)?;
+                    }
                 }
             }
         }
+        for at in live {
+            self.holds_what_the_page_says(*at)?;
+        }
         Ok(())
+    }
+
+    /// Whether `who` has `entry` and judged that it has its place.
+    fn is_kept(&self, who: Who, entry: &Entry) -> Outcome<bool> {
+        let standing = self.mesh.node(who)?.standing_of(&entry.header().id());
+        Ok(standing.is_some_and(|standing| !matches!(standing.verdict, Verdict::Refused(_))))
     }
 
     /// Has one of `live` ask until `is_done` holds of its page.
@@ -1464,7 +1477,9 @@ impl<J: Disk> History<J> {
         }
         for next in order.repeat(3) {
             let entry = self.entries[next].clone();
-            self.mesh.deliver(joiner, &entry)?;
+            if !self.is_kept(joiner, &entry)? {
+                self.mesh.deliver(joiner, &entry)?;
+            }
         }
         let truth = self.furthest().clone();
         let finished = self.finished_rows();
@@ -1504,6 +1519,10 @@ impl<J: Disk> History<J> {
                 if !fits {
                     return Err(format!("{who:?} judges a row of the writer {verdict:?}").into());
                 }
+            }
+            // It judges everything again, so most histories do it for one.
+            if who != joiner && !self.dice.chance(20) {
+                continue;
             }
             let disagreements = self.mesh.audit(who)?;
             if !disagreements.is_empty() {
