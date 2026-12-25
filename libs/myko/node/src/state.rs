@@ -966,9 +966,9 @@ fn wrote<'a>(
 #[allow(clippy::panic_in_result_fn)]
 mod tests {
     use myko_entry::{
-        ActsBy, Authority, Change, Decision, FieldEdit, FieldEdits, Group, Keypair, ListVersion,
-        MigrationId, NodeId, Opens, Payload, Place, Placed, PrincipalId, Round, RuleSet, Salt,
-        Signer as _, Starts, Unsigned, Unverified, WallTime,
+        ActsBy, Authority, Backing, Change, DecisionId, FieldEdit, FieldEdits, Group, Keypair,
+        MigrationId, NodeId, Opens, Payload, Place, Placed, PrincipalId, Proof, Round, RuleSet,
+        Salt, Signer as _, Starts, Strict, Unsigned, Unverified, WallTime,
     };
 
     use super::*;
@@ -1031,7 +1031,7 @@ mod tests {
         let content = Content::Change(Box::new(Change {
             writer: NodeId::of_first_key(&key.public()),
             made_for: owner,
-            by: ActsBy::Designation(ListVersion::FIRST),
+            by: ActsBy::Designation(DecisionId::founding(&owner)),
             group,
             origin: None,
             ty: TypeName::new("state-check", "Note", major),
@@ -1042,12 +1042,13 @@ mod tests {
                     number: 1,
                     proposer: NodeId::of_first_key(&key.public()),
                 };
-                Authority::Strict(Decision::new(
+                let founding = DecisionId::founding(&owner);
+                Authority::Strict(Box::new(Strict {
+                    last_in_root: founding,
+                    last: founding,
                     version,
-                    ListVersion::FIRST,
-                    round,
-                    Vec::new(),
-                ))
+                    backing: Backing::unproved(founding, Proof::new(founding, round, Vec::new())),
+                }))
             }),
             fresh_proof: None,
             time: WallTime(0),

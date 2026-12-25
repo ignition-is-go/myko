@@ -595,3 +595,6 @@ impl Attempt {
         })
     }
 }
+
+#[cfg(test)]
+mod rules;

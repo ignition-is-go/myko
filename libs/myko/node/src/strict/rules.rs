@@ -1,15 +1,19 @@
-//! One test for each rule of the rounds. Each fails when its rule is broken.
+//! One test for each rule of a voter and of a proposer. Each fails when its
+//! rule is broken. The numbers are the sentences of
+//! `model/federation/SEQUENCE.md`.
 //!
-//! Some follow a trace that split a version under an earlier wording of the
-//! rules. Voters are named A to E, and changes x, y and z.
+//! Some follow a trace that decided a place two ways under an earlier wording
+//! of the rules. Voters are named A to E, and decisions x, y and z.
 
 #![allow(clippy::panic, clippy::panic_in_result_fn, clippy::indexing_slicing)]
 
 use std::error::Error;
 
 use myko_entry::{
-    CONTROL, Control, EntityRef, FieldEdit, FieldEdits, Keypair, Majors, Mark, Payload, RecordId,
-    Roles, Root, Seen, Signs, StartId, Subject, ThingId, TypeName,
+    Act, Backing, CONTROL, Control, Edit, FieldEdit, FieldEdits, Following, Keypair, Leaf,
+    ListChange, Majors, Mark, Member, NodeList, Payload, PrincipalId, RecordChange, RecordId,
+    RecordVersion, Roles, Root, Salt, Seen, SignedReads, Signs, StartId, Subject, ThingId,
+    TypeName,
 };
 
 use super::*;
@@ -20,7 +24,10 @@ const A: u8 = 1;
 const B: u8 = 2;
 const C: u8 = 3;
 const D: u8 = 4;
+const E: u8 = 5;
 const NOW: WallTime = WallTime(10);
+const HERE: Admission = Admission([1; 16]);
+const PUT_BACK: Admission = Admission([2; 16]);
 
 /// A signature whose voter nobody asks what it signed.
 const MARK: Mark = Mark {
@@ -46,6 +53,10 @@ fn root() -> Root {
         .map_or_else(|error| panic!("{error}"), Root::Thing)
 }
 
+fn founding() -> DecisionId {
+    DecisionId::founding(&owner())
+}
+
 /// A list where each of these votes, and E only signs receipts.
 fn list(voters: &[u8]) -> Outcome<NodeList> {
     let member = |voter: u8, signs| Member {
@@ -55,43 +66,44 @@ fn list(voters: &[u8]) -> Outcome<NodeList> {
             signs,
             hosts_proof_page: false,
         },
+        admission: HERE,
     };
     let mut members: Vec<_> = voters
         .iter()
         .map(|voter| member(*voter, Signs::Votes))
         .collect();
-    members.push(member(5, Signs::Receipts));
+    members.push(member(E, Signs::Receipts));
     Ok(NodeList::new(members)?)
 }
 
-fn on<'a>(nodes: &'a NodeList, voter: u8, key: &'a Keypair) -> Seat<'a, Keypair> {
+/// A voter that holds the founding with these voters, and nothing else.
+fn fresh(voters: &[u8]) -> Outcome<Voter> {
+    Ok(Voter::new(Line::founded(owner(), list(voters)?)))
+}
+
+fn seat(voter: &Voter, node: u8) -> Seat<'_, Keypair> {
     Seat {
-        owner: owner(),
-        nodes,
-        list: ListVersion::FIRST,
-        node: id(voter),
-        key,
+        voter,
+        node: id(node),
+        key: Box::leak(Box::new(key(node))),
+        admission: HERE,
         marks: Box::leak(Box::new(Marks::new(MARK.start, None))),
     }
 }
 
-fn motion_of(subject: &str, value: &str) -> Outcome<Motion> {
+fn motion(subject: &str, value: &str) -> Outcome<myko_entry::Motion> {
     let edits = FieldEdits::new(vec![FieldEdit {
         field: "holder".into(),
         value: Some(Payload::new(value.as_bytes().to_vec())),
         seen: Seen::default(),
     }])
     .ok_or("one field")?;
-    Ok(Motion {
+    Ok(myko_entry::Motion {
         ty: TypeName::new("strict-rules", "Note", 1),
         subject: Subject::Entity(subject.into()),
-        edit: myko_entry::Edit::Fields(edits),
+        edit: Edit::Fields(edits),
         ready: Vec::new(),
     })
-}
-
-fn motion(value: &str) -> Outcome<Motion> {
-    motion_of("resource", value)
 }
 
 fn majors(all: &[(&str, u32)]) -> Outcome<Majors> {
@@ -102,44 +114,57 @@ fn majors(all: &[(&str, u32)]) -> Outcome<Majors> {
     Ok(Majors::new(majors).ok_or("a package")?)
 }
 
-fn reads(voter: u8, all: &[(&str, u32)]) -> Outcome<SignedReads> {
-    reads_for(1, voter, all)
+/// What a voter says it reads, for the change of the level after `last`.
+fn reads(last: DecisionId, voter: u8, all: &[(&str, u32)]) -> Outcome<SignedReads> {
+    let following = Following {
+        owner: owner(),
+        root: root(),
+        last,
+    };
+    Ok(SignedReads::sign(&following, id(voter), majors(all)?, MARK, &key(voter)).sealed())
 }
 
-/// What a voter says for the change that is version `record` of the level.
-fn reads_for(record: u64, voter: u8, all: &[(&str, u32)]) -> Outcome<SignedReads> {
-    Ok(SignedReads::sign(
-        &Following::below(owner(), root(), RecordVersion(record)),
-        id(voter),
-        majors(all)?,
-        MARK,
-        &key(voter),
-    ))
-}
-
-/// A level that nobody said it reads.
-fn bare_level(raises: &[(&str, u32)]) -> Outcome<Motion> {
+fn level(raises: &[(&str, u32)], mut ready: Vec<SignedReads>) -> Outcome<myko_entry::Motion> {
     let (ty, subject) = Control::levels();
-    Ok(Motion {
+    ready.sort_by_key(|stated| stated.voter);
+    Ok(myko_entry::Motion {
         ty,
         subject,
         edit: majors(raises)?.edit().ok_or("a package")?,
-        ready: Vec::new(),
-    })
-}
-
-/// A level that A and B said they read, as the first version.
-fn levels(raises: &[(&str, u32)]) -> Outcome<Motion> {
-    levels_at(1, raises)
-}
-
-fn levels_at(record: u64, raises: &[(&str, u32)]) -> Outcome<Motion> {
-    let mut ready = vec![reads_for(record, A, raises)?, reads_for(record, B, raises)?];
-    ready.sort_by_key(|stated| stated.voter);
-    Ok(Motion {
         ready,
-        ..bare_level(raises)?
     })
+}
+
+fn record(motion: &myko_entry::Motion) -> RecordId {
+    motion.record(root())
+}
+
+/// A decision above `line` that holds `acts`, each on top of what is there.
+fn above(line: &Line, acts: Vec<(Root, Act)>) -> Outcome<Decision> {
+    let leaves = acts
+        .into_iter()
+        .map(|(root, act)| Leaf {
+            root,
+            last_in_root: line.last_in(&root),
+            act,
+        })
+        .collect();
+    Ok(Decision::new(owner(), line.newest(), Salt([3; 32]), leaves).ok_or("a decision")?)
+}
+
+fn change(line: &Line, motion: myko_entry::Motion) -> Outcome<(Root, Act)> {
+    let last = line.last_of(&record(&motion));
+    let change = RecordChange {
+        last: last.decision,
+        version: last.version.next().ok_or("a version")?,
+        motion,
+    };
+    Ok((root(), Act::Change(Box::new(change))))
+}
+
+/// A decision above `line` that sets the one record to `value`.
+fn sets(line: &Line, value: &str) -> Outcome<Decision> {
+    above(line, vec![change(line, motion("resource", value)?)?])
 }
 
 fn round(number: u64, proposer: u8) -> Round {
@@ -149,985 +174,812 @@ fn round(number: u64, proposer: u8) -> Round {
     }
 }
 
-fn term(record: RecordId, number: u64, proposer: u8) -> Term {
+fn term(number: u64, proposer: u8) -> Term {
     Term {
         owner: owner(),
-        record,
-        list: ListVersion::FIRST,
+        list: founding(),
         round: round(number, proposer),
     }
 }
 
-fn plain_term(number: u64, proposer: u8) -> Outcome<Term> {
-    Ok(term(motion("x")?.record(root()), number, proposer))
+fn vote(term: &Term, decision: &Decision, voter: u8) -> Vote {
+    term.ballot(decision.id())
+        .vote(id(voter), MARK, &key(voter))
 }
 
-/// The proposal of `term` for `motion`, as a node that checks nothing makes
+/// The proposal of `term` for `decision`, as a node that checks nothing makes
 /// it.
-fn forge(term: &Term, record: u64, motion: &Motion, promises: Vec<Promise>) -> Outcome<Proposal> {
+fn forge(term: &Term, decision: &Decision, promises: Vec<Promise>) -> Outcome<Proposal> {
     let proposer = [A, B, C, D]
         .into_iter()
         .find(|voter| id(*voter) == term.round.proposer)
         .ok_or("a known proposer")?;
-    let record = RecordVersion(record);
     Ok(Proposal {
-        term: term.clone(),
-        record,
-        motion: motion.clone(),
-        below: None,
+        term: *term,
+        decision: decision.clone(),
         promises,
-        vote: motion
-            .ballot(term.owner, term.record.root(), record, term.list)
-            .vote(&term.round, id(proposer), MARK, &key(proposer)),
+        vote: vote(term, decision, proposer),
     })
 }
 
+fn promise(term: &Term, voter: u8, finished: DecisionId, kept: Option<Kept>) -> Promise {
+    term.promise(id(voter), finished, kept, MARK, &key(voter))
+}
+
 fn free(term: &Term, voters: &[u8]) -> Vec<Promise> {
-    voters
-        .iter()
-        .map(|voter| term.promise(id(*voter), None, MARK, &key(*voter)))
+    let promises = voters.iter();
+    promises
+        .map(|voter| promise(term, *voter, founding(), None))
         .collect()
 }
 
-fn finished(motion: &Motion, version: u64, signers: &[u8]) -> Finished {
-    let version = RecordVersion(version);
-    let round = round(1, A);
-    let ballot = motion.ballot(owner(), root(), version, ListVersion::FIRST);
-    let votes = signers
-        .iter()
-        .map(|voter| ballot.vote(&round, id(*voter), MARK, &key(*voter)))
-        .collect();
+fn finished(line: &Line, decision: &Decision, signers: &[u8]) -> Finished {
+    let term = Term {
+        list: line.list().0,
+        ..term(1, signers[0])
+    };
+    let votes = signers.iter().map(|by| vote(&term, decision, *by));
     Finished {
-        motion: motion.clone(),
-        decision: Decision::new(version, ListVersion::FIRST, round, votes),
+        decision: decision.clone(),
+        proof: Proof::new(term.list, term.round, votes.collect()),
     }
 }
 
-/// What a voter that kept `memory` says to `proposal`.
-fn ask(
-    voters: &[u8],
-    voter: u8,
-    memory: &Memory,
-    proposal: &Proposal,
-) -> Outcome<Result<Memory, Unsigned>> {
-    let (nodes, key) = (list(voters)?, key(voter));
-    Ok(on(&nodes, voter, &key)
-        .vote(memory, proposal, NOW)
-        .map(|(memory, _)| memory))
+/// Has `node` vote with what `voter` keeps, and keeps what it has to.
+fn votes(voter: &mut Voter, node: u8, proposal: &Proposal) -> Result<(), Unsigned> {
+    let (round, kept, vote) = seat(voter, node).vote(proposal, NOW)?;
+    assert_eq!(
+        vote,
+        self::vote(&proposal.term, &proposal.decision, node).marked(vote.mark, proposal, node)
+    );
+    voter.round = Some(round);
+    voter.vote = Some(kept);
+    Ok(())
 }
 
-fn refused(why: ProposalRefused) -> Result<Memory, Unsigned> {
+trait Again {
+    fn marked(self, mark: Marked, proposal: &Proposal, node: u8) -> Self;
+}
+
+impl Again for Vote {
+    /// The same vote under another mark, as `node` signs it.
+    fn marked(self, mark: Marked, proposal: &Proposal, node: u8) -> Self {
+        let mark = mark.mark().unwrap_or(MARK);
+        proposal
+            .term
+            .ballot(proposal.decision.id())
+            .vote(id(node), mark, &key(node))
+    }
+}
+
+/// Has `node` promise `term`, and keeps the round.
+fn promises(voter: &mut Voter, node: u8, term: &Term) -> Result<Promise, Option<Round>> {
+    let (round, promise) = seat(voter, node).promise(term)?;
+    voter.round = Some(round);
+    Ok(promise)
+}
+
+fn refused(why: ProposalRefused) -> Result<(), Unsigned> {
     Err(Unsigned::Refused(why))
 }
 
-fn own_round(number: u64, proposer: u8) -> OwnRound {
+fn own(number: u64, proposer: u8) -> OwnRound {
     OwnRound {
-        list: ListVersion::FIRST,
+        list: founding(),
         round: round(number, proposer),
     }
 }
 
-/// What `seat` answers to `term`, and what it keeps after.
-fn promises(
-    seat: &Seat<'_, Keypair>,
-    memory: &Memory,
-    term: &Term,
-) -> Result<(Memory, Promised), Option<Round>> {
-    let (own, promised) = seat.promise(memory.clone(), term)?;
-    let kept = Memory {
-        promised: Some(own),
-        ..memory.clone()
-    };
-    Ok((kept, promised))
-}
-
-/// What a voter keeps that promised this round and signed nothing.
-fn at(number: u64, proposer: u8) -> Memory {
-    Memory {
-        promised: Some(own_round(number, proposer)),
-        ..Memory::default()
+fn kept(number: u64, proposer: u8, decision: &Decision) -> Kept {
+    Kept {
+        round: round(number, proposer),
+        decision: decision.id(),
     }
 }
 
-/// Sentence 2. A voter takes the next number after its own, or its own number
-/// of a later proposer, and nothing else. Numbers start at 1 under each list.
+/// Sentence 4. A voter takes the next number after its own, or its own number
+/// of a later proposer, and nothing else. A vote needs no promise by this voter
+/// and is under no such bound.
 #[test]
 fn a_voter_goes_up_by_one_number_at_most() -> Outcome {
-    let nodes = list(&[A, B, C])?;
-    let key = key(A);
-    let a = on(&nodes, A, &key);
-    let second = ListVersion::FIRST.next().ok_or("a second list")?;
-    let later = Seat { list: second, ..a };
+    let mut a = fresh(&[A, B, C])?;
     let (low, high) = if id(B) < id(C) { (B, C) } else { (C, B) };
     for number in [0, 2, 3, u64::MAX] {
-        assert_eq!(a.take_round(None, round(number, B)), Err(None));
+        assert_eq!(seat(&a, A).take_round(round(number, B)), Err(None));
+        assert_eq!(promises(&mut a, A, &term(number, B)), Err(None));
     }
-    assert_eq!(a.take_round(None, round(1, high)), Ok(own_round(1, high)));
-    let own = Err(Some(round(4, low)));
-    for (number, proposer) in [(6, low), (6, high), (u64::MAX, high), (4, low), (3, high)] {
-        assert_eq!(
-            a.take_round(Some(own_round(4, low)), round(number, proposer)),
-            own
-        );
-        let term = plain_term(number, proposer)?;
-        assert_eq!(
-            promises(&a, &at(4, low), &term).err(),
-            Some(own.err().flatten())
-        );
+    assert_eq!(seat(&a, A).take_round(round(1, high)), Ok(own(1, high)));
+    a.round = Some(own(4, low));
+    for (number, proposer) in [
+        (6, low),
+        (6, high),
+        (u64::MAX, high),
+        (4, low),
+        (3, high),
+        (0, high),
+    ] {
+        let refused = promises(&mut a, A, &term(number, proposer));
+        assert_eq!(refused, Err(Some(round(4, low))));
     }
     for (number, proposer) in [(4, high), (5, low), (5, high)] {
-        assert_eq!(
-            a.take_round(Some(own_round(4, low)), round(number, proposer)),
-            Ok(own_round(number, proposer))
-        );
+        let taken = seat(&a, A).take_round(round(number, proposer));
+        assert_eq!(taken, Ok(own(number, proposer)));
     }
-    assert_eq!(
-        later.take_round(Some(own_round(4, low)), round(2, B)),
-        Err(None)
-    );
-    assert!(
-        later
-            .take_round(Some(own_round(4, low)), round(1, B))
-            .is_ok()
-    );
-    // A vote needs no promise by this voter and is under no such bound.
-    let term = plain_term(9, B)?;
-    let proposal = forge(&term, 1, &motion("x")?, free(&term, &[B, C]))?;
-    let (memory, _) = a
-        .vote(&at(1, C), &proposal, NOW)
-        .map_err(|_| "A signs in a round far above its own")?;
-    assert_eq!(a.own_round(memory.promised), Some(term.round));
+    let far = term(9, B);
+    let proposal = forge(&far, &sets(&a.line, "x")?, free(&far, &[B, C]))?;
+    assert_eq!(votes(&mut a, A, &proposal), Ok(()));
+    assert_eq!(a.own_round(), Some(far.round));
     Ok(())
 }
 
-/// Trace. AB promise round 1 for x. AC promise round 2 for z. A and B sign z
-/// in round 2. B must not sign x in round 1 after that, and what it keeps
-/// is its vote for z.
+/// Sentence 8. AB promise round 1 for x. AC promise round 2 for z. B signs z
+/// in round 2. It must not sign x in round 1 after that, and the vote it shows
+/// is the one for z.
 #[test]
 fn signing_in_a_round_promises_it() -> Outcome {
-    let voters = [A, B, C];
-    let (x, z) = (motion("x")?, motion("z")?);
-    let (one, two) = (plain_term(1, A)?, plain_term(2, C)?);
-    let (nodes, key) = (list(&voters)?, key(B));
-    let b = on(&nodes, B, &key);
-    let (memory, _) = promises(&b, &Memory::default(), &one).map_err(|_| "B is free")?;
-    let memory = ask(
-        &voters,
-        B,
-        &memory,
-        &forge(&two, 1, &z, free(&two, &[A, C]))?,
-    )?
-    .map_err(|_| "B signs in the higher round")?;
-    assert_eq!(memory.promised, Some(own_round(2, C)));
-    let late = forge(&one, 1, &x, free(&one, &[A, B]))?;
+    let mut b = fresh(&[A, B, C])?;
+    let (x, z) = (sets(&b.line, "x")?, sets(&b.line, "z")?);
+    let (one, two) = (term(1, A), term(2, C));
+    assert!(promises(&mut b, B, &one).is_ok());
     assert_eq!(
-        ask(&voters, B, &memory, &late)?,
-        Err(Unsigned::Declined(Declined::At(Some(two.round))))
+        votes(&mut b, B, &forge(&two, &z, free(&two, &[A, C]))?),
+        Ok(())
     );
-    let three = plain_term(3, B)?;
-    let (_, shown) = promises(&b, &memory, &three).map_err(|_| "a higher round")?;
-    assert_eq!(shown.motion, Some(z.clone()));
+    assert_eq!(b.round, Some(own(2, C)));
     assert_eq!(
-        shown.promise.latest,
-        Some(LatestVote {
-            record: RecordVersion(1),
-            list: ListVersion::FIRST,
-            round: two.round,
-            change: z.hash(),
-        })
+        votes(&mut b, B, &forge(&one, &x, free(&one, &[A, B]))?),
+        Err(Unsigned::Outranked(two.round))
     );
+    let shown = promises(&mut b, B, &term(3, B)).map_err(|_| "a higher round")?;
+    assert_eq!(shown.finished, founding());
+    assert_eq!(shown.kept, Some(kept(2, C, &z)));
+    assert_eq!(b.kept().map(|kept| &kept.decision), Some(&z));
     Ok(())
 }
 
-/// Trace. One proposer sends x to B and y to C in one round. Neither voter
-/// signs the other change in that round afterward.
+/// Sentence 8. One proposer sends x to B and y to C in one round. Neither signs
+/// the other one in that round afterward. In a higher round it may.
 #[test]
-fn a_voter_signs_one_change_in_a_round() -> Outcome {
-    let voters = [A, B, C];
-    let (x, y) = (motion("x")?, motion("y")?);
-    let term = plain_term(1, A)?;
-    let to_b = forge(&term, 1, &x, free(&term, &[A, B, C]))?;
-    let to_c = forge(&term, 1, &y, free(&term, &[A, B, C]))?;
-    for (voter, first, second) in [(B, &to_b, &to_c), (C, &to_c, &to_b)] {
-        let memory =
-            ask(&voters, voter, &Memory::default(), first)?.map_err(|_| "it signs the first")?;
+fn a_voter_signs_one_decision_in_a_round() -> Outcome {
+    let line = fresh(&[A, B, C])?.line;
+    let (x, y) = (sets(&line, "x")?, sets(&line, "y")?);
+    let (one, two) = (term(1, A), term(2, A));
+    let to_b = forge(&one, &x, free(&one, &[A, B, C]))?;
+    let to_c = forge(&one, &y, free(&one, &[A, B, C]))?;
+    for (node, first, second) in [(B, &to_b, &to_c), (C, &to_c, &to_b)] {
+        let mut voter = fresh(&[A, B, C])?;
+        assert_eq!(votes(&mut voter, node, first), Ok(()));
         assert_eq!(
-            ask(&voters, voter, &memory, second)?,
+            votes(&mut voter, node, second),
             refused(ProposalRefused::SecondInRound)
         );
         // The same proposal again gets the same answer, and keeps the same.
-        assert_eq!(ask(&voters, voter, &memory, first)?, Ok(memory));
+        let before = (voter.round, voter.vote.clone());
+        assert_eq!(votes(&mut voter, node, first), Ok(()));
+        assert_eq!((voter.round, voter.vote.clone()), before);
+        let later = forge(&two, &second.decision, free(&two, &[A, B, C]))?;
+        assert_eq!(votes(&mut voter, node, &later), Ok(()));
     }
     Ok(())
 }
 
-/// Trace. A holds a majority for round 1 and then promises round 2 to C. It
-/// signs nothing in round 1 any more, its own proposal included.
+/// Sentence 8. A holds a majority for round 1 and then promises round 2 to C.
+/// It signs nothing in round 1 any more, its own proposal included.
 #[test]
 fn a_proposer_obeys_its_own_promise() -> Outcome {
-    let nodes = list(&[A, B, C])?;
-    let (a_key, b_key) = (key(A), key(B));
-    let (a, b) = (on(&nodes, A, &a_key), on(&nodes, B, &b_key));
-    let (one, two) = (plain_term(1, A)?, plain_term(2, C)?);
-    let wish = (RecordVersion(1), motion("x")?);
-    let mut attempt = Attempt::new(one.clone(), Some(wish.clone()), NOW);
-    let (_, promised) = promises(&b, &Memory::default(), &one).map_err(|_| "B is free")?;
-    assert!(attempt.promised(&a, promised));
-    assert!(attempt.is_ready(&a));
-    let (memory, _) = promises(&a, &at(1, C), &two).map_err(|_| "A is free")?;
-    let to_propose = || (wish.0, wish.1.clone(), None);
-    let outranked = Unsigned::Declined(Declined::At(Some(two.round)));
-    assert_eq!(
-        attempt.propose(&a, &memory, to_propose(), NOW).err(),
-        Some(outranked)
-    );
+    let mut a = fresh(&[A, B, C])?;
+    let (one, two) = (term(1, A), term(2, C));
+    let of_a = promises(&mut a, A, &one).map_err(|_| "A is free")?;
+    let mut attempt = Attempt::new(one, &of_a, None, NOW);
+    assert!(!attempt.may_propose(&a));
+    assert!(attempt.promised(&a.line, &promise(&one, B, founding(), None), None));
+    assert!(attempt.may_propose(&a));
+    let x = sets(&a.line, "x")?;
+    let free_round = a.round;
+    assert!(promises(&mut a, A, &two).is_ok());
+    assert!(!attempt.may_propose(&a) && !attempt.is_live(&a));
+    let outranked = attempt.propose(&seat(&a, A), x.clone(), NOW).err();
+    assert_eq!(outranked, Some(Unsigned::Outranked(two.round)));
     assert!(attempt.proposal().is_none());
 
-    // Nor does it sign a second change in a round it signed in.
-    let (memory, _) = attempt
-        .propose(&a, &Memory::default(), to_propose(), NOW)
+    // Nor does it sign a second decision in a round it signed in.
+    a.round = free_round;
+    let (vote, _) = attempt
+        .propose(&seat(&a, A), x, NOW)
         .map_err(|_| "A is free")?;
+    a.vote = Some(vote);
+    let second = attempt.propose(&seat(&a, A), sets(&a.line, "y")?, NOW);
     assert_eq!(
-        attempt
-            .propose(&a, &memory, (wish.0, motion("y")?, None), NOW)
-            .err(),
+        second.err(),
         Some(Unsigned::Refused(ProposalRefused::SecondInRound))
     );
     Ok(())
 }
 
-/// A promise binds under one version of the node list, and counts under no
-/// other. A round held under one list is not reused under the next.
+/// Sentences 2 and 4. The founding's list decides one change of the list. Each
+/// round and each vote under it says nothing under the next one. A vote for the
+/// next place is under the new list, whoever promised under the old one.
 #[test]
-fn a_promise_holds_within_one_list_version() -> Outcome {
-    let nodes = list(&[A, B, C])?;
-    let second = ListVersion::FIRST.next().ok_or("a second list")?;
-    let (a_key, b_key) = (key(A), key(B));
-    let (a, b) = (on(&nodes, A, &a_key), on(&nodes, B, &b_key));
-    let (a_later, b_later) = (Seat { list: second, ..a }, Seat { list: second, ..b });
-    let (nine, one) = (plain_term(9, C)?, plain_term(1, A)?);
-    let one_later = Term {
-        list: second,
-        ..one.clone()
+fn a_round_belongs_to_one_list() -> Outcome {
+    let mut a = fresh(&[A, B, C])?;
+    a.round = Some(own(9, C));
+    let nodes = list(&[A, B, D])?;
+    let moves = Act::List(Box::new(ListChange::new(nodes, Vec::new(), Vec::new())));
+    let new = above(&a.line, vec![(Root::Principal(owner()), moves)])?;
+    a.vote = Some(KeptVote {
+        list: founding(),
+        round: round(9, C),
+        decision: new.clone(),
+        since: NOW,
+    });
+    assert!(a.kept().is_some());
+    a.line.add(&new);
+    assert_eq!((a.own_round(), a.kept().is_none()), (None, true));
+    assert_eq!(a.line.list().0, new.id());
+    let later = Term {
+        list: new.id(),
+        ..term(1, D)
     };
-    let (memory, _) = promises(&b, &at(8, C), &nine).map_err(|_| "B is free")?;
-    assert_eq!(promises(&b, &memory, &one).err(), Some(Some(nine.round)));
-    let (_, promised) = promises(&b_later, &memory, &one_later)
-        .map_err(|_| "the old promise binds under the old list")?;
+    let of_a = promises(&mut a, A, &later).map_err(|_| "numbers start again")?;
+    assert_eq!((of_a.finished, of_a.kept), (new.id(), None));
 
-    let x = motion("x")?;
-    let old = Proposal {
-        promises: free(&one, &[A, B]),
-        ..forge(&one_later, 1, &x, Vec::new())?
+    let x = sets(&a.line, "x")?;
+    let shown = [A, D].map(|voter| promise(&later, voter, new.id(), None));
+    let good = forge(&later, &x, shown.to_vec())?;
+    let old_term = Proposal {
+        term: term(1, D),
+        ..good.clone()
+    };
+    assert_eq!(
+        votes(&mut a, A, &old_term),
+        refused(ProposalRefused::OtherList)
+    );
+    // C is off the list, and D came onto it.
+    let by_c = [A, C].map(|voter| promise(&later, voter, new.id(), None));
+    assert!(matches!(
+        votes(&mut a, A, &forge(&later, &x, by_c.to_vec())?),
+        Err(Unsigned::Refused(ProposalRefused::NoPromises(
+            MajorityRefused::NotAVoter(_)
+        )))
+    ));
+    let under_the_old = Proposal {
+        promises: free(&term(1, D), &[A, B]),
+        ..good.clone()
     };
     assert!(matches!(
-        b_later.vote(&Memory::default(), &old, NOW).err(),
-        Some(Unsigned::Refused(ProposalRefused::NoPromises(
+        votes(&mut a, A, &under_the_old),
+        Err(Unsigned::Refused(ProposalRefused::NoPromises(
             MajorityRefused::BadSignature(_)
         )))
     ));
-
-    let mut attempt = Attempt::new(one_later, Some((RecordVersion(1), x.clone())), NOW);
-    assert!(attempt.promised(&a_later, promised));
-    let (mut memory, _) = attempt
-        .propose(
-            &a_later,
-            &Memory::default(),
-            (RecordVersion(1), x.clone(), None),
-            NOW,
-        )
-        .map_err(|_| "A is free")?;
-    assert!(!attempt.holds_the_round(&a_later, &memory));
-    memory.finished = Some(finished(&x, 1, &[A, B]));
-    assert!(attempt.holds_the_round(&a_later, &memory));
-    let third = Seat {
-        list: second.next().ok_or("a third list")?,
-        ..a
-    };
-    assert!(!attempt.holds_the_round(&third, &memory));
-    let promised_again = Memory {
-        promised: Some(OwnRound {
-            list: third.list,
-            round: attempt.term.round,
-        }),
-        ..memory
-    };
-    assert!(!attempt.holds_the_round(&third, &promised_again));
-    // The same round number under another list is another round, in which a
-    // voter may sign another change.
-    let (voted, _) = b
-        .vote(
-            &Memory::default(),
-            &forge(&one, 1, &x, free(&one, &[A, C]))?,
-            NOW,
-        )
-        .map_err(|_| "B signs x")?;
-    let later = Term {
-        list: second,
-        ..one
-    };
-    let y = forge(&later, 1, &motion("y")?, free(&later, &[A, C]))?;
-    assert!(b_later.vote(&voted, &y, NOW).is_ok());
+    assert_eq!(votes(&mut a, A, &good), Ok(()));
     Ok(())
 }
 
-/// Trace. ABCD decided x or half decided it, and the list shrinks to D. D
-/// holds a vote for x. It decides x, and what it wanted itself comes after.
+/// Sentence 20. A voter whose disk was put back has another admission than the
+/// one that the list names. It votes for nothing and promises nothing as one of
+/// that list, and a list that names the new one lets it.
 #[test]
-fn a_sole_voter_is_bound_to_the_highest_vote_it_holds() -> Outcome {
-    let nodes = list(&[D])?;
-    let d_key = key(D);
-    let second = ListVersion::FIRST.next().ok_or("a second list")?;
-    let d = Seat {
-        list: second,
-        ..on(&nodes, D, &d_key)
+fn a_voter_counts_under_the_admission_that_the_list_names() -> Outcome {
+    let voter = fresh(&[A, B, C])?;
+    let as_it_is = seat(&voter, A);
+    let put_back = Seat {
+        admission: PUT_BACK,
+        ..seat(&voter, A)
     };
-    let (x, y) = (motion("x")?, motion("y")?);
-    let carried = Memory {
-        latest: Some((
-            LatestVote {
-                record: RecordVersion(1),
-                list: ListVersion::FIRST,
-                round: round(3, B),
-                change: x.hash(),
-            },
-            x.clone(),
-            NOW,
-        )),
-        ..Memory::default()
+    assert!(as_it_is.votes() && !put_back.votes());
+    let one = term(1, B);
+    let proposal = forge(&one, &sets(&voter.line, "x")?, free(&one, &[B, C]))?;
+    assert_eq!(as_it_is.check(&proposal), Ok(()));
+    assert_eq!(put_back.check(&proposal), Err(Unsigned::MayNot));
+    // One that is only a receipt signer never votes, nor does one with a key
+    // that is not the listed one.
+    assert!(!seat(&voter, E).votes());
+    let other = key(D);
+    let with_another_key = Seat {
+        key: &other,
+        ..seat(&voter, A)
     };
-    let term = Term {
-        list: second,
-        ..plain_term(1, D)?
-    };
-    let wish = (RecordVersion(1), y.clone());
-    for wish in [Some(&wish), None] {
-        let Choice::Propose(version, decided, _) = d.decide_alone(&carried, &term, wish)? else {
-            return Err("D finishes x".into());
-        };
-        assert_eq!((version, &decided.motion), (RecordVersion(1), &x));
-        assert_eq!(d.verify(&term, &decided), Ok(()));
-    }
-    let Choice::Propose(_, decided, _) = d.decide_alone(&Memory::default(), &term, Some(&wish))?
-    else {
-        return Err("D decides y".into());
-    };
-    assert_eq!(decided.motion, y);
-    assert_eq!(decided.decision.votes().len(), 1);
+    assert!(!with_another_key.votes());
     Ok(())
 }
 
-/// A voter checks every part of a proposal, and says which one is wrong.
+/// Sentence 8. A voter checks every part of a proposal, and says which one is
+/// wrong.
 #[test]
 fn a_voter_refuses_a_proposal_that_breaks_a_rule() -> Outcome {
-    let voters = [A, B, C];
-    let (x, y) = (motion("x")?, motion("y")?);
-    let term = plain_term(1, A)?;
-    let good = forge(&term, 1, &x, free(&term, &[A, B]))?;
-    let free_voter = Memory::default();
-    assert!(ask(&voters, C, &free_voter, &good)?.is_ok());
-
-    let other_vote = forge(&term, 1, &y, Vec::new())?.vote;
-    // B signs the same change in A's round.
-    let bs_vote = x
-        .ballot(owner(), root(), RecordVersion(1), ListVersion::FIRST)
-        .vote(&term.round, id(B), MARK, &key(B));
+    let mut c = fresh(&[A, B, C])?;
+    let (x, y) = (sets(&c.line, "x")?, sets(&c.line, "y")?);
+    let one = term(1, A);
+    let good = forge(&one, &x, free(&one, &[A, B]))?;
     let not_the_proposers = [
         Proposal {
-            vote: other_vote,
+            vote: vote(&one, &y, A),
             ..good.clone()
         },
         Proposal {
-            vote: bs_vote,
+            vote: vote(&one, &x, B),
             ..good.clone()
         },
         // D is no voter of the list.
-        forge(&plain_term(1, D)?, 1, &x, free(&plain_term(1, D)?, &[A, B]))?,
+        forge(&term(1, D), &x, free(&term(1, D), &[A, B]))?,
+        // The proposer promised nothing itself.
+        Proposal {
+            promises: free(&one, &[B, C]),
+            ..good.clone()
+        },
     ];
     for wrong in &not_the_proposers {
         assert_eq!(
-            ask(&voters, C, &free_voter, wrong)?,
+            votes(&mut c, C, wrong),
             refused(ProposalRefused::NotTheProposers)
         );
     }
-    assert_eq!(
-        ask(
-            &voters,
-            C,
-            &free_voter,
-            &forge(&term, 1, &motion_of("other", "x")?, free(&term, &[A, B]))?
-        )?,
-        refused(ProposalRefused::OtherRecord)
-    );
-    let minority = Proposal {
-        promises: free(&term, &[A]),
-        ..good.clone()
+    let minority = MajorityRefused::Minority {
+        signed: 1,
+        voters: 3,
     };
-    let twice = Proposal {
-        promises: free(&term, &[A, A]),
-        ..good.clone()
-    };
-    let lower = Proposal {
-        promises: free(&plain_term(1, B)?, &[A, B]),
-        ..good
-    };
-    for (wrong, why) in [
+    for (promises, why) in [
+        (free(&one, &[A]), minority),
+        (free(&one, &[A, A]), MajorityRefused::VotedTwice(id(A))),
         (
-            minority,
-            MajorityRefused::Minority {
-                signed: 1,
-                voters: 3,
-            },
+            free(&term(1, B), &[A, B]),
+            MajorityRefused::BadSignature(id(A)),
         ),
-        (twice, MajorityRefused::VotedTwice(id(A))),
-        (lower, MajorityRefused::BadSignature(id(A))),
+        (free(&one, &[A, E]), MajorityRefused::NotAVoter(id(E))),
     ] {
+        let wrong = Proposal {
+            promises,
+            ..good.clone()
+        };
         assert_eq!(
-            ask(&voters, C, &free_voter, &wrong)?,
+            votes(&mut c, C, &wrong),
             refused(ProposalRefused::NoPromises(why))
         );
     }
+    let newer = Proposal {
+        promises: vec![
+            promise(&one, A, founding(), None),
+            promise(&one, B, y.id(), None),
+        ],
+        ..good.clone()
+    };
+    assert_eq!(
+        votes(&mut c, C, &newer),
+        refused(ProposalRefused::ShowsANewer(y.id()))
+    );
+    assert_eq!(votes(&mut c, C, &good), Ok(()));
     Ok(())
 }
 
-/// The version below travels with a proposal, whole and for this record.
+/// Sentence 3. A vote is for one place, right above the newest decision that
+/// the voter holds.
 #[test]
-fn a_version_is_proposed_over_the_finished_one_below_it() -> Outcome {
-    let voters = [A, B, C];
-    let (x, y) = (motion("x")?, motion("y")?);
-    let term = plain_term(2, A)?;
-    let over = |record, below| -> Outcome<Proposal> {
-        Ok(Proposal {
-            below,
-            ..forge(&term, record, &y, free(&term, &[A, B]))?
-        })
-    };
-    let none = Memory::default();
-    let below = finished(&x, 1, &[A, B]);
-    let kept = ask(&voters, C, &none, &over(2, Some(below.clone()))?)?.map_err(|_| "it follows")?;
-    assert_eq!(kept.finished, Some(below.clone()));
-    for wrong in [
-        over(2, None)?,
-        over(3, Some(below.clone()))?,
-        over(1, Some(below.clone()))?,
-        over(0, None)?,
-    ] {
-        assert_eq!(
-            ask(&voters, C, &none, &wrong)?,
-            refused(ProposalRefused::NotTheNextVersion)
-        );
-    }
-    assert_eq!(
-        ask(
-            &voters,
-            C,
-            &none,
-            &over(2, Some(finished(&motion_of("other", "x")?, 1, &[A, B])))?
-        )?,
-        refused(ProposalRefused::OtherRecord)
-    );
-    assert_eq!(
-        ask(&voters, C, &none, &over(2, Some(finished(&x, 1, &[A])))?)?,
-        refused(ProposalRefused::BelowUnfinished(
-            MajorityRefused::Minority {
-                signed: 1,
-                voters: 3
-            }
-        ))
-    );
-    // A voter that knows the version to be finished says so.
-    let knows = Memory {
-        finished: Some(below.clone()),
-        ..Memory::default()
-    };
-    assert_eq!(
-        ask(&voters, C, &knows, &over(1, None)?)?,
-        Err(Unsigned::Declined(Declined::Finished(Box::new(below))))
-    );
+fn a_voter_votes_only_above_its_newest_decision() -> Outcome {
+    let mut c = fresh(&[A, B, C])?;
+    let one = term(1, A);
+    let x = sets(&c.line, "x")?;
+    let at_first = forge(&one, &x, free(&one, &[A, B]))?;
+    let mut further = fresh(&[A, B, C])?;
+    further.line.add(&x);
+    let y = sets(&further.line, "y")?;
+    let shown = [A, B].map(|voter| promise(&one, voter, x.id(), None));
+    let at_second = forge(&one, &y, shown.to_vec())?;
+    assert_eq!(votes(&mut c, C, &at_second), Err(Unsigned::IsBehind));
+    c.line.add(&x);
+    assert_eq!(votes(&mut c, C, &at_first), Err(Unsigned::IsPast));
+    assert_eq!(votes(&mut c, C, &at_second), Ok(()));
     Ok(())
 }
 
-/// The highest vote shown is by version, then by list, then by round, and a
-/// proposer is bound to it. A vote for a finished version binds nobody.
+/// Sentence 7. The highest vote shown for the place is by round, and it binds.
+/// A vote for a place that is finished binds nobody.
 #[test]
 fn a_proposal_follows_the_highest_vote_shown() -> Outcome {
-    let voters = [A, B, C];
-    let (x, y) = (motion("x")?, motion("y")?);
-    let term = plain_term(5, A)?;
-    let second = ListVersion::FIRST.next().ok_or("a second list")?;
-    let voted = |motion: &Motion, record, list, number| LatestVote {
-        record: RecordVersion(record),
-        list,
-        round: round(number, B),
-        change: motion.hash(),
-    };
-    let first = ListVersion::FIRST;
-    let shown = |votes: [LatestVote; 2]| {
-        [(A, votes[0]), (B, votes[1])]
-            .map(|(voter, vote)| term.promise(id(voter), Some(vote), MARK, &key(voter)))
-            .to_vec()
-    };
+    let line = fresh(&[A, B, C])?.line;
+    let (x, y) = (sets(&line, "x")?, sets(&line, "y")?);
+    let five = term(5, A);
+    let (low, high) = if id(B) < id(C) { (B, C) } else { (C, B) };
     // y is always the higher of the two.
-    for votes in [
-        [voted(&x, 1, first, 1), voted(&y, 1, first, 2)],
-        [voted(&y, 1, first, 2), voted(&x, 1, first, 1)],
-        [voted(&x, 1, first, 3), voted(&y, 1, second, 1)],
+    for shown in [
+        [kept(1, B, &x), kept(2, B, &y)],
+        [kept(2, B, &y), kept(1, B, &x)],
+        [kept(3, low, &x), kept(3, high, &y)],
     ] {
-        let promises = shown(votes);
+        let promises = vec![
+            promise(&five, A, founding(), Some(shown[0])),
+            promise(&five, B, founding(), Some(shown[1])),
+        ];
+        let mut c = fresh(&[A, B, C])?;
         assert_eq!(
-            ask(
-                &voters,
-                C,
-                &Memory::default(),
-                &forge(&term, 1, &x, promises.clone())?
-            )?,
+            votes(&mut c, C, &forge(&five, &x, promises.clone())?),
             refused(ProposalRefused::NotTheHighestVote)
         );
-        assert!(
-            ask(
-                &voters,
-                C,
-                &Memory::default(),
-                &forge(&term, 1, &y, promises)?
-            )?
-            .is_ok()
-        );
+        assert_eq!(votes(&mut c, C, &forge(&five, &y, promises)?), Ok(()));
     }
-    let over = |record, below, promises| -> Outcome<Proposal> {
-        Ok(Proposal {
-            below,
-            ..forge(&term, record, &x, promises)?
-        })
-    };
-    let none = Memory::default();
-    let ones = shown([voted(&y, 1, first, 2), voted(&y, 1, first, 2)]);
-    let below = Some(finished(&y, 1, &[A, B]));
-    assert!(ask(&voters, C, &none, &over(2, below, ones)?)?.is_ok());
-    // A vote above the proposed version shows that the one below is stale.
-    let above = shown([voted(&x, 2, first, 2), voted(&x, 1, first, 1)]);
-    assert_eq!(
-        ask(&voters, C, &none, &over(1, None, above)?)?,
-        refused(ProposalRefused::NotTheHighestVote)
-    );
+    let mut c = fresh(&[A, B, C])?;
+    c.line.add(&x);
+    let z = sets(&c.line, "z")?;
+    let promises = vec![
+        promise(&five, A, x.id(), None),
+        // B does not know that x is finished, and shows its vote for y.
+        promise(&five, B, founding(), Some(kept(4, B, &y))),
+    ];
+    assert_eq!(votes(&mut c, C, &forge(&five, &z, promises)?), Ok(()));
     Ok(())
 }
 
-/// A proposer takes only promises that hold together, and proposes what they
-/// oblige it to.
+/// Sentences 6 and 7. A proposer takes only promises that hold together, and
+/// proposes what they oblige it to.
 #[test]
 fn a_proposer_checks_what_a_promise_shows() -> Outcome {
-    let nodes = list(&[A, B, C])?;
-    let a_key = key(A);
-    let a = on(&nodes, A, &a_key);
-    let term = plain_term(5, A)?;
-    let (x, y) = (motion("x")?, motion("y")?);
-    let latest = |record, motion: &Motion| LatestVote {
-        record: RecordVersion(record),
-        list: ListVersion::FIRST,
-        round: round(2, B),
-        change: motion.hash(),
+    let mut a = fresh(&[A, B, C])?;
+    a.round = Some(own(5, A));
+    let five = term(5, A);
+    let (x, y) = (sets(&a.line, "x")?, sets(&a.line, "y")?);
+    let mut later = fresh(&[A, B, C])?;
+    later.line.add(&x);
+    let above_x = sets(&later.line, "z")?;
+    let attempt = |shown: Option<&Decision>| {
+        let of_a = promise(
+            &five,
+            A,
+            founding(),
+            shown.map(|decision| kept(3, C, decision)),
+        );
+        Attempt::new(five, &of_a, shown.cloned(), NOW)
     };
-    let says = |voter: u8, latest, motion: Option<&Motion>, finished| Promised {
-        promise: term.promise(id(voter), latest, MARK, &key(voter)),
-        motion: motion.cloned(),
-        finished,
-    };
-    let wish = (RecordVersion(1), y.clone());
-    let attempt = || Attempt::new(term.clone(), Some(wish.clone()), NOW);
-    let stray = Promised {
-        promise: plain_term(4, A)?.promise(id(B), None, MARK, &key(B)),
-        motion: None,
-        finished: None,
-    };
-    let (ty, _) = Control::levels();
-    let unread = Motion {
-        subject: Subject::Entity("not the one record".into()),
-        ty,
-        ..x.clone()
+    let shows = |vote: Option<&Decision>| {
+        promise(
+            &five,
+            B,
+            founding(),
+            vote.map(|decision| kept(2, B, decision)),
+        )
     };
     let wrong = [
-        stray,
-        says(D, None, None, None),
-        says(5, None, None, None),
-        says(B, Some(latest(1, &x)), None, None),
-        says(B, None, Some(&x), None),
-        says(B, Some(latest(1, &x)), Some(&y), None),
-        says(B, Some(latest(1, &unread)), Some(&unread), None),
-        says(B, Some(latest(2, &x)), Some(&x), None),
-        says(
-            B,
-            Some(latest(1, &motion_of("other", "x")?)),
-            Some(&motion_of("other", "x")?),
-            None,
-        ),
-        says(B, None, None, Some(finished(&x, 1, &[A]))),
-        says(
-            B,
-            None,
-            None,
-            Some(finished(&motion_of("other", "x")?, 1, &[A, B])),
-        ),
+        (promise(&term(4, A), B, founding(), None), None),
+        (promise(&five, D, founding(), None), None),
+        (promise(&five, E, founding(), None), None),
+        (shows(Some(&x)), None),
+        (shows(None), Some(&x)),
+        (shows(Some(&x)), Some(&y)),
+        (shows(Some(&above_x)), Some(&above_x)),
     ];
-    for promised in wrong {
-        let mut attempt = attempt();
-        assert!(!attempt.promised(&a, promised.clone()), "{promised:?}");
-        assert!(!attempt.is_ready(&a), "{promised:?}");
+    for (promise, decision) in wrong {
+        let mut attempt = attempt(None);
+        assert!(!attempt.promised(&a.line, &promise, decision.cloned()));
+        assert!(!attempt.may_propose(&a), "{promise:?}");
     }
-
-    let chosen = |attempt: &Attempt, memory: &Memory| -> Outcome<_> {
-        Ok(match attempt.choose(memory)? {
-            Choice::Propose(version, motion, _) => Some((version.0, motion)),
-            Choice::Nothing(_) | Choice::Unready(_) => None,
-        })
+    let chosen = |attempt: &Attempt| match attempt.choose(&a.line) {
+        Choice::Bound(decision) => Some(decision),
+        Choice::Free => None,
     };
-    let none = Memory::default();
-    let mut obliged = attempt();
-    assert!(obliged.promised(&a, says(B, Some(latest(1, &x)), Some(&x), None)));
-    assert_eq!(chosen(&obliged, &none)?, Some((1, x.clone())));
+    let mut bound = attempt(None);
+    assert!(bound.promised(&a.line, &shows(Some(&x)), Some(x.clone())));
+    assert_eq!(chosen(&bound), Some(x.clone()));
     // Its own vote counts as well as the ones it was shown.
-    let own = Memory {
-        latest: Some((
-            LatestVote {
-                round: round(3, C),
-                ..latest(1, &y)
-            },
-            y.clone(),
-            NOW,
-        )),
-        ..Memory::default()
-    };
-    assert_eq!(chosen(&obliged, &own)?, Some((1, y.clone())));
-    // Free, it proposes its wish, and only at the version it was made for.
-    let mut free = attempt();
-    assert!(free.promised(&a, says(B, None, None, None)));
-    assert_eq!(chosen(&free, &none)?, Some((1, y)));
-    let mut behind = attempt();
-    assert!(behind.promised(&a, says(B, None, None, Some(finished(&x, 1, &[A, B])))));
-    assert_eq!(chosen(&behind, &none)?, None);
+    let mut by_its_own = attempt(Some(&y));
+    assert!(by_its_own.promised(&a.line, &shows(Some(&x)), Some(x.clone())));
+    assert_eq!(chosen(&by_its_own), Some(y));
+    let mut free = attempt(None);
+    assert!(free.promised(&a.line, &shows(None), None));
+    assert_eq!(chosen(&free), None);
+    // One that shows a decision which the proposer lacks counts once it is held.
+    let mut behind = attempt(None);
+    let newer = promise(&five, B, x.id(), None);
+    assert!(behind.promised(&a.line, &newer, None));
+    assert!(!behind.may_propose(&a));
+    a.line.add(&x);
+    assert!(behind.may_propose(&a));
     Ok(())
 }
 
-/// Votes make a finished record when a majority cast them for this proposal
-/// in this round.
+/// Sentence 9. A majority of the votes for this proposal in this round finishes
+/// it.
 #[test]
 fn a_proposer_counts_votes_for_its_own_proposal() -> Outcome {
-    let nodes = list(&[A, B, C, D])?;
-    let a_key = key(A);
-    let a = on(&nodes, A, &a_key);
-    let term = plain_term(1, A)?;
-    let (x, y) = (motion("x")?, motion("y")?);
-    let mut attempt = Attempt::new(term.clone(), Some((RecordVersion(1), x.clone())), NOW);
-    let vote = |motion: &Motion, number, voter: u8| {
-        motion
-            .ballot(owner(), root(), RecordVersion(1), ListVersion::FIRST)
-            .vote(&round(number, A), id(voter), MARK, &key(voter))
-    };
-    assert_eq!(attempt.voted(&a, vote(&x, 1, B)), None);
+    let mut a = fresh(&[A, B, C, D])?;
+    let one = term(1, A);
+    let of_a = promises(&mut a, A, &one).map_err(|_| "A is free")?;
+    let mut attempt = Attempt::new(one, &of_a, None, NOW);
+    let x = sets(&a.line, "x")?;
+    assert_eq!(attempt.voted(&a.line, vote(&one, &x, B)), None);
     for voter in [B, C] {
-        assert!(!attempt.is_ready(&a));
-        attempt.promised(
-            &a,
-            Promised {
-                promise: term.promise(id(voter), None, MARK, &key(voter)),
-                motion: None,
-                finished: None,
-            },
-        );
+        assert!(attempt.promised(&a.line, &promise(&one, voter, founding(), None), None));
     }
-    assert!(attempt.is_ready(&a));
     attempt
-        .propose(
-            &a,
-            &Memory::default(),
-            (RecordVersion(1), x.clone(), None),
-            NOW,
-        )
+        .propose(&seat(&a, A), x.clone(), NOW)
         .map_err(|_| "A is free")?;
-    let lent = Vote {
-        voter: id(C),
-        ..vote(&x, 1, B)
-    };
-    for stray in [
-        vote(&y, 1, B),
-        vote(&x, 2, B),
-        lent,
-        vote(&x, 1, 5),
-        vote(&x, 1, B),
-        vote(&x, 1, B),
-        vote(&x, 1, A),
+    for wrong in [
+        vote(&one, &sets(&a.line, "y")?, B),
+        vote(&term(2, A), &x, B),
+        vote(&one, &x, E),
+        vote(&one, &x, A),
+        vote(&one, &x, B),
+        vote(&one, &x, B),
     ] {
-        assert_eq!(attempt.voted(&a, stray), None);
+        assert_eq!(attempt.voted(&a.line, wrong), None);
     }
-    let decided = attempt.voted(&a, vote(&x, 1, C)).ok_or("three of four")?;
-    assert_eq!(a.verify(&term, &decided), Ok(()));
-    assert_eq!(attempt.voted(&a, vote(&x, 1, D)), None);
+    let done = attempt.voted(&a.line, vote(&one, &x, C)).ok_or("three")?;
+    assert_eq!(done.decision, x);
+    assert_eq!(done.verify(founding(), a.line.list().1), Ok(()));
     Ok(())
 }
 
-/// A change every node cannot read is not signed, and no level goes below
-/// the version under it. Both are judged from the proposal alone.
+/// Sentence 9. A line takes a decision whose votes hold, above its newest one,
+/// and no other.
 #[test]
-fn a_change_is_judged_by_itself_and_the_version_below() -> Outcome {
-    let voters = [A, B, C];
-    let up = levels(&[("package", 3)])?;
-    let down = levels_at(2, &[("package", 2)])?;
-    let term = term(up.record(root()), 2, A);
-    let over = |motion: &Motion| -> Outcome<Proposal> {
-        Ok(Proposal {
-            below: Some(finished(&up, 1, &[A, B])),
-            ..forge(&term, 2, motion, free(&term, &[A, B]))?
-        })
+fn a_line_takes_what_a_majority_of_its_list_finished() -> Outcome {
+    let mut line = fresh(&[A, B, C])?.line;
+    let (x, y) = (sets(&line, "x")?, sets(&line, "y")?);
+    let taken = |line: &mut Line, finished: Finished| line.take(&finished);
+    let by_one = finished(&line, &x, &[A]);
+    let mixed = Finished {
+        proof: finished(&line, &y, &[A, B]).proof,
+        decision: x.clone(),
     };
-    let none = Memory::default();
-    assert_eq!(
-        ask(&voters, C, &none, &over(&down)?)?,
-        refused(ProposalRefused::LowersALevel)
-    );
-    for allowed in [&[("package", 3)][..], &[("package", 4)], &[("other", 1)]] {
-        let allowed = levels_at(2, allowed)?;
-        assert!(ask(&voters, C, &none, &over(&allowed)?)?.is_ok());
-    }
-    // What was said for the version below is said for that one alone.
-    for spent in [up.clone(), levels(&[("package", 4)])?] {
+    for wrong in [by_one, mixed] {
         assert!(matches!(
-            ask(&voters, C, &none, &over(&spent)?)?,
-            Err(Unsigned::Refused(ProposalRefused::NotReady(
-                MajorityRefused::BadSignature(_)
-            )))
+            taken(&mut line, wrong),
+            Err(crate::line::NotTaken::Unproved(_))
         ));
     }
-
-    // A sole voter asks nobody, so it is held to the same before it signs.
-    let nodes = list(&[A])?;
-    let a_key = key(A);
-    let only_a = |motion: &Motion| Motion {
-        ready: Vec::new(),
-        ..motion.clone()
-    };
-    let (up, down) = (only_a(&up), only_a(&down));
-    let knows = Memory {
-        finished: Some(finished(&up, 1, &[A])),
-        ..Memory::default()
-    };
-    let lower = (RecordVersion(2), down);
+    let good = finished(&line, &x, &[A, B]);
+    assert_eq!(taken(&mut line, good.clone()), Ok(1));
+    assert_eq!(taken(&mut line, good), Err(crate::line::NotTaken::Held));
+    let rival = finished(&line, &y, &[B, C]);
     assert_eq!(
-        on(&nodes, A, &a_key)
-            .decide_alone(&knows, &term, Some(&lower))
-            .err(),
-        Some(ProposalRefused::LowersALevel)
+        taken(&mut line, rival),
+        Err(crate::line::NotTaken::OtherLine)
     );
-
-    let end = |major| EntityRef {
-        ty: TypeName::new("strict-rules", "Note", major),
-        id: "end".into(),
-    };
-    let mixed = Motion {
-        subject: Subject::Edge {
-            from: end(1),
-            to: end(2),
-        },
-        ..motion("x")?
-    };
-    let (reads, of_a) = Control::reads(&id(A));
-    let of_a_node = Motion {
-        ty: reads,
-        subject: of_a,
-        ..up
-    };
-    let (ty, _) = Control::levels();
-    assert_eq!(&*ty.package, CONTROL);
-    let elsewhere = Motion {
-        ty,
-        subject: Subject::Entity("elsewhere".into()),
-        ..motion("x")?
-    };
-    for unsound in [mixed, of_a_node, elsewhere] {
-        let term = super::rules::term(unsound.record(root()), 1, A);
-        assert!(
-            matches!(
-                ask(
-                    &voters,
-                    C,
-                    &none,
-                    &forge(&term, 1, &unsound, free(&term, &[A, B]))?
-                )?,
-                Err(Unsigned::Refused(ProposalRefused::Unsound(_)))
-            ),
-            "{unsound:?}"
-        );
-    }
+    let mut further = fresh(&[A, B, C])?.line;
+    further.add(&y);
+    let above_y = finished(&further, &sets(&further, "z")?, &[A, B]);
+    assert_eq!(
+        taken(&mut line, above_y),
+        Err(crate::line::NotTaken::AboveUnknown)
+    );
     Ok(())
 }
 
-/// A level carries what a majority of the voters reads. A voter asks for that
-/// and for nothing about its own build. The version is the same with other
-/// statements, since they stand outside its hash.
+/// Sentence 10. A change names the last change of its record and the last
+/// decision of its root, by their names. What it writes is not judged.
 #[test]
-fn a_voter_signs_a_level_that_a_majority_reads() -> Outcome {
-    let voters = [A, B, C];
-    let raises = [("package", 3)];
-    let term = term(bare_level(&raises)?.record(root()), 1, A);
-    let with = |mut ready: Vec<SignedReads>| -> Outcome<Proposal> {
-        ready.sort_by_key(|stated| stated.voter);
-        let level = Motion {
-            ready,
-            ..bare_level(&raises)?
+fn a_change_goes_on_top_of_the_last_one() -> Outcome {
+    let mut line = fresh(&[A, B, C])?.line;
+    let stale = sets(&line, "stale")?.leaves()[0].clone();
+    let x = sets(&line, "x")?;
+    line.add(&x);
+    let Act::Change(old) = stale.act.clone() else {
+        return Err("a change".into());
+    };
+    let with = |change: RecordChange, last_in_root| -> Outcome<_> {
+        let leaf = Leaf {
+            root: root(),
+            last_in_root,
+            act: Act::Change(Box::new(change)),
         };
-        forge(&term, 1, &level, free(&term, &[A, B]))
+        let decision = Decision::new(owner(), line.newest(), Salt([4; 32]), vec![leaf]);
+        Ok(line.admits(&decision.ok_or("a decision")?))
     };
-    let of_another = SignedReads {
-        voter: id(B),
-        ..reads(A, &raises)?
+    let next = RecordChange {
+        last: x.id(),
+        version: RecordVersion(2),
+        ..(*old).clone()
     };
-    let minority = |signed| MajorityRefused::Minority { signed, voters: 3 };
-    for (ready, why) in [
-        (vec![], minority(0)),
-        (vec![reads(A, &raises)?], minority(1)),
-        (
-            vec![reads(A, &raises)?, reads(B, &[("package", 2)])?],
-            MajorityRefused::DoesNotRead(id(B)),
-        ),
-        (
-            vec![reads(A, &raises)?, reads(B, &[("other", 3)])?],
-            MajorityRefused::DoesNotRead(id(B)),
-        ),
-        (
-            vec![reads(A, &raises)?, of_another],
-            MajorityRefused::BadSignature(id(B)),
-        ),
-        (
-            vec![reads(A, &raises)?, reads(5, &raises)?],
-            MajorityRefused::NotAVoter(id(5)),
-        ),
-    ] {
-        assert_eq!(
-            ask(&voters, C, &Memory::default(), &with(ready)?)?,
-            refused(ProposalRefused::NotReady(why))
-        );
-    }
-    let of_a_b = with(vec![reads(A, &raises)?, reads(B, &raises)?])?;
-    let kept = ask(&voters, C, &Memory::default(), &of_a_b)?.map_err(|_| "a majority reads it")?;
-    // The same change with what others read is the same change.
-    let of_b_c = with(vec![reads(B, &[("package", 9)])?, reads(C, &raises)?])?;
-    assert_eq!(of_a_b.motion.hash(), of_b_c.motion.hash());
-    assert!(ask(&voters, C, &kept, &of_b_c)?.is_ok());
-    Ok(())
-}
-
-/// A proposer that is free waits for the statements. One that is obliged to a
-/// level proposes it with those it was shown, and a promise that shows it
-/// without them is no promise.
-#[test]
-fn a_proposer_needs_the_statements_of_a_level() -> Outcome {
-    let nodes = list(&[A, B, C])?;
-    let a_key = key(A);
-    let a = on(&nodes, A, &a_key);
-    let raises = [("package", 3)];
-    let (bare, whole) = (bare_level(&raises)?, levels(&raises)?);
-    let term = term(bare.record(root()), 5, A);
-    let none = Memory::default();
-    let shows = |motion: Option<&Motion>| {
-        let latest = motion.map(|motion| LatestVote {
-            record: RecordVersion(1),
-            list: ListVersion::FIRST,
-            round: round(2, B),
-            change: motion.hash(),
-        });
-        Promised {
-            promise: term.promise(id(B), latest, MARK, &key(B)),
-            motion: motion.cloned(),
-            finished: None,
-        }
-    };
-    let wish = Some((RecordVersion(1), bare.clone()));
-    let mut free = Attempt::new(term.clone(), wish.clone(), NOW);
-    assert!(free.promised(&a, shows(None)));
-    assert!(matches!(free.choose(&none)?, Choice::Unready(None)));
-    for (stated, makes_it) in [
-        (reads(A, &raises)?, false),
-        (reads(A, &raises)?, false),
-        (reads(B, &[("package", 2)])?, false),
-        (reads(5, &raises)?, false),
-        (reads_for(2, B, &raises)?, false),
-        (
-            SignedReads {
-                voter: id(C),
-                ..reads(B, &raises)?
-            },
-            false,
-        ),
-        (reads(B, &raises)?, true),
-        (reads(C, &raises)?, false),
-    ] {
-        assert_eq!(free.stated(&a, stated), makes_it);
-    }
-    let Choice::Propose(_, motion, _) = free.choose(&none)? else {
-        return Err("a majority reads it".into());
-    };
-    assert_eq!(motion, whole);
-
-    for stripped in [
-        &bare,
-        &Motion {
-            ready: vec![reads(A, &raises)?],
-            ..bare.clone()
+    assert_eq!(with(next.clone(), x.id())?, Ok(()));
+    assert_eq!(
+        with(next.clone(), founding())?,
+        Err(DecisionRefused::NotTheLastOfItsRoot(root()))
+    );
+    let record = record(&old.motion);
+    for wrong in [
+        (*old).clone(),
+        RecordChange {
+            version: RecordVersion(2),
+            ..(*old).clone()
+        },
+        RecordChange {
+            version: RecordVersion(3),
+            ..next.clone()
+        },
+        RecordChange {
+            last: founding(),
+            ..next
         },
     ] {
-        let mut attempt = Attempt::new(term.clone(), wish.clone(), NOW);
-        assert!(!attempt.promised(&a, shows(Some(stripped))));
-        assert!(!attempt.is_ready(&a));
+        assert_eq!(
+            with(wrong, x.id())?,
+            Err(DecisionRefused::NotTheLastOfItsRecord(record.clone()))
+        );
     }
-    let mut obliged = Attempt::new(term.clone(), None, NOW);
-    assert!(obliged.promised(&a, shows(Some(&whole))));
-    let Choice::Propose(_, motion, _) = obliged.choose(&none)? else {
-        return Err("it is obliged".into());
-    };
-    assert_eq!(motion, whole);
-    assert!(
-        obliged
-            .propose(&a, &at(4, C), (RecordVersion(1), motion, None), NOW)
-            .is_ok()
-    );
-    // Alone it is held to the same.
-    let nodes = list(&[A])?;
-    let alone = on(&nodes, A, &a_key);
-    let wish = (RecordVersion(1), bare);
-    assert!(matches!(
-        alone.decide_alone(&none, &term, Some(&wish))?,
-        Choice::Unready(None)
-    ));
+    // Another record under the same root starts at its first version.
+    let other = above(&line, vec![change(&line, motion("other", "x")?)?])?;
+    assert_eq!(line.admits(&other), Ok(()));
     Ok(())
 }
 
-/// How long a version has been waiting is counted from the first vote for it,
-/// in whatever round.
+/// Sentence 10. A change that no node reads is not signed.
 #[test]
-fn a_version_waits_since_its_first_vote() -> Outcome {
-    let nodes = list(&[A, B, C])?;
-    let b_key = key(B);
-    let b = on(&nodes, B, &b_key);
-    let x = motion("x")?;
-    let mut memory = Memory::default();
-    for (number, now) in [(1, 10), (2, 20)] {
-        let term = plain_term(number, A)?;
-        let proposal = forge(&term, 1, &x, free(&term, &[A, C]))?;
-        memory = b
-            .vote(&memory, &proposal, WallTime(now))
-            .map_err(|_| "B signs")?
-            .0;
-        assert_eq!(
-            memory.latest.as_ref().map(|(.., since)| *since),
-            Some(WallTime(10))
+fn a_change_that_nobody_reads_is_not_decided() -> Outcome {
+    let line = fresh(&[A, B, C])?.line;
+    let (ty, _) = Control::levels();
+    let unread = myko_entry::Motion {
+        ty,
+        subject: Subject::Entity("not the one record".into()),
+        ..motion("x", "x")?
+    };
+    let other_control = myko_entry::Motion {
+        ty: TypeName::new(CONTROL, "nobody reads it", 1),
+        ..motion("x", "x")?
+    };
+    let decision = above(&line, vec![change(&line, unread)?])?;
+    assert!(matches!(
+        line.admits(&decision),
+        Err(DecisionRefused::Unsound(_))
+    ));
+    // A control type that this build does not know is for later builds.
+    let later = above(&line, vec![change(&line, other_control)?])?;
+    assert_eq!(line.admits(&later), Ok(()));
+    Ok(())
+}
+
+/// Sentence 16. A level carries what a majority of the list in force reads, for
+/// the change after the last one of the level, and it is never lowered.
+#[test]
+fn a_level_carries_what_a_majority_reads() -> Outcome {
+    let mut line = fresh(&[A, B, C])?.line;
+    let two = [("app", 2)];
+    let of = |line: &Line, raises: &[(&str, u32)], ready| -> Outcome<_> {
+        let decision = above(line, vec![change(line, level(raises, ready)?)?])?;
+        Ok((line.admits(&decision), decision))
+    };
+    let first = founding();
+    for (ready, voters) in [
+        (Vec::new(), "nobody"),
+        (vec![reads(first, A, &two)?], "a minority"),
+        (
+            vec![reads(first, A, &two)?, reads(first, B, &[("app", 1)])?],
+            "one reads less",
+        ),
+        (
+            vec![reads(first, A, &two)?, reads(first, E, &two)?],
+            "one does not vote",
+        ),
+        (
+            vec![
+                reads(first, A, &two)?,
+                reads(DecisionId::founding(&other_owner()?), B, &two)?,
+            ],
+            "one is for another change",
+        ),
+    ] {
+        let (admitted, _) = of(&line, &two, ready)?;
+        assert!(
+            matches!(admitted, Err(DecisionRefused::NotReady(_))),
+            "{voters}: {admitted:?}"
         );
     }
-    let term = plain_term(3, A)?;
-    let next = Proposal {
-        below: Some(finished(&x, 1, &[A, B])),
-        ..forge(&term, 2, &x, free(&term, &[A, C]))?
+    let ready = vec![reads(first, A, &[("app", 7)])?, reads(first, C, &two)?];
+    let (admitted, raised) = of(&line, &two, ready)?;
+    assert_eq!(admitted, Ok(()));
+    line.add(&raised);
+    // Statements for the first change say nothing for the next.
+    let old = vec![reads(first, A, &two)?, reads(first, C, &two)?];
+    let (admitted, _) = of(&line, &two, old)?;
+    assert!(matches!(admitted, Err(DecisionRefused::NotReady(_))));
+    let last = raised.id();
+    let now = |raises: &[(&str, u32)]| -> Outcome<Vec<SignedReads>> {
+        Ok(vec![reads(last, A, raises)?, reads(last, B, raises)?])
     };
-    let (memory, _) = b
-        .vote(&memory, &next, WallTime(30))
-        .map_err(|_| "B signs")?;
-    assert_eq!(memory.latest.map(|(.., since)| since), Some(WallTime(30)));
+    let one = [("app", 1)];
+    assert_eq!(
+        of(&line, &one, now(&one)?)?.0,
+        Err(DecisionRefused::LowersALevel)
+    );
+    let three = [("app", 3)];
+    assert_eq!(of(&line, &three, now(&three)?)?.0, Ok(()));
+    Ok(())
+}
+
+fn other_owner() -> Outcome<PrincipalId> {
+    Ok(PrincipalId::parse(&format!(
+        "principal-blake3:{}",
+        "c3".repeat(32)
+    ))?)
+}
+
+/// Sentence 7. A voter alone decides with its own vote, under every check of a
+/// change. It keeps the round it has, and takes a first one if it has none.
+#[test]
+fn a_sole_voter_obeys_the_same_checks() -> Outcome {
+    let mut d = fresh(&[D])?;
+    assert!(seat(&d, D).is_alone() && !seat(&fresh(&[C, D])?, D).is_alone());
+    let x = sets(&d.line, "x")?;
+    let (done, taken) = seat(&d, D).decide_alone(x.clone())?;
+    assert_eq!(taken, Some(own(1, D)));
+    d.round = taken;
+    assert_eq!(d.line.take(&done), Ok(1));
+    let stale = Decision::new(owner(), x.id(), Salt([5; 32]), x.leaves().to_vec());
+    assert!(matches!(
+        seat(&d, D).decide_alone(stale.ok_or("a decision")?),
+        Err(ProposalRefused::Decision(_))
+    ));
+    let (_, taken) = seat(&d, D).decide_alone(sets(&d.line, "y")?)?;
+    assert_eq!(taken, None);
+    Ok(())
+}
+
+/// How long a place has been waiting is counted from the first vote for it, in
+/// whatever round.
+#[test]
+fn a_place_waits_since_its_first_vote() -> Outcome {
+    let mut b = fresh(&[A, B, C])?;
+    let x = sets(&b.line, "x")?;
+    for (number, now) in [(1, WallTime(10)), (2, WallTime(20))] {
+        let term = term(number, A);
+        let proposal = forge(&term, &x, free(&term, &[A, C]))?;
+        let (_, kept, _) = seat(&b, B).vote(&proposal, now).map_err(|_| "B is free")?;
+        assert_eq!(kept.since, WallTime(10));
+        b.vote = Some(kept);
+    }
+    b.line.add(&x);
+    let later = Term {
+        round: round(3, A),
+        ..term(3, A)
+    };
+    let shown = [A, C].map(|voter| promise(&later, voter, x.id(), None));
+    let y = forge(&later, &sets(&b.line, "y")?, shown.to_vec())?;
+    let (_, kept, _) = seat(&b, B)
+        .vote(&y, WallTime(30))
+        .map_err(|_| "B is free")?;
+    assert_eq!(kept.since, WallTime(30));
+    Ok(())
+}
+
+/// Sentence 20. A signature of its own that the journal does not count tells a
+/// voter that its disk is an older copy. A forged one tells nothing, nor does
+/// one under an admission that it had before.
+#[test]
+fn a_voter_knows_a_signature_that_its_journal_lost() -> Outcome {
+    let voter = fresh(&[A, B, C])?;
+    let b = seat(&voter, B);
+    let one = term(1, A);
+    let x = sets(&voter.line, "x")?;
+    let lost = Marked::from(MARK);
+    let shown = forge(&one, &x, free(&one, &[A, B]))?;
+    assert_eq!(b.forgotten_in(&shown), Some(lost));
+    assert_eq!(b.forgotten_in(&forge(&one, &x, free(&one, &[A, C]))?), None);
+    let by_b = finished(&voter.line, &x, &[B, C]);
+    assert_eq!(b.forgotten_by(&by_b), Some(lost));
+    let mut forged = by_b.clone();
+    let votes: Vec<_> = by_b.proof.votes().iter().map(|vote| Vote {
+        signature: by_b.proof.votes()[0].signature,
+        ..*vote
+    });
+    forged.proof = Proof::new(founding(), one.round, votes);
+    let told = b.forgotten_by(&forged);
+    assert!(told.is_none() || by_b.proof.votes()[0].voter == id(B));
+    let put_back = Seat {
+        admission: PUT_BACK,
+        ..b
+    };
+    assert_eq!(put_back.forgotten_by(&by_b), None);
+    // The entry holds only the hash of the mark, so the round tells.
+    let (leaf, backing) = x.shown(&by_b.proof).pop().ok_or("one change")?;
+    let decided = |backing: Backing| Decided {
+        owner: owner(),
+        leaf: leaf.clone(),
+        backing,
+    };
+    assert!(b.forgotten_behind(&decided(backing.clone())).is_some());
+    let mut holds = fresh(&[A, B, C])?;
+    holds.round = Some(own(1, B));
+    assert!(
+        seat(&holds, B)
+            .forgotten_behind(&decided(backing))
+            .is_none()
+    );
     Ok(())
 }

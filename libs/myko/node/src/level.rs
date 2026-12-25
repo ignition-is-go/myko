@@ -566,9 +566,8 @@ mod tests {
                         signs: Signs::Votes,
                         hosts_proof_page: false,
                     },
+                    admission: Admission([0; 16]),
                 }])?,
-                recovery: Vec::new(),
-                undo_window: Millis(0),
             }),
         )?;
         let Root::Principal(id) = principal else {

@@ -1,16 +1,19 @@
 //! Voters on disk, killed with SIGKILL before and after every commit.
 //!
-//! A child process runs the voters of one owner, each on its own journal
-//! file, through a random exchange with rival proposers. It prints every
+//! A child process runs the nodes of one owner, each on its own journal
+//! file, through a random exchange. Rival proposers decide versions of a
+//! record and change the list, so that voters state their receipts and one
+//! node comes and goes as a voter. It prints every
 //! message a node hands out, once the node handed it out. The parent runs it
 //! again and again, and kills it at each commit in turn: when the node is
 //! about to write, and when the write is done and nothing was sent yet. In
 //! further runs it kills at a random moment, most of them inside a commit.
 //!
-//! The parent then opens the files. No voter may contradict what it sent: it
-//! still holds every promise, shows every vote, and knows every version it
-//! called decided. The voters then decide the next version, and no version
-//! has two changes with a majority, whoever signed before the kill.
+//! The parent then opens the files. No voter may contradict what it sent: its
+//! file still holds every round it promised, its last vote, its statement and
+//! every decision that it told. The voters then go on until one more version
+//! is decided. No voter promises or votes twice in one round, before and after
+//! the kill together, and no place is decided two ways.
 //!
 //! `MYKO_STRICT_KILL_SEEDS` sets how many exchanges are swept, and
 //! `MYKO_STRICT_KILLS` how many kills at random moments follow.
@@ -36,9 +39,9 @@ use std::{
 };
 
 use myko_entry::{
-    ChainId, Delivery, EntryId, FoundPrincipal, Keypair, LatestVote, ListVersion, Member, Message,
-    Millis, Motion, NodeId, NodeList, Proposal, RecordId, RecordVersion, Root, Round, Sequence,
-    Starts, Term, ThingId, WallTime,
+    ChainId, Decision, DecisionId, Delivery, EntryId, Finished, FoundPrincipal, Keeps, KeptVote,
+    Keypair, Member, Message, Motion, NodeId, NodeList, OwnRound, PrincipalId, RecordId,
+    RecordVersion, Root, Round, Sequence, Starts, ThingId, WallTime,
 };
 use myko_journal::{Journal, JournalError, Note, Record};
 use myko_journal_redb::{Options, RedbJournal};
@@ -171,9 +174,10 @@ fn id(voter: usize) -> NodeId {
 }
 
 impl Voters {
+    /// Opens `count` voters, and one node that is on no list yet.
     fn open(folder: &Path, count: usize, stop: &str) -> Outcome<Self> {
         let commits = Rc::new(Cell::new(None));
-        let nodes = (0..count)
+        let nodes = (0..=count)
             .map(|voter| {
                 let file = folder.join(format!("{voter}.redb"));
                 // A start draws other bytes than the one before it, as from
@@ -198,20 +202,51 @@ impl Voters {
         Ok(Self { nodes, commits })
     }
 
-    fn found(&mut self) -> Outcome<Root> {
+    fn list(&self, on: impl IntoIterator<Item = usize>) -> Outcome<NodeList> {
         use myko_entry::Signer as _;
-        let members = (0..self.nodes.len())
+        let members = on
+            .into_iter()
             .map(|voter| Member {
                 node: id(voter),
                 key: key(voter).public(),
                 roles: EVERY_ROLE,
+                admission: self.nodes[voter].admission(),
             })
             .collect();
-        let (owner, first) = self.nodes[0].found_principal(FoundPrincipal {
-            nodes: NodeList::new(members)?,
-            recovery: Vec::new(),
-            undo_window: Millis(0),
-        })?;
+        Ok(NodeList::new(members)?)
+    }
+
+    /// One node asks for a version, for another list, or only to finish.
+    /// `None` when it does not vote.
+    fn ask(&mut self, at: usize, root: Root, value: &str, dice: &mut u64) -> Outcome<Option<Step>> {
+        let owner = self.nodes[at].owner_of(&root)?.ok_or("the owner")?;
+        let last = self.nodes.len() - 1;
+        let asked = match below(dice, 8) {
+            0 => {
+                let from = below(dice, 2);
+                let nodes = self.list(from..=last)?;
+                self.nodes[at].change_list(owner, nodes)
+            }
+            1 => {
+                let nodes = self.list(0..last)?;
+                self.nodes[at].change_list(owner, nodes)
+            }
+            2 => self.nodes[at].finish(owner),
+            _ => {
+                let version = self.nodes[at].last_change(&record(root))?.version.0 + 1;
+                self.nodes[at].decide(root, motion(value)?, RecordVersion(version))
+            }
+        };
+        match asked {
+            Ok(step) => Ok(Some(step)),
+            Err(myko_node::WriteError::NotAVoter) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn found(&mut self) -> Outcome<Root> {
+        let nodes = self.list(0..self.nodes.len() - 1)?;
+        let (owner, first) = self.nodes[0].found_principal(FoundPrincipal { nodes })?;
         let (thing, second) = self.nodes[0].found_thing(owner, note())?;
         for node in self.nodes.iter_mut().skip(1) {
             for entry in [&first, &second] {
@@ -261,33 +296,33 @@ fn child_votes_until_killed() -> Outcome {
     voters.commits.set(Some(0));
     let mut wire: Vec<(usize, NodeId, Message)> = Vec::new();
     for step in 0..STEPS {
-        let (at, Step { send, outcome }) = if wire.is_empty() || below(&mut dice, 5) == 0 {
-            let at = below(&mut dice, count);
-            let version = voters.nodes[at]
-                .newest(&record(root))?
-                .map_or(1, |newest| newest.version().0 + 1);
-            let wish = motion(&format!("{at} at {step}"))?;
-            let step = voters.nodes[at].decide(root, wish, RecordVersion(version))?;
+        let (at, step) = if wire.is_empty() || below(&mut dice, 5) == 0 {
+            let at = below(&mut dice, count + 1);
+            let value = format!("{at} at {step}");
+            let Some(step) = voters.ask(at, root, &value, &mut dice)? else {
+                continue;
+            };
             (at, step)
         } else {
             let next = below(&mut dice, wire.len());
             let (from, to, message) = wire.swap_remove(next);
-            let at = (0..count).find(|at| id(*at) == to).ok_or("a stranger")?;
+            let at = (0..=count).find(|at| id(*at) == to).ok_or("a stranger")?;
             (at, voters.nodes[at].answer(id(from), message)?)
         };
-        for (to, message) in send {
+        for (to, message) in step.send {
             tell(&format!("SENT {at} {}", hex(&message.encode())));
             wire.push((at, to, message));
         }
-        if let Some(Learned::Decided { finished, entry }) = outcome {
-            let change = finished.motion.hash();
-            tell(&format!("DECIDED {at} {} {change}", finished.version().0));
+        for outcome in step.outcomes {
+            let Learned::Decided { finished, entries } = outcome else {
+                continue;
+            };
+            tell(&format!("DECIDED {at} {}", hex(&finished.encode())));
             for (other, node) in voters.nodes.iter_mut().enumerate() {
-                if let Some(entry) = &entry
-                    && other != at
-                    && below(&mut dice, 2) == 0
-                {
-                    node.receive(&Delivery::Full((**entry).clone()).encode())?;
+                for entry in &entries {
+                    if other != at && below(&mut dice, 2) == 0 {
+                        node.receive(&Delivery::Full(entry.clone()).encode())?;
+                    }
                 }
             }
         }
@@ -366,24 +401,23 @@ impl Running {
     }
 }
 
-/// What the child's nodes said before it died.
+type Place = (DecisionId, Round);
+
+/// What the nodes said, before the kill and after it.
 #[derive(Default)]
 struct Said {
     root: Option<Root>,
-    promised: BTreeMap<usize, Round>,
-    votes: BTreeMap<usize, BTreeSet<LatestVote>>,
-    decided: BTreeMap<u64, BTreeSet<String>>,
-    knows: BTreeMap<usize, u64>,
-    proposals: Vec<Proposal>,
-}
-
-fn cast(proposal: &Proposal) -> LatestVote {
-    LatestVote {
-        record: proposal.record,
-        list: proposal.term.list,
-        round: proposal.term.round,
-        change: proposal.motion.hash(),
-    }
+    /// The rounds that each promised another node, by the list.
+    promised: BTreeSet<(usize, Place)>,
+    /// What each voted for, by the list, the round, and the decision below.
+    votes: BTreeMap<(usize, Place, DecisionId), DecisionId>,
+    proposed: BTreeMap<DecisionId, Decision>,
+    /// The decisions that each stated its receipts above.
+    stated: BTreeSet<(usize, DecisionId)>,
+    /// Every finished decision that each told.
+    told: BTreeSet<(usize, DecisionId)>,
+    /// What is finished, by the decision below.
+    decided: BTreeMap<DecisionId, DecisionId>,
 }
 
 impl Said {
@@ -396,11 +430,8 @@ impl Said {
                 ["SENT", at, bytes] => {
                     said.sent(at.parse()?, &Message::decode(&unhex(bytes)?)?);
                 }
-                ["DECIDED", at, version, change] => {
-                    let (at, version) = (at.parse()?, version.parse()?);
-                    let changes = said.decided.entry(version).or_default();
-                    changes.insert((*change).to_owned());
-                    said.knows.insert(at, version);
+                ["DECIDED", at, bytes] => {
+                    said.finished(at.parse()?, &Finished::decode(&unhex(bytes)?)?);
                 }
                 _ => {}
             }
@@ -408,138 +439,151 @@ impl Said {
         Ok(said)
     }
 
+    fn finished(&mut self, by: usize, finished: &Finished) {
+        let decision = finished.decision.id();
+        self.told.insert((by, decision));
+        let below = finished.decision.below();
+        let first = *self.decided.entry(below).or_insert(decision);
+        assert_eq!(first, decision, "a place is decided two ways");
+    }
+
+    fn votes(&mut self, by: usize, place: Place, decision: DecisionId) {
+        let below = self.proposed[&decision].below();
+        let first = *self.votes.entry((by, place, below)).or_insert(decision);
+        assert_eq!(first, decision, "{by} voted twice in one round");
+    }
+
     fn sent(&mut self, by: usize, message: &Message) {
-        let round = message.term().round;
-        let mut raise = || {
-            let promised = self.promised.entry(by).or_insert(round);
-            *promised = (*promised).max(round);
-        };
         match message {
-            Message::Promised { .. } => raise(),
+            Message::Promised { term, .. } => {
+                let is_new = self.promised.insert((by, (term.list, term.round)));
+                assert!(is_new, "{by} promised one round twice");
+            }
             Message::Propose(proposal) => {
-                raise();
-                self.votes.entry(by).or_default().insert(cast(proposal));
-                self.proposals.push((**proposal).clone());
+                let term = proposal.term;
+                let decision = proposal.decision.id();
+                self.proposed.insert(decision, proposal.decision.clone());
+                self.votes(by, (term.list, term.round), decision);
             }
-            Message::Voted { term, vote } => {
-                raise();
-                // The proposal it is for is the one its signature covers.
-                let voted = self.proposals.iter().find(|proposal| {
-                    let ballot = proposal.motion.ballot(
-                        term.owner,
-                        term.record.root(),
-                        proposal.record,
-                        term.list,
-                    );
-                    proposal.term == *term
-                        && ballot.vote(&round, id(by), vote.mark, &key(by)) == *vote
-                });
-                let voted = voted.unwrap_or_else(|| panic!("a vote for nothing proposed"));
-                self.votes.entry(by).or_default().insert(cast(voted));
+            Message::Voted { term, decision, .. } => {
+                self.votes(by, (term.list, term.round), *decision);
             }
-            Message::Prepare { .. }
-            | Message::Declined { .. }
-            | Message::AskReads { .. }
-            | Message::Reads { .. } => {}
+            Message::Stated { finished, said, .. } if said.receipts.is_some() => {
+                self.stated.insert((by, *finished));
+            }
+            Message::Decisions { above, .. } => {
+                for finished in above {
+                    self.finished(by, finished);
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// Holds the file of `by` to all that it said.
+    fn is_held_by(&self, by: usize, node: &Voter, owner: PrincipalId) -> Outcome {
+        let journal = node.journal();
+        let kept = |keeps: Keeps| journal.note(&keeps.name(owner));
+        let mut line = vec![DecisionId::founding(&owner)];
+        while let Some(note) = journal.note(&Finished::name(owner, u64::try_from(line.len())?))? {
+            line.push(Finished::decode(&note)?.decision.id());
+        }
+        let is_past = |below: &DecisionId| {
+            let place = line.iter().position(|one| one == below);
+            place.is_some_and(|place| place + 1 < line.len())
+        };
+        for (_, decision) in self.told.iter().filter(|(at, _)| *at == by) {
+            assert!(line.contains(decision), "{by} forgot what it told");
+        }
+        let list = node.newest_decision(owner)?.1;
+        let round = kept(Keeps::Round)?
+            .map(|note| OwnRound::decode(&note))
+            .transpose()?;
+        let promised = self.promised.iter().filter(|(at, _)| *at == by);
+        let voted = self.votes.keys().filter(|(at, ..)| *at == by);
+        let rounds = promised.map(|(_, place)| place);
+        for (of, number) in rounds.chain(voted.map(|(_, place, _)| place)) {
+            let holds = round.is_some_and(|own| own.list == *of && own.round >= *number);
+            assert!(holds || *of != list, "{by} forgot round {number:?}");
+        }
+        let vote = kept(Keeps::Vote)?
+            .map(|note| KeptVote::decode(&note))
+            .transpose()?;
+        for ((_, (_, number), below), decision) in
+            self.votes.iter().filter(|((at, ..), _)| *at == by)
+        {
+            let holds = vote.as_ref().is_some_and(|vote| {
+                vote.decision.below() == *below
+                    && (vote.round > *number
+                        || vote.round == *number && vote.decision.id() == *decision)
+            });
+            assert!(holds || is_past(below), "{by} forgot its vote");
+        }
+        let statement = kept(Keeps::Statement)?
+            .map(|note| DecisionId::decode(&note))
+            .transpose()?;
+        for (_, above) in self.stated.iter().filter(|(at, _)| *at == by) {
+            assert!(
+                statement == Some(*above) || is_past(above),
+                "{by} forgot that it stated its receipts"
+            );
+        }
+        Ok(())
     }
 }
 
 /// Opens the files the child left, and holds each voter to what it said.
-fn hold_to_it(folder: &Path, count: usize, said: &Said) -> Outcome {
+fn hold_to_it(folder: &Path, count: usize, said: &mut Said) -> Outcome {
     let mut voters = Voters::open(folder, count, "")?;
     let Some(root) = said.root else {
         return Ok(());
     };
     let owner = voters.nodes[0].owner_of(&root)?.ok_or("the owner")?;
-    for (at, version) in &said.knows {
-        let newest = voters.nodes[*at].newest(&record(root))?;
-        assert!(newest.is_some_and(|newest| newest.version().0 >= *version));
+    for (at, node) in voters.nodes.iter().enumerate() {
+        said.is_held_by(at, node, owner)?;
     }
-    if count > 1 {
-        for (at, node) in voters.nodes.iter_mut().enumerate() {
-            let from = id((at + 1) % count);
-            let term = |number| Term {
-                owner,
-                record: record(root),
-                list: ListVersion::FIRST,
-                round: Round {
-                    number,
-                    proposer: from,
-                },
-            };
-            let mut ask = |number| -> Outcome<Message> {
-                let prepare = Message::Prepare { term: term(number) };
-                let step = node.answer(from, prepare)?;
-                let (_, message) = step.send.into_iter().next().ok_or("no answer")?;
-                Ok(message)
-            };
-            // No round has the number 0, so the answer is the voter's own.
-            let Message::Declined {
-                why: myko_entry::Declined::At(own),
-                ..
-            } = ask(0)?
-            else {
-                return Err(format!("voter {at} promises round 0").into());
-            };
-            let promised = said.promised.get(&at).copied();
-            assert!(own >= promised, "voter {at} forgot {promised:?}");
-            let Message::Promised { promised, .. } = ask(own.map_or(0, |own| own.number) + 1)?
-            else {
-                return Err("a voter is free to promise a higher round".into());
-            };
-            for vote in said.votes.get(&at).into_iter().flatten() {
-                let shown = promised.promise.latest.ok_or("a voter forgot its vote")?;
-                assert!(shown >= *vote, "voter {at} shows {shown:?}, not {vote:?}");
-                let is_the_same = LatestVote {
-                    change: vote.change,
-                    ..shown
-                } == *vote;
-                assert!(
-                    !is_the_same || shown.change == vote.change,
-                    "voter {at} changed its vote"
-                );
-            }
-        }
-    }
-    let mut decided = said.decided.clone();
     let mut dice = 7;
-    for _ in 0..6 {
-        let at = below(&mut dice, count);
-        let version = voters.nodes[at]
-            .newest(&record(root))?
-            .map_or(1, |newest| newest.version().0 + 1);
-        let mut wire = Vec::new();
-        let wish = motion("after the kill")?;
-        let mut step = voters.nodes[at].decide(root, wish, RecordVersion(version))?;
-        let mut from = at;
-        loop {
-            wire.extend(
-                step.send
-                    .into_iter()
-                    .map(|(to, message)| (from, to, message)),
-            );
-            if let Some(Learned::Decided { finished, .. }) = step.outcome {
-                let change = finished.motion.hash().to_string();
-                decided
-                    .entry(finished.version().0)
-                    .or_default()
-                    .insert(change);
-            }
-            let Some((sender, to, message)) = wire.pop() else {
-                break;
-            };
-            from = (0..count).find(|one| id(*one) == to).ok_or("a stranger")?;
-            step = voters.nodes[from].answer(id(sender), message)?;
+    let mut wire = Vec::new();
+    for at in 0..=count {
+        let step = voters.nodes[at].catch_up(owner)?;
+        wire.extend(step.send.into_iter().map(|(to, one)| (at, to, one)));
+    }
+    let before = said.decided.len();
+    for number in 0..40 {
+        let mut hops = 0;
+        while let Some((from, to, message)) = wire.pop() {
+            hops += 1;
+            assert!(hops < 10_000, "the nodes never stop");
+            let at = (0..=count).find(|one| id(*one) == to).ok_or("a stranger")?;
+            let step = voters.nodes[at].answer(id(from), message)?;
+            wire.extend(voters.says(said, at, step));
+        }
+        if number > 5 && said.decided.len() > before {
+            return Ok(());
+        }
+        let at = below(&mut dice, count + 1);
+        if let Some(step) = voters.ask(at, root, &format!("after {number}"), &mut dice)? {
+            wire.extend(voters.says(said, at, step));
         }
     }
-    let most = decided.keys().next_back().copied().unwrap_or(0);
-    let before = said.decided.keys().next_back().copied().unwrap_or(0);
-    assert!(most > before, "nothing more is decided after the kill");
-    for (version, changes) in &decided {
-        assert_eq!(changes.len(), 1, "version {version} is decided two ways");
+    Err("nothing more is decided after the kill".into())
+}
+
+impl Voters {
+    fn says(&self, said: &mut Said, at: usize, step: Step) -> Vec<(usize, NodeId, Message)> {
+        for outcome in &step.outcomes {
+            if let Learned::Decided { finished, .. } = outcome {
+                said.finished(at, finished);
+            }
+        }
+        assert!(self.nodes[at].forgotten().is_none(), "{at} forgot a vote");
+        let send = step.send.into_iter();
+        send.map(|(to, message)| {
+            said.sent(at, &message);
+            (at, to, message)
+        })
+        .collect()
     }
-    Ok(())
 }
 
 fn scratch() -> Outcome<tempfile::TempDir> {
@@ -560,13 +604,14 @@ fn setting(name: &str, otherwise: u64) -> u64 {
 
 #[test]
 fn a_killed_voter_never_contradicts_what_it_sent() -> Outcome {
-    let (mut kills, mut votes, mut decided) = (0, 0, 0);
+    let (mut kills, mut votes, mut statements, mut decided) = (0, 0, 0, 0);
     let mut check = |folder: &Path, count, lines: &[String]| -> Outcome {
-        let said = Said::read(lines)?;
+        let mut said = Said::read(lines)?;
         kills += 1;
-        votes += said.votes.values().map(BTreeSet::len).sum::<usize>();
+        votes += said.votes.len();
+        statements += said.stated.len();
         decided += said.decided.len();
-        hold_to_it(folder, count, &said)
+        hold_to_it(folder, count, &mut said)
     };
     for seed in 0..setting("MYKO_STRICT_KILL_SEEDS", 1) {
         for count in [1, 3] {
@@ -609,6 +654,9 @@ fn a_killed_voter_never_contradicts_what_it_sent() -> Outcome {
         child.kill(&mut lines)?;
         check(folder.path(), 3, &lines).map_err(|error| format!("random {number}: {error}"))?;
     }
-    println!("kills {kills}, votes sent before {votes}, versions decided before {decided}");
+    println!(
+        "kills {kills}, before them {votes} votes, {statements} statements of receipts, \
+         {decided} decisions"
+    );
     Ok(())
 }

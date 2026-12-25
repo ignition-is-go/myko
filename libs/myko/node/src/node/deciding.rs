@@ -202,6 +202,10 @@ struct Trying {
 pub struct Deciding {
     voters: BTreeMap<PrincipalId, Voter>,
     tries: BTreeMap<PrincipalId, Trying>,
+    /// The nodes that this one told that it is behind, since it learned
+    /// anything last. It tells them again once it does, and then they send
+    /// what they wait for.
+    told_behind: BTreeMap<PrincipalId, BTreeSet<NodeId>>,
     /// The finished decisions that no entry is known to carry whole.
     uncarried: BTreeMap<DecisionId, Finished>,
     /// Notes that the next commit takes along.
@@ -491,6 +495,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .filter(|member| member.roles.votes() && member.node != id)
             .map(|member| member.node)
             .collect();
+        self.deciding
+            .told_behind
+            .entry(owner)
+            .or_default()
+            .extend(to.iter().copied());
         Ok(Step {
             send: to.into_iter().map(|to| (to, message.clone())).collect(),
             outcomes: Vec::new(),
@@ -576,7 +585,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 let is_from = promise.voter == from;
                 let mut step = Step::default();
                 if !is_known {
-                    step.send.push((from, self.behind(owner)));
+                    step.join(self.falls_behind(owner, from));
                 }
                 let (voters, tries) = (&self.deciding.voters, &mut self.deciding.tries);
                 let Some((voter, attempt)) = voters
@@ -625,7 +634,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Asks `from` for the decisions that `message` shows it to hold and that
     /// this node lacks.
-    fn or_behind(&self, owner: PrincipalId, from: NodeId, message: &Message) -> Step {
+    fn or_behind(&mut self, owner: PrincipalId, from: NodeId, message: &Message) -> Step {
         let shown = match message {
             Message::Prepare { finished, .. } | Message::Ask { finished, .. } => *finished,
             Message::Promised { promise, .. } => promise.finished,
@@ -639,8 +648,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if is_known {
             Step::default()
         } else {
-            Step::sending(from, self.behind(owner))
+            self.falls_behind(owner, from)
         }
+    }
+
+    /// Says to `to` what the newest decision is that this node holds.
+    fn falls_behind(&mut self, owner: PrincipalId, to: NodeId) -> Step {
+        let told = self.deciding.told_behind.entry(owner).or_default();
+        told.insert(to);
+        Step::sending(to, self.behind(owner))
     }
 
     fn behind(&self, owner: PrincipalId) -> Message {
@@ -828,7 +844,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // NOTE(ts): a voter that lacks a decision takes it first. If its disk
         // was put back, the decision shows it what it forgot.
         if line.place_of(&finished).is_none() {
-            return Ok(Step::sending(from, self.behind(owner)));
+            return Ok(self.falls_behind(owner, from));
         }
         let mut step = Step::from(self.brings_only(owner, from, finished)?);
         if term.list != line.list().0 || !seat.votes() {
@@ -880,7 +896,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     own: Some(own),
                 },
             )),
-            Err(Unsigned::IsBehind) => Ok(Step::sending(from, self.behind(owner))),
+            Err(Unsigned::IsBehind) => Ok(self.falls_behind(owner, from)),
             Err(Unsigned::IsPast) => Ok(self
                 .brings_only(owner, from, proposal.decision.below())?
                 .into()),
@@ -914,7 +930,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Step::default());
         };
         if voter.line.place_of(&finished).is_none() {
-            return Ok(Step::sending(from, self.behind(owner)));
+            return Ok(self.falls_behind(owner, from));
         }
         if voter.line.newest() != finished {
             return Ok(self.brings_only(owner, from, finished)?.into());
@@ -1113,6 +1129,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
             step.outcomes.push(Outcome::Learned(others));
         }
         step.outcomes.extend(self.drop_overtaken(owner));
+        let told = self.deciding.told_behind.remove(&owner);
+        for to in told.into_iter().flatten() {
+            step.send.push((to, self.behind(owner)));
+        }
         step.join(self.go_on(owner)?);
         Ok(step)
     }
@@ -1172,7 +1192,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok((!above.is_empty()).then_some((to, Message::Decisions { owner, above })))
     }
 
-    /// As [`Node::brings_only`], with what this node still waits for from `to`.
+    /// The decisions that `to` lacks. Once it lacks none, what this node still
+    /// waits for from it. Not both at once: what came first of the two would
+    /// have `to` ask again, for as long as the decisions are on their way.
     fn brings(
         &self,
         owner: PrincipalId,
@@ -1180,7 +1202,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         finished: DecisionId,
     ) -> Result<Vec<(NodeId, Message)>, JournalError> {
         let mut send: Vec<_> = self.brings_only(owner, to, finished)?.into_iter().collect();
-        let Some(trying) = self.deciding.tries.get(&owner) else {
+        let Some(trying) = self.deciding.tries.get(&owner).filter(|_| send.is_empty()) else {
             return Ok(send);
         };
         let is_live = |attempt: &&Attempt| {
