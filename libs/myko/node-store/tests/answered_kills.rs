@@ -172,16 +172,21 @@ fn try_spawn(folder: &Path, hang_after: Option<Duration>) -> Option<(Server, Soc
 struct Caller(MykoClient);
 
 impl Caller {
-    fn connect(address: SocketAddr) -> Self {
+    /// `None` when the server is gone before: the others can have had enough
+    /// answers by then.
+    fn connect(address: SocketAddr, gone: &AtomicBool) -> Option<Self> {
         let client = MykoClient::new_with_auto_reconnect(false);
         client.set_address(Some(format!("ws://{address}/myko")));
         let caller = Self(client);
         let deadline = Instant::now() + LIMIT;
         while !caller.is_connected() {
+            if gone.load(Ordering::SeqCst) {
+                return None;
+            }
             assert!(Instant::now() < deadline, "a client did not connect");
             std::thread::sleep(Duration::from_millis(5));
         }
-        caller
+        Some(caller)
     }
 
     fn is_connected(&self) -> bool {
@@ -226,8 +231,16 @@ enum Sent {
 }
 
 /// What a client did until the server was gone, and whether each was answered.
-fn load(address: SocketAddr, round: u64, client: u64, answered: &AtomicU64) -> Vec<(Sent, bool)> {
-    let caller = Caller::connect(address);
+fn load(
+    address: SocketAddr,
+    round: u64,
+    client: u64,
+    answered: &AtomicU64,
+    gone: &AtomicBool,
+) -> Vec<(Sent, bool)> {
+    let Some(caller) = Caller::connect(address, gone) else {
+        return Vec::new();
+    };
     let draws = Draws::new(round * 1000 + client);
     let mut sent = Vec::new();
     for number in 0_u64.. {
@@ -362,17 +375,20 @@ fn run(
         }
         let (server, address) = spawn(&folder, hang_after(&draws));
         let answers = Arc::new(AtomicU64::new(0));
+        let gone = Arc::new(AtomicBool::new(false));
         let clients: Vec<_> = (0..CLIENTS)
             .map(|client| {
                 let (handle, answers) = (runtime.handle().clone(), Arc::clone(&answers));
+                let gone = Arc::clone(&gone);
                 std::thread::spawn(move || {
                     let _entered = handle.enter();
-                    load(address, round, client, &answers)
+                    load(address, round, client, &answers, &gone)
                 })
             })
             .collect();
         until(&draws, &answers);
         drop(server);
+        gone.store(true, Ordering::SeqCst);
         for client in clients {
             for (what, ok) in client.join().unwrap() {
                 answered += u64::from(ok);
@@ -448,7 +464,7 @@ fn delay() {
                 let (handle, ready) = (runtime.handle().clone(), Arc::clone(&ready));
                 std::thread::spawn(move || {
                     let _entered = handle.enter();
-                    let caller = Caller::connect(address);
+                    let caller = Caller::connect(address, &AtomicBool::new(false)).unwrap();
                     ready.fetch_add(1, Ordering::SeqCst);
                     let mut took = Vec::new();
                     let mut number = 0;
@@ -479,7 +495,7 @@ fn delay() {
             );
             std::thread::spawn(move || {
                 let _entered = handle.enter();
-                let sender = Caller::connect(address);
+                let sender = Caller::connect(address, &AtomicBool::new(false)).unwrap();
                 let (began, mut sent) = (Instant::now(), 0_u64);
                 while live > 0 && !ends.load(Ordering::SeqCst) {
                     let due = u64::try_from(began.elapsed().as_millis()).unwrap() * live / 1000;
