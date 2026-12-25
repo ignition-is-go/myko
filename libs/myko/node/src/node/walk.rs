@@ -197,7 +197,8 @@ struct Tally {
     /// The entries that this node holds now and did not, or only as a header,
     /// and that took none of the room for the rest.
     gained: u64,
-    /// The others it came to hold, and the chains it noted as left out.
+    /// The others it came to hold, the chains it noted as left out, and the
+    /// replies in which a node of the owner said something new of an entry.
     kept: u64,
     /// The questions of this node's own that are behind it: its chains, and in
     /// a stage of a pass each header that it holds or receipt that names more.

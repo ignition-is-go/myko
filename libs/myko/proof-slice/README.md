@@ -577,11 +577,12 @@ An entry counts when its signer may write there and nothing speaks against it. S
 - `Limits::idle`, 1,024 if nothing else is said
 - twice the entries it gained that count
 - the entries it kept that do not count, which all fit in `Limits::unproved`, 8 MiB if nothing else is said
+- the entries of which a node of the owner said something that the asker did not know, such as that one is outside a part. The asker keeps that for good. What any other source says earns nothing
 - its own questions, each once in a pass and in at most three passes. They are the chains and the headers that the asker knows of by itself
 
 `Walk::settle` says the rule, and every reply passes through it. The disk grows by what was gained, by `Limits::unproved` for each source over all walks and restarts, by one note for each chain that was left out, and by one place. A walk that is open keeps as much again as `Limits::unproved` in memory. The transport sets how long one reply is.
 
-`tests/walk_hostile.rs` has a source that draws every field of every reply at random, and signs with the keys of a reader, of two that lost their right to write, and of strangers. Histories 1,000,000 to 1,049,999 and 5,000,000 to 5,049,999 ended with no failure (measured). They took 2,642,931 replies, at most 142 in one history. The notes on disk came to at most 81 percent of what the rule allows, and the memory of a walk to at most 73 percent. An honest walk afterwards was whole each time. `tests/walk_honest.rs` has sources that answer as a node does, in rooms from one byte on, with 3 replies that may bring nothing. Histories 1,000,000 to 1,009,999 and 3,000,000 to 3,009,999 ended with no fault of the source (measured). In 2,213 cases the room was too small, and the walk said so. A node that took the room it was told needed at most 12 walks in all.
+`tests/walk_hostile.rs` has a source that draws every field of every reply at random, and signs with the keys of a reader, of two that lost their right to write, and of strangers. Histories 1,000,000 to 1,049,999 and 7,000,000 to 7,049,999 ended with no failure (measured). They took 2,149,503 replies, at most 134 in one walk. The notes on disk came to at most 77 percent of what the rule allows, and the memory of a walk to at most 73 percent. An honest walk afterwards was whole each time. `tests/walk_honest.rs` has sources that answer as a node does, in rooms from one byte on, with 3 replies that may bring nothing. Histories 5,000,000 to 5,009,999 ended with no fault of the source (measured). 2,089 walks ended since the room was too small, and said so. A node that took the room it was told needed at most 8 walks in all.
 
 **Who may write.** `Engine::right` answers it for an entry before anything is kept.
 
@@ -1392,6 +1393,16 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 658 | myko-node | The room that an end names would have held all that the source gave | `the_room_that_an_end_names_would_have_done` (`tests/walk_liars.rs`) | yes |
 | 659 | myko-node | A reply looks at each chain and each branch once, however many entries of it come | `entries_that_come_before_a_branch_that_was_given_cost_little` (`tests/walk_liars.rs`) | yes |
 | 660 | myko-node | What a reply says of a chain is taken for what was asked, also when a receipt in the same reply names more of it | `a_receipt_does_not_undo_what_its_own_reply_says` (`tests/walks.rs`) | yes |
+| 661 | myko-node | Each thing that a reply says of what was asked is taken once, however often it is said | `what_a_reply_says_again_costs_little` (`tests/walk_liars.rs`) | yes |
+| 662 | myko-node | The asker puts each of its questions once in a pass, also when a receipt names more | `a_receipt_has_no_question_asked_twice` (`tests/walk_liars.rs`) | yes |
+| 663 | myko-node | A right that comes in a walk has the same walk ask again for the chain that it left out | `a_right_that_comes_in_a_walk_has_it_ask_again` (`tests/walk_rights.rs`) | yes |
+| 664 | myko-node | A right that comes in the last pass leaves the walk broken off, and not through | `a_right_that_comes_in_the_last_pass_leaves_the_walk_broken_off` (`tests/walk_rights.rs`) | yes |
+| 665 | myko-node | To pass a chain that is left out costs the source nothing | `many_chains_that_are_left_out_are_no_fault_of_the_source` (`tests/walk_rights.rs`) | yes |
+| 666 | myko-node | A note of a chain that is held by now is no gap, also after a stop between the two | `a_note_that_outlives_what_it_is_of_is_no_gap` (`tests/walk_rights.rs`) | yes |
+| 667 | myko-node | A source whose entries another one brought first is not at fault | `a_source_that_is_always_second_is_not_at_fault` (`tests/walk_rights.rs`) | yes |
+| 668 | myko-node | To look back in a chain costs the source nothing | `a_source_with_other_branches_is_not_at_fault` (`tests/walk_rights.rs`) | yes |
+| 669 | myko-node | Foundings from which this build cannot tell the owner end the walk with no fault | `foundings_that_cannot_be_read_are_no_fault_of_the_source` (`tests/walk_rights.rs`) | yes |
+| 670 | myko-node | What a node of the owner says of an entry for the first time is something new | `what_an_owners_node_says_of_an_entry_is_something_new` (`tests/walk_rights.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 

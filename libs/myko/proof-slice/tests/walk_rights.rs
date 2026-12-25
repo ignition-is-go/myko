@@ -11,11 +11,11 @@ use std::collections::BTreeSet;
 use myko_entry::{
     Access, ActsBy, Ask, ChainHead, Content, Delivery, Entry, EntryId, Grant, Holder, Link,
     ListVersion, Opens, Part, Place, Receipt, Removal, Removed, Reply, Roles, Root, Scope,
-    Signer as _, Signs, Statement, Unverified, WallTime,
+    Signer as _, Signs, Statement, Subject, Unverified, WallTime,
 };
 use myko_journal::Journal as _;
 use myko_node::{End, Gap, Limits, Verdict};
-use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, relaxed};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
 const ROOM: usize = 16_384;
@@ -705,5 +705,39 @@ fn a_source_with_other_branches_is_not_at_fault() -> Outcome {
     for entry in &others {
         assert!(w.mesh.node(b)?.verdict_of(&entry.header().id())?.is_some());
     }
+    Ok(())
+}
+
+/// A receipt names many entries of a chain that this node holds nothing of. An
+/// owner's node says of each that it is outside the parts, one with each
+/// reply. The node keeps that, so it holds something new each time.
+#[test]
+fn what_an_owners_node_says_of_an_entry_is_something_new() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let one = Part::Of(Scope::Subject {
+        ty: note(),
+        subject: Subject::Entity("a".into()),
+    });
+    w.mesh.node_mut(b)?.want(w.project, [one])?;
+    let writer = w.mesh.start("writer")?;
+    w.join(writer)?;
+    let grant = w.mesh.grant(a, w.project, writer, "z")?;
+    w.mesh.walk(a, b, w.project)?;
+    for _ in 0..40 {
+        let draft = relaxed("z", "title", b"elsewhere")?;
+        let entry = w.mesh.write_under(writer, &grant, w.project, &draft)?;
+        w.mesh.deliver(a, &entry)?;
+    }
+    let receipt = w.mesh.receipt(a, w.project)?;
+    w.mesh.deliver(b, &receipt)?;
+    let few = Limits {
+        idle: 2,
+        ..Limits::default()
+    };
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(b)?.walk_within(w.project, source, few)?;
+    while w.mesh.step(&mut walk, a, b, 1, |_| ())?.is_some() {}
+    assert_eq!(walk.end(), Some(End::Through));
+    assert_eq!(gaps(&w, b)?, BTreeSet::new());
     Ok(())
 }

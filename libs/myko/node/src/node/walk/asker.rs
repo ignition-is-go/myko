@@ -1405,6 +1405,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // entry is told once of each part, and once which entity it changes,
         // so the work follows what was asked and the length of the reply.
         let asked = Asked::new(&walk.asked, agreed);
+        let mut is_new = false;
         if believed {
             let mut changed: BTreeMap<Part, Extent> = BTreeMap::new();
             let mut told = BTreeSet::new();
@@ -1436,6 +1437,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             changed.retain(|part, extent| {
                 self.walks.held.get(&root).and_then(|held| held.get(part)) != Some(extent)
             });
+            is_new = !changed.is_empty();
             self.note_extents(root, changed)?;
         }
         let mut new = Vec::new();
@@ -1461,6 +1463,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
         }
         if believed {
+            // NOTE(ts): this node keeps what an owner's node says of an entry
+            // for good. So it holds something new, though no entry came.
+            if is_new || !new.is_empty() {
+                walk.tally.kept = walk.tally.kept.saturating_add(1);
+            }
             let notes = label_note(&root, &new).into_iter().collect();
             return self.note(notes, |node| node.keep_labels(root, &new));
         }

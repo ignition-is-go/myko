@@ -175,6 +175,8 @@ struct Tally {
     overtaken: u64,
     /// Versions finished by late votes after an entry brought them.
     late: u64,
+    /// Versions that no entry carries, since every voter's chain forked.
+    stranded: u64,
     failed_votes: u64,
 }
 
@@ -207,6 +209,7 @@ impl Tally {
             (&mut self.carried, other.carried),
             (&mut self.overtaken, other.overtaken),
             (&mut self.late, other.late),
+            (&mut self.stranded, other.stranded),
             (&mut self.failed_votes, other.failed_votes),
         ] {
             *mine = mine.saturating_add(theirs);
@@ -245,6 +248,9 @@ struct History {
     mail: Vec<(Who, Who, Message)>,
     /// Every version that some node knew to be finished.
     finished: BTreeMap<(RecordId, RecordVersion), Finished>,
+    /// Those of them that no entry carries, since the chain of every voter
+    /// forked and a node with a fork writes nothing.
+    stranded: BTreeSet<(RecordId, RecordVersion)>,
     trace: Vec<String>,
 }
 
@@ -376,6 +382,7 @@ impl History {
             flights: Vec::new(),
             mail: Vec::new(),
             finished: BTreeMap::new(),
+            stranded: BTreeSet::new(),
             trace: Vec::new(),
             w,
         };
@@ -1506,17 +1513,31 @@ impl History {
             })
             .collect();
         let project = self.w.project;
+        self.stranded.clear();
         for (key, finished) in self.finished.clone() {
             if carried.contains(&key) {
                 continue;
             }
+            let mut is_carried = false;
+            let mut frozen = 0;
             for by in self.servers {
                 let made = self.w.mesh.node_mut(by)?.carry(project, &finished);
                 if self.keep(by, made)?.is_some() {
                     tally.carried = tally.carried.saturating_add(1);
+                    is_carried = true;
                     break;
                 }
+                let node = self.w.mesh.node(by)?;
+                frozen += usize::from(node.is_frozen(&node.key())?);
             }
+            if is_carried {
+                continue;
+            }
+            if frozen < self.servers.len() {
+                return Err(format!("nobody carries {key:?}, and {frozen} are frozen").into());
+            }
+            tally.stranded = tally.stranded.saturating_add(1);
+            self.stranded.insert(key);
         }
         Ok(())
     }
@@ -2009,6 +2030,9 @@ impl History {
             self.settle(tally)?;
         }
         for (record, version) in self.finished.clone().into_keys() {
+            if self.stranded.contains(&(record.clone(), version)) {
+                continue;
+            }
             for server in self.servers {
                 let newest = self.w.mesh.node(server)?.newest(&record)?;
                 if newest.is_none_or(|newest| newest.version() < version) {
