@@ -181,3 +181,35 @@ fn one_command_on_a_disk_that_hangs_has_the_health_and_its_error_say_so() {
     drop((store, persister));
     std::fs::remove_dir_all(&path).unwrap();
 }
+
+/// A service that waits for its own write in a task holds up no other task,
+/// also when there is one worker.
+#[test]
+fn a_service_that_waits_for_its_write_gives_its_worker_to_others() {
+    let (store, control, path) = open("hangs-worker", StoreOptions::default());
+    let server = MykoServer::builder().with_store(store.clone()).build();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let release = Release(Arc::clone(&control));
+    control.set(|disk| disk.hold = true);
+    let persister = store.persister();
+    let waits = runtime.spawn(async move {
+        let ((), unstored) = Operation::run(|| persister.persist(note("n1")).unwrap());
+        unstored.wait()
+    });
+    control.until_holds(1);
+    std::thread::sleep(QUIET);
+    let (told, hears) = std::sync::mpsc::channel();
+    runtime.spawn(async move { told.send(()) });
+    assert!(hears.recv_timeout(LIMIT).is_ok(), "the worker waits too");
+    assert!(!waits.is_finished());
+    drop(release);
+    assert!(runtime.block_on(waits).unwrap().is_ok());
+    store.close().unwrap();
+    runtime.shutdown_background();
+    drop((server, store));
+    std::fs::remove_dir_all(&path).unwrap();
+}
