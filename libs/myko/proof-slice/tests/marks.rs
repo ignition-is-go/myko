@@ -250,6 +250,11 @@ fn a_restored_voter_is_told_by_its_own_signature() -> Outcome {
     assert_eq!(w.mesh.deliver(b, &entry)?, Verdict::Accepted);
     let mark = w.mesh.node(b)?.forgotten().ok_or("the entry shows it")?;
     assert!(marks.contains(&mark.sealed()));
+    // It is handed the decision too, so it has nothing to ask for. It tells its
+    // new admission all the same.
+    let handed = told(&w, finished.clone());
+    let step = answer(&mut w, b, a, &handed)?;
+    w.mesh.carry_messages(b, step, &[a])?;
     // The others list it anew, and it votes again.
     let nodes = [a, b, c].map(|who| (who, EVERY_ROLE));
     let listed = w.mesh.change_list(a, w.owner, &nodes, &[b, c])?;

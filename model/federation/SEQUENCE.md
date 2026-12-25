@@ -515,10 +515,14 @@ A node does five things that the sentences leave open.
 - A proposer keeps the admission that each node told it last in memory only. After a restart it judges by what it is
   told from then on, and it asks every added voter for its acceptance again. An acceptance that arrives after the word
   of a new admission does not count as a newer word. Any other word does, so one that was long on its way can mislead
-  the proposer until the voter speaks again.  `ActsBy::Grant` names the list of another principal. A node that judges it
-  needs the changes of the list of that principal, which it gets as a reader of one root does.  ## What is not covered
-  A new list may know better than a word from before it was asked for. So the proposer asks that voter, and gives the
-  change up only once the voter answers with another admission.
+  the proposer until the voter speaks again. A new list may know better than a word from before it was asked for. So the
+  proposer asks that voter, and gives the change up only once the voter answers with another admission.
+
+`ActsBy::Grant` names the list of another principal. A node that judges it needs the changes of the list of that
+principal, which it gets as a reader of one root does.
+
+## What is not covered
+
 - **A disk that is put back without the tool**, or a copied node with the same key. It keeps an admission that the list
   names, so it is an honest voter to all others until it is shown a signature that it lacks. It can split a place before
   that (`restore-unnoticed`). The tool must be the only way, and no rule can see it from outside.
