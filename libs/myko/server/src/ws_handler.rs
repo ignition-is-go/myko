@@ -1827,7 +1827,7 @@ impl WsHandler {
         Self::serve_unchecked(ws_stream, addr, ctx, access, auth).await
     }
 
-    /// Serve a caller's own handshake. A page brings no session of its own, so
+    /// Serve a caller's own handshake. A page brings no sign-in of its own, so
     /// only a connection without one depends on the caller's check.
     async fn serve_unchecked(
         ws_stream: tokio_tungstenite::WebSocketStream<TcpStream>,
@@ -1837,7 +1837,7 @@ impl WsHandler {
         auth: Option<AuthSession>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         static TOLD: std::sync::Once = std::sync::Once::new();
-        if auth.is_none() {
+        if !router::has_identity(auth.as_ref()) {
             TOLD.call_once(|| {
                 tracing::warn!(
                     "This service performs its own WebSocket handshake, so Myko cannot tell \

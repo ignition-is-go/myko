@@ -21,7 +21,10 @@ use super::{
     },
     types::{LEGACY_PROTOCOL_VERSION, McpError, McpRequest, McpResponse, PROTOCOL_VERSION},
 };
-use crate::router::{HttpRequestHead, admits, finish, shutdown_cleanly, write_full, write_status};
+use crate::router::{
+    HttpRequestHead, admits, finish, has_identity, shutdown_cleanly, signed_in, write_full,
+    write_status,
+};
 
 /// Cap on incoming MCP JSON-RPC body size.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -214,8 +217,9 @@ async fn run_post(
     if let Some(session) = &auth {
         session.check()?;
     }
-    let signed_in = auth.is_some() || provider.is_some();
-    if !admits_post(&mut stream, &ctx, &head, signed_in).await? {
+    // A provider says who asks once the body is read.
+    let may_sign_in = has_identity(auth.as_ref()) || provider.is_some();
+    if !admits_post(&mut stream, &ctx, &head, may_sign_in).await? {
         return Ok(());
     }
     let content_length: usize = head
@@ -255,6 +259,11 @@ async fn run_post(
             }
             Ok(session) => auth = session,
             Err(error) => return write_auth_error(stream, provider, error).await,
+        }
+        let peer = stream.peer_addr()?;
+        let signed_in = signed_in(&head, auth.as_ref());
+        if !admits(&mut stream, peer, &ctx, &head, signed_in).await? {
+            return Ok(());
         }
     }
     let (modern, cacheable) = if let Ok(request) = &request {
@@ -451,7 +460,7 @@ pub async fn handle_sse_with_auth(
     auth: Option<AuthSession>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let peer = stream.peer_addr()?;
-    if !admits(&mut stream, peer, &ctx, &head, auth.is_some()).await? {
+    if !admits(&mut stream, peer, &ctx, &head, has_identity(auth.as_ref())).await? {
         return Ok(());
     }
     if head.header("MCP-Protocol-Version") == Some(PROTOCOL_VERSION) {

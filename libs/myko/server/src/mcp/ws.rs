@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     GatewayAccess,
-    router::{HttpRequestHead, admits, write_status},
+    router::{HttpRequestHead, admits, has_identity, write_status},
 };
 
 const MCP_SUBPROTOCOL: &str = "mcp";
@@ -58,7 +58,7 @@ pub async fn handle_mcp_ws_upgrade_with_auth(
         session.check()?;
     }
     let peer = stream.peer_addr()?;
-    if !admits(&mut stream, peer, &ctx, &head, auth.is_some()).await? {
+    if !admits(&mut stream, peer, &ctx, &head, has_identity(auth.as_ref())).await? {
         return Ok(());
     }
     let filter = ClientFilters::from_strings(
@@ -127,7 +127,7 @@ pub async fn handle_myko_ws_upgrade_with_access_and_auth(
     if let Some(session) = &auth {
         session.check()?;
     }
-    if !admits(&mut stream, addr, &ctx, &head, auth.is_some()).await? {
+    if !admits(&mut stream, addr, &ctx, &head, has_identity(auth.as_ref())).await? {
         return Ok(());
     }
     let ws_stream = match perform_handshake(stream, &head, false).await {

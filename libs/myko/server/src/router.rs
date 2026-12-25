@@ -86,10 +86,13 @@ impl HttpRequestHead {
 /// every handler that takes a request does this itself, so only a service that
 /// performs its own WebSocket handshake or answers other paths calls it.
 ///
-/// `provider` is the one that will authenticate this request. Without one,
-/// a page must also have opened the server by a name that no stranger can
-/// point at it. A provider that admits anonymous callers counts: what it opens
-/// to them is public.
+/// `provider` is the one that will authenticate this request. A caller who has
+/// not signed in is served only on a page that opened the server by a name
+/// that no stranger can point at it. Without a provider that is every caller.
+/// With one it shows later, so every handler that takes the request asks again
+/// with the session it is given. A service that performs its own handshake or
+/// answers other paths, and serves a caller whom the provider admitted without
+/// an identity, calls this again with `None` before it does.
 ///
 /// Otherwise answers 403, logs why and what an operator can set, and returns
 /// `None`. The caller drops the stream then.
@@ -145,11 +148,23 @@ pub(crate) async fn admits(
     Ok(false)
 }
 
+/// Whether a provider signed in the caller of a request with this `head`. An
+/// identity given to a caller without credentials is everybody's, so it is none.
+pub(crate) fn signed_in(head: &HttpRequestHead, session: Option<&AuthSession>) -> bool {
+    has_identity(session)
+        && credentials_from_head(head).is_ok_and(|brought| brought.bearer.is_some())
+}
+
+/// Whether `session` is one of a caller who has signed in.
+pub(crate) fn has_identity(session: Option<&AuthSession>) -> bool {
+    session.and_then(AuthSession::identity).is_some()
+}
+
 /// The address of this machine that a connection came in on.
 fn came_in_on(stream: &TcpStream) -> std::io::Result<IpAddr> {
     // A test connects over loopback and says here what else it stands for.
     #[cfg(test)]
-    if let Ok(address) = tests::CAME_IN_ON.try_with(|address| *address) {
+    if let Ok(address) = origin_tests::CAME_IN_ON.try_with(|address| *address) {
         return Ok(address);
     }
     Ok(stream.local_addr()?.ip())
@@ -518,7 +533,12 @@ pub(crate) async fn route_connection_with_paths_and_auth(
                 shutdown_cleanly(stream).await;
                 return Ok(());
             }
-            result.ok()
+            let session = result.ok();
+            let signed_in = signed_in(&head, session.as_ref());
+            if !admits(&mut stream, addr, &ctx, &head, signed_in).await? {
+                return Ok(());
+            }
+            session
         } else {
             None
         }
@@ -764,92 +784,11 @@ pub(crate) fn credentials_from_head(head: &HttpRequestHead) -> Result<Credential
 }
 
 #[cfg(test)]
+mod origin_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::future::BoxFuture;
-    use myko_auth::{AuthenticatedIdentity, Authenticator, AuthorizationRequest, Authorizer};
-    use tokio::io::AsyncReadExt as _;
-
-    tokio::task_local! {
-        pub(super) static CAME_IN_ON: IpAddr;
-    }
-
-    struct Policy;
-    impl Authenticator for Policy {
-        fn authenticate(
-            &self,
-            _: Credentials,
-        ) -> BoxFuture<'_, Result<AuthenticatedIdentity, AuthError>> {
-            Box::pin(async { Err(AuthError::Unauthenticated) })
-        }
-    }
-    impl Authorizer for Policy {
-        fn authorize(
-            &self,
-            _: &AuthenticatedIdentity,
-            _: AuthorizationRequest<'_>,
-        ) -> Result<(), AuthError> {
-            Err(AuthError::Forbidden)
-        }
-    }
-
-    /// The status of a page's upgrade request to a listener on the network.
-    async fn upgrade_over_network(
-        signed_in: bool,
-        own_handler: bool,
-        host: &str,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let mut client = TcpStream::connect(listener.local_addr()?).await?;
-        let (stream, peer) = listener.accept().await?;
-        let server = crate::MykoServer::builder().build();
-        let (ctx, info) = (Arc::new(server.ctx()), server.server_info());
-        client
-            .write_all(
-                format!(
-                    "GET /myko HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
-                     Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await?;
-        let serving = CAME_IN_ON.scope([192, 0, 2, 7].into(), async move {
-            if own_handler {
-                crate::ws_handler::WsHandler::handle_connection(stream, peer, ctx).await
-            } else if signed_in {
-                let provider = MykoAuthProvider::new(Arc::new(Policy), Arc::new(Policy));
-                let access = GatewayAccess::Full;
-                route_connection_with_auth(stream, peer, ctx, info, access, provider.into()).await
-            } else {
-                route_connection(stream, peer, ctx, info).await
-            }
-        });
-        let asking = async move {
-            let mut status = [0; 12];
-            client.read_exact(&mut status).await?;
-            Ok::<_, std::io::Error>(String::from_utf8_lossy(&status).into_owned())
-        };
-        let (status, _) = tokio::join!(asking, serving);
-        Ok(status?)
-    }
-
-    #[tokio::test]
-    #[allow(clippy::panic_in_result_fn)]
-    async fn only_a_listener_with_sign_in_answers_a_page_under_any_name()
-    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        for (signed_in, own_handler, host, expected) in [
-            (true, false, "store.example.com", "HTTP/1.1 401"),
-            (false, false, "store.example.com", "HTTP/1.1 403"),
-            (false, false, "192.0.2.7", "HTTP/1.1 101"),
-            (false, true, "store.example.com", "HTTP/1.1 403"),
-            (false, true, "store", "HTTP/1.1 101"),
-        ] {
-            let status = upgrade_over_network(signed_in, own_handler, host).await?;
-            assert_eq!(status, expected, "{signed_in} {own_handler} {host}");
-        }
-        Ok(())
-    }
 
     fn make_head(headers: Vec<(&str, &str)>) -> HttpRequestHead {
         HttpRequestHead {
