@@ -19,6 +19,7 @@ myko-journal.workspace = true
 # what this release's integrity check does. Raise it only with the tests passing.
 redb = "=4.6.0"
 thiserror = "2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 myko-node.workspace = true

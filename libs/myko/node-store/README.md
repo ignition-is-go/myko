@@ -62,3 +62,18 @@ from the journal, and the log says so. When the index fails while the store
 runs, it is made again beside the running store. Writes go on, and history and
 undo refuse until it is there. Damage to a page that nobody reads shows at the
 next start.
+
+## A damaged journal
+
+A start refuses a damaged journal by name and leaves the file as it is. A page
+that the disk returns damaged while the store runs is an error of the call that
+reads it. The store then reads the whole file again. If the file is good, the
+store goes on. If not, the node stops: every write, flush, undo, read of the
+history and close returns that the journal cannot be read any more, the health
+report says so, and what waited for the disk is lost. The process and the rows
+in its memory stay. Restore the data folder and start again.
+
+## A process that starts programs
+
+A store that is dropped lets go of its locks at once, also while the process
+starts another program, so the same process can open the folder again.
