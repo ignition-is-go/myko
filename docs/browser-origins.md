@@ -10,10 +10,15 @@ and the setting.
 Anybody can point a name of their own at any address, and a page opened by such
 a name looks like the server's own. So the name counts too:
 
-| Listener | Hosts at which a page is the server's own |
+| Caller | Hosts at which a page is the server's own |
 | --- | --- |
-| with sign-in | any, since a page under a foreign name brings no session |
-| without sign-in | an IP address, a name without a dot such as `console`, a `.local` name, `localhost` and names under it, the host of a listed origin |
+| signed in | any, since a page under a foreign name brings no session |
+| not signed in | an IP address, a name without a dot such as `console`, a `.local` name, `localhost` and names under it, the host of a listed origin |
+
+A caller has signed in when a `MykoAuthProvider` verified the credentials that
+the request brought. Nobody has on a listener without a provider. On one whose
+provider admits anonymous callers, a caller without credentials has not. An
+identity that a provider gives to a caller without credentials does not count.
 
 A request that comes in over loopback must ask for an IP address, `localhost`, a
 name under it, or the host of a listed origin. This holds with sign-in too, and
@@ -21,12 +26,34 @@ for programs.
 
 ## Programs
 
-A program names no origin. Over the network it is served whatever host it asks
-for. Over loopback it is served at an IP address, `0.0.0.0` and `[::]` included,
-and at `localhost`. A program that reaches the server over loopback by the
-machine's own name, such as `ws://workstation:5155`, is refused until
-`http://workstation:5155` is listed. A program that does send an `Origin`
-follows the rules for pages.
+Most programs name no origin. Some WebSocket libraries name the address they
+connect to, such as `ws://console.example.com:5155`. No page has an origin with
+the scheme `ws` or `wss`, so that counts as none. Over the network both are
+served whatever host they ask for. Over loopback they are served at an IP
+address, `0.0.0.0` and `[::]` included, and at `localhost`. A program that
+reaches the server over loopback by the machine's own name, such as
+`ws://workstation:5155`, is refused until `http://workstation:5155` is listed.
+
+A program that names an `http` or `https` origin cannot be told from a page and
+follows the rules for pages. Some libraries send `http://` and the host they
+connect to. Without sign-in they are served at an address or a name without a
+dot, and at a name with a dot once it is listed.
+
+## Pages of people who have not signed in
+
+A UI that people open by a name with a dot, and that shows something before they
+sign in, gets nothing from the server until its origin is listed. That holds for
+a link that shows a public view too. The WebSocket and MCP answer 403. A browser
+tells the page only that the connection failed. The log names the origin.
+
+- Documents about sign-in are served under any name, so the page can start it.
+- A server that serves nobody without sign-in answers 401 as before. Only the
+  MCP requests that come before the sign-in, such as `initialize` and
+  `tools/list`, get 403.
+- The session of a connection is fixed when it opens. After signing in, the
+  client connects again with its token and is served.
+- A connection ends when its token expires. It does not go on as an anonymous
+  one. Connecting again without a token follows the rule above.
 
 ## For an operator
 
@@ -39,7 +66,9 @@ There is no wildcard. A server does not start with an entry that is no origin.
 List an origin when:
 
 - the UI has another host or port than the server, such as a development server;
-- the server has no sign-in and people open it by a name with a dot;
+- people open the server by a name with a dot and it serves callers who have not
+  signed in, because it has no sign-in or because its provider admits anonymous
+  callers;
 - a proxy signs people in and the server does not. The server cannot see that,
   and other ways to it can lead past the proxy. List the origin people open;
 - a proxy does not pass on the `Host` that the browser sent, or leaves out its
@@ -51,9 +80,12 @@ List an origin when:
   `tauri://localhost`. A page from a `file:` address or in a sandboxed frame has
   the origin `null`, which cannot be listed.
 
+Set the list before the upgrade to the first version with this check.
+
 Any other UI that the server's own host and port serves, directly or through a
-proxy that keeps `Host`, needs no entry. A server that starts without sign-in
-and without a list logs once what it will refuse.
+proxy that keeps `Host`, needs no entry. A server that starts with an empty list
+and serves callers without sign-in logs once what it will refuse. A service with
+a listener of its own does not log that, only each refusal.
 
 `POST` to the MCP path needs `Content-Type: application/json`. The server
 answers no preflight request, so a page on another origin uses the WebSocket.
@@ -64,16 +96,18 @@ answers no preflight request, so a page on another origin uses the WebSocket.
 operator's list. There is nothing to call. A service that reads the list from
 its own configuration adds it with `MykoServerBuilder::with_allowed_origins`.
 
-A listener has sign-in when it has a `MykoAuthProvider`. One that admits
-anonymous callers counts, so what it opens to them has to be fit for any page.
-A service that checks a session itself and then routes the connection without a
-provider counts as without sign-in. It adds the origin people open with
-`with_allowed_origins`.
+A provider admits anonymous callers after `with_anonymous_access`, or
+when the process declares a public operation or event.
+`MykoAuthProvider::admits_anonymous` tells. A service that checks a session
+itself and then routes the connection without a provider counts as without
+sign-in. It adds the origin people open with `with_allowed_origins`.
 
 A service that reads requests from a listener of its own calls `router::admit`
 after `router::read_request_head`, with the provider that will authenticate the
 request. It returns the `AdmittedRequest` that every handler takes, or answers
-403 itself:
+403 itself. The handlers refuse a caller whose session has no identity, or who
+has none, where only a signed-in one may be served. `WsHandler::handle_upgraded*`
+take a connection after its handshake, so they end it without an answer:
 
 ```rust,ignore
 let Some(head) = router::read_request_head(&mut stream).await? else { return Ok(()) };
@@ -82,7 +116,7 @@ mcp::ws::handle_myko_ws_upgrade_with_access(stream, peer, ctx, head, access).awa
 ```
 
 For a route in another HTTP library, give the request's headers, the
-connection's local address and whether there is sign-in to
+connection's local address and whether the caller has signed in to
 `ctx.allowed_origins().check(..)`. HTTP/2 carries the host in `:authority`, so
 pass that as `host`.
 

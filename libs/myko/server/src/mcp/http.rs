@@ -21,7 +21,9 @@ use super::{
     },
     types::{LEGACY_PROTOCOL_VERSION, McpError, McpRequest, McpResponse, PROTOCOL_VERSION},
 };
-use crate::router::{AdmittedRequest, HttpRequestHead, shutdown_cleanly, write_full, write_status};
+use crate::router::{
+    AdmittedRequest, HttpRequestHead, refuse, shutdown_cleanly, write_full, write_status,
+};
 
 /// Cap on incoming MCP JSON-RPC body size.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -197,6 +199,9 @@ async fn run_post(
     if let Some(session) = &auth {
         session.check()?;
     }
+    if provider.is_none() && !head.serves(auth.as_ref()) {
+        return Ok(refuse(&mut stream).await?);
+    }
     if !is_json(&head) {
         return refuse_media_type(stream).await;
     }
@@ -234,6 +239,9 @@ async fn run_post(
                 if let Some(resource) = provider.mcp_oauth() {
                     return write_insufficient_scope(stream, resource).await;
                 }
+            }
+            Ok(session) if !head.serves_authenticated(session.as_ref()) => {
+                return Ok(refuse(&mut stream).await?);
             }
             Ok(session) => auth = session,
             Err(error) => return write_auth_error(stream, provider, error).await,
@@ -427,13 +435,15 @@ pub async fn handle_sse(
 /// # Errors
 /// Returns an error when transport handling fails or authority expires.
 pub async fn handle_sse_with_auth(
-    stream: TcpStream,
+    mut stream: TcpStream,
     _ctx: Arc<MykoServerContext>,
     head: AdmittedRequest,
     auth: Option<AuthSession>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if !head.serves(auth.as_ref()) {
+        return Ok(refuse(&mut stream).await?);
+    }
     if head.header("MCP-Protocol-Version") == Some(PROTOCOL_VERSION) {
-        let mut stream = stream;
         write_full(
             &mut stream,
             405,

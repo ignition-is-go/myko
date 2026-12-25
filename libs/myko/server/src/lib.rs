@@ -1432,11 +1432,16 @@ impl MykoServer {
         &self,
         listener: tokio::net::TcpListener,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if self.auth_provider.is_none() && self.allowed_origins == AllowedOrigins::default() {
+        let serves_anybody = self
+            .auth_provider
+            .as_ref()
+            .is_none_or(|provider| provider.admits_anonymous());
+        if serves_anybody && self.allowed_origins == AllowedOrigins::default() {
             tracing::warn!(
-                "This server has no sign-in and {} is empty. It refuses pages of any other \
-                 origin, and pages that opened it by a name with a dot, except under .local. A \
-                 proxy that signs people in does not change that. List the origins people open.",
+                "This server serves callers without sign-in and {} is empty. It refuses pages of \
+                 any other origin. It also refuses a caller who has not signed in on a page that \
+                 opened it by a name with a dot, except under .local. A proxy that signs people \
+                 in does not change that. List the origins people open.",
                 AllowedOrigins::ENV
             );
         }

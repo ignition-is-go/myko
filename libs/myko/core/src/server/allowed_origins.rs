@@ -2,12 +2,13 @@
 //!
 //! A browser names the page's origin on every request that page's script can
 //! use to change something, and names the host the page asked for on every
-//! request. A program sends no origin. So a server tells the pages it serves
-//! from the pages it does not without asking who the user is.
+//! request. A program sends no origin, or the address of the socket it opens.
+//! So a server tells the pages it serves from the pages it does not without
+//! asking who the user is.
 //!
 //! Anybody can point a name of their own at any address. A page opened by such
-//! a name looks like the server's own, so a server that asks nobody to sign in
-//! also looks at the name.
+//! a name looks like the server's own, so a server that serves a caller who
+//! has not signed in also looks at the name.
 
 use std::{
     fmt,
@@ -21,16 +22,19 @@ use std::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AllowedOrigins(Arc<[WebOrigin]>);
 
-/// Whether a server learns who asks before it serves.
+/// Whether the caller of a request has signed in when it is served.
 ///
 /// It is about the server's own check. A server cannot see that a proxy in
 /// front of it signs people in, and other ways to it can lead past the proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignIn {
-    /// An authentication provider admits each caller. A page under a foreign
-    /// name brings no session, since a browser keeps those by name.
+    /// The caller has, or is served nothing before that. A page under a foreign
+    /// name brings no session, since a browser keeps those by name. A server
+    /// that then serves the caller as an anonymous one checks again with
+    /// [`Absent`](Self::Absent).
     Required,
-    /// Whoever reaches the server is served.
+    /// The caller is served without. A provider that admits anonymous callers
+    /// does not change that.
     Absent,
 }
 
@@ -42,9 +46,14 @@ pub enum OriginRefusal {
     /// The connection came in over loopback for a host that neither means
     /// this machine nor is the host of a listed origin.
     Host(String),
-    /// The page's origin is the server's own by a name that anybody could have
-    /// pointed at it, and the server asks nobody to sign in.
-    Name(String),
+    /// The page went to a name that anybody could have pointed at the server,
+    /// and its caller has not signed in.
+    Name {
+        /// The host asked for.
+        host: String,
+        /// The page's origin, where the request names it.
+        origin: Option<String>,
+    },
     /// The request names more than one origin or host.
     Repeated(&'static str),
 }
@@ -66,12 +75,20 @@ impl fmt::Display for OriginRefusal {
                 "a request over loopback asked for host {host:?}; to serve it, add the origin \
                  people open, such as https://<that host>, to {list}"
             ),
-            Self::Name(host) => write!(
-                f,
-                "a page asked for host {host:?}, and without sign-in a server answers pages only \
-                 at an IP address, a name without a dot, a .local name or a listed origin; to \
-                 serve it, add the origin people open, such as https://<that host>, to {list}"
-            ),
+            Self::Name { host, origin } => {
+                match origin {
+                    Some(origin) => {
+                        write!(f, "a page of origin {origin:?} asked for host {host:?}")?
+                    }
+                    None => write!(f, "a request asked for host {host:?}")?,
+                }
+                write!(
+                    f,
+                    " and its caller has not signed in; such a caller is served only at an IP \
+                     address, a name without a dot, a .local name or a listed origin; to serve \
+                     it, add the origin people open, such as https://<that host>, to {list}"
+                )
+            }
             Self::Repeated(header) => write!(f, "the request has more than one {header} header"),
         }
     }
@@ -136,7 +153,9 @@ impl AllowedOrigins {
     /// - Without sign-in, the origin the request went to counts only under a
     ///   host that nobody outside this network can point here: an IP address, a
     ///   name without a dot, a `.local` name, or the host of a listed origin.
-    /// - A request without an origin comes from a program and is served.
+    /// - A request without an origin comes from a program and is served. So
+    ///   does one whose origin is a `ws` or `wss` address: some WebSocket
+    ///   libraries send that, and no page has such an origin.
     /// - A request over loopback must also name an IP address, `localhost`, a
     ///   name under it, or the host of a listed origin.
     ///
@@ -198,7 +217,10 @@ impl AllowedOrigins {
 
     fn check_name(&self, asked: &Asked) -> Result<(), OriginRefusal> {
         self.unknown_host(asked, HostName::is_local)
-            .map_or(Ok(()), |host| Err(OriginRefusal::Name(host)))
+            .map_or(Ok(()), |host| {
+                let origin = asked.origin.clone();
+                Err(OriginRefusal::Name { host, origin })
+            })
     }
 
     /// The first host asked for that is neither `known` nor listed. Every
@@ -221,6 +243,7 @@ impl AllowedOrigins {
 /// What a request says of the page it comes from and the host it went to.
 #[derive(Default)]
 struct Asked {
+    /// Absent for a program, also for one that names a socket's address.
     origin: Option<String>,
     host: Option<String>,
     forwarded: Vec<String>,
@@ -251,8 +274,17 @@ impl Asked {
                 return Err(OriginRefusal::Repeated(header));
             }
         }
+        asked.origin = asked.origin.filter(|origin| !is_socket_address(origin));
         Ok(asked)
     }
+}
+
+/// Whether an `Origin` is the address of a WebSocket. A page's origin has the
+/// scheme that the page was loaded with, and nothing loads a page from these.
+fn is_socket_address(origin: &str) -> bool {
+    origin.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("wss")
+    })
 }
 
 /// One origin, in the one form that compares equal.
@@ -399,6 +431,13 @@ mod tests {
         )
     }
 
+    fn name(host: &str, origin: Option<&str>) -> Result<(), OriginRefusal> {
+        Err(OriginRefusal::Name {
+            host: host.into(),
+            origin: origin.map(Into::into),
+        })
+    }
+
     #[test]
     fn a_program_names_no_origin_and_is_served() {
         for local in [LOOPBACK, NETWORK] {
@@ -408,6 +447,41 @@ mod tests {
         for sign_in in [SignIn::Required, SignIn::Absent] {
             let program = ask_with(sign_in, "", NETWORK, Some("store.example.com:5155"), None);
             assert_eq!(program, Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_socket_address_as_origin_comes_from_a_program() {
+        for (host, origin) in [
+            ("store.example.com:5155", "ws://store.example.com:5155"),
+            ("store.example.com", "wss://store.example.com:443"),
+            ("store.example.com", "WSS://store.example.com"),
+            ("192.0.2.7:5155", "ws://192.0.2.7:5155"),
+            // A program behind a proxy names the address that it opened.
+            ("192.0.2.7:5155", "wss://store.example.com"),
+        ] {
+            for sign_in in [SignIn::Required, SignIn::Absent] {
+                let program = ask_with(sign_in, "", NETWORK, Some(host), Some(origin));
+                assert_eq!(program, Ok(()), "{host} {origin}");
+            }
+        }
+        // What holds for every program over loopback holds for this one.
+        let ask = |host| ask("", LOOPBACK, Some(host), Some("ws://127.0.0.1:5155"));
+        assert_eq!(ask("127.0.0.1:5155"), Ok(()));
+        assert_eq!(
+            ask("other.test:5155"),
+            Err(OriginRefusal::Host("other.test:5155".into()))
+        );
+        // Only these two schemes are a socket's.
+        for origin in [
+            "wsx://store",
+            "ws:store",
+            "ws",
+            "http+ws://store",
+            "sws://store",
+        ] {
+            let page = ask_with(SignIn::Required, "", NETWORK, Some("store"), Some(origin));
+            assert_eq!(page, Err(OriginRefusal::Origin(origin.into())));
         }
     }
 
@@ -460,7 +534,7 @@ mod tests {
             ".",
             "..",
         ] {
-            assert_eq!(own("", host), Err(OriginRefusal::Name(host.into())));
+            assert_eq!(own("", host), name(host, Some(&format!("http://{host}"))));
             assert!(own("https://other.example.com", host).is_err());
         }
         // The operator vouches for a name, whatever port or scheme is listed.
@@ -501,7 +575,7 @@ mod tests {
         assert_eq!(ask("other.test", SignIn::Required), Ok(()));
         assert_eq!(
             ask("other.test", SignIn::Absent),
-            Err(OriginRefusal::Name("other.test".into()))
+            name("other.test", Some("http://192.0.2.7"))
         );
     }
 
@@ -516,10 +590,7 @@ mod tests {
             assert_eq!(ask("Host", host), Ok(()), "{host}");
         }
         for header in ["Host", "X-Forwarded-Host"] {
-            assert_eq!(
-                ask(header, "other.test"),
-                Err(OriginRefusal::Name("other.test".into()))
-            );
+            assert_eq!(ask(header, "other.test"), name("other.test", None));
         }
         assert_eq!(ask("Accept", "other.test"), Ok(()));
     }
@@ -695,9 +766,14 @@ mod tests {
                 Some("b.test"),
                 Some("http://b.test"),
             ),
+            AllowedOrigins::default().check_host([("Host", b"b.test".as_slice())]),
         ] {
             let text = refusal.unwrap_err().to_string();
             assert!(text.contains("b.test") && text.contains(AllowedOrigins::ENV));
         }
+        let origin = Some("https://b.test:8443");
+        let refusal = ask_with(SignIn::Absent, "", NETWORK, Some("b.test:8443"), origin);
+        let text = refusal.unwrap_err().to_string();
+        assert!(text.contains("\"https://b.test:8443\"") && text.contains("signed in"));
     }
 }
