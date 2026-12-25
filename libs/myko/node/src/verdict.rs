@@ -175,6 +175,10 @@ pub enum Refusal {
     OutsideSessionRights,
     #[error("the entry claims a session it was not signed by")]
     NotTheSessionKey,
+    /// A migration moves the rows of a package to another major. A person in
+    /// a session does no such thing, and undo passes over what one wrote.
+    #[error("the change is made in a session and has the group of a migration")]
+    MigrationInSession,
     #[error("the entry is made for a principal that does not own the root, and names no grant")]
     NamesNoGrant,
     /// The one refusal that an arrival can lift. The entry is kept and waits
@@ -222,6 +226,7 @@ impl Refusal {
             | Self::NoFreshProof
             | Self::OutsideSessionRights
             | Self::NotTheSessionKey
+            | Self::MigrationInSession
             | Self::NotSignedIn(_)
             | Self::SessionTooLong => true,
             // Said before an entry has a place in a chain, or not yet said.

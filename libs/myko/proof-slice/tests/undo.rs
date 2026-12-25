@@ -1152,3 +1152,132 @@ fn a_change_in_a_session_that_names_a_user_is_kept_by_nobody() -> Outcome {
     ));
     Ok(())
 }
+
+/// The holder of a session's key gives a change the group of a migration,
+/// which the undo of everybody passes over.
+#[test]
+fn a_change_in_a_session_with_the_group_of_a_migration_is_refused() -> Outcome {
+    let mut town = Town::new()?;
+    let [near, far] = town.servers;
+    let voter = town.voter;
+    let tab = town.sign_in("tab", 0, 0)?;
+    let other = town.sign_in("other", 1, 1)?;
+    let first = town.title(tab, "first", "one")?;
+    town.share(&[tab.node, near, far, voter, other.node])?;
+    let project = town.w.project;
+    let seen = Seen::new(ids(&first));
+    let hostile = |town: &Town, value: &str, marked: bool| -> Outcome<Entry> {
+        let mut draft = set(note(), "n", &[("title", value)])?;
+        draft.edit = draft.edit.map_seen(|_, _| seen.clone());
+        let mut change = town.change(tab, draft, None)?;
+        if marked {
+            let Edit::Fields(edits) = &change.edit else {
+                return Err("fields".into());
+            };
+            change.group =
+                myko_entry::MigrationId::of(&project, &change.ty.package, change.ty.major)
+                    .group(edits);
+        }
+        town.forge(tab, &Content::Change(Box::new(change)))
+    };
+    let marked = hostile(&town, "hostile", true)?;
+    for who in [voter, far, near, other.node] {
+        assert_eq!(
+            town.w.mesh.deliver(who, &marked)?,
+            Verdict::Refused(Refused::MigrationInSession)
+        );
+        assert_eq!(town.shown(who, "n", "title")?.as_deref(), Some("one"));
+        assert_eq!(town.open(who, town.guest)?, ["first"]);
+    }
+    town.undo(other, &tab.did("first"), "undo-1")??;
+    assert_eq!(town.shown(other.node, "n", "title")?, None);
+    // Without the group it is a transaction of the person's like any other.
+    let plain = hostile(&town, "plain", false)?;
+    assert_eq!(town.w.mesh.deliver(voter, &plain)?, Verdict::Accepted);
+    assert_eq!(town.list(voter, town.guest)?.len(), 2);
+    Ok(())
+}
+
+/// A session that may write one type says that it takes back what the person
+/// did in a type of the same name in another package, with the same id.
+#[test]
+fn an_undo_reaches_no_row_of_the_same_name_in_another_package() -> Outcome {
+    let mut town = Town::new()?;
+    let [near, far] = town.servers;
+    let voter = town.voter;
+    let project = town.w.project;
+    let lamp_note = TypeName::new("proof-slice-lamps", "Note", 1);
+    let lamps = town.w.mesh.node_mut(voter)?.state(
+        project,
+        Statement::Grant(Grant {
+            holder: Holder::Principal(town.guest),
+            access: Access::Write,
+            scope: Scope::Type(lamp_note.clone()),
+            not_before: None,
+            not_after: None,
+        }),
+    )?;
+    town.share(&[voter, near, far])?;
+    let wide = town.sign_in("wide", 0, 0)?;
+    let parts = town.edit(wide, "edit", vec![set(note(), "n", &[("title", "1")])?])?;
+    let only = vec![Right {
+        root: project,
+        ty: lamp_note.clone(),
+    }];
+    let small = town.sign_in_for("small", 1, 1, only)?;
+    town.share(&[wide.node, small.node, voter, near, far])?;
+    let draft = set(lamp_note, "n", &[("title", "x")])?;
+    let mut change = town.change(
+        small,
+        draft,
+        Some(origin("claim", Undoes::entries(ids(&parts)))),
+    )?;
+    change.by = ActsBy::Session {
+        session: small.session,
+        grant: Some(lamps.header().id()),
+        proof: None,
+    };
+    let claim = town.forge(small, &Content::Change(Box::new(change)))?;
+    for who in [voter, far, wide.node] {
+        assert_eq!(town.w.mesh.deliver(who, &claim)?, Verdict::Accepted);
+        let edit = town.list(who, town.guest)?;
+        let edit = edit.iter().find(|done| done.did == wide.did("edit"));
+        assert_eq!(edit.ok_or("the edit")?.refused, None);
+    }
+    town.undo(wide, &wide.did("edit"), "u")??;
+    assert_eq!(town.shown(wide.node, "n", "title")?, None);
+    Ok(())
+}
+
+/// The person signed out. The holder of the old key shows a header and says
+/// that it is a part of what the person did before.
+#[test]
+fn a_finish_by_a_key_whose_session_ended_counts_for_nothing() -> Outcome {
+    let mut town = Town::new()?;
+    let [near, far] = town.servers;
+    let voter = town.voter;
+    let tab = town.sign_in("tab", 0, 0)?;
+    town.title(tab, "e1", "one")?;
+    town.share(&[tab.node, voter, near, far])?;
+    town.w.mesh.receipt(voter, town.w.project)?;
+    town.sign_out(tab)?;
+    town.share(&[tab.node, voter, near, far])?;
+    assert_eq!(town.open(voter, town.guest)?, ["e1"]);
+    let hidden = town.change(tab, set(note(), "zz", &[("title", "x")])?, None)?;
+    let hidden = town.forge(tab, &Content::Change(Box::new(hidden)))?;
+    let finish = FinishedParts::new("e1".into(), [hidden.header().id()]).ok_or("a part")?;
+    let finish = FinishedInSession::new(tab.session, vec![finish]).ok_or("a finish")?;
+    let finish = town.forge(tab, &Content::FinishedInSession(finish))?;
+    for who in [voter, far] {
+        town.w.mesh.deliver_header(who, &hidden)?;
+        assert!(matches!(
+            town.w.mesh.deliver(who, &finish)?,
+            Verdict::NotInForce(_)
+        ));
+        assert_eq!(town.open(who, town.guest)?, ["e1"]);
+    }
+    let next = town.sign_in("next", 1, 1)?;
+    town.copy(voter, next.node)?;
+    town.undo(next, &tab.did("e1"), "u")??;
+    Ok(())
+}

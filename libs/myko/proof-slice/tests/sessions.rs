@@ -4330,3 +4330,92 @@ fn what_a_sessions_key_hides_keeps_nobody_elses_work_unsettled() -> Outcome {
     }
     Ok(())
 }
+
+/// The grant of the person ends before the session does, and the key writes
+/// after that. A signer of receipts that has no vote dates the write inside the
+/// grant's time. No node goes by it.
+#[test]
+fn a_receipt_signer_with_no_vote_gives_a_sessions_write_no_time_in_an_ended_grant() -> Outcome {
+    let mut desk = Desk::with(Signs::Receipts)?;
+    let (project, person) = (desk.w.project, desk.person);
+    let limited = desk.state(
+        project,
+        Statement::Grant(Grant {
+            holder: Holder::Principal(person),
+            access: Access::Write,
+            scope: Scope::Type(note()),
+            not_before: None,
+            not_after: Some(WallTime(NOW + 1_000)),
+        }),
+    )?;
+    desk.grant = limited;
+    let session = desk.session("tab")?;
+    let [a, b, c] = desk.voters;
+    desk.w.mesh.set_now(NOW + 2_000);
+    let late = desk.write("tab", session, None, "late")?;
+    let expired = Verdict::NotInForce(Lapse::Expired { statement: limited });
+    for who in [a, b] {
+        desk.w.mesh.expire(who)?;
+        assert_eq!(desk.w.mesh.deliver(who, &late)?, expired);
+    }
+    desk.w.mesh.set_now(NOW + 10);
+    desk.w.mesh.deliver(c, &late)?;
+    let dated_back = desk.w.mesh.receipt(c, project)?;
+    desk.w.mesh.set_now(NOW + 2_000);
+    desk.hear(&dated_back, &[a, b])?;
+    for who in [a, b] {
+        assert_eq!(desk.verdict(who, &late)?, expired);
+    }
+    // The receipt of a voter whose clock is right dates it past the grant.
+    let by_a_voter = desk.w.mesh.receipt(a, project)?;
+    desk.hear(&by_a_voter, &[b])?;
+    for now in [NOW + 2_000, NOW + 60_000] {
+        desk.w.mesh.set_now(now);
+        for who in [a, b] {
+            desk.w.mesh.expire(who)?;
+            assert_eq!(desk.verdict(who, &late)?, expired);
+        }
+    }
+    Ok(())
+}
+
+/// The server where the session began shows the voters a header first. The
+/// person works and the voters sign receipts. Long after, the server shows
+/// that the header ends the session.
+#[test]
+fn an_end_shown_as_a_header_first_takes_no_confirmed_work_later() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let (home, project) = (desk.home(), desk.w.project);
+    let [a, b, c] = desk.voters;
+    let end = desk.forged(desk.edge, home, Desk::removal(session, &[])?)?;
+    for who in [a, b, c] {
+        desk.w.mesh.deliver_header(who, &end)?;
+    }
+    let one = desk.write("tab", session, None, "one")?;
+    let two = desk.write("tab", session, Some(&one), "two")?;
+    desk.hear(&one, &[a, b, c])?;
+    desk.hear(&two, &[a, b, c])?;
+    for who in [a, b, c] {
+        let receipt = desk.w.mesh.receipt(who, project)?;
+        desk.hear(&receipt, &[a, b, c])?;
+    }
+    desk.w.mesh.set_now(NOW + 10_000_000);
+    for who in [a, b, c] {
+        desk.w.mesh.expire(who)?;
+        assert_eq!(desk.w.mesh.deliver(who, &end)?, Verdict::Accepted);
+        assert_eq!(desk.verdict(who, &one)?, Verdict::Accepted);
+        assert_eq!(desk.verdict(who, &two)?, Verdict::Accepted);
+    }
+    // What comes after the end is not confirmed by a voter that read it.
+    let three = desk.write("tab", session, Some(&two), "three")?;
+    for who in [a, b] {
+        desk.w.mesh.deliver(who, &three)?;
+        desk.w.mesh.receipt(who, project)?;
+        assert!(matches!(
+            desk.verdict(who, &three)?,
+            Verdict::NotInForce(_)
+        ));
+    }
+    Ok(())
+}
