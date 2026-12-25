@@ -645,3 +645,49 @@ mod steps {
         }
     }
 }
+
+/// Commands that write a row at the same moment. A start shows what the memory
+/// showed last.
+#[test]
+fn the_disk_has_the_writes_of_a_row_in_the_order_of_the_memory() {
+    let shown = |server: &Server| {
+        let row = server.entity_snapshot::<Thing>(&thing_id("t1"));
+        row.map(|row| row.size)
+    };
+    for round in 0..40 {
+        let life = Life::open("order");
+        let meet = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for own in 0..8 {
+                let (server, meet) = (&life.server, &meet);
+                scope.spawn(move || {
+                    let ctx = context(server, "ann");
+                    meet.wait();
+                    for number in 0..8 {
+                        let row = thing("t1", "p0", own * 10 + number);
+                        let write = || match number % 4 {
+                            3 => ctx.emit_del(&row).unwrap(),
+                            _ => ctx.emit_set(&row).unwrap(),
+                        };
+                        drop(server.operate(write));
+                    }
+                });
+            }
+        });
+        let memory = shown(&life.server);
+        life.store.close().unwrap();
+        let Life {
+            store,
+            control,
+            path,
+            server,
+            held,
+        } = life;
+        drop((held, server, store));
+        let store = open_again(&control, &path, StoreOptions::default());
+        let server = serve(&store);
+        assert_eq!(shown(&server), memory, "round {round}");
+        drop(server);
+        common::held::close(store, &path);
+    }
+}
