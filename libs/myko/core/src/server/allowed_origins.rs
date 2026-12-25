@@ -359,7 +359,8 @@ impl HostName {
         self.means_this_machine()
             || matches!(self, Self::Name(name) if {
                 let name = name.strip_suffix('.').unwrap_or(name);
-                !name.is_empty() && (!name.contains('.') || name.ends_with(".local"))
+                !name.is_empty()
+                    && name.rsplit_once('.').is_none_or(|(_, last)| last == "local")
             })
     }
 }

@@ -807,6 +807,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::panic_in_result_fn)]
     async fn only_a_listener_with_sign_in_answers_a_page_under_any_name()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         for (signed_in, own_handler, host, expected) in [
