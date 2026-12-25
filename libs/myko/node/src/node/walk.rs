@@ -108,20 +108,20 @@ pub struct Taken {
 ///
 /// Every reply costs one of [`Limits::idle`]. One that leaves this node with
 /// something new, or with one of its own questions behind it, gives that back.
-/// Of what is new, only [`Limits::unproved`] bytes may be of signers with no
-/// right to write. So a walk takes no more replies than `idle` and what the
-/// node gained by it, whatever the source sends.
+/// Of what is new, only [`Limits::unproved`] bytes may be of signers that
+/// nothing lets write. So a walk takes no more replies than `idle`, what the
+/// node gained by it, and its own questions, whatever the source sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// How many replies of a walk may bring nothing. One that brings an entry
     /// of a signer with the right to write there makes up for one of them.
     pub idle: u64,
     /// The bytes that this node keeps of one source of entries that change
-    /// nothing it shows or serves: those of a signer without the right to
-    /// write, those that are refused, and those that nothing leads up to.
-    /// Another walk from the same source has what the last one left of it, and
-    /// what turned out to have the right takes none. What a source says of
-    /// headers takes as much again while a walk is open.
+    /// nothing it shows or serves: those of a signer that nothing here lets
+    /// write, and those that are refused. Another walk from the same source
+    /// has what the last one left of it, and what turned out to have the right
+    /// takes none. What a source says of headers takes as much again while a
+    /// walk is open.
     pub unproved: usize,
 }
 

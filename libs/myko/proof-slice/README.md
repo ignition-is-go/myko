@@ -1389,6 +1389,8 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 655 | myko-node | What an unbelieved source says of a header needs room by its length | `a_long_name_needs_room` (`tests/walk_liars.rs`) | yes |
 | 656 | myko-node | A source that came to its end begins at the first chain again, while another one has a place | `a_source_that_came_to_its_end_begins_at_the_start_again` (`tests/walk_cuts.rs`) | yes |
 | 657 | myko-node | An ask names about twice what the last reply got through | `an_ask_names_about_as_much_as_a_reply_has_room_for` (`tests/walks.rs`) | yes |
+| 658 | myko-node | The room that an end names would have held all that the source gave | `the_room_that_an_end_names_would_have_done` (`tests/walk_liars.rs`) | yes |
+| 659 | myko-node | A reply looks at each chain and each branch once, however many entries of it come | `entries_that_come_before_a_branch_that_was_given_cost_little` (`tests/walk_liars.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 

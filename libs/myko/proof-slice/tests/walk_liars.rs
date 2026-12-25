@@ -897,6 +897,45 @@ fn counts_that_are_said_again_cost_nothing() -> Outcome {
     Ok(())
 }
 
+/// A source gives entries of a forked chain that come before what it gave
+/// already. The asker does not go back along the chain for each of them.
+#[test]
+fn entries_that_come_before_a_branch_that_was_given_cost_little() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let writer = Writer::new(&mut w, a, 5)?;
+    let line = changes_of(&w, a, &writer.key, 20_000, None)?;
+    let first = head_of(line.first().ok_or("a first one")?)?;
+    // Two branches after the first entry.
+    let twin = {
+        let place = Place::Next(Link::after(&first).ok_or("the chain is full")?);
+        let change = w.mesh.change(a, w.owner, relaxed("b", "title", b"twin")?)?;
+        let content = Content::Change(Box::new(change));
+        w.mesh.forge_with_key(&writer.key, a, place, &content)?
+    };
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    for entry in line.iter().chain([&twin]) {
+        w.mesh.deliver(b, entry)?;
+    }
+    let source = w.mesh.node(liar)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source)?;
+    let mut give = |some: Vec<Vec<u8>>| -> Outcome<std::time::Duration> {
+        let _ask = node.ask(&mut walk, ROOM)?.ok_or("nothing to ask")?;
+        let reply = page(some, Vec::new(), true).encode();
+        let began = std::time::Instant::now();
+        node.take_reply(&mut walk, &reply)?;
+        Ok(began.elapsed())
+    };
+    let last = line.last().ok_or("a last one")?;
+    give(vec![header_of(&twin), header_of(last)])?;
+    let before = line.iter().rev().skip(1).take(4_000).map(header_of);
+    let took = give(before.collect())?;
+    println!("4000 entries took {took:?}");
+    assert!(took.as_secs() < 5, "{took:?}");
+    Ok(())
+}
+
 /// Entries that `who` signs with its own key after `last`, whatever lets it.
 fn own_changes(w: &World, who: Who, count: u32, last: Option<ChainHead>) -> Outcome<Vec<Entry>> {
     changes_of(w, who, &w.mesh.key(who)?, count, last)

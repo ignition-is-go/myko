@@ -1122,10 +1122,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // NOTE(ts): a reply with nothing new still gets the walk further when
         // the next ask lists more. Another source can have brought the same
         // since the last one.
-        let is_anew = brought
-            .given
-            .iter()
-            .any(|(chain, _)| self.tells(&walk.root, chain) && self.lists_anew(walk, chain));
+        let given: BTreeSet<_> = brought.given.iter().map(|(chain, _)| chain).collect();
+        let is_anew = given
+            .into_iter()
+            .any(|chain| self.tells(&walk.root, chain) && self.lists_anew(walk, chain));
         if is_anew {
             walk.tally.passed = walk.tally.passed.saturating_add(1);
         }
