@@ -228,47 +228,74 @@ fn a_run_waits_for_room() -> Outcome {
     Ok(())
 }
 
-/// The driver writes all of it and the peer takes none of it, so it is on the
-/// line or waits at the peer. It is given one reply, and as many more as it
-/// takes in the time.
-#[test]
-fn a_run_waits_for_what_the_peer_took() -> Outcome {
-    let paced = Options {
+/// How many replies the hub gives for a frame when its driver writes all of
+/// them and the peer takes none.
+fn given_for(net: &mut Net, frame: &Frame, now: u64) -> Outcome<usize> {
+    let hub = net.hub(0)?;
+    hub.received(LINK, Channel::First, &frame.encode(), now);
+    let mut count = answers(&hub.release(now)).len();
+    loop {
+        for channel in Channel::ALL {
+            hub.sent(LINK, channel);
+        }
+        if !hub.goes_on(LINK) {
+            return Ok(count);
+        }
+        hub.go_on_with(LINK, now);
+        count = count.saturating_add(answers(&hub.release(now)).len());
+    }
+}
+
+/// The peer takes so many replies at once. Gives how many it is given for them.
+fn taken(net: &mut Net, count: usize, now: u64) -> Outcome<usize> {
+    let mut more = 0_usize;
+    for _ in 0..count {
+        more = more.saturating_add(given_for(net, &Frame::Took(1), now)?);
+    }
+    Ok(more)
+}
+
+fn paced() -> Options {
+    Options {
         run_wait_ms: 50,
         ..small()
-    };
-    let (mut net, _, ask) = source(paced, 100)?;
-    let given = |net: &mut Net, frame: Frame, now: u64| -> Outcome<usize> {
-        let hub = net.hub(0)?;
-        hub.received(LINK, Channel::First, &frame.encode(), now);
-        let mut count = answers(&hub.release(now)).len();
-        loop {
-            for channel in Channel::ALL {
-                hub.sent(LINK, channel);
-            }
-            if !hub.goes_on(LINK) {
-                return Ok(count);
-            }
-            hub.go_on_with(LINK, now);
-            count = count.saturating_add(answers(&hub.release(now)).len());
-        }
-    };
-    assert_eq!(given(&mut net, run(1, &ask), 10)?, 1);
-    let mut most = 1_usize;
+    }
+}
+
+/// What the peer did not take is on the line or waits at the peer. It is given
+/// one reply, and as many more as it takes in the time.
+#[test]
+fn a_run_waits_for_what_the_peer_took() -> Outcome {
+    let (mut net, _, ask) = source(paced(), 100)?;
+    let mut most = given_for(&mut net, &run(1, &ask), 10)?;
+    assert_eq!(most, 1);
     for round in 1..6_u64 {
-        let now = round.saturating_mul(100);
-        let mut more = 0;
-        for _ in 0..most {
-            more = usize::saturating_add(more, given(&mut net, Frame::Took(1), now)?);
-        }
+        let more = taken(&mut net, most, round.saturating_mul(100))?;
         assert!(more > most, "{more} after {most}");
         most = more;
     }
     // Now it takes ten times as long, so less is given.
-    let mut more = 0;
-    for _ in 0..most {
-        more = usize::saturating_add(more, given(&mut net, Frame::Took(1), 1600)?);
+    let more = taken(&mut net, most, 1600)?;
+    assert!(more < most, "{more} after {most}");
+    Ok(())
+}
+
+/// The peer takes longer each time, and the driver knows that it is not the
+/// line. Then it is the line.
+#[test]
+fn a_slow_peer_is_no_slow_line() -> Outcome {
+    let (mut net, _, ask) = source(paced(), 100)?;
+    let mut most = given_for(&mut net, &run(1, &ask), 10)?;
+    let mut now = 10_u64;
+    for round in 1..6_u64 {
+        now = now.saturating_add(round.saturating_mul(1000));
+        net.hub(0)?.line(LINK, 5);
+        let more = taken(&mut net, most, now)?;
+        assert!(more > most, "{more} after {most}");
+        most = more;
     }
+    net.hub(0)?.line(LINK, 500);
+    let more = taken(&mut net, most, now.saturating_add(100))?;
     assert!(more < most, "{more} after {most}");
     Ok(())
 }

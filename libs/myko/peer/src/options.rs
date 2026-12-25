@@ -181,7 +181,7 @@ impl Default for Options {
             // waits for that. The replies do not wait for each other, so short
             // ones cost little. The driver has room for some.
             reply_bytes: 120 * 1024,
-            run_wait_ms: 50,
+            run_wait_ms: 10,
             whole_bytes: 64 * 1024 * 1024,
             ahead_bytes: 256 * 1024,
             short_bytes: 16 * 1024,
