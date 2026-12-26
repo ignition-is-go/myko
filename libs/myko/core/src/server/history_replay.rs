@@ -354,6 +354,36 @@ pub trait HistoryReplayProvider: Send + Sync {
         Err("historical entity lookup is unsupported".into())
     }
 
+    /// For each of `rows`, which of `among`, transactions of `user`, changed it
+    /// since a write that no command did made it out of nothing. `None` when
+    /// another write changed it since, or a command made it.
+    /// [`super::SinceMade`] is the rule.
+    /// # Errors
+    /// Returns an error when lookup is unsupported or history is unreadable.
+    fn edits_since_made(
+        &self,
+        _user: &crate::identity::UserId,
+        _rows: &[super::EnsuredRow],
+        _among: &[Arc<str>],
+    ) -> Result<Vec<Option<Vec<Arc<str>>>>, String> {
+        Err("the origin of a row is unsupported".into())
+    }
+
+    /// The rows of a type that something after the log revision `after`
+    /// removed without a command. With `is_closed`, also the rows that nothing
+    /// changed since. The partition that held them closed then, and the log
+    /// says nothing of its rows.
+    /// # Errors
+    /// Returns an error when lookup is unsupported or history is unreadable.
+    fn gone_without_command(
+        &self,
+        _item_type: &str,
+        _after: i64,
+        _is_closed: bool,
+    ) -> Result<Vec<super::GoneRow>, String> {
+        Err("the rows that are gone are unsupported".into())
+    }
+
     /// Subscribe to filtered durable replay followed by live committed changes.
     /// Poll the blocking subscription off the reactive thread.
     ///

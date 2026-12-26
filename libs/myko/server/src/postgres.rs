@@ -386,6 +386,25 @@ impl myko::server::HistoryReplayProvider for PostgresHistoryReplayProvider {
         PostgresHistoryStore::new(self.config.clone())?.entity_event_at(key, row_id)
     }
 
+    fn edits_since_made(
+        &self,
+        user: &myko::identity::UserId,
+        rows: &[myko::server::EnsuredRow],
+        among: &[Arc<str>],
+    ) -> Result<Vec<Option<Vec<Arc<str>>>>, String> {
+        PostgresHistoryStore::new(self.config.clone())?.edits_since_made(user, rows, among)
+    }
+
+    fn gone_without_command(
+        &self,
+        item_type: &str,
+        after: i64,
+        is_closed: bool,
+    ) -> Result<Vec<myko::server::GoneRow>, String> {
+        PostgresHistoryStore::new(self.config.clone())?
+            .gone_without_command(item_type, after, is_closed)
+    }
+
     fn subscribe_history(
         &self,
         filter: myko::server::HistoryFilter,

@@ -1,7 +1,9 @@
 //! Authenticated, conflict-checked append-only transaction reversal.
 use std::sync::Arc;
 mod dependencies;
+mod ensured;
 mod fresh;
+mod lost;
 
 use crate::{
     command::{CommandContext, CommandError, CommandHandler},
@@ -37,6 +39,10 @@ pub struct UndoTransactionResult {
     pub transaction_id: Arc<str>,
     pub undo_transaction_id: Arc<str>,
     pub events_applied: usize,
+    /// Rows in partitions that went with what was deleted, and whose values
+    /// this undo did not bring back.
+    #[serde(default)]
+    pub lost: Vec<crate::graph::EntityRef>,
 }
 
 /// Reverse one of the caller's transactions. Later edits to any affected
@@ -99,15 +105,18 @@ impl CommandHandler for UndoTransaction {
             ctx,
             || not_busy(ctx, &self.transaction_id),
             || {
-                fresh_history(ctx)?
+                let history = fresh_history(ctx)?
                     .user_transaction_history(&user, &self.transaction_id, &[])
-                    .map_err(|error| failure(ctx, error))
+                    .map_err(|error| failure(ctx, error))?;
+                let around = Around::read(ctx, &[&history])?;
+                Ok((history, around))
             },
-            |history| fresh::Relies {
+            |(history, around)| fresh::Relies {
                 histories: vec![history],
+                ensured: Some(&around.ensured),
                 latest_of: None,
             },
-            |history| reverse(ctx, &user, history),
+            |(history, around)| reverse(ctx, &user, history, &around),
         )
     }
 }
@@ -136,18 +145,26 @@ pub fn undo_latest_matching(
         return Err(failure(&ctx, "undo transaction ID is invalid"));
     }
     let ctx = &ctx.on_root();
-    let mut before_undo = || latest_matching(ctx, &user, &mut matches);
+    let mut before_undo = || {
+        latest_matching(ctx, &user, &mut matches)?
+            .map(|history| {
+                let around = Around::read(ctx, &[&history])?;
+                Ok((history, around))
+            })
+            .transpose()
+    };
     fresh::act_on(
         ctx,
         || user_not_busy(ctx, &user),
         &mut before_undo,
-        |history| fresh::Relies {
-            histories: history.iter().collect(),
+        |found| fresh::Relies {
+            histories: found.iter().map(|(history, _)| history).collect(),
+            ensured: found.as_ref().map(|(_, around)| &around.ensured),
             latest_of: Some(user.clone()),
         },
-        |history| match history {
-            Some(history) => {
-                let (result, stored) = reverse(ctx, &user, history)?;
+        |found| match found {
+            Some((history, around)) => {
+                let (result, stored) = reverse(ctx, &user, history, &around)?;
                 Ok((Some(result), stored))
             }
             None => Ok((None, Box::new(|| Ok(())))),
@@ -235,21 +252,54 @@ fn fresh_history(
     Ok(provider)
 }
 
+/// What the history says of rows that no transaction to reverse has written.
+struct Around {
+    ensured: ensured::Ensured,
+    lost: lost::Lost,
+}
+
+impl Around {
+    fn read(
+        ctx: &impl UndoReadContext,
+        histories: &[&TransactionHistory],
+    ) -> Result<Self, CommandError> {
+        let lost = lost::Lost::read(ctx, histories)?;
+        Ok(Self {
+            ensured: ensured::Ensured::read(ctx, histories)?,
+            lost,
+        })
+    }
+}
+
 fn reverse(
     ctx: &CommandContext,
     user: &crate::identity::UserId,
     history: TransactionHistory,
+    around: &Around,
 ) -> Result<(UndoTransactionResult, UntilStored), CommandError> {
     let server = ctx.__server_ctx();
     validate_target(ctx, user, &history)?;
-    let changes = prepare_changes_with(ctx, &history, |_, last| server.admitted_row(last), None)?;
-    let plan = checked(ctx, changes.clone(), Some(ctx.__write_authority()))?;
+    let mut changes =
+        prepare_changes_with(ctx, &history, |_, last| server.admitted_row(last), None)?;
+    let reversed = ensured::Reversed {
+        ensured: &around.ensured,
+        transactions: std::slice::from_ref(&history.transaction_id),
+    };
+    reversed.drop_ensured(server, &mut changes);
+    let lost = around.lost.after(&changes);
+    let plan = checked(
+        ctx,
+        changes.clone(),
+        reversed,
+        Some(ctx.__write_authority()),
+    )?;
     let count = changes.upserts.len().saturating_add(changes.deletes.len());
     let target = history.transaction_id;
     let result = UndoTransactionResult {
         transaction_id: target.clone(),
         undo_transaction_id: ctx.req.tx.clone(),
         events_applied: count,
+        lost,
     };
     let stored = write(ctx, user, plan, &[(target, count)])?;
     Ok((result, stored))
@@ -260,10 +310,11 @@ fn reverse(
 fn checked(
     ctx: &impl UndoReadContext,
     changes: Replacement,
+    reversed: ensured::Reversed<'_>,
     writer: Option<&crate::server::WriteAuthority>,
 ) -> Result<ReversalPlan, CommandError> {
     let server = ctx.__server_ctx().root();
-    dependencies::validate(ctx, &server, &changes)?;
+    dependencies::validate(ctx, &server, &changes, reversed)?;
     let plan = server
         .plan_reversal(changes)
         .map_err(|error| failure(ctx, error))?;
