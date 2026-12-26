@@ -440,6 +440,21 @@ fn setting(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+const fn seed_of(number: u64) -> u64 {
+    number.wrapping_mul(4_409).wrapping_add(5)
+}
+
+/// The answer about one header holds more than there is room to read, and the
+/// node has the first of it already. It comes to the rest all the same.
+#[test]
+fn a_long_answer_is_read_to_its_end_with_little_room() -> Outcome {
+    let mut case = Case::new(seed_of(7_018_466))?;
+    let mut tally = Tally::default();
+    case.run(&mut tally)?;
+    assert!(tally.replies < 1000, "{} replies", tally.replies);
+    Ok(())
+}
+
 #[test]
 fn a_source_that_answers_as_a_node_does_is_never_at_fault() -> Outcome {
     let histories = setting("MYKO_HISTORIES", DEFAULT_HISTORIES);
@@ -451,8 +466,7 @@ fn a_source_that_answers_as_a_node_does_is_never_at_fault() -> Outcome {
             let mut tally = Tally::default();
             let mut failures = Vec::new();
             for number in (first..first + histories).filter(|number| number % threads == thread) {
-                let seed = number.wrapping_mul(4_409).wrapping_add(5);
-                let ran = Case::new(seed).and_then(|mut case| {
+                let ran = Case::new(seed_of(number)).and_then(|mut case| {
                     let ran = case.run(&mut tally);
                     tally.went_on += case.w.mesh.went_on;
                     ran

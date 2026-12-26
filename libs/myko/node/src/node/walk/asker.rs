@@ -1359,7 +1359,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut is_whole = true;
         loop {
             let slice = next_slice(&mut left, room);
-            let read = brought.given.len();
+            let (read, taken) = (brought.given.len(), brought.taken.len());
             self.take_slice(walk, &slice, &mut brought)?;
             is_whole &= left.peek().is_none();
             // NOTE(ts): a reply can hold any number of entries that are nothing.
@@ -1369,6 +1369,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
             walk.is_slow |= !is_whole && brought.given.len() > read && walk.tally == walk.settled;
             if left.peek().is_none() {
                 break;
+            }
+            // NOTE(ts): an answer about one header can hold more than there is
+            // room for, and no ask is for less. So what this node had before
+            // takes no room, or the walk would never come to the rest.
+            if walk.stage != Stage::Entries && walk.tally == walk.settled {
+                brought.given.truncate(read);
+                brought.taken.truncate(taken);
             }
             brought.is_cut = brought.size() > room;
             // The last piece that is read counts at the end of the reply.
