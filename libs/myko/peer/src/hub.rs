@@ -188,6 +188,26 @@ pub enum Event {
         /// What to set it to next, as [`myko_node::End`] has it.
         needs: u64,
     },
+    /// A walk of the root from this peer used up the replies that may bring
+    /// nothing, as [`myko_node::End::Slow`] has it. The peer has little room for
+    /// a reply, or does not answer as it should, and this node cannot tell which.
+    /// While each walk gets further than the last one, the next one follows at
+    /// once. Otherwise it waits for [`Hub::set_walk_limits`], for news or for
+    /// the refresh. Told once for each place that the walks came to.
+    Slow {
+        peer: PublicKey,
+        root: Root,
+        /// How many numbers that a receipt names it got through in such replies.
+        passed: u64,
+        /// How many it did not get through.
+        left: u64,
+        /// Whether the next walk begins further on than this one did.
+        is_noted: bool,
+        /// The [`Options::walk_idle`] that gets one walk to the end: that of this
+        /// one and `left` together. Whoever wrote the receipt chose the number,
+        /// so it can be more than any walk should be let take.
+        needs: u64,
+    },
     /// The answer to [`Hub::ask`]. `None` when the connection closed first.
     Answered {
         peer: PublicKey,
@@ -204,8 +224,8 @@ pub enum Event {
 pub enum Setting {
     /// [`Options::walk_unproved`].
     WalkUnproved,
-    /// [`Options::walk_idle`].
-    WalkIdle,
+    /// [`Options::walk_reading`].
+    WalkReading,
 }
 
 /// The journal failed, now or before.
@@ -407,7 +427,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// Sets what a walk may cost this node from now on, as
     /// [`Options::walk_idle`], [`Options::walk_unproved`] and
     /// [`Options::walk_reading`] have it. A walk that ended since one of them was
-    /// too small begins again.
+    /// too small, or since the peer was slow, begins again.
     pub fn set_walk_limits(&mut self, idle: u64, unproved: usize, reading: usize) {
         let options = Options {
             walk_idle: idle,
@@ -418,8 +438,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.options = options.without_zeros();
         for link in self.links.values_mut() {
             if let Stage::Open(open) = &mut link.stage {
-                let short = |course: &&mut link::Course| course.short.is_some();
-                let courses = open.courses.values_mut().filter(short);
+                let is_short =
+                    |course: &&mut link::Course| course.short.is_some() || course.slow.is_some();
+                let courses = open.courses.values_mut().filter(is_short);
                 courses.for_each(link::Course::has_room);
             }
         }

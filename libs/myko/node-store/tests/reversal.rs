@@ -272,7 +272,7 @@ impl Mesh {
             }),
         };
         self.nodes[at]
-            .write_seen_from(self.root, draft, Some(origin))
+            .write_seen_from(self.root, draft, Some(origin), None)
             .unwrap();
     }
 
@@ -648,7 +648,7 @@ fn a_boundary_ends_the_undo_of_what_came_before_it() {
         }),
     };
     mesh.nodes[0]
-        .write_seen_from(mesh.root, draft, Some(origin))
+        .write_seen_from(mesh.root, draft, Some(origin), None)
         .unwrap();
     mesh.edit(0, &by("after", "ann"), "a", &[("title", "three")]);
     mesh.share();

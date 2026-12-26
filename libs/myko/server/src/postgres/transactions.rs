@@ -173,6 +173,7 @@ impl PostgresHistoryStore {
         let predates_undo_boundary = predates_boundary(&mut snapshot, &table, tx)?;
         snapshot.commit().map_err(|error| error.to_string())?;
         Ok(TransactionHistory {
+            interrupted: false,
             transaction_id: tx.into(),
             records,
             changes,

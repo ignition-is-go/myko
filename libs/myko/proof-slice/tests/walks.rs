@@ -7,9 +7,9 @@
 use std::collections::BTreeSet;
 
 use myko_entry::{
-    Access, ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Finish,
-    Grant, Holder, ListVersion, Part, Placing, PrincipalId, Reply, Root, Scope, Sequence,
-    Statement, Subject,
+    Access, ActsBy, Ask, Began, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId,
+    Finish, Grant, Group, Holder, ListVersion, Part, Placing, PrincipalId, Reply, Root, Scope,
+    Sequence, Statement, Subject,
 };
 use myko_journal::Journal as _;
 use myko_node::{Awaiting, Build, Draft, End, Fault, Gap, Limits, Refusal, Verdict};
@@ -445,6 +445,36 @@ fn the_end_of_a_transaction_is_not_shown_to_one_who_reads_a_part() -> Outcome {
     Ok(())
 }
 
+/// The same of a statement that a command is stored in part.
+#[test]
+fn a_command_in_parts_is_not_shown_to_one_who_reads_a_part() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let guest = guest(&mut w, a, "guest", &["a"])?;
+    let change = w.mesh.write(a, w.project, "a", "title", b"one")?;
+    let number = change.header().number().ok_or("a numbered entry")?.get();
+    let command = Group([7; 16]);
+    let began = Began {
+        command,
+        name: "Write".into(),
+        transaction: "t".into(),
+        user: Some("someone".into()),
+        entries: vec![(number, number)],
+    };
+    let node = w.mesh.node_mut(a)?;
+    let in_parts = node.state_commands(w.project, vec![began], Vec::new(), Vec::new())?;
+    let ended = node.state_commands(w.project, Vec::new(), vec![command], Vec::new())?;
+    w.mesh.write(a, w.project, "a", "title", b"two")?;
+    want(&mut w, guest, &[one("a")])?;
+    walk(&mut w, a, guest)?;
+    walk_servers(&mut w, a, b)?;
+    for entry in [&in_parts, &ended] {
+        assert_eq!(whole(&w, guest, entry)?, Some(false));
+        assert_eq!(whole(&w, b, entry)?, Some(true));
+    }
+    assert_eq!(gaps(&w, guest, &one("a"))?, []);
+    Ok(())
+}
+
 /// An entry can come out of its place before anything names its signer. The
 /// walk that names the signer asks for what comes before the entry, though it
 /// went past the chain already.
@@ -762,8 +792,8 @@ fn a_narrowing_drops_nothing_and_asks_for_less() -> Outcome {
     Ok(())
 }
 
-/// Anyone can sign a change for a principal of its own. That it waits for the
-/// founding of that principal is no reason to take the founding.
+/// Anyone can sign a change for a principal of its own. That is no reason to
+/// take the founding of that principal.
 #[test]
 fn a_change_that_waits_brings_no_founding_in() -> Outcome {
     let (mut w, [a, b]) = World::pair()?;
@@ -786,7 +816,7 @@ fn a_change_that_waits_brings_no_founding_in() -> Outcome {
         .forge_content(stranger, w.project, &Content::Change(Box::new(change)))?;
     assert_eq!(
         w.mesh.deliver(b, &stray)?,
-        Verdict::Pending(Awaiting::Founding(Root::Principal(id)))
+        Verdict::Refused(Refusal::NotTheStatedActor)
     );
     let founding = Delivery::Full(founding).encode();
     assert_eq!(
@@ -830,11 +860,21 @@ fn an_offer_is_taken_only_from_a_lender_that_was_asked_for() -> Outcome {
     assert_eq!(after.records().count(), before.records().count());
     assert_eq!(after.notes()?, before.notes()?);
 
-    // A person takes up the first one's invitation, and a walk brings it.
+    // A person takes up the first one's invitation. A walk brings the offer once
+    // the lender's founding is here. The lender lets nobody else read its root, so
+    // a walk of that does not bring it, and the invitation has to.
     let (lender, id, founding, offer) = offers.first().ok_or("no offer")?;
     w.mesh.walk(*lender, b, root)?;
     assert_eq!(whole(&w, b, offer)?, None, "a walk brings no other offer");
-    w.mesh.node_mut(b)?.want(Root::Principal(*id), [])?;
+    w.mesh
+        .node_mut(b)?
+        .want(Root::Principal(*id), [Part::All])?;
+    w.mesh.walk(*lender, b, root)?;
+    w.mesh.walk(*lender, b, Root::Principal(*id))?;
+    w.mesh.walk(*lender, b, root)?;
+    assert_eq!(whole(&w, b, offer)?, None, "nobody can tell whose it is");
+    assert_eq!(whole(&w, b, founding)?, None);
+    w.mesh.deliver(b, founding)?;
     w.mesh.walk(*lender, b, root)?;
     assert_eq!(whole(&w, b, offer)?, Some(true));
     assert_eq!(whole(&w, b, founding)?, Some(true));

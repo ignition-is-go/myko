@@ -66,6 +66,9 @@ struct Tally {
     ends: BTreeMap<&'static str, u64>,
     /// The most walks that it took until the room was enough.
     grown: u64,
+    /// The walks from the owner's node that were broken off since an earlier one
+    /// was cut with an entry still owed.
+    owed: u64,
 }
 
 impl Tally {
@@ -75,6 +78,7 @@ impl Tally {
         self.went_on += other.went_on;
         self.most = self.most.max(other.most);
         self.grown = self.grown.max(other.grown);
+        self.owed += other.owed;
         for (end, count) in other.ends {
             *self.ends.entry(end).or_default() += count;
         }
@@ -323,7 +327,8 @@ impl Case {
             Some(End::Refused) => "refused",
             Some(End::BrokenOff) => "broken off",
             Some(End::RoomTooSmall { .. }) => "room too small",
-            Some(End::IdleTooSmall { .. }) => "idle too small",
+            Some(End::Slow { .. }) => "slow",
+            Some(End::ReadingTooSmall { .. }) => "reading too small",
             Some(End::Fault(fault)) => {
                 return Err(format!("{fault:?} after {replies} replies of {room}").into());
             }
@@ -378,18 +383,23 @@ impl Case {
                     limits.unproved = needs;
                     tally.grown = tally.grown.max(walks);
                 }
-                Some(End::IdleTooSmall { needs }) => {
-                    if needs <= limits.idle {
-                        return Err(format!("{needs} replies would do, and do not").into());
+                // The source is known to be honest here, so more replies help.
+                Some(End::Slow { left, .. }) => {
+                    if left == 0 {
+                        return Err("it was slow, and nothing was left to ask".into());
                     }
-                    limits.idle = needs;
+                    limits.idle = 2 * limits.idle + 1;
+                    tally.grown = tally.grown.max(walks);
+                }
+                Some(End::ReadingTooSmall { needs }) => {
+                    limits.reading = needs;
                     tally.grown = tally.grown.max(walks);
                 }
                 None | Some(End::BrokenOff) => {}
                 Some(_) => break,
             }
         }
-        self.compare()
+        self.compare(tally)
     }
 
     /// An empty node walks the owner's node with hardly any room to read a reply.
@@ -471,7 +481,7 @@ impl Case {
         Ok(())
     }
 
-    fn compare(&mut self) -> Outcome {
+    fn compare(&mut self, tally: &mut Tally) -> Outcome {
         let root = self.w.project;
         let wants: Vec<_> = self
             .w
@@ -484,21 +494,30 @@ impl Case {
         self.w.mesh.node_mut(clean)?.want(root, wants.clone())?;
         let key = self.w.mesh.node(self.owner)?.key();
         for who in [self.asker, clean] {
-            for is_first in [true, false] {
+            // NOTE(ts): an earlier walk from the owner's node can have been cut in
+            // its last pass, while an entry that had no place at first was
+            // still to be given again. The place says that something was, and
+            // not what. The next walk goes on behind the chain of that entry, so
+            // it never asks for it. Then it cannot say that it is through, and
+            // is broken off once, whether the entry came since or not. The one
+            // after it begins at the start.
+            let mut is_first = true;
+            let mut left = 2;
+            while left > 0 {
                 let mut walk = self.w.mesh.node(who)?.walk(root, key)?;
                 let mesh = &mut self.w.mesh;
                 while mesh
                     .step(&mut walk, self.owner, who, 20_000, |_| ())?
                     .is_some()
                 {}
-                // An earlier walk of the owner's node can have been cut after it
-                // gave what the asker could not take yet. Whether it gave that
-                // again is not known after the cut, so the walk that goes on
-                // there does not say that it is through. The next one does.
-                let may_break_off = is_first && walk.is_resumed();
-                if walk.end() != Some(End::Through)
-                    && !(may_break_off && walk.end() == Some(End::BrokenOff))
-                {
+                if is_first && walk.is_resumed() && walk.end() == Some(End::BrokenOff) {
+                    is_first = false;
+                    tally.owed += 1;
+                    continue;
+                }
+                is_first = false;
+                left -= 1;
+                if walk.end() != Some(End::Through) {
                     return Err(format!("the owner's walk ended with {:?}", walk.end()).into());
                 }
             }
@@ -527,27 +546,28 @@ fn setting(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-const fn seed_of(number: u64) -> u64 {
-    number.wrapping_mul(4_409).wrapping_add(5)
+/// The history in which the owner's walk was cut with an entry still owed, and
+/// the next one was broken off.
+#[test]
+fn a_walk_that_was_cut_with_something_owed_is_broken_off_once() -> Outcome {
+    let mut tally = Tally::default();
+    seeded(7_008_619)?.run(&mut tally)?;
+    assert_eq!(tally.owed, 1, "{tally:?}");
+    Ok(())
 }
 
 /// The answer about one header holds more than there is room to read, and the
 /// node has the first of it already. It comes to the rest all the same.
 #[test]
 fn a_long_answer_is_read_to_its_end_with_little_room() -> Outcome {
-    let mut case = Case::new(seed_of(7_018_466))?;
     let mut tally = Tally::default();
-    case.run(&mut tally)?;
+    seeded(7_018_466)?.run(&mut tally)?;
     assert!(tally.replies < 1000, "{} replies", tally.replies);
     Ok(())
 }
 
-/// The owner's node gave the asker an entry before the one that it follows, and
-/// the walk was cut. The next walk goes on there and breaks off, and the one
-/// after it is through.
-#[test]
-fn a_walk_that_goes_on_after_a_cut_leaves_the_last_word_to_the_next() -> Outcome {
-    Case::new(seed_of(7_008_619))?.run(&mut Tally::default())
+fn seeded(number: u64) -> Outcome<Case> {
+    Case::new(number.wrapping_mul(4_409).wrapping_add(5))
 }
 
 #[test]
@@ -561,7 +581,7 @@ fn a_source_that_answers_as_a_node_does_is_never_at_fault() -> Outcome {
             let mut tally = Tally::default();
             let mut failures = Vec::new();
             for number in (first..first + histories).filter(|number| number % threads == thread) {
-                let ran = Case::new(seed_of(number)).and_then(|mut case| {
+                let ran = seeded(number).and_then(|mut case| {
                     let ran = case.run(&mut tally);
                     tally.went_on += case.w.mesh.went_on;
                     ran
@@ -586,7 +606,7 @@ fn a_source_that_answers_as_a_node_does_is_never_at_fault() -> Outcome {
     }
     assert!(failures.is_empty(), "{} histories fail", failures.len());
     if first == 0 && histories >= DEFAULT_HISTORIES {
-        for end in ["room too small", "idle too small"] {
+        for end in ["room too small", "slow", "reading too small"] {
             let times = all.ends.get(end).copied().unwrap_or_default();
             assert!(times > 0, "{end}: {:?}", all.ends);
         }

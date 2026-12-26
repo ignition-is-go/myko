@@ -143,8 +143,8 @@ pub struct Options {
     /// when the peer got more of what went before it or of itself.
     pub answer_ms: u64,
     /// How many replies of one walk may bring nothing that this node believes,
-    /// as [`myko_node::Limits::idle`]. Past it the peer is not asked about the
-    /// root again on the same connection.
+    /// as [`myko_node::Limits::idle`]. Past it the walk ends. When that was the
+    /// peer's fault, it is not asked about the root again on the same connection.
     pub walk_idle: u64,
     /// The bytes kept of one peer and root that this node does not believe
     /// yet, as [`myko_node::Limits::unproved`].

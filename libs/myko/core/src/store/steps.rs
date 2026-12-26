@@ -10,11 +10,12 @@
 //!
 //! # Lock order
 //!
-//! The step is the innermost lock of a write. A writer takes it after every
-//! gate and row hold of the write path, around its calls to the store maps
-//! and around nothing else. A reader takes it holding only locks that no
-//! writer takes: a gate's state, then an index of places. Under it a reader
-//! reads store maps and nothing else.
+//! [`StoreRegistry::in_order`] has the order of all locks. The step is the
+//! last and innermost of a write. A writer takes it after every gate and row
+//! hold of the write path, around its calls to the store maps and around
+//! nothing else. A reader takes it holding only locks that no writer takes:
+//! the state of an answer, then an index of places. Under it a reader reads
+//! store maps and nothing else.
 
 use std::sync::{
     Arc,

@@ -117,6 +117,16 @@ pub enum Origin {
     Peer,
 }
 
+/// What a change that comes from no command is called when it is listed.
+fn name_of(items: &[Arc<dyn AnyItem>], change: MEventType) -> Arc<str> {
+    let ty = items.first().map_or("nothing", |item| item.entity_type());
+    match change {
+        MEventType::SET => format!("SET {ty}"),
+        MEventType::DEL => format!("DEL {ty}"),
+    }
+    .into()
+}
+
 impl Origin {
     /// Whether this origin's mutations should run relationship cascades.
     ///
@@ -296,33 +306,6 @@ thread_local! {
     /// The guard of the checked write this thread is running, and, after it,
     /// the log revision that refused it.
     static CHECKED_WRITE: RefCell<CheckedWrite> = const { RefCell::new(CheckedWrite::Idle) };
-    /// What this thread wrote since it began a group, with the backend of
-    /// each write. `None` when it is in no group.
-    static GROUP: RefCell<Option<Vec<HeldWrite>>> = const { RefCell::new(None) };
-}
-
-type HeldWrite = (Arc<dyn crate::server::Persister>, super::GroupedWrite);
-
-/// Ends the group of this thread, also when what ran in it panics.
-struct Group;
-
-impl Group {
-    fn begin() -> Self {
-        GROUP.with(|group| *group.borrow_mut() = Some(Vec::new()));
-        Self
-    }
-
-    fn take() -> Vec<HeldWrite> {
-        GROUP
-            .with(|group| group.borrow_mut().take())
-            .unwrap_or_default()
-    }
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        Self::take();
-    }
 }
 
 enum CheckedWrite {
@@ -458,6 +441,13 @@ impl MapCacheEntry {
         Some(built)
     }
 }
+
+/// A row that changes, how, and what it was before.
+type RowChange<'a> = (
+    &'a Arc<dyn AnyItem>,
+    MEventType,
+    Option<&'a Arc<dyn AnyItem>>,
+);
 
 /// Context providing capabilities to server modules.
 ///
@@ -1793,8 +1783,6 @@ impl MykoServerContext {
     ) -> Result<(), PersistError> {
         let id_arc: Arc<str> = id.into();
 
-        crate::server::entity_set_stats::record_del(entity_type);
-
         // Observers run when the batch closes, so none of them runs, and
         // writes, while the row is held.
         let existing = hyphae::batch(|| {
@@ -1803,19 +1791,32 @@ impl MykoServerContext {
                 .registry
                 .get(entity_type)
                 .and_then(|store| store.get_value(&id_arc));
+            let first = existing
+                .as_ref()
+                .filter(|_| origin.should_persist() && self.hands_over_first(entity_type));
+            let rows: Vec<_> = first
+                .iter()
+                .map(|item| (*item, MEventType::DEL, Some(*item)))
+                .collect();
+            let order = self.hand_over_first(&rows)?;
+
+            crate::server::entity_set_stats::record_del(entity_type);
 
             // Reduce: remove from store
             let store = self.registry.get_or_create(entity_type);
             self.registry.step([entity_type], || {
                 store.remove(&id_arc);
             });
+            drop(order);
 
             // Search: remove from index
             self.search_index.remove_entity(entity_type, id);
 
             // Persist: produce unless this origin must not (e.g. a peer tombstone).
             if origin.should_produce() {
-                if let Some(item) = &existing {
+                if let Some(item) = first {
+                    self.send_del_to_sink(item);
+                } else if let Some(item) = &existing {
                     self.produce_del_dyn(item)?;
                 } else {
                     tracing::warn!(
@@ -1993,7 +1994,7 @@ impl MykoServerContext {
         writer: &WriteAuthority,
         events: Vec<MEvent>,
     ) -> Result<usize, PersistError> {
-        self.apply_items_immediate(writer, self.parse_events(events))
+        self.apply_items_together(writer, self.parse_events(events))
     }
 
     ///
@@ -2053,7 +2054,7 @@ impl MykoServerContext {
 
         if !immediate_events.is_empty() {
             accepted =
-                accepted.saturating_add(self.apply_items_immediate(writer, immediate_events)?);
+                accepted.saturating_add(self.apply_items_together(writer, immediate_events)?);
         }
 
         for (entity_type, (window_ms, buffered_events)) in buffered_by_type {
@@ -2084,6 +2085,26 @@ impl MykoServerContext {
                 Some((event.change_type, item?))
             })
             .collect()
+    }
+
+    /// [`Self::apply_items_immediate`] for events that somebody handed over
+    /// together. With a removal among them they are one command.
+    // NOTE(ts): without one each event stands for itself. They can be live
+    // values, and a store that is behind keeps only the last value of a row
+    // that no command wrote.
+    fn apply_items_together(
+        &self,
+        writer: &WriteAuthority,
+        events: Vec<IngestEvent>,
+    ) -> Result<usize, PersistError> {
+        let mut each = events.iter();
+        if events.len() > 1
+            && let Some((_, item)) = each.find(|(change, _)| *change == MEventType::DEL)
+        {
+            let name = name_of(std::slice::from_ref(item), MEventType::DEL);
+            return self.as_command(writer, name, || self.apply_items_immediate(writer, events));
+        }
+        self.apply_items_immediate(writer, events)
     }
 
     fn apply_items_immediate(
@@ -3050,6 +3071,23 @@ impl MykoServerContext {
         origin: Origin,
         mode: EdgeApplyMode,
     ) -> Result<(), PersistError> {
+        if origin.should_persist() && self.sets_off(&items, change) {
+            let name = name_of(&items, change);
+            return self.as_command(writer, name, || {
+                self.submit_mutation_named(writer, items, change, origin, mode)
+            });
+        }
+        self.submit_mutation_named(writer, items, change, origin, mode)
+    }
+
+    fn submit_mutation_named(
+        &self,
+        writer: &WriteAuthority,
+        items: Vec<Arc<dyn AnyItem>>,
+        change: MEventType,
+        origin: Origin,
+        mode: EdgeApplyMode,
+    ) -> Result<(), PersistError> {
         let _writer = WriterScope::enter(writer);
         // Exclusive for a checked write, so its check and its admission are
         // one step; shared for one that can change what a check reads.
@@ -3063,6 +3101,62 @@ impl MykoServerContext {
                 Some(partitions) => partitions.submit(self, items, change, origin, mode),
                 None => self.submit_local(items, change, origin, mode),
             })
+    }
+
+    /// Whether a change of `items` can write other rows, by a relation or as
+    /// edges of a graph. A row that is there already has what its type ensures,
+    /// so a value that is set again and again sets off nothing. With peers that
+    /// is looked up, since a row that one of them wrote came without it.
+    fn sets_off(&self, items: &[Arc<dyn AnyItem>], change: MEventType) -> bool {
+        items.iter().any(|item| {
+            self.derives_into(item.entity_type(), change, &|_| true)
+                && (change == MEventType::DEL
+                    || self.canonical_item(item.as_ref()).is_none()
+                    || self.registry.shares_with_peers()
+                        && self.relationship_manager.lacks_ensured(item.as_ref(), self))
+        })
+    }
+
+    /// Runs `work`, which writes more than one row and comes from no command,
+    /// as a command with this `name`. A store that answers wait for then keeps
+    /// it whole, or lists it after a crash. When the `writer` is a person, they
+    /// can undo it. Inside a command it is a part of that one.
+    fn as_command<R>(
+        &self,
+        writer: &WriteAuthority,
+        name: Arc<str>,
+        work: impl FnOnce() -> R,
+    ) -> R {
+        if super::Operation::current().is_some() || self.persisters.operations().next().is_none() {
+            return work();
+        }
+        // Nobody waits for an answer.
+        let (done, _) = super::Operation::run(|| {
+            if let Some(operation) = super::Operation::current() {
+                operation.set_name(&name);
+            }
+            let Some(user) = writer
+                .user()
+                .filter(|_| self.current_provenance().is_none())
+            else {
+                return work();
+            };
+            let tx: Arc<str> = Uuid::new_v4().to_string().into();
+            let _activity = self
+                .registry
+                .transactions
+                .begin(Arc::clone(&tx), Some(user.clone()));
+            let _scope = self.operation_scope(super::OperationProvenance {
+                request_tx: tx,
+                actor_user_id: Some(user),
+                undo_of_tx: None,
+                unverified_client_id: None,
+                command_id: name,
+                lineage: Vec::new(),
+            });
+            work()
+        });
+        done
     }
 
     /// Apply a write to this context's own stores. With partitions, the
@@ -3133,8 +3227,14 @@ impl MykoServerContext {
             self.validate_plan_over(upserts, deletes, Some(&before))?;
         }
         if origin.should_persist() {
-            for item in items {
-                self.persist_mutation(item, change, before(item).as_ref())?;
+            let old: Vec<_> = items.iter().map(before).collect();
+            let rows = items.iter().zip(&old);
+            let rows = rows.map(|(item, old)| (item, change, old.as_ref()));
+            let (first, after): (Vec<_>, Vec<_>) =
+                rows.partition(|(item, ..)| self.hands_over_first(item.entity_type()));
+            drop(self.hand_over_first(&first)?);
+            for (item, change, old) in after {
+                self.persist_mutation(item, change, old)?;
             }
         }
         Ok(match origin {
@@ -3292,6 +3392,40 @@ impl MykoServerContext {
     }
 
     fn submit_replace_mutation_inner(
+        &self,
+        writer: &WriteAuthority,
+        upserts: Vec<Arc<dyn AnyItem>>,
+        deletes: Vec<Arc<dyn AnyItem>>,
+        origin: Origin,
+        expected_graph_generation: Option<u64>,
+    ) -> Result<bool, PersistError> {
+        let removes = self.sets_off(&deletes, MEventType::DEL);
+        if origin.should_persist() && (removes || self.sets_off(&upserts, MEventType::SET)) {
+            let name = if removes {
+                name_of(&deletes, MEventType::DEL)
+            } else {
+                name_of(&upserts, MEventType::SET)
+            };
+            return self.as_command(writer, name, || {
+                self.submit_replace_mutation_named(
+                    writer,
+                    upserts,
+                    deletes,
+                    origin,
+                    expected_graph_generation,
+                )
+            });
+        }
+        self.submit_replace_mutation_named(
+            writer,
+            upserts,
+            deletes,
+            origin,
+            expected_graph_generation,
+        )
+    }
+
+    fn submit_replace_mutation_named(
         &self,
         writer: &WriteAuthority,
         upserts: Vec<Arc<dyn AnyItem>>,
@@ -3538,14 +3672,22 @@ impl MykoServerContext {
         }
 
         hyphae::batch(|| -> Result<(), PersistError> {
-            self.reduce_one(&item, change);
+            let first = origin.should_persist() && self.hands_over_first(item.entity_type());
+            if first {
+                let _order = self.hand_over_first(&[(&item, change, old.as_ref())])?;
+                self.reduce_one(&item, change);
+            } else {
+                self.reduce_one(&item, change);
+            }
             if let Some(graph) = coordinated_graph {
                 let new = (change == MEventType::SET).then_some(item.as_ref());
                 graph
                     .apply(old.as_deref(), new)
                     .map_err(|error| Self::graph_error(item.as_ref(), error))?;
             }
-            let persist_result = if origin.should_persist() {
+            let persist_result = if first {
+                Ok(())
+            } else if origin.should_persist() {
                 self.persist_mutation(&item, change, old.as_ref())
             } else {
                 if !matches!(origin, Origin::Admitted) {
@@ -3721,6 +3863,19 @@ impl MykoServerContext {
         // opens its own fresh window instead of joining (and colliding with)
         // this one.
         hyphae::batch(|| -> Result<(), PersistError> {
+            let first = |item: &Arc<dyn AnyItem>| {
+                origin.should_persist() && self.hands_over_first(item.entity_type())
+            };
+            let rows: Vec<_> = by_type
+                .values()
+                .flatten()
+                .filter(|item| first(item))
+                .map(|item| {
+                    let old = old_by_key.get(&(item.entity_type(), item.id()));
+                    (item, change, old.and_then(Option::as_ref))
+                })
+                .collect();
+            let order = self.hand_over_first(&rows)?;
             let types = by_type.keys().map(|entity_type| -> &str { entity_type });
             self.registry.step(types, || {
                 for (entity_type, group) in &by_type {
@@ -3750,6 +3905,7 @@ impl MykoServerContext {
                     crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
                 }
             });
+            drop(order);
 
             // Canonical state is now locally visible inside the closed batch.
             // Keep projection and durability enqueue ahead of reactive drain.
@@ -3764,6 +3920,9 @@ impl MykoServerContext {
                             graph
                                 .apply(old, new)
                                 .map_err(|error| Self::graph_error(item.as_ref(), error))?;
+                        }
+                        if first(item) {
+                            continue;
                         }
                         if origin.should_persist() {
                             self.persist_mutation(
@@ -3942,8 +4101,11 @@ impl MykoServerContext {
                 .push(item.clone());
         }
 
+        // A store that gets the write first is the only writer of its log, so
+        // a guard holds there.
         let prepersisted = if origin.should_persist()
             && let Some(guard) = self.take_checked_guard()
+            && !self.hands_over_first(&guard.entity_type)
         {
             self.persist_replace_checked(&effective_deletes, upserts, &guard)?;
             true
@@ -3952,6 +4114,22 @@ impl MykoServerContext {
         };
 
         hyphae::batch(|| -> Result<(), PersistError> {
+            let first = |item: &Arc<dyn AnyItem>| {
+                !prepersisted
+                    && origin.should_persist()
+                    && self.hands_over_first(item.entity_type())
+            };
+            let rows: Vec<_> = effective_deletes
+                .iter()
+                .map(|item| (item, MEventType::DEL))
+                .chain(upserts.iter().map(|item| (item, MEventType::SET)))
+                .filter(|(item, _)| first(item))
+                .map(|(item, change)| {
+                    let old = old_by_key.get(&(item.entity_type(), item.id()));
+                    (item, change, old.and_then(Option::as_ref))
+                })
+                .collect();
+            let order = self.hand_over_first(&rows)?;
             let types = by_type.keys().map(|entity_type| -> &str { entity_type });
             self.registry.step(types, || {
                 for (entity_type, (type_deletes, type_upserts)) in &by_type {
@@ -4000,6 +4178,7 @@ impl MykoServerContext {
                     crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
                 }
             });
+            drop(order);
 
             for item in &effective_deletes {
                 if let Some(graph) = coordinated_graph {
@@ -4010,7 +4189,7 @@ impl MykoServerContext {
                         .apply(old, None)
                         .map_err(|error| Self::graph_error(item.as_ref(), error))?;
                 }
-                if origin.should_persist() && !prepersisted {
+                if origin.should_persist() && !prepersisted && !first(item) {
                     self.persist_mutation(
                         item,
                         MEventType::DEL,
@@ -4029,7 +4208,7 @@ impl MykoServerContext {
                         .apply(old, Some(item.as_ref()))
                         .map_err(|error| Self::graph_error(item.as_ref(), error))?;
                 }
-                if origin.should_persist() && !prepersisted {
+                if origin.should_persist() && !prepersisted && !first(item) {
                     self.persist_mutation(
                         item,
                         MEventType::SET,
@@ -4162,9 +4341,11 @@ impl MykoServerContext {
     }
 
     /// Show rows another node wrote, in one step. `shows` is asked for each
-    /// row with the row held, so no local write of it is half made.
-    pub(super) fn show_peer_rows(
+    /// row with the row held, so no local write of it is half made. `events`
+    /// are all the rows of the step, also those that memory has already.
+    pub(super) fn show_peer_rows<'a>(
         &self,
+        events: impl Iterator<Item = &'a MEvent>,
         upserts: &[Arc<dyn AnyItem>],
         deletes: &[Arc<dyn AnyItem>],
         shows: &mut ShowsPeerRow<'_>,
@@ -4174,6 +4355,7 @@ impl MykoServerContext {
             self.registry
                 .transactions
                 .coordinate_guarded(false, access, || {
+                    events.for_each(|event| self.registry.transactions.shown(event));
                     self.emit_replace_grouped(
                         upserts,
                         deletes,
@@ -4318,72 +4500,136 @@ impl MykoServerContext {
         }
     }
 
-    pub(crate) fn flush_history_writes(&self) -> Result<(), String> {
-        self.persisters.flush_all()
+    /// Runs `work` as one [`Operation`](super::Operation) of this server. What
+    /// it returns is told to somebody, so it can rest on any row of the
+    /// server's stores.
+    pub fn operate<R>(&self, work: impl FnOnce() -> R) -> (R, super::Unstored) {
+        super::Operation::run(|| {
+            if let Some(operation) = super::Operation::current() {
+                for store in self.persisters.operations() {
+                    operation.rest_on(&store);
+                }
+            }
+            work()
+        })
     }
 
-    /// Runs `emit`, and stores everything it writes on this thread as one
-    /// group, on the disk before this returns. The group is all of the
-    /// transaction `tx` of `user`, and says that it is at its end.
+    /// Waits until the history has every write made before this. The caller
+    /// holds no lock.
+    pub(crate) fn settle_history(&self) -> Result<(), String> {
+        super::aside(|| self.persisters.settle_all())
+    }
+
+    /// Removes what belongs to each row that an interrupted command removed, as
+    /// a part of that command. It would have done so itself. Called on root.
+    pub(crate) fn resume_interrupted_deletes(&self) -> Result<(), PersistError> {
+        for store in self.persisters.histories() {
+            let deletes = store
+                .interrupted_deletes()
+                .map_err(|message| PersistError {
+                    entity_type: Arc::from("interrupted command"),
+                    message,
+                })?;
+            for delete in deletes {
+                let event = &delete.record.event;
+                let Some(item) = self.parse_item(&event.item_type, event.item.clone()) else {
+                    continue;
+                };
+                let partitions = self
+                    .partition_keys()
+                    .into_iter()
+                    .filter_map(|key| self.partition(&key));
+                let contexts: Vec<Self> = std::iter::once(self.clone()).chain(partitions).collect();
+                let Some(home) = contexts.iter().find(|ctx| ctx.holds(item.as_ref())) else {
+                    continue;
+                };
+                // Somebody can have made the row again.
+                if home
+                    .registry
+                    .one_row(item.entity_type(), &item.id())
+                    .is_some()
+                {
+                    continue;
+                }
+                // A shared row has children in every partition.
+                let is_shared = home.partition_key().is_none();
+                let mut done = Ok(());
+                store.as_part_of(&delete.id, &mut || {
+                    done = contexts
+                        .iter()
+                        .filter(|ctx| is_shared || ctx.holds(item.as_ref()))
+                        .try_for_each(|ctx| {
+                            let _scope = ctx.restore_operation(delete.record.provenance.clone());
+                            ctx.derive_relations(std::slice::from_ref(&item), MEventType::DEL)
+                        });
+                });
+                done?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Says that each interrupted command is now all that it will be.
+    pub(crate) fn end_interrupted(&self) -> Result<(), PersistError> {
+        self.persisters
+            .histories()
+            .try_for_each(|store| store.end_interrupted())
+            .map_err(|message| PersistError {
+                entity_type: Arc::from("interrupted command"),
+                message,
+            })
+    }
+
+    /// The commands that a crash interrupted, see
+    /// [`Persister::interrupted`](super::Persister::interrupted).
+    #[must_use]
+    pub fn interrupted_commands(&self) -> Vec<super::InterruptedCommand> {
+        self.persisters.interrupted()
+    }
+
+    pub(crate) fn see_interrupted(&self, ids: &[Arc<str>]) -> Result<(), String> {
+        super::aside(|| self.persisters.see_interrupted(ids))
+    }
+
+    /// Waits for the stores that keep a history and that no answer waits for.
+    pub(crate) fn flush_what_no_answer_waits_for(&self) -> Result<(), String> {
+        super::aside(|| self.persisters.flush_what_no_answer_waits_for())
+    }
+
+    /// Runs `emit`, and has everything it writes in this operation stored as
+    /// one whole, with the end of the transaction `tx` of `user`, which it is
+    /// all of. The answer to the operation waits until it is on the disk.
     ///
-    /// Each backend that can stores its group in one step, so a crash leaves
-    /// all of it or none. When `emit` fails, what it wrote until then is in
-    /// memory, so it is stored all the same, and the transaction is not at its
-    /// end.
+    /// When `emit` fails, what it wrote until then is in memory, so it is
+    /// stored all the same, and the transaction is not at its end.
     pub(crate) fn persist_whole<T, E>(
+        &self,
         (tx, user): (&str, &crate::identity::UserId),
         emit: impl FnOnce() -> Result<T, E>,
         failed: impl Fn(String) -> E,
     ) -> Result<T, E> {
-        let group = Group::begin();
-        let emitted = emit();
-        let mut backends: Vec<(Arc<dyn crate::server::Persister>, Vec<_>)> = Vec::new();
-        for (backend, write) in Group::take() {
-            match backends
-                .iter_mut()
-                .find(|(held, _)| Arc::ptr_eq(held, &backend))
-            {
-                Some((_, writes)) => writes.push(write),
-                None => backends.push((backend, vec![write])),
+        /// Ends the whole, also when what ran in it panics.
+        struct Whole(Vec<Arc<dyn crate::server::Persister>>);
+        impl Drop for Whole {
+            fn drop(&mut self) {
+                for backend in &self.0 {
+                    drop(backend.end_whole(None));
+                }
             }
         }
-        drop(group);
-        let mut stored = Ok(());
-        for (backend, writes) in backends {
-            let written = if backend.supports_provenance() {
-                backend.persist_whole(writes, emitted.is_ok().then_some((tx, user)))
-            } else {
-                // It promises nothing, so there is nothing to wait for.
-                writes.into_iter().try_for_each(|write| {
-                    backend
-                        .persist_record_with_preview(write.record, write.preview)
-                        .map_err(|error| error.to_string())
-                })
-            };
-            stored = stored.and(written);
+        let mut whole = Whole(self.persisters.histories().cloned().collect());
+        whole.0.iter().for_each(|backend| backend.begin_whole());
+        let emitted = emit();
+        let finished = emitted.is_ok().then_some((tx, user));
+        let mut ended = Ok(());
+        // Each one ends, also after another refused.
+        for backend in std::mem::take(&mut whole.0) {
+            let this = backend.end_whole(finished);
+            ended = ended.and(this);
         }
         let value = emitted?;
-        stored.map_err(failed)?;
+        ended.map_err(failed)?;
         Ok(value)
-    }
-
-    /// Hands one write to `backend`, or to the group this thread is in.
-    fn hand_over(
-        backend: &Arc<dyn crate::server::Persister>,
-        record: super::EventRecord,
-        preview: Option<Arc<crate::entities::undo::UndoPreviewInput>>,
-    ) -> Result<(), PersistError> {
-        let mut write = Some(super::GroupedWrite { record, preview });
-        GROUP.with(|group| {
-            if let Some(group) = group.borrow_mut().as_mut()
-                && let Some(write) = write.take()
-            {
-                group.push((Arc::clone(backend), write));
-            }
-        });
-        write.map_or(Ok(()), |write| {
-            backend.persist_record_with_preview(write.record, write.preview)
-        })
     }
 
     /// Whether the backend of `entity_type` was closed on purpose, so a write
@@ -4431,7 +4677,7 @@ impl MykoServerContext {
         backend: Arc<dyn crate::server::Persister>,
         record: &super::EventRecord,
     ) -> Result<(), PersistError> {
-        Self::hand_over(&backend, record.clone(), None)?;
+        backend.persist_record(record.clone())?;
         self.note_unseen_own(&backend, record);
         self.registry.transactions.recorded(record, backend);
         Ok(())
@@ -4447,6 +4693,22 @@ impl MykoServerContext {
             self.remember_partition_row(item, change);
             return Ok(());
         };
+        let super::GroupedWrite { record, preview } =
+            self.write_of(backend.as_ref(), item, change, old);
+        backend.persist_record_with_preview(record.clone(), preview)?;
+        self.note_unseen_own(&backend, &record);
+        self.registry.transactions.recorded(&record, backend);
+        self.remember_partition_row(item, change);
+        Ok(())
+    }
+
+    fn write_of(
+        &self,
+        backend: &dyn crate::server::Persister,
+        item: &Arc<dyn AnyItem>,
+        change: MEventType,
+        old: Option<&Arc<dyn AnyItem>>,
+    ) -> super::GroupedWrite {
         let event = match change {
             MEventType::SET => {
                 MEvent::set_from_value(item.entity_type(), item.to_value(), &self.host_id_str)
@@ -4469,11 +4731,59 @@ impl MykoServerContext {
                 after,
             ))
         });
-        Self::hand_over(&backend, record.clone(), preview)?;
-        self.note_unseen_own(&backend, &record);
-        self.registry.transactions.recorded(&record, backend);
-        self.remember_partition_row(item, change);
-        Ok(())
+        super::GroupedWrite { record, preview }
+    }
+
+    /// Whether the store of `entity_type` gets a write before anybody sees it.
+    ///
+    /// A store that answers wait for does. It keeps the writes in the order in
+    /// which it gets them, and whoever sees a change and ends then ends after
+    /// it in that order.
+    // NOTE(ts): a backend that tails its log does not. It could read a write
+    // of this host back before the row is in memory.
+    fn hands_over_first(&self, entity_type: &str) -> bool {
+        self.persisters
+            .resolve(entity_type)
+            .is_some_and(|backend| backend.operations().is_some())
+    }
+
+    /// Gives `rows`, each with its change and its value before, their place in
+    /// the order of the store as one item. When it is refused, none of them
+    /// has a place and memory stays as it is.
+    ///
+    /// Nobody else writes these rows until the guards are dropped, so memory
+    /// has the writes of a row in the order of the store. The caller changes
+    /// memory meanwhile, and calls nothing that can write.
+    fn hand_over_first(
+        &self,
+        rows: &[RowChange<'_>],
+    ) -> Result<Vec<std::sync::MutexGuard<'_, ()>>, PersistError> {
+        let mut batches: Vec<(Arc<dyn crate::server::Persister>, Vec<_>)> = Vec::new();
+        for (item, change, old) in rows {
+            let Some(backend) = self.persisters.resolve(item.entity_type()) else {
+                continue;
+            };
+            let write = self.write_of(backend.as_ref(), item, *change, *old);
+            match batches
+                .iter_mut()
+                .find(|(held, _)| Arc::ptr_eq(held, &backend))
+            {
+                Some((_, writes)) => writes.push(write),
+                None => batches.push((backend, vec![write])),
+            }
+        }
+        let order = self.registry.in_order(rows.iter().map(|(item, ..)| *item));
+        for (backend, writes) in batches {
+            for write in &writes {
+                let transactions = &self.registry.transactions;
+                transactions.recorded(&write.record, Arc::clone(&backend));
+            }
+            backend.persist_batch(writes)?;
+        }
+        for (item, change, _) in rows {
+            self.remember_partition_row(item, *change);
+        }
+        Ok(order)
     }
 
     /// Write a replacement's rows to the log before any of it is applied

@@ -9,7 +9,7 @@ mod traits;
 // Re-export handler types (available on all platforms for entity impls)
 pub use handler::{
     CommandContext, CommandExecutorAdapter, CommandExecutorFactory, CommandHandler,
-    CommandHandlerRegistration, DynCommandExecutor,
+    CommandHandlerRegistration, DynCommandExecutor, answer,
 };
 // Re-export registration types (server-only)
 pub use registration::CommandRegistration;

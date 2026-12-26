@@ -1,14 +1,14 @@
 //! Local coordination for conflict-checked history operations.
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, PoisonError, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use crate::server::OperationProvenance;
+use crate::server::{HistoryEntityKey, OperationProvenance};
 
 thread_local! {
     static HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -19,6 +19,25 @@ pub struct TransactionCoordinator {
     gate: RwLock<()>,
     history_enabled: AtomicBool,
     active: Arc<Mutex<HashMap<Arc<str>, Activity>>>,
+    watches: Mutex<Vec<Weak<Watch>>>,
+}
+
+/// Notes what is written from the moment it was made. A caller that read the
+/// history without a lock learns from it whether that still holds.
+#[derive(Default)]
+pub struct Watch(Mutex<Written>);
+
+#[derive(Default)]
+pub struct Written {
+    pub(crate) rows: HashSet<HistoryEntityKey>,
+    pub(crate) users: HashSet<crate::identity::UserId>,
+    pub(crate) transactions: HashSet<Arc<str>>,
+}
+
+impl Watch {
+    pub(crate) fn written(&self) -> std::sync::MutexGuard<'_, Written> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Default)]
@@ -160,6 +179,44 @@ impl TransactionCoordinator {
         })
     }
 
+    /// Notes every write from now on. No write is half made at that moment, so
+    /// each one is either noted or with its store.
+    pub(crate) fn watch(&self) -> Arc<Watch> {
+        self.coordinate(true, || {
+            let watch = Arc::new(Watch::default());
+            let mut watches = self.watches.lock().unwrap_or_else(PoisonError::into_inner);
+            watches.retain(|watch| watch.strong_count() > 0);
+            watches.push(Arc::downgrade(&watch));
+            watch
+        })
+    }
+
+    /// Notes a row that another node wrote, also one that changes nothing in
+    /// memory. The store has it already, so who read before has to read again.
+    /// Call it with the gate held.
+    pub(crate) fn shown(&self, event: &crate::wire::MEvent) {
+        self.note(event, None);
+    }
+
+    fn note(&self, event: &crate::wire::MEvent, by: Option<&OperationProvenance>) {
+        let watches = self.watches.lock().unwrap_or_else(PoisonError::into_inner);
+        for watch in watches.iter().filter_map(Weak::upgrade) {
+            let mut written = watch.written();
+            if let Some(id) = event.item.get("id").and_then(serde_json::Value::as_str) {
+                written
+                    .rows
+                    .insert(HistoryEntityKey::new(event.item_type.clone(), id));
+            }
+            written
+                .users
+                .extend(by.and_then(|by| by.actor_user_id.clone()));
+            written.transactions.insert(event.tx.clone());
+            written
+                .transactions
+                .extend(by.map(|by| by.request_tx.clone()));
+        }
+    }
+
     pub(crate) fn begin(
         &self,
         tx: Arc<str>,
@@ -216,6 +273,7 @@ impl TransactionCoordinator {
         record: &crate::server::EventRecord,
         backend: Arc<dyn crate::server::Persister>,
     ) {
+        self.note(&record.event, record.provenance.as_ref());
         if record.provenance.is_none() {
             return;
         }

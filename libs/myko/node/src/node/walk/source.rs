@@ -477,13 +477,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Whether `kept` is a statement that names the asker. The asker is
     /// given it whatever it asks for, since it says what the asker may do.
+    ///
+    /// Any key can sign a grant that names a principal. So who that is this node
+    /// looks up only for a grant that counts. Else the answer would tell that it
+    /// holds the founding by another root.
     fn is_about(&self, kept: &Kept, asker: &PublicKey) -> bool {
         let node = NodeId::of_first_key(asker);
         match kept.statement() {
             Some(Statement::Grant(grant)) => match &grant.holder {
                 Holder::Node(holder) => *holder == node,
                 Holder::Principal(principal) => {
-                    self.engine.principal(principal).is_some_and(|founding| {
+                    let counts = self.engine.is_permitted(&kept.id);
+                    let founding = self.engine.principal(principal).filter(|_| counts);
+                    founding.is_some_and(|founding| {
                         let mut members = founding.nodes.members().iter();
                         members.any(|member| member.key == *asker)
                     })
@@ -712,9 +718,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Whether `kept` is a grant to a principal whose nodes this node does
-    /// not know, so it may be about the asker.
+    /// not know, so it may be about the asker. One that does not count is about
+    /// nobody.
     fn may_be_about(&self, kept: &Kept) -> bool {
-        matches!(kept.statement(), Some(Statement::Grant(grant))
+        self.engine.is_permitted(&kept.id)
+            && matches!(kept.statement(), Some(Statement::Grant(grant))
             if matches!(&grant.holder, Holder::Principal(principal)
                 if self.engine.principal(principal).is_none()))
     }
@@ -722,9 +730,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// What `kept` rests on: for a change the statement it names and what that
     /// in turn needs, and for a grant or an offer the founding of whom it is for
     /// or from.
+    ///
+    /// Any key can sign an entry that names a principal. This node may know that
+    /// one by another root alone, so it gives a founding only for what counts
+    /// under this one. An asker takes no other.
     fn basis(&self, kept: &Kept) -> Vec<EntryId> {
         let founding = |principal| self.engine.foundings(&Root::Principal(principal));
         let Some(change) = change_of(kept) else {
+            if !self.engine.is_permitted(&kept.id) {
+                return Vec::new();
+            }
             return match kept.statement() {
                 Some(Statement::Grant(grant)) => match grant.holder {
                     Holder::Principal(principal) => founding(principal),
@@ -737,18 +752,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // NOTE(ts): the statement first. An asker takes the founding of a
         // principal once it holds what names that principal.
         let mut basis = Vec::new();
-        let mut foundings = founding(change.made_for);
-        if let ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } = &change.by {
-            if let Some(Statement::Lending(lending)) = self.engine.statement(id) {
+        let mut foundings = Vec::new();
+        if self.engine.names_principal(&kept.root, &change.made_for) {
+            foundings.extend(founding(change.made_for));
+        }
+        if let ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } = &change.by
+            && let Some(stated) = self.engine.kept(id)
+            && stated.root == kept.root
+            && let Some(statement) = stated.statement()
+        {
+            if let Statement::Lending(lending) = statement
+                && self.engine.is_permitted(id)
+            {
                 foundings.extend(founding(lending.lender));
             }
-            if self
-                .engine
-                .kept(id)
-                .is_some_and(|stated| stated.root == kept.root && stated.statement().is_some())
-            {
-                basis.push(*id);
-            }
+            basis.push(*id);
         }
         basis.extend(foundings);
         basis
@@ -792,12 +810,19 @@ impl<'a, J: Journal, S: Signer> Answering<'a, J, S> {
             // NOTE(ts): below a fork a chain is one line. Whoever has the same
             // entry at the last number has the same ones before it.
             let end = runs.iter().map(|(_, to)| to.get().min(last)).max();
-            if let Some(kept) = end
-                .and_then(Sequence::new)
-                .and_then(|end| self.node.kept_at(chain, end))
-            {
-                self.page.spend(NAME_BYTES);
-                self.by.push(kept.head());
+            // NOTE(ts): the one before the first number too. An asker that lacks
+            // all of the run knows by it that the run goes on from what it has.
+            let before = runs.iter().map(|(from, _)| from.get()).min();
+            let before = before.and_then(|from| from.checked_sub(1));
+            let ends: BTreeSet<_> = [before.filter(|before| *before <= last), end]
+                .into_iter()
+                .flatten()
+                .collect();
+            for number in ends.into_iter().filter_map(Sequence::new) {
+                if let Some(kept) = self.node.kept_at(chain, number) {
+                    self.page.spend(NAME_BYTES);
+                    self.by.push(kept.head());
+                }
             }
             for (from, to) in runs {
                 let mut at = Some(*from);

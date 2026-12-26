@@ -19,7 +19,7 @@ use myko::{
     query::QueryRegistration,
     report::ReportRegistration,
     request::RequestContext,
-    server::{MykoServerContext, QueryPlacement},
+    server::{MykoServerContext, NotStored, QueryPlacement},
     view::{ErasedViewMap, ViewRegistration},
     wire::{WrappedCommand, WrappedQuery, WrappedReport, WrappedView},
 };
@@ -304,16 +304,9 @@ impl Executor {
     pub async fn execute_command(&self, command_id: &str, args: Value) -> Result<Value, String> {
         match self {
             Self::Client(client) => client_execute_command(client.clone(), command_id, args).await,
-            Self::InProcess(ctx) => in_process_execute_command(ctx, command_id, args, None),
+            Self::InProcess(ctx) => in_process_execute_command(ctx, command_id, args, None).await,
             Self::External { ctx, session } => {
-                session
-                    .authorize(AuthorizationRequest::Execute {
-                        kind: OperationKind::Command,
-                        operation: command_id,
-                        arguments: &args,
-                    })
-                    .map_err(|error| operation_auth_error(error, "command", command_id))?;
-                let result = in_process_execute_command(ctx, command_id, args, Some(session));
+                let result = in_process_execute_command(ctx, command_id, args, Some(session)).await;
                 session
                     .check()
                     .map_err(|error| operation_auth_error(error, "command", command_id))?;
@@ -799,7 +792,40 @@ async fn in_process_execute_report(
     }
 }
 
-fn in_process_execute_command(
+/// Runs a command and returns once what it wrote is on the disk.
+async fn in_process_execute_command(
+    ctx: &MykoServerContext,
+    command_id: &str,
+    arguments: Value,
+    session: Option<&AuthSession>,
+) -> Result<Value, String> {
+    let (result, unstored) = ctx.operate(|| {
+        if let Some(session) = session {
+            session
+                .authorize(AuthorizationRequest::Execute {
+                    kind: OperationKind::Command,
+                    operation: command_id,
+                    arguments: &arguments,
+                })
+                .map_err(|error| operation_auth_error(error, "command", command_id))?;
+        }
+        run_in_process(ctx, command_id, arguments, session)
+    });
+    let (tell, told) = tokio::sync::oneshot::channel();
+    unstored.when_stored(move |outcome| drop(tell.send(outcome)));
+    let stored = told.await.unwrap_or_else(|_| {
+        Err(NotStored::Unknown(
+            "the store went away and gave no answer".to_owned(),
+        ))
+    });
+    match (result, stored) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error.to_string()),
+        (Err(first), Err(error)) => Err(format!("{first}; {error}")),
+    }
+}
+
+fn run_in_process(
     ctx: &MykoServerContext,
     command_id: &str,
     arguments: Value,
@@ -882,5 +908,78 @@ fn arguments_object(arguments: Value) -> Value {
         arguments
     } else {
         json!({})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use std::{
+        sync::{Mutex, PoisonError},
+        time::Duration,
+    };
+
+    use myko::{
+        command::{CommandContext, CommandError, CommandHandler},
+        server::{Operation, OperationId, StoresOperations, WhenStored},
+    };
+
+    use super::*;
+
+    /// A store that says when a test has it say so.
+    struct Slow;
+
+    static ASKED: Mutex<Vec<WhenStored>> = Mutex::new(Vec::new());
+
+    impl StoresOperations for Slow {
+        fn ended(&self, _: OperationId, then: WhenStored) {
+            ASKED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(then);
+        }
+
+        fn ended_without_a_write(&self, _: OperationId, then: WhenStored) {
+            then(Ok(()));
+        }
+
+        fn is_settled(&self) -> bool {
+            true
+        }
+    }
+
+    #[myko::myko_command(String)]
+    pub struct WriteToSlowStore {}
+
+    impl CommandHandler for WriteToSlowStore {
+        fn execute(self, _: CommandContext) -> Result<String, CommandError> {
+            let store: Arc<dyn StoresOperations> = Arc::new(Slow);
+            if let Some(operation) = Operation::current() {
+                operation.join(&store);
+            }
+            Ok("done".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_is_answered_once_the_store_has_what_it_wrote() {
+        let server = crate::MykoServer::builder().build();
+        let ctx = server.ctx();
+        for stored in [Ok(()), Err(NotStored::Unknown("it failed".to_owned()))] {
+            let command = in_process_execute_command(&ctx, "WriteToSlowStore", json!({}), None);
+            tokio::pin!(command);
+            let early = tokio::time::timeout(Duration::from_millis(50), &mut command).await;
+            assert!(early.is_err(), "it was answered before");
+            let then = ASKED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop()
+                .expect("the store was asked");
+            let fails = stored.is_err();
+            then(stored);
+            let answer = command.await;
+            assert_eq!(answer.is_err(), fails, "{answer:?}");
+        }
     }
 }

@@ -13,8 +13,21 @@
 //!
 //! The asker also holds entries of another root, and a twin of it holds the same
 //! but for those. Both are given the same replies, and the source draws some of
-//! what it gives and names from the other root. Every ask of the two is the same
-//! to the byte, so no ask tells anything of what the asker holds there.
+//! what it gives and names from the other root. It also names a person that the
+//! asker knows by the person's own root, in changes, grants, offers and
+//! foundings. Every ask of the two is the same
+//! to the byte, and each walk ends the same, so neither tells anything of what
+//! the asker holds there. A grant under the other root waits for a person's
+//! founding, which the source has. The one thing that is open is left out. No
+//! entry that counts under this root names a person whose founding the asker
+//! holds by another one.
+//!
+//! After each walk others ask the two for what they hold, and draw what they ask
+//! in the same way. Every answer of the two is the same to the byte.
+//!
+//! In some histories the source answers as a node of the owner. Such a one can
+//! say what is false, so no more is checked of it than what the asks tell and
+//! how many replies there are.
 //!
 //! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as in
 //! the histories of standing. With `MYKO_WALK_WAY=asks` the source gives each
@@ -32,13 +45,14 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Grant,
-    Holder, Keypair, Link, ListVersion, NodeId, NodeKey, Opens, Part, Place, Placing, Receipt,
-    Removal, Removed, Reply, Root, Scope, Sequence, Signer as _, Statement, Subject, WallTime,
+    Access, ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId,
+    FoundThing, Grant, Holder, Keypair, Lending, Link, ListVersion, NodeId, NodeKey, Opens, Part,
+    Place, Placing, PrincipalId, Receipt, Removal, Removed, Reply, Root, Scope, Sequence,
+    Signer as _, Statement, Subject, WallTime,
 };
 use myko_journal::Journal;
 use myko_node::{End, Fault, Gap, Limits, Node, Verdict, Walk};
-use myko_proof_slice::{Outcome, Way, Who, World, head_of, note, relaxed};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Way, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
 const DEFAULT_HISTORIES: u64 = 400;
@@ -112,6 +126,8 @@ struct Tally {
     went_on: u64,
     most: u64,
     ends: BTreeMap<&'static str, u64>,
+    /// The answers of the asker, and of its twin, that said something.
+    answers: u64,
     /// The entries of the source's own that were kept.
     kept: u64,
     /// The chains that were left out at the end of a history.
@@ -128,6 +144,7 @@ impl Tally {
         self.replies += other.replies;
         self.went_on += other.went_on;
         self.most = self.most.max(other.most);
+        self.answers += other.answers;
         self.kept += other.kept;
         self.left_out += other.left_out;
         self.disk = self.disk.max(other.disk);
@@ -144,7 +161,8 @@ impl Tally {
             Some(End::Refused) => "refused",
             Some(End::BrokenOff) => "broken off",
             Some(End::RoomTooSmall { .. }) => "room too small",
-            Some(End::IdleTooSmall { .. }) => "idle too small",
+            Some(End::Slow { .. }) => "slow",
+            Some(End::ReadingTooSmall { .. }) => "reading too small",
             Some(End::Fault(Fault::NothingBelieved)) => "nothing believed",
             Some(End::Fault(Fault::NoAnswer)) => "no answer",
         };
@@ -169,6 +187,8 @@ struct Case {
     dice: Dice,
     honest: Who,
     hostile: Who,
+    /// The node that it answers as.
+    source: Who,
     reader: Who,
     asker: Who,
     /// Holds what the asker does, but for the other root.
@@ -179,6 +199,11 @@ struct Case {
     known: BTreeSet<EntryId>,
     /// The entries of the other root that the asker holds.
     foreign: Vec<Entry>,
+    /// The founding of a person that only the other root waits for.
+    person: Entry,
+    /// A person whom this root says nothing of and the asker knows by their own
+    /// root, and their node, which may read here.
+    friend: (Who, PrincipalId),
     /// Whether the asker knew of both removals before it met the source.
     has_removals: bool,
     /// The chain of the reader, once it may write.
@@ -218,6 +243,7 @@ impl Case {
         w.mesh.node_mut(spare)?.want(root, [Part::All])?;
         let mut writer = Writer::new(&mut w, honest, 1)?;
         let hostile = guest(&mut w, honest, "hostile")?;
+        let friend = guest(&mut w, honest, "friend")?;
         let reader = guest(&mut w, honest, "reader")?;
         // Two that had the right to write and lost it.
         let (former, helper) = (w.mesh.start("former")?, w.mesh.start("helper")?);
@@ -329,9 +355,19 @@ impl Case {
             let chain = receipt.header().chain();
             w.mesh.relay(honest, asker, &chain, None)?;
         }
+        let of_person = w.mesh.start("person")?;
+        let (person, person_founding) = w
+            .mesh
+            .found_principal(of_person, &[(of_person, EVERY_ROLE)])?;
+        foreign.push(w.mesh.grant_type(honest, other, person, &note())?);
+        let (known, known_founding) = w.mesh.found_principal(friend, &[(friend, EVERY_ROLE)])?;
+        foreign.push(known_founding);
         let disk = w.mesh.snapshot(asker)?;
         let twin = w.mesh.blank_twin(asker)?;
         w.mesh.roll_back(twin, disk)?;
+        w.mesh
+            .node_mut(asker)?
+            .want(Root::Principal(known), [Part::All])?;
         w.mesh.node_mut(asker)?.want(other, [Part::All])?;
         for entry in &foreign {
             // Of some it holds the header alone.
@@ -378,7 +414,15 @@ impl Case {
                 _ => 8 << 20,
             },
         };
+        let source = if asker != spare && dice.chance(30) {
+            spare
+        } else {
+            hostile
+        };
         Ok(Self {
+            source,
+            person: person_founding,
+            friend: (friend, known),
             known: truth
                 .iter()
                 .map(|entry| entry.header().id())
@@ -404,9 +448,40 @@ impl Case {
 
     /// Any content, for the entry of a signer that may say none of it.
     fn content(&mut self, key: &Keypair) -> Outcome<Content> {
-        let some = self.dice.pick(&self.truth)?.header().id();
+        let some = if self.dice.chance(25) {
+            self.dice.pick(&self.foreign)?.header().id()
+        } else {
+            self.dice.pick(&self.truth)?.header().id()
+        };
         let node = NodeId::of_first_key(&key.public());
-        Ok(match self.dice.below(6) {
+        let someone = if self.dice.chance(70) {
+            self.friend.1
+        } else {
+            self.w.owner
+        };
+        Ok(match self.dice.below(9) {
+            6 => Content::Statement(Box::new(Statement::Lending(Lending {
+                lender: someone,
+                node: if self.dice.chance(70) {
+                    node
+                } else {
+                    self.w.mesh.node(self.friend.0)?.id()
+                },
+                borrower: self.w.owner,
+                not_before: None,
+                not_after: None,
+            }))),
+            7 => Content::Statement(Box::new(Statement::Grant(Grant {
+                holder: Holder::Principal(someone),
+                access: Access::Write,
+                scope: Scope::Root,
+                not_before: None,
+                not_after: None,
+            }))),
+            8 => Content::FoundThing(FoundThing {
+                owner: someone,
+                ty: note(),
+            }),
             0 => {
                 let endpoint = Some(format!("{}", self.dice.below(9)).into());
                 Content::Statement(Box::new(Statement::NodeKey(NodeKey {
@@ -423,7 +498,12 @@ impl Case {
                 not_after: None,
             }))),
             2 => {
-                let removal = Removal::new(Removed::Statement(some), Vec::new());
+                let last = if self.dice.chance(50) {
+                    vec![self.head()?]
+                } else {
+                    Vec::new()
+                };
+                let removal = Removal::new(Removed::Statement(some), last);
                 let removal = removal.ok_or("a removal")?;
                 Content::Statement(Box::new(Statement::Removal(removal)))
             }
@@ -438,7 +518,15 @@ impl Case {
                 let draft = relaxed(id, "title", b"mine")?;
                 let mut change = self.w.mesh.change(self.hostile, self.w.owner, draft)?;
                 change.writer = node;
-                change.by = ActsBy::Statement(some);
+                if self.dice.chance(40) {
+                    change.made_for = someone;
+                }
+                change.by = if self.dice.chance(60) {
+                    ActsBy::Statement(some)
+                } else {
+                    let list = ListVersion::FIRST;
+                    ActsBy::Grant { grant: some, list }
+                };
                 Content::Change(Box::new(change))
             }
         })
@@ -478,6 +566,14 @@ impl Case {
                 let before = self.dice.pick(&line)?;
                 Place::Next(Link::after(&before).ok_or("the chain is full")?)
             }
+            // After an entry of another root.
+            4 => {
+                let before = ChainHead {
+                    chain: ChainId::of(&key.public(), &self.w.project),
+                    ..head_of(&self.dice.pick(&self.foreign)?)?
+                };
+                Place::Next(Link::after(&before).ok_or("the chain is full")?)
+            }
             // Far from all there is.
             2 => {
                 let number = Sequence::new(self.dice.roll() >> self.dice.below(62));
@@ -514,6 +610,7 @@ impl Case {
     fn delivery(&mut self) -> Outcome<Vec<u8>> {
         let entry = match self.dice.below(20) {
             0 => return Ok(vec![1, 2, 3]),
+            1 if self.dice.chance(30) => self.person.clone(),
             1 => self.dice.pick(&self.foreign)?,
             2..=5 if !self.given.is_empty() => return self.dice.pick(&self.given),
             6..=11 => self.dice.pick(&self.truth)?,
@@ -643,6 +740,10 @@ impl Case {
         Ok(reply.encode())
     }
 
+    fn is_believed(&self) -> bool {
+        self.source != self.hostile
+    }
+
     /// The most replies that a walk may take which began with `was` and came
     /// to `now`.
     fn most(
@@ -658,14 +759,19 @@ impl Case {
         // and asks about each entry in at most two stages. A held entry that
         // the source is found to have too is listed once.
         let chains = self.signers.len() + 8;
-        let own = 3 * (3 * chains + 3 * now.len() + 4);
+        let mut own = 3 * (3 * chains + 3 * now.len() + 4);
+        if self.is_believed() {
+            // What it says explains each header once for a part, and once by
+            // what it changes.
+            own += 6 * now.len();
+        }
         Ok(self.limits.idle + u64::try_from(2 * gained + own)?)
     }
 
     /// One walk from the source, cut after `cut` replies.
     fn walk(&mut self, cut: u64, tally: &mut Tally) -> Outcome<Walk> {
         let (root, asker) = (self.w.project, self.asker);
-        let source = self.w.mesh.node(self.hostile)?.key();
+        let source = self.w.mesh.node(self.source)?.key();
         let was = records(&self.w, asker)?;
         let space = self.dice.pick(&[1, 300, 3_000, 100_000])?;
         let before = HOLDS.get();
@@ -732,10 +838,12 @@ impl Case {
             .map(|(_, (_, size))| size)
             .sum();
         let most = MEMORY * (more + 2 * self.limits.unproved) + 64 * 1024;
-        if left > most {
+        if left > most && !self.is_believed() {
             return Err(format!("{left} bytes of memory of {most}").into());
         }
-        tally.memory = tally.memory.max(100 * left / most);
+        if !self.is_believed() {
+            tally.memory = tally.memory.max(100 * left / most);
+        }
         tally.replies += replies;
         tally.most = tally.most.max(replies);
         tally.end(walk.end());
@@ -752,9 +860,93 @@ impl Case {
         })
     }
 
+    /// Any ask of the root, of what is held, of the other root, or far away.
+    fn ask(&mut self) -> Outcome<Ask> {
+        let one = EntityRef {
+            ty: note().plain(),
+            id: "a".into(),
+        };
+        let all = [
+            Part::Evidence,
+            Part::Mine,
+            Part::All,
+            Part::Of(Scope::Root),
+            Part::subject(&note(), &Subject::Entity("a".into())),
+            Part::Under(one),
+        ];
+        let parts = self.many(5, |case| case.dice.pick(&all))?;
+        let root = self.w.project;
+        if self.dice.chance(40) {
+            let after = self.head()?.chain;
+            let until = self.head()?.chain;
+            return Ok(Ask::Entries {
+                root,
+                bare: self.dice.chance(20),
+                after: self.dice.chance(30).then_some(after),
+                until: self.dice.chance(30).then_some(until),
+                tips: self.many(5, |case| {
+                    let head = case.head()?;
+                    Ok((head.chain, head.entry))
+                })?,
+                parts,
+            });
+        }
+        let runs = self.many(4, |case| {
+            let head = case.head()?;
+            let from = Sequence::new(u64::try_from(1 + case.dice.below(4))?);
+            let from = from.ok_or("a number")?;
+            Ok((head.chain, vec![(from, from.max(head.number))]))
+        })?;
+        let runs: BTreeMap<_, _> = runs.into_iter().collect();
+        let id = |case: &mut Self| Ok(case.head()?.entry);
+        Ok(Ask::Named {
+            root,
+            parts,
+            places: self.dice.chance(50),
+            runs: runs.into_iter().collect(),
+            lacks: self.many(5, id)?,
+            rests: self.many(5, id)?,
+        })
+    }
+
+    /// The asker and its twin give the same answer to whoever asks.
+    fn check_answers(&mut self, tally: &mut Tally) -> Outcome {
+        for _ in 0..6 {
+            let who = self
+                .dice
+                .pick(&[self.honest, self.reader, self.hostile, self.friend.0])?;
+            let key = self.w.mesh.node(who)?.key();
+            let ask = self.ask()?.encode();
+            let space = self.dice.pick(&[1, 900, 100_000])?;
+            let here = self.w.mesh.node_mut(self.asker)?.serve(&key, &ask, space)?;
+            let there = self.w.mesh.node_mut(self.twin)?.serve(&key, &ask, space)?;
+            if here != there {
+                let [ask, here, there] = [
+                    format!("{:?}", Ask::decode(&ask)),
+                    format!("{:?}", Reply::decode(&here)),
+                    format!("{:?}", Reply::decode(&there)),
+                ];
+                return Err(format!("to {ask} it answers {here}, and its twin {there}").into());
+            }
+            tally.answers += u64::from(Reply::decode(&here)? != Reply::Nothing);
+        }
+        Ok(())
+    }
+
     fn check_disk(&self, before: usize, tally: &mut Tally) -> Outcome {
         let held = records(&self.w, self.asker)?;
+        if held.contains_key(&self.person.header().id()) {
+            return Err("it took what only the other root waits for".into());
+        }
         let own = |id: &EntryId| !self.known.contains(id);
+        let twin = records(&self.w, self.twin)?;
+        let is_kept = |entry: &Entry| twin.contains_key(&entry.header().id());
+        if self.foreign.iter().any(is_kept) {
+            return Err("an entry of another root is kept".into());
+        }
+        if self.is_believed() {
+            return Ok(());
+        }
         let unproved: usize = held
             .iter()
             .filter(|(id, _)| own(id) && !self.is_let(id))
@@ -763,11 +955,6 @@ impl Case {
         if unproved > self.limits.unproved {
             let most = self.limits.unproved;
             return Err(format!("{unproved} bytes are kept of the source, of {most}").into());
-        }
-        let twin = records(&self.w, self.twin)?;
-        let is_kept = |entry: &Entry| twin.contains_key(&entry.header().id());
-        if self.foreign.iter().any(is_kept) {
-            return Err("an entry of another root is kept".into());
         }
         // What is true, the room for the rest with a note for each entry, one
         // note for each key that something names, and one place.
@@ -797,6 +984,7 @@ impl Case {
             };
             self.walk(cut, tally)?;
             self.check_disk(before, tally)?;
+            self.check_answers(tally)?;
             if self.dice.chance(30) {
                 self.w.mesh.restart(self.asker)?;
                 self.w.mesh.restart(self.twin)?;
@@ -874,6 +1062,9 @@ impl Case {
             && one != other
         {
             return Err("it asks an honest source for something else than its twin".into());
+        }
+        if self.is_believed() {
+            return Ok(());
         }
         let (one, other) = (self.w.mesh.node(self.asker)?, self.w.mesh.node(clean)?);
         let mut has_forks = false;
@@ -1011,8 +1202,8 @@ fn whatever_is_drawn_a_walk_costs_what_its_rule_says() -> Outcome {
     }
     assert!(failures.is_empty(), "{} histories fail", failures.len());
     if first == 0 && histories >= DEFAULT_HISTORIES {
-        assert_eq!(all.ends.len(), 8, "every end is reached: {:?}", all.ends);
-        assert!(all.kept > 0 && all.left_out > 0);
+        assert_eq!(all.ends.len(), 9, "every end is reached: {:?}", all.ends);
+        assert!(all.answers > 0 && all.kept > 0 && all.left_out > 0);
     }
     Ok(())
 }

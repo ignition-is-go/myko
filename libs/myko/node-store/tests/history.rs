@@ -312,7 +312,8 @@ fn write_older(folder: &Path, tx: &str, fields: &[(&str, &str)]) {
         edit: Edit::Fields(FieldEdits::new(edits).unwrap()),
         authority: Authority::Relaxed,
     };
-    node.write_seen_from(root, draft, Some(origin)).unwrap();
+    node.write_seen_from(root, draft, Some(origin), None)
+        .unwrap();
     let finish = Finish {
         transaction: tx.into(),
         user: "ann".into(),

@@ -12,6 +12,7 @@ workspace = true
 tasks = ["check", "build", "test", "lint", "publish"]
 
 [dependencies]
+flume.workspace = true
 myko.workspace = true
 myko-auth.workspace = true
 serde.workspace = true
