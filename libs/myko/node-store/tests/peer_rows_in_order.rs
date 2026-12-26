@@ -253,7 +253,7 @@ impl Life {
                 let mut notes = notes.lock().unwrap();
                 notes.waiting.retain(|_, by| *by != Some(id));
             }
-            drop(told.send(stored.is_ok()));
+            let _sent = told.send(stored.is_ok());
         });
         (done, answer)
     }
