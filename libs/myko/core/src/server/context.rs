@@ -4319,9 +4319,11 @@ impl MykoServerContext {
     }
 
     /// Show rows another node wrote, in one step. `shows` is asked for each
-    /// row with the row held, so no local write of it is half made.
-    pub(super) fn show_peer_rows(
+    /// row with the row held, so no local write of it is half made. `events`
+    /// are all the rows of the step, also those that memory has already.
+    pub(super) fn show_peer_rows<'a>(
         &self,
+        events: impl Iterator<Item = &'a MEvent>,
         upserts: &[Arc<dyn AnyItem>],
         deletes: &[Arc<dyn AnyItem>],
         shows: &mut ShowsPeerRow<'_>,
@@ -4331,6 +4333,7 @@ impl MykoServerContext {
             self.registry
                 .transactions
                 .coordinate_guarded(false, access, || {
+                    events.for_each(|event| self.registry.transactions.shown(event));
                     self.emit_replace_grouped(
                         upserts,
                         deletes,

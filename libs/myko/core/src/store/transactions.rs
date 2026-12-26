@@ -191,17 +191,22 @@ impl TransactionCoordinator {
         })
     }
 
-    fn note(&self, record: &crate::server::EventRecord) {
+    /// Notes a row that another node wrote, also one that changes nothing in
+    /// memory. The store has it already, so who read before has to read again.
+    /// Call it with the gate held.
+    pub(crate) fn shown(&self, event: &crate::wire::MEvent) {
+        self.note(event, None);
+    }
+
+    fn note(&self, event: &crate::wire::MEvent, by: Option<&OperationProvenance>) {
         let watches = self.watches.lock().unwrap_or_else(PoisonError::into_inner);
         for watch in watches.iter().filter_map(Weak::upgrade) {
             let mut written = watch.written();
-            let event = &record.event;
             if let Some(id) = event.item.get("id").and_then(serde_json::Value::as_str) {
                 written
                     .rows
                     .insert(HistoryEntityKey::new(event.item_type.clone(), id));
             }
-            let by = record.provenance.as_ref();
             written
                 .users
                 .extend(by.and_then(|by| by.actor_user_id.clone()));
@@ -268,7 +273,7 @@ impl TransactionCoordinator {
         record: &crate::server::EventRecord,
         backend: Arc<dyn crate::server::Persister>,
     ) {
-        self.note(record);
+        self.note(&record.event, record.provenance.as_ref());
         if record.provenance.is_none() {
             return;
         }

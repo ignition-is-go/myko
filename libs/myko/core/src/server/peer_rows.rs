@@ -27,7 +27,7 @@
 //! | `entity_set_stats` | Counts it as a change of its type. |
 //! | Partitions | A shared row opens or closes the partition it stands for, and moves the rows whose route reads it. No row is written for that. A service that an application starts in each partition starts too, and what it writes is its own. |
 //! | Policy rows of `myko-permissions` stored as entities | Change the policy, as they do from a shared log. Nothing here asks who may write them, so the node has to. |
-//! | A checked undo | Keeps such rows out while it compares and writes. |
+//! | A checked undo | Keeps such rows out while it compares and writes. It reads the history before that, and reads it again when such a row came meanwhile. |
 //!
 //! These do not act, because the writer did it or the node did:
 //!
@@ -64,7 +64,8 @@
 //! shows. The caller of [`PeerRows::show`] knows these rows and says so. Local
 //! writes change memory and go to their store while they hold the row, and a
 //! peer's row asks while it holds it, so there is no moment between the two. A
-//! local write goes over a peer's row only when it was made after it.
+//! local write goes over a peer's row only when it was made after it. All of
+//! them take their locks in the order that `StoreRegistry::in_order` gives.
 //!
 //! The rows of one set are held together, so a local write of another row can
 //! wait for them too. A set of 1,000 rows holds it for about 0.4 ms and one of
@@ -72,6 +73,17 @@
 //!
 //! A persister is called while the row is held. It must not write to the same
 //! server from there, and it must not wait for the thread that shows rows.
+//!
+//! # What a reader can rely on
+//!
+//! [`PeerRows::show`] writes nothing, takes no place in the order of the store
+//! and waits for no flush. So hand it only rows that are on the disk already.
+//!
+//! Everybody sees such a row at once. When a local command reads it and writes
+//! something, everybody sees that too before it is stored, and only the answer
+//! to the command waits for the disk. A crash in between leaves the peer's row
+//! and takes back what the command wrote. It never leaves what the command
+//! wrote without the peer's row.
 //!
 //! [`PEER_ROWS`]: crate::saga::SagaHandler::PEER_ROWS
 
@@ -204,8 +216,9 @@ impl PeerRows {
         }
 
         let mut shown: HashMap<EntityRef, Option<Arc<dyn AnyItem>>> = HashMap::new();
+        let events = last.iter().map(|(_, event)| *event);
         self.ctx
-            .show_peer_rows(&upserts, &deletes, &mut |item, change, stored| {
+            .show_peer_rows(events, &upserts, &deletes, &mut |item, change, stored| {
                 let row = EntityRef::new(item.entity_type(), item.id());
                 if newer_here(&row.entity_type, &row.id) {
                     result.passed_over.push(row);
