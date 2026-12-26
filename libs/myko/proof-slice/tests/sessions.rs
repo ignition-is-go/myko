@@ -4891,11 +4891,7 @@ fn the_chain_of_a_voter_needs_a_majority_though_its_key_signs_in() -> Outcome {
         let mut change = desk.change("tab", session.header().id(), field)?;
         change.writer = desk.w.mesh.node(b)?.id();
         let content = Content::Change(Box::new(change));
-        wrote.push(
-            desk.w
-                .mesh
-                .forge_with_key(&key, b, place.clone(), &content)?,
-        );
+        wrote.push(desk.w.mesh.forge_with_key(&key, b, place, &content)?);
     }
     let [one, twin] = wrote.as_slice() else {
         return Err("two entries".into());

@@ -1992,7 +1992,7 @@ fn voters_name_two_branches(history: &History, at: Who, id: &EntryId) -> Outcome
             line.insert(record.header().id());
             at = match &record.header().fields().place {
                 Place::First { .. } | Place::Transient { .. } => None,
-                Place::Next(link) => Some(link.previous()),
+                Place::Next(after) => Some(after.previous()),
             };
         }
         Ok(line)

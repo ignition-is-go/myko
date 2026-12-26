@@ -30,11 +30,11 @@ const ROOMS: [usize; 4] = [1, 400, 3_000, 200_000];
 const OWNED: usize = 3;
 
 /// Goes on with a walk to its end, or stops after `most` replies.
-fn walk(mesh: &mut Mesh, (from, to): (Who, Who), root: Root, room: usize, most: usize) -> Outcome {
+fn walk(mesh: &mut Mesh, (from, to): (Who, Who), root: Root, space: usize, most: usize) -> Outcome {
     let source = mesh.node(from)?.key();
     let mut walk = mesh.node(to)?.walk(root, source)?;
     for _ in 0..most {
-        if mesh.step(&mut walk, from, to, room, |_| ())?.is_none() {
+        if mesh.step(&mut walk, from, to, space, |_| ())?.is_none() {
             break;
         }
     }
@@ -109,9 +109,9 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
     let mut failures = Vec::new();
     for _ in 0..dice.below(8) {
         let from = dice.pick(&[whole, some])?;
-        let (root, room) = (dice.pick(&roots)?, dice.pick(&ROOMS)?);
+        let (root, space) = (dice.pick(&roots)?, dice.pick(&ROOMS)?);
         let most = dice.pick(&[1, 3, 10, usize::MAX])?;
-        walk(mesh, (from, walker), root, room, most)?;
+        walk(mesh, (from, walker), root, space, most)?;
         if dice.chance(20) {
             mesh.restart(walker)?;
         }
