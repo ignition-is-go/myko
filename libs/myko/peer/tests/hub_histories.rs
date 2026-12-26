@@ -28,7 +28,7 @@ use myko_entry::{
     Payload, PrincipalId, Removal, Removed, Root, Scope, Seen, Statement, Subject, WallTime,
 };
 use myko_journal::Journal as _;
-use myko_node::{Draft, WriteError};
+use myko_node::{Draft, Verdict, WriteError};
 use myko_peer::{About, Channel, LinkId, Options};
 use myko_proof_slice::note;
 
@@ -366,7 +366,7 @@ impl History {
             if let Some(at) = to {
                 self.net.release(at)?;
                 self.revive(at)?;
-                self.check_claims(at)?;
+                self.check_claims(at, tally)?;
                 tally.add("releases", 1);
             }
         }
@@ -439,8 +439,9 @@ impl History {
     }
 
     /// A node that is sure of an answer holds no header that hides a change
-    /// of it.
-    fn check_claims(&self, at: usize) -> Outcome {
+    /// of it, but for those of signers whose right is gone. It names their
+    /// chains, and what they hide would change nothing.
+    fn check_claims(&self, at: usize, tally: &mut Tally) -> Outcome {
         let node = self.net.node(at)?;
         let hub = self.net.seats.get(at).and_then(|seat| seat.hub.as_ref());
         for root in [self.project, self.owner] {
@@ -455,17 +456,62 @@ impl History {
             if matches!(part, Part::Under(_)) || !node.gaps(&self.project, part)?.is_empty() {
                 continue;
             }
-            for (id, is_whole) in self.net.stored(at)? {
-                if is_whole {
-                    continue;
-                }
-                if let Some(Content::Change(change)) = self.made.get(&id).and_then(content_of)
-                    && part_has(part, &change)
-                {
-                    return Err(format!("{at} is sure of {part:?} and lacks {id}").into());
+            let stored = self.net.stored(at)?;
+            let hidden: Vec<_> = stored
+                .iter()
+                .filter(|(_, is_whole)| !is_whole)
+                .filter_map(|(id, _)| self.made.get(id))
+                .filter(|entry| {
+                    matches!(content_of(entry), Some(Content::Change(change))
+                        if part_has(part, &change))
+                })
+                .collect();
+            if !hidden.is_empty() {
+                self.check_left_out(at, part, &hidden, tally)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives a copy of the node what these headers hide, and fails when any of
+    /// it counts there or the answer is another one.
+    fn check_left_out(
+        &self,
+        at: usize,
+        part: &Part,
+        hidden: &[&Entry],
+        tally: &mut Tally,
+    ) -> Outcome {
+        let project = self.project;
+        let mut whole = self.net.copy_of(at)?;
+        for entry in hidden {
+            whole.receive(&Delivery::Full((*entry).clone()).encode())?;
+        }
+        let answer = self.net.node(at)?.list(project, part)?;
+        for entry in hidden {
+            let id = entry.header().id();
+            let verdict = whole.verdict_of(&id)?;
+            let is_named = answer.left_out.contains(&entry.header().chain());
+            if !is_named || !matches!(verdict, Some(Verdict::NotInForce(_))) {
+                return Err(format!(
+                    "{at} is sure of {part:?} and lacks {id}, which is {verdict:?} there"
+                )
+                .into());
+            }
+        }
+        if whole.list(project, part)?.value != answer.value {
+            return Err(format!("{at} is sure of {part:?} and lists something else").into());
+        }
+        for id in NOTES {
+            for field in ["title", "in"] {
+                let subject = entity(id);
+                let shown = self.net.node(at)?.shown(project, &note(), &subject, field);
+                if whole.shown(project, &note(), &subject, field).value != shown.value {
+                    return Err(format!("{at} is sure of {part:?} and shows another {id}").into());
                 }
             }
         }
+        tally.add("sure without what a lost right wrote", 1);
         Ok(())
     }
 
@@ -527,7 +573,7 @@ impl History {
             }
         }
         for at in 0..self.net.seats.len() {
-            self.check_claims(at)?;
+            self.check_claims(at, tally)?;
         }
         Ok(())
     }
@@ -810,6 +856,7 @@ fn hubs_agree_whatever_happens_between_them() -> Outcome {
     let mut kinds: BTreeMap<String, (usize, &str)> = BTreeMap::new();
     for failure in &failures {
         let last = failure.lines().last().unwrap_or_default();
+        println!("{}: {last}", failure.lines().next().unwrap_or_default());
         let kind = last.chars().filter(|one| !one.is_ascii_hexdigit()).take(60);
         let such = failure.lines().next().unwrap_or_default();
         let (count, _) = kinds.entry(kind.collect()).or_insert((0, such));
@@ -829,7 +876,7 @@ fn hubs_agree_whatever_happens_between_them() -> Outcome {
 /// out that few others need.
 #[test]
 fn histories_that_found_faults() -> Outcome {
-    for number in [2102, 7309, 8195, 23090, 431_687, 446_431] {
+    for number in [2102, 7309, 8195, 23090, 431_687, 446_431, 18_002_586] {
         run(number, &mut Tally::default())?;
     }
     Ok(())

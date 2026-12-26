@@ -222,6 +222,12 @@ fn above(id: &str, named: Option<&[u8]>) -> Option<EntityRef> {
     })
 }
 
+fn build() -> Build {
+    Build::opaque()
+        .reading("proof-slice-notes", 9)
+        .contained(&note(), Some("in"), Arc::new(above))
+}
+
 pub fn options() -> Options {
     Options {
         // The queues of a test lose nothing, so a refresh would only hide
@@ -288,15 +294,10 @@ impl Net {
         random.fill(&mut run);
         let clock = Rc::clone(&self.clock);
         let seat = self.seat(at)?;
-        let build = Build::opaque().reading("proof-slice-notes", 9).contained(
-            &note(),
-            Some("in"),
-            Arc::new(above),
-        );
         let mut hub = Hub::open(
             Identity::first(Keypair::from_seed(&seat.seed)),
             seat.disk.clone(),
-            build,
+            build(),
             Env {
                 clock: Box::new(Hand(clock)),
                 entropy: Box::new(random),
@@ -667,6 +668,18 @@ impl Net {
                 (record.header().id(), is_whole)
             })
             .collect())
+    }
+
+    /// A node on a copy of what the disk of `at` holds.
+    pub fn copy_of(&self, at: usize) -> Outcome<Node<MemoryJournal, Keypair>> {
+        let seat = self.seats.get(at).ok_or("no such seat")?;
+        let env = Env {
+            clock: Box::new(Hand(Rc::clone(&self.clock))),
+            entropy: Box::new(Random(Dice(77))),
+        };
+        let identity = Identity::first(Keypair::from_seed(&seat.seed));
+        let journal = seat.disk.0.borrow().journal.clone();
+        Ok(Node::open(identity, journal, build(), env)?)
     }
 
     pub fn frames_of(&self, kind: &str) -> u64 {
