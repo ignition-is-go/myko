@@ -93,8 +93,11 @@ struct Watched {
 }
 
 impl Persister for Watched {
-    fn persist(&self, _event: MEvent) -> Result<(), PersistError> {
-        panic!("a write came without the ones it was made with");
+    fn persist(&self, event: MEvent) -> Result<(), PersistError> {
+        Err(PersistError {
+            entity_type: event.item_type.to_string().into(),
+            message: "a write came without the ones it was made with".into(),
+        })
     }
 
     fn persist_record(&self, record: EventRecord) -> Result<(), PersistError> {
@@ -433,11 +436,11 @@ fn write(life: &Life, draws: &Draws, thread: u64, step: u64) {
                 let ctx = command(server, "ann", &Uuid::new_v4().to_string());
                 let id = format!("e{}", n()).as_str().into();
                 let value = i64::try_from(step).unwrap();
-                ctx.emit_set(&EditedRow { id, value }).unwrap();
+                ctx.emit_set(&EditedRow { value, id }).unwrap();
                 Ok(())
             }
             _ => Ok(()),
-        })
+        });
     });
     if draws.below(40) == 0 {
         // It holds everybody out while it writes. It is refused when somebody
@@ -505,9 +508,9 @@ fn local_commands_and_peer_rows_end_in_time_and_in_one_order() {
                         life.store.flush().unwrap();
                     }
                 } else {
-                    let (shown, passed) = show(&life, &draws, step);
-                    shows.fetch_add(u64::try_from(shown).unwrap(), Ordering::SeqCst);
-                    passes.fetch_add(u64::try_from(passed).unwrap(), Ordering::SeqCst);
+                    let (new, older) = show(&life, &draws, step);
+                    shows.fetch_add(u64::try_from(new).unwrap(), Ordering::SeqCst);
+                    passes.fetch_add(u64::try_from(older).unwrap(), Ordering::SeqCst);
                 }
             }
         }));

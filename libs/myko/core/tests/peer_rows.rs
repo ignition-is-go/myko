@@ -1242,13 +1242,13 @@ struct Undoing {
 const LIMIT: Duration = Duration::from_secs(60);
 
 /// Alice changed the sheet `s` from `before` to `last`, and undoes that.
-fn undoing(before: Option<PwSheet>, last: Option<PwSheet>) -> Undoing {
+fn undoing(before: Option<PwSheet>, last: Option<&PwSheet>) -> Undoing {
     let (reads, reading) = mpsc::sync_channel(1);
     let (read_on, go_on) = mpsc::channel();
     let count = Arc::new(AtomicU64::new(0));
     let history = History {
         before,
-        last: last.clone(),
+        last: last.cloned(),
         count: Arc::clone(&count),
         reads,
         go_on: Mutex::new(go_on),
@@ -1261,7 +1261,7 @@ fn undoing(before: Option<PwSheet>, last: Option<PwSheet>) -> Undoing {
     };
     let (ctx, _sagas) = context_with(Arc::new(keeps), Some(Arc::new(history)));
     let peers = ctx.peer_rows();
-    if let Some(last) = &last {
+    if let Some(last) = last {
         peers.show(&[set(last)], |_, _| false).expect("show");
     }
     let identity = AuthenticatedIdentity {
@@ -1320,7 +1320,7 @@ impl Undoing {
 #[test]
 fn a_checked_undo_lets_rows_of_peers_in_while_it_reads_and_not_while_it_writes() {
     let _serial = SERIAL.lock();
-    let undo = undoing(Some(sheet("s", "old")), Some(sheet("s", "new")));
+    let undo = undoing(Some(sheet("s", "old")), Some(&sheet("s", "new")));
     undo.reading.recv_timeout(LIMIT).expect("the undo reads");
     let shown = undo.show(vec![set(&paper("a"))]).recv_timeout(LIMIT);
     assert_eq!(shown.expect("it waits for the undo").shown, 1);
@@ -1355,7 +1355,7 @@ fn a_checked_undo_reads_again_when_a_peer_wrote_its_row_while_it_read() {
     ];
     for (before, last, peer) in cases {
         let text = last.as_ref().map(|sheet| sheet.text.clone());
-        let undo = undoing(before, last);
+        let undo = undoing(before, last.as_ref());
         undo.reading.recv_timeout(LIMIT).expect("the undo reads");
         let shown = undo.show(vec![peer]).recv_timeout(LIMIT).expect("shown");
         assert_eq!((shown.shown, shown.unchanged), (0, 1));
