@@ -174,6 +174,27 @@ pub fn session_holds<'a>(
     Set::of(kept, now, providers).session_holds(id)
 }
 
+/// The entries past a fork that stand by the word of voters who are no majority,
+/// since no other voter contradicts them.
+#[must_use]
+pub fn kept_by_one_voter<'a>(
+    kept: impl IntoIterator<Item = &'a Durable>,
+    now: WallTime,
+    providers: &[Provider],
+) -> Vec<EntryId> {
+    let set = Set::of(kept, now, providers);
+    let is_kept = |one: &&One| {
+        let owner = set.owner(one.root).and_then(|owner| set.principal(owner));
+        set.past_a_fork(one)
+            && owner.is_some_and(|owner| set.speaking_for(one, owner) <= owner.nodes.voters() / 2)
+            && matches!(
+                set.stands(one),
+                Plain::Final | Plain::Covered | Plain::ForNow
+            )
+    };
+    set.all.values().filter(is_kept).map(|one| one.id).collect()
+}
+
 /// Whether a voter that holds this set and reads this clock accepts the proof
 /// in the entry `id`.
 #[must_use]

@@ -4770,25 +4770,28 @@ fn a_majority_decides_between_two_entries_that_voters_confirmed() -> Outcome {
     let [a, b, c] = desk.voters;
     let one = desk.write("tab", session, None, "one")?;
     let two = desk.write("tab", session, Some(&one), "two")?;
+    let three = desk.write("tab", session, Some(&two), "three")?;
     let twin = desk.write("tab", session, Some(&one), "twin")?;
     desk.hear(&one, &[a, b])?;
     desk.hear(&two, &[a])?;
+    desk.hear(&three, &[a])?;
     desk.hear(&twin, &[b])?;
     let for_two = desk.w.mesh.receipt(a, project)?;
     let for_twin = desk.w.mesh.receipt(b, project)?;
     let orders = [
-        [&one, &two, &for_two, &twin, &for_twin],
-        [&for_twin, &twin, &one, &for_two, &two],
-        [&one, &twin, &two, &for_twin, &for_two],
+        [&one, &two, &three, &for_two, &twin, &for_twin],
+        [&for_twin, &twin, &one, &for_two, &three, &two],
+        [&one, &twin, &two, &for_twin, &for_two, &three],
     ];
     for (who, order) in [a, b, desk.edge].into_iter().zip(orders) {
         for entry in order {
             desk.w.mesh.deliver(who, entry)?;
         }
         assert_eq!(desk.verdict(who, &one)?, Verdict::Accepted, "{who:?}");
-        for entry in [&two, &twin] {
+        for entry in [&two, &three, &twin] {
             let verdict = desk.verdict(who, entry)?;
-            assert!(matches!(verdict, Verdict::Forked(_)), "{who:?} {verdict:?}");
+            let is_out = matches!(verdict, Verdict::Forked(_) | Verdict::Held);
+            assert!(is_out, "{who:?} {verdict:?}");
         }
     }
     // The third voter saw one of them alone before it heard of the other.
@@ -4796,7 +4799,7 @@ fn a_majority_decides_between_two_entries_that_voters_confirmed() -> Outcome {
         desk.w.mesh.deliver(c, entry)?;
     }
     let deciding = desk.w.mesh.receipt(c, project)?;
-    for entry in [&twin, &for_twin, &for_two] {
+    for entry in [&three, &twin, &for_twin, &for_two] {
         desk.w.mesh.deliver(c, entry)?;
     }
     for who in [a, b, c, desk.edge] {

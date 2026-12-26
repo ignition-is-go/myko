@@ -12,9 +12,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use myko_entry::{Access, ChainId, Durable, EntryId, Grant, Holder, Part, Root, Scope, Statement};
-use myko_journal::MemoryJournal;
-use myko_node::{Awaiting, Gap, Verdict};
+use myko_entry::{
+    Access, ChainId, Delivery, Durable, EntryId, Grant, Holder, Part, Root, Scope, Signer,
+    Statement,
+};
+use myko_journal::{Journal, MemoryJournal};
+use myko_node::{Awaiting, Gap, Node, Verdict};
 use myko_proof_slice::{
     Mesh, Outcome, Who,
     plain::{Plain, plain_with},
@@ -126,8 +129,21 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
     }
     for (id, plain) in plainly.iter().filter(|(id, _)| of_the_roots.contains(id)) {
         let said = mesh.node(walker)?.standing_of(id)?;
+        // A removal that waits can name an entry of a stranger. No source gives
+        // that one, so the walker cannot tell that it is nothing to this entry.
+        // It accepts the same, is less sure, and says which entry it lacks.
+        let is_of_a_stranger = |lacks: EntryId| -> Outcome<bool> {
+            let standing = mesh.node(whole)?.standing_of(&lacks)?;
+            let is_nothing = standing.is_none_or(|it| !it.in_chain);
+            Ok(is_nothing && mesh.node(walker)?.standing_of(&lacks)?.is_none())
+        };
+        let lacks = said.as_ref().and_then(|said| said.lacks);
+        let is_unsure = lacks.map(is_of_a_stranger).transpose()? == Some(true);
         match said.as_ref().map(Plain::of) {
             Some(said) if said == *plain => tally.count("walked: judged as by one that saw all"),
+            Some(Plain::Covered | Plain::ForNow) if *plain == Plain::Final && is_unsure => {
+                tally.count("walked: less sure for an entry of a stranger");
+            }
             // Nobody asks a source for what proves nothing.
             None if matches!(plain, Plain::Waiting) => tally.count("walked: not given"),
             _ => failures.push(format!(
@@ -205,9 +221,18 @@ fn asked_by_a_guest(
             Verdict::Withheld | Verdict::Pending(_) if !gaps.is_empty() => {
                 tally.count("walked: a guest waits for something else");
             }
+            // It says that of the header alone, and says too that it lacks it.
+            Verdict::Forked(_) | Verdict::Held if !gaps.is_empty() && !is_whole(node, &id)? => {
+                tally.count("walked: a guest holds back a header past a fork");
+            }
             Verdict::Refused(_) if is_refused => tally.count("walked: refused by a guest too"),
             _ => failures.push(format!("a guest judged {id}: {said:?}")),
         }
     }
     Ok(failures)
+}
+
+fn is_whole<J: Journal, S: Signer>(node: &Node<J, S>, id: &EntryId) -> Outcome<bool> {
+    let record = node.journal().entry(id)?;
+    Ok(record.is_some_and(|record| matches!(record.delivery(), Delivery::Full(_))))
 }

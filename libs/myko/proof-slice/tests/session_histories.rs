@@ -59,7 +59,8 @@ use myko_proof_slice::{
     finality::{Grown, grow},
     head_of, note,
     plain::{
-        Plain, accepted_on_withdrawn, next_receipt_with, plain_with, session_holds, voter_accepts,
+        Plain, accepted_on_withdrawn, kept_by_one_voter, next_receipt_with, plain_with,
+        session_holds, voter_accepts,
     },
     plain_undo::{PlainUndo, State},
     provider::{Provider, Said},
@@ -858,7 +859,8 @@ impl History {
         if dice.chance(45) {
             self.finish(dice, step)?;
         }
-        self.proved(dice, step, (id, at), proved)
+        self.proved(dice, step, (id, at), proved)?;
+        self.copy_a_key((by, at), step)
     }
 
     /// What the holder of a session's key writes in the fields that it chooses
@@ -1148,6 +1150,77 @@ impl History {
             _ => 2,
         };
         self.state(dice, (by, at), &format!("{step}: removal"), removal)?;
+        Ok(())
+    }
+
+    /// A voter confirms the newest entry of a browser, and then somebody with
+    /// a copy of its key signs another entry in the same place. Now and then a
+    /// second voter confirms that one. Random receipts all but never do this.
+    fn copy_a_key(&mut self, line: (usize, usize), step: usize) -> Outcome {
+        let Some(mut dice) = self.times.take_if(|times| times.chance(30)) else {
+            return Ok(());
+        };
+        let done = self.sign_beside(&mut dice, line, step);
+        self.times = Some(dice);
+        done
+    }
+
+    fn sign_beside(&mut self, dice: &mut Dice, (by, at): (usize, usize), step: usize) -> Outcome {
+        let Some([branch]) = self.lines.get(&(by, at)).map(Vec::as_slice) else {
+            return Ok(());
+        };
+        let Some((first, before)) = branch.split_last() else {
+            return Ok(());
+        };
+        let (first, before) = (first.clone(), before.to_vec());
+        // What was filled in badly does not open.
+        let Ok(Opened::Content(Content::Change(mut change))) = first.open() else {
+            return Ok(());
+        };
+        change.edit = relaxed("a", "title", b"beside")?.edit;
+        let root = self.root(at)?;
+        let key = self.key(by)?.public();
+        let place = match before.last().map(head_of).transpose()? {
+            None => Place::First {
+                key,
+                opens: Opens::Under(root),
+            },
+            Some(last) => Place::Next(Link::after(&last).ok_or("the chain is full")?),
+        };
+        let run = *self.cast.first().ok_or("a node")?;
+        let content = Content::Change(change);
+        let forge = &self.w.mesh;
+        let twin = forge.forge_with_key(self.key(by)?, run, place, &content)?;
+        self.confirm(dice, at, &first, step)?;
+        let mut other = before;
+        other.push(twin.clone());
+        self.lines.entry((by, at)).or_default().push(other);
+        self.made.push(Made {
+            name: format!("{step}: a second entry, by {by} under {at}"),
+            entry: twin.clone(),
+            key,
+        });
+        if dice.chance(40) {
+            self.confirm(dice, at, &twin, step)?;
+        }
+        Ok(())
+    }
+
+    /// A voter of the owner of the root `at` names `entry` and nothing else.
+    fn confirm(&mut self, dice: &mut Dice, at: usize, entry: &Entry, step: usize) -> Outcome {
+        let (by, owner) = if at < 3 {
+            (dice.below(3), self.w.owner)
+        } else {
+            (DEVICE, self.person)
+        };
+        let time = WallTime(dice.pick(&TIMES)?);
+        let heads = vec![head_of(entry)?];
+        let receipt = Receipt::new(owner, ListVersion::FIRST, self.node(by)?, heads, time)
+            .ok_or("a receipt")?;
+        let name = format!("{step}: receipt for one entry at {}", time.0);
+        self.sign(dice, (by, at), &name, |_, _, _, _| {
+            Ok(Content::Receipt(receipt))
+        })?;
         Ok(())
     }
 
@@ -2766,6 +2839,9 @@ fn run(seed: u64, size: usize, has_times: bool, tally: &mut Tally) -> Outcome {
     let now = history.w.mesh.now();
     let plainly = plain_with(&set, now, &history.providers);
     let function = standing(&set, now);
+    for _ in kept_by_one_voter(&set, now, &history.providers) {
+        tally.count("past a fork, and kept by one voter");
+    }
     for made in &history.made {
         let id = made.entry.header().id();
         for at in [one, two, three, late] {
@@ -2917,6 +2993,7 @@ fn every_node_judges_sessions_as_the_plain_function_does() -> Outcome {
             "accepted",
             "accepted for now",
             "past a fork",
+            "past a fork, and kept by one voter",
             "after the end",
             "after a removal",
             "without a proof",
