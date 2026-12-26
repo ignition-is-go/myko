@@ -1972,6 +1972,39 @@ pub fn an_undo_asks_the_history_as_often_for_many_rows_as_for_one() -> anyhow::R
     Ok(())
 }
 
+pub fn a_row_of_another_node_that_comes_while_an_undo_reads_stays() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let scene = UndoScene {
+        id: "new".into(),
+        name: "new".into(),
+    };
+    rooms.edit("alice", "make", None, &scene)?;
+    let theirs = UndoNode {
+        id: "theirs".into(),
+        scene_id: "new".into(),
+        name: "theirs".into(),
+    };
+    let peers = rooms.server.peer_rows();
+    let event = MEvent::from_item(&theirs, MEventType::SET, "peer");
+    let (shown, is_shown) = std::sync::mpsc::channel();
+    rooms.read.set(move || {
+        let _ = shown.send(ends(move || {
+            let shown = peers.show(&[event], |_, _| false)?;
+            anyhow::ensure!(shown.shown == 1, "{shown:?}");
+            Ok(())
+        }));
+    });
+    let undone = rooms.undo("alice", "make");
+    anyhow::ensure!(is_shown.recv_timeout(LIMIT)?, "the row did not come");
+    anyhow::ensure!(
+        matches!(&undone, Err(why) if why.contains("newer dependent UndoNode:theirs")),
+        "{undone:?}"
+    );
+    let left = rooms.server.entity_snapshot::<UndoNode>(&theirs.id);
+    anyhow::ensure!(left.is_some_and(|left| *left == theirs));
+    Ok(())
+}
+
 pub fn a_deletion_in_a_range_loses_only_what_went_with_it() -> anyhow::Result<()> {
     let rooms = Rooms::new()?;
     let note = |id: &str, room: &str| note(id, room, id);

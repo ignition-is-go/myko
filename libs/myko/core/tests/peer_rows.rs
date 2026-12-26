@@ -39,10 +39,11 @@ use myko::{
     request::RequestContext,
     saga::{SagaCommand, SagaContext, SagaHandler},
     server::{
-        EventRecord, HandlerRegistry, HistoryReplayProvider, MutationReplacement,
+        EventRecord, HandlerRegistry, HistoryEntityKey, HistoryReplayProvider, MutationReplacement,
         MutationRewriterRegistration, MutationValidatorRegistration, MykoServerContext,
-        MykoServerRuntime, NotLoaded, PartitionKey, PartitionSchema, PeerRowsShown, PersistError,
-        ProposedState, RelationshipManager, SagaEvent, UserTransaction,
+        MykoServerRuntime, NotLoaded, OperationProvenance, PartitionKey, PartitionSchema,
+        PeerRowsShown, PersistError, ProposedState, RelationshipManager, SagaEvent,
+        TransactionChange, TransactionHistory, UserTransaction,
         persister::{Persister, PersisterRouter},
     },
     store::StoreRegistry,
@@ -113,7 +114,7 @@ pub mod folder {
 pub mod paper {
     use myko::prelude::*;
 
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct PwPaper {
         pub text: String,
     }
@@ -1113,13 +1114,35 @@ impl Authorizer for Anyone {
     }
 }
 
-/// A history without transactions. An undo that reads it lets the test act.
-struct History {
-    reads: mpsc::SyncSender<()>,
+/// Stops a thread until the test lets it go on, and tells the test.
+struct Stop {
+    reached: mpsc::SyncSender<()>,
     go_on: Mutex<mpsc::Receiver<()>>,
 }
 
+impl Stop {
+    fn new() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, reaching) = mpsc::sync_channel(1);
+        let (release, go_on) = mpsc::channel();
+        let go_on = Mutex::new(go_on);
+        (Self { reached, go_on }, reaching, release)
+    }
+
+    fn wait(&self) {
+        self.reached.send(()).expect("the test waits");
+        self.go_on.lock().recv().expect("the test lets it go on");
+    }
+}
+
+/// A history with one transaction, in which alice made the paper `mine`. An
+/// undo that reads it stops.
+struct History(Stop);
+
 impl HistoryReplayProvider for History {
+    fn history_identity(&self) -> Option<String> {
+        Some("one".into())
+    }
+
     fn transaction_exists(&self, _tx: &str) -> Result<bool, String> {
         Ok(false)
     }
@@ -1127,12 +1150,54 @@ impl HistoryReplayProvider for History {
     fn user_transaction_page(
         &self,
         _user: &myko::identity::UserId,
-        _before_first_id: Option<i64>,
+        before_first_id: Option<i64>,
         _limit: usize,
     ) -> Result<Vec<UserTransaction>, String> {
-        self.reads.send(()).expect("the test waits");
-        self.go_on.lock().recv().expect("the test lets it go on");
-        Ok(Vec::new())
+        self.0.wait();
+        let transaction = UserTransaction {
+            transaction_id: "make".into(),
+            first_id: 1,
+        };
+        Ok(Vec::from_iter(
+            before_first_id.is_none().then_some(transaction),
+        ))
+    }
+
+    fn user_transaction_history(
+        &self,
+        user: &myko::identity::UserId,
+        tx: &str,
+        _ignored: &[Arc<str>],
+    ) -> Result<TransactionHistory, String> {
+        let mut event = set(&paper("mine"));
+        event.tx = tx.into();
+        let provenance = OperationProvenance {
+            request_tx: tx.into(),
+            actor_user_id: Some(user.clone()),
+            undo_of_tx: None,
+            unverified_client_id: None,
+            command_id: "Make".into(),
+            lineage: Vec::new(),
+        };
+        Ok(TransactionHistory {
+            transaction_id: tx.into(),
+            records: vec![EventRecord {
+                event: event.clone(),
+                provenance: Some(provenance),
+            }],
+            changes: vec![TransactionChange {
+                key: HistoryEntityKey::new(PAPER, "mine"),
+                before: None,
+                last: event,
+                last_id: 1,
+                latest_id: 1,
+                has_conflict: false,
+                blocking_record: None,
+            }],
+            already_undone: false,
+            complete: true,
+            predates_undo_boundary: false,
+        })
     }
 
     fn replay_to_store(
@@ -1144,16 +1209,48 @@ impl HistoryReplayProvider for History {
     }
 }
 
+/// A store that stops when it takes the removal of a paper.
+struct StopsAtRemoval(Stop);
+
+impl Persister for StopsAtRemoval {
+    fn history_identity(&self) -> Option<String> {
+        Some("one".into())
+    }
+
+    fn persist(&self, event: MEvent) -> Result<(), PersistError> {
+        if &*event.item_type == PAPER && event.change_type == MEventType::DEL {
+            self.0.wait();
+        }
+        Ok(())
+    }
+
+    fn persist_record(&self, record: EventRecord) -> Result<(), PersistError> {
+        self.persist(record.event)
+    }
+
+    fn supports_provenance(&self) -> bool {
+        true
+    }
+
+    fn wants_undo_preview(&self) -> bool {
+        true
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// An undo reads the history while everybody writes, and looks again at what
+/// it changes once it holds it. Rows of peers wait only for the latter.
 #[test]
-fn a_checked_undo_keeps_rows_of_peers_out_until_it_is_done() {
+fn a_checked_undo_keeps_rows_of_peers_out_while_it_compares_and_writes() {
     let _serial = SERIAL.lock();
-    let (reads, reading) = mpsc::sync_channel(1);
-    let (release, go_on) = mpsc::channel();
-    let history = History {
-        reads,
-        go_on: Mutex::new(go_on),
-    };
-    let (ctx, _sagas) = context_with(Arc::new(Log::default()), Some(Arc::new(history)));
+    let (reads, reading, read) = Stop::new();
+    let (writes, writing, written) = Stop::new();
+    let store = Arc::new(StopsAtRemoval(writes));
+    let (ctx, _sagas) = context_with(store, Some(Arc::new(History(reads))));
+    ctx.set(&paper("mine")).expect("set");
     let identity = AuthenticatedIdentity {
         user_id: Some("alice".into()),
         principal: Principal {
@@ -1170,20 +1267,28 @@ fn a_checked_undo_keeps_rows_of_peers_out_until_it_is_done() {
     let request = RequestContext::from_client("undo".into(), "client".into(), ctx.host_id)
         .with_auth(Some(AuthSession::new(identity, Arc::new(Anyone))));
     let command = CommandContext::new("Undo".into(), Arc::new(request), Arc::new(ctx.clone()));
-    let peers = ctx.peer_rows();
+    let limit = Duration::from_secs(10);
+    let show = |id: &str| {
+        let (peers, row) = (ctx.peer_rows(), set(&paper(id)));
+        let (shown, done) = mpsc::channel();
+        std::thread::spawn(move || shown.send(peers.show(&[row], |_, _| false).is_ok()));
+        done
+    };
     std::thread::scope(|scope| {
         let undo = scope.spawn(|| undo_latest_matching(command, |_, _| Ok(true)));
-        reading.recv().expect("the undo reads");
-        let (shown, done) = mpsc::channel();
-        scope.spawn(move || shown.send(peers.show(&[set(&paper("a"))], |_, _| false).is_ok()));
-        let early = done.recv_timeout(Duration::from_millis(200));
-        let there = has(&ctx, PAPER, "a");
-        release.send(()).expect("the undo waits");
-        assert!(
-            early.is_err() && !there,
-            "a row came in the middle of an undo"
-        );
-        assert!(undo.join().expect("undo").expect("undo").is_none());
-        assert_eq!(done.recv_timeout(Duration::from_secs(10)), Ok(true));
+        reading.recv_timeout(limit).expect("the undo reads");
+        let early = show("a").recv_timeout(limit);
+        read.send(()).expect("the undo waits");
+        writing.recv_timeout(limit).expect("the undo writes");
+        let late = show("b");
+        let kept_out = late.recv_timeout(Duration::from_millis(200)).is_err();
+        let there = has(&ctx, PAPER, "b");
+        written.send(()).expect("the undo waits");
+        assert_eq!(early, Ok(true), "a row waited for a read");
+        assert!(kept_out && !there, "a row came in the middle of an undo");
+        let undone = undo.join().expect("undo").expect("undo").expect("one");
+        assert_eq!(undone.events_applied, 1);
+        assert_eq!(late.recv_timeout(limit), Ok(true));
     });
+    assert!(!has(&ctx, PAPER, "mine") && has(&ctx, PAPER, "a") && has(&ctx, PAPER, "b"));
 }

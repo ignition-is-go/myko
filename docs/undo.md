@@ -35,7 +35,7 @@ Three limits are known:
 
 ## Rows of other nodes
 
-`PeerRows::show` puts a shared row of another node into memory. No undo changes or removes such a row. One that depends on a row whose creation is undone refuses the undo as a newer dependent. One that replaced or removed what the transaction wrote refuses it too, because no recorded edit left the value that is there. An undo goes over a peer's row only when that has the same value as the transaction left.
+`PeerRows::show` puts a shared row of another node into memory. No undo changes or removes such a row. One that depends on a row whose creation is undone refuses the undo as a newer dependent. One that replaced or removed what the transaction wrote refuses it too, because no recorded edit left the value that is there. An undo goes over a peer's row only when that has the same value as the transaction left. Such rows can come in while an undo reads the history. They wait while it compares and writes, so it sees every one that came before.
 
 The history of a node's journal reads one chain. While the journal holds entries of another node, it answers nothing, and every undo is refused.
 

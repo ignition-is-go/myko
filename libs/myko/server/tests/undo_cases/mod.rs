@@ -1599,6 +1599,7 @@ macro_rules! for_each_undo_case {
             a_write_in_a_room_that_an_undo_is_closing_is_refused
             a_removal_of_what_a_creation_made_is_a_later_change
             an_undo_leaves_what_another_node_wrote
+            a_row_of_another_node_that_comes_while_an_undo_reads_stays
             a_row_that_is_gone_is_found_once
         }
     };
