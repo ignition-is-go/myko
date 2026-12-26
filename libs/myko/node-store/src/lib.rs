@@ -112,6 +112,9 @@
 //! [`Readers`] of the program that runs. A program without the reader does not
 //! offer the transaction, and refuses to undo it.
 //!
+//! A replay leaves out rows that this program does not read exactly, and rows
+//! of types that the server does not have. It logs how many of which type.
+//!
 //! # Closing
 //!
 //! [`NodeStore::close`] goes on for as long as writes reach the disk. When
@@ -121,6 +124,11 @@
 //! longer than the disk's slowest commit. A server logs that at ERROR, and `MykoServer::run` returns the error.
 //! A second signal to a server that closes its store is logged and changes
 //! nothing.
+//!
+//! A start that is stopped has nothing to close. What it notes of the forms of
+//! its types is in one commit, so the next start finds all of it or nothing.
+//! A read of the history that a close cuts short says that the store is closed,
+//! and never that a row does not read.
 //!
 //! After the last commit it lets go of the history index and of the journal,
 //! and each has the same limit. For a store with 1,000,000 rows that took 0.3

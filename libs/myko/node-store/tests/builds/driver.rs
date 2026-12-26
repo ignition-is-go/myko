@@ -2,7 +2,7 @@
 //! in each line it reads and answers each with one line of JSON.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead, Write},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -32,7 +32,9 @@ use myko::{
     prelude::EventPublishing as _,
     report::EntityTreeExport,
     request::RequestContext,
-    server::DurableStore,
+    server::{
+        DurableStore, HistoryFilter, HistoryReplayProvider, HistoryUpdate,
+    },
     stored,
     wire::QueryWindow,
 };
@@ -108,6 +110,78 @@ fn open(folder: &str) -> Result<(Open, Value), String> {
         "health": format!("{:?}", store.persister().health().trouble()),
     });
     Ok((Open { store, server }, answer))
+}
+
+/// What a feed gives, a line for each change, until it has all or is closed.
+fn fed(history: &dyn HistoryReplayProvider, until_closed: bool) -> (Vec<String>, String) {
+    let mut lines = Vec::new();
+    let mut feed = match history.subscribe_history(HistoryFilter::default()) {
+        Ok(feed) => feed,
+        Err(error) => return (lines, error),
+    };
+    loop {
+        match feed.poll(Duration::from_millis(1)) {
+            Ok(HistoryUpdate::Rows(rows)) => lines.extend(rows.into_iter().map(|row| {
+                let event = row.event.map(|event| event.event.item.clone());
+                format!("{} {event:?}", row.id)
+            })),
+            Ok(HistoryUpdate::CaughtUp { .. }) if !until_closed => return (lines, String::new()),
+            Ok(_) => {}
+            Err(error) => return (lines, error),
+        }
+    }
+}
+
+/// Reads the history on several threads for as long as it answers, and closes
+/// the store after `delay`. Answers with what each kind of read said.
+fn close_while_read(open: Open, until: &str, delay: Duration) -> Result<Value, String> {
+    let Open { store, server } = open;
+    store.flush()?;
+    let history = store.history().ok_or("no history")?;
+    let whole = fed(&*history, false).0;
+    let registry = Arc::clone(&server.ctx().handler_registry);
+    let replays = || -> Result<Value, String> {
+        let then = history.replay_to_store(until, &registry)?;
+        let mut rows: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+        for ty in registry.entity_types() {
+            for (id, item) in then.get(ty).into_iter().flat_map(|all| all.snapshot()) {
+                rows.entry(ty.to_string())
+                    .or_default()
+                    .insert(id.to_string(), item.to_value());
+            }
+        }
+        Ok(json!(rows))
+    };
+    let offers = || -> Result<Value, String> {
+        let page = history.user_transaction_page(&"ann".into(), None, 200)?;
+        Ok(page.iter().map(|one| json!(one.transaction_id)).collect())
+    };
+    let all = |read: &dyn Fn() -> Result<Value, String>| {
+        let mut said = BTreeSet::new();
+        loop {
+            match read() {
+                Ok(value) => drop(said.insert(value.to_string())),
+                Err(error) => return json!({ "said": said, "error": error }),
+            }
+        }
+    };
+    let first = (replays()?, offers()?);
+    let (replayed, offered, fed, closed) = std::thread::scope(|scope| {
+        let replayed = scope.spawn(|| all(&replays));
+        let offered = scope.spawn(|| all(&offers));
+        let fed = scope.spawn(|| fed(&*history, true));
+        std::thread::sleep(delay);
+        let closed = store.close();
+        (replayed.join(), offered.join(), fed.join(), closed)
+    });
+    closed?;
+    let fed = fed.map_err(|_| "a reader panicked")?;
+    Ok(json!({
+        "whole": { "replay": first.0.to_string(), "offered": first.1.to_string(), "feed": whole },
+        "replay": replayed.map_err(|_| "a reader panicked")?,
+        "offered": offered.map_err(|_| "a reader panicked")?,
+        "feed": { "said": fed.0, "error": fed.1 },
+    }))
 }
 
 fn answer(open_store: &mut Option<Open>, line: &str) -> Result<Value, String> {
@@ -206,6 +280,11 @@ fn answer(open_store: &mut Option<Open>, line: &str) -> Result<Value, String> {
             };
             drop(server);
             store.close().map(|()| Value::Null)
+        }
+        "close while read" => {
+            let open = open_store.take().ok_or("no store is open")?;
+            let delay = Duration::from_micros(command["micros"].as_u64().unwrap_or_default());
+            close_while_read(open, text("until"), delay)
         }
         "check" => stored::check_crate(text("package"), text("folder")).map(|()| Value::Null),
         "read" => {

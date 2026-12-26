@@ -378,11 +378,17 @@ fn a_row_that_arrives_at_an_older_major_or_under_an_older_name_is_taken_in() {
         // Of two rows that differ, the one under the type's name now stands.
         let other = json!({ "id": "b", "label": "new", "weight": 0 });
         let tags = json!({ "a": tag("new"), "b": other });
-        assert_eq!(found["rows"], json!({ "Ranked": ranked, "Tag": tags }));
+        assert_eq!(found["rows"], json!({ "Ranked": &ranked, "Tag": &tags }));
         assert_eq!(
             found["unregistered"],
             json!({ "fixture-notes/Tag@3": 1 }),
             "the other one stays in the journal"
+        );
+        let then = json!({ "do": "replay", "type": "Tag", "until": "2999-01-01T00:00:00Z" });
+        assert_eq!(
+            three.ask(&then).unwrap(),
+            tags,
+            "a replay takes the same one"
         );
         three.close();
     }
@@ -489,6 +495,61 @@ fn a_row_that_does_not_decode_is_counted_in_the_health() {
     let health = found["health"].as_str().unwrap();
     assert!(health.contains("holds rows back"), "{health}");
     one.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The history has rows under an earlier name, of an older major and of a type
+/// that is gone. Whoever reads it while the store closes gets all of it or
+/// hears that the store is closed.
+#[test]
+fn older_rows_are_read_whole_or_not_at_all_while_a_store_closes() {
+    let folder = folder("close-while-read");
+    let mut two = Running::start(Build::Two);
+    two.open(&folder);
+    for number in 0..60 {
+        let id = format!("r{number}");
+        for (ty, row) in [
+            ("Draft", json!({ "id": id, "body": "b", "pinned": null })),
+            ("Ranked", json!({ "id": id, "rank": "7", "note": "n" })),
+            ("Dropped", json!({ "id": id, "text": "x" })),
+        ] {
+            two.edit(&format!("{ty}-{number}"), ty, &row, false)
+                .unwrap();
+        }
+    }
+    two.ask(&json!({ "do": "flush" })).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let until = chrono::Utc::now().to_rfc3339();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    two.close();
+
+    let mut cut = 0;
+    for round in 0..number("MYKO_NODE_STORE_CLOSE_READ_ROUNDS", 40) {
+        let mut three = Running::start(Build::Three);
+        three.open(&folder);
+        let micros = round * 37_000 % 400_000;
+        let asks = json!({ "do": "close while read", "until": until, "micros": micros });
+        let found = three.ask(&asks).unwrap();
+        let whole = &found["whole"];
+        let rows: Value = serde_json::from_str(whole["replay"].as_str().unwrap()).unwrap();
+        for ty in ["Page", "Ranked"] {
+            assert_eq!(rows[ty].as_object().unwrap().len(), 60, "{ty}");
+        }
+        for kind in ["replay", "offered", "feed"] {
+            let error = found[kind]["error"].as_str().unwrap();
+            assert!(error.contains("is closed"), "{kind}: {error}");
+        }
+        for kind in ["replay", "offered"] {
+            for said in found[kind]["said"].as_array().unwrap() {
+                assert_eq!(said, &whole[kind], "{kind}");
+            }
+        }
+        let fed = found["feed"]["said"].as_array().unwrap();
+        let all = whole["feed"].as_array().unwrap();
+        assert_eq!(Some(&fed[..]), all.get(..fed.len()));
+        cut += usize::from(found["replay"]["said"] == json!([]));
+    }
+    println!("the close cut the first replay short in {cut} rounds");
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

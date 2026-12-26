@@ -520,6 +520,9 @@ fn of_another_form(name: &str) -> std::path::PathBuf {
     folder
 }
 
+/// One read of the history.
+type Read = Box<dyn FnOnce(&dyn HistoryReplayProvider) -> Result<(), String> + Send>;
+
 const NOW: &str = "2100-01-01T00:00:00Z";
 
 /// Every kind of read that looks at the form of a row is blocked by the disk.
@@ -546,7 +549,7 @@ fn a_close_lets_go_of_those_who_read_rows_of_another_form() {
 
     faults.hang_reads.store(true, Ordering::SeqCst);
     let (done, told) = flume::bounded(4);
-    let read = |call: Box<dyn FnOnce(&dyn HistoryReplayProvider) -> Result<(), String> + Send>| {
+    let read = |call: Read| {
         let (history, done) = (Arc::clone(&history), done.clone());
         std::thread::spawn(move || drop(done.send(call(&*history))));
     };

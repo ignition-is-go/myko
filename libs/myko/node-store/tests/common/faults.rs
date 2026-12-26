@@ -168,7 +168,7 @@ impl Journal for Faulty {
                 .name
                 .get(1..)
                 .is_some_and(|name| name.starts_with(b"form/")),
-            _ => false,
+            NoteEdit::Remove(_) => false,
         });
         let at_forms = *self.faults.at_forms.lock().unwrap();
         let at_forms = at_forms.filter(|_| is_of_forms);

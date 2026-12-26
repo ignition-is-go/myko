@@ -624,6 +624,20 @@ struct Found {
     collided: Vec<String>,
 }
 
+impl Found {
+    /// The row as an event of `source`, this store's server.
+    fn held(self, source: &str) -> Held {
+        let event = |row| MEvent::set_from_value(&self.ty.name, row, source);
+        Held {
+            row: self.row.map(|row| row.map(event)),
+            ty: self.ty,
+            id: self.id,
+            now: self.now,
+            collided: self.collided,
+        }
+    }
+}
+
 impl NodeStore {
     /// Opens the node whose data folder is `path`, on the redb journal in
     /// that folder, with the options the environment states. The folder is
@@ -814,19 +828,8 @@ impl NodeStore {
         let node = report.node;
         let host_id = host_id_of(&node);
         let source = host_id.to_string();
-        let held = report
-            .rows
-            .into_iter()
-            .map(|found| Held {
-                row: found
-                    .row
-                    .map(|row| row.map(|row| MEvent::set_from_value(&found.ty.name, row, &source))),
-                ty: found.ty,
-                id: found.id,
-                now: found.now,
-                collided: found.collided,
-            })
-            .collect();
+        let rows = report.rows.into_iter();
+        let held = rows.map(|found| found.held(&source)).collect();
         tracing::info!(
             node = %node,
             host_id = %host_id,
