@@ -735,6 +735,5 @@ in the table with that change already made.
 | lease | AB to BC under the holder, one restart | 20,653 | 0 s | pass | none |
 | lease | ABC to CDE under the holder | 2,251,123 | 60 s | pass | `acks-while-list-open` TWO-HOLDERS 17, `acks-add` TWO-HOLDERS 19 |
 
-106 of 106 rule breaks (a group and a part) are caught. All of it ran once more as one run over this text, four at a
-time, and passed in 19,852 s. The times above add up to more, 77,573 s with the breaks, since other work took more than
-half of the machine.
+110 of 110 rule breaks (a group and a part) are caught. All of it ran once more as one run, four at a time, and passed
+in 9,350 s. The times above are from earlier runs, when other work took more than half of the machine.
