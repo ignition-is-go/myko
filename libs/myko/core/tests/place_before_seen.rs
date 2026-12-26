@@ -361,19 +361,24 @@ fn memory_has_the_writes_of_a_row_in_the_order_of_the_store() {
 /// seats. None of those is missing in it.
 #[test]
 fn a_seat_that_is_written_during_the_first_delete_goes_with_its_room() {
-    for round in 0..40 {
+    for round in 0..20 {
         let (root, _looks) = server();
         root.batch_set(&[room("a", "a"), room("b", "b")]).unwrap();
-        let many: Vec<_> = (0..2_000)
+        let many: Vec<_> = (0..20_000)
             .map(|number| seat(&format!("b{number}"), "b", 1))
             .collect();
         root.batch_set(&many).unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                for number in 0..300 {
+                for number in 0..3_000 {
                     root.set(&seat(&format!("a{number}"), "a", 1)).unwrap();
                 }
             });
+            // The other one is at work when the index is made.
+            let seats = root.registry.get("PsSeat").unwrap();
+            while seats.snapshot().len() < 20_010 {
+                std::thread::yield_now();
+            }
             root.del(&room("b", "b")).unwrap();
         });
         root.del(&room("a", "a")).unwrap();

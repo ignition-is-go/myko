@@ -342,6 +342,38 @@ fn a_node_that_stops_in_a_group_leaves_no_part_of_it() {
     }
 }
 
+/// The write that stops the node is in the middle of a batch. What is built
+/// before it is not built again.
+#[test]
+fn a_batch_that_is_built_in_two_tries_has_each_write_once() {
+    let ends = WallTime(now().0 + 1500);
+    let (store, control, path) = with_a_grant("node-stops-in-batch", ends);
+    let _release = Release(Arc::clone(&control));
+    let persister = store.persister();
+    until("the grant did not end", || now() > ends);
+    control.set(|disk| disk.reads_left = Some(0));
+    let ids = ["b1", "b2", "mine", "b3"];
+    let writes = ids.map(|id| GroupedWrite {
+        record: EventRecord {
+            event: titled(id, "batch"),
+            provenance: None,
+        },
+        preview: None,
+    });
+    persister.persist_batch(writes.into()).unwrap();
+    until("the node did not stop", || store.status().failure.is_some());
+    let from = control.committed();
+    control.set(|disk| disk.reads_left = None);
+    until("the store did not go on", || store.flush().is_ok());
+    let held = common::changed_ids(&control.records());
+    assert!(control.committed() > from);
+    assert!(held.ends_with(&ids.map(str::to_owned)), "{held:?}");
+    assert_eq!(held.iter().filter(|id| *id == "b1").count(), 1);
+    store.close().unwrap();
+    drop((persister, store));
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
 /// The random group id of every change in the store's own chain.
 fn groups(records: &MemoryJournal) -> Vec<[u8; 16]> {
     let key = Keypair::from_seed(&[5; 32]);
