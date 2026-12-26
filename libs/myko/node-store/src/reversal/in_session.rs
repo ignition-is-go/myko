@@ -115,9 +115,11 @@ pub enum UndoRefused {
 impl From<WriteError> for UndoRefused {
     fn from(error: WriteError) -> Self {
         match error {
-            WriteError::NotAccepted(Verdict::Refused(NotKept::OutsideSessionRights)) => {
-                Self::OutsideSession
-            }
+            // The session holds, so what is no statement here is a session of
+            // another owner than this root's.
+            WriteError::NotAccepted(Verdict::Refused(
+                NotKept::OutsideSessionRights | NotKept::NotAStatement,
+            )) => Self::OutsideSession,
             WriteError::NotAccepted(
                 Verdict::Refused(NotKept::NamesNoGrant | NotKept::OutsideGrant)
                 | Verdict::NotInForce(_),

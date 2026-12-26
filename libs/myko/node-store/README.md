@@ -69,6 +69,10 @@ A person who signed in for a session goes by the same rules with other names.
 Their transaction is a session and an id, the session's key says that it is at
 its end, and each change of an undo names the entries that it takes back. So
 the person finds and undoes it from any session and at any node that holds it.
+An undo leaves what another person wrote at the same time, and what they wrote
+later is in its way, an undo of theirs too. When the session is over, the
+refusal says whether the person signed out, the time ran out or the owner
+withdrew it.
 `reversal::done_by` lists what they did and `reversal::undo` undoes it. Both
 read every entry under the root, and `history.redb` holds none of it. The module
 text of `src/reversal.rs` has the rules.

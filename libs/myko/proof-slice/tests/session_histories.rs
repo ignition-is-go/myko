@@ -2744,6 +2744,16 @@ fn setting(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// In 203397 a person asks for an undo in the session of another owner. In
+/// 210783 a voter forks its chain, and a finish rests on a page it stated.
+#[test]
+fn histories_that_disagreed_before_agree() {
+    for seed in [203_397, 210_783] {
+        let (_, failures) = span_of_histories(seed, seed + 1);
+        assert_eq!(failures, Vec::<String>::new());
+    }
+}
+
 #[test]
 fn every_node_judges_sessions_as_the_plain_function_does() -> Outcome {
     let histories = setting("MYKO_HISTORIES", DEFAULT_HISTORIES);

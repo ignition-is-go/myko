@@ -123,7 +123,7 @@ fn a_receipt_waited_for(set: &Set<'_>, entry: &EntryId) -> bool {
 /// The chains whose fork can hold `entry` back: its own, that of the
 /// statement it is written under, and those of the acceptances of that one.
 ///
-/// A change made in a session rests on every chain of the session's key, on
+/// A change or a finish made in a session rests on every chain of the session's key, on
 /// what the session rests on, and on whoever accepted the proof of any of it.
 fn rests_on_chains(set: &Set<'_>, entry: &EntryId) -> BTreeSet<ChainId> {
     let Some(kept) = set.get(entry) else {
@@ -131,19 +131,26 @@ fn rests_on_chains(set: &Set<'_>, entry: &EntryId) -> BTreeSet<ChainId> {
     };
     let mut on = BTreeSet::from([*entry]);
     let mut key = None;
-    if let Some(Content::Change(change)) = content(kept) {
-        match change.by {
-            ActsBy::Designation(_) => {}
+    let session = match content(kept) {
+        Some(Content::Change(change)) => match change.by {
+            ActsBy::Designation(_) => None,
             ActsBy::Statement(under) | ActsBy::Grant { grant: under, .. } => {
                 on.insert(under);
+                None
             }
             ActsBy::Session { session, grant, .. } => {
-                on.extend(grant.into_iter().chain([session]));
-                if let Some(Statement::Session(session)) = statement(set, &session) {
-                    on.extend([session.terms.page, session.terms.login, session.keys]);
-                    key = Some(session.terms.key);
-                }
+                on.extend(grant);
+                Some(session)
             }
+        },
+        Some(Content::FinishedInSession(finished)) => Some(finished.session),
+        _ => None,
+    };
+    if let Some(session) = session {
+        on.insert(session);
+        if let Some(Statement::Session(session)) = statement(set, &session) {
+            on.extend([session.terms.page, session.terms.login, session.keys]);
+            key = Some(session.terms.key);
         }
     }
     let speaks_for_one = |id: &EntryId| match statement(set, id) {
