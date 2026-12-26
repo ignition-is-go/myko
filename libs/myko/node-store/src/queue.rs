@@ -190,8 +190,12 @@ impl Backlog {
                 Request::WholeBegins(id) => {
                     self.wholes.insert(*id);
                 }
-                Request::WholeEnds(id, _) => {
+                Request::WholeEnds(id, finish) => {
                     self.wholes.remove(id);
+                    // Its transaction is at its end, so nothing of it lacks.
+                    if finish.is_some() {
+                        self.open.remove(id);
+                    }
                 }
                 Request::End(id) => {
                     self.open.remove(id);

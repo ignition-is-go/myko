@@ -14,10 +14,11 @@ use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use common::{
     edited::EditedRow,
-    held::{LIMIT, Release, close, note, open, open_again, spawn, titled},
+    held::{LIMIT, Release, close, cut as cut_at, note, open, open_again, spawn, titled},
     note::{StoreNote, StoreNoteId},
 };
 use myko::{
+    identity::UserId,
     server::{EventRecord, Operation, OperationProvenance},
     wire::{MEvent, MEventType},
 };
@@ -136,6 +137,50 @@ fn a_command_whose_whole_takes_long_is_one_commit() {
     unstored.wait().unwrap();
     assert_eq!(control.ids(), ["w1", "w2"]);
     assert_eq!(store.status().commits, before + 1);
+    drop(persister);
+    close(store, &path);
+}
+
+/// The whole says that the transaction is at its end, as that of an undo does.
+/// The command has all it wrote on the disk then, also when it goes on for long
+/// before it answers.
+#[test]
+fn a_command_whose_whole_ends_its_transaction_is_not_cut_after_it() {
+    let (store, control, path) = open("kept-ended-whole", PATIENT);
+    let before = store.status().commits;
+    let persister = store.persister();
+    let ((), unstored) = Operation::run(|| {
+        persister.begin_whole();
+        let record = made_by("ann", "undo", note("w1"));
+        persister.persist_record(record).unwrap();
+        persister
+            .end_whole(Some(("undo", &UserId::from("ann"))))
+            .unwrap();
+        control.until_committed(control.committed() + 1);
+        std::thread::sleep(PATIENT.gap * 5);
+    });
+    unstored.wait().unwrap();
+    assert_eq!(control.ids(), ["w1"]);
+    assert_eq!(store.status().commits, before + 1);
+    // What it writes after that is a part of its own.
+    let (cut, unstored) = Operation::run(|| {
+        persister.begin_whole();
+        persister.persist(note("w2")).unwrap();
+        persister
+            .end_whole(Some(("undo", &UserId::from("ben"))))
+            .unwrap();
+        persister.persist(note("late")).unwrap();
+        store.flush().unwrap();
+        *control.ends().last().unwrap()
+    });
+    unstored.wait().unwrap();
+    let (half, half_path) = cut_at(&control, &path, cut, "kept-ended-whole-cut");
+    let after = open_again(&half, &half_path, PATIENT);
+    let listed = after.persister().interrupted();
+    assert_eq!(listed.len(), 1);
+    let rows: Vec<_> = listed[0].rows.iter().map(|row| &*row.id).collect();
+    assert_eq!(rows, ["late"]);
+    close(after, &half_path);
     drop(persister);
     close(store, &path);
 }

@@ -2645,6 +2645,16 @@ impl<J: Journal + Send + 'static> Worker<J> {
         })
     }
 
+    /// The command wrote all of what it began. What it writes later is another
+    /// part, with an end of its own.
+    fn wrote_all(&mut self, id: OperationId) {
+        if let Some(begun) = self.begun.remove(&id)
+            && begun.in_parts
+        {
+            self.ends.push(begun.group);
+        }
+    }
+
     /// Notes that a transaction is at its end. One with no entry has nothing
     /// that could be undone, and one that is at its end stays there, so
     /// nothing is said of either.
@@ -2810,18 +2820,15 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 Ok(())
             }
             Request::WholeBegins(_) => Ok(()),
-            Request::WholeEnds(_, finish) => {
+            Request::WholeEnds(id, finish) => {
                 if let Some(finish) = finish.take() {
+                    self.wrote_all(*id);
                     self.end(finish);
                 }
                 Ok(())
             }
             Request::End(id) => {
-                if let Some(begun) = self.begun.remove(id)
-                    && begun.in_parts
-                {
-                    self.ends.push(begun.group);
-                }
+                self.wrote_all(*id);
                 self.ended_with.push(*id);
                 Ok(())
             }

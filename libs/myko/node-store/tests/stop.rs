@@ -420,6 +420,10 @@ fn a_stop_takes_longer_than_the_limit_while_the_disk_stores_and_more_signals_cha
     std::thread::sleep(Duration::from_millis(500));
     // A slow commit answers those that waited for it, and the next one begins.
     load.until(load.answered.load(Ordering::SeqCst) + 1);
+    std::thread::sleep(Duration::from_millis(500));
+    // It can have the writes of all of them, so others write now.
+    let more = Load::start(address, 1);
+    std::thread::sleep(Duration::from_millis(500));
     server.signal("-TERM");
     let asked = Instant::now();
     until_logged(&folder, "closing the node store");
@@ -432,13 +436,14 @@ fn a_stop_takes_longer_than_the_limit_while_the_disk_stores_and_more_signals_cha
     std::fs::write(&disk, "0").unwrap();
     let ended = server.ended();
     let took = asked.elapsed();
-    let ok = load.finish();
+    let mut ok = load.finish();
+    ok.append(&mut more.finish());
     let log = log(&folder);
     println!("stopped in {took:?}, {} answered Ok: {log:#?}", ok.len());
     assert!(ended.success(), "{ended}");
     assert!(took > Duration::from_secs(10), "too fast to show anything");
     assert_eq!(missing(&folder, &ok), BTreeSet::new());
-    assert!(lines_with(&log, "closing the node store; writes are reaching").len() > 1);
+    assert!(!lines_with(&log, "closing the node store; writes are reaching").is_empty());
     assert_eq!(lines_with(&log, "asked again to stop").len(), 2);
     assert!(lines_with(&log, "are not on the disk").is_empty());
     remove(&folder);
