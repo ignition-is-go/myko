@@ -390,7 +390,11 @@ pub fn link<V: View>(view: &V, kept: &Kept) -> Result<(), Verdict> {
     let Some(before) = &kept.before else {
         return Ok(());
     };
-    let previous = view.kept(before);
+    // NOTE(ts): what is held of another root tells nothing here. If it did, a
+    // source could learn by what becomes of the entry that it is held.
+    let previous = view
+        .kept(before)
+        .filter(|previous| previous.root == kept.root);
     if previous.is_some_and(|previous| {
         previous.chain != kept.chain || previous.number.next() != Some(kept.number)
     }) {

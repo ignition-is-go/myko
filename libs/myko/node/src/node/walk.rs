@@ -210,15 +210,18 @@ pub enum End {
         needs: usize,
     },
     /// The replies that may bring nothing, as [`Limits::idle`] has it, were used
-    /// up in a source that went a little further each time. It does so when it
-    /// has little room for a reply, and a receipt names a long chain that this
-    /// node may not be given. No fault of the source shows. Longer replies help,
-    /// and so does another source.
-    IdleTooSmall {
-        /// The [`Limits::idle`] to walk with next, about twice what there was.
-        /// A receipt can name a number that is far ahead of all there is, so no
-        /// number is sure to do.
-        needs: u64,
+    /// up, and in some of them the source only got a little further in numbers
+    /// that a receipt names and this node holds nothing of.
+    ///
+    /// Two causes look the same from here. The source has so little room for a
+    /// reply that it gets no further with one. Or it does not answer as it
+    /// should, and then no limit is high enough. So this names neither a fault
+    /// nor a limit. Ask another source. Longer replies help one that is honest.
+    Slow {
+        /// How many of the numbers that were asked about the source did not get
+        /// through. Whoever wrote the receipt chose how many there are, so it
+        /// may be far more than there are entries.
+        left: u64,
     },
     /// The source does not answer as a node does. Another one is worth
     /// asking.
@@ -293,6 +296,8 @@ pub struct Walk {
     skipped: bool,
     /// The bytes that there was no room for in this pass.
     unfit: usize,
+    /// Whether an entry is among that, and not only what the source says.
+    left_entry: bool,
     /// How many of the queue the next ask names at the most, by what the last
     /// reply got through.
     pace: Option<usize>,

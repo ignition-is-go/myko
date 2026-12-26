@@ -320,7 +320,7 @@ impl Case {
             Some(End::Refused) => "refused",
             Some(End::BrokenOff) => "broken off",
             Some(End::RoomTooSmall { .. }) => "room too small",
-            Some(End::IdleTooSmall { .. }) => "idle too small",
+            Some(End::Slow { .. }) => "slow",
             Some(End::Fault(fault)) => {
                 return Err(format!("{fault:?} after {replies} replies of {room}").into());
             }
@@ -374,11 +374,12 @@ impl Case {
                     limits.unproved = needs;
                     tally.grown = tally.grown.max(walks);
                 }
-                Some(End::IdleTooSmall { needs }) => {
-                    if needs <= limits.idle {
-                        return Err(format!("{needs} replies would do, and do not").into());
+                // The source is known to be honest here, so more replies help.
+                Some(End::Slow { left }) => {
+                    if left == 0 {
+                        return Err("it was slow, and nothing was left to ask".into());
                     }
-                    limits.idle = needs;
+                    limits.idle = 2 * limits.idle + 1;
                     tally.grown = tally.grown.max(walks);
                 }
                 None | Some(End::BrokenOff) => {}
@@ -469,7 +470,7 @@ fn a_source_that_answers_as_a_node_does_is_never_at_fault() -> Outcome {
     }
     assert!(failures.is_empty(), "{} histories fail", failures.len());
     if first == 0 && histories >= DEFAULT_HISTORIES {
-        for end in ["room too small", "idle too small"] {
+        for end in ["room too small", "slow"] {
             let times = all.ends.get(end).copied().unwrap_or_default();
             assert!(times > 0, "{end}: {:?}", all.ends);
         }

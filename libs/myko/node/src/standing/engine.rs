@@ -642,6 +642,9 @@ pub struct Engine {
     /// The entries of each chain that this node cannot judge yet, for want
     /// of another entry or of a build that reads them.
     unjudged: BTreeMap<ChainId, BTreeSet<EntryId>>,
+    /// The entries under each root that are refused since the statement they
+    /// name lies under another one.
+    crossed: BTreeMap<Root, BTreeSet<EntryId>>,
     dependents: Dependents,
     /// Since when this node holds each entry whose right it cannot judge, and
     /// since when it knows the fork of each forked chain, as of its start.
@@ -681,6 +684,7 @@ impl Engine {
             waits: BTreeMap::new(),
             waiting: BTreeMap::new(),
             unjudged: BTreeMap::new(),
+            crossed: BTreeMap::new(),
             dependents: Dependents::default(),
             since: BTreeMap::new(),
             forked: BTreeMap::new(),
@@ -1550,6 +1554,9 @@ impl Engine {
                 self.unjudged.remove(&chain);
             }
         }
+        if self.elsewhere(kept, &judged.standing.verdict).is_some() {
+            self.crossed.entry(kept.root).or_default().insert(id);
+        }
         self.judged.insert(id, judged);
     }
 
@@ -1657,14 +1664,69 @@ impl Engine {
         self.unjudged.get(chain).into_iter().flatten()
     }
 
-    /// Whether this node takes the founding of `root` for what it holds: the
-    /// founding of a thing that `root` owns waits for it, or an offer that was
-    /// taken, or a permitted grant names the principal it founds.
+    /// The statement that `kept`, which is judged so, names under another root.
+    /// A node that does not hold that root cannot refuse it, and waits for the
+    /// statement.
+    pub(crate) fn elsewhere(&self, kept: &Kept, verdict: &Verdict) -> Option<EntryId> {
+        if *verdict != Verdict::Refused(Refusal::NotAStatement) {
+            return None;
+        }
+        let Body::Read(content) = &kept.body else {
+            return None;
+        };
+        let named = match content {
+            Content::Change(change) => match &change.by {
+                ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => *id,
+                ActsBy::Designation(_) => return None,
+            },
+            Content::Statement(statement) => match &**statement {
+                Statement::Removal(removal) => {
+                    let Removed::Statement(id) = removal.removes;
+                    id
+                }
+                Statement::LendingAccepted(accepted) => accepted.lending,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let stated = self.facts.kept.get(&named)?;
+        (stated.root != kept.root).then_some(named)
+    }
+
+    /// The entries under `root` of which [`Engine::elsewhere`] says that.
+    pub(crate) fn crossed(&self, root: &Root) -> impl Iterator<Item = &EntryId> {
+        self.crossed.get(root).into_iter().flatten()
+    }
+
+    /// Whether something under `root` that counts names the principal: it owns
+    /// the root, holds a grant there, or lent a node to it.
+    pub(crate) fn names_principal(&self, root: &Root, id: &PrincipalId) -> bool {
+        self.owner(root).is_ok_and(|owner| owner.id == *id)
+            || self
+                .facts
+                .granting
+                .get(id)
+                .is_some_and(|roots| roots.contains(root))
+            || self.facts.lent.contains_key(&(*root, *id))
+    }
+
+    /// Whether the signer of `id` may say what it says.
+    pub(crate) fn is_permitted(&self, id: &EntryId) -> bool {
+        self.facts.permitted.contains(id)
+    }
+
+    /// Whether this node takes the founding of `root` for what it holds under
+    /// `of`, or under any root: the founding of a thing that `root` owns waits
+    /// for it, or an offer that was taken, or a permitted grant names the
+    /// principal it founds.
     ///
     /// Any key can sign an entry that names a principal, so nothing else that
     /// waits brings a founding in.
-    pub(crate) fn awaits_founding(&self, root: &Root) -> bool {
-        let is_granted = |id| self.facts.granting.contains_key(id);
+    pub(crate) fn awaits_founding(&self, root: &Root, of: Option<&Root>) -> bool {
+        let is_granted = |id| {
+            let roots = self.facts.granting.get(id);
+            roots.is_some_and(|roots| of.is_none_or(|of| roots.contains(of)))
+        };
         matches!(root, Root::Principal(id) if is_granted(id))
             || self
                 .waits
@@ -1672,6 +1734,7 @@ impl Engine {
                 .into_iter()
                 .flatten()
                 .filter_map(|id| self.facts.kept.get(id))
+                .filter(|kept| of.is_none_or(|of| kept.root == *of))
                 .any(|kept| {
                     kept.founds.is_some() || matches!(kept.statement(), Some(Statement::Lending(_)))
                 })

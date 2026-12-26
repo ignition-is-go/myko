@@ -15,8 +15,9 @@ use myko_journal::{Journal, JournalError, NoteEdit};
 
 use super::{
     BOOKMARK, CHARGED, EXTENT, End, Fault, GIVEN, Item, LABELS, LEFT_OUT, LeftOut, Limits, Owed,
-    Pass, Passed, Stage, Taken, Tally, WANTS, Walk, at_major, change_of, facts::Labels, is_of,
-    keep, merged, note_key, past,
+    Pass, Passed, Stage, Taken, Tally, WANTS, Walk, at_major, change_of,
+    facts::{Labels, first_untold},
+    is_of, keep, merged, note_key, past,
 };
 use crate::{
     node::{Draft, Node, WriteError},
@@ -122,7 +123,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 } else {
                     &mut extent.outside
                 };
-                self.add_all(into, &known.outside);
+                self.add_all(&root, into, &known.outside);
             }
             held.insert(part.clone(), extent);
         }
@@ -239,10 +240,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Adds what `from` has to `into`.
-    fn add_all(&self, into: &mut Spots, from: &Spots) {
+    fn add_all(&self, root: &Root, into: &mut Spots, from: &Spots) {
         for (chain, first, last) in from.runs() {
             into.add_run(chain, first, last, |end, start| {
-                self.joins(&chain, end, start)
+                self.joins(root, &chain, end, start)
             });
         }
         for id in from.ids() {
@@ -292,6 +293,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             bare: false,
             skipped: false,
             unfit: 0,
+            left_entry: false,
             pace: None,
             known: BTreeMap::new(),
             shared: BTreeMap::new(),
@@ -379,7 +381,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let is_sound = matches!(
             verdict,
             Verdict::Accepted | Verdict::Withheld | Verdict::Pending(_) | Verdict::Unjudged(_)
-        );
+        )
+            // It would wait if this node did not hold the other root.
+            || self.engine.elsewhere(kept, verdict).is_some();
         is_sound && self.engine.right(kept) == Right::Yes
     }
 
@@ -387,9 +391,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// node of the owner gives is kept. The two entries that say who owns a
     /// root are taken always. Their ids are known before they come.
     fn place(&mut self, walk: &mut Walk, kept: &Kept, size: usize) -> Result<Place, JournalError> {
-        let is_founding = kept
-            .founds
-            .is_some_and(|root| root == walk.root || self.engine.awaits_founding(&root));
+        let is_founding = kept.founds.is_some_and(|root| {
+            root == walk.root || self.engine.awaits_founding(&root, Some(&walk.root))
+        });
         if is_founding
             || self.engine.lists(&walk.root, &walk.source)
             || self.counts(kept, &self.engine.would(kept).verdict)
@@ -401,6 +405,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         if walk.room < size {
             walk.unfit = walk.unfit.saturating_add(size);
+            walk.left_entry = true;
             return Ok(Place::Unfit);
         }
         walk.room = walk.room.saturating_sub(size);
@@ -607,6 +612,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         walk.spent = bookmark.spent;
         walk.skipped = bookmark.skipped;
         walk.unfit = usize::try_from(bookmark.unfit).unwrap_or(usize::MAX);
+        walk.left_entry = walk.unfit > 0;
         if bookmark.again {
             walk.pass = Pass::Resumed;
         } else if !matches!(bookmark.place, Stop::Entries { after: None, .. }) {
@@ -950,9 +956,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         headers.past.extend(self.unheld_removals(root));
         for head in self.engine.reported(root) {
+            // NOTE(ts): it goes on after what an owner's node said before. So a
+            // long run that no walk gets through is behind this node all the same
+            // after some.
             if let Some(from) = self.unheld(root, head)
                 && !self.is_here(root, &head.entry)
-                && !spots.iter().all(|spots| self.is_told_of(root, spots, head))
+                && let Some(from) = spots
+                    .iter()
+                    .filter_map(|spots| first_untold(spots, head, from))
+                    .min()
             {
                 headers
                     .runs
@@ -1012,18 +1024,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
             let is_offer = matches!(kept.statement(), Some(Statement::Lending(_)));
             (is_offer || change_of(kept).is_some())
                 && self.engine.is_linked(&kept.id)
-                && waits_for_basis(
-                    self.engine
-                        .standing(&kept.id)
-                        .map(|now| now.verdict)
-                        .as_ref(),
-                )
+                && self.engine.standing(&kept.id).is_some_and(|now| {
+                    waits_for_basis(&now.verdict)
+                        || self.engine.elsewhere(kept, &now.verdict).is_some()
+                })
                 && (is_offer || parts.iter().any(|part| is_of(kept, part, followed)))
         };
         let waiting: BTreeSet<_> = self
             .engine
             .rooted(root)
             .flat_map(|chain| self.engine.unjudged(chain))
+            // NOTE(ts): what names a statement of another root is asked about as
+            // if this node did not hold that one.
+            .chain(self.engine.crossed(root))
             .filter_map(|id| self.engine.kept(id))
             .filter(waits)
             .map(|kept| kept.id)
@@ -1294,16 +1307,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
             let is_whole = unverified.is_full();
             if brought.unfit.contains(&chain) {
                 walk.unfit = walk.unfit.saturating_add(bytes.len());
+                walk.left_entry = true;
                 walk.owe(entry, is_whole);
                 continue;
             }
             // NOTE(ts): a source gives entries of the root asked for, and the
-            // foundings that something held waits for. A node that took
-            // anything else could be made to store what it never asked for.
+            // foundings that something held there waits for. A node that took
+            // anything else could be made to store what it never asked for. If
+            // it took what waits under another root, it would tell so.
             if under != Some(root)
                 && !header
                     .founds()
-                    .is_some_and(|founded| self.engine.awaits_founding(&founded))
+                    .is_some_and(|founded| self.engine.awaits_founding(&founded, Some(&root)))
             {
                 if under.is_none() && !brought.untaken.contains(&chain) {
                     brought.is_bad = true;
@@ -1444,7 +1459,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // entry is told once of each part, and once which entity it changes,
         // so the work follows what was asked and the length of the reply.
         let asked = Asked::new(&walk.asked, agreed);
-        let mut is_new = false;
+        let mut explains = false;
         if believed {
             let mut changed: BTreeMap<Part, Extent> = BTreeMap::new();
             let mut told = BTreeSet::new();
@@ -1462,10 +1477,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     .entry(part.clone())
                     .or_insert_with(|| extent.clone());
                 for item in asked.items(counts, &mut Covered::default()) {
+                    explains |= self.explains(&root, &extent.outside, &item);
                     match item {
                         Item::Run(chain, from, to) => {
                             extent.outside.add_run(chain, from, to, |end, start| {
-                                self.joins(&chain, end, start)
+                                self.joins(&root, &chain, end, start)
                             });
                         }
                         Item::Lacks(id) => extent.outside.add_id(id),
@@ -1476,7 +1492,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             changed.retain(|part, extent| {
                 self.walks.held.get(&root).and_then(|held| held.get(part)) != Some(extent)
             });
-            is_new = !changed.is_empty();
             self.note_extents(root, changed)?;
         }
         let mut new = Vec::new();
@@ -1496,15 +1511,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 walk.says = left;
             }
             if self.is_blind(what.as_ref()) {
-                self.add_all(&mut walk.blind, &at);
-            } else {
-                new.push((what.clone(), at));
+                self.add_all(&root, &mut walk.blind, &at);
+                continue;
             }
+            if believed && !explains {
+                let labels = self.walks.labels.get(&root);
+                explains = self.has_header(&root, &at, |kept| {
+                    let fork = self.engine.fork_point(&kept.chain);
+                    labels.is_some_and(|labels| labels.label(kept, fork).is_some())
+                });
+            }
+            new.push((what.clone(), at));
         }
         if believed {
             // NOTE(ts): this node keeps what an owner's node says of an entry
-            // for good. So it holds something new, though no entry came.
-            if is_new || !new.is_empty() {
+            // for good. That pays for a reply only when it explains a header
+            // that is held, since there are no more of those than were given. Of
+            // the numbers that a receipt names there is always a new one.
+            if explains {
                 walk.tally.kept = walk.tally.kept.saturating_add(1);
             }
             let notes = label_note(&root, &new).into_iter().collect();
@@ -1512,7 +1536,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         for (what, at) in &new {
             walk.labels.take(what.as_ref(), at, |chain, end, start| {
-                self.joins(chain, end, start)
+                self.joins(&root, chain, end, start)
             });
             if let Some(placing) = what {
                 let by_id = self.placed_by_id(&placing.entity);
@@ -1525,6 +1549,31 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `item`, which is said to be outside a part, has a header that is
+    /// held under `root` and that `outside` does not have.
+    fn explains(&self, root: &Root, outside: &Spots, item: &Item) -> bool {
+        let mut spots = Spots::default();
+        match *item {
+            Item::Run(chain, from, to) => {
+                for (from, to) in outside.outside(&chain, from, to) {
+                    spots.add_run(chain, from, to, |_, _| false);
+                }
+            }
+            Item::Lacks(id) if !outside.has_id(&id) => spots.add_id(id),
+            Item::Lacks(_) | Item::Rests(_) => {}
+        }
+        self.has_header(root, &spots, |_| false)
+    }
+
+    /// Whether one of these entries is a header that is held under `root` and
+    /// is not `known` yet.
+    fn has_header(&self, root: &Root, at: &Spots, known: impl Fn(&Kept) -> bool) -> bool {
+        self.withheld_in(Some(at)).any(|(_, _, id)| {
+            let kept = self.engine.kept(&id);
+            kept.is_some_and(|kept| kept.root == *root && !known(kept))
+        })
     }
 
     /// The last number of each chain that the source and this node agree on.
@@ -1614,7 +1663,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let into = self.walks.labels.entry(root).or_default();
         for (what, at) in labels {
             into.take(what.as_ref(), at, |chain, end, start| {
-                super::facts::joins(engine, chain, end, start)
+                super::facts::joins(engine, &root, chain, end, start)
             });
         }
         for placing in labels.iter().filter_map(|(what, _)| what.as_ref()) {
@@ -1731,17 +1780,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
 }
 
 /// Whether an entry waits for what a source gives as its basis.
-const fn waits_for_basis(verdict: Option<&Verdict>) -> bool {
+const fn waits_for_basis(verdict: &Verdict) -> bool {
     matches!(
         verdict,
-        Some(
-            Verdict::Pending(
-                Awaiting::Statement(_)
-                    | Awaiting::Grant(_)
-                    | Awaiting::Founding(_)
-                    | Awaiting::Naming(_)
-            ) | Verdict::Refused(Refusal::NoAcceptance)
-        )
+        Verdict::Pending(
+            Awaiting::Statement(_)
+                | Awaiting::Grant(_)
+                | Awaiting::Founding(_)
+                | Awaiting::Naming(_)
+        ) | Verdict::Refused(Refusal::NoAcceptance)
     )
 }
 
@@ -1828,6 +1875,7 @@ impl Walk {
         self.until = None;
         self.skipped = false;
         self.unfit = 0;
+        self.left_entry = false;
         self.walked = None;
         self.known.clear();
         self.shared.clear();
@@ -1875,12 +1923,19 @@ impl Walk {
         };
         self.spent = self.spent.saturating_add(1).saturating_sub(back);
         if self.spent > self.limits.idle && !self.is_done() {
-            self.stage = Stage::Done(if self.unfit > 0 {
+            // NOTE(ts): only an entry can pay for a reply. So a label that did not
+            // fit is not why a slow source used the replies up.
+            self.stage = Stage::Done(if self.left_entry {
                 self.too_small()
             } else if self.is_slow {
-                End::IdleTooSmall {
-                    needs: self.limits.idle.saturating_mul(2).saturating_add(1),
+                End::Slow {
+                    left: self
+                        .queue
+                        .iter()
+                        .fold(0, |left, item| item.size().saturating_add(left)),
                 }
+            } else if self.unfit > 0 {
+                self.too_small()
             } else {
                 End::Fault(Fault::NothingBelieved)
             });

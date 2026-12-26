@@ -139,7 +139,7 @@ impl Tally {
             Some(End::Refused) => "refused",
             Some(End::BrokenOff) => "broken off",
             Some(End::RoomTooSmall { .. }) => "room too small",
-            Some(End::IdleTooSmall { .. }) => "idle too small",
+            Some(End::Slow { .. }) => "slow",
             Some(End::Fault(Fault::NothingBelieved)) => "nothing believed",
             Some(End::Fault(Fault::NoAnswer)) => "no answer",
         };

@@ -169,7 +169,7 @@ impl Tally {
             End::Through => &mut self.through,
             End::BrokenOff => &mut self.broken_off,
             End::RoomTooSmall { .. } => &mut self.full,
-            End::IdleTooSmall { .. } => &mut self.slow,
+            End::Slow { .. } => &mut self.slow,
             End::Refused => &mut self.refused,
             End::Fault(Fault::NothingBelieved) => &mut self.nothing_believed,
             End::Fault(Fault::NoAnswer) => &mut self.no_answer,

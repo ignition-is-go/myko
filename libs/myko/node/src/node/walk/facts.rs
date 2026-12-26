@@ -150,12 +150,36 @@ impl Facts<'_> {
 }
 
 /// As [`Node::joins`].
-pub(super) fn joins(engine: &Engine, chain: &ChainId, end: Sequence, start: Sequence) -> bool {
-    engine.last(chain).map(|head| head.number) >= start.previous()
+pub(super) fn joins(
+    engine: &Engine,
+    root: &Root,
+    chain: &ChainId,
+    end: Sequence,
+    start: Sequence,
+) -> bool {
+    engine.opening(chain).is_some_and(|(_, of)| of == *root)
+        && engine.last(chain).map(|head| head.number) >= start.previous()
         && engine
             .withheld(chain, Some(end))
             .next()
             .is_none_or(|(number, _)| number >= start)
+}
+
+/// The first number of the head's chain from `from` up to the head that none of
+/// `spots` has.
+pub(super) fn first_untold(spots: &[&Spots], head: &ChainHead, from: Sequence) -> Option<Sequence> {
+    let mut at = from;
+    while at <= head.number {
+        let end = spots
+            .iter()
+            .filter_map(|spots| spots.run_end(&head.chain, at))
+            .max();
+        match end {
+            Some(end) => at = end.next()?,
+            None => return Some(at),
+        }
+    }
+    None
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -303,11 +327,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Whether `spots` say that the entries of the head's chain that this
     /// node does not hold, up to the head, are nothing to it.
     pub(super) fn is_told_of(&self, root: &Root, spots: &[&Spots], head: &ChainHead) -> bool {
-        self.unheld(root, head).is_some_and(|from| {
-            spots
-                .iter()
-                .any(|spots| spots.run_end(&head.chain, from) >= Some(head.number))
-        })
+        self.unheld(root, head)
+            .is_some_and(|from| first_untold(spots, head, from).is_none())
     }
 
     /// The first number of the head's chain that this node lacks, when it
@@ -330,9 +351,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Whether nothing between two numbers of `chain` is a header alone or
-    /// not held, so two runs that end and start there are one.
-    pub(super) fn joins(&self, chain: &ChainId, end: Sequence, start: Sequence) -> bool {
-        joins(&self.engine, chain, end, start)
+    /// not held under `root`, so two runs that end and start there are one.
+    pub(super) fn joins(
+        &self,
+        root: &Root,
+        chain: &ChainId,
+        end: Sequence,
+        start: Sequence,
+    ) -> bool {
+        joins(&self.engine, root, chain, end, start)
     }
 
     /// What a change does to where its entity is, as this build reads it.

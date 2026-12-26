@@ -143,8 +143,10 @@ fn a_far_number_is_not_walked_to_one_by_one() -> Outcome {
         };
         node.take_reply(&mut walk, &reply.encode())?;
     }
-    // One that has little room does the same, so no fault is named.
-    assert_eq!(walk.end(), Some(End::IdleTooSmall { needs: 21 }));
+    // One that has little room does the same, so no fault is named. No limit is
+    // named either, since none is high enough.
+    let left = (1 << 60) - u64::from(asks) + 1;
+    assert_eq!(walk.end(), Some(End::Slow { left }));
     Ok(())
 }
 
@@ -1243,9 +1245,10 @@ fn a_slow_source_is_not_at_fault() -> Outcome {
             for walks in 0.. {
                 assert!(walks < 500, "the walks do not come to an end");
                 match walk_slowly(&mut w, [b, honest], limits, 90, cut)?.1 {
-                    Some(End::IdleTooSmall { needs }) => {
-                        assert!(needs > limits.idle);
-                        limits.idle = needs;
+                    // This source is known to be honest, so more replies help.
+                    Some(End::Slow { left }) => {
+                        assert!(left > 0 && left <= u64::try_from(count)?);
+                        limits.idle = 2 * limits.idle + 1;
                         grown += 1;
                     }
                     None => w.mesh.restart(b)?,
@@ -1272,7 +1275,7 @@ fn by_default_only_a_source_with_hardly_any_room_is_too_slow() -> Outcome {
         let limits = Limits::default();
         let (replies, end) = walk_slowly(&mut w, [b, honest], limits, room, usize::MAX)?;
         println!("room {room}: {replies} replies, {end:?}");
-        let is = matches!(end, Some(End::IdleTooSmall { needs: 2_049 }));
+        let is = matches!(end, Some(End::Slow { .. }));
         assert_eq!(is, is_slow, "{room}: {end:?}");
         assert!(is_slow || end == Some(End::Through), "{room}: {end:?}");
     }
