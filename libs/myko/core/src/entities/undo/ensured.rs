@@ -20,7 +20,7 @@ use crate::{
     store::transactions::Written,
 };
 
-type Item = Arc<dyn AnyItem>;
+pub(super) type Item = Arc<dyn AnyItem>;
 
 fn key(row: &Item) -> HistoryEntityKey {
     HistoryEntityKey::new(row.entity_type(), row.id())

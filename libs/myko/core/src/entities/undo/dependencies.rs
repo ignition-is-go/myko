@@ -1,15 +1,81 @@
 //! Prevent reversal cascades from deleting entities introduced by later work.
-use super::{UndoReadContext, ensured::Reversed, failure};
+use super::{
+    UndoReadContext,
+    ensured::{Item, Reversed},
+    failure,
+};
 use crate::{
     command::CommandError,
     item::AnyItem,
     prelude::*,
-    relationship::{Relation, iter_relations},
+    relationship::{FkExtractor, Relation, iter_relations},
     server::{MykoServerContext, Replacement},
 };
-use std::collections::HashMap;
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
+/// How the rows of `kind` name the row of `parent` that they go with.
+pub(super) struct Link {
+    pub kind: &'static str,
+    pub parent: &'static str,
+    pub extract: FkExtractor,
+}
+
+/// The links of one relation, all from the same type.
+pub(super) fn links(relation: &Relation) -> Vec<Link> {
+    match relation {
+        Relation::BelongsTo {
+            local_type,
+            foreign_type,
+            extract_fk,
+            ..
+        } => vec![Link {
+            kind: local_type,
+            parent: foreign_type,
+            extract: *extract_fk,
+        }],
+        Relation::EnsureFor {
+            local_type,
+            dependencies,
+            ..
+        } => dependencies
+            .iter()
+            .map(|dependency| Link {
+                kind: local_type,
+                parent: dependency.foreign_type,
+                extract: dependency.extract_fk,
+            })
+            .collect(),
+        Relation::OwnsMany { .. } => Vec::new(),
+    }
+}
+
+/// The rows that a reversal deletes, by type and id.
+struct Deleted<'a>(HashMap<&'a str, HashMap<Arc<str>, &'a Item>>);
+
+impl<'a> Deleted<'a> {
+    fn new(deletes: &'a [Item]) -> Self {
+        let mut all: HashMap<&str, HashMap<Arc<str>, &Item>> = HashMap::new();
+        for item in deletes {
+            all.entry(item.entity_type())
+                .or_default()
+                .insert(item.id(), item);
+        }
+        Self(all)
+    }
+
+    fn get(&self, kind: &str, id: &Arc<str>) -> Option<&'a Item> {
+        self.0.get(kind)?.get(id).copied()
+    }
+
+    fn has_type(&self, kind: &str) -> bool {
+        self.0.contains_key(kind)
+    }
+}
+
+/// Reads the rows of each type once, however many rows are deleted.
 pub(super) fn validate(
     ctx: &impl UndoReadContext,
     server: &MykoServerContext,
@@ -21,40 +87,72 @@ pub(super) fn validate(
         .chain(deletes)
         .map(|item| (item.entity_type(), item.id()))
         .collect();
-    for parent in deletes {
-        for registration in crate::relationship::iter_references() {
-            for item in dependents(server, registration.local_type, parent, reversed) {
-                if (registration.extract_refs)(item.as_any())
-                    .iter()
-                    .any(|target| {
-                        target.entity_type.as_ref() == parent.entity_type()
-                            && target.id == parent.id()
-                    })
-                {
-                    require_planned(ctx, server, &planned, registration.local_type, &item.id())?;
+    let deleted = Deleted::new(deletes);
+    // The rows that `ensure_for` made for a deleted one go with it.
+    let require = |row: &Item, parent: &Item| {
+        if reversed.goes_with(server, row, std::slice::from_ref(parent)) {
+            Ok(())
+        } else {
+            require_planned(ctx, server, &planned, row.entity_type(), &row.id())
+        }
+    };
+    for registration in crate::relationship::iter_references() {
+        if deletes.is_empty() {
+            break;
+        }
+        for row in server.admitted_rows(registration.local_type) {
+            for target in (registration.extract_refs)(row.as_any()) {
+                if let Some(parent) = deleted.get(&target.entity_type, &target.id) {
+                    require(&row, parent)?;
                 }
             }
         }
-        for registration in iter_relations() {
-            for (kind, id) in related_children(server, parent, &registration.relation, reversed) {
-                require_planned(ctx, server, &planned, kind, &id)?;
-            }
-            // Removing an owned child also rewrites its owning parent's ID array.
-            if let Relation::OwnsMany {
-                local_type,
-                foreign_type,
-                extract_ids,
-                ..
-            } = &registration.relation
-                && *foreign_type == parent.entity_type()
-            {
-                for owner in server.admitted_rows(local_type) {
-                    if extract_ids(owner.as_any()).is_some_and(|ids| ids.contains(&parent.id())) {
-                        require_planned(ctx, server, &planned, local_type, &owner.id())?;
+    }
+    for registration in iter_relations() {
+        let mut links = links(&registration.relation);
+        links.retain(|link| deleted.has_type(link.parent));
+        if let Some(link) = links.first() {
+            for row in server.admitted_rows(link.kind) {
+                for link in &links {
+                    if let Some(id) = (link.extract)(row.as_any())
+                        && let Some(parent) = deleted.get(link.parent, &id)
+                    {
+                        require(&row, parent)?;
                     }
                 }
             }
         }
+    }
+    for registration in iter_relations() {
+        let Relation::OwnsMany {
+            local_type,
+            foreign_type,
+            extract_ids,
+            ..
+        } = &registration.relation
+        else {
+            continue;
+        };
+        for parent in deletes {
+            if parent.entity_type() == *local_type {
+                for id in extract_ids(parent.as_any()).unwrap_or_default() {
+                    if server.has_row(foreign_type, &id) {
+                        require_planned(ctx, server, &planned, foreign_type, &id)?;
+                    }
+                }
+            }
+        }
+        // Removing an owned child also rewrites its owning parent's ID array.
+        if deleted.has_type(foreign_type) {
+            for owner in server.admitted_rows(local_type) {
+                let ids = extract_ids(owner.as_any()).unwrap_or_default();
+                if ids.iter().any(|id| deleted.get(foreign_type, id).is_some()) {
+                    require_planned(ctx, server, &planned, local_type, &owner.id())?;
+                }
+            }
+        }
+    }
+    for parent in deletes {
         for graph in server
             .graphs()
             .into_iter()
@@ -75,21 +173,6 @@ pub(super) fn validate(
     validate_final_state(ctx, server, upserts, deletes)
 }
 
-/// The rows of `kind` that the deletion of `parent` can take something from.
-/// The ones that `ensure_for` made for it go with it.
-fn dependents(
-    server: &MykoServerContext,
-    kind: &str,
-    parent: &Arc<dyn AnyItem>,
-    reversed: Reversed<'_>,
-) -> Vec<Arc<dyn AnyItem>> {
-    let mut rows = server.admitted_rows(kind);
-    if server.is_partitioned(kind) {
-        rows.retain(|row| !reversed.goes_with(server, row, std::slice::from_ref(parent)));
-    }
-    rows
-}
-
 /// A row that nothing stores holds no edit, so it is in nobody's way.
 fn require_planned(
     ctx: &impl UndoReadContext,
@@ -106,61 +189,6 @@ fn require_planned(
             format!("undo would change a newer dependent {kind}:{id}"),
         ))
     }
-}
-
-fn related_children(
-    server: &MykoServerContext,
-    parent: &Arc<dyn AnyItem>,
-    relation: &Relation,
-    reversed: Reversed<'_>,
-) -> Vec<(&'static str, Arc<str>)> {
-    match relation {
-        Relation::BelongsTo {
-            local_type,
-            foreign_type,
-            extract_fk,
-            ..
-        } if *foreign_type == parent.entity_type() => {
-            by_foreign_key(server, local_type, *extract_fk, parent, reversed)
-        }
-        Relation::EnsureFor {
-            local_type,
-            dependencies,
-            ..
-        } => dependencies
-            .iter()
-            .filter(|dependency| dependency.foreign_type == parent.entity_type())
-            .flat_map(|dependency| {
-                by_foreign_key(server, local_type, dependency.extract_fk, parent, reversed)
-            })
-            .collect(),
-        Relation::OwnsMany {
-            local_type,
-            foreign_type,
-            extract_ids,
-            ..
-        } if *local_type == parent.entity_type() => extract_ids(parent.as_any())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|id| server.has_row(foreign_type, id))
-            .map(|id| (*foreign_type, id))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn by_foreign_key(
-    server: &MykoServerContext,
-    kind: &'static str,
-    extract: crate::relationship::FkExtractor,
-    parent: &Arc<dyn AnyItem>,
-    reversed: Reversed<'_>,
-) -> Vec<(&'static str, Arc<str>)> {
-    dependents(server, kind, parent, reversed)
-        .into_iter()
-        .filter(|item| extract(item.as_any()) == Some(parent.id()))
-        .map(|item| (kind, item.id()))
-        .collect()
 }
 
 fn validate_final_state(

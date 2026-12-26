@@ -131,6 +131,15 @@ impl Partition {
         rows.into_values().collect()
     }
 
+    fn has(&self, entity_type: &str, id: &Arc<str>) -> bool {
+        let in_transit = self
+            .in_transit
+            .lock()
+            .get(&(entity_type, Arc::clone(id)))
+            .map(|(_, change)| *change == MEventType::SET);
+        in_transit.unwrap_or_else(|| self.store(entity_type).get_value(id).is_some())
+    }
+
     /// Record what `part` does here, and return the job that applies it. The
     /// caller holds this partition's gate and has checked the rows.
     fn admit_part(part: Part) -> Result<super::Job, PersistError> {
@@ -229,6 +238,19 @@ impl Partitions {
             .iter()
             .flat_map(|partition| partition.admitted_rows(entity_type))
             .collect()
+    }
+
+    /// Whether an open partition has the row, or it waits for one.
+    fn has(&self, entity_type: &str, id: &Arc<str>) -> bool {
+        if let Some(placements) = self.placements.get(entity_type) {
+            return placements
+                .rows
+                .get(id)
+                .is_some_and(|placed| placed.value().row().is_some());
+        }
+        self.all()
+            .iter()
+            .any(|partition| partition.has(entity_type, id))
     }
 
     fn split(&self, rows: Replacement) -> Result<ReversalPlan, String> {
@@ -373,10 +395,7 @@ impl MykoServerContext {
             return true;
         }
         match self.partitions() {
-            Some(partitions) if partitions.is_partitioned(kind) => partitions
-                .admitted_rows(kind)
-                .iter()
-                .any(|row| row.id() == *id),
+            Some(partitions) if partitions.is_partitioned(kind) => partitions.has(kind, id),
             _ => self
                 .registry
                 .get(kind)
