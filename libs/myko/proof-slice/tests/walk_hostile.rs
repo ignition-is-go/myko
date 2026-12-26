@@ -19,6 +19,9 @@
 //! founding, which the source has. The one thing that is open is left out: the
 //! asker does not hold the founding of a person that this root names.
 //!
+//! After each walk others ask the two for what they hold, and draw what they ask
+//! in the same way. Every answer of the two is the same to the byte.
+//!
 //! In some histories the source answers as a node of the owner. Such a one can
 //! say what is false, so no more is checked of it than what the asks tell and
 //! how many replies there are.
@@ -115,6 +118,8 @@ struct Tally {
     replies: u64,
     most: u64,
     ends: BTreeMap<&'static str, u64>,
+    /// The answers of the asker, and of its twin, that said something.
+    answers: u64,
     /// The entries of the source's own that were kept.
     kept: u64,
     /// The chains that were left out at the end of a history.
@@ -130,6 +135,7 @@ impl Tally {
         self.histories += other.histories;
         self.replies += other.replies;
         self.most = self.most.max(other.most);
+        self.answers += other.answers;
         self.kept += other.kept;
         self.left_out += other.left_out;
         self.disk = self.disk.max(other.disk);
@@ -778,6 +784,77 @@ impl Case {
         })
     }
 
+    /// Any ask of the root, of what is held, of the other root, or far away.
+    fn ask(&mut self) -> Outcome<Ask> {
+        let one = EntityRef {
+            ty: note().plain(),
+            id: "a".into(),
+        };
+        let all = [
+            Part::Evidence,
+            Part::Mine,
+            Part::All,
+            Part::Of(Scope::Root),
+            Part::subject(&note(), &Subject::Entity("a".into())),
+            Part::Under(one),
+        ];
+        let parts = self.many(5, |case| case.dice.pick(&all))?;
+        let root = self.w.project;
+        if self.dice.chance(40) {
+            let after = self.head()?.chain;
+            let until = self.head()?.chain;
+            return Ok(Ask::Entries {
+                root,
+                bare: self.dice.chance(20),
+                after: self.dice.chance(30).then_some(after),
+                until: self.dice.chance(30).then_some(until),
+                tips: self.many(5, |case| {
+                    let head = case.head()?;
+                    Ok((head.chain, head.entry))
+                })?,
+                parts,
+            });
+        }
+        let runs = self.many(4, |case| {
+            let head = case.head()?;
+            let from = Sequence::new(u64::try_from(1 + case.dice.below(4))?);
+            let from = from.ok_or("a number")?;
+            Ok((head.chain, vec![(from, from.max(head.number))]))
+        })?;
+        let runs: BTreeMap<_, _> = runs.into_iter().collect();
+        let id = |case: &mut Self| Ok(case.head()?.entry);
+        Ok(Ask::Named {
+            root,
+            parts,
+            places: self.dice.chance(50),
+            runs: runs.into_iter().collect(),
+            lacks: self.many(5, id)?,
+            rests: self.many(5, id)?,
+        })
+    }
+
+    /// The asker and its twin give the same answer to whoever asks.
+    fn check_answers(&mut self, tally: &mut Tally) -> Outcome {
+        for _ in 0..6 {
+            let who = self.dice.pick(&[self.honest, self.reader, self.hostile])?;
+            let key = self.w.mesh.node(who)?.key();
+            let ask = self.ask()?.encode();
+            let space = self.dice.pick(&[1, 900, 100_000])?;
+            let here = self.w.mesh.node_mut(self.asker)?.serve(&key, &ask, space)?;
+            let there = self.w.mesh.node_mut(self.twin)?.serve(&key, &ask, space)?;
+            if here != there {
+                let [ask, here, there] = [
+                    format!("{:?}", Ask::decode(&ask)),
+                    format!("{:?}", Reply::decode(&here)),
+                    format!("{:?}", Reply::decode(&there)),
+                ];
+                return Err(format!("to {ask} it answers {here}, and its twin {there}").into());
+            }
+            tally.answers += u64::from(Reply::decode(&here)? != Reply::Nothing);
+        }
+        Ok(())
+    }
+
     fn check_disk(&self, before: usize, tally: &mut Tally) -> Outcome {
         let held = records(&self.w, self.asker)?;
         if held.contains_key(&self.person.header().id()) {
@@ -829,6 +906,7 @@ impl Case {
             };
             self.walk(cut, tally)?;
             self.check_disk(before, tally)?;
+            self.check_answers(tally)?;
             if self.dice.chance(30) {
                 self.w.mesh.restart(self.asker)?;
                 self.w.mesh.restart(self.twin)?;
@@ -1013,7 +1091,7 @@ fn whatever_is_drawn_a_walk_costs_what_its_rule_says() -> Outcome {
     assert!(failures.is_empty(), "{} histories fail", failures.len());
     if first == 0 && histories >= DEFAULT_HISTORIES {
         assert_eq!(all.ends.len(), 8, "every end is reached: {:?}", all.ends);
-        assert!(all.kept > 0 && all.left_out > 0);
+        assert!(all.answers > 0 && all.kept > 0 && all.left_out > 0);
     }
     Ok(())
 }
