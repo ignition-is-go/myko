@@ -639,6 +639,32 @@ fn events_that_a_client_sends_together_with_a_removal_are_one_command() {
     assert!(half > 0, "no commit went through the events");
 }
 
+/// A thread that a command left behind removes a row. That stays a part of the
+/// transaction of the command, so the person sees one thing to undo.
+#[test]
+fn what_a_command_removes_after_its_end_is_of_its_transaction() {
+    let life = Life::open("interrupted-later");
+    let nest = InNest {
+        id: InNestId::from("n"),
+        name: "n".to_owned(),
+    };
+    life.run("ann", "made", |ctx| ctx.emit_set(&nest).unwrap());
+    command(&life.server, "ann", "gone")
+        .emit_del(&nest)
+        .unwrap();
+    life.store.flush().unwrap();
+    let rows = |life: &Life| (life.count("InNest"), life.count("InLabel"));
+    assert_eq!(rows(&life), (0, 0));
+    let life = life.restart();
+    assert_eq!(
+        life.history("ann"),
+        [("gone".into(), false), ("made".into(), false)]
+    );
+    assert_eq!(life.undo("ann", "gone", "u1").unwrap(), 2);
+    assert_eq!(rows(&life), (1, 1));
+    life.close();
+}
+
 /// The server makes a row, and that sets off the one that its type ensures.
 #[test]
 fn a_new_row_that_sets_off_another_is_listed_when_a_crash_cuts_it() {

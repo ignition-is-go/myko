@@ -1813,8 +1813,7 @@ impl NodePersister {
             _ => None,
         };
         let part_of = PART_OF.get();
-        // What a start writes for an interrupted command is of that one only.
-        let by = part_of.is_none().then(|| self.operation()).flatten();
+        let by = self.operation();
         let mut state = match self.gate.enter(by.as_ref().map(|by| by.id)) {
             Ok(state) => state,
             Err(closed) => return Err(self.refuse(&first.record.event, closed)),
