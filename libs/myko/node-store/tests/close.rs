@@ -483,7 +483,7 @@ fn giving_up_on_a_disk_with_no_error_says_it_may_only_be_slow() {
 #[test]
 fn a_disk_that_hangs_after_the_last_commit_does_not_hold_the_close() {
     let options = StoreOptions {
-        flush_limit: Some(Duration::from_millis(200)),
+        flush_limit: Some(Duration::from_secs(2)),
         ..StoreOptions::default()
     };
     let (store, control, path) = open("hangs-at-the-end", options);
