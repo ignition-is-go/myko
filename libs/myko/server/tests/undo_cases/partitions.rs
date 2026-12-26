@@ -5,15 +5,19 @@
 use super::*;
 use myko::{
     entities::undo::UndoLogPage,
-    prelude::{AnyItem as _, Eventable},
+    hyphae::scheduler::Domain,
+    prelude::Eventable,
     server::{
         EventRecord, GroupedWrite, HistoryEntityKey, MutationValidatorRegistration, NotLoaded,
-        PartitionKey, PartitionSchema, PersistError, ProposedState, TransactionHistory,
-        UntilStored, UserTransaction,
+        PartitionKey, PartitionSchema, PendingWrites, PersistError, ProposedState,
+        TransactionHistory, UntilStored, UserTransaction,
     },
     wire::MEvent,
 };
-use std::sync::{Mutex, mpsc};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, mpsc},
+};
 
 mod room {
     use myko::prelude::*;
@@ -105,7 +109,18 @@ mod mark {
 }
 pub use mark::*;
 
+/// Reached when notes of a server are checked, by the server's id. An undo
+/// holds what it writes at that moment.
+static CHECKED: Mutex<BTreeMap<uuid::Uuid, Moment>> = Mutex::new(BTreeMap::new());
+
 fn titles_differ(state: &ProposedState<'_>, _: bool) -> Result<(), String> {
+    let checked = CHECKED
+        .lock()
+        .ok()
+        .and_then(|all| all.get(&state.host_id).cloned());
+    if let Some(checked) = checked {
+        checked.reach();
+    }
     let mut titles = std::collections::HashSet::new();
     for item in state.items(UndoNote::ENTITY_NAME_STATIC) {
         let Some(note) = item.as_any().downcast_ref::<UndoNote>() else {
@@ -263,7 +278,6 @@ impl Persister for Counted {
 struct Rooms {
     server: Arc<MykoServerContext>,
     backend: Arc<dyn Persister>,
-    provider: Arc<dyn HistoryReplayProvider>,
     read: Moment,
     wait: Moment,
     alone: Arc<Mutex<Vec<Arc<str>>>>,
@@ -309,7 +323,7 @@ impl Rooms {
             store.host(),
             Arc::new(StoreRegistry::new()),
             backend.clone(),
-            provider.clone(),
+            provider,
             None,
         );
         let server = server.as_ref().clone().with_partitions(
@@ -323,7 +337,6 @@ impl Rooms {
         Self {
             server: Arc::new(server),
             backend,
-            provider,
             read,
             wait,
             alone,
@@ -493,6 +506,12 @@ fn command_on(
     ))
 }
 
+fn kind_named(id: &str, name: &str) -> UndoKind {
+    UndoKind {
+        id: id.into(),
+        name: name.into(),
+    }
+}
 fn kind(id: &str) -> UndoKind {
     UndoKind {
         id: id.into(),
@@ -784,6 +803,165 @@ pub fn an_edit_that_arrives_while_the_undo_reads_is_kept() -> anyhow::Result<()>
     Ok(())
 }
 
+pub fn an_edit_that_arrives_while_the_undo_writes_comes_after_it() -> anyhow::Result<()> {
+    edit_while_the_undo_writes(None)?;
+    edit_while_the_undo_writes(Some("red"))
+}
+
+fn edit_while_the_undo_writes(asked_in: Option<&str>) -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let checked = Moment::default();
+    if let Ok(mut all) = CHECKED.lock() {
+        all.insert(rooms.server.host_id, checked.clone());
+    }
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "first"))?;
+    rooms.server.set(&UndoDesk {
+        id: "desk".into(),
+        room_id: "red".into(),
+    })?;
+    rooms.server.set(&mark("first"))?;
+    for round in 0..20 {
+        let tx = format!("alice-{round}");
+        let hers = rooms.command("alice", &tx, None)?;
+        hers.emit_set(&note("n", "red", "hers"))
+            .map_err(command_error)?;
+        hers.emit_set(&kind_named("heat", "hers"))
+            .map_err(command_error)?;
+        hers.emit_set(&mark("hers")).map_err(command_error)?;
+        drop(hers);
+        rooms.settled()?;
+        let (server, title) = (rooms.server.clone(), format!("his {round}"));
+        let edits = Arc::new(Mutex::new(Vec::new()));
+        let started = edits.clone();
+        let his = (
+            note("n", "red", &title),
+            kind_named("heat", &title),
+            mark(&title),
+        );
+        let command =
+            |what: &str, room| command_on(&server, "bob", &format!("bob-{round}-{what}"), room);
+        let (of_note, of_kind, of_mark) = (
+            command("note", (round % 2 == 0).then_some("red"))?,
+            command("kind", None)?,
+            command("mark", None)?,
+        );
+        checked.set(move || {
+            let edits = [
+                std::thread::spawn(move || {
+                    // From root and in a batch, it is applied after the batch.
+                    Domain::root()
+                        .batch(|| of_note.emit_set(&his.0))
+                        .map_err(command_error)
+                }),
+                std::thread::spawn(move || of_kind.emit_set(&his.1).map_err(command_error)),
+                std::thread::spawn(move || of_mark.emit_set(&his.2).map_err(command_error)),
+            ];
+            // Long enough for an edit that does not wait to be made.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            if let Ok(mut started) = started.lock() {
+                started.extend(edits);
+            }
+        });
+        let undone = UndoTransaction { transaction_id: tx }
+            .execute(rooms.command("alice", &format!("undo-{round}"), asked_in)?)
+            .map_err(command_error)?;
+        anyhow::ensure!(undone.events_applied == 3);
+        let edits = edits
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut edits| std::mem::take(&mut *edits));
+        anyhow::ensure!(edits.len() == 3);
+        for edit in edits {
+            edit.join()
+                .map_err(|_| anyhow::anyhow!("the edit panicked"))??;
+        }
+        rooms.settled()?;
+        let left = rooms.row::<UndoNote>("red", "n").map(|note| note.title);
+        anyhow::ensure!(
+            left.as_deref() == Some(title.as_str()),
+            "note {round}: {left:?}"
+        );
+        let heat = rooms.server.entity_snapshot::<UndoKind>(&"heat".into());
+        let left = heat.map(|kind| kind.name.clone());
+        anyhow::ensure!(
+            left.as_deref() == Some(title.as_str()),
+            "kind {round}: {left:?}"
+        );
+        let left = rooms.row::<UndoMark>("red", "mark").map(|mark| mark.text);
+        anyhow::ensure!(
+            left.as_deref() == Some(title.as_str()),
+            "mark {round}: {left:?}"
+        );
+    }
+    Ok(())
+}
+
+pub fn an_edit_queued_behind_others_comes_after_the_undo_too() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let checked = Moment::default();
+    if let Ok(mut all) = CHECKED.lock() {
+        all.insert(rooms.server.host_id, checked.clone());
+    }
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "first"))?;
+    rooms.edit("alice", "change", Some("red"), &note("n", "red", "hers"))?;
+
+    // The room is busy, so what is written there from now on is queued.
+    let busy = Moment::default();
+    let reached = busy.clone();
+    let _services = rooms.server.in_each_partition(move |ctx| {
+        let reached = reached.clone();
+        let is_red = ctx.partition_key() == Some(&key("red"));
+        ctx.registry
+            .get_or_create(UndoSetting::ENTITY_NAME_STATIC)
+            .subscribe_diffs(move |_| {
+                if is_red {
+                    reached.reach();
+                }
+            })
+    });
+    let (free, freed) = mpsc::channel::<()>();
+    let (stuck, is_stuck) = mpsc::channel();
+    busy.set(move || {
+        let _ = stuck.send(());
+        let _ = freed.recv_timeout(LIMIT);
+    });
+    rooms.server.set(&kind("light"))?;
+    is_stuck.recv_timeout(LIMIT)?;
+
+    let his = command_on(&rooms.server, "bob", "bob", Some("red"))?;
+    let edit = Arc::new(Mutex::new(None));
+    let started = edit.clone();
+    checked.set(move || {
+        let edit = std::thread::spawn(move || {
+            PendingWrites::capture(|| his.emit_set(&note("n", "red", "his"))).0
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        if let Ok(mut started) = started.lock() {
+            *started = Some(edit);
+        }
+    });
+    let undone = UndoTransaction {
+        transaction_id: "change".into(),
+    }
+    .execute(rooms.command("alice", "undo", None)?)
+    .map_err(command_error)?;
+    anyhow::ensure!(undone.events_applied == 1);
+    let edit = edit.lock().ok().and_then(|mut edit| edit.take());
+    edit.ok_or_else(|| anyhow::anyhow!("no edit was made"))?
+        .join()
+        .map_err(|_| anyhow::anyhow!("the edit panicked"))?
+        .map_err(command_error)?;
+    let _ = free.send(());
+    rooms.settled()?;
+    let is_his = |rooms: &Rooms| {
+        rooms
+            .row::<UndoNote>("red", "n")
+            .is_some_and(|note| note.title == "his")
+    };
+    anyhow::ensure!(is_his(&rooms));
+    anyhow::ensure!(is_his(&rooms.restart()?));
+    Ok(())
+}
+
 pub fn an_undo_that_waits_for_the_disk_keeps_no_partition_waiting() -> anyhow::Result<()> {
     let rooms = Rooms::new()?;
     rooms.everywhere("alice", "all", 5)?;
@@ -985,6 +1163,8 @@ pub fn a_restored_row_is_there_before_another_is_made_for_it() -> anyhow::Result
     anyhow::ensure!(undone == Ok(2), "{undone:?}");
     let restored = rooms.setting("red")?;
     anyhow::ensure!(restored.id == setting.id && restored.value == Some(7));
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.setting("red")?.value == Some(7));
     Ok(())
 }
 

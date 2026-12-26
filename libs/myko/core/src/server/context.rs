@@ -4272,10 +4272,12 @@ impl MykoServerContext {
         taken.map_err(failed)?;
         let stored = move || {
             // Each one is waited for, also after another failed.
-            waits.into_iter().fold(Ok(()), |all, stored| {
+            let mut all = Ok(());
+            for stored in waits {
                 let stored = stored();
-                all.and(stored)
-            })
+                all = all.and(stored);
+            }
+            all
         };
         Ok((value, Box::new(stored)))
     }

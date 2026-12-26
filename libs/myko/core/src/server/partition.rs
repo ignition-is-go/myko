@@ -985,11 +985,12 @@ impl Partition {
 
     /// Apply a write on the calling thread, on this partition's tick.
     fn write(
-        &self,
+        self: &Arc<Self>,
         items: Vec<Item>,
         change: MEventType,
         origin: Origin,
         mode: EdgeApplyMode,
+        provenance: Option<OperationProvenance>,
     ) -> Result<(), PersistError> {
         let entity_type = items.first().map_or("mutation", |item| item.entity_type());
         // A write made on this partition's own domain derives from one it
@@ -997,7 +998,7 @@ impl Partition {
         let derived = Domain::current() == self.domain;
         // What this thread's open root batch sent here comes only once that
         // batch closes, so this cannot wait for it.
-        let can_wait = !derived && !Domain::root().holds_open_batch();
+        let can_wait = !Domain::root().holds_open_batch();
         let mut items = items;
         loop {
             if let Some(failed) = self.failed(entity_type) {
@@ -1017,12 +1018,16 @@ impl Partition {
                             return Err(self.closed(entity_type));
                         }
                         // A reversal can have been admitted since.
-                        Ok((!can_wait || !self.sends(items)).then_some(admitting))
+                        Ok((derived || !self.sends(items)).then_some(admitting))
                     })
             })?;
             match left {
-                Some(left) => items = left,
                 None => return Ok(()),
+                Some(left) if can_wait => items = left,
+                // Behind it, or the older write would stay.
+                Some(left) => {
+                    return self.write_following(left, change, origin, mode, provenance);
+                }
             }
         }
     }
@@ -2092,7 +2097,7 @@ impl Partitions {
                     from.current_provenance(),
                 )?;
             } else {
-                partition.write(items, change, origin, mode)?;
+                partition.write(items, change, origin, mode, from.current_provenance())?;
             }
         }
         for (entity_type, items) in resolved {

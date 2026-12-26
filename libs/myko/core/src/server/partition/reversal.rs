@@ -309,17 +309,10 @@ impl Partitions {
         homes.into_values().collect()
     }
 
-    /// Queue what the reversal still has to do in partitions.
-    fn queue_reversal(&self, only: Option<&BTreeSet<PartitionKey>>) {
-        let mut jobs = Vec::new();
-        self.reversing.lock().retain(|key, job| {
-            let taken = only.is_none_or(|only| only.contains(key));
-            if taken {
-                let job = std::mem::replace(job, Box::new(|| {}));
-                jobs.push((key.clone(), job));
-            }
-            !taken
-        });
+    /// Queue what the reversal still has to do in partitions. One that the
+    /// shared rows closed has nothing left to do it in.
+    fn queue_reversal(&self) {
+        let jobs = std::mem::take(&mut *self.reversing.lock());
         for (key, job) in jobs {
             if let Some(partition) = self.get(&key) {
                 partition.follow(job);
@@ -513,18 +506,10 @@ impl MykoServerContext {
                 }
             }
         }
-        // A partition that the shared rows close applies its part first.
-        let closes = shared
-            .deletes
-            .iter()
-            .filter(|item| partitions.schema.lifecycle == Some(item.entity_type()))
-            .map(|item| PartitionKey(item.id()))
-            .collect();
-        partitions.queue_reversal(Some(&closes));
         let written = admitted.and_then(|()| write_shared(shared));
         // What was admitted is in the log, so it is applied after a failure
         // as well.
-        partitions.queue_reversal(None);
+        partitions.queue_reversal();
         written?;
         for (entity_type, rows) in routed {
             for (items, change) in [
