@@ -292,7 +292,8 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
     }
 
     /// Sets what a walk may cost this node from now on. A walk that ended since
-    /// one of these was too small, as [`myko_peer::Event::TooSmall`] says, begins again.
+    /// one of these was too small, as [`myko_peer::Event::TooSmall`] says, or since
+    /// the peer was slow, as [`myko_peer::Event::Slow`] says, begins again.
     ///
     /// # Errors
     ///

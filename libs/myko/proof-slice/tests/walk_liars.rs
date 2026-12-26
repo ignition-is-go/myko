@@ -144,8 +144,15 @@ fn a_far_number_is_not_walked_to_one_by_one() -> Outcome {
         };
         node.take_reply(&mut walk, &reply.encode())?;
     }
-    // One that has little room does the same, so no fault is named.
-    assert_eq!(walk.end(), Some(End::IdleTooSmall { needs: 21 }));
+    // One that has little room does the same, so no fault is named. Nothing was
+    // said for the next walk, so it comes no further.
+    let passed = u64::from(asks) - 1;
+    let end = End::Slow {
+        passed,
+        left: (1 << 60) - passed,
+        is_noted: false,
+    };
+    assert_eq!(walk.end(), Some(end));
     Ok(())
 }
 
@@ -1237,8 +1244,8 @@ fn walk_slowly(
 }
 
 /// An honest source with little room for a reply looks at one entry of a long
-/// run with each. It is slow and not at fault, and the end names more replies
-/// to walk with next. That holds also when the walk is cut on the way.
+/// run with each. It is slow and not at fault, and walks with more replies come
+/// through. That holds also when the walk is cut on the way.
 #[test]
 fn a_slow_source_is_not_at_fault() -> Outcome {
     for cut in [usize::MAX, 1, 4] {
@@ -1252,9 +1259,10 @@ fn a_slow_source_is_not_at_fault() -> Outcome {
             for walks in 0.. {
                 assert!(walks < 500, "the walks do not come to an end");
                 match walk_slowly(&mut w, [b, honest], limits, 90, cut)?.1 {
-                    Some(End::IdleTooSmall { needs }) => {
-                        assert!(needs > limits.idle);
-                        limits.idle = needs;
+                    // This source is known to be honest, so more replies help.
+                    Some(End::Slow { left, .. }) => {
+                        assert!(left > 0 && left <= u64::try_from(count)?);
+                        limits.idle = 2 * limits.idle + 1;
                         grown += 1;
                     }
                     None => w.mesh.restart(b)?,
@@ -1271,17 +1279,18 @@ fn a_slow_source_is_not_at_fault() -> Outcome {
 }
 
 /// What the limits that a caller gets by default leave a slow source. Below
-/// about 200 bytes for a reply it gets through one entry with each.
+/// about 300 bytes for a reply it gets through one entry with each. Naming the two
+/// entries that say which branch it speaks of takes most of that.
 #[test]
 fn by_default_only_a_source_with_hardly_any_room_is_too_slow() -> Outcome {
     let (mut w, b, honest) = far_ahead(1_100)?;
     let disk = w.mesh.snapshot(b)?;
-    for (room, is_slow) in [(90, true), (200, true), (210, false), (16_384, false)] {
+    for (room, is_slow) in [(90, true), (200, true), (300, false), (16_384, false)] {
         w.mesh.roll_back(b, disk.clone())?;
         let limits = Limits::default();
         let (replies, end) = walk_slowly(&mut w, [b, honest], limits, room, usize::MAX)?;
         println!("room {room}: {replies} replies, {end:?}");
-        let is = matches!(end, Some(End::IdleTooSmall { needs: 2_049 }));
+        let is = matches!(end, Some(End::Slow { .. }));
         assert_eq!(is, is_slow, "{room}: {end:?}");
         assert!(is_slow || end == Some(End::Through), "{room}: {end:?}");
     }
