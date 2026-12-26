@@ -64,8 +64,11 @@ pub enum Right {
     /// The signer is named under the root, and nothing lets it write there. Or
     /// what did was removed before this entry, for good.
     No,
-    /// Nothing names the signer, or only an entry that is not here says
-    /// whether it could still write at this point.
+    /// What let the signer write was removed or ended, by all that is held. Only
+    /// an entry that is not here could say that it might still write at this
+    /// point.
+    Lapsed,
+    /// Nothing names the signer, or what does is not in force yet.
     Open,
     Yes,
 }
@@ -392,7 +395,9 @@ impl Facts {
                         .or_default()
                         .entry(head.chain)
                         .and_modify(|known| {
-                            if known.number < head.number {
+                            // NOTE(ts): two branches can end at one number. Which
+                            // of them this is does not follow which came first.
+                            if (known.number, known.entry) < (head.number, head.entry) {
                                 *known = *head;
                             }
                         })
@@ -642,6 +647,9 @@ pub struct Engine {
     /// The entries of each chain that this node cannot judge yet, for want
     /// of another entry or of a build that reads them.
     unjudged: BTreeMap<ChainId, BTreeSet<EntryId>>,
+    /// The entries under each root that are refused since the statement they
+    /// name lies under another one.
+    crossed: BTreeMap<Root, BTreeSet<EntryId>>,
     dependents: Dependents,
     /// Since when this node holds each entry whose right it cannot judge, and
     /// since when it knows the fork of each forked chain, as of its start.
@@ -681,6 +689,7 @@ impl Engine {
             waits: BTreeMap::new(),
             waiting: BTreeMap::new(),
             unjudged: BTreeMap::new(),
+            crossed: BTreeMap::new(),
             dependents: Dependents::default(),
             since: BTreeMap::new(),
             forked: BTreeMap::new(),
@@ -1550,6 +1559,9 @@ impl Engine {
                 self.unjudged.remove(&chain);
             }
         }
+        if self.elsewhere(kept, &judged.standing.verdict).is_some() {
+            self.crossed.entry(kept.root).or_default().insert(id);
+        }
         self.judged.insert(id, judged);
     }
 
@@ -1662,14 +1674,92 @@ impl Engine {
         self.unjudged.get(chain).into_iter().flatten()
     }
 
-    /// Whether this node takes the founding of `root` for what it holds: the
-    /// founding of a thing that `root` owns waits for it, or an offer that was
-    /// taken, or a permitted grant names the principal it founds.
+    /// The statement that `kept`, which is judged so, names under another root.
+    /// A node that does not hold that root cannot refuse it, and waits for the
+    /// statement.
+    pub(crate) fn elsewhere(&self, kept: &Kept, verdict: &Verdict) -> Option<EntryId> {
+        if *verdict != Verdict::Refused(Refusal::NotAStatement) {
+            return None;
+        }
+        let Body::Read(content) = &kept.body else {
+            return None;
+        };
+        let named = match content {
+            Content::Change(change) => match &change.by {
+                ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => *id,
+                ActsBy::Designation(_) => return None,
+            },
+            Content::Statement(statement) => match &**statement {
+                Statement::Removal(removal) => {
+                    let Removed::Statement(id) = removal.removes;
+                    id
+                }
+                Statement::LendingAccepted(accepted) => accepted.lending,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let stated = self.facts.kept.get(&named)?;
+        (stated.root != kept.root).then_some(named)
+    }
+
+    /// Whether `kept`, which is judged so, is an offer that was refused by what
+    /// the founding of the lender says. That is of another root, and nothing here
+    /// names the lender but the offer. A node without that founding waits.
+    pub(crate) fn is_refused_by_lender(kept: &Kept, verdict: &Verdict) -> bool {
+        matches!(
+            verdict,
+            Verdict::Refused(Refusal::NotTheirStatement | Refusal::NotTheirNode)
+        ) && matches!(kept.statement(), Some(Statement::Lending(_)))
+    }
+
+    /// Whether the owner of the root accepted the offer `id`, which waits here.
+    /// Then this root names the lender. The signer of an acceptance is checked
+    /// before the offer is read.
+    pub(crate) fn is_taken_up(&self, id: &EntryId) -> bool {
+        let waits = Verdict::Pending(Awaiting::Statement(*id));
+        let mut waiting = self.waits.get(&Asked::Entry(*id)).into_iter().flatten();
+        waiting.any(|half| {
+            let kept = self.facts.kept.get(half).and_then(Kept::statement);
+            matches!(kept, Some(Statement::LendingAccepted(accepted)) if accepted.lending == *id)
+                && self.standing(half).is_some_and(|now| now.verdict == waits)
+        })
+    }
+
+    /// The entries under `root` of which [`Engine::elsewhere`] says that.
+    pub(crate) fn crossed(&self, root: &Root) -> impl Iterator<Item = &EntryId> {
+        self.crossed.get(root).into_iter().flatten()
+    }
+
+    /// Whether something under `root` that counts names the principal: it owns
+    /// the root, holds a grant there, or lent a node to it.
+    pub(crate) fn names_principal(&self, root: &Root, id: &PrincipalId) -> bool {
+        self.owner(root).is_ok_and(|owner| owner.id == *id)
+            || self
+                .facts
+                .granting
+                .get(id)
+                .is_some_and(|roots| roots.contains(root))
+            || self.facts.lent.contains_key(&(*root, *id))
+    }
+
+    /// Whether the signer of `id` may say what it says.
+    pub(crate) fn is_permitted(&self, id: &EntryId) -> bool {
+        self.facts.permitted.contains(id)
+    }
+
+    /// Whether this node takes the founding of `root` for what it holds under
+    /// `of`, or under any root: the founding of a thing that `root` owns waits
+    /// for it, or an offer that was taken up, or a permitted grant names the
+    /// principal it founds.
     ///
     /// Any key can sign an entry that names a principal, so nothing else that
     /// waits brings a founding in.
-    pub(crate) fn awaits_founding(&self, root: &Root) -> bool {
-        let is_granted = |id| self.facts.granting.contains_key(id);
+    pub(crate) fn awaits_founding(&self, root: &Root, of: Option<&Root>) -> bool {
+        let is_granted = |id| {
+            let roots = self.facts.granting.get(id);
+            roots.is_some_and(|roots| of.is_none_or(|of| roots.contains(of)))
+        };
         matches!(root, Root::Principal(id) if is_granted(id))
             || self
                 .waits
@@ -1677,9 +1767,20 @@ impl Engine {
                 .into_iter()
                 .flatten()
                 .filter_map(|id| self.facts.kept.get(id))
+                .filter(|kept| of.is_none_or(|of| kept.root == *of))
                 .any(|kept| {
-                    kept.founds.is_some() || matches!(kept.statement(), Some(Statement::Lending(_)))
+                    kept.founds.is_some()
+                        || matches!(kept.statement(), Some(Statement::Lending(_)))
+                            && self.waits_for(&kept.id, root)
+                            && self.is_taken_up(&kept.id)
                 })
+    }
+
+    /// Whether `id` waits for the founding of `root`. An offer that was judged by
+    /// it is asked again when that changes, and waits for nothing.
+    fn waits_for(&self, id: &EntryId, root: &Root) -> bool {
+        let waits = Verdict::Pending(Awaiting::Founding(*root));
+        self.standing(id).is_some_and(|now| now.verdict == waits)
     }
 
     /// Whether the statement `id` lets its holder act now, by this node's
@@ -1811,6 +1912,11 @@ impl Engine {
             Right::Yes
         } else if force.is_cut_for_good() {
             Right::No
+        } else if matches!(
+            force.lapse,
+            Some(Lapse::Removed { .. } | Lapse::Expired { .. })
+        ) {
+            Right::Lapsed
         } else {
             Right::Open
         }

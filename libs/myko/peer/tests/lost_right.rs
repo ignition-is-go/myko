@@ -33,8 +33,9 @@ struct Case {
 impl Case {
     /// The guest writes at the spare, and the phone copies the header from
     /// there. The owner removes the right of the guest, hears of the write from
-    /// the phone alone, and did not speak with the spare since.
-    fn new(signs_receipt: bool) -> Outcome<Self> {
+    /// the phone alone, and did not speak with the spare since. When `is_early`,
+    /// it hears of the write before it removes the right.
+    fn new(signs_receipt: bool, is_early: bool) -> Outcome<Self> {
         let mut net = Net::default();
         for name in ["owner", "spare", "phone", "guest"] {
             net.add(name, options())?;
@@ -96,9 +97,15 @@ impl Case {
             net.local(SPARE, |node| node.sign_receipt(root))??;
         }
 
+        if is_early {
+            net.dial(PHONE, OWNER)?;
+            net.settle()?;
+        }
         let removal = Removal::new(Removed::Statement(grant), Vec::new()).ok_or("a removal")?;
         net.local(OWNER, |node| node.state(root, Statement::Removal(removal)))??;
-        net.dial(PHONE, OWNER)?;
+        if !is_early {
+            net.dial(PHONE, OWNER)?;
+        }
         net.settle()?;
         let case = Self { net, root, late };
         assert_eq!(case.holds_late()?, Some(false), "the header came alone");
@@ -124,49 +131,54 @@ impl Case {
 
 #[test]
 fn a_header_of_a_lost_right_hides_nothing_that_counts() -> Outcome {
-    let case = Case::new(false)?;
-    let chain = ChainId::of(&case.net.key(GUEST)?, &case.root);
-    let all = case.net.node(OWNER)?.list(case.root, &Part::All)?;
-    assert_eq!(all.gaps, []);
-    assert_eq!(all.left_out, [chain], "the answer names what is not in it");
+    // The same entries say the same, whichever of them came first.
+    for is_early in [false, true] {
+        let case = Case::new(false, is_early)?;
+        let chain = ChainId::of(&case.net.key(GUEST)?, &case.root);
+        let all = case.net.node(OWNER)?.list(case.root, &Part::All)?;
+        assert_eq!(all.gaps, [], "{is_early}");
+        assert_eq!(all.left_out, [chain], "the answer names what is not in it");
 
-    let mut whole = case.net.copy_of(OWNER)?;
-    whole.receive(&Delivery::Full(case.late.clone()).encode())?;
-    let verdict = whole.verdict_of(&case.late.header().id())?;
-    assert!(
-        matches!(verdict, Some(Verdict::NotInForce(_))),
-        "{verdict:?}"
-    );
-    assert_eq!(whole.list(case.root, &Part::All)?.value, all.value);
+        let mut whole = case.net.copy_of(OWNER)?;
+        whole.receive(&Delivery::Full(case.late.clone()).encode())?;
+        let verdict = whole.verdict_of(&case.late.header().id())?;
+        assert!(
+            matches!(verdict, Some(Verdict::NotInForce(_))),
+            "{verdict:?}"
+        );
+        assert_eq!(whole.list(case.root, &Part::All)?.value, all.value);
+    }
     Ok(())
 }
 
 #[test]
 fn a_receipt_that_gives_the_right_back_makes_the_header_a_gap() -> Outcome {
-    let mut case = Case::new(true)?;
-    assert_eq!(case.gaps()?, []);
-    case.net.dial(OWNER, SPARE)?;
-    let mut was_unsure = false;
-    loop {
-        let ready = case.net.ready();
-        if ready.is_empty() {
-            break;
-        }
-        for (link, end) in ready {
-            case.net.step(link, end)?;
-            let is_whole = case.holds_late()? == Some(true);
-            let mut whole = case.net.copy_of(OWNER)?;
-            whole.receive(&Delivery::Full(case.late.clone()).encode())?;
-            let counts = whole.verdict_of(&case.late.header().id())? == Some(Verdict::Accepted);
-            if counts && !is_whole {
-                was_unsure = true;
-                assert_ne!(case.gaps()?, [], "it lacks what counts and is sure");
+    for is_early in [false, true] {
+        let mut case = Case::new(true, is_early)?;
+        assert_eq!(case.gaps()?, []);
+        case.net.dial(OWNER, SPARE)?;
+        let mut was_unsure = false;
+        loop {
+            let ready = case.net.ready();
+            if ready.is_empty() {
+                break;
+            }
+            for (link, end) in ready {
+                case.net.step(link, end)?;
+                let is_whole = case.holds_late()? == Some(true);
+                let mut whole = case.net.copy_of(OWNER)?;
+                whole.receive(&Delivery::Full(case.late.clone()).encode())?;
+                let counts = whole.verdict_of(&case.late.header().id())? == Some(Verdict::Accepted);
+                if counts && !is_whole {
+                    was_unsure = true;
+                    assert_ne!(case.gaps()?, [], "it lacks what counts and is sure");
+                }
             }
         }
+        assert!(was_unsure, "the receipt came before the content");
+        assert_eq!(case.gaps()?, []);
+        assert_eq!(case.holds_late()?, Some(true));
+        assert_eq!(case.shown()?.value, Shown::Value(b"late".to_vec()));
     }
-    assert!(was_unsure, "the receipt came before the content");
-    assert_eq!(case.gaps()?, []);
-    assert_eq!(case.holds_late()?, Some(true));
-    assert_eq!(case.shown()?.value, Shown::Value(b"late".to_vec()));
     Ok(())
 }

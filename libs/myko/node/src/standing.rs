@@ -47,6 +47,48 @@
 //! that entry. An accepted write
 //! is provisional as well until a receipt of a voter covers it.
 //!
+//! # What is held through another root
+//!
+//! Any key can sign an entry under a root and name in it whatever it likes. The
+//! verdict decides what a walk asks and keeps, so the other side can learn it.
+//! So a judgment asks what this root says first, and only then who that is or
+//! what that entry says. An entry of another root counts as one that is not
+//! held. These are all the places that look up something which can be held
+//! through another root, with the order of their checks.
+//!
+//! | Place | First | Then |
+//! |---|---|---|
+//! | [`link`], the entry before | its root is this one | its chain and number |
+//! | `owner` | the founding of this root, which names the owner | the founding of the owner |
+//! | the founding of a thing | content and place agree, so it is the first entry of a root of its own | the founding of the owner it names |
+//! | a change by a grant | the grant is permitted here, is to the person whom the change names, and covers it | the founding of the person |
+//! | a change by a statement | the list of the owner | the statement is permitted here. One of another root is refused, and `Engine::elsewhere` has a walk take that as waiting |
+//! | an offer to lend | this root names the lender by the offer alone | the founding of the lender, see below |
+//! | `named`, for all that rests on a statement: a change by it, a removal, an acceptance, what an answer lacks | the statement is of this root | it is permitted here. Of an offer the founding of the lender says so, see below |
+//! | an acceptance | its signer is a voter of the owner | the offer is permitted here |
+//! | a removal | what it removes is permitted here | the list of who said it |
+//! | `reach`, the head that a removal or a receipt names | the entry is of the root of the chain | whether the chain leads there |
+//! | `before_it_links`, `before_it_ends` | the entry is of this root | what is missing before it |
+//! | `Engine::right`, who a key belongs to | a grant or a lending that is permitted here names the person | the person's list |
+//! | `Engine::awaits_founding`, whether a founding is taken | a grant that is permitted here, or an offer that the owner accepted | something here still waits for the founding |
+//! | `Engine::unheld_removals`, `Node::opening_of` in a walk | the root is this one | none |
+//! | a source that is asked, for whom a grant is | the grant is permitted here | whether the asker is a node of the person |
+//!
+//! An offer is the one entry that is judged by a founding which nothing but the
+//! entry itself names. So a walk treats what the lender's list says against an
+//! offer as it treats an offer that waits, and asks nothing for one that nobody
+//! took up. It takes none that no voter of the lender signed, unless a node of
+//! the owner gave it.
+//!
+//! An offer that a voter of the lender did sign counts as this root naming the
+//! lender, as one that the owner accepted does. What rests on it stands
+//! otherwise at a node that holds the founding of the lender than at one that
+//! does not. So whoever has such an offer can tell by what rests on it whether
+//! that founding is held here. This is accepted. Only a node of the lender can
+//! make such an offer, so it can ask about its own principal and no other. To
+//! hold back what rests on the offer would make true offers wait for something
+//! that nobody can tell.
+//!
 //! The rules are written once, over [`View`]. [`reference`] answers a view by
 //! reading the whole set each time. [`engine`] answers the same view from
 //! indexes it keeps up to date, and judges again only what an arrival can
@@ -390,7 +432,11 @@ pub fn link<V: View>(view: &V, kept: &Kept) -> Result<(), Verdict> {
     let Some(before) = &kept.before else {
         return Ok(());
     };
-    let previous = view.kept(before);
+    // NOTE(ts): what is held of another root tells nothing here. If it did, a
+    // source could learn by what becomes of the entry that it is held.
+    let previous = view
+        .kept(before)
+        .filter(|previous| previous.root == kept.root);
     if previous.is_some_and(|previous| {
         previous.chain != kept.chain || previous.number.next() != Some(kept.number)
     }) {
@@ -746,20 +792,24 @@ fn permit_change<V: View>(
             }
         }
         ActsBy::Grant { grant, .. } => {
+            // NOTE(ts): what this root says comes first, and then who that is.
+            // Any key can sign a change that names a person. If their founding
+            // was read before a grant here names them, what becomes of the
+            // change would tell that it is held.
+            let Statement::Grant(grant) = named(view, grant, root)? else {
+                return refused(Refusal::NotAStatement);
+            };
+            if grant.holder != Holder::Principal(change.made_for) {
+                return refused(Refusal::NotTheStatedActor);
+            }
+            covers(grant)?;
             let theirs = principal(view, &change.made_for).ok_or(Verdict::Pending(
                 Awaiting::Founding(Root::Principal(change.made_for)),
             ))?;
-            if !designated_as(&theirs.nodes, &change.writer, key) {
-                return refused(Refusal::NotDesignated);
-            }
-            match named(view, grant, root)? {
-                Statement::Grant(grant) => {
-                    if grant.holder != Holder::Principal(change.made_for) {
-                        return refused(Refusal::NotTheStatedActor);
-                    }
-                    covers(grant)
-                }
-                _ => refused(Refusal::NotAStatement),
+            if designated_as(&theirs.nodes, &change.writer, key) {
+                Ok(())
+            } else {
+                refused(Refusal::NotDesignated)
             }
         }
         ActsBy::Statement(id) => {
@@ -1023,10 +1073,10 @@ fn before_it_ends<V: View>(
     if removal_waits == Some(None) {
         return None;
     }
-    let Some(half) = view.kept(&removed) else {
+    let Some(half) = view.kept(&removed).filter(|it| it.root == removal.root) else {
         return removal_waits.flatten().or(Some(removed));
     };
-    if half.root != removal.root || !votes(owner.nodes, &half.key) {
+    if !votes(owner.nodes, &half.key) {
         return None;
     }
     let accepts = matches!(
@@ -1057,7 +1107,9 @@ fn before_it_links<V: View>(view: &V, kept: &Kept) -> Option<EntryId> {
             return Some(at.id);
         }
         let before = at.before?;
-        let Some(previous) = view.kept(&before) else {
+        // NOTE(ts): as in `link`, what is held of another root is not here.
+        let previous = view.kept(&before).filter(|it| it.root == at.root);
+        let Some(previous) = previous else {
             return Some(before);
         };
         if previous.chain != at.chain || previous.number.next() != Some(at.number) {
@@ -1340,7 +1392,10 @@ fn reach<V: View>(view: &V, head: Option<&ChainHead>, target: &Kept) -> Reach {
             Reach::Off
         };
     }
-    let Some(tip) = view.kept(&head.entry).filter(|tip| view.is_linked(&tip.id)) else {
+    // NOTE(ts): an entry of another root counts as one that is not held. Else
+    // what a removal leaves would tell that it is.
+    let tip = view.kept(&head.entry).filter(|tip| tip.root == target.root);
+    let Some(tip) = tip.filter(|tip| view.is_linked(&tip.id)) else {
         return Reach::Unknown;
     };
     // NOTE(ts): a head whose id belongs to another chain or another number
