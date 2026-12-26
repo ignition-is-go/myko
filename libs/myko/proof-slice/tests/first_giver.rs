@@ -6,7 +6,10 @@
 
 mod writers;
 
-use myko_entry::{Ask, Delivery, EntityRef, Part, Removal, Removed, Reply, Statement, Subject};
+use myko_entry::{
+    Access, Ask, Delivery, EntityRef, Grant, Holder, NodeId, Part, Removal, Removed, Reply, Scope,
+    Signer as _, Statement, Subject,
+};
 use myko_journal::Journal as _;
 use myko_node::{Gap, Limits, Shown};
 use myko_proof_slice::{Outcome, Who, World, note};
@@ -115,6 +118,56 @@ fn a_header_of_a_lost_right_is_left_out_though_its_entity_is_known() -> Outcome 
         let chain = writer.last.as_ref().ok_or("written")?.header().chain();
         let is_gap = |gap: &Gap| matches!(gap, Gap::Withheld { chain: of, .. } if *of == chain);
         assert_eq!(list.gaps.iter().any(is_gap), !is_removed, "{list:?}");
+        assert_eq!(list.left_out.contains(&chain), is_removed, "{list:?}");
+    }
+    Ok(())
+}
+
+/// This node left a chain out, since its signer may only read. Then it learns
+/// that the signer had the right to write and lost it. The chain stays left out
+/// and is no gap, as when that was known before the entry came. While the right
+/// stands, it is a gap.
+#[test]
+fn a_chain_that_was_left_out_stays_so_when_the_right_it_had_is_lost() -> Outcome {
+    for (is_removed, comes_last) in [(false, false), (true, false), (true, true)] {
+        let (mut w, [a, b]) = World::pair()?;
+        let liar = guest(&mut w, a, "liar")?;
+        w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+        // The key that the writer has below.
+        let (mut other, [first, _]) = World::pair()?;
+        let key = Writer::new(&mut other, first, 9)?.key.public();
+        let reads = Statement::Grant(Grant {
+            holder: Holder::Node(NodeId::of_first_key(&key)),
+            access: Access::Read,
+            scope: Scope::Root,
+            not_before: None,
+            not_after: None,
+        });
+        w.mesh.node_mut(a)?.state(w.project, reads)?;
+        w.mesh.walk(a, b, w.project)?;
+        let mut writer = Writer::new(&mut w, a, 9)?;
+        writer.write(&mut w, &[a], "a")?;
+        let entry = writer.last.clone().ok_or("written")?;
+        let removal = Removal::new(Removed::Statement(writer.grant), Vec::new());
+        let removal = Statement::Removal(removal.ok_or("a removal")?);
+        let removal = w.mesh.node_mut(a)?.state(w.project, removal)?;
+        let grant = w.mesh.node(a)?.journal().entry(&writer.grant)?;
+        let grant = grant.ok_or("the grant")?.delivery().encode();
+        let page = vec![Delivery::Withheld(entry.header().clone()).encode()];
+        if !comes_last {
+            give(&mut w, liar, b, page.clone())?;
+        }
+        w.mesh.node_mut(b)?.receive(&grant)?;
+        if is_removed {
+            w.mesh.deliver(b, &removal)?;
+        }
+        if comes_last {
+            give(&mut w, liar, b, page)?;
+        }
+        let list = w.mesh.node(b)?.list(w.project, &Part::All)?;
+        let chain = entry.header().chain();
+        let is_of = |gap: &Gap| format!("{gap:?}").contains(&chain.to_string());
+        assert_eq!(list.gaps.iter().any(is_of), !is_removed, "{list:?}");
         assert_eq!(list.left_out.contains(&chain), is_removed, "{list:?}");
     }
     Ok(())

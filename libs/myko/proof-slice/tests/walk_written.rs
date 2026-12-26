@@ -7,13 +7,15 @@
 
 mod writers;
 
+use std::collections::BTreeSet;
+
 use myko_entry::{
     ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Keypair, Link,
     ListVersion, NodeId, Opens, Part, Place, Placing, Receipt, Reply, Sequence, Signer as _,
     Subject, WallTime,
 };
 use myko_journal::Journal as _;
-use myko_node::{End, Gap, Limits};
+use myko_node::{End, Gap, Learned, Limits};
 use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
@@ -477,6 +479,11 @@ fn what_is_kept_of_numbers_that_are_written_does_not_grow() -> Outcome {
         w.mesh.relay(a, b, &receipt.header().chain(), None)?;
         let source = w.mesh.node(a)?.key();
         let (notes, bytes) = (count(&w, b)?, noted(&w, b)?);
+        let names = |w: &World| -> Outcome<BTreeSet<Vec<u8>>> {
+            let notes = w.mesh.node(b)?.journal().notes()?;
+            Ok(notes.iter().map(|note| note.name.clone()).collect())
+        };
+        let before = names(&w)?;
         let mut said = 0;
         for _ in 0..6 {
             let node = w.mesh.node_mut(b)?;
@@ -516,6 +523,12 @@ fn what_is_kept_of_numbers_that_are_written_does_not_grow() -> Outcome {
             assert!(more.0 <= 1 && more.1 < 1_000, "{more:?}");
         }
         assert!(said > 1_000);
+        // What it keeps is something that it knows more of.
+        let learned: Vec<_> = names(&w)?
+            .difference(&before)
+            .map(|name| Learned::of_note(name))
+            .collect();
+        assert_eq!(learned, [Some(Learned::Knows(w.project))]);
     }
     Ok(())
 }
@@ -1113,5 +1126,176 @@ fn a_number_that_was_left_out_stays_a_gap() -> Outcome {
     }
     w.mesh.walk(a, b, w.project)?;
     assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
+    Ok(())
+}
+
+/// The node asks about a far number, which comes first, and about headers that it
+/// holds. A source of the owner gets one further in the far run with each reply,
+/// and explains one header besides, by a part or by what it changes. Each header
+/// pays for its reply. Past the last one the replies that may bring nothing run out.
+#[test]
+fn each_header_that_is_explained_pays_for_a_reply() -> Outcome {
+    const HEADERS: u64 = 30;
+    for by_part in [true, false] {
+        let (mut w, [a, b]) = World::pair()?;
+        let one = Part::subject(&note(), &Subject::Entity("a".into()));
+        w.mesh.write(a, w.project, "a", "title", b"one")?;
+        w.mesh.node_mut(b)?.want(w.project, [one])?;
+        let far = far_receipt(&mut w, a, b, 1 << 40)?;
+        let after =
+            |writer: &Writer, w: &World| ChainId::of(&writer.key.public(), &w.project) > far.chain;
+        let mut writer = None;
+        for number in 0..40 {
+            let next = Writer::new(&mut w, a, number)?;
+            if after(&next, &w) {
+                writer = Some(next);
+                break;
+            }
+        }
+        let mut writer = writer.ok_or("a chain after the far one")?;
+        w.mesh.walk(a, b, w.project)?;
+        let grant = w.mesh.node(a)?.journal().entry(&writer.grant)?;
+        let grant = grant.ok_or("the grant")?.durable().clone().stored_bytes();
+        w.mesh.node_mut(b)?.receive(&grant)?;
+        for _ in 0..HEADERS {
+            writer.write(&mut w, &[a], "z")?;
+            let last = writer.last.clone().ok_or("written")?;
+            w.mesh.deliver_header(b, &last)?;
+        }
+        let held = head_of(writer.last.as_ref().ok_or("written")?)?;
+        let source = w.mesh.node(a)?.key();
+        let few = Limits {
+            idle: 3,
+            ..Limits::default()
+        };
+        let node = w.mesh.node_mut(b)?;
+        let mut walk = node.walk_within(w.project, source, few)?;
+        let mut named = 0;
+        while let Some(ask) = node.ask(&mut walk, ROOM)? {
+            let reply = match Ask::decode(&ask)? {
+                Ask::Entries { .. } => Reply::Entries {
+                    entries: Vec::new(),
+                    walked: Vec::new(),
+                    heads: Vec::new(),
+                    more: false,
+                },
+                Ask::Named { runs, .. } => {
+                    let [(first, before), (second, _)] = &runs[..] else {
+                        return Err(format!("{runs:?}").into());
+                    };
+                    assert_eq!((*first, *second), (far.chain, held.chain));
+                    let before: u64 = before
+                        .iter()
+                        .map(|(from, to)| to.get() - from.get() + 1)
+                        .sum();
+                    let at = before + named.min(HEADERS - 1);
+                    named += 1;
+                    let counts = vec![(at, at)];
+                    Reply::Named {
+                        entries: Vec::new(),
+                        by: vec![held],
+                        outside: (0..1)
+                            .filter(|_| by_part)
+                            .map(|part| (part, counts.clone()))
+                            .collect(),
+                        labels: (0..1)
+                            .filter(|_| !by_part)
+                            .map(|_| (None, counts.clone()))
+                            .collect(),
+                        done: 1,
+                    }
+                }
+            };
+            node.take_reply(&mut walk, &reply.encode())?;
+        }
+        assert!(matches!(walk.end(), Some(End::Slow { .. })), "{walk:?}");
+        assert!(
+            (HEADERS..HEADERS + 6).contains(&named),
+            "{by_part}: {named}"
+        );
+    }
+    Ok(())
+}
+
+/// A source of the owner says in one reply what each of 40 headers changes, in
+/// more pieces than the node has room to read. What was not read was not said, so
+/// the walk does not go past those headers. It names the room that it needs, and
+/// with that the node lacks nothing.
+#[test]
+fn a_walk_does_not_go_past_what_it_had_no_room_to_read() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let one = Part::Under(EntityRef {
+        ty: note().plain(),
+        id: "a".into(),
+    });
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    w.mesh.node_mut(b)?.want(w.project, [one.clone()])?;
+    let mut writer = Writer::new(&mut w, a, 9)?;
+    w.mesh.walk(a, b, w.project)?;
+    let grant = w.mesh.node(a)?.journal().entry(&writer.grant)?;
+    let grant = grant.ok_or("the grant")?.durable().clone().stored_bytes();
+    w.mesh.node_mut(b)?.receive(&grant)?;
+    for _ in 0..40 {
+        writer.write(&mut w, &[a], "z")?;
+        let last = writer.last.clone().ok_or("written")?;
+        w.mesh.deliver_header(b, &last)?;
+    }
+    let held = head_of(writer.last.as_ref().ok_or("written")?)?;
+    let source = w.mesh.node(a)?.key();
+    let every_other = |first: u64| {
+        let placing = Placing {
+            entity: EntityRef {
+                ty: note().plain(),
+                id: "z".into(),
+            },
+            is_known: true,
+            into: None,
+        };
+        let at = (first..40).step_by(2).map(|at| (at, at));
+        (Some(placing), at.collect())
+    };
+    let mut limits = Limits {
+        idle: 3,
+        reading: 256,
+        ..Limits::default()
+    };
+    for walks in 0.. {
+        let node = w.mesh.node_mut(b)?;
+        let mut walk = node.walk_within(w.project, source, limits)?;
+        while let Some(ask) = node.ask(&mut walk, ROOM)? {
+            let reply = match Ask::decode(&ask)? {
+                Ask::Entries { .. } => Reply::Entries {
+                    entries: Vec::new(),
+                    walked: Vec::new(),
+                    heads: Vec::new(),
+                    more: false,
+                },
+                Ask::Named { parts, .. } => Reply::Named {
+                    entries: Vec::new(),
+                    by: vec![held],
+                    outside: (0..)
+                        .zip(&parts)
+                        .map(|(part, _)| (part, vec![(0, 39)]))
+                        .collect(),
+                    labels: vec![every_other(0), every_other(1)],
+                    done: 40,
+                },
+            };
+            node.take_reply(&mut walk, &reply.encode())?;
+        }
+        let gaps = node.gaps(&w.project, &one)?;
+        match walk.end() {
+            Some(End::ReadingTooSmall { needs }) => {
+                assert!(!gaps.is_empty() && needs > 2 * limits.reading, "{needs}");
+                limits.reading = needs;
+            }
+            Some(End::Through) => {
+                assert_eq!(gaps, []);
+                assert!(walks > 0);
+                return Ok(());
+            }
+            end => return Err(format!("{end:?}").into()),
+        }
+    }
     Ok(())
 }

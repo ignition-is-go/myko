@@ -246,6 +246,9 @@ fn a_peer_that_gets_nowhere_is_not_walked_again_without_a_pause() -> Outcome {
         println!("{says:?}: {at_first} walks at first, {later:?} in each refresh");
         assert!(later.iter().all(|walks| *walks == 1), "{says:?}: {later:?}");
         assert!(!case.slow().is_empty());
+        if says == Says::Nothing {
+            assert_eq!(case.slow().len(), 1, "said once for each place");
+        }
         let is_blamed = |event: &Event| matches!(event, Event::AtFault { .. });
         assert!(!case.events.iter().any(is_blamed), "{says:?}");
     }
@@ -299,9 +302,10 @@ fn a_walk_that_goes_on_after_a_cut_and_breaks_off_is_followed_by_one() -> Outcom
     let source = case.hand.keys.public();
     let (root, far) = (case.root, case.far);
     let owner = case.net.node(0)?.owner_of(&root)?.ok_or("an owner")?;
-    let first = receipt(&case.net, &case.hand, (root, owner), far, None)?;
-    let second = receipt(&case.net, &case.hand, (root, owner), far, Some(&first))?;
-    let third = receipt(&case.net, &case.hand, (root, owner), far, Some(&second))?;
+    // The second entry of a chain that the hub holds nothing of.
+    let writer = Hand::new("writer");
+    let first = receipt(&case.net, &writer, (root, owner), far, None)?;
+    let second = receipt(&case.net, &writer, (root, owner), far, Some(&first))?;
     let page = |entries| Reply::Entries {
         entries,
         walked: Vec::new(),
@@ -316,8 +320,8 @@ fn a_walk_that_goes_on_after_a_cut_and_breaks_off_is_followed_by_one() -> Outcom
         done,
     };
     // The first walk is cut on its way. The second goes on there, begins its last
-    // pass and is cut in it, when it was given an entry before the one it follows.
-    let early = vec![Delivery::Full(third).encode()];
+    // pass and is cut in it, when it was given an entry that it could not take.
+    let early = vec![Delivery::Full(second).encode()];
     for replies in [vec![page(Vec::new()), past(1)], vec![past(9), page(early)]] {
         case.net.local(0, |node| -> Outcome {
             let mut walk = node.walk(root, source)?;
@@ -331,8 +335,8 @@ fn a_walk_that_goes_on_after_a_cut_and_breaks_off_is_followed_by_one() -> Outcom
     }
     let walk = case.net.node(0)?.walk(root, source)?;
     assert!(walk.is_resumed());
-    // The walk that goes on is past the entries, so it is not counted here.
-    assert_eq!(case.come(1000)?, 1);
+    // The walk that goes on, and the one that begins at the start.
+    assert_eq!(case.come(1000)?, 2);
     assert_eq!(case.wait(1_000_000, 1000)?, 0);
     Ok(())
 }
