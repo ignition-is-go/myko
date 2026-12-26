@@ -147,8 +147,31 @@ fn a_reply_of_empty_entries_takes_little_more_than_its_bytes() -> Outcome {
     Ok(())
 }
 
-/// A reader asks with a long list of chains that are not there, eight times, and
-/// takes nothing. What is kept for that is what the source goes on with.
+/// An ask with more tips than there are entries: each of a chain of its own, or
+/// all of one chain, of which the asker has the entry too.
+fn ask_of(ask: &[u8], tips: u32, of: Option<(ChainId, EntryId)>) -> Outcome<Vec<u8>> {
+    let mut ask = Ask::decode(ask)?;
+    let root = *ask.root();
+    let Ask::Entries { tips: listed, .. } = &mut ask else {
+        return Err("another ask".into());
+    };
+    for at in 0..tips {
+        let mut seed = [3; 32];
+        for (to, byte) in seed.iter_mut().zip(at.to_be_bytes()) {
+            *to = byte;
+        }
+        let made = || ChainId::of(&Keypair::from_seed(&seed).public(), &root);
+        let chain = of.map_or_else(made, |(chain, _)| chain);
+        listed.push((chain, EntryId::parse(&format!("entry-blake3:{at:064x}"))?));
+    }
+    listed.extend(of);
+    listed.sort();
+    Ok(ask.encode())
+}
+
+/// A reader asks with a long list of chains that are not there, or of entries
+/// that are not in the one that is, eight times, and takes nothing. What is kept
+/// for that is what the source goes on with.
 #[test]
 fn a_run_holds_what_it_goes_on_with_and_not_the_whole_ask() -> Outcome {
     const RUNS: u64 = 8;
@@ -158,34 +181,26 @@ fn a_run_holds_what_it_goes_on_with_and_not_the_whole_ask() -> Outcome {
         50_000
     };
     let (mut net, project) = alone(Options::default())?;
+    let first = net.write(0, project, "note", &[7; 200])?;
     for note in 0..2000 {
         net.write(0, project, &format!("note {note}"), &[7; 200])?;
     }
     let from = net.key(0)?;
-    let ask = |net: &Net, tips: u32| -> Outcome<Vec<u8>> {
-        let mut ask = Ask::decode(&walk_of(net, 1, project, from)?)?;
-        let Ask::Entries { tips: listed, .. } = &mut ask else {
-            return Err("another ask".into());
-        };
-        for at in 0..tips {
-            let mut seed = [3; 32];
-            for (to, byte) in seed.iter_mut().zip(at.to_be_bytes()) {
-                *to = byte;
-            }
-            let chain = ChainId::of(&Keypair::from_seed(&seed).public(), &project);
-            listed.push((chain, EntryId::parse(&format!("entry-blake3:{at:064x}"))?));
-        }
-        listed.sort();
-        Ok(ask.encode())
-    };
-    let (short, long) = (ask(&net, 0)?, ask(&net, tips)?);
+    let ask = |tips, of| ask_of(&walk_of(&net, 1, project, from)?, tips, of);
+    // The asker has the first entry of the chain that there is.
+    let own = (ChainId::of(&from, &project), first);
+    let short = ask(0, None)?;
+    let long = [ask(tips, None)?, ask(tips, Some(own))?];
     let hand = Hand::new("server 1");
     let hub = net.hub(0)?;
     hand.enter(hub);
     hand.give(hub, &Frame::Terms(all_kinds()));
     let mut held = Vec::new();
     let mut times = Vec::new();
-    for (first, body) in [(1, &short), (1 + RUNS, &long)] {
+    for (first, body) in (0..)
+        .map(|at| 1 + at * RUNS)
+        .zip([&short, &long[0], &long[1]])
+    {
         let (ended, _, left) = held_by(|| -> Outcome {
             for id in first..first + RUNS {
                 let kind = kind::RUN.into();
@@ -236,10 +251,61 @@ fn a_run_holds_what_it_goes_on_with_and_not_the_whole_ask() -> Outcome {
         }
     }
     println!("held {held:?} bytes, {times:?} for each that went on");
-    let [little, much] = held.as_slice() else {
-        return Err("two of them".into());
+    let [little, strange, own] = held.as_slice() else {
+        return Err("three of them".into());
     };
-    assert!(much.saturating_sub(*little) < long.len(), "{held:?}");
+    for (much, long) in [(strange, &long[0]), (own, &long[1])] {
+        assert!(much.saturating_sub(*little) < long.len(), "{held:?}");
+    }
+    Ok(())
+}
+
+/// A peer that may read nothing asks with a great many names. It gets the one
+/// answer for that, and nothing of its ask is copied.
+#[test]
+fn an_ask_without_a_right_costs_its_bytes_and_one_look() -> Outcome {
+    let (mut net, project) = alone(Options::default())?;
+    let from = net.key(0)?;
+    let mut entries = Ask::decode(&walk_of(&net, 1, project, from)?)?;
+    let Ask::Entries { tips, .. } = &mut entries else {
+        return Err("another ask".into());
+    };
+    let chain = ChainId::of(&from, &project);
+    *tips = vec![(chain, EntryId::LEAST); 8 * MIB / 170];
+    let named = Ask::Named {
+        root: project,
+        parts: vec![Part::All],
+        places: false,
+        runs: Vec::new(),
+        lacks: vec![EntryId::LEAST; 8 * MIB / 85],
+        rests: Vec::new(),
+    };
+    let hand = Hand::new("stranger");
+    let hub = net.hub(0)?;
+    hub.name(hand.keys.public(), About::Everything);
+    hand.enter(hub);
+    hand.give(hub, &Frame::Terms(all_kinds()));
+    let mut id = 0;
+    for ask in [entries, named] {
+        for kind in [kind::RUN, kind::WALK] {
+            id += 1;
+            let body = ask.encode();
+            let kind = kind.into();
+            let whole = Frame::Ask { id, kind, body }.encode();
+            let (released, most, _) = held_by(|| in_parts(&mut net, 0, &whole));
+            let answer = Frame::Answer {
+                id,
+                outcome: Given::Body(Reply::Nothing.encode()),
+            };
+            let answer = answer.encode();
+            let released = released?;
+            let mut out = released.iter().flat_map(|one| &one.out);
+            let is_it = |out: &Out| matches!(out, Out::Send(_, _, bytes) if *bytes == answer);
+            assert!(out.any(is_it), "ask {id} has another answer");
+            let beyond = most.saturating_sub(whole.len());
+            assert!(beyond < MIB, "{beyond} bytes for ask {id}");
+        }
+    }
     Ok(())
 }
 

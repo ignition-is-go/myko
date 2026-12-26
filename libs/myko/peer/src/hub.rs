@@ -259,8 +259,8 @@ fn answer_for(link: &Link, ask: u64, outcome: Outcome) -> (Vec<u8>, bool) {
 
 /// What a reply of a run answers.
 enum What<'a> {
-    /// The ask that the run began with.
-    Asked(&'a Ask),
+    /// The ask that the run began with, as it came, and its root.
+    Asked(Root, &'a [u8]),
     /// What this node kept of it.
     Onward(Onward),
 }
@@ -1321,8 +1321,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if let Err(wait) = self.meters.pass(kind, peer, self.now) {
             return self.put_answer(id, (kind, place), ask, Outcome::Later(wait));
         }
-        if is_run && let Ok(what) = Ask::decode(body) {
-            return self.give_run(id, peer, (ask, None), What::Asked(&what), space);
+        if is_run && let Ok(root) = Ask::root_of(body) {
+            return self.give_run(id, peer, (ask, None), What::Asked(root, body), space);
         }
         let given = match kind {
             kind::WALK => {
@@ -1330,8 +1330,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 let Some(given) = self.or_stop(served) else {
                     return;
                 };
-                if let Ok(what) = Ask::decode(body) {
-                    self.answered_walk(id, *what.root());
+                if let Ok(root) = Ask::root_of(body) {
+                    self.answered_walk(id, root);
                 }
                 Ok(Some(given))
             }
@@ -1376,7 +1376,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         space: usize,
     ) {
         let (root, served) = match what {
-            What::Asked(what) => (*what.root(), self.node.serve_on(peer, what, space)),
+            What::Asked(root, ask) => (root, self.node.serve_on(peer, ask, space)),
             What::Onward(on) => (*on.root(), self.node.serve_next(peer, on, space)),
         };
         let Some((reply, next)) = self.or_stop(served) else {

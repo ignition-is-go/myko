@@ -2003,7 +2003,7 @@ impl History {
             let may = self.may_read(from, to)?;
             let ask = Ask::decode(&ask)?;
             let source = self.w.mesh.node_mut(from)?;
-            let (reply, next) = source.serve_on(&asker, &ask, room)?;
+            let (reply, next) = source.serve_on(&asker, &ask.encode(), room)?;
             self.check_said(from, to, &ask, &Reply::decode(&reply)?, &may)?;
             let next = next.filter(|_| Way::set() != Way::Asks);
             let digest = next.as_ref().map(Onward::digest);

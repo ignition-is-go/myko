@@ -177,6 +177,11 @@ impl<'a> Reader<'a> {
         Ok((kind, reader))
     }
 
+    /// What was not read yet.
+    pub(crate) const fn rest(&self) -> &'a [u8] {
+        self.rest
+    }
+
     fn take(&mut self, len: usize, what: &'static str) -> Result<&'a [u8], Malformed> {
         let (taken, rest) = self
             .rest

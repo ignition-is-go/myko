@@ -1456,7 +1456,7 @@ impl Mesh {
         } else {
             let (reply, next) = match ahead.next.take() {
                 Some(next) => source.serve_next(&asker, next, room)?,
-                None => source.serve_on(&asker, &ask, room)?,
+                None => source.serve_on(&asker, &ask.encode(), room)?,
             };
             ahead.next = next;
             reply

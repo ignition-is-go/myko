@@ -184,7 +184,7 @@ fn a_reply_names_the_ask_that_the_next_one_answers() -> Outcome {
     let key = net.key(1)?;
     let ask = Ask::decode(&ask)?;
     let node = net.hub(0)?;
-    let mut coming = Some(node.local(|node| node.serve_on(&key, &ask, 1500))??);
+    let mut coming = Some(node.local(|node| node.serve_on(&key, &ask.encode(), 1500))??);
     let first = give(&mut net, &run(1, &ask.encode()))?;
     let all = whole_run(&mut net, first)?;
     assert!(all.len() > 5, "{}", all.len());
@@ -578,7 +578,7 @@ fn asker_with(options: Options, notes: usize, name: &str) -> Outcome<Asker> {
         let body = match ask {
             Ok(ask) => {
                 net.hub(0)?
-                    .local(|node| node.serve_on(&key, &ask, 1500))??
+                    .local(|node| node.serve_on(&key, &ask.encode(), 1500))??
                     .0
             }
             Err(_) => Vec::new(),
@@ -597,7 +597,7 @@ fn a_run_that_goes_elsewhere_is_left() -> Outcome {
     let (mut net, hand, key, project, (id, ask)) = asker(60)?;
     let (reply, coming) = net
         .hub(0)?
-        .local(|node| node.serve_on(&key, &ask, 1500))??;
+        .local(|node| node.serve_on(&key, &ask.encode(), 1500))??;
     let coming = coming.ok_or("it goes on")?;
     let (second, _) = net
         .hub(0)?
@@ -655,7 +655,7 @@ fn a_run_ends_with_the_right_to_ask() -> Outcome {
     let (mut net, hand, key, _, (id, ask)) = asker_of(60, "stranger")?;
     let (reply, then) = net
         .hub(0)?
-        .local(|node| node.serve_on(&key, &ask, 1500))??;
+        .local(|node| node.serve_on(&key, &ask.encode(), 1500))??;
     let outcome = Given::Run {
         reply,
         next: then.ok_or("it goes on")?.digest(),
@@ -676,7 +676,7 @@ fn a_run_that_repeats_itself_is_not_taken_for_ever() -> Outcome {
     let (mut net, hand, key, _, (id, ask)) = asker(60)?;
     let (reply, coming) = net
         .hub(0)?
-        .local(|node| node.serve_on(&key, &ask, 1500))??;
+        .local(|node| node.serve_on(&key, &ask.encode(), 1500))??;
     let coming = coming.ok_or("it goes on")?.digest();
     let hub = net.hub(1)?;
     for count in 0..100 {
@@ -707,7 +707,7 @@ fn a_run_that_was_left_does_not_go_on_for_ever() -> Outcome {
     let (mut net, hand, key, _, (id, ask)) = asker_with(few, 60, "source")?;
     let (reply, _) = net
         .hub(0)?
-        .local(|node| node.serve_on(&key, &ask, 1500))??;
+        .local(|node| node.serve_on(&key, &ask.encode(), 1500))??;
     let hub = net.hub(1)?;
     let run = Frame::Answer {
         id,
@@ -822,7 +822,7 @@ fn a_slow_line_may_finish_the_reply_that_it_had_begun() -> Outcome {
     let (mut net, hand, key, _, (id, ask)) = asker(60)?;
     let (first, coming) = net
         .hub(0)?
-        .local(|node| node.serve_on(&key, &ask, 1500))??;
+        .local(|node| node.serve_on(&key, &ask.encode(), 1500))??;
     let coming = coming.ok_or("it goes on")?;
     let (second, _) = net
         .hub(0)?
@@ -1039,7 +1039,7 @@ fn a_walk_without_room_ends_and_does_not_begin_again() -> Outcome {
                     walks += i32::from(*ask.root() == project);
                     let given = net
                         .hub(0)?
-                        .local(|node| node.serve_on(&key, &ask, 1 << 20))??;
+                        .local(|node| node.serve_on(&key, &ask.encode(), 1 << 20))??;
                     let mut reply = Reply::decode(&given.0)?;
                     if let Reply::Entries { entries, .. } | Reply::Named { entries, .. } =
                         &mut reply

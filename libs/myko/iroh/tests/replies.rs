@@ -226,7 +226,7 @@ impl Case {
     async fn replies(&self, ask: Ask) -> Outcome<[Vec<u8>; 2]> {
         let key = keys(0).public();
         let replies = self.source.handle.with(move |node| -> Outcome<_> {
-            let (first, on) = node.serve_on(&key, &ask, 1500)?;
+            let (first, on) = node.serve_on(&key, &ask.encode(), 1500)?;
             let (second, _) = node.serve_next(&key, on.ok_or("it goes on")?, 1500)?;
             Ok([first, second])
         });

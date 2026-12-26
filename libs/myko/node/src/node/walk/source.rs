@@ -55,19 +55,19 @@ impl Rights {
 }
 
 /// A part an asker asks for, as the source sees it.
-struct Served {
+struct Served<'a> {
     /// Its place in the ask.
     place: u64,
-    part: Part,
+    part: &'a Part,
     /// What the source finds in the start of a [`Part::Under`] now. The asker
     /// may well want it, and works out for itself what more it wants.
     members: Option<Arc<BTreeSet<EntityRef>>>,
 }
 
-impl Served {
+impl Served<'_> {
     fn has(&self, kept: &Kept) -> bool {
         static NONE: BTreeSet<EntityRef> = BTreeSet::new();
-        is_of(kept, &self.part, self.members.as_deref().unwrap_or(&NONE))
+        is_of(kept, self.part, self.members.as_deref().unwrap_or(&NONE))
     }
 }
 
@@ -104,10 +104,10 @@ struct Relevant<'a, J, S> {
 }
 
 impl<'a, J: Journal, S: Signer> Relevant<'a, J, S> {
-    fn new(node: &'a Node<J, S>, root: &'a Root, parts: &'a [Served]) -> Self {
+    fn new(node: &'a Node<J, S>, root: &'a Root, parts: &'a [Served<'a>]) -> Self {
         let mut of = BTreeSet::from([Part::Evidence]);
         for served in parts {
-            match &served.part {
+            match served.part {
                 // NOTE(ts): who may ask for what an entity contains may read
                 // every entity, so it is told of every chain with one.
                 Part::Under(_) => drop(of.insert(Part::Of(Scope::Root))),
@@ -122,7 +122,7 @@ impl<'a, J: Journal, S: Signer> Relevant<'a, J, S> {
         Self {
             node,
             root,
-            all: parts.iter().any(|served| served.part == Part::All),
+            all: parts.iter().any(|served| *served.part == Part::All),
             stating: node.walks.stating.get(root),
             places: of
                 .iter()
@@ -130,7 +130,7 @@ impl<'a, J: Journal, S: Signer> Relevant<'a, J, S> {
                 .collect(),
             facts: parts
                 .iter()
-                .map(|served| (&served.part, node.facts(root, &served.part)))
+                .map(|served| (served.part, node.facts(root, served.part)))
                 .collect(),
             lacking: OnceCell::new(),
         }
@@ -330,12 +330,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         ask: &[u8],
         space: usize,
     ) -> Result<Vec<u8>, JournalError> {
-        if let Ok(ask) = Ask::decode(ask) {
-            Ok(self.serve_on(asker, &ask, space)?.0)
-        } else {
-            self.expire()?;
-            Ok(Reply::Nothing.encode())
-        }
+        Ok(self.serve_on(asker, ask, space)?.0)
     }
 
     /// As [`Node::serve`], with what the asker has for this node to answer once
@@ -348,14 +343,31 @@ impl<J: Journal, S: Signer> Node<J, S> {
     pub fn serve_on(
         &mut self,
         asker: &PublicKey,
-        ask: &Ask,
+        ask: &[u8],
         space: usize,
     ) -> Result<(Vec<u8>, Option<Onward>), JournalError> {
-        if let Some(on) = Onward::of(ask) {
-            return self.serve_next(asker, on, space);
-        }
         self.expire()?;
-        Ok((self.reply_named(asker, ask, space)?.encode(), None))
+        // NOTE(ts): an ask can name a great many things. One from a node that
+        // may read nothing costs its bytes and this look, and is not read.
+        let rights = match Ask::root_of(ask) {
+            Ok(root) => self.rights(&root, asker)?,
+            Err(_) => None,
+        };
+        let nothing = || (Reply::Nothing.encode(), None);
+        let Some(rights) = rights else {
+            return Ok(nothing());
+        };
+        let Ok(read) = Ask::decode(ask) else {
+            return Ok(nothing());
+        };
+        if matches!(read, Ask::Named { .. }) {
+            let reply = self.reply_named(&rights, asker, &read, space)?;
+            return Ok((reply.encode(), None));
+        }
+        Onward::of(read, ask).map_or_else(
+            || Ok(nothing()),
+            |on| self.give_page(&rights.asker(asker), &rights.theirs, on, space),
+        )
     }
 
     /// Answers what follows on the reply that gave `on`.
@@ -370,13 +382,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
         space: usize,
     ) -> Result<(Vec<u8>, Option<Onward>), JournalError> {
         self.expire()?;
-        let root = on.root;
-        let Some(rights) = self.rights(&root, asker)? else {
+        let Some(rights) = self.rights(&on.root, asker)? else {
             return Ok((Reply::Nothing.encode(), None));
         };
+        self.give_page(&rights.asker(asker), &rights.theirs, on, space)
+    }
+
+    /// Answers `on` to an asker that may read `theirs`.
+    fn give_page(
+        &self,
+        asker: &Asker<'_>,
+        theirs: &[Part],
+        on: Onward,
+        space: usize,
+    ) -> Result<(Vec<u8>, Option<Onward>), JournalError> {
         let mut page = Page::new(space);
-        let parts = self.served(&root, &on.parts, &rights.theirs);
-        let (reply, passed) = self.give(&rights.asker(asker), &on, &parts, &mut page)?;
+        let parts = self.served(&on.root, &on.parts, theirs);
+        let (reply, passed) = self.give(asker, &on, &parts, &mut page)?;
         let has_more = matches!(reply, Reply::Entries { more: true, .. });
         let reply = reply.encode();
         let next = has_more.then(|| self.onward(on, &page.order, passed, reply.len()));
@@ -396,14 +418,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Those of `parts` that who may read `theirs` is answered about.
-    fn served(&self, root: &Root, parts: &[Part], theirs: &[Part]) -> Vec<Served> {
+    fn served<'a>(&self, root: &Root, parts: &'a [Part], theirs: &[Part]) -> Vec<Served<'a>> {
         let mut seen = BTreeSet::new();
         (0_u64..)
             .zip(parts)
             .filter(|(_, part)| may_read(theirs, part) && seen.insert(*part))
             .map(|(place, part)| Served {
                 place,
-                part: part.clone(),
+                part,
                 members: match part {
                     Part::Under(start) => Some(self.tree.under(*root, start)),
                     _ => None,
@@ -414,6 +436,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     fn reply_named(
         &self,
+        rights: &Rights,
         asker: &PublicKey,
         ask: &Ask,
         space: usize,
@@ -429,9 +452,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
         else {
             return Ok(Reply::Nothing);
         };
-        let Some(rights) = self.rights(root, asker)? else {
-            return Ok(Reply::Nothing);
-        };
         // NOTE(ts): which entity an entry changes is told only to who
         // may read every entity.
         let every = Part::Of(Scope::Root);
@@ -442,10 +462,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             to: &rights.asker(asker),
             root: *root,
             is_believed: self.engine.lists(root, &self.key()),
-            facts: parts
-                .iter()
-                .map(|one| self.facts(root, &one.part))
-                .collect(),
+            facts: parts.iter().map(|one| self.facts(root, one.part)).collect(),
             parts: &parts,
             places,
             page: Page::new(space),
@@ -491,7 +508,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Whether the asker is given the content of `kept`: it is of a part it
     /// asked for, or says what the asker may do. One that this build cannot
     /// read may be either, and goes to who may read everything.
-    fn is_for(&self, kept: &Kept, asker: &Asker<'_>, parts: &[Served]) -> bool {
+    fn is_for(&self, kept: &Kept, asker: &Asker<'_>, parts: &[Served<'_>]) -> bool {
         self.passes_on(kept, asker.own)
             && (parts.iter().any(|part| part.has(kept))
                 || self.is_about(kept, asker.key)
@@ -504,7 +521,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         &self,
         id: &EntryId,
         asker: &Asker<'_>,
-        parts: &[Served],
+        parts: &[Served<'_>],
     ) -> Result<Option<Vec<u8>>, JournalError> {
         let whole = self
             .engine
@@ -578,7 +595,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         &self,
         asker: &Asker<'_>,
         on: &Onward,
-        parts: &[Served],
+        parts: &[Served<'_>],
         page: &mut Page,
     ) -> Result<(Reply, Option<ChainId>), JournalError> {
         let root = &on.root;
@@ -634,7 +651,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .iter()
             .filter(|served| {
                 // What is about the asker can be anywhere.
-                let part = match &served.part {
+                let part = match served.part {
                     Part::Mine => &Part::All,
                     part => part,
                 };
@@ -678,7 +695,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         asker: &Asker<'_>,
         chain: ChainId,
         known: &Known,
-        parts: &[Served],
+        parts: &[Served<'_>],
         page: &mut Page,
     ) -> Result<bool, JournalError> {
         for (_, id) in self.engine.line(&chain, known.upto) {
@@ -745,7 +762,7 @@ struct Answering<'a, J, S> {
     root: Root,
     /// Whether the asker believes this node about what a header hides.
     is_believed: bool,
-    parts: &'a [Served],
+    parts: &'a [Served<'a>],
     /// What this node knows for each of the parts.
     facts: Vec<Facts<'a>>,
     places: bool,
@@ -882,9 +899,9 @@ impl<'a, J: Journal, S: Signer> Answering<'a, J, S> {
             .parts
             .iter()
             .zip(&self.facts)
-            .filter(|(part, _)| self.is_believed && !matches!(part.part, Part::Under(_)))
+            .filter(|(part, _)| self.is_believed && !matches!(*part.part, Part::Under(_)))
             .filter(|(part, facts)| {
-                if part.part == Part::Mine {
+                if *part.part == Part::Mine {
                     // NOTE(ts): it is not for the asker, or it would have
                     // been given. Of a header nobody but the asker's own
                     // principal can tell, so that stays open.

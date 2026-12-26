@@ -49,8 +49,9 @@ pub struct Onward {
 }
 
 impl Onward {
-    /// All of an ask for the entries past the newest held. `None` for another.
-    pub(super) fn of(ask: &Ask) -> Option<Self> {
+    /// All of an ask for the entries past the newest held, which is `ask` as it
+    /// came. `None` for another.
+    pub(super) fn of(ask: Ask, encoded: &[u8]) -> Option<Self> {
         let Ask::Entries {
             root,
             bare,
@@ -64,21 +65,21 @@ impl Onward {
         };
         let mut listed = Tips::new();
         for (chain, id) in tips {
-            let is_asked = Some(chain) > after.as_ref() && until.is_none_or(|last| *chain <= last);
+            let is_asked = Some(chain) > after && until.is_none_or(|last| chain <= last);
             if is_asked {
-                listed.entry(*chain).or_default().insert(*id);
+                listed.entry(chain).or_default().insert(id);
             }
         }
         Some(Self {
-            root: *root,
-            bare: *bare,
-            after: *after,
-            until: *until,
+            root,
+            bare,
+            after,
+            until,
             tips: listed,
-            parts: parts.clone(),
-            parts_size: Part::encode_all(&parts.iter().cloned().collect()).len(),
+            parts_size: Part::size_all(&parts),
+            parts,
             is_slim: false,
-            digest: ask.digest(),
+            digest: Ask::digest_of(encoded),
         })
     }
 

@@ -233,6 +233,17 @@ impl Part {
         writer.finish()
     }
 
+    /// The bytes that these take in an ask.
+    #[must_use]
+    pub fn size_all(parts: &[Self]) -> usize {
+        let mut writer = Writer::new(PARTS);
+        let none = writer.len();
+        parts.iter().fold(0, |sum: usize, part| {
+            part.write(writer.truncate(none));
+            sum.saturating_add(writer.len().saturating_sub(none))
+        })
+    }
+
     /// Reads what [`Part::encode_all`] wrote.
     ///
     /// # Errors
@@ -844,8 +855,11 @@ fn write_ids(writer: &mut Writer, ids: &[EntryId]) {
 fn read_parts(reader: &mut Reader<'_>) -> Result<Vec<Part>, Malformed> {
     let mut seen = BTreeSet::new();
     reader.list("the parts", |reader| {
+        let from = reader.rest();
         let part = Part::read(reader)?;
-        if seen.insert(part.clone()) {
+        // NOTE(ts): a part has one form, so its bytes tell it from the others.
+        let bytes = from.len().saturating_sub(reader.rest().len());
+        if seen.insert(from.get(..bytes)) {
             Ok(part)
         } else {
             Err(Malformed::Invalid("each part once"))
@@ -1002,6 +1016,19 @@ impl Ask {
                 write_ids(&mut writer, rests);
                 writer.finish()
             }
+        }
+    }
+
+    /// The root that an encoded ask is of. Nothing after it is read, so the
+    /// rest may be malformed.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes that do not begin as an ask does.
+    pub fn root_of(bytes: &[u8]) -> Result<Root, Malformed> {
+        match Reader::any(bytes)? {
+            (ENTRIES | NAMED, mut reader) => Root::parse(reader.text("the root")?),
+            _ => Err(Malformed::Invalid("an ask of a known kind")),
         }
     }
 
