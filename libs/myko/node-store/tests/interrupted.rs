@@ -26,7 +26,7 @@ use basket::{InBasket, InBasketId};
 use common::{
     edited::{EditedRow, EditedRowId},
     held::{self, Control, LIMIT, note},
-    user::command,
+    user::{command, session},
 };
 use egg::{InEgg, InEggId};
 use feather::InFeather;
@@ -37,7 +37,8 @@ use myko::{
         undo::{GetUndoTransactions, UndoTransaction},
     },
     prelude::*,
-    server::{InterruptedCommand, MykoServerContext, Operation},
+    server::{InterruptedCommand, MykoServerContext, Operation, WriteAuthority},
+    wire::{MEvent, MEventType},
 };
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::{DurableStore as _, MykoServer};
@@ -437,14 +438,47 @@ const MANY: usize = 60;
 /// brings everything back.
 #[test]
 fn a_start_ends_a_delete_that_was_interrupted_and_one_undo_brings_it_back() {
+    until_half(Way::Command);
+}
+
+/// A client publishes the removal as an event. That is no command, and a crash
+/// leaves of it what it leaves of one.
+#[test]
+fn a_removal_that_a_client_publishes_is_ended_and_undone_like_a_command() {
+    until_half(Way::Event);
+}
+
+/// The server removes the row itself, as that of a client that is gone. No
+/// person did it, so it is listed, and nobody can undo it.
+#[test]
+fn a_removal_by_the_server_is_ended_like_a_command() {
+    until_half(Way::Server);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Command,
+    Event,
+    Server,
+}
+
+fn until_half(way: Way) {
     // A delete can be faster than any commit.
-    let half = (0..50).find(|_| half_deletes() > 0);
+    let half = (0..50).find(|_| half_deletes(way) > 0);
     assert!(half.is_some(), "no commit went through the delete");
 }
 
+/// Applies events that a client of `user` sent together.
+fn publish(life: &Life, user: &str, events: Vec<MEvent>) {
+    let writer = WriteAuthority::Caller(session(user));
+    let events = life.server.parse_events(events);
+    let applied = life.server.apply_item_event_batch_as(&writer, events);
+    applied.unwrap();
+}
+
 /// Returns how many cuts left a half delete.
-fn half_deletes() -> usize {
-    let life = Life::open("interrupted-delete");
+fn half_deletes(way: Way) -> usize {
+    let life = Life::open(&format!("interrupted-delete-{way:?}"));
     life.run("ann", "made", |ctx| {
         for id in ["n", "other"] {
             let name = id.to_owned();
@@ -484,9 +518,15 @@ fn half_deletes() -> usize {
         id: InNestId::from("n"),
         name: "n".to_owned(),
     };
-    let ends = split(&life, || {
-        life.run("ann", "gone", |ctx| ctx.emit_del(&nest).unwrap());
+    let ends = split(&life, || match way {
+        Way::Command => life.run("ann", "gone", |ctx| ctx.emit_del(&nest).unwrap()),
+        Way::Event => {
+            let event = MEvent::from_item(&nest, MEventType::DEL, "client");
+            publish(&life, "ann", vec![event]);
+        }
+        Way::Server => life.server.del(&nest).unwrap(),
     });
+    life.store.flush().unwrap();
     drop(before);
     let gone = [1, 1, 0, 0, 0];
     assert_eq!(counts(&life), gone);
@@ -500,7 +540,7 @@ fn half_deletes() -> usize {
     let mut half = 0;
     let step = cuts.len().div_ceil(12).max(1);
     for (number, end) in cuts.into_iter().step_by(step).enumerate() {
-        let life = life.crash_at(end, &format!("interrupted-delete-{number}"));
+        let life = life.crash_at(end, &format!("interrupted-delete-{way:?}-{number}"));
         let listed = life.server.interrupted_commands();
         if listed.is_empty() {
             // The commit has all of it, or it is one of a statement.
@@ -514,12 +554,23 @@ fn half_deletes() -> usize {
         }
         half += 1;
         assert_eq!(counts(&life), gone, "{end}");
-        assert_eq!(&*listed[0].transaction_id, "gone");
+        let (name, user) = match way {
+            Way::Command => ("a command without a name", Some("ann")),
+            Way::Event => ("DEL InNest", Some("ann")),
+            Way::Server => ("DEL InNest", None),
+        };
+        assert_eq!(
+            (&*listed[0].command, listed[0].user_id.as_deref()),
+            (name, user)
+        );
+        let gone_by = Arc::clone(&listed[0].transaction_id);
+        assert_eq!(&*gone_by == "gone", way == Way::Command);
         assert_eq!(listed[0].rows.len(), 2 + 3 * MANY, "{end}");
+        assert!(life.trouble().is_some());
         // Another crash, while this start removed the rest.
         for new in life.control.ends() {
             let cut = end + new;
-            let again = life.crash_at(cut, "interrupted-delete-again");
+            let again = life.crash_at(cut, &format!("interrupted-delete-{way:?}-again"));
             assert_eq!(counts(&again), gone, "{end} {cut}");
             assert_eq!(again.only(), listed[0], "{end} {cut}");
             again.close();
@@ -527,16 +578,127 @@ fn half_deletes() -> usize {
         // One more start changes nothing.
         let life = life.restart();
         assert_eq!(life.only(), listed[0]);
-        assert_eq!(
-            life.undo("ann", "gone", "u1").unwrap(),
-            2 + 3 * MANY,
-            "{end}"
-        );
-        assert_eq!(counts(&life), all, "{end}");
+        if user.is_some() {
+            let undone = life.undo("ann", &gone_by, "u1").unwrap();
+            assert_eq!(undone, 2 + 3 * MANY, "{end}");
+            assert_eq!(counts(&life), all, "{end}");
+        } else {
+            life.undo("ann", &gone_by, "u1").unwrap_err();
+        }
         life.close();
     }
     life.close();
     half
+}
+
+/// A client sends events together, and one of them removes a row. A part of
+/// them is listed, and one undo takes it back.
+#[test]
+fn events_that_a_client_sends_together_with_a_removal_are_one_command() {
+    let row = |id: &str, value| EditedRow {
+        id: id.into(),
+        value,
+    };
+    let event = |row, change| MEvent::from_item(&row, change, "client");
+    let mut half = 0;
+    for round in 0..400 {
+        let life = Life::open("interrupted-together");
+        life.run("ann", "made", |ctx| set(ctx, "old", 1));
+        let from = life.control.committed();
+        let ends = split(&life, || {
+            let mut events = vec![event(row("new", 1), MEventType::SET)];
+            events.push(event(row("old", 1), MEventType::DEL));
+            publish(&life, "ann", events);
+        });
+        life.store.flush().unwrap();
+        assert_eq!((life.value("new"), life.value("old")), (Some(1), None));
+        for end in ends.into_iter().filter(|end| *end > from) {
+            let after = life.crash_at(end, "interrupted-together-cut");
+            let values = (after.value("new"), after.value("old"));
+            if values == (Some(1), Some(1)) {
+                half += 1;
+                let one = after.only();
+                assert_eq!(&*one.command, "DEL EditedRow");
+                assert_eq!(after.undo("ann", &one.transaction_id, "u1").unwrap(), 1);
+                assert_eq!((after.value("new"), after.value("old")), (None, Some(1)));
+            }
+            after.close();
+        }
+        life.close();
+        if half > 0 {
+            break;
+        }
+    }
+    assert!(half > 0, "no commit went through the events");
+}
+
+/// A client sets a row again and again whose type ensures another one. Each
+/// value replaces the last one that waits, as one of any other type does.
+#[test]
+fn a_live_value_of_a_type_that_ensures_rows_is_no_command() {
+    let options = StoreOptions {
+        max_pending: std::num::NonZeroU64::new(1),
+        ..NO_WAIT
+    };
+    let (store, control, path) = held::open("interrupted-live", options);
+    let life = Life::on(store, control, path);
+    let _release = held::Release(Arc::clone(&life.control));
+    let name = |number: i32| InNest {
+        id: InNestId::from("n"),
+        name: number.to_string(),
+    };
+    let publish = |number| {
+        let event = MEvent::from_item(&name(number), MEventType::SET, "device");
+        life.server.apply_event(event).unwrap();
+    };
+    publish(0);
+    life.store.flush().unwrap();
+    life.control.set(|disk| disk.hold = true);
+    (1..100).for_each(publish);
+    let waits = life.store.status().pending;
+    assert!(waits < 10, "{waits} writes wait");
+    life.control.set(|disk| disk.hold = false);
+    life.store.flush().unwrap();
+    assert_eq!(life.count("InLabel"), 1);
+    life.close();
+}
+
+/// A start removes rows whose parent is gone, with what belongs to them. A
+/// crash cuts that start, and the next one ends it.
+#[test]
+fn a_removal_by_a_start_is_listed_when_a_crash_cuts_it() {
+    let life = Life::open("interrupted-start");
+    life.run("ann", "made", |ctx| {
+        let nest_id = InNestId::from("nobody");
+        let id = InEggId::from("e");
+        ctx.emit_set(&InEgg { id, nest_id }).unwrap();
+        for number in 0..MANY {
+            let id = format!("f{number}").as_str().into();
+            let egg_id = InEggId::from("e");
+            ctx.emit_set(&InFeather { id, egg_id }).unwrap();
+        }
+    });
+    let mut cut = false;
+    for round in 0..400 {
+        let end = *life.control.ends().last().unwrap();
+        let started = life.crash_at(end, "interrupted-start-first");
+        started.store.flush().unwrap();
+        for new in started.control.ends() {
+            let after = started.crash_at(end + new, "interrupted-start-cut");
+            assert_eq!((after.count("InEgg"), after.count("InFeather")), (0, 0));
+            for one in after.server.interrupted_commands() {
+                assert_eq!((&*one.command, one.rows.len()), ("DEL InEgg", 1 + MANY));
+                cut = true;
+            }
+            after.close();
+        }
+        started.close();
+        if cut {
+            break;
+        }
+        assert!(round < 399, "no commit went through the start");
+    }
+    life.close();
 }
 
 /// The same for a row that names what it owns.

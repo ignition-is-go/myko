@@ -91,7 +91,12 @@
 //! command is open, when there is such a place within [`GAP_ENV`], and else
 //! goes through the commands that run. An entry then names those, and another
 //! one says when they ended. After a crash, a command without an end is listed
-//! as interrupted. The README says what a person and an operator do then.
+//! as interrupted. A change that comes from no command and can write more than
+//! one row, such as a removal that a client publishes, is one too. The README
+//! says what a person and an operator do then.
+//!
+//! An answer says nothing of a command of a saga that a write set off, nor of a
+//! thread that a command left behind. They write later.
 //!
 //! # Undo, history and replay
 //!

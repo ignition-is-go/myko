@@ -112,6 +112,16 @@ pub enum Origin {
     Logged,
 }
 
+/// What a change that comes from no command is called when it is listed.
+fn name_of(items: &[Arc<dyn AnyItem>], change: MEventType) -> Arc<str> {
+    let ty = items.first().map_or("nothing", |item| item.entity_type());
+    match change {
+        MEventType::SET => format!("SET {ty}"),
+        MEventType::DEL => format!("DEL {ty}"),
+    }
+    .into()
+}
+
 impl Origin {
     /// Whether this origin's mutations should run relationship cascades.
     ///
@@ -1953,7 +1963,7 @@ impl MykoServerContext {
         writer: &WriteAuthority,
         events: Vec<MEvent>,
     ) -> Result<usize, PersistError> {
-        self.apply_items_immediate(writer, self.parse_events(events))
+        self.apply_items_together(writer, self.parse_events(events))
     }
 
     ///
@@ -2013,7 +2023,7 @@ impl MykoServerContext {
 
         if !immediate_events.is_empty() {
             accepted =
-                accepted.saturating_add(self.apply_items_immediate(writer, immediate_events)?);
+                accepted.saturating_add(self.apply_items_together(writer, immediate_events)?);
         }
 
         for (entity_type, (window_ms, buffered_events)) in buffered_by_type {
@@ -2044,6 +2054,28 @@ impl MykoServerContext {
                 Some((event.change_type, item?))
             })
             .collect()
+    }
+
+    /// [`Self::apply_items_immediate`] for events that somebody handed over
+    /// together. With a removal among them they are one command.
+    // NOTE(ts): without one each event stands for itself. They can be live
+    // values, and a store that is behind keeps only the last value of a row
+    // that no command wrote.
+    fn apply_items_together(
+        &self,
+        writer: &WriteAuthority,
+        events: Vec<IngestEvent>,
+    ) -> Result<usize, PersistError> {
+        let mut removed = events
+            .iter()
+            .filter(|(change, _)| *change == MEventType::DEL);
+        if events.len() > 1
+            && let Some((_, item)) = removed.next()
+        {
+            let name = name_of(std::slice::from_ref(item), MEventType::DEL);
+            return self.as_command(writer, name, || self.apply_items_immediate(writer, events));
+        }
+        self.apply_items_immediate(writer, events)
     }
 
     fn apply_items_immediate(
@@ -3007,6 +3039,23 @@ impl MykoServerContext {
         origin: Origin,
         mode: EdgeApplyMode,
     ) -> Result<(), PersistError> {
+        if origin.should_persist() && self.sets_off(&items, change) {
+            let name = name_of(&items, change);
+            return self.as_command(writer, name, || {
+                self.submit_mutation_named(writer, items, change, origin, mode)
+            });
+        }
+        self.submit_mutation_named(writer, items, change, origin, mode)
+    }
+
+    fn submit_mutation_named(
+        &self,
+        writer: &WriteAuthority,
+        items: Vec<Arc<dyn AnyItem>>,
+        change: MEventType,
+        origin: Origin,
+        mode: EdgeApplyMode,
+    ) -> Result<(), PersistError> {
         let _writer = WriterScope::enter(writer);
         // Exclusive for a checked write, so its check and its admission are
         // one step; shared for one that can change what a check reads.
@@ -3020,6 +3069,62 @@ impl MykoServerContext {
                 Some(partitions) => partitions.submit(self, items, change, origin, mode),
                 None => self.submit_local(items, change, origin, mode),
             })
+    }
+
+    /// Whether a change of `items` can write other rows, by a relation or as
+    /// edges of a graph. A row that is there already has what its type ensures,
+    /// so a value that is set again and again sets off nothing.
+    fn sets_off(&self, items: &[Arc<dyn AnyItem>], change: MEventType) -> bool {
+        items.iter().any(|item| {
+            let ty = item.entity_type();
+            let derives = self.derives_into(ty, change, &|_| true);
+            match change {
+                MEventType::SET => derives && self.canonical_item(item.as_ref()).is_none(),
+                MEventType::DEL => derives || self.relationship_manager.is_owned(ty),
+            }
+        })
+    }
+
+    /// Runs `work`, which writes more than one row and comes from no command,
+    /// as a command with this `name`. A store that answers wait for then keeps
+    /// it whole, or lists it after a crash. When the `writer` is a person, they
+    /// can undo it. Inside a command it is a part of that one.
+    fn as_command<R>(
+        &self,
+        writer: &WriteAuthority,
+        name: Arc<str>,
+        work: impl FnOnce() -> R,
+    ) -> R {
+        if super::Operation::current().is_some() || self.persisters.operations().next().is_none() {
+            return work();
+        }
+        // Nobody waits for an answer.
+        let (done, _) = super::Operation::run(|| {
+            if let Some(operation) = super::Operation::current() {
+                operation.set_name(&name);
+            }
+            let Some(user) = writer
+                .user()
+                .filter(|_| self.current_provenance().is_none())
+            else {
+                return work();
+            };
+            let tx: Arc<str> = Uuid::new_v4().to_string().into();
+            let _activity = self
+                .registry
+                .transactions
+                .begin(Arc::clone(&tx), Some(user.clone()));
+            let _scope = self.operation_scope(super::OperationProvenance {
+                request_tx: tx,
+                actor_user_id: Some(user),
+                undo_of_tx: None,
+                unverified_client_id: None,
+                command_id: name,
+                lineage: Vec::new(),
+            });
+            work()
+        });
+        done
     }
 
     /// Apply a write to this context's own stores. With partitions, the
@@ -3254,6 +3359,40 @@ impl MykoServerContext {
     }
 
     fn submit_replace_mutation_inner(
+        &self,
+        writer: &WriteAuthority,
+        upserts: Vec<Arc<dyn AnyItem>>,
+        deletes: Vec<Arc<dyn AnyItem>>,
+        origin: Origin,
+        expected_graph_generation: Option<u64>,
+    ) -> Result<bool, PersistError> {
+        let removes = self.sets_off(&deletes, MEventType::DEL);
+        if origin.should_persist() && (removes || self.sets_off(&upserts, MEventType::SET)) {
+            let name = if removes {
+                name_of(&deletes, MEventType::DEL)
+            } else {
+                name_of(&upserts, MEventType::SET)
+            };
+            return self.as_command(writer, name, || {
+                self.submit_replace_mutation_named(
+                    writer,
+                    upserts,
+                    deletes,
+                    origin,
+                    expected_graph_generation,
+                )
+            });
+        }
+        self.submit_replace_mutation_named(
+            writer,
+            upserts,
+            deletes,
+            origin,
+            expected_graph_generation,
+        )
+    }
+
+    fn submit_replace_mutation_named(
         &self,
         writer: &WriteAuthority,
         upserts: Vec<Arc<dyn AnyItem>>,

@@ -9,8 +9,8 @@ in a data folder, and no database is needed. The crate documentation in
 | `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS` | 10 | A flush or a close gives up when no write reached the disk for this long. Set it above the slowest commit of the disk: a longer one looks the same as a disk that hangs. 0 never gives up. |
 | `MYKO_NODE_STORE_STALL_TIMEOUT_SECS` | 10 | The health report turns unhealthy when writes wait and none was stored for this long, or when one write waited this long while others were stored. 0 never reports it. |
 | `MYKO_NODE_STORE_RETRY_DELAY_MS` | 1000 | The wait between tries to reach a disk that failed. |
-| `MYKO_NODE_STORE_MAX_PENDING` | no limit | Writes that may wait for the disk before the store keeps only the last value of each row that nobody waits for and no user made. It does that without this number too, once the oldest write has waited for `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS`, or for 10 seconds when that is 0. No write blocks. |
-| `MYKO_NODE_STORE_GAP_MS` | 5 | How long a flush looks for a moment at which no command runs. A command that is shorter is then whole after a crash. 0 does not look. An answer comes later by up to this much while others have a command open. |
+| `MYKO_NODE_STORE_MAX_PENDING` | no limit | Writes that may wait for the disk before the store keeps only the last value of each row that nobody waits for and no user made. It does that without this number too, once writes wait and none was stored for `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS`, or for 10 seconds when that is 0. No write blocks. |
+| `MYKO_NODE_STORE_GAP_MS` | 5 | How long a flush looks for a moment at which no command runs. A command that is shorter is then whole after a crash, unless others overlap with it for all that time. It is the same when many writes wait for the disk. 0 does not look. An answer comes later by up to this much while others have a command open. |
 | `MYKO_NODE_STORE_HISTORY_CACHE_BYTES` | 67108864 | Memory for pages of the history index. |
 
 A supervisor must give the process longer to stop than the store needs to
@@ -41,9 +41,9 @@ There is nothing to call and nothing to note. You may rely on this:
 
 Know this:
 
-5. A crash can cut a command that runs for longer than `MYKO_NODE_STORE_GAP_MS`. What it wrote until then stays. Its client was never told "done". See below.
+5. A crash can cut a command that runs for longer than `MYKO_NODE_STORE_GAP_MS`, and a shorter one when commands overlap without a pause for that long. What it wrote until then stays. Its client was never told "done". See below.
 6. Rows that must never be on the disk without each other belong in one call, such as `emit_set_batch`. No crash cuts that.
-7. A thread that a command starts and does not wait for can write after the command was answered.
+7. "Done" covers what the command wrote before it returned, with what its writes set off by relations and graph edges. It does not cover a command of a saga that one of its writes set off, nor what a thread writes that it started and did not wait for. Those come later. A crash before they write anything loses them, and nothing lists that.
 8. One server has one journal. A server with two does not start.
 
 ## Answers and the disk
@@ -54,8 +54,11 @@ answer waits for its own place only. Nobody notes what a command read.
 
 A long command holds up nobody. A flush looks for a moment at which no command
 runs, for `MYKO_NODE_STORE_GAP_MS`. Without one it goes through the commands that
-run, and stores with their entries that they have no end yet. The end of a
-command is stored with its last write.
+run, where it can at a place where only those run that take longer. It stores
+with their entries that they have no end yet. The end of a command is stored
+with its last write. How long a command runs counts, and never how long its
+writes waited. When more waits than one commit takes, each commit ends by the
+same rule, and the time is that in which the writes were made.
 
 A write that the store refuses after it has its place would leave a hole that
 others may have built on. The store then stops, as it does with a disk that
@@ -84,6 +87,21 @@ called, such as one of a thread of the server, has no history to undo it from.
 A delete that was cut is finished by the start. What belonged to the row, by a
 relation or as an edge of a graph, is removed as a part of the same command, so
 one undo brings all of it back.
+
+A change that comes from no command and can write more than one row is such a
+command too. It is called `DEL` or `SET` and the type, such as `DEL Machine`.
+These are:
+
+- The removal of a row that others belong to, that owns or is owned, or that
+  edges end at. It does not matter whether a client publishes it as an event, a
+  peer sends it, or the server or a start does it.
+- A new row whose type ensures others.
+- Events that a client sends together, when one of them removes a row.
+
+When a signed in person sent it, it is in their history, and they can undo it.
+Other events that come together stand each for themselves, because they can be
+live values, of which only the last is kept when the disk is late. A crash can
+leave the first of them.
 
 The command `SeeInterruptedCommands` says that an operator has dealt with it.
 The health report is good again, and the list keeps it with `seen` set.

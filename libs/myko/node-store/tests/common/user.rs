@@ -23,8 +23,8 @@ impl Authorizer for Allow {
     }
 }
 
-pub fn command(server: &Arc<MykoServerContext>, user: &str, tx: &str) -> CommandContext {
-    let session = AuthSession::new(
+pub fn session(user: &str) -> AuthSession {
+    AuthSession::new(
         AuthenticatedIdentity {
             user_id: Some(user.into()),
             principal: Principal {
@@ -39,8 +39,11 @@ pub fn command(server: &Arc<MykoServerContext>, user: &str, tx: &str) -> Command
             expires_at: SystemTime::now() + Duration::from_hours(1),
         },
         Arc::new(Allow),
-    );
+    )
+}
+
+pub fn command(server: &Arc<MykoServerContext>, user: &str, tx: &str) -> CommandContext {
     let request = RequestContext::from_client(tx.into(), "socket".into(), server.host_id)
-        .with_auth(Some(session));
+        .with_auth(Some(session(user)));
     CommandContext::new("Edit".into(), Arc::new(request), server.clone())
 }
