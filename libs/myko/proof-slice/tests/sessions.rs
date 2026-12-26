@@ -4859,5 +4859,51 @@ fn one_voter_holds_the_headers_of_a_browsers_branch_too() -> Outcome {
         let verdict = desk.verdict(node, &twin)?;
         assert!(matches!(verdict, Verdict::Forked(_)), "{verdict:?}");
     }
+    // Here all are headers, and what says whose chain it is comes last.
+    let node = desk.w.mesh.clone_machine(c)?;
+    for entry in [&twin, &one, &two, &three] {
+        desk.w.mesh.deliver_header(node, entry)?;
+    }
+    desk.w.mesh.deliver(node, &confirms)?;
+    assert!(matches!(desk.verdict(node, &two)?, Verdict::Forked(_)));
+    desk.w.mesh.deliver(node, &three)?;
+    assert_eq!(desk.verdict(node, &two)?, Verdict::Withheld);
+    assert_eq!(desk.verdict(node, &three)?, Verdict::Accepted);
+    Ok(())
+}
+
+/// A voter signs in with its own key, and that key signs two entries with one
+/// number. The chain is a voter's, so the word of one voter decides nothing.
+#[test]
+fn the_chain_of_a_voter_needs_a_majority_though_its_key_signs_in() -> Outcome {
+    let mut desk = Desk::new()?;
+    let project = desk.w.project;
+    let [a, b, _] = desk.voters;
+    let key = desk.w.mesh.key(b)?;
+    let mut terms = desk.terms("tab");
+    terms.key = key.public();
+    let signed = desk.signed_in(terms)?;
+    let session = desk.state_at(desk.edge, desk.home(), Statement::Session(signed))?;
+    desk.hear(&session, &[a, b])?;
+    let place = desk.w.mesh.next_place(b, &key.public(), project)?;
+    let mut wrote = Vec::new();
+    for field in ["one", "twin"] {
+        let mut change = desk.change("tab", session.header().id(), field)?;
+        change.writer = desk.w.mesh.node(b)?.id();
+        let content = Content::Change(Box::new(change));
+        wrote.push(
+            desk.w
+                .mesh
+                .forge_with_key(&key, b, place.clone(), &content)?,
+        );
+    }
+    let [one, twin] = wrote.as_slice() else {
+        return Err("two entries".into());
+    };
+    assert_eq!(desk.w.mesh.deliver(a, one)?, Verdict::Accepted);
+    desk.w.mesh.receipt(a, project)?;
+    desk.w.mesh.deliver(a, twin)?;
+    let verdict = desk.verdict(a, one)?;
+    assert!(matches!(verdict, Verdict::Forked(_)), "{verdict:?}");
     Ok(())
 }

@@ -2002,7 +2002,7 @@ Histories 0 to 59,999 ended with no disagreement (measured), in 35,413,610 deliv
 
 Rows S556 to S587 came with undo for a person. All 32 rules were broken alone, with the random histories switched off, and each made a test fail (measured). The other rows with an S and the counts beside them were measured before this branch took in rounds, undo and removals that are named.
 
-Rows S588 to S607 came when walks and sign-ins were joined. All 20 rules were broken alone, with the random histories switched off, and each made a test fail (measured). The plain function was broken in two of them too, for time and for forks, and the random histories failed each time. Before that the histories never had one voter confirm an entry past a fork, so the break of the second passed 200 of them. Now a copy of a key signs beside an entry that a voter has just confirmed. The first 3,000 histories of that kind failed in 9. Three of them showed the fault that row S607 holds.
+Rows S588 to S609 came when walks and sign-ins were joined. All 22 rules were broken alone, with the random histories switched off, and each made a test fail (measured). The plain function was broken in two of them too, for time and for forks, and the random histories failed each time. Before that the histories never had one voter confirm an entry past a fork, so the break of the second passed 200 of them. Now a copy of a key signs beside an entry that a voter has just confirmed. The first 3,000 histories of that kind failed in 9. Three of them showed the fault that row S607 holds.
 
 | # | Crate | What was broken | What failed |
 | --- | --- | --- | --- |
@@ -2026,6 +2026,8 @@ Rows S588 to S607 came when walks and sign-ins were joined. All 20 rules were br
 | S605 | myko-node | Fork: nor one whose head has a lower number | `a_majority_decides_between_two_entries_that_voters_confirmed` (`tests/sessions.rs`) |
 | S606 | myko-journal-redb | A layout of a trial build is opened | `a_file_of_a_trial_build_is_refused_as_one_and_unchanged` (journal-redb `tests/refusals.rs`) |
 | S607 | myko-node | Fork: a header in the chain of a browser needs a majority | `one_voter_holds_the_headers_of_a_browsers_branch_too` (`tests/sessions.rs`) |
+| S608 | myko-node | Fork: what shows whose chain it is comes last and changes nothing | `one_voter_holds_the_headers_of_a_browsers_branch_too` (`tests/sessions.rs`) |
+| S609 | myko-node | Fork: one voter is enough in the chain of a voter that signs in | `the_chain_of_a_voter_needs_a_majority_though_its_key_signs_in` (`tests/sessions.rs`) |
 
 These 34 rules were broken alone against the code after that, and each made a rule test in `tests/sessions.rs` fail (measured). Eight passed at first, and a test was added for each. The last row was found by a random history and not by a test.
 
