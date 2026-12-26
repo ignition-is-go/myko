@@ -17,7 +17,7 @@
 
 mod writers;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     ActsBy, ChainHead, ChainId, Content, EntryId, Keypair, Link, ListVersion, Opens, Part, Place,
@@ -392,6 +392,85 @@ impl Case {
         self.compare()
     }
 
+    /// An empty node walks the owner's node with hardly any room to read a reply.
+    /// It comes to the end with one walk all the same, and holds what `clean`
+    /// does.
+    fn read_little(&mut self, clean: Who, wants: &[Part]) -> Outcome {
+        let root = self.w.project;
+        let key = self.w.mesh.node(self.owner)?.key();
+        let space = self.dice.pick(&[1, 400, 6_000, 1 << 20])?;
+        for reading in [1, 700, 1_500] {
+            let slow = self.w.mesh.blank_twin(self.asker)?;
+            self.w.mesh.node_mut(slow)?.want(root, wants.to_vec())?;
+            let limits = Limits {
+                reading,
+                ..Limits::default()
+            };
+            let mut walk = self.w.mesh.node(slow)?.walk_within(root, key, limits)?;
+            let mesh = &mut self.w.mesh;
+            let mut replies = 0;
+            while mesh
+                .step(&mut walk, self.owner, slow, space, |_| ())?
+                .is_some()
+            {
+                replies += 1;
+                if replies > 20_000 {
+                    return Err(format!("no end with {reading} to read").into());
+                }
+            }
+            if walk.end() != Some(End::Through) {
+                let end = walk.end();
+                return Err(format!("{end:?} with {reading} to read, {space} a reply").into());
+            }
+            let (one, other) = (self.w.mesh.node(slow)?, self.w.mesh.node(clean)?);
+            if one.missing(&root)? != other.missing(&root)? {
+                return Err(format!("it lacks more with {reading} to read").into());
+            }
+            for record in other.journal().records() {
+                let id = record.header().id();
+                if one.verdict_of(&id)? != other.verdict_of(&id)? {
+                    return Err(format!("{id} differs with {reading} to read").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The same from the other source, which can lack something itself. After a
+    /// few walks the node holds what one with room to read holds.
+    fn read_little_of_the_source(&mut self, wants: &[Part]) -> Outcome {
+        let root = self.w.project;
+        let key = self.w.mesh.node(self.source)?.key();
+        let mut all = Vec::new();
+        for reading in [8 << 20, 1, 700] {
+            let slow = self.w.mesh.blank_twin(self.asker)?;
+            self.w.mesh.node_mut(slow)?.want(root, wants.to_vec())?;
+            let limits = Limits {
+                reading,
+                idle: 100_000,
+                unproved: 1 << 30,
+            };
+            let mut came_to = Vec::new();
+            while came_to.len() < 4 && !matches!(came_to.last(), Some(End::Through | End::Refused))
+            {
+                let mut walk = self.w.mesh.node(slow)?.walk_within(root, key, limits)?;
+                let mesh = &mut self.w.mesh;
+                while mesh
+                    .step(&mut walk, self.source, slow, 6_000, |_| ())?
+                    .is_some()
+                {}
+                came_to.push(walk.end().ok_or("an end")?);
+            }
+            let records = self.w.mesh.node(slow)?.journal().records();
+            let ids: BTreeSet<_> = records.map(|record| record.header().id()).collect();
+            all.push((came_to.last().copied(), ids));
+            if all.last() != all.first() {
+                return Err(format!("it holds something else with {reading}: {came_to:?}").into());
+            }
+        }
+        Ok(())
+    }
+
     fn compare(&mut self) -> Outcome {
         let root = self.w.project;
         let wants: Vec<_> = self
@@ -402,7 +481,7 @@ impl Case {
             .cloned()
             .collect();
         let clean = self.w.mesh.blank_twin(self.asker)?;
-        self.w.mesh.node_mut(clean)?.want(root, wants)?;
+        self.w.mesh.node_mut(clean)?.want(root, wants.clone())?;
         let key = self.w.mesh.node(self.owner)?.key();
         for who in [self.asker, clean] {
             for is_first in [true, false] {
@@ -436,7 +515,8 @@ impl Case {
                 return Err(format!("{id} is {here:?} and not accepted").into());
             }
         }
-        Ok(())
+        self.read_little(clean, &wants)?;
+        self.read_little_of_the_source(&wants)
     }
 }
 

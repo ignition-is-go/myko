@@ -1371,9 +1371,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 break;
             }
             // NOTE(ts): an answer about one header can hold more than there is
-            // room for, and no ask is for less. So what this node had before
-            // takes no room, or the walk would never come to the rest.
-            if walk.stage != Stage::Entries && walk.tally == walk.settled {
+            // room for, and no ask is for less. The foundings come before all
+            // else as long as one of them is lacking. So what this node had
+            // before takes no room, or the walk would never come to the rest.
+            let is_same = match walk.stage {
+                Stage::Entries => walk.bare && brought.size() > room,
+                _ => true,
+            };
+            if is_same && walk.tally == walk.settled {
                 brought.given.truncate(read);
                 brought.taken.truncate(taken);
             }
