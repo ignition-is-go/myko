@@ -737,7 +737,7 @@ fn a_server_with_two_journals_does_not_start() {
         .with_store(first.clone())
         .with_persister_override("EditedRow", second.persister())
         .build();
-    let error = server.load_store().unwrap_err().to_string();
+    let error = server.load_store().unwrap_err();
     assert!(error.contains("2 journals"), "{error}");
     assert!(!server.is_ready());
     drop(server);

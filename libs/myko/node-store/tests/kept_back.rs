@@ -4,7 +4,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::arithmetic_side_effects
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
 )]
 
 mod common;
@@ -99,8 +100,8 @@ fn a_flush_does_not_go_through_a_whole() {
         persister.persist(note("before")).unwrap();
         persister.begin_whole();
         persister.persist(note("w1")).unwrap();
-        let flushes = Arc::clone(&store);
-        let flushed = spawn(move || flushes.flush());
+        let beside = Arc::clone(&store);
+        let flushed = spawn(move || beside.flush());
         assert!(flushed.recv_timeout(Duration::from_millis(300)).is_err());
         assert!(!control.ids().contains(&"w1".to_owned()));
         persister.persist(note("w2")).unwrap();

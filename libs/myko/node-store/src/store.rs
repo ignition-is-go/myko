@@ -454,6 +454,7 @@ impl Waiting {
 /// The disk works then, and trying again gives nothing back.
 type Lost = Arc<OnceLock<String>>;
 
+#[allow(clippy::struct_excessive_bools)]
 struct GateState {
     /// What has its place and is not with the node's thread.
     queue: Queue,
@@ -2747,8 +2748,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 begun.entries = Vec::new();
             }
             if goes_through {
-                let begun = &self.begun;
-                self.backlog.judge_again(|id| is_in_parts(begun, id));
+                let commands = &self.begun;
+                self.backlog.judge_again(|id| is_in_parts(commands, id));
             }
         }
         written.map(drop).map_err(|error| match error {
@@ -3356,6 +3357,7 @@ mod tests {
         state.queue.push(Request::Write(operation, batch));
         persister.gate.accepted(&mut state);
         persister.gate.queued(&mut state, true);
+        drop(state);
     }
 
     fn write_with_an_id(store: &NodeStore, id: &str) {

@@ -2793,14 +2793,14 @@ impl GraphIndex {
         let has_edges = upserts
             .iter()
             .any(|item| self.registration(item.entity_type()).is_some());
-        let made: HashSet<_> = upserts
+        let with_it: HashSet<_> = upserts
             .iter()
             .filter(|_| has_edges)
             .map(|item| EntityRef::new(item.entity_type(), item.id()))
             .collect();
         for item in upserts {
             let ignored = ignored_by_type.get(item.entity_type()).unwrap_or(&empty);
-            self.preflight_ignoring(None, Some(item.as_ref()), mode, ignored, &made)?;
+            self.preflight_ignoring(None, Some(item.as_ref()), mode, ignored, &with_it)?;
         }
         Ok(())
     }

@@ -37,9 +37,8 @@ fn a_start_logs_a_command_that_was_interrupted_until_it_was_seen() {
     };
     let store = open_again(&control, &folder, options);
     let listed = store.persister().interrupted();
-    let [one] = &listed[..] else {
-        unreachable!("{listed:?}");
-    };
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let one = listed.first().unwrap();
     assert_eq!(logged(&one.id), 1);
     store.close().unwrap();
     drop(store);
@@ -48,7 +47,7 @@ fn a_start_logs_a_command_that_was_interrupted_until_it_was_seen() {
     assert_eq!(logged(&one.id), 2);
     store
         .persister()
-        .see_interrupted(&[one.id.clone()])
+        .see_interrupted(std::slice::from_ref(&one.id))
         .unwrap();
     store.close().unwrap();
     drop(store);

@@ -23,6 +23,7 @@
     clippy::panic,
     clippy::arithmetic_side_effects,
     clippy::indexing_slicing,
+    clippy::panic_in_result_fn,
     clippy::print_stdout
 )]
 

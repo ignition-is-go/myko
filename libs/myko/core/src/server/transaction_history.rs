@@ -23,6 +23,7 @@ pub struct TransactionChange {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TransactionHistory {
     pub transaction_id: Arc<str>,
     pub records: Vec<EventRecord>,

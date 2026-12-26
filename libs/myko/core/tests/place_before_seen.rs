@@ -4,7 +4,12 @@
 //!
 //! The store here looks at the memory of the server each time it gets writes.
 
-#![allow(clippy::unwrap_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing
+)]
 
 use std::sync::{Arc, Mutex, OnceLock};
 

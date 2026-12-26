@@ -424,6 +424,13 @@ impl MapCacheEntry {
     }
 }
 
+/// A row that changes, how, and what it was before.
+type RowChange<'a> = (
+    &'a Arc<dyn AnyItem>,
+    MEventType,
+    Option<&'a Arc<dyn AnyItem>>,
+);
+
 /// Context providing capabilities to server modules.
 ///
 /// This is the cell-based equivalent of `MykoServerContext`, providing:
@@ -4310,11 +4317,12 @@ impl MykoServerContext {
         whole.0.iter().for_each(|backend| backend.begin_whole());
         let emitted = emit();
         let finished = emitted.is_ok().then_some((tx, user));
-        let ended = std::mem::take(&mut whole.0)
-            .iter()
-            .fold(Ok(()), |ended, backend| {
-                ended.and(backend.end_whole(finished))
-            });
+        let mut ended = Ok(());
+        // Each one ends, also after another refused.
+        for backend in std::mem::take(&mut whole.0) {
+            let this = backend.end_whole(finished);
+            ended = ended.and(this);
+        }
         let value = emitted?;
         ended.map_err(failed)?;
         Ok(value)
@@ -4444,7 +4452,7 @@ impl MykoServerContext {
     /// memory meanwhile, and calls nothing that can write.
     fn hand_over_first(
         &self,
-        rows: &[(&Arc<dyn AnyItem>, MEventType, Option<&Arc<dyn AnyItem>>)],
+        rows: &[RowChange<'_>],
     ) -> Result<Vec<std::sync::MutexGuard<'_, ()>>, PersistError> {
         let mut batches: Vec<(Arc<dyn crate::server::Persister>, Vec<_>)> = Vec::new();
         for (item, change, old) in rows {

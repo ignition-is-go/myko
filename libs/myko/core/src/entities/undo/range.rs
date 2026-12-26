@@ -25,6 +25,7 @@ pub struct UndoConflict {
     pub created_at: Arc<str>,
 }
 #[myko_report_output]
+#[allow(clippy::struct_excessive_bools)]
 pub struct UndoLogEntry {
     pub transaction_id: Arc<str>,
     pub first_id: i64,
