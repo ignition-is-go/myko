@@ -440,7 +440,12 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut Tally) {
     let mut step = 0_i64;
     for _ in 0..3 + dice.below(5) {
         // The newest build ends most of what can happen, so it is rare.
-        let at = [0, 0, 1, 1, 1, 2, 2, 2, 3][usize::try_from(dice.below(9)).unwrap()];
+        let mut at = [0, 0, 1, 1, 1, 2, 2, 2, 3][usize::try_from(dice.below(9)).unwrap()];
+        // A store that only releases opened keeps nothing back, ever.
+        let is_released = seed % 4 == 0;
+        if is_released && at == 1 {
+            at = 2;
+        }
         let build = FORMS[at];
         let (form, major) = form_of(build);
         kill_starts(build, &folder, &mut dice, tally);
@@ -449,6 +454,7 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut Tally) {
         model.check(build, &found);
         *tally.entry("opens").or_default() += 1;
         let kept = model.kept(build);
+        assert!(!is_released || kept.is_empty(), "{kept:?}");
         let is_held = major < model.level;
         *tally.entry("rows kept").or_default() += if is_held { 0 } else { kept.len() as u64 };
         for _ in 0..dice.below(12) {
@@ -622,4 +628,35 @@ fn no_row_is_lost_or_misread_whatever_form_a_build_has() {
         );
     }
     println!("{histories} histories: {tally:?}");
+}
+
+/// A reader of `Grown` that gives a number where the type has a text.
+#[test]
+fn a_reader_that_gives_a_value_which_the_type_does_not_take_fails_the_check() {
+    let folder = folder("misfit");
+    std::fs::create_dir_all(&folder).unwrap();
+    let check = |build: Build, text: &str| {
+        std::fs::write(folder.join("stored-types.txt"), text).unwrap();
+        Running::start(build).ask(&json!({
+            "do": "check", "package": "fixture-forms", "folder": folder,
+        }))
+    };
+    for build in FORMS {
+        let file = build.folder().join("forms/stored-types.txt");
+        let text = std::fs::read_to_string(file).unwrap();
+        assert_eq!(check(build, &text), Ok(Value::Null), "{build:?}");
+        if build == Build::Last {
+            let (new, old) = text.split_once("\nat 1\n").unwrap();
+            let old = old.replacen("name: string", "name: i64", 1).replace(
+                "41f7b777-669a-560c-bf9a-2c374160f4c6",
+                "5b01c646-a928-5696-907a-ffe3fb368785",
+            );
+            let why = check(build, &format!("{new}\nat 1\n{old}")).unwrap_err();
+            assert!(
+                why.contains("Grown") && why.contains("invalid type"),
+                "{why}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }

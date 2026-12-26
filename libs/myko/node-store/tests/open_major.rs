@@ -174,7 +174,9 @@ fn a_raise_that_another_form_began_is_written_again() {
 
 fn row_of(id: &str, more: &[(&str, &str)]) -> Edit {
     let id = format!("\"{id}\"");
-    let edits = [("id", &*id), ("title", "\"t\"")].into_iter().chain(more.iter().copied());
+    let edits = [("id", &*id), ("title", "\"t\"")]
+        .into_iter()
+        .chain(more.iter().copied());
     let edits = edits.map(|(field, value)| FieldEdit {
         field: field.into(),
         value: Some(Payload::new(value.as_bytes().to_vec())),

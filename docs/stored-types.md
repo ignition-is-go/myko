@@ -128,27 +128,30 @@ Before the file existed, a build stored rows at the major of the crate's version
 
 ## The release
 
-There is one rule. **Before a release is stamped, it is compared with the release before it.** This is one command. It takes the version that the release will have:
+There is one rule. **Every release is compared with the release before it, before its tag exists.** This is one command. It takes the version that the release will have:
 
 ```sh
 MYKO_STORED_TYPES=release MYKO_STORED_TYPES_VERSION="$VERSION" \
   cargo test --workspace --test stored_types
 ```
 
-It finds the newest tag such as `v1.2.3` below that version and reads the `stored-types.txt` that the tag has. It does not matter whether the commit of that release is on a branch. The command fails, and leaves the files as they were, when
+It looks at the source only, so it can stand before the build or after it. A program that was built before the command ran is as good as one that was built after it. Run it before the build when you can. It fails sooner there.
+
+It prints the tag that it compared with, and why that one. It fails, and leaves the files as they were, when
 
 - a type that is released changed, and the file does not have it as a new major,
 - a change would go out in a release that is not a breaking one,
 - a reader is missing or gives the wrong type of value,
-- no release is found.
+- the last release has no crate of this name, but has a file of a crate that is gone and has types of the same names. For a crate with a new name, say so in its types, as in `was("old-name/Note", ...)`,
+- it is not clear which release was the last one.
 
-Otherwise it closes what is open in the file, for this release.
+Otherwise it closes what is open in the file, for this release. Commit the file with the stamp.
 
-It needs the tags. In a workflow, check out with `fetch-depth: 0`. When the tags have another form, name the last one, as in `MYKO_STORED_TYPES_LAST=notes-v1.2.3`. For the very first release, say `MYKO_STORED_TYPES_LAST=none`. That is refused as soon as there is a release.
+**Which release is the last one.** Tags such as `v1.2.3` and `notes-v1.2.3` count, for a crate `notes`. The last release is the newest that this commit comes after, or the highest version below the new one when there is none. When these are two that say different things of the crate, the command stops and names both. Then name the right one, as in `MYKO_STORED_TYPES_LAST=v1.2.3`. For the very first release, say `MYKO_STORED_TYPES_LAST=none`. That is refused as soon as there is a release, so take it out after the first.
+
+**What it needs in a workflow:** the whole history with its tags (`fetch-depth: 0`), and everything that `cargo test` needs, such as the access to private dependencies.
 
 ### Stamp and tag on the default branch
-
-Commit the files with the release:
 
 ```sh
 VERSION=$(cargo flux version)
@@ -160,6 +163,8 @@ git commit -m "chore(release): v$VERSION"
 git tag "v$VERSION"
 git push --atomic origin HEAD:main "v$VERSION"
 ```
+
+A script that refuses other changes than those of the stamp has to let `stored-types.txt` pass.
 
 ### Stamp on a commit that is on no branch
 
@@ -179,30 +184,36 @@ git push origin "v$VERSION"
 
 ### Canaries beside releases
 
-Run the same command for a canary, with its version, such as `5.0.0-canary.3`. A canary is any version with a `-`. It is compared with the last release too, and it closes nothing, so its types can still change before the release.
+Run the same command for a canary, with its version, such as `5.0.0-canary.3`. A canary is any version with a `-`. It is compared with the last release too, and it closes nothing. So its types can still change before the release, under the same major. The next part says what a store does then.
 
-For the same reason a canary does not write those types into a store that lasts. It holds a crate whose newest major no release has, and each type that was added since the last release. It says so in its health. The other crates and types go on.
+## A machine with older data
 
-A store that only such builds open can take them. Set this for it, and count on throwing it away:
+You change a type, start your build on a folder that has rows, change the type again and start again. Both times the major is the same, because no release came between. Only the form is another one.
 
-```sh
-MYKO_NODE_STORE_UNRELEASED=1
-```
+A store notes in which form it first wrote each type at each major. When a build brings another form of the same major, the store looks at the rows of that type. It serves each row that the build reads **exactly**: nothing that is stored would be lost or changed if the build wrote the row back. It keeps the others as they are, refuses to write over them, and names them in its health with both forms. All other types go on as before.
 
-For development, put it in the `.cargo/config.toml` of the project:
+So you can do one of these:
 
-```toml
-[env]
-MYKO_NODE_STORE_UNRELEASED = "1"
-```
+- **Go back** to the form that the rows have. They are there again.
+- **Leave it.** The build works without those rows.
+- **Throw the folder away**, when the data is only for a test.
 
-This is only for programs that `cargo` starts. Never set it for a store that a release opens later.
+A store that only releases have opened never gets there, since a released major has one form.
+
+Four things cannot be noticed:
+
+- A value got another meaning under the same type, and nobody said it with `#[stored_as(...)]`.
+- Another node wrote a row in another form. Its rows come without a note, so a row is kept only when it has a value that this build does not have a field for.
+- The store is older than these notes. Its rows are taken to have the form of the first build that takes notes. The log names what such a row loses, once.
+- A raise to a new major by a test build cannot be taken back. A later form of that major starts from the values that the test build made.
 
 ## What an operator sees
 
-The store starts and serves what it can read. Its health is not good for as long as it leaves something out, and names the type, the major and the number of rows. The log has the same at the start.
+The store starts and serves what it can read. Its health is not good for as long as it leaves something out, and names the type, the major and the number of rows. The log has the same at the start, with some ids. Nothing is lost in any of these cases.
 
-- **"holds rows back and refuses writes"**: a crate or a type waits. The text says why. When a reader is missing or a newer build raised the store, start a build that has the reader, or the newer build. When it says "no release has ... yet", start a release. Nothing is lost.
+- **"holds rows back and refuses writes"**: a crate or a type waits. The text says why. A reader is missing, or a newer build raised the store. Start a build that has the reader, or the newer build.
+- **"stored with ..., read with ..."**: a build that no release has wrote these rows, in the first form that the text gives. Start that build again to have them back, or go on without them.
+- **"another node wrote it"**: a node with another build sent a row with a value that this build has no field for. Start the same build on both.
 - **"a newer build wrote rows of types that this one does not have"**: they stay as they are, and the newer build has them again. An undo that would touch one is refused here.
 - **"rows do not decode as their type"**: single rows have a value that nothing reads. The others are served. A build that reads them serves them again.
 

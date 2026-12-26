@@ -278,8 +278,8 @@ fn checked_file(folder: &std::path::Path) -> std::result::Result<(), String> {
 /// would be put into it, and the two builds would misread each other's rows.
 ///
 /// The release checks this before it makes a tag. This is for a repository
-/// whose release does not. A canary closes nothing, and a store does not take
-/// its open major.
+/// whose release does not. A canary closes nothing: a store notes the form its
+/// rows have, and keeps those that a later form does not read.
 fn is_released(text: &str, version: &str) -> std::result::Result<(), String> {
     let is_open = text.lines().any(|line| line == "not released");
     let is_canary = version

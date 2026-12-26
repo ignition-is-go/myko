@@ -273,7 +273,10 @@ impl Git<'_> {
             return Ok(Some(found.folder.clone()));
         }
         // It is new, unless a file there can be its own.
-        let known: BTreeSet<_> = packages_here(self.0)?.iter().map(|name| plain(name)).collect();
+        let known: BTreeSet<_> = packages_here(self.0)?
+            .iter()
+            .map(|name| plain(name))
+            .collect();
         for folder in &tree.files {
             let owner = packages.iter().find(|package| package.folder == *folder);
             let Some(owner) = owner else {
@@ -580,7 +583,7 @@ fn before(made: &Crate<'_>, version: &str, told: Option<&str>) -> Result<Found, 
         if let Some(newer) = candidates.iter().find(|one| one.is_after(file)) {
             return Err(format!(
                 "{LAST} names {told}, and {} came after it and knows more stored types. It is {}. \
-                 Name that one, or none",
+                 Name that one, or leave {LAST} out",
                 newer.tag, newer.why
             ));
         }
@@ -759,7 +762,10 @@ mod tests {
             );
             made.package("crates/notes", "name = \"notes\"\nversion.workspace = true");
             // Another one has a program of the name.
-            made.package("crates/other", "name = \"other\"\n\n[[bin]]\nname = \"notes\"");
+            made.package(
+                "crates/other",
+                "name = \"other\"\n\n[[bin]]\nname = \"notes\"",
+            );
             made.write("crates/other/src/main.rs", "");
             made
         }
@@ -779,7 +785,10 @@ mod tests {
         }
 
         fn package(&self, folder: &str, lines: &str) {
-            self.write(&format!("{folder}/Cargo.toml"), &format!("[package]\n{lines}\n"));
+            self.write(
+                &format!("{folder}/Cargo.toml"),
+                &format!("[package]\n{lines}\n"),
+            );
             self.write(&format!("{folder}/src/lib.rs"), "");
         }
 
@@ -878,7 +887,10 @@ mod tests {
             assert!(made.before("4.0.0", Some(tag)).is_err(), "{tag}");
         }
         let said = made.found("2.0.0", None).unwrap().said;
-        assert!(said.contains("compared with v1.10.0, the newest release that"), "{said}");
+        assert!(
+            said.contains("compared with v1.10.0, the newest release that"),
+            "{said}"
+        );
     }
 
     /// The tags of one crate count beside those of the whole repository, and
@@ -928,7 +940,10 @@ mod tests {
         made.release("v2.1.0");
         made.git(&["switch", "--quiet", "main"]);
         let wrong = made.wrong("2.2.0", None);
-        assert!(wrong.contains("v1.0.0 is") && wrong.contains("v2.1.0 is"), "{wrong}");
+        assert!(
+            wrong.contains("v1.0.0 is") && wrong.contains("v2.1.0 is"),
+            "{wrong}"
+        );
         assert!(made.wrong("2.2.0", Some("v1.0.0")).contains("v2.1.0"));
         assert!(made.before("2.2.0", Some("v2.1.0")).is_ok());
     }
@@ -947,7 +962,10 @@ mod tests {
             made.release(tag);
         }
         let wrong = found("2.0.0").err().unwrap();
-        assert!(wrong.contains("the release v1.1.0, which is not here"), "{wrong}");
+        assert!(
+            wrong.contains("the release v1.1.0, which is not here"),
+            "{wrong}"
+        );
         // A later one than the one that is made changes nothing for it.
         assert!(found("1.0.1").is_ok());
         // A remote that does not answer is said, and stops nothing.
@@ -973,7 +991,10 @@ mod tests {
             let file = made.before("1.2.0", None).unwrap().unwrap().file.unwrap();
             // A release has it, though it did not close it.
             assert!(file.open().is_none());
-            assert!(file.to_string().contains(&format!("released in 1.1.{step}")));
+            assert!(
+                file.to_string()
+                    .contains(&format!("released in 1.1.{step}"))
+            );
         }
         // The folder has another name since, and the name another dash.
         made.rename("crates/notes", "crates/new");
@@ -1024,7 +1045,8 @@ mod tests {
         let mut pages = a_crate("pages", &here);
         let wrong = before(&pages, "1.1.0", None).err().unwrap();
         assert!(
-            wrong.contains("its crate notes is not here any more") && wrong.contains("Both have Note"),
+            wrong.contains("its crate notes is not here any more")
+                && wrong.contains("Both have Note"),
             "{wrong}"
         );
         assert!(wrong.contains("was(\"notes/Note\""), "{wrong}");
@@ -1045,7 +1067,9 @@ mod tests {
         made.release("v1.0.0");
         made.package("crates/fresh", "name = \"fresh\"");
         let fresh = made.at("crates/fresh");
-        let wrong = before(&a_crate("fresh", &fresh), "1.1.0", None).err().unwrap();
+        let wrong = before(&a_crate("fresh", &fresh), "1.1.0", None)
+            .err()
+            .unwrap();
         assert!(wrong.contains("lost/stored-types.txt"), "{wrong}");
         assert!(made.before("1.1.0", None).is_ok());
     }

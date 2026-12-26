@@ -15,6 +15,7 @@ mod common;
 
 use std::{
     cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     io::Error,
     rc::Rc,
     sync::{Arc, Mutex, PoisonError},
@@ -28,7 +29,9 @@ use myko_entry::{
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record, Shelf};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
-use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Outcome, WriteError};
+use myko_node::{
+    Build, Clock, Draft, Entropy, Env, Forms, Identity, Node, Outcome, Shown, WriteError,
+};
 
 /// Storage that fails one step, counted from when it is armed, and works
 /// again after it.
@@ -837,4 +840,137 @@ fn a_voter_holds_all_or_none_of_a_version_that_a_walk_brings() {
         knows(&mut voter);
     }
     assert!(back > 0 && gone > 0, "{back} back, {gone} gone");
+}
+
+/// A build that gives every value `gives` at major 2.
+fn raising(disk: &Faulty, count: &Rc<RefCell<u64>>, gives: u8) -> Node<RedbJournal, Keypair> {
+    let env = Env {
+        clock: Box::new(Still),
+        entropy: Box::new(Counting(Rc::clone(count))),
+    };
+    let package = "journal-redb-test";
+    let build = Build::storing().reading(package, 2).upgrading(
+        package,
+        1,
+        Arc::new(move |_, _, _| Some(vec![gives])),
+    );
+    Node::open(
+        Identity::first(Keypair::from_seed(&[7; 32])),
+        opened(disk),
+        build,
+        env,
+    )
+    .unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// A build began to raise the package and stopped. Another one gives the same
+/// major another form, and must leave one subject as it is. It writes the
+/// values again, whichever write to the disk fails on the way.
+#[test]
+fn a_raise_in_another_form_goes_on_after_any_write_to_the_disk_failed() {
+    let package: Arc<str> = "journal-redb-test".into();
+    let ty = TypeName::new("journal-redb-test", "Note", 2);
+    let subject = |id: &str| Subject::Entity(id.into());
+    let mut stopped = 0;
+    for step in 0.. {
+        let count = Rc::new(RefCell::new(0));
+        let disk = Faulty::new();
+        let mut node = node_on(7, opened(&disk), &count);
+        let key = Keypair::from_seed(&[7; 32]).public();
+        let founding = FoundPrincipal {
+            nodes: NodeList::new(vec![Member {
+                node: NodeId::of_first_key(&key),
+                key,
+                roles: Roles {
+                    signs: Signs::Votes,
+                    hosts_proof_page: false,
+                },
+            }])
+            .unwrap_or_else(|error| panic!("{error}")),
+            recovery: Vec::new(),
+            undo_window: Millis(0),
+        };
+        let (owner, _) = node
+            .found_principal(founding)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let (thing, _) = node
+            .found_thing(owner, note_named("a").ty)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let root = Root::Thing(thing);
+        for id in ["left", "moved", "other"] {
+            node.write(root, note_named(id))
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        let top = |node: &Node<RedbJournal, Keypair>| {
+            let top = node.journal().top(&ChainId::of(&key, &root));
+            top.ok().flatten().unwrap_or_else(|| panic!("a chain"))
+        };
+        let plain = (Arc::clone(&package), Arc::from("Note"));
+        let left: BTreeMap<_, _> =
+            std::iter::once((plain.clone(), BTreeSet::from([subject("left")]))).collect();
+        drop(node);
+
+        let mut trial = raising(&disk, &count, 9);
+        trial.know_forms(Forms {
+            left: left.clone(),
+            ..Forms::default()
+        });
+        trial
+            .migrate(root, &package, 2)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let from = top(&trial).next().unwrap_or_else(|| panic!("a number"));
+        drop(trial);
+
+        let forms = Forms {
+            left,
+            migrated_from: std::iter::once((plain, from)).collect(),
+        };
+        let raise = |node: &mut Node<RedbJournal, Keypair>| -> Result<(), String> {
+            node.know_forms(forms.clone());
+            let failed = |error: &dyn std::fmt::Debug| format!("{error:?}");
+            node.migrate(root, &package, 2)
+                .map_err(|error| failed(&error))?;
+            let raises = std::iter::once((Arc::clone(&package), 2)).collect();
+            let (draft, version) = node
+                .draft_levels(root, &raises)
+                .map_err(|error| failed(&error))?;
+            node.decide(root, Motion::from(&draft), version)
+                .map(drop)
+                .map_err(|error| failed(&error))
+        };
+        let mut last = raising(&disk, &count, 2);
+        disk.arm(Some(step));
+        let done = raise(&mut last);
+        let is_whole = disk.armed();
+        disk.arm(None);
+        drop(last);
+        let mut last = raising(&disk, &count, 2);
+        if is_whole {
+            assert_eq!(done, Ok(()));
+        } else {
+            stopped += 1;
+            if last.level(&root, &package) != myko_node::LevelReading::At(2) {
+                raise(&mut last).unwrap_or_else(|error| panic!("write {step}: {error}"));
+            }
+        }
+        assert_eq!(last.audit(), Ok(Vec::new()), "write {step}");
+        assert_eq!(
+            last.level(&root, &package),
+            myko_node::LevelReading::At(2),
+            "write {step}"
+        );
+        for id in ["moved", "other"] {
+            let shown = last.shown(root, &ty, &subject(id), "title").value;
+            assert_eq!(shown, Shown::Value(vec![2]), "write {step}: {id}");
+        }
+        let changed = last
+            .changed(root, &ty, &subject("left"))
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(changed.own.map(|(_, major)| major), Some(1), "write {step}");
+        assert!(!changed.has_others);
+        if is_whole {
+            break;
+        }
+    }
+    assert!(stopped > 5, "only {stopped} writes failed");
 }
