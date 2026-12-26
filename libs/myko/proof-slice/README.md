@@ -600,7 +600,8 @@ Three guards before this one shared a premise, that what is new is limited. It i
 
 - Yes: the signer is a node of the owner, or a statement that is in force there lets it write.
 - No: something names the signer, and nothing will let it write at that point. A grant to read is such a name. So is a grant to write whose removal names the last entry that it leaves, for all that comes after that one.
-- Open: nothing names the signer, or what this node holds does not settle it. A removal that names no last entry is such a case, since a receipt that comes later can say that work was finished. An entry of an open signer takes room and earns nothing. It is a gap only when a node of the owner gave it.
+- Lapsed: what let the signer write was removed or ended, by all that is held, and only something that is not here could say otherwise. A removal that names no last entry is such a case, since a receipt that comes later can say that work was finished. An entry of such a signer takes room and earns nothing. It is no gap, whoever gave it and whenever it came, and `Answer::left_out` names its chain. When something comes that gives the right back, it is a gap again.
+- Open: nothing names the signer, or what names it is not in force yet. An entry of an open signer takes room and earns nothing. It is a gap only when a node of the owner gave it.
 
 An entry of a signer without the right earns nothing and is not kept, whole or as a header. The asker keeps one note for the chain, with the signer and the furthest entry that it was given. Such a chain is no gap, and `Answer::left_out` names it. When its signer gets the right, the chain is a gap (`Gap::Behind`) and the next walk asks for it. The note goes when all that it is of is held.
 

@@ -64,8 +64,11 @@ pub enum Right {
     /// The signer is named under the root, and nothing lets it write there. Or
     /// what did was removed before this entry, for good.
     No,
-    /// Nothing names the signer, or only an entry that is not here says
-    /// whether it could still write at this point.
+    /// What let the signer write was removed or ended, by all that is held. Only
+    /// an entry that is not here could say that it might still write at this
+    /// point.
+    Lapsed,
+    /// Nothing names the signer, or what does is not in force yet.
     Open,
     Yes,
 }
@@ -1909,6 +1912,11 @@ impl Engine {
             Right::Yes
         } else if force.is_cut_for_good() {
             Right::No
+        } else if matches!(
+            force.lapse,
+            Some(Lapse::Removed { .. } | Lapse::Expired { .. })
+        ) {
+            Right::Lapsed
         } else {
             Right::Open
         }

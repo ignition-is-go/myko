@@ -950,15 +950,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Whether nothing that `kept` says can change what this node shows,
-    /// since its signer has no right to write there.
+    /// since its signer has no right to write there, or lost it by all that is
+    /// held. That is so whoever gave it, and whether it came before the right
+    /// ended or after.
     ///
-    /// Where that is open it is said only of what the owner's nodes did not
-    /// give. They answer for the rest, and this node may not be shown what
-    /// names its signer.
+    /// Where nothing names the signer it is said only of what the owner's nodes
+    /// did not give. They answer for the rest, and this node may not be shown
+    /// what names its signer.
     fn says_nothing(&self, kept: &Kept) -> bool {
         match self.engine.right(kept) {
             Right::Yes => false,
-            Right::No => true,
+            Right::No | Right::Lapsed => true,
             Right::Open => self.is_charged(&kept.root, &kept.id),
         }
     }
@@ -984,7 +986,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             founds: None,
             body: Body::Withheld,
         };
-        self.engine.right(&next) == Right::No
+        self.engine.right(&next) <= Right::Lapsed
     }
 
     /// The chains of which this node holds less than it saw, because their
@@ -1057,7 +1059,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     .map(|id| Gap::Unjudged(*id)),
             );
         }
-        for (entity, (chain, number, _)) in self.lacking_of(&facts) {
+        for (entity, (chain, number, id)) in self.lacking_of(&facts) {
+            let kept = self.engine.kept(&id);
+            if kept.is_some_and(|kept| self.says_nothing(kept)) {
+                left_out.insert(chain);
+                continue;
+            }
             gaps.insert(match part {
                 Part::Under(_) => Gap::Moving(entity.clone()),
                 _ => Gap::Withheld { chain, number },
