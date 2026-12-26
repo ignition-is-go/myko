@@ -5,24 +5,25 @@
 //! readable rows and nothing downstream filters again. A denied row is
 //! indistinguishable from a missing one.
 
+//!
+//! Every row is judged where the stores have it between steps, see
+//! [`StoreRegistry::whole`]. A step is what one write stores, so a row never
+//! goes out under a right that the step that wrote it takes away, and never
+//! with the content it had before the step that gave the right.
+
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use hyphae::{Cell, CellMap, MapDiff, Mutable, Watchable};
+use hyphae::{CellMap, MapDiff, Watchable};
 use myko_auth::{Access, AuthSession, Content, EntityAction};
 
 use super::FilteredCellMap;
 use crate::{
     core::item::AnyItem,
-    relationship::{
-        AccessTree, AncestryIndex, Moved, RowLookup, content_of, row_allows, row_allows_under,
-    },
-    store::StoreRegistry,
+    relationship::{AccessTree, AncestryIndex, Moved, Placed, content_of, row_allows_under, same},
+    store::{StoreRegistry, Whole},
 };
 
 /// Identifies a set of callers whose row decisions agree everywhere, so
@@ -36,9 +37,16 @@ impl std::fmt::Display for ReadPartition {
     }
 }
 
-/// What a request may read, as of the policy revision it was resolved at.
-#[derive(Clone, Debug)]
-pub enum ReadAccess {
+/// What a request may read, and the policy revision it was resolved at.
+#[derive(Clone)]
+pub struct ReadAccess {
+    rights: Rights,
+    /// Whose access this is, `None` when no policy decides it.
+    from: Option<Resolved>,
+}
+
+#[derive(Clone)]
+enum Rights {
     /// Internal requests, authorizers that do not restrict rows, and
     /// applications with no protected type. Graphs carry no filter node.
     Unrestricted,
@@ -48,21 +56,61 @@ pub enum ReadAccess {
     },
 }
 
+#[derive(Clone)]
+struct Resolved {
+    auth: AuthSession,
+    /// Read before the access was resolved.
+    revision: u64,
+}
+
+impl std::fmt::Debug for ReadAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.partition() {
+            Some(partition) => write!(f, "ReadAccess({partition})"),
+            None => f.write_str("ReadAccess(unrestricted)"),
+        }
+    }
+}
+
+/// How often a one-shot read resolves the caller's access again before it
+/// keeps the writers out.
+const TRIES: usize = 4;
+
 impl ReadAccess {
+    /// Every row, whatever the policy says. For internal requests.
+    #[must_use]
+    pub const fn unrestricted() -> Self {
+        Self {
+            rights: Rights::Unrestricted,
+            from: None,
+        }
+    }
+
     /// Resolve the caller's access now. A subscription keeps the graph built
     /// from this value; rebinding on a policy change resolves it again and
     /// compares [`Self::partition`].
     #[must_use]
     pub fn of(auth: Option<&AuthSession>) -> Self {
         let tree = AccessTree::registered();
-        if !tree.protects_anything() {
-            return Self::Unrestricted;
+        let Some(auth) = auth.filter(|_| tree.protects_anything()) else {
+            return Self::unrestricted();
+        };
+        let revision = auth.policy_revision();
+        Self {
+            rights: Self::rights(tree, auth),
+            from: Some(Resolved {
+                auth: auth.clone(),
+                revision,
+            }),
         }
-        let Some(access) = auth.and_then(AuthSession::access) else {
-            return Self::Unrestricted;
+    }
+
+    fn rights(tree: &AccessTree, auth: &AuthSession) -> Rights {
+        let Some(access) = auth.access() else {
+            return Rights::Unrestricted;
         };
         if access.is_unrestricted() {
-            return Self::Unrestricted;
+            return Rights::Unrestricted;
         }
         // A caller that reads every protected row (an admin) filters
         // nothing, so it keeps the shared unfiltered graphs. Row rules can
@@ -72,7 +120,7 @@ impl ReadAccess {
                 .protected_types()
                 .all(|entity_type| access.reads_every_row(entity_type))
         {
-            return Self::Unrestricted;
+            return Rights::Unrestricted;
         }
         // Row rules see `who`, which the access fingerprint leaves out.
         let partition = ReadPartition(if tree.has_row_rules() {
@@ -80,14 +128,30 @@ impl ReadAccess {
         } else {
             access.fingerprint()
         });
-        Self::Restricted { access, partition }
+        Rights::Restricted { access, partition }
+    }
+
+    /// Whether the policy is still the one this was resolved from. Whoever
+    /// hands out a row that was judged with this checks it after the row was
+    /// read: a step can change the row and the policy together.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.from
+            .as_ref()
+            .is_none_or(|from| from.auth.policy_revision() == from.revision)
+    }
+
+    /// The same caller's access, resolved now.
+    #[must_use]
+    pub fn again(&self) -> Self {
+        Self::of(self.from.as_ref().map(|from| &from.auth))
     }
 
     #[must_use]
     pub const fn partition(&self) -> Option<ReadPartition> {
-        match self {
-            Self::Unrestricted => None,
-            Self::Restricted { partition, .. } => Some(*partition),
+        match &self.rights {
+            Rights::Unrestricted => None,
+            Rights::Restricted { partition, .. } => Some(*partition),
         }
     }
 
@@ -95,8 +159,8 @@ impl ReadAccess {
     /// unfiltered.
     #[must_use]
     pub fn filtering(&self, entity_type: &str) -> Option<&Arc<Access>> {
-        match self {
-            Self::Restricted { access, .. }
+        match &self.rights {
+            Rights::Restricted { access, .. }
                 if AccessTree::registered().is_protected(entity_type) =>
             {
                 Some(access)
@@ -104,12 +168,57 @@ impl ReadAccess {
             _ => None,
         }
     }
+
+    /// Whether a policy decides which rows of `entity_type` the caller reads,
+    /// also when at present it gives all of them.
+    #[must_use]
+    pub fn judges(&self, entity_type: &str) -> bool {
+        self.from.is_some() && AccessTree::registered().is_protected(entity_type)
+    }
+
+    /// Whether the caller may read `row` where `content` says it sits.
+    #[must_use]
+    pub fn allows(&self, row: &dyn AnyItem, content: &Content) -> bool {
+        self.filtering(row.entity_type())
+            .is_none_or(|access| row_allows_under(access, EntityAction::Read, row, content))
+    }
+
+    /// Read the stores between steps, for the access that the caller has
+    /// there. For a one-shot read.
+    ///
+    /// `collect` gathers rows and where they sit. It can run more than once
+    /// and judges nothing: what it returns is judged with [`Self::allows`]
+    /// afterwards, against this access, which is then the one of the policy
+    /// that the same steps made.
+    pub fn read_whole<R>(
+        &mut self,
+        registry: &StoreRegistry,
+        mut collect: impl FnMut(&Whole<'_>, &Self) -> R,
+    ) -> R {
+        for _ in 0..TRIES {
+            let (found, current) = registry.whole(|whole| {
+                let found = collect(whole, self);
+                (found, self.is_current())
+            });
+            if current {
+                return found;
+            }
+            *self = self.again();
+        }
+        // The policy keeps changing. No step starts while it is resolved
+        // once more and the rows are read.
+        registry.whole_alone(|whole| {
+            *self = self.again();
+            collect(whole, self)
+        })
+    }
 }
 
 /// `source` restricted to the rows of `entity_type` the caller may read.
 ///
-/// Each row is judged against the access that holds after the whole step
-/// that changed it, see [`gate`].
+/// Each row is judged where the stores have it between steps, see [`gate`].
+/// The answer is for the access in `read`. Whoever passes its rows on to a
+/// caller checks that this is still the caller's access.
 #[must_use]
 pub fn readable(
     source: FilteredCellMap,
@@ -127,7 +236,8 @@ pub fn readable(
         index: rows.index.clone(),
         own: true,
     };
-    gate(&source, registry, vec![watched], move |id, row| {
+    let outside = rows.outside;
+    gate(&source, registry, vec![watched], outside, move |id, row| {
         rows.judge(id, row)
     })
 }
@@ -136,8 +246,9 @@ pub fn readable(
 pub(super) struct ReadableRows {
     access: Arc<Access>,
     pub(super) index: Arc<AncestryIndex>,
-    entity_type: Arc<str>,
     registry: Arc<StoreRegistry>,
+    /// A source of its own makes the rows, and no store has them.
+    outside: bool,
 }
 
 impl ReadableRows {
@@ -150,129 +261,60 @@ impl ReadableRows {
         Some(Self {
             access: read.filtering(entity_type)?.clone(),
             index: AncestryIndex::of(registry, entity_type)?,
-            entity_type: entity_type.into(),
             registry: registry.clone(),
+            outside: super::has_entity_source(entity_type),
         })
     }
 
-    fn allows(&self, row: &dyn AnyItem, content: &Content) -> bool {
-        row_allows_under(&self.access, EntityAction::Read, row, content)
+    fn allows(&self, placed: &Placed) -> bool {
+        row_allows_under(
+            &self.access,
+            EntityAction::Read,
+            placed.row.as_ref(),
+            &placed.content,
+        )
     }
 
-    /// Whether the caller may read `row` where the store has row `id`.
-    fn allows_now(&self, id: &Arc<str>, row: &dyn AnyItem) -> bool {
-        self.registry
-            .row(&self.entity_type, id)
-            .is_some_and(|it| self.allows(row, &content_of(it.as_ref(), self.registry.as_ref())))
-    }
-
-    /// Whether the caller may have `row`, which a map holds for `id`.
-    pub(super) fn judge(&self, id: &Arc<str>, row: &Arc<dyn AnyItem>) -> Verdict {
-        let placed = self.index.placed(id);
-        let settled = placed.as_ref().is_some_and(|it| same(&it.row, row));
-        if !settled {
-            // The store can have the row, and all of the step that wrote it,
-            // before the step is delivered.
-            let now = self.stored_and_allowed(id, row);
-            if now != Verdict::NotYet {
-                return now;
-            }
-        }
-        let Some(placed) = placed.filter(|it| self.allows(row.as_ref(), &it.content)) else {
-            return Verdict::Hidden;
-        };
-        if settled {
-            // In a partition the change of a shared row arrives some time
-            // after it was made. What is written here can count with it.
-            return if self.registry.lags_root() && !self.allows_now(id, row.as_ref()) {
-                Verdict::NotNow
-            } else {
+    /// Whether the caller may have `held`, which a map holds for `id`.
+    pub(super) fn judge(&self, id: &Arc<str>, held: &Arc<dyn AnyItem>) -> Verdict {
+        if self.outside {
+            // Judged by its own parents, since no store has the row.
+            let content = self
+                .registry
+                .whole(|whole| content_of(held.as_ref(), whole));
+            let allowed = row_allows_under(&self.access, EntityAction::Read, held.as_ref(), &content);
+            return if allowed {
                 Verdict::Shown
+            } else {
+                Verdict::Hidden
             };
         }
-        // Neither the settled row nor the stored one. While a change of the
-        // row is on its way, it can be the row of a step in between.
-        match self.stored_and_allowed(id, &placed.row) {
-            Verdict::Shown if self.allows_now(id, row.as_ref()) => Verdict::Another,
-            Verdict::Shown => Verdict::NotNow,
-            // The map may have nothing to tell of that change when it
-            // arrives, so the index has to.
-            Verdict::NotYet if self.index.expect(id, &self.registry) => self.judge(id, row),
-            other => other,
+        match self.index.current(&self.registry, id) {
+            Some(stored) if self.allows(&stored) => {
+                if same(&stored.row, held) {
+                    Verdict::Shown
+                } else {
+                    Verdict::Later
+                }
+            }
+            _ => Verdict::Hidden,
         }
     }
-
-    fn stored_and_allowed(&self, id: &Arc<str>, row: &Arc<dyn AnyItem>) -> Verdict {
-        stored_and(&self.registry, &self.entity_type, id, row, || {
-            self.allows_now(id, row.as_ref())
-        })
-    }
-
-    /// Whether the caller may read row `id` as the store has it.
-    pub(super) fn allows_id(&self, id: &Arc<str>) -> bool {
-        self.registry
-            .row(&self.entity_type, id)
-            .is_some_and(|row| self.allows_now(id, row.as_ref()))
-    }
-}
-
-/// [`Verdict::Shown`] when the store has `row` and `allowed` holds, with no
-/// step in between that did both. A step can store the right before the row,
-/// or the row before it takes the right.
-pub(super) fn stored_and(
-    registry: &StoreRegistry,
-    entity_type: &str,
-    id: &Arc<str>,
-    row: &Arc<dyn AnyItem>,
-    allowed: impl FnOnce() -> bool,
-) -> Verdict {
-    let stored = || {
-        registry.finish_steps();
-        registry
-            .row(entity_type, id)
-            .is_some_and(|it| same(&it, row))
-    };
-    if !stored() {
-        return Verdict::NotYet;
-    }
-    let allowed = allowed();
-    if !stored() {
-        Verdict::NotYet
-    } else if allowed {
-        Verdict::Shown
-    } else {
-        Verdict::NotNow
-    }
-}
-
-fn same(a: &Arc<dyn AnyItem>, b: &Arc<dyn AnyItem>) -> bool {
-    Arc::ptr_eq(a, b) || a == b
 }
 
 /// What a caller may do with a row that a map holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Verdict {
+    /// The stores have this row, and the caller may read it.
     Shown,
+    /// The caller may not read the row that the stores have, or they have
+    /// none.
     Hidden,
-    /// Hidden by the change of another row that is not yet delivered here.
-    NotNow,
-    /// Not to be told while a change of the row itself is not yet delivered
-    /// here.
-    NotYet,
-    /// Readable, and not the row that the store holds. Either the map makes
-    /// rows of its own, or the row in it is an old one.
-    Another,
-}
-
-/// When a gate looks at what changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Look {
-    /// While the gate is built, on any thread and at any time.
-    First,
-    /// Behind the delivery of whole steps.
-    Settled,
-    /// Behind all that the delivery sets off.
-    Late,
+    /// The caller may read the row that the stores have, and it is another
+    /// one than the map holds. The map brings it when its change is
+    /// delivered. Until then nothing new is shown, and what is out stays,
+    /// since the caller may read the row before and after.
+    Later,
 }
 
 /// An index a judge reads.
@@ -289,9 +331,7 @@ struct GateState {
     rows: HashMap<Arc<str>, Arc<dyn AnyItem>>,
     /// Rows the source changed since they were last judged.
     changed: Vec<Arc<str>>,
-    /// Rows to judge again at the next look, though nothing names them.
-    again: HashSet<Arc<str>>,
-    /// The version last seen of each watched index.
+    /// What was last seen of each watched index.
     seen: Vec<u64>,
 }
 
@@ -324,7 +364,11 @@ impl GateState {
 
 struct Gate<J> {
     state: Mutex<GateState>,
+    registry: Arc<StoreRegistry>,
     watched: Vec<Watched>,
+    /// Judge every row at every look. For rows that no store has, so that no
+    /// index can say which of them moved.
+    every_time: bool,
     judge: J,
 }
 
@@ -333,58 +377,46 @@ impl<J: Fn(&Arc<str>, &Arc<dyn AnyItem>) -> Verdict> Gate<J> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Judge what changed and bring `out` to it, in one change. Returns
-    /// whether a row waits for the late look.
-    fn look(&self, out: &CellMap<Arc<str>, Arc<dyn AnyItem>>, look: Look) -> bool {
+    /// Judge the rows that a delivered change named, and bring `out` to the
+    /// verdicts in one change.
+    fn look(&self, out: &CellMap<Arc<str>, Arc<dyn AnyItem>>) {
+        let mut state = self.lock();
+        let mut ids = std::mem::take(&mut state.changed);
+        let mut every = self.every_time;
+        for (watched, seen) in self.watched.iter().zip(&mut state.seen) {
+            if !watched.own {
+                every |= watched.index.turned_since(seen);
+                continue;
+            }
+            watched.index.commit(&self.registry);
+            match watched.index.moved_since(seen) {
+                Moved::None => {}
+                Moved::Rows(moved) => ids.extend(moved),
+                Moved::Any => every = true,
+            }
+        }
+        if every {
+            ids = state.rows.keys().cloned().collect();
+        } else if ids.len() > 1 {
+            let mut once = HashSet::with_capacity(ids.len());
+            ids.retain(|id| once.insert(id.clone()));
+        }
+        if ids.is_empty() {
+            return;
+        }
         // Holds back who reads `out` until the state is let go.
-        hyphae::batch(|| {
-            let mut state = self.lock();
-            let changed = std::mem::take(&mut state.changed);
-            let mut others: Vec<Arc<str>> = state.again.drain().collect();
-            let mut every = false;
-            for (watched, seen) in self.watched.iter().zip(&mut state.seen) {
-                if look == Look::Settled {
-                    watched.index.commit();
-                }
-                match watched.index.moved_since(seen) {
-                    Moved::None => {}
-                    Moved::Rows(ids) if watched.own => others.extend(ids.iter().cloned()),
-                    Moved::Rows(_) | Moved::Any => every = true,
-                }
-            }
-            if every {
-                others.extend(state.rows.keys().cloned());
-            }
-            let mut done = HashSet::new();
-            let once = changed.len().saturating_add(others.len()) == 1;
+        hyphae::batch(move || {
             let mut diffs = Vec::new();
-            let mut waits = false;
-            let fresh = changed.into_iter().map(|id| (id, true));
-            for (id, fresh) in fresh.chain(others.into_iter().map(|id| (id, false))) {
-                if !once && !done.insert(id.clone()) {
-                    continue;
-                }
+            for id in ids {
                 let before = out.get_value(&id);
-                let mut row = state.rows.get(&id).cloned();
-                if let Some(held) = &row {
-                    let verdict = (self.judge)(&id, held);
-                    // The right came first and the source may be about to
-                    // bring the row that goes with it.
-                    let too_early = verdict == Verdict::Another
-                        && before.is_none()
-                        && (look == Look::First || (look == Look::Settled && !fresh));
-                    waits |= too_early;
-                    if too_early || matches!(verdict, Verdict::NotNow | Verdict::NotYet) {
-                        state.again.insert(id.clone());
-                    }
-                    // What is out stays until the change is here.
-                    if verdict == Verdict::NotYet && before.is_some() {
-                        continue;
-                    }
-                    if too_early || !matches!(verdict, Verdict::Shown | Verdict::Another) {
-                        row = None;
-                    }
-                }
+                let row = match state.rows.get(&id) {
+                    None => None,
+                    Some(held) => match (self.judge)(&id, held) {
+                        Verdict::Shown => Some(held.clone()),
+                        Verdict::Hidden => None,
+                        Verdict::Later => continue,
+                    },
+                };
                 match (before, row) {
                     (None, None) => {}
                     (None, Some(value)) => diffs.push(MapDiff::Insert { key: id, value }),
@@ -406,28 +438,26 @@ impl<J: Fn(&Arc<str>, &Arc<dyn AnyItem>) -> Verdict> Gate<J> {
                 && let Some(change) = diffs.pop()
             {
                 out.apply_diff_owned(change);
-            } else {
+            } else if !diffs.is_empty() {
                 out.apply_batch(diffs);
             }
             drop(state);
-            waits
-        })
+        });
     }
 }
 
 /// `source` restricted to the rows that `judge` shows.
 ///
-/// A step can change a row and, in the same or in another type, what says
-/// who may read it. Those changes arrive one after the other. So nothing is
-/// judged when a change arrives. It is taken down, and all that arrived is
-/// judged once, on a cell that runs after every change of the step was
-/// delivered. A row therefore never goes out under a right that the step
-/// that wrote it takes away, and never with the content that it had before
-/// the step that gave the right.
+/// A delivered change says which rows to look at. It is not what is judged:
+/// `judge` reads the stores between steps, which hold every step whole and
+/// can hold more than was delivered. So a look is right whenever it is made,
+/// in the middle of a delivery too, and one kind of look serves the first
+/// answer and every later one. A look waits for no delivery.
 pub(super) fn gate(
     source: &FilteredCellMap,
-    registry: &StoreRegistry,
+    registry: &Arc<StoreRegistry>,
     watched: Vec<Watched>,
+    every_time: bool,
     judge: impl Fn(&Arc<str>, &Arc<dyn AnyItem>) -> Verdict + Send + Sync + 'static,
 ) -> FilteredCellMap {
     let out = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
@@ -436,98 +466,65 @@ pub(super) fn gate(
             seen: vec![0; watched.len()],
             ..GateState::default()
         }),
+        registry: registry.clone(),
         watched,
+        every_time,
         judge,
     });
-    // Each owns what it runs after, which puts it behind that in a drain.
-    let settled = Cell::new(());
-    let late = Cell::new(());
-    // It has to be behind the changes before the first of them can set it. A
-    // drain on another thread can be about to tell it of one.
-    settled.own(Cell::new(()).subscribe(|_| {}));
-    if let Some(policy) = registry.policy() {
-        settled.own(policy.subscribe(|_| {}));
-    }
-    late.own(settled.subscribe(|_| {}));
-    let taker = gate.clone();
-    let wake = settled.downgrade();
-    settled.own(source.subscribe_diffs(move |diff| {
-        taker.lock().take(diff);
-        if let Some(settled) = wake.upgrade() {
-            settled.set(());
-        }
-    }));
     for watched in &gate.watched {
-        let wake = settled.downgrade();
-        settled.own(watched.index.moved().subscribe(move |_| {
-            if let Some(settled) = wake.upgrade() {
-                settled.set(());
+        let (looker, to) = (gate.clone(), out.downgrade());
+        out.own(watched.index.noted().subscribe(move |_| {
+            if let Some(out) = to.upgrade() {
+                looker.look(&out);
             }
         }));
-        late.own(watched.index.late().subscribe(|_| {}));
     }
-    // A subscription calls back at once, which is no look of its own.
-    let built = Arc::new(AtomicBool::new(false));
-    let (looker, to, wake) = (gate.clone(), out.downgrade(), late.clone());
-    let ready = built.clone();
-    out.own(settled.subscribe(move |_| {
-        if ready.load(Ordering::SeqCst)
-            && let Some(out) = to.upgrade()
-            && looker.look(&out, Look::Settled)
-        {
-            wake.set(());
+    // The first look is the one that the start of this subscription sets off.
+    let (looker, to) = (gate, out.downgrade());
+    out.own(source.subscribe_diffs(move |diff| {
+        looker.lock().take(diff);
+        if let Some(out) = to.upgrade() {
+            looker.look(&out);
         }
     }));
-    let (looker, to, ready) = (gate.clone(), out.downgrade(), built.clone());
-    out.own(late.subscribe(move |_| {
-        if ready.load(Ordering::SeqCst)
-            && let Some(out) = to.upgrade()
-        {
-            looker.look(&out, Look::Late);
-        }
-    }));
-    built.store(true, Ordering::SeqCst);
-    // The late look is made here, unless a drain is under way. Then what it
-    // looks at is not whole yet, and it is made at the end of that drain.
-    if gate.look(&out, Look::First) {
-        late.set(());
-    }
     out.lock()
 }
 
-/// The point form of [`readable`], for one-shot reads.
-#[must_use]
-pub fn readable_row(row: &dyn AnyItem, read: &ReadAccess, rows: &dyn RowLookup) -> bool {
-    read.filtering(row.entity_type())
-        .is_none_or(|access| row_allows(access, EntityAction::Read, row, rows))
-}
-
-/// `row` as the store has it now, if the caller may read it now. For a
+/// `row` as the stores have it now, if the caller may read it there. For a
 /// one-shot read, which finds a row at one moment and judges it at another.
+/// `read` is resolved again when the policy moved meanwhile.
 #[must_use]
 pub fn readable_now(
-    mut row: Arc<dyn AnyItem>,
-    read: &ReadAccess,
+    row: Arc<dyn AnyItem>,
+    read: &mut ReadAccess,
     registry: &StoreRegistry,
 ) -> Option<Arc<dyn AnyItem>> {
     let entity_type = row.entity_type();
-    if read.filtering(entity_type).is_none() {
+    if !read.judges(entity_type) {
         return Some(row);
     }
-    let id = row.id();
     // A source of its own makes rows that no store has.
     if super::has_entity_source(entity_type) {
-        registry.finish_steps();
-        return readable_row(row.as_ref(), read, registry).then_some(row);
+        let content = read.read_whole(registry, |whole, _| content_of(row.as_ref(), whole));
+        return read.allows(row.as_ref(), &content).then_some(row);
     }
-    loop {
-        registry.finish_steps();
-        let allowed = readable_row(row.as_ref(), read, registry);
-        registry.finish_steps();
-        let now = registry.row(entity_type, &id)?;
-        if same(&now, &row) {
-            return allowed.then_some(row);
-        }
-        row = now;
+    let id = row.id();
+    readable_id(entity_type, &id, read, registry)
+}
+
+/// Row `id` as the stores have it now, if there is one and the caller may
+/// read it there.
+#[must_use]
+pub fn readable_id(
+    entity_type: &str,
+    id: &str,
+    read: &mut ReadAccess,
+    registry: &StoreRegistry,
+) -> Option<Arc<dyn AnyItem>> {
+    if !read.judges(entity_type) {
+        return registry.get(entity_type)?.get_value(&Arc::from(id));
     }
+    let stored = read.read_whole(registry, |whole, _| whole.placed(entity_type, id))?;
+    read.allows(stored.row.as_ref(), &stored.content)
+        .then_some(stored.row)
 }

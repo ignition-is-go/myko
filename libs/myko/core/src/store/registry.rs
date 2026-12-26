@@ -30,10 +30,10 @@ pub struct StoreRegistry {
     pub(crate) transactions: super::transactions::TransactionCoordinator,
     /// Read through [`Self::access_gate`]: a partition registry uses root's.
     access: super::transactions::AccessGate,
-    /// Read through [`Self::storing`]: a partition registry uses root's.
-    storing: parking_lot::RwLock<()>,
-    /// Set by [`Self::judge_after`].
-    policy: std::sync::OnceLock<hyphae::WeakCell<(), hyphae::CellImmutable>>,
+    /// Read through [`Self::steps`]: a partition registry uses root's.
+    pub(super) steps: super::steps::Steps,
+    /// Set by [`Self::policy_made_of`].
+    pub(super) policy_types: std::sync::OnceLock<Box<[&'static str]>>,
     /// Set on the registry of one partition. `None` on a root registry.
     partition: Option<PartitionStores>,
     /// Set on a root registry once its server declares partitions: whether an
@@ -142,8 +142,8 @@ impl StoreRegistry {
         Self {
             transactions: super::transactions::TransactionCoordinator::default(),
             access: super::transactions::AccessGate::default(),
-            storing: parking_lot::RwLock::new(()),
-            policy: std::sync::OnceLock::new(),
+            steps: super::steps::Steps::default(),
+            policy_types: std::sync::OnceLock::new(),
             partition: None,
             partitioned: std::sync::OnceLock::new(),
             stores: DashMap::with_hasher(ahash::RandomState::new()),
@@ -272,41 +272,14 @@ impl StoreRegistry {
             .map_or(&self.access, |partition| partition.root.access_gate())
     }
 
-    /// Hold this while the stores take the rows of one step, when that is
-    /// more than one row and one of them can change who may read a row. The
-    /// holder takes no other lock meanwhile and calls nobody.
-    pub(crate) fn storing(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
-        self.partition
-            .as_ref()
-            .map_or_else(|| self.storing.read(), |partition| partition.root.storing())
+    /// The root registry, on the registry of one partition.
+    pub(super) fn root(&self) -> Option<&Arc<Self>> {
+        self.partition.as_ref().map(|partition| &partition.root)
     }
 
-    /// Wait until every step that [`Self::storing`] is held for is stored
-    /// whole. Whoever read a row before this finds after it all that the
-    /// step which wrote the row did to the right to read it.
-    pub(crate) fn finish_steps(&self) {
-        match &self.partition {
-            Some(partition) => partition.root.finish_steps(),
-            None => drop(self.storing.write()),
-        }
-    }
-
-    /// Name the cell behind which a policy made from these stores is in
-    /// force. Rows are judged for their readers after it, so what a step
-    /// writes is not told before the grants that the same step takes away
-    /// are gone. The first one named stays.
-    pub fn judge_after(&self, policy: &hyphae::Cell<(), hyphae::CellImmutable>) {
-        let _ = self.policy.set(policy.downgrade());
-    }
-
-    pub(crate) fn policy(&self) -> Option<hyphae::Cell<(), hyphae::CellImmutable>> {
-        self.policy.get()?.upgrade()
-    }
-
-    /// Whether changes of shared rows are delivered here some time after
-    /// they were made, as they are to a partition.
-    pub(crate) const fn lags_root(&self) -> bool {
-        self.partition.is_some()
+    /// The domain of the stores of one partition. `None` on a root registry.
+    pub(super) fn partition_domain(&self) -> Option<&hyphae::scheduler::Domain> {
+        self.partition.as_ref().map(|partition| &partition.domain)
     }
 
     /// The rows that exist and are in no store, shared by root and every

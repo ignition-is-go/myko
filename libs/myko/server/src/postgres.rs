@@ -469,7 +469,9 @@ impl myko::server::HistoryReplayProvider for PostgresHistoryReplayProvider {
                         && let Ok(item) = parse(event.item.clone())
                     {
                         let store = registry.get_or_create(&event.item_type);
-                        store.insert(item.id(), item);
+                        registry.step([&*event.item_type], || {
+                            store.insert(item.id(), item);
+                        });
                         count = count.saturating_add(1);
                     }
                 }

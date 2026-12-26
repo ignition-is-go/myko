@@ -85,6 +85,10 @@ mod stub_index {
             Vec::new()
         }
         #[must_use]
+        pub const fn matches(&self, _item: &dyn AnyItem, _query: &str) -> bool {
+            false
+        }
+        #[must_use]
         pub const fn is_searchable(&self, _entity_type: &str) -> bool {
             false
         }

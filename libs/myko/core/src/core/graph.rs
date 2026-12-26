@@ -4996,21 +4996,23 @@ where
     }
 
     fn materialize(&self, ids: Vec<Arc<str>>) -> Vec<Arc<E>> {
-        let Some(store) = self.context.registry.get(E::ENTITY_NAME_STATIC) else {
-            return Vec::new();
-        };
-        ids.into_iter()
-            .filter_map(|id| store.get_value(&id))
-            .filter_map(|item| crate::item::downcast_any_item_arc::<E>(&item, "EdgeQuery"))
+        ids.iter()
+            .filter_map(|id| self.materialize_one(id))
             .collect()
     }
 
+    /// The row of edge `id`. For a restricted caller it is the row that was
+    /// judged visible, and not one read at another moment.
     fn materialize_one(&self, id: &Arc<str>) -> Option<Arc<E>> {
-        self.context
-            .registry
-            .get(E::ENTITY_NAME_STATIC)
-            .and_then(|store| store.get_value(id))
-            .and_then(|item| crate::item::downcast_any_item_arc::<E>(&item, "EdgeQuery"))
+        let item = match &self.gate {
+            Some(gate) => gate.stored(id),
+            None => self
+                .context
+                .registry
+                .get(E::ENTITY_NAME_STATIC)
+                .and_then(|store| store.get_value(id)),
+        }?;
+        crate::item::downcast_any_item_arc::<E>(&item, "EdgeQuery")
     }
 
     /// Edge IDs at endpoint A without loading or downcasting edge items.

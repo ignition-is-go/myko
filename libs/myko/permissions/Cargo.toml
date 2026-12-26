@@ -23,6 +23,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 ciborium.workspace = true
+myko = { workspace = true, features = ["test-hooks"] }
 myko-server.workspace = true
 tokio.workspace = true
 futures-util.workspace = true

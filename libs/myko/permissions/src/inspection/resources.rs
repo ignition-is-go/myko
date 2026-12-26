@@ -6,7 +6,7 @@ use crate::inspection::{GetPermissionResources, PermissionResourceList, Permissi
 use hyphae::{JoinExt, MapExt, Materialize};
 use myko::{
     item::AnyItem,
-    relationship::ancestry::{AccessTree, row_allows},
+    relationship::ancestry::{AccessTree, row_allows_under},
 };
 use myko_auth::EntityAction;
 use std::sync::Arc;
@@ -68,9 +68,19 @@ impl ReportHandler for GetPermissionResources {
                 {
                     let registry = ctx.__server_ctx().registry.as_ref();
                     for (id, row) in entries {
-                        if !row_allows(&access, EntityAction::Read, row.as_ref(), registry) {
+                        // Where the row sits is read from the stores between
+                        // steps, and the rules are asked after the read.
+                        let Some(row) = registry.placed(row.entity_type(), id).0.filter(|at| {
+                            row_allows_under(
+                                &access,
+                                EntityAction::Read,
+                                at.row.as_ref(),
+                                &at.content,
+                            )
+                        }) else {
                             continue;
-                        }
+                        };
+                        let row = &row.row;
                         let label = label(row.as_ref(), id);
                         if !label.to_lowercase().contains(&needle)
                             && !id.to_lowercase().contains(&needle)

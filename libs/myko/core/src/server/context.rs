@@ -1805,7 +1805,10 @@ impl MykoServerContext {
                 .and_then(|store| store.get_value(&id_arc));
 
             // Reduce: remove from store
-            self.registry.get_or_create(entity_type).remove(&id_arc);
+            let store = self.registry.get_or_create(entity_type);
+            self.registry.step([entity_type], || {
+                store.remove(&id_arc);
+            });
 
             // Search: remove from index
             self.search_index.remove_entity(entity_type, id);
@@ -2859,7 +2862,10 @@ impl MykoServerContext {
                 if let Some(id) = event.item.get("id").and_then(|id| id.as_str()) {
                     let registry = &self.registry;
                     registry.with_mutation(|| {
-                        registry.get_or_create(&event.item_type).remove(&id.into());
+                        let store = registry.get_or_create(&event.item_type);
+                        registry.step([&*event.item_type], || {
+                            store.remove(&id.into());
+                        });
                     });
                 } else {
                     tracing::error!(entity_type = %event.item_type, "a logged delete names no id");
@@ -3588,15 +3594,19 @@ impl MykoServerContext {
         match change {
             MEventType::SET => {
                 crate::server::entity_set_stats::record_set(entity_type);
-                self.registry
-                    .get_or_create(entity_type)
-                    .insert(item.id(), item.clone());
+                let store = self.registry.get_or_create(entity_type);
+                self.registry.step([entity_type], || {
+                    store.insert(item.id(), item.clone());
+                });
                 self.relationship_manager
                     .release_ensure_reservation_for_item(item.as_ref());
             }
             MEventType::DEL => {
                 crate::server::entity_set_stats::record_del(entity_type);
-                self.registry.get_or_create(entity_type).remove(&item.id());
+                let store = self.registry.get_or_create(entity_type);
+                self.registry.step([entity_type], || {
+                    store.remove(&item.id());
+                });
             }
         }
     }
@@ -3711,34 +3721,35 @@ impl MykoServerContext {
         // opens its own fresh window instead of joining (and colliding with)
         // this one.
         hyphae::batch(|| -> Result<(), PersistError> {
-            let storing = (items.len() > 1 && super::affects_access(items.iter()))
-                .then(|| self.registry.storing());
-            for (entity_type, group) in &by_type {
-                let store = self.registry.get_or_create(entity_type);
-                for item in group {
-                    self.registry.unloaded().written(entity_type, &item.id());
-                }
-                match change {
-                    MEventType::SET => {
-                        let mut entries: Vec<(Arc<str>, Arc<dyn AnyItem>)> =
-                            Vec::with_capacity(group.len());
-                        for item in group {
-                            crate::server::entity_set_stats::record_set(entity_type);
-                            entries.push((item.id(), item.clone()));
-                        }
-                        store.insert_many(entries);
+            let types = by_type.keys().map(|entity_type| -> &str { entity_type });
+            self.registry.step(types, || {
+                for (entity_type, group) in &by_type {
+                    let store = self.registry.get_or_create(entity_type);
+                    for item in group {
+                        self.registry.unloaded().written(entity_type, &item.id());
                     }
-                    MEventType::DEL => {
-                        let mut ids: Vec<Arc<str>> = Vec::with_capacity(group.len());
-                        for item in group {
-                            crate::server::entity_set_stats::record_del(entity_type);
-                            ids.push(item.id());
+                    match change {
+                        MEventType::SET => {
+                            let mut entries: Vec<(Arc<str>, Arc<dyn AnyItem>)> =
+                                Vec::with_capacity(group.len());
+                            for item in group {
+                                crate::server::entity_set_stats::record_set(entity_type);
+                                entries.push((item.id(), item.clone()));
+                            }
+                            store.insert_many(entries);
                         }
-                        store.remove_many(ids);
+                        MEventType::DEL => {
+                            let mut ids: Vec<Arc<str>> = Vec::with_capacity(group.len());
+                            for item in group {
+                                crate::server::entity_set_stats::record_del(entity_type);
+                                ids.push(item.id());
+                            }
+                            store.remove_many(ids);
+                        }
                     }
+                    crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
                 }
-            }
-            drop(storing);
+            });
 
             // Canonical state is now locally visible inside the closed batch.
             // Keep projection and durability enqueue ahead of reactive drain.
@@ -3941,53 +3952,54 @@ impl MykoServerContext {
         };
 
         hyphae::batch(|| -> Result<(), PersistError> {
-            let storing = super::affects_access(effective_deletes.iter().chain(upserts))
-                .then(|| self.registry.storing());
-            for (entity_type, (type_deletes, type_upserts)) in &by_type {
-                let store = self.registry.get_or_create(entity_type);
-                let mut changes =
-                    Vec::with_capacity(type_deletes.len().saturating_add(type_upserts.len()));
-                for item in type_deletes.iter().chain(type_upserts) {
-                    self.registry.unloaded().written(entity_type, &item.id());
-                }
-                for item in type_deletes {
-                    let Some(old_value) = old_by_key
-                        .get(&(item.entity_type(), item.id()))
-                        .cloned()
-                        .flatten()
-                    else {
-                        continue;
-                    };
-                    crate::server::entity_set_stats::record_del(entity_type);
-                    changes.push(MapDiff::Remove {
-                        key: item.id(),
-                        old_value,
-                    });
-                }
-                for item in type_upserts {
-                    crate::server::entity_set_stats::record_set(entity_type);
-                    let key = item.id();
-                    changes.push(
-                        old_by_key
-                            .get(&(item.entity_type(), key.clone()))
+            let types = by_type.keys().map(|entity_type| -> &str { entity_type });
+            self.registry.step(types, || {
+                for (entity_type, (type_deletes, type_upserts)) in &by_type {
+                    let store = self.registry.get_or_create(entity_type);
+                    let mut changes =
+                        Vec::with_capacity(type_deletes.len().saturating_add(type_upserts.len()));
+                    for item in type_deletes.iter().chain(type_upserts) {
+                        self.registry.unloaded().written(entity_type, &item.id());
+                    }
+                    for item in type_deletes {
+                        let Some(old_value) = old_by_key
+                            .get(&(item.entity_type(), item.id()))
                             .cloned()
                             .flatten()
-                            .map_or_else(
-                                || MapDiff::Insert {
-                                    key: key.clone(),
-                                    value: item.clone(),
-                                },
-                                |old_value| MapDiff::Update {
-                                    key: key.clone(),
-                                    old_value,
-                                    new_value: item.clone(),
-                                },
-                            ),
-                    );
+                        else {
+                            continue;
+                        };
+                        crate::server::entity_set_stats::record_del(entity_type);
+                        changes.push(MapDiff::Remove {
+                            key: item.id(),
+                            old_value,
+                        });
+                    }
+                    for item in type_upserts {
+                        crate::server::entity_set_stats::record_set(entity_type);
+                        let key = item.id();
+                        changes.push(
+                            old_by_key
+                                .get(&(item.entity_type(), key.clone()))
+                                .cloned()
+                                .flatten()
+                                .map_or_else(
+                                    || MapDiff::Insert {
+                                        key: key.clone(),
+                                        value: item.clone(),
+                                    },
+                                    |old_value| MapDiff::Update {
+                                        key: key.clone(),
+                                        old_value,
+                                        new_value: item.clone(),
+                                    },
+                                ),
+                        );
+                    }
+                    store.apply_batch(changes);
+                    crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
                 }
-                store.apply_batch(changes);
-            }
-            drop(storing);
+            });
 
             for item in &effective_deletes {
                 if let Some(graph) = coordinated_graph {
@@ -4969,7 +4981,7 @@ impl MykoServerContext {
         let query_item_type = Q::query_item_type_static();
         let store = self.registry.get_or_create(&query_item_type);
 
-        let read = request.read_access();
+        let mut read = request.read_access();
         let query_context = Arc::new(QueryContext { req: request });
         let query = Arc::new(query);
 
@@ -5003,7 +5015,7 @@ impl MykoServerContext {
         };
         candidates
             .into_iter()
-            .filter_map(|item| crate::query::readable_now(item, &read, &self.registry))
+            .filter_map(|item| crate::query::readable_now(item, &mut read, &self.registry))
             .filter_map(|item| {
                 let typed_item =
                     downcast_any_item_arc::<Q::Item>(&item, "MykoServerContext::query_snapshot")?;

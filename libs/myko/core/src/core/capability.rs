@@ -250,19 +250,25 @@ pub trait Searching: ServerScoped {
     /// index. Only rows the request may read are matched.
     fn search(&self, entity_type: &str, query: &str, limit: usize) -> Vec<Arc<str>> {
         let ctx = self.__server_ctx();
-        let read = self.__request().read_access();
+        let mut read = self.__request().read_access();
         if read.filtering(entity_type).is_none() {
             return ctx.search_index().search(entity_type, query, limit);
         }
         // Ranked best first, so the readable prefix is the readable top
         // `limit`. A hit whose row is not in this context fails closed.
-        let rows = ctx.registry.as_ref();
-        ctx.search_index()
+        //
+        // The index follows the delivered rows, so a hit can be for words
+        // that a row no longer has. A hit counts when the row that the
+        // caller may read, as the stores have it between steps, has the
+        // words itself. Else a hit would tell of words in content that the
+        // caller could never read.
+        let index = ctx.search_index();
+        index
             .search(entity_type, query, usize::MAX)
             .into_iter()
             .filter(|id| {
-                crate::relationship::RowLookup::row(rows, entity_type, id)
-                    .is_some_and(|row| crate::query::readable_row(row.as_ref(), &read, rows))
+                crate::query::readable_id(entity_type, id, &mut read, &ctx.registry)
+                    .is_some_and(|row| index.matches(row.as_ref(), query))
             })
             .take(limit)
             .collect()

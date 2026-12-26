@@ -109,6 +109,9 @@ default = []
 # or generated API surfaces in normal framework builds.
 demo = []
 bench = []
+# Places where a test can stop a thread to hold a race open. Never enabled in
+# a build that ships: without it the places are compiled away.
+test-hooks = []
 doc-gen = []
 # Full-text entity search. Used to gate the tantivy backend; with tantivy
 # replaced by the typed in-memory index, the feature now activates the real

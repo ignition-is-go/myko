@@ -7,14 +7,15 @@
 //! shared, so no check reads ancestry a concurrent write is changing, in
 //! root or in any partition.
 
-use std::{cell::RefCell, marker::PhantomData, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, marker::PhantomData, sync::Arc};
 
 use myko_auth::{Access, AuthSession, Content, EntityAction, RowDenied, RowSide};
 
 use super::ProposedState;
 use crate::{
     core::item::AnyItem,
-    relationship::{AccessTree, FkExtractor, RowLookup, row_allows_under},
+    relationship::{AccessTree, FkExtractor, RowLookup, row_allows_under, sealed},
+    store::Whole,
 };
 
 /// Who is writing. Required by every mutation entry point, with no default,
@@ -179,22 +180,48 @@ pub fn authorize_rows(
     let Some(access) = session.access() else {
         return Ok(());
     };
-    let stored_rows = proposed.registry.as_ref();
-    let stored_row = |row: &Arc<dyn AnyItem>| {
-        admitted.map_or_else(
-            || stored_rows.row(row.entity_type(), &row.id()),
-            |admitted| admitted(row),
-        )
-    };
-    for row in proposed.upserts.iter().filter(protected) {
-        let destination = tree.content_of(row.as_ref(), proposed);
-        if let Some(stored) = stored_row(row) {
-            let content = tree.content_of(stored.as_ref(), stored_rows);
+    let upserts: Vec<_> = proposed.upserts.iter().filter(protected).collect();
+    let deletes: Vec<_> = proposed.deletes.iter().filter(protected).collect();
+    // Where each row sits, stored and as the write leaves it, read between
+    // steps. The rules are asked after the read.
+    let (upserts, deletes) = proposed.registry.whole(|whole| {
+        let stored = |row: &Arc<dyn AnyItem>| {
+            admitted
+                .map_or_else(
+                    || whole.row(row.entity_type(), &row.id()),
+                    |admitted| admitted(row),
+                )
+                .map(|stored| {
+                    let content = tree.content_of(stored.as_ref(), whole);
+                    (stored, content)
+                })
+        };
+        let after = Proposed {
+            state: proposed,
+            whole,
+        };
+        let upserts: Vec<_> = upserts
+            .iter()
+            .map(|row| (*row, stored(row), tree.content_of(row.as_ref(), &after)))
+            .collect();
+        let deletes: Vec<_> = deletes
+            .iter()
+            .map(|row| {
+                stored(row).unwrap_or_else(|| {
+                    let content = tree.content_of(row.as_ref(), whole);
+                    ((*row).clone(), content)
+                })
+            })
+            .collect();
+        (upserts, deletes)
+    });
+    for (row, stored, destination) in &upserts {
+        if let Some((stored, content)) = stored {
             check(
                 &access,
                 EntityAction::Write,
-                &stored,
-                &content,
+                stored,
+                content,
                 RowSide::Stored,
             )?;
             if content == destination && !tree.has_row_rules() {
@@ -205,18 +232,16 @@ pub fn authorize_rows(
             &access,
             EntityAction::Write,
             row,
-            &destination,
+            destination,
             RowSide::Destination,
         )?;
     }
-    for row in proposed.deletes.iter().filter(protected) {
-        let stored = stored_row(row).unwrap_or_else(|| row.clone());
-        let content = tree.content_of(stored.as_ref(), stored_rows);
+    for (stored, content) in &deletes {
         check(
             &access,
             EntityAction::Delete,
-            &stored,
-            &content,
+            stored,
+            content,
             RowSide::Stored,
         )?;
     }
@@ -244,16 +269,51 @@ fn check(
     })
 }
 
-/// Ancestry resolved against the write's final state, so a parent or join
-/// created in the same write counts.
-impl RowLookup for ProposedState<'_> {
+/// The stores between steps with the write laid over them, so that a parent
+/// or join created in the same write counts.
+struct Proposed<'a> {
+    state: &'a ProposedState<'a>,
+    whole: &'a Whole<'a>,
+}
+
+impl Proposed<'_> {
+    fn written<'s>(
+        rows: &'s [Arc<dyn AnyItem>],
+        entity_type: &'s str,
+    ) -> impl Iterator<Item = &'s Arc<dyn AnyItem>> {
+        rows.iter()
+            .filter(move |row| row.entity_type() == entity_type)
+    }
+}
+
+impl sealed::Sealed for Proposed<'_> {}
+
+impl RowLookup for Proposed<'_> {
     fn row(&self, entity_type: &str, id: &str) -> Option<Arc<dyn AnyItem>> {
-        self.get(entity_type, &Arc::from(id))
+        let named = |row: &&Arc<dyn AnyItem>| &*row.id() == id;
+        if let Some(row) = Self::written(self.state.upserts, entity_type).find(named) {
+            return Some(row.clone());
+        }
+        if Self::written(self.state.deletes, entity_type).any(|row| named(&row)) {
+            return None;
+        }
+        self.whole.row(entity_type, id)
     }
 
     fn referencing(&self, entity_type: &str, fk: FkExtractor, id: &str) -> Vec<Arc<dyn AnyItem>> {
-        self.items(entity_type)
+        let mut rows: HashMap<Arc<str>, Arc<dyn AnyItem>> = self
+            .whole
+            .rows(entity_type)
             .into_iter()
+            .map(|row| (row.id(), row))
+            .collect();
+        for row in Self::written(self.state.deletes, entity_type) {
+            rows.remove(&row.id());
+        }
+        for row in Self::written(self.state.upserts, entity_type) {
+            rows.insert(row.id(), row.clone());
+        }
+        rows.into_values()
             .filter(|join| fk(join.as_any()).is_some_and(|key| &*key == id))
             .collect()
     }

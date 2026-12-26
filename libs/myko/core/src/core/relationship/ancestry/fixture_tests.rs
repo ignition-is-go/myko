@@ -78,10 +78,32 @@ fn scene_rule(row: &AncScene, action: EntityAction, _: &Who) -> bool {
 
 fn put<T: AnyItem + Eventable>(registry: &StoreRegistry, item: T) -> Arc<dyn AnyItem> {
     let row: Arc<dyn AnyItem> = Arc::new(item);
-    registry
-        .get_or_create(T::ENTITY_NAME_STATIC)
-        .insert(row.id(), row.clone());
+    let store = registry.get_or_create(T::ENTITY_NAME_STATIC);
+    registry.step([T::ENTITY_NAME_STATIC], || {
+        store.insert(row.id(), row.clone());
+    });
     row
+}
+
+/// Where `row` sits, read between steps.
+fn sits(registry: &StoreRegistry, row: &dyn AnyItem) -> Content {
+    registry.whole(|whole| content_of(row, whole))
+}
+
+/// Where the index has row `id`.
+fn indexed(index: &AncestryIndex, registry: &StoreRegistry, id: &str) -> Option<Content> {
+    index
+        .current(registry, &id.into())
+        .map(|it| it.content.as_ref().clone())
+}
+
+fn allows(
+    access: &Access,
+    action: EntityAction,
+    row: &dyn AnyItem,
+    registry: &StoreRegistry,
+) -> bool {
+    registry.whole(|whole| row_allows(access, action, row, whole))
 }
 
 fn project(registry: &StoreRegistry, id: &str) {
@@ -139,29 +161,29 @@ fn reparenting_a_scene_changes_its_content_and_the_index() {
     project(&registry, "b");
     let row = put(&registry, scene("s", "a", false));
     assert_eq!(
-        content_of(row.as_ref(), registry.as_ref()),
+        sits(&registry, row.as_ref()),
         under(&[&["a"]])
     );
 
     let index = AncestryIndex::of(&registry, AncScene::ENTITY_NAME_STATIC).expect("protected");
     assert_eq!(
-        index.placed("s").map(|it| it.content),
+        indexed(&index, &registry, "s"),
         Some(under(&[&["a"]]))
     );
 
     let moved = put(&registry, scene("s", "b", false));
     assert_eq!(
-        content_of(moved.as_ref(), registry.as_ref()),
+        sits(&registry, moved.as_ref()),
         under(&[&["b"]])
     );
     assert_eq!(
-        index.placed("s").map(|it| it.content),
+        indexed(&index, &registry, "s"),
         Some(under(&[&["b"]]))
     );
 
     // A dangling parent leaves only Root, for the function and the index.
     put(&registry, scene("s", "gone", false));
-    assert_eq!(index.placed("s").map(|it| it.content), Some(under(&[])));
+    assert_eq!(indexed(&index, &registry, "s"), Some(under(&[])));
 }
 
 #[test]
@@ -177,7 +199,7 @@ fn a_shared_source_has_one_path_per_owning_project() {
         },
     );
     let index = AncestryIndex::of(&registry, AncSource::ENTITY_NAME_STATIC).expect("protected");
-    assert_eq!(index.placed("src").map(|it| it.content), Some(under(&[])));
+    assert_eq!(indexed(&index, &registry, "src"), Some(under(&[])));
 
     for p in ["a", "b"] {
         put(
@@ -190,14 +212,15 @@ fn a_shared_source_has_one_path_per_owning_project() {
         );
     }
     let both = under(&[&["a"], &["b"]]);
-    assert_eq!(content_of(source.as_ref(), registry.as_ref()), both);
-    assert_eq!(index.placed("src").map(|it| it.content), Some(both));
+    assert_eq!(sits(&registry, source.as_ref()), both);
+    assert_eq!(indexed(&index, &registry, "src"), Some(both));
 
-    registry
-        .get_or_create(AncProjectSource::ENTITY_NAME_STATIC)
-        .remove(&"b-src".into());
+    let joins = registry.get_or_create(AncProjectSource::ENTITY_NAME_STATIC);
+    registry.step([AncProjectSource::ENTITY_NAME_STATIC], || {
+        joins.remove(&"b-src".into());
+    });
     assert_eq!(
-        index.placed("src").map(|it| it.content),
+        indexed(&index, &registry, "src"),
         Some(under(&[&["a"]]))
     );
 }
@@ -213,7 +236,7 @@ fn an_unprotected_type_has_no_content_and_ignores_grants() {
         },
     );
     assert_eq!(
-        content_of(machine.as_ref(), registry.as_ref()),
+        sits(&registry, machine.as_ref()),
         Content::Unprotected
     );
     assert!(AncestryIndex::of(&registry, AncMachine::ENTITY_NAME_STATIC).is_none());
@@ -272,31 +295,31 @@ fn a_row_rule_narrows_but_never_grants() {
             Capability::new(vec![scope(EntityAction::Read), scope(EntityAction::Write)]),
         )],
     );
-    assert!(row_allows(
+    assert!(allows(
         &writer,
         EntityAction::Write,
         open.as_ref(),
-        registry.as_ref()
+        &registry
     ));
-    assert!(!row_allows(
+    assert!(!allows(
         &writer,
         EntityAction::Write,
         locked.as_ref(),
-        registry.as_ref()
+        &registry
     ));
-    assert!(row_allows(
+    assert!(allows(
         &writer,
         EntityAction::Read,
         locked.as_ref(),
-        registry.as_ref()
+        &registry
     ));
 
     // The rule allows reads, yet a caller the policy denies stays denied.
     let nobody = Access::compile(who, [], []);
-    assert!(!row_allows(
+    assert!(!allows(
         &nobody,
         EntityAction::Read,
         open.as_ref(),
-        registry.as_ref()
+        &registry
     ));
 }
