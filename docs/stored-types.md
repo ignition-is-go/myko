@@ -124,7 +124,7 @@ myko::stored_types!(gone("Note"));
 4. Write the file and commit it. The test asks for `#[derive(myko::Stored)]` or `#[stored_as(...)]` where it cannot know a type.
 5. Add the lines below to your release.
 
-Before the file existed, a build stored rows at the major of the crate's version. When a store is in use already, and the last build on it had another major than the version you have now, put the line `first major 7` with that one in the empty file before step 4. That is right only if no stored type changed since. If one did, add the file to that older version first.
+Before the file existed, a build stored rows at the major of the crate's version. When a store is in use already, and the last build on it had another major than the version you have now, put the line `first major 7` with that one in the empty file before step 4. That is right only if no stored type changed since. If one did, add the file to that older version first. Rows from before the file have no note of their form, and the health of such a store says so. See "What an operator sees".
 
 ## The release
 

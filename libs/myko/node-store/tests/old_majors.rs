@@ -145,7 +145,9 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
             found["unregistered"],
             json!({ "fixture-notes/Dropped@3": 1 })
         );
-        assert_eq!(found["health"], "None");
+        // The build that wrote `Early` had no file for it, so it noted nothing.
+        let (types, others) = without_form(found["health"].as_str().unwrap());
+        assert_eq!((types, &*others), (vec!["fixture-early/Early"], ""));
         running.close();
     }
     // `note` is gone at major 3. A later major may take the name again, and
@@ -845,6 +847,22 @@ struct Model {
     /// Rows that arrived under an old name, by that and the name now, and that
     /// are in the journal still.
     late: BTreeMap<(&'static str, &'static str, String), Said>,
+    /// The types under whose name one arrived.
+    by_hand: BTreeSet<String>,
+}
+
+/// The types of whose rows `health` says that nothing says their form, and what
+/// else it says.
+fn without_form(health: &str) -> (Vec<&str>, String) {
+    let whole = health.strip_prefix("Some(\"").unwrap_or_default();
+    let whole = whole.strip_suffix("\")").unwrap_or(whole);
+    let Some((before, rest)) = whole.split_once("nothing says in which form") else {
+        return (Vec::new(), whole.to_owned());
+    };
+    let (_, rest) = rest.split_once("wrote them: ").unwrap();
+    let (types, rest) = rest.split_once(". They are served").unwrap();
+    let (_, after) = rest.split_once("from before the raise will do").unwrap();
+    (types.split(", ").collect(), format!("{before}{after}"))
 }
 
 /// `said` of the row `ty` as the third build has it.
@@ -994,7 +1012,15 @@ impl Model {
         let health = found["health"].as_str().unwrap();
         let extra = unregistered.iter().find(|(ty, _)| ty.contains("/Extra@"));
         let is_well = held.is_empty() && extra.is_none();
-        assert_eq!(health == "None", is_well, "{health}");
+        let (types, others) = without_form(health);
+        assert_eq!(others.is_empty(), is_well, "{health}");
+        // Only what a build without a file wrote, and what came in by hand.
+        for ty in types {
+            assert!(
+                ty == "fixture-early/Early" || self.by_hand.contains(ty),
+                "{health}"
+            );
+        }
         if let Some((ty, count)) = extra {
             assert!(health.contains("a newer build wrote"), "{health}");
             assert!(health.contains(&format!("{count} of {ty}")), "{health}");
@@ -1233,6 +1259,7 @@ fn late(folder: &Path, model: &mut Model, dice: &mut Dice) {
         is_short: true,
     };
     model.late.insert((old, now, id), said);
+    model.by_hand.insert(format!("fixture-notes/{old}"));
 }
 
 #[test]
