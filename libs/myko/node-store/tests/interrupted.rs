@@ -479,9 +479,8 @@ fn publish(life: &Life, user: &str, events: Vec<MEvent>) {
     applied.unwrap();
 }
 
-/// Returns how many cuts left a half delete.
-fn half_deletes(way: Way) -> usize {
-    let life = Life::open(&format!("interrupted-delete-{way:?}"));
+/// Makes two nests, and much that goes with the first.
+fn build(life: &Life) {
     life.run("ann", "made", |ctx| {
         for id in ["n", "other"] {
             let name = id.to_owned();
@@ -511,6 +510,12 @@ fn half_deletes(way: Way) -> usize {
             .unwrap();
         }
     });
+}
+
+/// Returns how many cuts left a half delete.
+fn half_deletes(way: Way) -> usize {
+    let life = Life::open(&format!("interrupted-delete-{way:?}"));
+    build(&life);
     let before = life.control.records();
     let all = [2, 2, MANY, MANY, MANY];
     let types = ["InNest", "InLabel", "InEgg", "InFeather", "InString"];
@@ -608,7 +613,7 @@ fn events_that_a_client_sends_together_with_a_removal_are_one_command() {
     };
     let event = |row, change| MEvent::from_item(&row, change, "client");
     let mut half = 0;
-    for round in 0..400 {
+    for _ in 0..400 {
         let life = Life::open("interrupted-together");
         life.run("ann", "made", |ctx| set(ctx, "old", 1));
         let from = life.control.committed();
@@ -734,11 +739,11 @@ fn a_removal_by_a_start_is_listed_when_a_crash_cuts_it() {
     life.run("ann", "made", |ctx| {
         let nest_id = InNestId::from("nobody");
         let id = InEggId::from("e");
-        ctx.emit_set(&InEgg { id, nest_id }).unwrap();
+        ctx.emit_set(&InEgg { nest_id, id }).unwrap();
         for number in 0..MANY {
             let id = format!("f{number}").as_str().into();
             let egg_id = InEggId::from("e");
-            ctx.emit_set(&InFeather { id, egg_id }).unwrap();
+            ctx.emit_set(&InFeather { egg_id, id }).unwrap();
         }
     });
     let mut cut = false;

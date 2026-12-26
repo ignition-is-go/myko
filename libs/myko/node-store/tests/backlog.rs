@@ -34,7 +34,7 @@ use myko_server::{DurableStore as _, MykoServer};
 /// More writes than one commit gathers.
 const GROUP: usize = 2048;
 
-fn options(gap: Duration) -> StoreOptions {
+const fn options(gap: Duration) -> StoreOptions {
     StoreOptions {
         max_pending: None,
         retry_delay: Duration::from_millis(5),
