@@ -28,10 +28,13 @@
 //!
 //! # What a walk tells the other side
 //!
-//! An ask is of one root. Nothing that the asker holds of another root is in
-//! it, whatever a source gave or a receipt names, but for the two that the
-//! table calls open. An answer is of that root too, with the foundings that its
-//! entries rest on.
+//! An ask is of one root. What a node asks for, what it answers, how many asks
+//! there are and how the walk ends follow from what it holds under that root,
+//! from its settings, and from what the other side said. An entry of another
+//! root counts as one that is not held, whatever a source gave or a receipt
+//! names. There is one exception, and the table calls it open: a principal's
+//! founding is of the principal's own root. Where this root names a principal,
+//! the other side can tell whether that founding is held.
 //!
 //! What an asker says, to a source that may have fewer rights than it:
 //!
@@ -43,7 +46,7 @@
 //! | `after` | the same, or a chain that this source gave. After the walk of another source it is rounded down to a chain held here | closed |
 //! | `runs` | which numbers of a chain are held as headers, or are missing below what a receipt names | open, as `tips` |
 //! | `lacks` | headers held here, and removals that a receipt names | open, as `tips` |
-//! | `rests` | entries that wait for a statement or a founding | open: a founding that is held through another root ends the wait, which tells one bit for a principal that this root names |
+//! | `rests` | entries that wait for a statement or a founding | open: a principal's founding that is held through another root ends the wait. A source that knows of a grant to the principal, and sees no ask for it, learns that the asker has the founding |
 //! | the number, order and end of the asks | what was new to the asker | open: a source that gives an entry sees whether it is asked for again |
 //!
 //! What a source says, to an asker that may read some of the root:
@@ -58,11 +61,43 @@
 //! | `labels` | the entity that a header changes, only to who may read them all | closed |
 //! | `walked`, `more` | which of the parts the source has, and that there is more | needed |
 //! | an entry that is not explained | that this source does not know, or cannot read it | needed: the asker has a gap there |
-//! | what an entry rests on | the statement and the foundings of its principals, for an entry that the asker may read | needed |
+//! | what an entry rests on | the statement, and the foundings of the principals that something here lets write, for an entry that the asker may read. A principal that only the entry names is not told of | needed |
+//!
+//! To close `rests` a node would have to note through which root each founding
+//! came, or ask about every grant again in every walk.
 //!
 //! To close `tips` for good an asker would have to know what its source may
 //! read. To close `by` a source would have to refuse a chain with a reason,
 //! which tells the same.
+//!
+//! # Why a walk ends
+//!
+//! Anybody with the right to sign a receipt can write a number in it. There can
+//! be a new number, and a new fact about it, for ever. So nothing new about an
+//! entry that is not held here may keep a walk going, also when the fact is
+//! true and is noted.
+//!
+//! Each reply costs one of [`Limits::idle`]. It gets that back only for
+//!
+//! 1. an entry that came to be held, whole or as a header. It was given. One
+//!    that counts pays for one other reply too, and the rest have to fit in
+//!    [`Limits::unproved`].
+//! 2. a question of this node that is behind it: a chain, a header that is held,
+//!    or the whole run up to a number that a receipt names. Each is asked once in
+//!    a stage of a pass, and there are at most three passes. A part of such a
+//!    run is no question that is behind.
+//! 3. a header held here that a node of the owner explained for a part, or by
+//!    what it changes, and that was not explained so before. What is explained
+//!    stays so.
+//!
+//! What can still be paid for is finite, and grows only by an entry that is
+//! given. So the replies are at most `idle`, and what follows from the entries
+//! held before and the entries given. No number that is only written is in that.
+//!
+//! What a node of the owner said of the first numbers of a long run is noted, and
+//! the next walk asks about those after them. So a source with little room for
+//! a reply gets through any run in some walks. Each ends with [`End::Slow`] and
+//! says how much is left.
 
 mod asker;
 mod facts;
@@ -216,7 +251,8 @@ pub enum End {
     /// Two causes look the same from here. The source has so little room for a
     /// reply that it gets no further with one. Or it does not answer as it
     /// should, and then no limit is high enough. So this names neither a fault
-    /// nor a limit. Ask another source. Longer replies help one that is honest.
+    /// nor a limit. Ask another source, or give longer replies room. What a node
+    /// of the owner said is noted, so one more walk from it goes on from there.
     Slow {
         /// How many of the numbers that were asked about the source did not get
         /// through. Whoever wrote the receipt chose how many there are, so it
@@ -251,10 +287,10 @@ struct Tally {
     /// and that took none of the room for the rest.
     gained: u64,
     /// The others it came to hold, the chains it noted as left out, and the
-    /// replies in which a node of the owner said something new of an entry.
+    /// replies in which a node of the owner explained a header that is held.
     kept: u64,
     /// The questions of this node's own that are behind it: its chains, and in
-    /// a stage of a pass each header that it holds or receipt that names more.
+    /// a stage of a pass each header that it holds or run that a receipt names.
     /// It asks each once in a pass, and looks back in a chain twice.
     passed: u64,
 }

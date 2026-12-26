@@ -714,9 +714,11 @@ fn a_source_with_other_branches_is_not_at_fault() -> Outcome {
 
 /// A receipt names many entries of a chain that this node holds nothing of. An
 /// owner's node says of each that it is outside the parts, one with each
-/// reply. The node keeps that, so it holds something new each time.
+/// reply. The node keeps that, so each walk asks about fewer of them, and the
+/// last one comes to the end. It pays for no reply, since a receipt can name any
+/// number.
 #[test]
-fn what_an_owners_node_says_of_an_entry_is_something_new() -> Outcome {
+fn what_an_owners_node_says_of_an_entry_is_kept_for_the_next_walk() -> Outcome {
     let (mut w, [a, b]) = World::pair()?;
     let one = Part::Of(Scope::Subject {
         ty: note(),
@@ -739,9 +741,18 @@ fn what_an_owners_node_says_of_an_entry_is_something_new() -> Outcome {
         ..Limits::default()
     };
     let source = w.mesh.node(a)?.key();
-    let mut walk = w.mesh.node(b)?.walk_within(w.project, source, few)?;
-    while w.mesh.step(&mut walk, a, b, 1, |_| ())?.is_some() {}
-    assert_eq!(walk.end(), Some(End::Through));
+    let mut before = 40;
+    loop {
+        let mut walk = w.mesh.node(b)?.walk_within(w.project, source, few)?;
+        while w.mesh.step(&mut walk, a, b, 1, |_| ())?.is_some() {}
+        let Some(End::Slow { left }) = walk.end() else {
+            assert_eq!(walk.end(), Some(End::Through));
+            break;
+        };
+        assert!(left < before, "{left} of {before}");
+        before = left;
+    }
+    assert!(before < 4, "{before}");
     assert_eq!(gaps(&w, b)?, BTreeSet::new());
     Ok(())
 }

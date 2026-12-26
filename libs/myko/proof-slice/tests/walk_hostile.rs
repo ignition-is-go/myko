@@ -14,7 +14,14 @@
 //! The asker also holds entries of another root, and a twin of it holds the same
 //! but for those. Both are given the same replies, and the source draws some of
 //! what it gives and names from the other root. Every ask of the two is the same
-//! to the byte, so no ask tells anything of what the asker holds there.
+//! to the byte, and each walk ends the same, so neither tells anything of what
+//! the asker holds there. A grant under the other root waits for a person's
+//! founding, which the source has. The one thing that is open is left out: the
+//! asker does not hold the founding of a person that this root names.
+//!
+//! In some histories the source answers as a node of the owner. Such a one can
+//! say what is false, so no more is checked of it than what the asks tell and
+//! how many replies there are.
 //!
 //! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as in
 //! the histories of standing.
@@ -36,7 +43,7 @@ use myko_entry::{
 };
 use myko_journal::Journal as _;
 use myko_node::{End, Fault, Gap, Limits, Verdict, Walk};
-use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
 const DEFAULT_HISTORIES: u64 = 400;
@@ -164,6 +171,8 @@ struct Case {
     dice: Dice,
     honest: Who,
     hostile: Who,
+    /// The node that it answers as.
+    source: Who,
     reader: Who,
     asker: Who,
     /// Holds what the asker does, but for the other root.
@@ -174,6 +183,8 @@ struct Case {
     known: BTreeSet<EntryId>,
     /// The entries of the other root that the asker holds.
     foreign: Vec<Entry>,
+    /// The founding of a person that only the other root waits for.
+    person: Entry,
     /// Whether the asker knew of both removals before it met the source.
     has_removals: bool,
     /// The chain of the reader, once it may write.
@@ -324,6 +335,11 @@ impl Case {
             let chain = receipt.header().chain();
             w.mesh.relay(honest, asker, &chain, None)?;
         }
+        let of_person = w.mesh.start("person")?;
+        let (person, person_founding) = w
+            .mesh
+            .found_principal(of_person, &[(of_person, EVERY_ROLE)])?;
+        foreign.push(w.mesh.grant_type(honest, other, person, &note())?);
         let disk = w.mesh.snapshot(asker)?;
         let twin = w.mesh.blank_twin(asker)?;
         w.mesh.roll_back(twin, disk)?;
@@ -366,7 +382,14 @@ impl Case {
             idle: dice.pick(&[0, 3, 20, 60])?,
             unproved: dice.pick(&[0, 900, 3_000, 12_000])?,
         };
+        let source = if asker != spare && dice.chance(30) {
+            spare
+        } else {
+            hostile
+        };
         Ok(Self {
+            source,
+            person: person_founding,
             known: truth
                 .iter()
                 .map(|entry| entry.header().id())
@@ -392,7 +415,11 @@ impl Case {
 
     /// Any content, for the entry of a signer that may say none of it.
     fn content(&mut self, key: &Keypair) -> Outcome<Content> {
-        let some = self.dice.pick(&self.truth)?.header().id();
+        let some = if self.dice.chance(25) {
+            self.dice.pick(&self.foreign)?.header().id()
+        } else {
+            self.dice.pick(&self.truth)?.header().id()
+        };
         let node = NodeId::of_first_key(&key.public());
         Ok(match self.dice.below(6) {
             0 => {
@@ -426,7 +453,12 @@ impl Case {
                 let draft = relaxed(id, "title", b"mine")?;
                 let mut change = self.w.mesh.change(self.hostile, self.w.owner, draft)?;
                 change.writer = node;
-                change.by = ActsBy::Statement(some);
+                change.by = if self.dice.chance(80) {
+                    ActsBy::Statement(some)
+                } else {
+                    let list = ListVersion::FIRST;
+                    ActsBy::Grant { grant: some, list }
+                };
                 Content::Change(Box::new(change))
             }
         })
@@ -466,6 +498,14 @@ impl Case {
                 let before = self.dice.pick(&line)?;
                 Place::Next(Link::after(&before).ok_or("the chain is full")?)
             }
+            // After an entry of another root.
+            4 => {
+                let before = ChainHead {
+                    chain: ChainId::of(&key.public(), &self.w.project),
+                    ..head_of(&self.dice.pick(&self.foreign)?)?
+                };
+                Place::Next(Link::after(&before).ok_or("the chain is full")?)
+            }
             // Far from all there is.
             2 => {
                 let number = Sequence::new(self.dice.roll() >> self.dice.below(62));
@@ -502,6 +542,7 @@ impl Case {
     fn delivery(&mut self) -> Outcome<Vec<u8>> {
         let entry = match self.dice.below(20) {
             0 => return Ok(vec![1, 2, 3]),
+            1 if self.dice.chance(30) => self.person.clone(),
             1 => self.dice.pick(&self.foreign)?,
             2..=5 if !self.given.is_empty() => return self.dice.pick(&self.given),
             6..=11 => self.dice.pick(&self.truth)?,
@@ -631,6 +672,10 @@ impl Case {
         Ok(reply.encode())
     }
 
+    fn is_believed(&self) -> bool {
+        self.source != self.hostile
+    }
+
     /// The most replies that a walk may take which began with `was` and came
     /// to `now`.
     fn most(
@@ -646,14 +691,19 @@ impl Case {
         // and asks about each entry in at most two stages. A held entry that
         // the source is found to have too is listed once.
         let chains = self.signers.len() + 8;
-        let own = 3 * (3 * chains + 3 * now.len() + 4);
+        let mut own = 3 * (3 * chains + 3 * now.len() + 4);
+        if self.is_believed() {
+            // What it says explains each header once for a part, and once by
+            // what it changes.
+            own += 6 * now.len();
+        }
         Ok(self.limits.idle + u64::try_from(2 * gained + own)?)
     }
 
     /// One walk from the source, cut after `cut` replies.
     fn walk(&mut self, cut: u64, tally: &mut Tally) -> Outcome<Walk> {
         let (root, asker) = (self.w.project, self.asker);
-        let source = self.w.mesh.node(self.hostile)?.key();
+        let source = self.w.mesh.node(self.source)?.key();
         let was = records(&self.w, asker)?;
         let space = self.dice.pick(&[1, 300, 3_000, 100_000])?;
         let before = HOLDS.get();
@@ -706,10 +756,12 @@ impl Case {
             .map(|(_, (_, size))| size)
             .sum();
         let most = MEMORY * (more + 2 * self.limits.unproved) + 64 * 1024;
-        if left > most {
+        if left > most && !self.is_believed() {
             return Err(format!("{left} bytes of memory of {most}").into());
         }
-        tally.memory = tally.memory.max(100 * left / most);
+        if !self.is_believed() {
+            tally.memory = tally.memory.max(100 * left / most);
+        }
         tally.replies += replies;
         tally.most = tally.most.max(replies);
         tally.end(walk.end());
@@ -728,7 +780,18 @@ impl Case {
 
     fn check_disk(&self, before: usize, tally: &mut Tally) -> Outcome {
         let held = records(&self.w, self.asker)?;
+        if held.contains_key(&self.person.header().id()) {
+            return Err("it took what only the other root waits for".into());
+        }
         let own = |id: &EntryId| !self.known.contains(id);
+        let twin = records(&self.w, self.twin)?;
+        let is_kept = |entry: &Entry| twin.contains_key(&entry.header().id());
+        if self.foreign.iter().any(is_kept) {
+            return Err("an entry of another root is kept".into());
+        }
+        if self.is_believed() {
+            return Ok(());
+        }
         let unproved: usize = held
             .iter()
             .filter(|(id, _)| own(id) && !self.is_let(id))
@@ -737,11 +800,6 @@ impl Case {
         if unproved > self.limits.unproved {
             let most = self.limits.unproved;
             return Err(format!("{unproved} bytes are kept of the source, of {most}").into());
-        }
-        let twin = records(&self.w, self.twin)?;
-        let is_kept = |entry: &Entry| twin.contains_key(&entry.header().id());
-        if self.foreign.iter().any(is_kept) {
-            return Err("an entry of another root is kept".into());
         }
         // What is true, the room for the rest with a note for each entry, one
         // note for each key that something names, and one place.
@@ -847,6 +905,9 @@ impl Case {
             && one != other
         {
             return Err("it asks an honest source for something else than its twin".into());
+        }
+        if self.is_believed() {
+            return Ok(());
         }
         let (one, other) = (self.w.mesh.node(self.asker)?, self.w.mesh.node(clean)?);
         let mut has_forks = false;

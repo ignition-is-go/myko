@@ -64,6 +64,9 @@ struct Tally {
     ends: BTreeMap<&'static str, u64>,
     /// The most walks that it took until the room was enough.
     grown: u64,
+    /// The walks from the owner's node that were broken off since an earlier one
+    /// was cut with an entry still owed.
+    owed: u64,
 }
 
 impl Tally {
@@ -72,6 +75,7 @@ impl Tally {
         self.replies += other.replies;
         self.most = self.most.max(other.most);
         self.grown = self.grown.max(other.grown);
+        self.owed += other.owed;
         for (end, count) in other.ends {
             *self.ends.entry(end).or_default() += count;
         }
@@ -386,10 +390,10 @@ impl Case {
                 Some(_) => break,
             }
         }
-        self.compare()
+        self.compare(tally)
     }
 
-    fn compare(&mut self) -> Outcome {
+    fn compare(&mut self, tally: &mut Tally) -> Outcome {
         let root = self.w.project;
         let wants: Vec<_> = self
             .w
@@ -402,13 +406,29 @@ impl Case {
         self.w.mesh.node_mut(clean)?.want(root, wants)?;
         let key = self.w.mesh.node(self.owner)?.key();
         for who in [self.asker, clean] {
-            for _ in 0..2 {
+            // NOTE(ts): an earlier walk from the owner's node can have been cut in
+            // its last pass, while an entry that had no place at first was
+            // still to be given again. The place says that something was, and
+            // not what. The next walk goes on behind the chain of that entry, so
+            // it never asks for it. Then it cannot say that it is through, and
+            // is broken off once, whether the entry came since or not. The one
+            // after it begins at the start.
+            let mut is_first = true;
+            let mut left = 2;
+            while left > 0 {
                 let mut walk = self.w.mesh.node(who)?.walk(root, key)?;
                 let mesh = &mut self.w.mesh;
                 while mesh
                     .step(&mut walk, self.owner, who, 20_000, |_| ())?
                     .is_some()
                 {}
+                if is_first && walk.is_resumed() && walk.end() == Some(End::BrokenOff) {
+                    is_first = false;
+                    tally.owed += 1;
+                    continue;
+                }
+                is_first = false;
+                left -= 1;
                 if walk.end() != Some(End::Through) {
                     return Err(format!("the owner's walk ended with {:?}", walk.end()).into());
                 }
@@ -437,6 +457,20 @@ fn setting(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// The history in which the owner's walk was cut with an entry still owed, and
+/// the next one was broken off.
+#[test]
+fn a_walk_that_was_cut_with_something_owed_is_broken_off_once() -> Outcome {
+    let mut tally = Tally::default();
+    seeded(7_008_619)?.run(&mut tally)?;
+    assert_eq!(tally.owed, 1, "{tally:?}");
+    Ok(())
+}
+
+fn seeded(number: u64) -> Outcome<Case> {
+    Case::new(number.wrapping_mul(4_409).wrapping_add(5))
+}
+
 #[test]
 fn a_source_that_answers_as_a_node_does_is_never_at_fault() -> Outcome {
     let histories = setting("MYKO_HISTORIES", DEFAULT_HISTORIES);
@@ -448,8 +482,7 @@ fn a_source_that_answers_as_a_node_does_is_never_at_fault() -> Outcome {
             let mut tally = Tally::default();
             let mut failures = Vec::new();
             for number in (first..first + histories).filter(|number| number % threads == thread) {
-                let seed = number.wrapping_mul(4_409).wrapping_add(5);
-                let ran = Case::new(seed).and_then(|mut case| case.run(&mut tally));
+                let ran = seeded(number).and_then(|mut case| case.run(&mut tally));
                 if let Err(failure) = ran {
                     failures.push(format!("{number}: {failure}"));
                 }

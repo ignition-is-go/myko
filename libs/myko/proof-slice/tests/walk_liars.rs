@@ -1230,8 +1230,8 @@ fn walk_slowly(
 }
 
 /// An honest source with little room for a reply looks at one entry of a long
-/// run with each. It is slow and not at fault, and the end names more replies
-/// to walk with next. That holds also when the walk is cut on the way.
+/// run with each. It is slow and not at fault, and walks with more replies come
+/// through. That holds also when the walk is cut on the way.
 #[test]
 fn a_slow_source_is_not_at_fault() -> Outcome {
     for cut in [usize::MAX, 1, 4] {

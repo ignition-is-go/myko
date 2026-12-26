@@ -566,19 +566,22 @@ What moved out goes on costing its changes. A build that does not know what plac
 - `Refused`: the source answers nothing of the root.
 - `BrokenOff`: the node went past something that it did not take and was not given again, or it was told to copy nothing more. No fault of the source shows.
 - `RoomTooSmall`: what the source gave did not fit in the room for what may change nothing here. No fault of the source shows. The end names the room to walk with next. That is at least twice what there was, so a few walks find the one that would do.
+- `Slow`: the replies that may bring nothing were used up, and the source only got a little further in numbers that a receipt names. It has too little room for a reply, or it does not answer as it should. The asker cannot tell which, so the end names both and no limit to raise. It says how many of the numbers are left.
 - `Fault`: the source does not answer as a node does. It names what the source did. Another one is worth asking.
 
 **What a walk may cost.** Two lists of bad replies came before this rule. Each had a price for every line, and each time a source found a reply that no line named. The list rested on one premise, that the kinds of replies can be known. They cannot, since the source makes them. So the price now follows what the asker holds after a reply, and not what the reply was.
 
-> Each reply costs one of `Limits::idle`. It gives that one back when the asker holds something new after it, or has one of its own questions behind it. An entry that counts gives one more. What is kept and does not count takes its bytes from `Limits::unproved`.
+> Each reply costs one of `Limits::idle`. It gives that one back when the asker holds a new entry after it, knows something new of a header that it holds, or has one of its own questions behind it. An entry that counts gives one more. What is kept and does not count takes its bytes from `Limits::unproved`.
 
 An entry counts when its signer may write there and nothing speaks against it. So a walk takes no more replies than this sum, whatever the source sends:
 
 - `Limits::idle`, 1,024 if nothing else is said
 - twice the entries it gained that count
 - the entries it kept that do not count, which all fit in `Limits::unproved`, 8 MiB if nothing else is said
-- the entries of which a node of the owner said something that the asker did not know, such as that one is outside a part. The asker keeps that for good. What any other source says earns nothing
-- its own questions, each once in a pass and in at most three passes. They are the chains and the headers that the asker knows of by itself
+- the headers held here that a node of the owner explained, each once for a part and once by what it changes. The asker keeps that for good. What any other source says earns nothing
+- its own questions, each once in a pass and in at most three passes. They are the chains and the headers that the asker holds, and for each number that a receipt names the whole run up to it. A part of such a run earns nothing
+
+Three guards before this one shared a premise, that what is new is limited. It is not. A receipt can name the number 2^62 of a chain that nobody holds, and a node of the owner can say something new of one more entry with each reply. The asker keeps what is said, and it earns nothing. So the length of a walk does not follow a number that is written (measured with 2^20, 2^41 and 2^62, with nine ways to go slowly, `tests/walk_written.rs`). An honest source with little room loses nothing by that. The next walk goes on after what it said of the run.
 
 `Walk::settle` says the rule, and every reply passes through it. The disk grows by what was gained, by `Limits::unproved` for each source over all walks and restarts, by one note for each chain that was left out, and by one place. A walk that is open keeps as much again as `Limits::unproved` in memory. The transport sets how long one reply is.
 
@@ -1402,7 +1405,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 667 | myko-node | A source whose entries another one brought first is not at fault | `a_source_that_is_always_second_is_not_at_fault` (`tests/walk_rights.rs`) | yes |
 | 668 | myko-node | To look back in a chain costs the source nothing | `a_source_with_other_branches_is_not_at_fault` (`tests/walk_rights.rs`) | yes |
 | 669 | myko-node | Foundings from which this build cannot tell the owner end the walk with no fault | `foundings_that_cannot_be_read_are_no_fault_of_the_source` (`tests/walk_rights.rs`) | yes |
-| 670 | myko-node | What a node of the owner says of an entry for the first time is something new | `what_an_owners_node_says_of_an_entry_is_something_new` (`tests/walk_rights.rs`) | yes |
+| 670 | myko-node | What a node of the owner says of an entry that is not held is kept, and the next walk asks about those after it | `what_an_owners_node_says_of_an_entry_is_kept_for_the_next_walk` (`tests/walk_rights.rs`) | yes |
 | 671 | myko-node | An entry that a receipt names as a removal, and that the asker does not hold, is asked for by its id | `an_entry_that_a_receipt_names_as_a_removal_is_asked_for` (`tests/walk_rights.rs`) | yes |
 | 672 | myko-node | Once a node of the owner says that such an entry is no evidence, it is no gap | `an_entry_that_a_receipt_names_as_a_removal_is_asked_for` (`tests/walk_rights.rs`) | yes |
 | 673 | myko-node | A version that no entry carries does not come by a walk, and it comes once a voter without a fork carries it | `a_version_that_no_entry_carries_comes_once_a_voter_carries_it` (`tests/walk_decisions.rs`) | yes |
@@ -1412,7 +1415,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 677 | myko-node | The same when a receipt under this root names a chain and a removal of the other | `a_receipt_that_names_another_root_brings_out_nothing_of_it` (`tests/walk_tells.rs`) | yes |
 | 678 | myko-node | A chain that was left out is named to no source | `a_chain_that_was_left_out_is_named_to_nobody` (`tests/walk_tells.rs`) | yes |
 | 679 | myko-node | A source answers the same, to the byte, whether or not it holds the other root that an ask names | `what_a_source_holds_of_another_root_changes_no_answer` (`tests/walk_tells.rs`) | yes |
-| 680 | myko-node | A source that goes through a long run a little at a time is not at fault, also over cuts, and the end names more replies | `a_slow_source_is_not_at_fault` (`tests/walk_liars.rs`) | yes |
+| 680 | myko-node | A source that goes through a long run a little at a time is not at fault, also over cuts, and the end names no limit | `a_slow_source_is_not_at_fault` (`tests/walk_liars.rs`) | yes |
 | 681 | myko-node | With the default limits only a source with about 200 bytes or less for a reply is too slow | `by_default_only_a_source_with_hardly_any_room_is_too_slow` (`tests/walk_liars.rs`) | yes |
 | 682 | myko-node | What had no room is remembered over a cut, so the end speaks of the room | `what_had_no_room_is_remembered_over_a_cut` (`tests/walk_liars.rs`) | yes |
 | 683 | myko-node | A source gets through no more than it was asked, whatever it says | `a_source_gets_through_no_more_than_it_was_asked` (`tests/walk_liars.rs`) | yes |
@@ -1422,6 +1425,16 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 687 | myko-node | What a source says by number counts only up to a head that the asker holds in that place, or that a receipt names | `a_head_that_is_held_in_another_place_says_nothing` (`tests/walk_rights.rs`) | yes |
 | 688 | myko-node | A place that is borrowed for a new source names a chain that is held | `a_place_that_is_borrowed_names_a_chain_that_is_held` (`tests/walk_tells.rs`) | yes |
 | 689 | myko-node | The same for asks when the asker holds headers of the other root alone, whatever a source draws | `whatever_is_drawn_a_walk_costs_what_its_rule_says` (`tests/walk_hostile.rs`) | yes |
+| 690 | myko-node | What a source marks of numbers that a receipt names under this root is taken the same, whatever is held of them under another root | `a_mark_brings_out_nothing_of_another_root` (`tests/walk_tells.rs`) | yes |
+| 691 | myko-node | An entry that is held under another root fills no gap under this one | `an_entry_of_another_root_fills_no_gap` (`tests/walk_tells.rs`) | yes |
+| 692 | myko-node | A walk takes a founding only when something under its own root waits for it | `a_founding_that_another_root_waits_for_is_not_taken` (`tests/walk_tells.rs`) | yes |
+| 693 | myko-node | A statement that an entry names under another root is asked for like one that is not held | `a_statement_of_another_root_is_asked_for_as_one_that_is_not_held` (`tests/walk_tells.rs`) | yes |
+| 694 | myko-node | An entry that says it comes after one of another root waits, whether or not that one is held | `a_link_into_another_root_is_taken_as_one_to_nothing` (`tests/walk_tells.rs`) | yes |
+| 695 | myko-node | A source gives the founding of a principal only when something that counts under the root names the principal | `a_source_does_not_tell_whom_it_knows_from_elsewhere` (`tests/walk_tells.rs`) | yes |
+| 696 | myko-node | A place that is borrowed names no chain of which no entry is held | `a_place_that_is_borrowed_names_no_chain_without_an_entry` (`tests/walk_tells.rs`) | yes |
+| 697 | myko-node | How long a walk is does not follow a number that a receipt names | `how_long_a_walk_is_does_not_follow_a_number_that_is_written` (`tests/walk_written.rs`) | yes |
+| 698 | myko-node | A header that is held pays once for what explains it | `a_header_is_explained_once` (`tests/walk_written.rs`) | yes |
+| 699 | myko-node | What a slow source of the owner said of a long run is not asked again, also after a restart | `what_a_slow_source_of_the_owner_said_is_not_asked_again` (`tests/walk_written.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
