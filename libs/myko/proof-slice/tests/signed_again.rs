@@ -12,12 +12,12 @@
 
 mod by_hand;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use by_hand::{carried, newcomer, signed, sync, verdict};
+use by_hand::{carried, carried_by, newcomer, signed, sync, verdict};
 use myko_entry::{
-    Act, Decision, DecisionId, Delivery, Entry, EntryId, Finished, Leaf, ListChange, Motion,
-    NodeList, RecordChange, RecordVersion, Root,
+    Act, ChainId, Decision, DecisionId, Delivery, Entry, EntryId, Finished, Leaf, ListChange,
+    Motion, NodeList, RecordChange, RecordVersion, Root,
 };
 use myko_node::{Awaiting, Refusal, Removing, Shown, Verdict};
 use myko_proof_slice::{Disk as _, EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
@@ -258,63 +258,79 @@ fn a_removed_key_does_not_take_its_removal_away() -> Outcome {
     Ok(())
 }
 
-/// Two readers get the entries of a decision that names two earlier ones under
-/// one root. No voter that keeps the rules signs that. They answer the same of
-/// what lies below, whichever entry comes first.
+/// Readers get the entries of a decision that names two earlier ones under one
+/// root. No voter that keeps the rules signs that. The way under that root stops
+/// there for all of them, whichever of the two entries comes first, and also when
+/// they went on by one of them before the other came.
 #[test]
 fn a_decision_that_names_two_before_it_leads_everybody_the_same_way() -> Outcome {
-    let (mut w, [c, a, b]) = World::trio()?;
+    // The two names have no order that means anything, so each may be the lower.
+    let mut tried = BTreeSet::new();
+    for number in 0..32_u8 {
+        if tried.len() < 2 {
+            names_two(number, &mut tried)?;
+        }
+    }
+    assert_eq!(tried.len(), 2);
+    Ok(())
+}
+
+/// One history of that kind, unless one with the same order of the two names is
+/// among those `tried`.
+fn names_two(number: u8, tried: &mut BTreeSet<bool>) -> Outcome {
+    let names = ["a", "b", "c", "d", "e"].map(|name| (name, EVERY_ROLE));
+    let (mut w, [a, b, c, d, e]) = World::with(names)?;
     let founding = DecisionId::founding(&w.owner);
-    let sets =
-        |w: &World, job: &str, last: DecisionId| sets(w, job, (1, founding), last, job.as_bytes());
-    let one = vec![sets(&w, "one", founding)?];
-    let one = signed(&w, founding, founding, one, &[a, b])?;
-    let beside = vec![sets(&w, "beside", founding)?];
-    let beside = signed(&w, founding, founding, beside, &[a, b])?;
-    let torn = vec![
-        sets(&w, "job", one.decision.id())?,
-        sets(&w, "two", founding)?,
-    ];
-    let torn = signed(&w, founding, one.decision.id(), torn, &[a, b])?;
+    let sets = |job: &str, last: DecisionId| sets(&w, job, (1, founding), last, job.as_bytes());
+    let by = &[a, b, c];
+    let one = sets(&format!("one {number}"), founding)?;
+    let one = signed(&w, founding, founding, vec![one], by)?;
+    if !tried.insert(one.decision.id() < founding) {
+        return Ok(());
+    }
+    let beside = vec![sets("beside", founding)?];
+    let beside = signed(&w, founding, founding, beside, by)?;
+    let torn = vec![sets("job", one.decision.id())?, sets("two", founding)?];
+    let torn = signed(&w, founding, one.decision.id(), torn, by)?;
     let ends = vec![
         hands_over(&w, c, founding)?,
-        sets(&w, "last", torn.decision.id())?,
+        sets("last", torn.decision.id())?,
     ];
-    let ends = signed(&w, founding, torn.decision.id(), ends, &[a, b])?;
-    let mut entries = vec![entry(&w, a, &one)?, entry(&w, a, &beside)?];
-    entries.extend(carried(&w, a, &torn)?);
-    entries.extend(carried(&w, a, &ends)?);
+    let ends = signed(&w, founding, torn.decision.id(), ends, by)?;
+    // Each writer has a chain of its own, so any of these can be missing.
+    let mut entries = vec![entry(&w, a, &one)?, entry(&w, b, &beside)?];
+    entries.extend(carried_by(&w, &[c, d], &torn)?);
+    entries.extend(carried(&w, e, &ends)?);
     assert_eq!(entries.len(), 6);
     let asked: Vec<&Entry> = entries.iter().collect();
-    // Each part of the entries as well, so that a way stops at every place.
-    let mut said: BTreeMap<usize, (Vec<Option<Verdict>>, Shown)> = BTreeMap::new();
-    let mut dice = Dice(7);
-    for round in 0..160 {
-        let part = 1 + dice.below(63);
-        let mut order: Vec<&Entry> = (0..6)
+    let mut waiting = 0;
+    for part in 1..64_usize {
+        let some: Vec<Delivery> = (0..6)
             .filter(|at| part & (1 << at) != 0)
-            .map(|at| asked[at])
+            .map(|at| Delivery::Full(entries[at].clone()))
             .collect();
-        for at in (1..order.len()).rev() {
-            order.swap(at, dice.below(at + 1));
+        let some: Vec<&Delivery> = some.iter().collect();
+        let mut said = None;
+        let mut dice = Dice(7);
+        for _ in 0..8 {
+            let reader = newcomer(&mut w, "reader")?;
+            reads(&mut w, reader, &some, &mut dice)?;
+            let node = w.mesh.node(reader)?;
+            let verdicts: Vec<_> = asked
+                .iter()
+                .map(|entry| node.standing_of(&entry.header().id()))
+                .map(|standing| standing.map(|standing| standing.verdict))
+                .collect();
+            waiting += usize::from(matches!(
+                verdicts[1],
+                Some(Verdict::Pending(Awaiting::Decisions(_)))
+            ));
+            let first = said.get_or_insert_with(|| verdicts.clone());
+            assert_eq!(*first, verdicts, "{part:b}");
+            assert!(w.mesh.audit(reader)?.is_empty(), "{part:b}");
         }
-        let reader = newcomer(&mut w, &format!("reader {round}"))?;
-        // The first entry of a chain makes it known. The others wait for it.
-        for _ in 0..order.len() {
-            for entry in &order {
-                w.mesh.deliver(reader, entry)?;
-            }
-        }
-        let node = w.mesh.node(reader)?;
-        let verdicts = asked
-            .iter()
-            .map(|entry| node.standing_of(&entry.header().id()))
-            .map(|standing| standing.map(|standing| standing.verdict))
-            .collect();
-        let answer = (verdicts, w.mesh.shown(reader, w.project, "job", "holder")?);
-        let first = said.entry(part).or_insert_with(|| answer.clone());
-        assert_eq!(*first, answer, "{part:b}");
     }
+    assert!(waiting > 0);
     Ok(())
 }
 
@@ -425,11 +441,18 @@ fn verdicts(w: &World, at: Who, ids: &[EntryId]) -> Outcome<BTreeMap<EntryId, Op
         .collect())
 }
 
+/// What is true, and what the voters of each list signed once more. The last
+/// voter holds the first part.
+struct History {
+    w: World,
+    last: Who,
+    truth: Vec<Delivery>,
+    lies: Vec<Delivery>,
+}
+
 /// A voter leaves, writes on, and its key is removed twice. The list changes
-/// twice. Then the voters of each list sign what the others decided. Readers get
-/// all of it in many orders, with restarts, and agree with the last voter.
-#[test]
-fn readers_agree_in_every_order() -> Outcome {
+/// twice. Then the voters of each list sign what the others decided.
+fn history() -> Outcome<History> {
     let (mut w, [a, b, c]) = World::trio()?;
     let (owner, project) = (w.owner, w.project);
     let founding = DecisionId::founding(&owner);
@@ -475,63 +498,132 @@ fn readers_agree_in_every_order() -> Outcome {
     note_newest(&w, c)?;
     w.mesh.audited(c)?;
 
-    let mut all: Vec<Delivery> = w
-        .mesh
-        .node(c)?
-        .journal()
-        .everything()?
-        .iter()
-        .map(|record| record.delivery().clone())
-        .collect();
+    let truth = w.mesh.node(c)?.journal().everything()?;
+    let truth = truth.iter().map(|record| record.delivery().clone());
+    let truth = truth.collect();
     let mut lies = Vec::new();
-    for truth in &line {
+    for decided in &line {
         for (list, by) in [(founding, [a, b]), (second, [b, c])] {
-            if list == truth.decision.under() {
+            if list == decided.decision.under() {
                 continue;
             }
             for how in BOTH {
-                lies.extend(carried(&w, a, &again(&w, how, truth, list, &by)?)?);
+                lies.extend(carried(&w, a, &again(&w, how, decided, list, &by)?)?);
             }
         }
     }
     assert!(lies.len() > 16);
-    let ids: Vec<EntryId> = all.iter().map(|one| one.header().id()).collect();
-    let truth = verdicts(&w, c, &ids)?;
-    all.extend(lies.iter().cloned().map(Delivery::Full));
-    let mut dice = Dice(0x5eed_37ac_2d09);
-    let mut of_the_lies = None;
-    let lies: Vec<EntryId> = lies.iter().map(|lie| lie.header().id()).collect();
-    // The harness compares a node with the reference at every step. Here it does
-    // so once for each order.
+    // The harness compares a node with the reference at every step. These tests
+    // do so once for each order.
     w.mesh.unaudited = true;
-    for order in 0..60 {
-        let reader = w.mesh.start(&format!("reader {order}"))?;
-        let mut left: Vec<&Delivery> = all.iter().collect();
-        while !left.is_empty() {
-            let next = left.swap_remove(dice.below(left.len()));
-            // An entry of a chain that is not known yet is not kept, so it is
-            // handed over again later.
-            if let Verdict::Refused(Refusal::UnknownChain(_)) =
-                w.mesh.deliver_bytes(reader, &next.encode())?
-            {
-                left.push(next);
-            } else if dice.below(25) == 0 {
-                w.mesh.restart(reader)?;
-            }
+    Ok(History {
+        w,
+        last: c,
+        truth,
+        lies: lies.into_iter().map(Delivery::Full).collect(),
+    })
+}
+
+/// Hands `reader` all of it in some order, with a restart now and then.
+fn reads(w: &mut World, reader: Who, all: &[&Delivery], dice: &mut Dice) -> Outcome {
+    let mut left = all.to_vec();
+    let mut later = Vec::new();
+    while !left.is_empty() {
+        let next = left.swap_remove(dice.below(left.len()));
+        // An entry of a chain that is not known yet is not kept, so it is
+        // handed over again once something else was taken.
+        if let Verdict::Refused(Refusal::UnknownChain(_)) =
+            w.mesh.deliver_bytes(reader, &next.encode())?
+        {
+            later.push(next);
+            continue;
         }
+        left.append(&mut later);
+        if dice.below(25) == 0 {
+            w.mesh.restart(reader)?;
+        }
+    }
+    Ok(())
+}
+
+/// Readers get all of it in many orders, with restarts, and agree with the last
+/// voter.
+#[test]
+fn readers_agree_in_every_order() -> Outcome {
+    let History {
+        mut w,
+        last,
+        truth,
+        lies,
+    } = history()?;
+    let names =
+        |some: &[Delivery]| -> Vec<EntryId> { some.iter().map(|one| one.header().id()).collect() };
+    let (ids, of_lies) = (names(&truth), names(&lies));
+    let true_ones = verdicts(&w, last, &ids)?;
+    let all: Vec<&Delivery> = truth.iter().chain(&lies).collect();
+    let mut dice = Dice(0x5eed_37ac_2d09);
+    let mut false_ones = None;
+    for order in 0..60 {
+        let reader = w.mesh.start("reader")?;
+        reads(&mut w, reader, &all, &mut dice)?;
         for _ in 0..2 {
-            assert_eq!(verdicts(&w, reader, &ids)?, truth, "order {order}");
-            let said = verdicts(&w, reader, &lies)?;
+            assert_eq!(verdicts(&w, reader, &ids)?, true_ones, "order {order}");
+            let said = verdicts(&w, reader, &of_lies)?;
             assert!(
                 said.values()
                     .all(|said| matches!(said, Some(Verdict::Refused(_) | Verdict::NotInForce(_)))),
                 "order {order}: {said:?}"
             );
-            assert_eq!(*of_the_lies.get_or_insert_with(|| said.clone()), said);
+            assert_eq!(*false_ones.get_or_insert_with(|| said.clone()), said);
             assert!(w.mesh.audit(reader)?.is_empty(), "order {order}");
             w.mesh.restart(reader)?;
         }
     }
+    Ok(())
+}
+
+/// Readers that lack some of it agree as well, when they hold the same. One
+/// part leaves entries out at random, and another one leaves out whole chains,
+/// as for a reader of one root.
+#[test]
+fn readers_of_a_part_agree_in_every_order() -> Outcome {
+    let History {
+        mut w, truth, lies, ..
+    } = history()?;
+    let all: Vec<&Delivery> = truth.iter().chain(&lies).collect();
+    let ids: Vec<EntryId> = all.iter().map(|one| one.header().id()).collect();
+    let chains: BTreeSet<ChainId> = all.iter().map(|one| one.header().chain()).collect();
+    let mut dice = Dice(0x5eed_19e9_7d47);
+    let mut waiting = 0;
+    for part in 0..80 {
+        let without: BTreeSet<ChainId> = chains
+            .iter()
+            .filter(|_| part % 2 == 0 && dice.below(4) == 0)
+            .copied()
+            .collect();
+        let some: Vec<&Delivery> = all
+            .iter()
+            .filter(|one| !without.contains(&one.header().chain()))
+            .filter(|_| part % 2 == 0 || dice.below(8) > 0)
+            .copied()
+            .collect();
+        let mut said = None;
+        for _ in 0..3 {
+            let reader = w.mesh.start("reader")?;
+            reads(&mut w, reader, &some, &mut dice)?;
+            for _ in 0..2 {
+                let now = verdicts(&w, reader, &ids)?;
+                assert_eq!(*said.get_or_insert_with(|| now.clone()), now, "part {part}");
+                assert!(w.mesh.audit(reader)?.is_empty(), "part {part}");
+                w.mesh.restart(reader)?;
+            }
+        }
+        let is_waiting =
+            |said: &Option<Verdict>| matches!(said, Some(Verdict::Pending(Awaiting::Decisions(_))));
+        let said = said.ok_or("a reader")?;
+        waiting += said.values().filter(|said| is_waiting(said)).count();
+    }
+    assert!(waiting > 0, "nothing waited for its place");
     Ok(())
 }
 

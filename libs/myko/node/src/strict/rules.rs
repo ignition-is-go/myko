@@ -1041,6 +1041,34 @@ fn other_owner() -> Outcome<PrincipalId> {
     ))?)
 }
 
+/// Sentences 1 and 3. A decision that names another list than the one in force is
+/// voted for by nobody, and none that is finished under that list is taken.
+#[test]
+fn a_decision_of_another_list_is_refused() -> Outcome {
+    for voters in [&[A, B, C][..], &[B]] {
+        let mut b = fresh(voters)?;
+        let x = sets(&b.line, "x")?;
+        let elsewhere = |under| {
+            Decision::new(owner(), under, x.below(), x.seed(), x.leaves().to_vec())
+                .ok_or("a decision")
+        };
+        let again = elsewhere(x.id())?;
+        assert_ne!(again.id(), x.id());
+        assert_eq!(
+            b.line.admits(&again, &NoEntries),
+            Err(DecisionRefused::OtherList)
+        );
+        let term = term(1, B);
+        let refused = seat(&b, B).vote(&forge(&term, &again, free(&term, voters))?, NOW);
+        assert!(refused.is_err());
+        let votes = finished(&b.line, &again, voters);
+        assert!(b.line.take(&votes).is_err());
+        assert_eq!(b.line.newest(), founding());
+        assert_eq!(b.line.take(&finished(&b.line, &x, voters)), Ok(1));
+    }
+    Ok(())
+}
+
 /// Sentence 7. A voter alone decides with its own vote, under every check of a
 /// change. It keeps the round it has, and takes a first one if it has none.
 #[test]

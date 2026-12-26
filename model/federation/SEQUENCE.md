@@ -106,14 +106,14 @@ Statements are marked measured, computed, read (from code), argued (a proof by h
     recoveries the one with the greater hash. A change of the list that adds or takes off a recovery key also carries
     the signature of a listed recovery key. That key is above the one that is added, or not below the one that is taken
     off. Votes alone add the first one. What a node held on the other line is void, kept, and shown to the owner.
-20. **Restored voter.** A tool that puts a disk back writes a new admission. Of two admissions of one node the one with
-    the later time is the newer, in whatever order they are heard. Nothing on the disk can say that, a count of its
-    starts neither, since all of it goes back with the disk. So does a voter that is shown a signature
+20. **Restored voter.** A tool that puts a disk back writes a new admission. So does a voter that is shown a signature
     of its own under its present admission that its journal lacks. By 2 it then signs nothing, neither a receipt nor an
     acknowledgment, but an acceptance under its new admission. It returns as an added voter by a decision made without
-    it. It tells the voters its admission whenever it asks for decisions or answers a proposer. The word may come after
-    the change was decided, or the disk may go back after that. If the new list then has no majority that can vote, only
-    a recovery key helps (18).
+    it. It tells the voters its admission whenever it asks for decisions or answers a proposer. Of two admissions of one
+    node the one with the later time is the newer, in whatever order they are heard. Nothing on the disk can say that, a
+    count of its starts neither, since all of it goes back with the disk. The word may come after the change was
+    decided, or the disk may go back after that. If the new list then has no majority that can vote, only a recovery key
+    helps (18).
 
 21. **What a node believes.** This is for every node, whether it votes or not. A decision counts only when the list that
     it names is the one in force at its place, on the line that the node holds. When a list ended, only what lies below
@@ -338,8 +338,8 @@ place is named.
 7. **A key counts until it is removed**, also when its node left the list. `readers.rs`,
    `a_voter_that_left_gives_and_takes_no_rights` states what should hold and is ignored until then.
 8. **The clock of a node goes on when its disk goes back.** With a clock that was set back, a proposer takes the new
-   admission for the older one. Nobody signs anything wrong then, but the node cannot return until its clock is past the
-   old time and it took one more admission. `readers.rs`,
+   admission for the older one. Nobody signs anything wrong then, but that proposer adds the node only after it was
+   started again, or after the node took one more admission with its clock past the old time. `readers.rs`,
    `a_word_from_before_the_disk_went_back_is_the_older_one`.
 
 ## The faults of the review, as runs

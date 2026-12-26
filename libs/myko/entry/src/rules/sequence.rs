@@ -1454,6 +1454,19 @@ fn survives<T: PartialEq + std::fmt::Debug>(
     Ok(())
 }
 
+/// Of two admissions of one disk the later is the greater, also when the clock
+/// was set back or stands still. Of two copies of a disk the time decides.
+#[test]
+fn a_new_admission_is_the_greater_one() {
+    let old = admission(9);
+    for now in [0, 5, 6] {
+        let new = old.next(WallTime(now), [0; 16]);
+        assert!(new > old, "at {now}");
+    }
+    let before = old.next(WallTime(100), [9; 16]);
+    assert!(old.next(WallTime(200), [0; 16]) > before);
+}
+
 #[test]
 fn what_a_voter_keeps_survives_or_is_refused() -> Outcome {
     let x = decision(vec![changes(thing("thing"), motion("note", "x")?)])?;

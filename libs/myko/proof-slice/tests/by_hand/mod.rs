@@ -25,8 +25,14 @@ pub fn signed(
 
 /// The entries of `by` that carry `finished`.
 pub fn carried(w: &World, by: Who, finished: &Finished) -> Outcome<Vec<Entry>> {
+    carried_by(w, &[by], finished)
+}
+
+/// The entries that carry `finished`, written by each of `all` in turn.
+pub fn carried_by(w: &World, all: &[Who], finished: &Finished) -> Outcome<Vec<Entry>> {
     let mut entries = Vec::new();
-    for (leaf, backing) in finished.decision.shown(&finished.proof) {
+    let shown = finished.decision.shown(&finished.proof);
+    for ((leaf, backing), by) in shown.into_iter().zip(all.iter().copied().cycle()) {
         let root = leaf.root;
         let content = match leaf.act {
             Act::Change(change) => {
