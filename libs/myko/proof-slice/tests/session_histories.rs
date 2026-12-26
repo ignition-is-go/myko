@@ -1756,6 +1756,8 @@ fn is_a_cut(history: &History, removal: &EntryId) -> Outcome<bool> {
 struct Confirmed {
     entry: EntryId,
     receipt: EntryId,
+    /// The entry that the receipt names as the head of the change's chain.
+    head: EntryId,
 }
 
 /// A server holds statements back, or shows their headers alone, and gives them
@@ -1851,16 +1853,19 @@ fn covered(history: &History, signer: Who, receipt: &Entry) -> Outcome<Vec<Confi
             continue;
         };
         let header = record.header();
-        let is_covered = said
+        let head = said
             .heads()
             .iter()
-            .any(|head| head.chain == header.chain() && head.number >= record.number());
+            .find(|head| head.chain == header.chain() && head.number >= record.number());
         let standing = node.standing_of(&wrote.entry);
         // One that waits for more than the receipt is not confirmed yet.
-        if is_covered && standing.is_some_and(|standing| standing.is_settled()) {
+        if let Some(head) = head
+            && standing.is_some_and(|standing| standing.is_settled())
+        {
             found.push(Confirmed {
                 entry: wrote.entry,
                 receipt: receipt.header().id(),
+                head: head.entry,
             });
         }
     }
@@ -1932,6 +1937,15 @@ fn still_there(
                 continue;
             }
             let standing = node.standing_of(&one.entry).ok_or("a held entry")?;
+            // Nor does it say anything of a chain whose head it names and this
+            // node lacks. The change is shown again when that head arrives.
+            if !is_shown
+                && standing.verdict != Verdict::Accepted
+                && node.journal().entry(&one.head)?.is_none()
+            {
+                tally.count("held back: a receipt whose head is not here");
+                continue;
+            }
             match &standing.verdict {
                 Verdict::Accepted => {
                     let session = history.wrote.iter().find(|made| made.entry == one.entry);
@@ -2745,10 +2759,11 @@ fn setting(name: &str, default: u64) -> u64 {
 }
 
 /// In 203397 a person asks for an undo in the session of another owner. In
-/// 210783 a voter forks its chain, and a finish rests on a page it stated.
+/// 210783 a voter forks its chain, and a finish rests on a page it stated. In
+/// 300312 a node lacks the head that a receipt names.
 #[test]
 fn histories_that_disagreed_before_agree() {
-    for seed in [203_397, 210_783] {
+    for seed in [203_397, 210_783, 300_312] {
         let (_, failures) = span_of_histories(seed, seed + 1);
         assert_eq!(failures, Vec::<String>::new());
     }
