@@ -17,9 +17,9 @@ use myko_entry::{
 };
 use myko_journal::{Failure, Journal, MemoryJournal, Record, Shelf};
 use myko_node::{
-    Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
-    Migration, Node, Outcome as Learned, Refusal, Shown, Standing, Step, Taken, Verdict, Walk,
-    WriteError, standing,
+    Build, Clock, Disagreement, Draft, Entropy, Env, Hands, HeadReading, Identity, LevelReading,
+    Migration, Node, Onward, Outcome as Learned, Refusal, Shown, Standing, Step, Taken, Verdict,
+    Walk, WriteError, standing,
 };
 
 /// What a case returns. A case that reaches a part of the model this build
@@ -116,6 +116,15 @@ const STATED: [(&str, u32); 2] = [(NOTES, 9), ("proof-slice-lamps", 9)];
 
 const NOTES: &str = "proof-slice-notes";
 
+/// Does the pieces of a work in an order that nobody would count on.
+struct Backwards;
+
+impl Hands for Backwards {
+    fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
+        (0..count).rev().for_each(work);
+    }
+}
+
 struct Seat<J> {
     seed: [u8; 32],
     build: Build,
@@ -134,9 +143,59 @@ pub struct Mesh<J = MemoryJournal> {
     /// The node does not hold it, so the next one cannot be placed from the
     /// node's journal.
     forged: RefCell<BTreeMap<ChainId, ChainHead>>,
+    /// The replies that were taken.
+    replies: u64,
+    way: Way,
+    ahead: Ahead,
+    /// The replies that a source gave without being asked, and that were taken.
+    pub went_on: u64,
     /// A case that measures cost, or holds very many entries, sets this.
     /// Every other delivery is followed by [`Mesh::audit`].
     pub unaudited: bool,
+}
+
+/// How the source of a walk goes on after a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// Not before it is asked.
+    Asks,
+    /// By itself, as far as it can, and ahead of what the asker took.
+    Runs,
+    /// By itself after every second reply.
+    Both,
+}
+
+impl Way {
+    /// What `MYKO_WALK_WAY` says: `asks`, `runs`, or both when it says nothing.
+    #[must_use]
+    pub fn set() -> Self {
+        match std::env::var("MYKO_WALK_WAY").as_deref() {
+            Ok("asks") => Self::Asks,
+            Ok("runs") => Self::Runs,
+            _ => Self::Both,
+        }
+    }
+
+    /// Whether the source goes on by itself after this many replies.
+    #[must_use]
+    pub const fn goes_on(self, replies: u64) -> bool {
+        match self {
+            Self::Asks => false,
+            Self::Runs => true,
+            Self::Both => replies.is_multiple_of(2),
+        }
+    }
+}
+
+/// What the source of the last walk gave and the asker did not take yet.
+#[derive(Default)]
+struct Ahead {
+    /// Who gives it to whom.
+    between: Option<(Who, Who)>,
+    /// Each reply with what names the ask that it answers.
+    replies: VecDeque<([u8; 32], Vec<u8>)>,
+    /// What the source answers after those.
+    next: Option<Onward>,
 }
 
 impl<J> Default for Mesh<J> {
@@ -144,6 +203,10 @@ impl<J> Default for Mesh<J> {
         Self {
             clock: Rc::default(),
             opened: 0,
+            replies: 0,
+            way: Way::set(),
+            ahead: Ahead::default(),
+            went_on: 0,
             seats: Vec::new(),
             forged: RefCell::default(),
             unaudited: false,
@@ -182,7 +245,7 @@ impl<J: Disk> Mesh<J> {
         self.opened = self.opened.saturating_add(1);
         let mut reseed = [0; 32];
         entropy.fill(&mut reseed);
-        Ok(Node::open(
+        let mut node = Node::open(
             Identity::first(Keypair::from_seed(&seed)),
             journal,
             build,
@@ -193,7 +256,12 @@ impl<J: Disk> Mesh<J> {
                     drawn: 0,
                 }),
             },
-        )?)
+        )?;
+        // NOTE(ts): it must make no difference who checks a signature.
+        if self.opened.is_multiple_of(2) {
+            node.lend(Some(Box::new(Backwards)));
+        }
+        Ok(node)
     }
 
     fn seat(&self, who: Who) -> Outcome<&Seat<J>> {
@@ -1321,6 +1389,13 @@ impl Mesh {
         self.audited(to)
     }
 
+    /// Has the next walk begin as the first one did, so that walks of two nodes
+    /// can be compared. An ask that a source came to by itself lists only what
+    /// the source was told, and one that the asker writes lists all it holds.
+    pub const fn restart_turns(&mut self) {
+        self.replies = 0;
+    }
+
     /// Asks `from` once for `to`, and hands the reply back. Answers what `to`
     /// took. `edit` changes the ask on its way.
     pub fn step(
@@ -1346,12 +1421,57 @@ impl Mesh {
         lie: impl FnOnce(&Ask, &mut Reply),
     ) -> Outcome<Option<Vec<Taken>>> {
         let asker = self.node(to)?.key();
-        let Some(bytes) = self.node(to)?.ask(walk, room)? else {
+        self.replies = self.replies.wrapping_add(1);
+        let on = if self.way.goes_on(self.replies) {
+            self.node(to)?.ask_on(walk)?
+        } else {
+            None
+        };
+        // NOTE(ts): a run goes on only while both ends find the same next ask.
+        // Else the asker asks for itself, and what was given ahead is lost.
+        let mut ahead = std::mem::take(&mut self.ahead);
+        let coming = ahead.replies.front().map(|(ask, _)| *ask);
+        let is_same = on.is_some()
+            && ahead.between == Some((from, to))
+            && on == coming.or_else(|| ahead.next.as_ref().map(Onward::digest));
+        let own = if is_same {
+            self.went_on = self.went_on.saturating_add(1);
+            Some(walk.asked_entries())
+        } else {
+            ahead = Ahead::default();
+            let own = self.node(to)?.ask(walk, room)?;
+            own.map(|own| Ask::decode(&own)).transpose()?
+        };
+        let Some(own) = own else {
             return Ok(None);
         };
-        let mut ask = Ask::decode(&bytes)?;
+        let mut ask = own.clone();
         edit(&mut ask);
-        let reply = self.node_mut(from)?.serve(&asker, &ask.encode(), room)?;
+        let source = self.node_mut(from)?;
+        let reply = if ask != own {
+            ahead = Ahead::default();
+            source.serve(&asker, &ask.encode(), room)?
+        } else if let Some((_, reply)) = ahead.replies.pop_front() {
+            reply
+        } else {
+            let (reply, next) = match ahead.next.take() {
+                Some(next) => source.serve_next(&asker, next, room)?,
+                None => source.serve_on(&asker, &ask.encode(), room)?,
+            };
+            ahead.next = next;
+            reply
+        };
+        if self.way == Way::Runs {
+            for _ in 0..self.replies % 4 {
+                let Some(next) = ahead.next.take() else { break };
+                let ask = next.digest();
+                let (reply, then) = self.node_mut(from)?.serve_next(&asker, next, room)?;
+                ahead.replies.push_back((ask, reply));
+                ahead.next = then;
+            }
+        }
+        ahead.between = Some((from, to));
+        self.ahead = ahead;
         let mut reply = Reply::decode(&reply)?;
         lie(&ask, &mut reply);
         let taken = self.node_mut(to)?.take_reply(walk, &reply.encode())?;

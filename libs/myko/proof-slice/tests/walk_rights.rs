@@ -585,6 +585,7 @@ fn the_foundings_need_no_room() -> Outcome {
     let none = Limits {
         idle: 10,
         unproved: 0,
+        reading: 8 << 20,
     };
     let mut walk = w.mesh.node(asker)?.walk_within(w.project, key, none)?;
     while w

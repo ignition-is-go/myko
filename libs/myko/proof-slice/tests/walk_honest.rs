@@ -11,13 +11,13 @@
 //! not lack.
 //!
 //! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as in
-//! the histories of standing.
+//! the histories of standing, and `MYKO_WALK_WAY` as in those of walks.
 
 #![allow(clippy::panic_in_result_fn, clippy::arithmetic_side_effects)]
 
 mod writers;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     ActsBy, ChainHead, ChainId, Content, EntryId, Keypair, Link, ListVersion, Opens, Part, Place,
@@ -60,6 +60,8 @@ impl Dice {
 struct Tally {
     histories: u64,
     replies: u64,
+    /// Those of them that nobody asked for.
+    went_on: u64,
     most: u64,
     ends: BTreeMap<&'static str, u64>,
     /// The most walks that it took until the room was enough.
@@ -70,6 +72,7 @@ impl Tally {
     fn add(&mut self, other: Self) {
         self.histories += other.histories;
         self.replies += other.replies;
+        self.went_on += other.went_on;
         self.most = self.most.max(other.most);
         self.grown = self.grown.max(other.grown);
         for (end, count) in other.ends {
@@ -359,6 +362,7 @@ impl Case {
         let mut limits = Limits {
             idle: self.dice.pick(&[0, 1, 2, 3])?,
             unproved: self.dice.pick(&[0, 600, 6_000, 1 << 20])?,
+            reading: self.dice.pick(&[1, 4_000, 60_000, 8 << 20])?,
         };
         let mut walks = 0;
         loop {
@@ -388,6 +392,85 @@ impl Case {
         self.compare()
     }
 
+    /// An empty node walks the owner's node with hardly any room to read a reply.
+    /// It comes to the end with one walk all the same, and holds what `clean`
+    /// does.
+    fn read_little(&mut self, clean: Who, wants: &[Part]) -> Outcome {
+        let root = self.w.project;
+        let key = self.w.mesh.node(self.owner)?.key();
+        let space = self.dice.pick(&[1, 400, 6_000, 1 << 20])?;
+        for reading in [1, 700, 1_500] {
+            let slow = self.w.mesh.blank_twin(self.asker)?;
+            self.w.mesh.node_mut(slow)?.want(root, wants.to_vec())?;
+            let limits = Limits {
+                reading,
+                ..Limits::default()
+            };
+            let mut walk = self.w.mesh.node(slow)?.walk_within(root, key, limits)?;
+            let mesh = &mut self.w.mesh;
+            let mut replies = 0;
+            while mesh
+                .step(&mut walk, self.owner, slow, space, |_| ())?
+                .is_some()
+            {
+                replies += 1;
+                if replies > 20_000 {
+                    return Err(format!("no end with {reading} to read").into());
+                }
+            }
+            if walk.end() != Some(End::Through) {
+                let end = walk.end();
+                return Err(format!("{end:?} with {reading} to read, {space} a reply").into());
+            }
+            let (one, other) = (self.w.mesh.node(slow)?, self.w.mesh.node(clean)?);
+            if one.missing(&root)? != other.missing(&root)? {
+                return Err(format!("it lacks more with {reading} to read").into());
+            }
+            for record in other.journal().records() {
+                let id = record.header().id();
+                if one.verdict_of(&id)? != other.verdict_of(&id)? {
+                    return Err(format!("{id} differs with {reading} to read").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The same from the other source, which can lack something itself. After a
+    /// few walks the node holds what one with room to read holds.
+    fn read_little_of_the_source(&mut self, wants: &[Part]) -> Outcome {
+        let root = self.w.project;
+        let key = self.w.mesh.node(self.source)?.key();
+        let mut all = Vec::new();
+        for reading in [8 << 20, 1, 700] {
+            let slow = self.w.mesh.blank_twin(self.asker)?;
+            self.w.mesh.node_mut(slow)?.want(root, wants.to_vec())?;
+            let limits = Limits {
+                reading,
+                idle: 100_000,
+                unproved: 1 << 30,
+            };
+            let mut came_to = Vec::new();
+            while came_to.len() < 4 && !matches!(came_to.last(), Some(End::Through | End::Refused))
+            {
+                let mut walk = self.w.mesh.node(slow)?.walk_within(root, key, limits)?;
+                let mesh = &mut self.w.mesh;
+                while mesh
+                    .step(&mut walk, self.source, slow, 6_000, |_| ())?
+                    .is_some()
+                {}
+                came_to.push(walk.end().ok_or("an end")?);
+            }
+            let records = self.w.mesh.node(slow)?.journal().records();
+            let ids: BTreeSet<_> = records.map(|record| record.header().id()).collect();
+            all.push((came_to.last().copied(), ids));
+            if all.last() != all.first() {
+                return Err(format!("it holds something else with {reading}: {came_to:?}").into());
+            }
+        }
+        Ok(())
+    }
+
     fn compare(&mut self) -> Outcome {
         let root = self.w.project;
         let wants: Vec<_> = self
@@ -398,17 +481,24 @@ impl Case {
             .cloned()
             .collect();
         let clean = self.w.mesh.blank_twin(self.asker)?;
-        self.w.mesh.node_mut(clean)?.want(root, wants)?;
+        self.w.mesh.node_mut(clean)?.want(root, wants.clone())?;
         let key = self.w.mesh.node(self.owner)?.key();
         for who in [self.asker, clean] {
-            for _ in 0..2 {
+            for is_first in [true, false] {
                 let mut walk = self.w.mesh.node(who)?.walk(root, key)?;
                 let mesh = &mut self.w.mesh;
                 while mesh
                     .step(&mut walk, self.owner, who, 20_000, |_| ())?
                     .is_some()
                 {}
-                if walk.end() != Some(End::Through) {
+                // An earlier walk of the owner's node can have been cut after it
+                // gave what the asker could not take yet. Whether it gave that
+                // again is not known after the cut, so the walk that goes on
+                // there does not say that it is through. The next one does.
+                let may_break_off = is_first && walk.is_resumed();
+                if walk.end() != Some(End::Through)
+                    && !(may_break_off && walk.end() == Some(End::BrokenOff))
+                {
                     return Err(format!("the owner's walk ended with {:?}", walk.end()).into());
                 }
             }
@@ -425,7 +515,8 @@ impl Case {
                 return Err(format!("{id} is {here:?} and not accepted").into());
             }
         }
-        Ok(())
+        self.read_little(clean, &wants)?;
+        self.read_little_of_the_source(&wants)
     }
 }
 
@@ -434,6 +525,29 @@ fn setting(name: &str, default: u64) -> u64 {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
+}
+
+const fn seed_of(number: u64) -> u64 {
+    number.wrapping_mul(4_409).wrapping_add(5)
+}
+
+/// The answer about one header holds more than there is room to read, and the
+/// node has the first of it already. It comes to the rest all the same.
+#[test]
+fn a_long_answer_is_read_to_its_end_with_little_room() -> Outcome {
+    let mut case = Case::new(seed_of(7_018_466))?;
+    let mut tally = Tally::default();
+    case.run(&mut tally)?;
+    assert!(tally.replies < 1000, "{} replies", tally.replies);
+    Ok(())
+}
+
+/// The owner's node gave the asker an entry before the one that it follows, and
+/// the walk was cut. The next walk goes on there and breaks off, and the one
+/// after it is through.
+#[test]
+fn a_walk_that_goes_on_after_a_cut_leaves_the_last_word_to_the_next() -> Outcome {
+    Case::new(seed_of(7_008_619))?.run(&mut Tally::default())
 }
 
 #[test]
@@ -447,8 +561,11 @@ fn a_source_that_answers_as_a_node_does_is_never_at_fault() -> Outcome {
             let mut tally = Tally::default();
             let mut failures = Vec::new();
             for number in (first..first + histories).filter(|number| number % threads == thread) {
-                let seed = number.wrapping_mul(4_409).wrapping_add(5);
-                let ran = Case::new(seed).and_then(|mut case| case.run(&mut tally));
+                let ran = Case::new(seed_of(number)).and_then(|mut case| {
+                    let ran = case.run(&mut tally);
+                    tally.went_on += case.w.mesh.went_on;
+                    ran
+                });
                 if let Err(failure) = ran {
                     failures.push(format!("{number}: {failure}"));
                 }

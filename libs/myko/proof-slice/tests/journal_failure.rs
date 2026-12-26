@@ -509,13 +509,15 @@ fn sources(path: &std::path::Path, all: &mut Vec<String>) -> Outcome {
 #[test]
 fn every_read_of_a_node_can_answer_with_an_error() -> Outcome {
     // `know_forms` takes something and answers nothing.
-    const FIXED: [&str; 7] = [
+    const FIXED: [&str; 9] = [
         "failure",
         "close",
         "id",
         "key",
+        "signer",
         "starts",
         "journal",
+        "lend",
         "know_forms",
     ];
     // `Gap::Stopped`, `Shown::Stopped` and `LevelReading::Stopped`.

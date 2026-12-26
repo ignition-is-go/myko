@@ -20,6 +20,9 @@ members = [
   "libs/myko/node",
   "libs/myko/node-store",
   "libs/myko/proof-slice",
+  "libs/myko/iroh",
+  "libs/myko/peer",
+
   "libs/autosocket",
 ]
 
@@ -144,6 +147,11 @@ myko-entry = { path = "libs/myko/entry" }
 myko-journal = { path = "libs/myko/journal" }
 myko-journal-redb = { path = "libs/myko/journal-redb" }
 myko-node = { path = "libs/myko/node" }
+myko-peer = { path = "libs/myko/peer" }
+
+# myko sets the iroh version, and an application that hands in an endpoint
+# follows it.
+iroh = { version = "1.7.0", default-features = false }
 
 [patch.crates-io]
 # Test the Git-distributed GPUI bridge against this workspace's Myko core.

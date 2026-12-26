@@ -18,13 +18,13 @@ mod strict;
 mod tree;
 mod verdict;
 
-pub use env::{Clock, Entropy, Env};
+pub use env::{Clock, Entropy, Env, Hands};
 pub use level::{
     Build, LevelReading, LevelRefused, Lift, Migration, ReadContainer, Readiness, Upgrade,
 };
 pub use node::{
     Disagreement, Draft, Identity, Node, OWNER_NOTE, Outcome, Step, Waiting, WriteError,
-    walk::{Answer, End, Fault, Gap, Limits, Taken, Walk},
+    walk::{Answer, End, Fault, Gap, Learned, Limits, Onward, Taken, Walk},
 };
 pub use standing::{Standing, reference::standing};
 pub use state::{Alternate, Changed, Forms, PlainType, Shown, shown_by};

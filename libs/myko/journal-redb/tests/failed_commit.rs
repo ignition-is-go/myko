@@ -30,7 +30,8 @@ use myko_entry::{
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record, Shelf};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
 use myko_node::{
-    Build, Clock, Draft, Entropy, Env, Forms, Identity, Node, Outcome, Shown, WriteError,
+    Build, Clock, Draft, Entropy, Env, Forms, Identity, Node, OWNER_NOTE, Outcome, Shown,
+    WriteError,
 };
 
 /// Storage that fails one step, counted from when it is armed, and works
@@ -365,6 +366,18 @@ fn note_named(id: &str) -> Draft {
     }
 }
 
+fn member(seed: u8) -> Member {
+    let key = Keypair::from_seed(&[seed; 32]).public();
+    Member {
+        node: NodeId::of_first_key(&key),
+        key,
+        roles: Roles {
+            signs: Signs::Votes,
+            hosts_proof_page: false,
+        },
+    }
+}
+
 fn node_on<J: Journal>(seed: u8, journal: J, count: &Rc<RefCell<u64>>) -> Node<J, Keypair> {
     let env = Env {
         clock: Box::new(Still),
@@ -388,17 +401,7 @@ fn node_on<J: Journal>(seed: u8, journal: J, count: &Rc<RefCell<u64>>) -> Node<J
 fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
     let count = Rc::new(RefCell::new(0));
     let mut source = node_on(7, MemoryJournal::new(), &count);
-    let members = [7, 8].map(|seed| {
-        let key = Keypair::from_seed(&[seed; 32]).public();
-        Member {
-            node: NodeId::of_first_key(&key),
-            key,
-            roles: Roles {
-                signs: Signs::Votes,
-                hosts_proof_page: false,
-            },
-        }
-    });
+    let members = [7, 8].map(member);
     let founding = FoundPrincipal {
         nodes: NodeList::new(members.to_vec()).unwrap_or_else(|error| panic!("{error}")),
         recovery: Vec::new(),
@@ -445,7 +448,8 @@ fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
             let notes = node.journal().notes()?;
             places.set(places.get() + notes.iter().filter(|note| is_place(note)).count());
         }
-        node.want(root, [part.clone()])
+        node.want(root, [part.clone()])?;
+        node.saw([key])
     };
     let wholly = |node: &Node<RedbJournal, Keypair>| {
         let shown = node
@@ -453,6 +457,8 @@ fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(shown.value.len(), 1);
         assert!(shown.is_complete());
+        let seen = node.last_seen().unwrap_or_else(|error| panic!("{error}"));
+        assert!(seen.contains_key(&key));
     };
     let mut stopped = 0;
     let mut last = false;
@@ -479,7 +485,14 @@ fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
         copy(&mut second).unwrap_or_else(|error| panic!("{error}"));
         wholly(&second);
         drop(second);
-        wholly(&node_on(8, opened(&disk), &count));
+        // The holder of a node keeps notes of its own there, whatever they say.
+        let mut journal = opened(&disk);
+        let name = [&[OWNER_NOTE], &b"seen\0"[..]].concat();
+        let value = b"of the holder".to_vec();
+        journal
+            .commit_noted(Vec::new(), vec![Note { name, value }.into()])
+            .unwrap_or_else(|error| panic!("{error}"));
+        wholly(&node_on(8, journal, &count));
         if last {
             break;
         }
