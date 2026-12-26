@@ -405,14 +405,21 @@ impl Case {
         self.w.mesh.node_mut(clean)?.want(root, wants)?;
         let key = self.w.mesh.node(self.owner)?.key();
         for who in [self.asker, clean] {
-            for _ in 0..2 {
+            for is_first in [true, false] {
                 let mut walk = self.w.mesh.node(who)?.walk(root, key)?;
                 let mesh = &mut self.w.mesh;
                 while mesh
                     .step(&mut walk, self.owner, who, 20_000, |_| ())?
                     .is_some()
                 {}
-                if walk.end() != Some(End::Through) {
+                // An earlier walk of the owner's node can have been cut after it
+                // gave what the asker could not take yet. Whether it gave that
+                // again is not known after the cut, so the walk that goes on
+                // there does not say that it is through. The next one does.
+                let may_break_off = is_first && walk.is_resumed();
+                if walk.end() != Some(End::Through)
+                    && !(may_break_off && walk.end() == Some(End::BrokenOff))
+                {
                     return Err(format!("the owner's walk ended with {:?}", walk.end()).into());
                 }
             }
@@ -453,6 +460,14 @@ fn a_long_answer_is_read_to_its_end_with_little_room() -> Outcome {
     case.run(&mut tally)?;
     assert!(tally.replies < 1000, "{} replies", tally.replies);
     Ok(())
+}
+
+/// The owner's node gave the asker an entry before the one that it follows, and
+/// the walk was cut. The next walk goes on there and breaks off, and the one
+/// after it is through.
+#[test]
+fn a_walk_that_goes_on_after_a_cut_leaves_the_last_word_to_the_next() -> Outcome {
+    Case::new(seed_of(7_008_619))?.run(&mut Tally::default())
 }
 
 #[test]
