@@ -408,8 +408,16 @@ fn a_command_with_an_answer_is_never_listed() {
 
 /// Flushes all the time, and returns `work` with where the commits ended.
 fn split(life: &Life, work: impl FnOnce()) -> Vec<usize> {
+    /// Also when `work` or a flush panics, so that nobody flushes for ever.
+    struct Ends<'a>(&'a AtomicBool);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
     let ended = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let _ends = Ends(&ended);
         for _ in 0..2 {
             scope.spawn(|| {
                 while !ended.load(Ordering::SeqCst) {
@@ -418,7 +426,6 @@ fn split(life: &Life, work: impl FnOnce()) -> Vec<usize> {
             });
         }
         work();
-        ended.store(true, Ordering::SeqCst);
     });
     life.control.ends()
 }
@@ -430,6 +437,13 @@ const MANY: usize = 60;
 /// brings everything back.
 #[test]
 fn a_start_ends_a_delete_that_was_interrupted_and_one_undo_brings_it_back() {
+    // A delete can be faster than any commit.
+    let half = (0..50).find(|_| half_deletes() > 0);
+    assert!(half.is_some(), "no commit went through the delete");
+}
+
+/// Returns how many cuts left a half delete.
+fn half_deletes() -> usize {
     let life = Life::open("interrupted-delete");
     life.run("ann", "made", |ctx| {
         for id in ["n", "other"] {
@@ -513,8 +527,8 @@ fn a_start_ends_a_delete_that_was_interrupted_and_one_undo_brings_it_back() {
         assert_eq!(counts(&life), all, "{end}");
         life.close();
     }
-    assert!(half > 0, "no commit went through the delete");
     life.close();
+    half
 }
 
 /// The same for a row that names what it owns.
@@ -693,8 +707,10 @@ fn a_long_command_makes_the_others_wait_once() {
         // It goes on, so that each flush has a write of it.
         let took = loop {
             set(ctx, "a", 1);
-            if let Ok(took) = beside.recv_timeout(Duration::from_millis(2)) {
-                break took;
+            match beside.recv_timeout(Duration::from_millis(2)) {
+                Ok(took) => break took,
+                Err(flume::RecvTimeoutError::Timeout) => {}
+                Err(gone) => panic!("{gone}"),
             }
         };
         assert!(took >= gap, "{took:?}");

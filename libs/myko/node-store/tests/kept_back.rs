@@ -84,6 +84,33 @@ fn a_command_that_runs_holds_up_nobody_and_a_close_waits_for_it() {
     close(store, &path);
 }
 
+/// An undo is one whole. No flush goes through it, whatever the gap is.
+#[test]
+fn a_flush_does_not_go_through_a_whole() {
+    let options = StoreOptions {
+        gap: Duration::ZERO,
+        ..PATIENT
+    };
+    let (store, control, path) = open("kept-whole", options);
+    let persister = store.persister();
+    let ((), unstored) = Operation::run(|| {
+        persister.persist(note("before")).unwrap();
+        persister.begin_whole();
+        persister.persist(note("w1")).unwrap();
+        let flushes = Arc::clone(&store);
+        let flushed = spawn(move || flushes.flush());
+        assert!(flushed.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(!control.ids().contains(&"w1".to_owned()));
+        persister.persist(note("w2")).unwrap();
+        persister.end_whole(None).unwrap();
+        assert_eq!(flushed.recv_timeout(LIMIT), Ok(Ok(())));
+        assert_eq!(control.ids(), ["before", "w1", "w2"]);
+    });
+    unstored.wait().unwrap();
+    drop(persister);
+    close(store, &path);
+}
+
 /// A close waits for a command no longer than the limit. What it wrote is
 /// stored, and the next start says that it has no end.
 #[test]
