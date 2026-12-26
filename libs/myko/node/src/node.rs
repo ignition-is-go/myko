@@ -26,9 +26,11 @@ use crate::{
         reference::{openings, standing},
         session,
     },
-    state::{Shown, State},
+    state::{Alternate, Shown, State},
     strict::ProposalRefused,
-    verdict::{Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
+    verdict::{
+        Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, SessionOver, Verdict,
+    },
 };
 
 pub use deciding::{Outcome, Step, Waiting};
@@ -599,11 +601,34 @@ impl<J: Journal, S: Signer> Node<J, S> {
         session: EntryId,
         drafts: Vec<(Draft, Origin)>,
     ) -> Result<Vec<Entry>, WriteError> {
+        self.write_beside_in_session(root, session, drafts, &BTreeSet::new())
+    }
+
+    /// As [`Node::write_seen_in_session`], but replaces none of the entries in
+    /// `beside`. A value of theirs that is current stays so, beside what is
+    /// written here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write_in_session`].
+    pub fn write_beside_in_session(
+        &mut self,
+        root: Root,
+        session: EntryId,
+        drafts: Vec<(Draft, Origin)>,
+        beside: &BTreeSet<EntryId>,
+    ) -> Result<Vec<Entry>, WriteError> {
         self.running()?;
         let group = self.group();
         let mut contents = Vec::with_capacity(drafts.len());
         for (mut draft, origin) in drafts {
             self.name_current(&root, &mut draft);
+            if !beside.is_empty() {
+                draft.edit = draft.edit.map_seen(|_, seen| {
+                    let seen = seen.entries().iter().copied();
+                    Seen::new(seen.filter(|id| !beside.contains(id)).collect())
+                });
+            }
             contents.push(self.in_session(root, session, draft, Some(origin), group)?);
         }
         for content in &contents {
@@ -696,6 +721,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.engine
             .session(session, self.env.clock.now())
             .map(|(session, person)| (&session.terms, person))
+    }
+
+    /// Why a session holds no more, in terms that its person knows. `None`
+    /// while it holds, as [`Node::session`] says.
+    #[must_use]
+    pub fn session_over(&self, session: &EntryId) -> Option<SessionOver> {
+        self.engine.session_over(session, self.env.clock.now())
     }
 
     /// The pages, logins and providers' keys that `owner` stated and did not
@@ -938,6 +970,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
         };
         self.above(ty, at.level)
             .unwrap_or_else(|| self.state.shown(root, ty, subject, field, at))
+    }
+
+    /// The writes of one field that nothing replaces at the root's level, in a
+    /// collision's order. Those that agree are all here. None when this node
+    /// shows no value.
+    #[must_use]
+    pub fn current(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+        field: &str,
+    ) -> Vec<Alternate> {
+        self.state_level(&root, ty)
+            .filter(|at| self.failure.is_none() && self.above(ty, at.level).is_none())
+            .and_then(|at| self.state.current(root, ty, subject, field, at))
+            .unwrap_or_default()
     }
 
     /// What is shown for every field of `ty` when this build does not read

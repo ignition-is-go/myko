@@ -202,6 +202,9 @@ pub struct RowPlan {
     pub takes: Vec<EntryId>,
     /// Every field that they wrote.
     pub fields: Vec<Box<str>>,
+    /// The entries of the row that are not the person's own. The undo replaces
+    /// none of them. Empty for a user.
+    pub beside: BTreeSet<EntryId>,
 }
 
 /// The major the rows of a type are shown at, and every major that a counted
@@ -794,6 +797,25 @@ impl Histories {
             })
     }
 
+    /// Whether the change `held` is of a user's transaction that was undone.
+    fn is_undone_by_its_user(&self, held: &Held) -> bool {
+        let did = held.did.as_ref().filter(|did| !did.by.is_person());
+        !held.again && did.is_some_and(|did| self.was_undone(did))
+    }
+
+    /// Whether `held` is a change of `doer`, or what a level's rewrite made of
+    /// one.
+    fn is_own(&self, held: &Held, doer: &Doer) -> bool {
+        held.is_by(doer)
+            || held.is_migrated()
+                && held
+                    .change()
+                    .into_iter()
+                    .flat_map(named)
+                    .filter_map(|id| self.held.get(id))
+                    .any(|from| self.is_own(from, doer))
+    }
+
     fn predates_boundary(&self, did: &Did) -> bool {
         self.all(Some(&self.boundaries))
             .any(|boundary| self.parts(did).any(|part| boundary.after(part)))
@@ -964,47 +986,29 @@ impl Histories {
         level: &impl Fn(&TypeName) -> Level,
     ) -> Option<RowPlan> {
         let takes = self.takes(did, row);
-        let is_part = |held: &Held| takes.contains(&held.id());
         let all: Vec<&Held> = self.all(self.rows.get(row)).collect();
-        let parts: Vec<&Held> = all.iter().copied().filter(|held| is_part(held)).collect();
-        let Change { ty, subject, .. } = parts.first()?.change()?;
-        let follows = |held: &Held| parts.iter().any(|part| held.after(part));
-        // A second entry with a decision stands where the first does.
-        let precedes = |held: &Held| {
-            let version = held.version();
-            all.iter()
-                .filter(|one| {
-                    one.id() == held.id() || version.is_some() && one.version() == version
-                })
-                .any(|one| parts.iter().any(|part| part.after(one)))
-        };
+        let (parts, others) = all.iter().partition(|held| takes.contains(&held.id()));
         let (gone, undos) = self.taken(row, &takes);
+        let around = Around {
+            histories: self,
+            did,
+            all,
+            parts,
+            others,
+            gone,
+            undos,
+        };
+        let Change { ty, subject, .. } = around.parts.first()?.change()?;
         let (major, published) = level(ty);
         let shown = |wanted: &dyn Fn(&Held) -> bool| {
-            // NOTE(ts): an entry that was taken back shows again where the
-            // undo that replaced it is left out, so it is left out with it.
-            let is_back = |held: &Held| {
-                gone.contains(&held.id())
-                    && !all.iter().any(|undo| {
-                        undos.contains(&undo.id())
-                            && wanted(undo)
-                            && self.takes_back(undo).any(|took| took.id() == held.id())
-                    })
-            };
-            let records = all
-                .iter()
-                .filter(|held| wanted(held) && !is_back(held))
-                .map(|held| &held.record);
+            let records = around.wanted(wanted).into_iter().map(|held| &held.record);
             shown_by(self.root, ty, subject, records, major, &published)
         };
-        let before = shown(&|held| !is_part(held) && !follows(held));
-        let last = shown(&|held| is_part(held) || !follows(held) || precedes(held));
-
-        let removes = |held: &Held| {
-            held.change()
-                .is_some_and(|change| matches!(change.edit, Edit::Remove(_)))
-        };
-        let fields: BTreeSet<&str> = parts
+        let is_part = |held: &Held| takes.contains(&held.id());
+        let before = shown(&|held| !is_part(held) && !around.follows(held));
+        let last = shown(&|held| is_part(held) || !around.follows(held) || around.precedes(held));
+        let fields: BTreeSet<&str> = around
+            .parts
             .iter()
             .filter_map(|held| held.change())
             .flat_map(fields_of)
@@ -1013,59 +1017,176 @@ impl Histories {
         // a field that somebody wrote in the new row would hide that the undo
         // takes the row away.
         let made = fields.contains(ID)
-            && !shown(&|held| !is_part(held) && precedes(held) && !follows(held))
-                .iter()
-                .any(|(field, shown)| **field == *ID && is_value(shown));
-        let part_removes = parts.iter().any(|part| removes(part));
-        let meets = |held: &Held| {
-            // Of two changes that a person made without knowing the other, the
-            // undo of one leaves the other. If each were in the way of the
-            // other, neither could be undone.
-            if did.by.is_person() && held.is_by(&did.by) {
-                return false;
-            }
-            let is_whole = made || part_removes || removes(held);
-            is_whole
-                || held
-                    .change()
-                    .is_some_and(|change| fields_of(change).any(|field| fields.contains(field)))
+            && !has_id(&shown(&|held| {
+                !is_part(held) && around.precedes(held) && !around.follows(held)
+            }));
+        let effect = Effect {
+            made,
+            // The undo would leave a part of a row that has no id.
+            is_orphan: made && before.iter().any(|(_, shown)| is_value(shown)) && !has_id(&before),
+            is_idle: values_of(&before) == values_of(&last),
         };
-        let blocking = all.iter().rev().find(|held| {
-            let own = held.is_by(&did.by);
-            let passed = own
-                && !held.again
-                && ignored
-                    .iter()
-                    .any(|ignored| held.did.as_ref() == Some(ignored));
-            let is_compensated = gone.contains(&held.id())
-                || undos.contains(&held.id())
-                || self.is_compensated(held);
-            !held.is_migrated()
-                && !is_part(held)
-                && !self.above.contains(&held.id())
-                && !passed
-                && if precedes(held) {
-                    follows(held) && !own
-                } else {
-                    follows(held) || meets(held)
-                }
-                && !is_compensated
-        });
-        let undo_since = all
-            .iter()
-            .rev()
-            .find(|held| undos.contains(&held.id()) && !is_part(held) && follows(held));
+        let blocking = around.blocking(ignored, &fields, &effect);
+        let undo_since = around.others.iter().rev();
+        let undo_since = undo_since
+            .copied()
+            .find(|held| around.is_undo(held) && around.follows(held));
         Some(RowPlan {
             ty: ty.clone(),
             subject: subject.clone(),
             before,
             last,
-            blocking: blocking.map(|held| held.id()),
-            undo_since: undo_since.map(|held| held.id()),
+            blocking: blocking.map(Held::id),
+            undo_since: undo_since.map(Held::id),
             fields: fields.into_iter().map(Into::into).collect(),
+            beside: around
+                .others
+                .iter()
+                .filter(|held| did.by.is_person() && !self.is_own(held, &did.by))
+                .map(|held| held.id())
+                .collect(),
             takes: takes.into_iter().collect(),
         })
     }
+}
+
+/// What an undo does to a row as a whole.
+struct Effect {
+    /// The transaction made the row.
+    made: bool,
+    is_orphan: bool,
+    /// It would change nothing that anybody sees.
+    is_idle: bool,
+}
+
+/// The changes of one row around those that an undo takes back.
+struct Around<'a> {
+    histories: &'a Histories,
+    did: &'a Did,
+    all: Vec<&'a Held>,
+    /// What the undo takes back.
+    parts: Vec<&'a Held>,
+    others: Vec<&'a Held>,
+    /// What is taken back when nobody made the parts, and by which undos.
+    gone: BTreeSet<EntryId>,
+    undos: BTreeSet<EntryId>,
+}
+
+impl<'a> Around<'a> {
+    fn follows(&self, held: &Held) -> bool {
+        self.parts.iter().any(|part| held.after(part))
+    }
+
+    /// Whether a part came after `held`. A second entry with a decision stands
+    /// where the first does.
+    fn precedes(&self, held: &Held) -> bool {
+        let version = held.version();
+        self.all
+            .iter()
+            .filter(|one| one.id() == held.id() || version.is_some() && one.version() == version)
+            .any(|one| self.parts.iter().any(|part| part.after(one)))
+    }
+
+    fn is_undo(&self, held: &Held) -> bool {
+        self.undos.contains(&held.id())
+    }
+
+    /// The changes that `wanted` picks, without what was taken back.
+    fn wanted(&self, wanted: &dyn Fn(&Held) -> bool) -> Vec<&'a Held> {
+        // NOTE(ts): an entry that was taken back shows again where the undo
+        // that replaced it is left out, so it is left out with it.
+        let is_back = |held: &Held| {
+            self.gone.contains(&held.id())
+                && !self.all.iter().any(|undo| {
+                    self.is_undo(undo)
+                        && wanted(undo)
+                        && self
+                            .histories
+                            .takes_back(undo)
+                            .any(|took| took.id() == held.id())
+                })
+        };
+        self.all
+            .iter()
+            .copied()
+            .filter(|held| wanted(held) && !is_back(held))
+            .collect()
+    }
+
+    /// Whether `held`, which neither knew the parts nor was known to them, is
+    /// in the way of their undo.
+    ///
+    /// For a user it is where the two meet. A person's undo leaves what stands
+    /// beside it, so only two things are: a row that it cannot take away
+    /// whole, and an undo that wrote the value of a part again, which would
+    /// leave nothing undone.
+    fn is_met_by(&self, held: &Held, fields: &BTreeSet<&str>, effect: &Effect) -> bool {
+        let removes = |held: &Held| {
+            held.change()
+                .is_some_and(|change| matches!(change.edit, Edit::Remove(_)))
+        };
+        let meets = || {
+            effect.made
+                || removes(held)
+                || self.parts.iter().any(|part| removes(part))
+                || held
+                    .change()
+                    .is_some_and(|change| fields_of(change).any(|field| fields.contains(field)))
+        };
+        if !self.did.by.is_person() {
+            return meets();
+        }
+        // Of two changes that a person made without knowing the other, the
+        // undo of one leaves the other. If each were in the way of the other,
+        // neither could be undone.
+        !held.is_by(&self.did.by)
+            && (effect.is_orphan && meets()
+                || effect.is_idle
+                    && self.is_undo(held)
+                    && self.parts.iter().any(|part| agree(held, part)))
+    }
+
+    /// The newest change that is in the way.
+    fn blocking(
+        &self,
+        ignored: &[Did],
+        fields: &BTreeSet<&str>,
+        effect: &Effect,
+    ) -> Option<&'a Held> {
+        let is_passed = |held: &Held| {
+            let own = held.is_by(&self.did.by);
+            let is_ignored = own
+                && !held.again
+                && ignored
+                    .iter()
+                    .any(|ignored| held.did.as_ref() == Some(ignored));
+            is_ignored
+                || held.is_migrated()
+                || self.histories.above.contains(&held.id())
+                || self.gone.contains(&held.id())
+                || if self.did.by.is_person() {
+                    // An undo of somebody else's wrote the row as any change
+                    // of theirs does.
+                    self.is_undo(held) && own || self.histories.is_undone_by_its_user(held)
+                } else {
+                    self.is_undo(held) || self.histories.is_compensated(held)
+                }
+        };
+        let mut others = self.others.iter().rev().copied();
+        others.find(|held| {
+            !is_passed(held)
+                && if self.precedes(held) {
+                    self.follows(held) && !held.is_by(&self.did.by)
+                } else {
+                    self.follows(held) || self.is_met_by(held, fields, effect)
+                }
+        })
+    }
+}
+
+fn has_id(row: &[(Box<str>, Shown)]) -> bool {
+    row.iter()
+        .any(|(field, shown)| **field == *ID && is_value(shown))
 }
 
 fn row_of(change: &Change) -> Row {
@@ -1073,6 +1194,36 @@ fn row_of(change: &Change) -> Row {
         change.ty.clone().at_any_major(),
         change.subject.clone().at_any_major(),
     )
+}
+
+/// The values of a row, whoever wrote them.
+fn values_of(row: &[(Box<str>, Shown)]) -> BTreeSet<(&str, Option<&[u8]>)> {
+    row.iter()
+        .flat_map(|(field, shown)| {
+            let values = match shown {
+                Shown::Collision(sides) => sides.iter().map(|side| side.value.as_deref()).collect(),
+                Shown::Value(value) | Shown::Older { value, .. } => vec![Some(&**value)],
+                _ => Vec::new(),
+            };
+            values.into_iter().map(|value| (&**field, value))
+        })
+        .collect()
+}
+
+/// Whether both wrote one value in some field. An undo that wrote what stood
+/// beside it wrote that of somebody else, who cannot take it back alone then.
+fn agree(one: &Held, other: &Held) -> bool {
+    let edits = |held: &Held| match held.change().map(|change| &change.edit) {
+        Some(Edit::Fields(edits)) => edits.edits().to_vec(),
+        _ => Vec::new(),
+    };
+    let others = edits(other);
+    edits(one).iter().any(|edit| {
+        edit.value.is_some()
+            && others
+                .iter()
+                .any(|other| other.field == edit.field && other.value == edit.value)
+    })
 }
 
 const fn is_value(shown: &Shown) -> bool {

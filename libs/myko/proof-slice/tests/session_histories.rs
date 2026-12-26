@@ -2426,7 +2426,9 @@ impl<'h> Browser<'h> {
             Err(UndoRefused::OlderMajor(_)) if older == Older::Refuse => {
                 tally.count("real: a value of an older major");
             }
-            Err(UndoRefused::Write(_)) => tally.count("real: no right to write it"),
+            Err(UndoRefused::OutsideSession | UndoRefused::AccessWithdrawn) => {
+                tally.count("real: no right to write it");
+            }
             Err(other) => self
                 .failures
                 .push(format!("{other:?}, and the list says {:?}", chosen.refused)),

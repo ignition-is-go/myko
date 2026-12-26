@@ -12,7 +12,9 @@ use myko_entry::{
     PrincipalId, Root, Seen, Signer, Subject, TypeName, Undoes,
 };
 use myko_journal::{Journal, JournalError};
-use myko_node::{Draft, Node, Shown, WriteError};
+use myko_node::{
+    Alternate, Draft, Node, Refusal as NotKept, SessionOver, Shown, Verdict, WriteError,
+};
 
 use super::{Did, Histories, Refusal, RowPlan};
 
@@ -95,14 +97,33 @@ pub enum UndoRefused {
     /// only a reader of the type can bring it up.
     #[error("the value to put back in {:?} is of an older major", .0.subject)]
     OlderMajor(Box<Blocked>),
-    /// The session or its grants do not cover it, or a commit failed.
+    #[error("the person signed out of this session, and can undo after they sign in again")]
+    SignedOut,
+    #[error("this session has ended, and the person can undo after they sign in again")]
+    SessionEnded,
+    /// The owner withdrew the sign-in, or the grant to write this.
+    #[error("the person's access to this was withdrawn")]
+    AccessWithdrawn,
+    /// The person may write it, and this session was not given the right.
+    #[error("this session may not write all that the undo changes")]
+    OutsideSession,
+    /// The write failed for another reason.
     #[error(transparent)]
     Write(Box<WriteError>),
 }
 
 impl From<WriteError> for UndoRefused {
     fn from(error: WriteError) -> Self {
-        Self::Write(Box::new(error))
+        match error {
+            WriteError::NotAccepted(Verdict::Refused(NotKept::OutsideSessionRights)) => {
+                Self::OutsideSession
+            }
+            WriteError::NotAccepted(
+                Verdict::Refused(NotKept::NamesNoGrant | NotKept::OutsideGrant)
+                | Verdict::NotInForce(_),
+            ) => Self::AccessWithdrawn,
+            error => Self::Write(Box::new(error)),
+        }
     }
 }
 
@@ -156,7 +177,12 @@ pub fn undo<J: Journal, S: Signer>(
         person: node
             .session(&session)
             .map(|(_, person)| person)
-            .ok_or_else(|| WriteError::no_session(session))?,
+            .ok_or_else(|| match node.session_over(&session) {
+                Some(SessionOver::SignedOut) => UndoRefused::SignedOut,
+                Some(SessionOver::Expired) => UndoRefused::SessionEnded,
+                Some(SessionOver::Withdrawn) => UndoRefused::AccessWithdrawn,
+                Some(SessionOver::Unknown) | None => WriteError::no_session(session).into(),
+            })?,
         session,
     };
     if !asked.undoes.by.is_same(&by) {
@@ -167,6 +193,7 @@ pub fn undo<J: Journal, S: Signer>(
     // is refused for it.
     let level = |ty: &TypeName| node.majors(&root, &ty.package).unwrap_or_default();
     let plan = histories.plan_of(&asked.undoes, &[], asked.parts, level)?;
+    let beside = plan.iter().flat_map(|row| &row.beside).copied().collect();
     let drafts = plan
         .into_iter()
         .map(|row| {
@@ -184,7 +211,7 @@ pub fn undo<J: Journal, S: Signer>(
         })
         .collect::<Result<Vec<_>, UndoRefused>>()?;
     let changes: Vec<EntryId> = node
-        .write_seen_in_session(root, session, drafts)?
+        .write_beside_in_session(root, session, drafts, &beside)?
         .iter()
         .map(|entry| entry.header().id())
         .collect();
@@ -228,16 +255,39 @@ fn draft<J: Journal, S: Signer>(
         let differs = before.iter().chain(&now).filter_map(|(field, _)| {
             (value_in(&before, field) != value_in(&now, field)).then_some(field)
         });
-        let fields: BTreeSet<&Box<str>> = row.fields.iter().chain(differs).collect();
+        let mut fields: BTreeSet<&str> = row
+            .fields
+            .iter()
+            .chain(differs)
+            .map(|field| &**field)
+            .collect();
+        // A removal of a row that others wrote in since may show nothing. The
+        // undo of it is an entry all the same.
+        if fields.is_empty() {
+            fields.insert(super::ID);
+        }
         let edits = fields.into_iter().map(|field| {
+            // What others wrote stays, whatever the undo writes.
+            let mut stays = node.current(root, &row.ty, &row.subject, field);
+            stays.retain(|side| row.beside.contains(&side.entry));
+            let is_there = |side: &&Alternate| {
+                stays
+                    .iter()
+                    .any(|one| (&one.value, one.major) == (&side.value, side.major))
+            };
             let value = match value_in(&before, field) {
                 None => None,
                 Some(Shown::Value(value)) => Some(value.clone()),
-                // An undo writes one value, so it writes the one displayed.
+                // An undo writes one value, so it writes the first that is
+                // not there, or the one displayed.
                 Some(Shown::Collision(sides))
-                    if sides.first().is_none_or(|side| side.major == major) =>
+                    if let Some(side) = sides
+                        .iter()
+                        .find(|side| !is_there(side))
+                        .or_else(|| sides.first())
+                        .filter(|side| side.major == major) =>
                 {
-                    sides.first().and_then(|side| side.value.clone())
+                    side.value.clone()
                 }
                 Some(_) if older == Older::Empty => None,
                 Some(_) => {
@@ -249,7 +299,7 @@ fn draft<J: Journal, S: Signer>(
                 }
             };
             Ok(FieldEdit {
-                field: (&**field).into(),
+                field: field.into(),
                 value: value.map(Payload::new),
                 seen: Seen::default(),
             })

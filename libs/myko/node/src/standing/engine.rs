@@ -40,7 +40,7 @@ use super::{
     Standing, Verdict, View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner,
     rests_on, session, speaks_for, uncut, under, unlinked, voting_keys,
 };
-use crate::verdict::{ChainStop, Fork, StoppedBy};
+use crate::verdict::{ChainStop, Fork, SessionOver, StoppedBy};
 
 /// A question linking and permission ask whose answer can change. An entry
 /// that is not permitted is tried again when the answer to one it asked
@@ -1245,6 +1245,11 @@ impl Engine {
         };
         session::holds_now(&self.facts, id, now)
             .then(|| Some((session, session::person_of(&self.facts, session)?)))?
+    }
+
+    /// Why the session `id` holds no more at `now`.
+    pub(crate) fn session_over(&self, id: &EntryId, now: WallTime) -> Option<SessionOver> {
+        session::over(&self.facts, id, now)
     }
 
     /// Whether this node, as a voter, accepts the proof in the entry `id` at

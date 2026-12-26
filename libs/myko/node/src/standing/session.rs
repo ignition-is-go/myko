@@ -37,7 +37,7 @@ use super::{
     named, obstacle, owner, permit, principal, removals, uncut, votes, voting_keys,
     vouched_waiting, waiting,
 };
-use crate::verdict::{Awaiting, Lapse, Refusal, Verdict};
+use crate::verdict::{Awaiting, Lapse, Refusal, SessionOver, Verdict};
 
 /// A session that the signer of an entry holds the key of.
 pub struct Used<'a> {
@@ -716,6 +716,37 @@ pub fn holds_now<V: View>(view: &V, id: &EntryId, now: WallTime) -> bool {
             .iter()
             .all(|on| view.kept(on).is_some_and(|on| in_force(view, on)))
         && now <= session.terms.not_after
+}
+
+/// Why the session `id` holds no more at `now`. `None` while it holds.
+///
+/// A person who signs out of a session whose time is over signed out.
+pub fn over<V: View>(view: &V, id: &EntryId, now: WallTime) -> Option<SessionOver> {
+    if holds_now(view, id, now) {
+        return None;
+    }
+    let Some(session) = stated(view, id).filter(|_| view.is_permitted(id)) else {
+        return Some(SessionOver::Unknown);
+    };
+    let person = person_of(view, session);
+    let is_the_owners = |key: &PublicKey| {
+        view.kept(id)
+            .and_then(|kept| owner(view, &kept.root).ok())
+            .is_some_and(|owner| person != Some(owner.id) && votes(owner.nodes, key))
+    };
+    let ends = ends(view, id);
+    let is_withdrawn = view.is_key_forked(&session.terms.key)
+        || ends.iter().any(|cut| is_the_owners(&cut.removing.key))
+        || rests_on(*id, session)
+            .iter()
+            .any(|on| !view.kept(on).is_some_and(|on| in_force(view, on)));
+    Some(if is_withdrawn {
+        SessionOver::Withdrawn
+    } else if ends.is_empty() {
+        SessionOver::Expired
+    } else {
+        SessionOver::SignedOut
+    })
 }
 
 /// An entry under the owner that this node holds as a header alone, that may

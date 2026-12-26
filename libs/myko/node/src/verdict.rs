@@ -91,6 +91,20 @@ pub enum Lapse {
     },
 }
 
+/// Why a session holds no more, for whoever asks something of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOver {
+    /// This node knows of no such session.
+    Unknown,
+    /// The person signed out, here or at another node.
+    SignedOut,
+    /// Its time is over.
+    Expired,
+    /// The owner withdrew it or what it rests on, or its key can be trusted no
+    /// more.
+    Withdrawn,
+}
+
 /// Two entries with one number in one chain. It says nothing about why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Fork {

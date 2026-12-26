@@ -6,15 +6,18 @@
 
 #![allow(clippy::panic_in_result_fn)]
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use myko::item::item_origin;
 use myko_entry::{
     Access, ActsBy, Authority, ChainId, Change, Content, Delivery, Edit, EntityRef, Entry, EntryId,
     FieldEdit, FieldEdits, Finish, FinishedInSession, FinishedParts, Grant, Height, Holder,
-    IssuerKeys, Login, Millis, NodeId, Operation, Origin, Payload, PrincipalId, RecordVersion,
-    Removal, Removed, Right, Root, Scope, Seen, SessionTerms, SignInPage, Signer as _, SignsInFor,
-    Statement, Subject, TypeName, Undoes, WallTime,
+    IssuerKeys, Login, Millis, NodeId, Opened, Operation, Origin, Payload, PrincipalId,
+    RecordVersion, Removal, Removed, Right, Root, Scope, Seen, SessionTerms, SignInPage,
+    Signer as _, SignsInFor, Statement, Subject, TypeName, Undoes, WallTime,
 };
 use myko_journal::Shelf;
 use myko_node::{Awaiting, Draft, Lapse, Refusal as Refused, Shown, Verdict, WriteError};
@@ -64,10 +67,11 @@ struct Town {
     providers: [Provider; 2],
     /// By server.
     pages: [EntryId; 2],
-    /// The logins of the guest by provider, and the one of the friend.
-    logins: [EntryId; 3],
-    /// What the guest and the friend may write.
-    grants: [EntryId; 2],
+    /// The logins of the guest by provider, and those of the friend and of a
+    /// third person.
+    logins: Vec<(EntryId, PrincipalId)>,
+    /// What each of the three may write.
+    grants: BTreeMap<PrincipalId, EntryId>,
 }
 
 fn task() -> TypeName {
@@ -114,6 +118,7 @@ impl Town {
         // The inviter founds each person, since they have no node to do it.
         let (guest, _) = w.mesh.found_principal(voter, &[(voter, EVERY_ROLE)])?;
         let (friend, _) = w.mesh.found_principal(voter, &[(voter, EVERY_ROLE)])?;
+        let (third, _) = w.mesh.found_principal(voter, &[(voter, EVERY_ROLE)])?;
         let servers = [w.mesh.start("near")?, w.mesh.start("far")?];
         w.mesh.set_now(NOW);
         let providers = [
@@ -126,9 +131,9 @@ impl Town {
             Ok(entry.header().id())
         };
         let mut logins = Vec::new();
-        for (at, person) in [(0, guest), (1, guest), (0, friend)] {
+        for (at, person) in [(0, guest), (1, guest), (0, friend), (1, third)] {
             let provider = providers.get(at).ok_or("a provider")?;
-            logins.push(state(
+            let login = state(
                 &mut w,
                 home,
                 Statement::Login(Login {
@@ -136,7 +141,8 @@ impl Town {
                     issuer: Arc::clone(&provider.issuer),
                     subject: Self::account(person),
                 }),
-            )?);
+            )?;
+            logins.push((login, person));
         }
         let mut pages = Vec::new();
         for (provider, server) in providers.iter().zip(servers) {
@@ -158,9 +164,9 @@ impl Town {
             pages.push(state(&mut w, home, Statement::SignInPage(page))?);
         }
         let project = w.project;
-        let mut granted = Vec::new();
-        for person in [guest, friend] {
-            granted.push(state(
+        let mut grants = BTreeMap::new();
+        for person in [guest, friend, third] {
+            let grant = state(
                 &mut w,
                 project,
                 Statement::Grant(Grant {
@@ -170,7 +176,8 @@ impl Town {
                     not_before: None,
                     not_after: None,
                 }),
-            )?);
+            )?;
+            grants.insert(person, grant);
         }
         let mut town = Self {
             w,
@@ -181,8 +188,8 @@ impl Town {
             friend,
             providers,
             pages: pages.try_into().map_err(|_| "two pages")?,
-            logins: logins.try_into().map_err(|_| "three logins")?,
-            grants: granted.try_into().map_err(|_| "two grants")?,
+            logins,
+            grants,
         };
         for to in [second, servers[0], servers[1]] {
             town.copy(voter, to)?;
@@ -258,8 +265,7 @@ impl Town {
         let node = self.w.mesh.start(name)?;
         let key = self.w.mesh.key(node)?.public();
         let page = *self.pages.get(server).ok_or("a page")?;
-        let login_id = *self.logins.get(login).ok_or("a login")?;
-        let person = if login == 2 { self.friend } else { self.guest };
+        let (login_id, person) = *self.logins.get(login).ok_or("a login")?;
         let provider = self.providers.get_mut(server).ok_or("a provider")?;
         let login = Login {
             principal: person,
@@ -438,11 +444,9 @@ impl Town {
 
     fn change(&self, tab: Tab, draft: Draft, origin: Option<Origin>) -> Outcome<Change> {
         let mut change = self.w.mesh.change(tab.node, tab.person, draft)?;
-        let [guests, friends] = self.grants;
-        let is_friend = tab.person == self.friend;
         change.by = ActsBy::Session {
             session: tab.session,
-            grant: Some(if is_friend { friends } else { guests }),
+            grant: self.grants.get(&tab.person).copied(),
             proof: None,
         };
         change.origin = origin;
@@ -879,12 +883,7 @@ fn an_undo_needs_the_right_to_every_row_and_writes_all_or_nothing() -> Outcome {
     town.copy(wide.node, small.node)?;
     let before = town.w.mesh.snapshot(small.node)?.records().count();
     let refused = town.undo(small, &wide.did("edit"), "u")?;
-    assert_eq!(
-        refused,
-        Err(UndoRefused::Write(Box::new(WriteError::NotAccepted(
-            Verdict::Refused(Refused::OutsideSessionRights)
-        ))))
-    );
+    assert_eq!(refused, Err(UndoRefused::OutsideSession));
     let after = town.w.mesh.snapshot(small.node)?.records().count();
     assert_eq!(before, after, "the row that it may write is as it was");
 
@@ -919,6 +918,9 @@ fn an_undo_needs_the_right_to_every_row_and_writes_all_or_nothing() -> Outcome {
 
     // The grant is withdrawn. What it gave can no longer be undone by them.
     town.edit(wide, "more", vec![set(task(), "t", &[("title", "2")])?])?;
+    town.copy(wide.node, voter)?;
+    let confirms = town.w.mesh.receipt(voter, project)?;
+    town.w.mesh.deliver(wide.node, &confirms)?;
     let withdrawn = Removal::new(Removed::Statement(tasks.header().id()), Vec::new());
     let withdrawn = town
         .w
@@ -927,7 +929,118 @@ fn an_undo_needs_the_right_to_every_row_and_writes_all_or_nothing() -> Outcome {
         .state(project, Statement::Removal(withdrawn.ok_or("a removal")?))?;
     town.w.mesh.deliver(wide.node, &withdrawn)?;
     let refused = town.undo(wide, &wide.did("more"), "u")?;
-    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(refused, Err(UndoRefused::AccessWithdrawn));
+    Ok(())
+}
+
+/// A grant to read is none to write, for the list of a session and for a write.
+#[test]
+fn a_grant_to_read_gives_a_session_nothing_to_write() -> Outcome {
+    let mut town = Town::new()?;
+    let (voter, project, guest) = (town.voter, town.w.project, town.guest);
+    let mut grant = |access, ty| -> Outcome<EntryId> {
+        let grant = Statement::Grant(Grant {
+            holder: Holder::Principal(guest),
+            access,
+            scope: Scope::Type(ty),
+            not_before: None,
+            not_after: None,
+        });
+        let entry = town.w.mesh.node_mut(voter)?.state(project, grant)?;
+        Ok(entry.header().id())
+    };
+    let mut reads = vec![grant(Access::Read, task())?];
+    // Of two grants a node takes the one with the smaller id. Some of these
+    // come before the one to write.
+    for _ in 0..8 {
+        reads.push(grant(Access::Read, note())?);
+    }
+    let writes = *town.grants.get(&guest).ok_or("the grant")?;
+    assert!(reads.iter().any(|read| *read < writes));
+    town.share(&[voter, town.servers[0]])?;
+    let tab = town.sign_in("tab", 0, 0)?;
+    let node = town.w.mesh.node(tab.node)?;
+    let (terms, _) = node.session(&tab.session).ok_or("the session")?;
+    let listed: Vec<TypeName> = terms
+        .rights()
+        .iter()
+        .map(|right| right.ty.clone())
+        .collect();
+    assert_eq!(listed, [note()]);
+    let written = town.title(tab, "edit", "1")?;
+    let written = written.first().ok_or("a change")?;
+    let Opened::Content(Content::Change(change)) = written.open()? else {
+        return Err("a change".into());
+    };
+    let ActsBy::Session { grant, .. } = change.by else {
+        return Err("in a session".into());
+    };
+    assert_eq!(grant, Some(writes));
+    Ok(())
+}
+
+/// A session says that a transaction is at its end and names a change of
+/// somebody else's as a part. The node holds the header of that one, and lacks
+/// nothing of the transaction.
+#[test]
+fn a_part_from_another_chain_is_no_part() -> Outcome {
+    let mut town = Town::new()?;
+    let mine = town.sign_in("mine", 0, 0)?;
+    let theirs = town.sign_in("theirs", 0, 2)?;
+    let theirs = town.edit(theirs, "theirs", vec![set(note(), "m", &[("title", "x")])?])?;
+    let theirs = theirs.first().ok_or("a change")?;
+    let parts = town.write(mine, "edit", vec![set(note(), "n", &[("title", "1")])?])?;
+    town.copy(mine.node, town.voter)?;
+    let named = ids(&parts).into_iter().chain([theirs.header().id()]);
+    let parts = FinishedParts::new("edit".into(), named).ok_or("parts")?;
+    let said = FinishedInSession::new(mine.session, vec![parts]).ok_or("one")?;
+    let said = town.forge(mine, &Content::FinishedInSession(said))?;
+    town.w.mesh.deliver_header(town.voter, theirs)?;
+    town.w.mesh.deliver(town.voter, &said)?;
+    let list = town.list(town.voter, town.guest)?;
+    let refused: Vec<_> = list.iter().map(|done| &done.refused).collect();
+    assert_eq!(refused, [&None]);
+    Ok(())
+}
+
+/// Nobody can do anything with the id of an entry.
+#[test]
+fn an_undo_in_a_session_that_is_over_says_why() -> Outcome {
+    let over = |ends: &dyn Fn(&mut Town, Tab) -> Outcome| -> Outcome<UndoRefused> {
+        let mut town = Town::new()?;
+        let tab = town.sign_in("tab", 0, 0)?;
+        town.title(tab, "edit", "1")?;
+        ends(&mut town, tab)?;
+        let refused = town.undo(tab, &tab.did("edit"), "u")?;
+        refused.err().ok_or_else(|| "it was undone".into())
+    };
+    let withdraw = |town: &mut Town, tab: Tab, on: EntryId| -> Outcome {
+        town.copy(tab.node, town.voter)?;
+        let removal = Removal::new(Removed::Statement(on), Vec::new()).ok_or("a removal")?;
+        let home = Root::Principal(town.w.owner);
+        let voter = town.w.mesh.node_mut(town.voter)?;
+        let withdrawn = voter.state(home, Statement::Removal(removal))?;
+        town.w.mesh.deliver(tab.node, &withdrawn)?;
+        Ok(())
+    };
+    let signed_out = over(&|town, tab| town.sign_out(tab).map(|_| ()))?;
+    assert_eq!(signed_out, UndoRefused::SignedOut);
+    let late = over(&|town, _| {
+        town.w.mesh.set_now(NOW + LONGEST + 1);
+        Ok(())
+    })?;
+    assert_eq!(late, UndoRefused::SessionEnded);
+    let by_the_owner = over(&|town, tab| withdraw(town, tab, tab.session))?;
+    assert_eq!(by_the_owner, UndoRefused::AccessWithdrawn);
+    let the_page = over(&|town, tab| {
+        let page = *town.pages.first().ok_or("a page")?;
+        withdraw(town, tab, page)
+    })?;
+    assert_eq!(the_page, UndoRefused::AccessWithdrawn);
+    for why in [signed_out, late, by_the_owner, the_page] {
+        let said = why.to_string();
+        assert!(!said.contains("entry"), "{said}");
+    }
     Ok(())
 }
 
@@ -961,11 +1074,94 @@ fn what_somebody_else_wrote_since_is_in_the_way() -> Outcome {
     town.copy(theirs.node, mine.node)?;
     let refused = town.undo(mine, &mine.did("edit"), "u")?;
     assert_eq!(in_the_way(&refused), ids(&since).first().copied());
-    // Once they take it back, it is not.
-    town.undo(theirs, &theirs.did("since"), "u")??;
+    // So is their undo of it, which wrote the row too.
+    let undone = town.undo(theirs, &theirs.did("since"), "u")??;
     town.copy(theirs.node, mine.node)?;
+    let refused = town.undo(mine, &mine.did("edit"), "u")?;
+    assert_eq!(in_the_way(&refused), undone.changes.first().copied());
+    assert_eq!(town.shown(mine.node, "n", "title")?.as_deref(), Some("1"));
+    Ok(())
+}
+
+/// The values of a field that stand, and `None` for an absence among them.
+fn values(town: &Town, at: Who, field: &str) -> Outcome<BTreeSet<Option<String>>> {
+    let text = |value: Vec<u8>| String::from_utf8(value);
+    let shown = town.w.mesh.shown(at, town.w.project, "n", field)?;
+    Ok(match shown {
+        Shown::Value(value) => [Some(text(value)?)].into(),
+        Shown::Unknown | Shown::Absent => BTreeSet::new(),
+        Shown::Collision(sides) => sides
+            .into_iter()
+            .map(|side| side.value.map(text).transpose())
+            .collect::<Result<_, _>>()?,
+        other => return Err(format!("{other:?}").into()),
+    })
+}
+
+fn all_of(values: &[&str]) -> BTreeSet<Option<String>> {
+    values.iter().map(|one| Some((*one).into())).collect()
+}
+
+/// Of two people who write one field at once each undoes their own value, and
+/// the value of the other stays. It stays when it came from an undo too.
+#[test]
+fn an_undo_leaves_what_another_person_undid_at_the_same_time() -> Outcome {
+    let mut town = Town::new()?;
+    let mine = town.sign_in("mine", 0, 0)?;
+    let theirs = town.sign_in("theirs", 0, 2)?;
+    town.title(theirs, "edit", "theirs")?;
+    town.undo(theirs, &theirs.did("edit"), "undo")??;
+    town.copy(theirs.node, mine.node)?;
+    town.title(mine, "first", "first")?;
+    town.title(mine, "second", "second")?;
+    town.undo(theirs, &theirs.did("undo"), "redo")??;
+    town.share(&[mine.node, theirs.node])?;
+    for at in [mine.node, theirs.node] {
+        assert_eq!(values(&town, at, "title")?, all_of(&["second", "theirs"]));
+    }
+    town.undo(mine, &mine.did("second"), "u")??;
+    town.share(&[mine.node, theirs.node])?;
+    for at in [mine.node, theirs.node] {
+        assert_eq!(values(&town, at, "title")?, all_of(&["first", "theirs"]));
+        assert!(town.open(at, town.friend)?.contains(&"redo".to_owned()));
+    }
+    // It goes the other way too, and comes back.
+    town.undo(theirs, &theirs.did("redo"), "u")??;
+    town.share(&[mine.node, theirs.node])?;
+    assert!(values(&town, mine.node, "title")?.contains(&Some("first".into())));
+    town.undo(theirs, &theirs.did("u"), "u-2")??;
+    assert_eq!(
+        values(&town, theirs.node, "title")?,
+        all_of(&["first", "theirs"])
+    );
+    Ok(())
+}
+
+/// Of a value alone beside mine nothing is left but it, and I can have mine
+/// back. It is the other's to take away for as long as I did not write it.
+#[test]
+fn an_undo_leaves_a_value_that_another_person_wrote_at_the_same_time() -> Outcome {
+    let mut town = Town::new()?;
+    let mine = town.sign_in("mine", 0, 0)?;
+    let theirs = town.sign_in("theirs", 0, 2)?;
+    town.title(mine, "base", "base")?;
+    town.copy(mine.node, theirs.node)?;
+    town.title(mine, "edit", "mine")?;
+    let edit = town.title(theirs, "edit", "theirs")?;
+    town.share(&[mine.node, theirs.node])?;
     town.undo(mine, &mine.did("edit"), "u")??;
-    assert_eq!(town.shown(mine.node, "n", "title")?, None);
+    assert_eq!(values(&town, mine.node, "title")?, all_of(&["theirs"]));
+    town.copy(mine.node, theirs.node)?;
+    // The undo wrote what was left, which is their value. So theirs cannot go
+    // alone, and they are told what is in the way.
+    let refused = town.undo(theirs, &theirs.did("edit"), "u")?;
+    assert!(in_the_way(&refused).is_some(), "{refused:?}");
+    assert_ne!(in_the_way(&refused), ids(&edit).first().copied());
+    town.undo(mine, &mine.did("u"), "u-2")??;
+    assert_eq!(
+        values(&town, mine.node, "title")?,
+        all_of(&["mine", "theirs"])
+    );
     Ok(())
 }
 
@@ -1727,5 +1923,305 @@ fn an_edge_is_one_row_whatever_major_its_ends_are_named_at() -> Outcome {
         before
     );
     assert_eq!(blocking("second")?, [None]);
+    Ok(())
+}
+
+struct Dice(u64);
+
+impl Dice {
+    const fn roll(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        let bound = u64::try_from(bound).unwrap_or(u64::MAX).max(1);
+        usize::try_from(self.roll().checked_rem(bound).unwrap_or(0)).unwrap_or(0)
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> Option<T> {
+        from.get(self.below(from.len())).cloned()
+    }
+}
+
+/// The histories of a town, and what came of them.
+type Tally = BTreeMap<String, usize>;
+
+fn count(tally: &mut Tally, what: &str) {
+    let held = tally.entry(what.to_owned()).or_default();
+    *held = held.saturating_add(1);
+}
+
+const FIELDS: [&str; 3] = ["id", "title", "body"];
+/// The histories that share a town. Each has a row of its own.
+const IN_A_TOWN: u64 = 20;
+
+/// Hands `to` an entry that it may lack. The node answers for itself, and other
+/// histories check its answers.
+fn hand(town: &mut Town, to: Who, entry: &Entry) -> Outcome {
+    let node = town.w.mesh.node_mut(to)?;
+    let held = node.standing_of(&entry.header().id());
+    if held.is_none_or(|held| held.verdict != Verdict::Accepted) {
+        node.receive(&Delivery::Full(entry.clone()).encode())?;
+    }
+    Ok(())
+}
+
+/// One row that two or three people write and undo, each at a node that hears
+/// of the others late.
+struct Shared<'a> {
+    town: &'a mut Town,
+    tabs: Vec<Tab>,
+    row: String,
+    /// Who wrote each entry, and the entries in the order they were made.
+    by: BTreeMap<EntryId, PrincipalId>,
+    made: Vec<Entry>,
+    /// The value that a transaction wrote, by its name.
+    wrote: BTreeMap<String, String>,
+}
+
+impl Shared<'_> {
+    /// What stands in each field at `tab`, as its writer and its value.
+    fn standing(&self, tab: Tab) -> Outcome<BTreeSet<(&'static str, EntryId, Option<Vec<u8>>)>> {
+        let node = self.town.w.mesh.node(tab.node)?;
+        let row = Subject::Entity(self.row.as_str().into());
+        Ok(FIELDS
+            .into_iter()
+            .flat_map(|field| {
+                node.current(self.town.w.project, &note(), &row, field)
+                    .into_iter()
+                    .map(move |side| (field, side.entry, side.value))
+            })
+            .collect())
+    }
+
+    /// Takes in what the node of `tab` wrote since.
+    fn note(&mut self, tab: Tab) -> Outcome {
+        let project = self.town.w.project;
+        let chain = ChainId::of(&self.town.w.mesh.key(tab.node)?.public(), &project);
+        for record in self.town.w.mesh.node(tab.node)?.records(&project)? {
+            let id = record.header().id();
+            if let Delivery::Full(entry) = record.durable().delivery()
+                && record.header().chain() == chain
+                && !self.by.contains_key(&id)
+            {
+                self.by.insert(id, tab.person);
+                self.made.push(entry.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, tab: Tab, name: &str, dice: &mut Dice) -> Outcome {
+        let draft = if dice.chance(12) {
+            Draft {
+                edit: Edit::Remove(Seen::default()),
+                ..set(note(), &self.row, &[("title", "")])?
+            }
+        } else {
+            let mut fields = Vec::new();
+            if dice.chance(25) {
+                fields.push(("id", self.row.as_str()));
+            }
+            if dice.chance(30) {
+                fields.push(("body", name));
+            }
+            if fields.is_empty() || dice.chance(80) {
+                fields.push(("title", name));
+            }
+            set(note(), &self.row, &fields)?
+        };
+        self.town.edit(tab, name, vec![draft])?;
+        self.wrote.insert(name.to_owned(), name.to_owned());
+        self.note(tab)
+    }
+
+    fn undo(&mut self, tab: Tab, name: &str, dice: &mut Dice, tally: &mut Tally) -> Outcome {
+        let list = self.town.list(tab.node, tab.person)?;
+        let open: Vec<Done> = list
+            .into_iter()
+            .filter(|done| done.refused.is_none())
+            .filter(|done| done.changes.iter().any(|id| self.by.contains_key(id)))
+            .collect();
+        let Some(chosen) = dice.pick(&open) else {
+            return Ok(());
+        };
+        let before = self.standing(tab)?;
+        let done = self.town.undo(tab, &chosen.did, name)?;
+        self.note(tab)?;
+        let after = self.standing(tab)?;
+        let says =
+            |what: &str| format!("{what} by {:?}: {before:?} and then {after:?}", chosen.did);
+        match done {
+            Err(UndoRefused::InTheWay(blocked)) => {
+                count(tally, "in the way");
+                if before != after || blocked.by.is_none() {
+                    return Err(says("a refusal").into());
+                }
+                return Ok(());
+            }
+            Err(other) => return Err(other.into()),
+            Ok(_) if chosen.is_undo => count(tally, "an undo undone"),
+            Ok(_) => count(tally, "undone"),
+        }
+        let is_mine = |id: &EntryId| self.by.get(id) == Some(&tab.person);
+        // What another person wrote stands as it did.
+        for theirs in before.iter().filter(|(_, id, _)| !is_mine(id)) {
+            count(tally, "a value of another person beside an undo");
+            if !after.contains(theirs) {
+                return Err(says("a value is lost").into());
+            }
+        }
+        // What was undone does not.
+        for (_, id, value) in after.iter().filter(|(_, id, _)| is_mine(id)) {
+            let wrote = self.wrote.get(&*chosen.did.transaction);
+            let is_it = wrote.is_some_and(|wrote| Some(wrote.as_bytes()) == value.as_deref());
+            // An absence that nothing took the place of shows nothing.
+            if value.is_some() && chosen.changes.contains(id) || is_it {
+                return Err(says("it still stands").into());
+            }
+        }
+        if before.iter().filter(|(_, id, _)| !is_mine(id)).count() > 1 {
+            count(tally, "more than one value beside an undo");
+        }
+        Ok(())
+    }
+
+    /// Hands `to` some of what was made, in any order when it is late.
+    fn hear(&mut self, to: Tab, percent: usize, dice: &mut Dice) -> Outcome {
+        for entry in &self.made {
+            if dice.chance(percent) {
+                hand(self.town, to.node, entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, dice: &mut Dice, tally: &mut Tally) -> Outcome {
+        let steps = dice.below(12).saturating_add(4);
+        for step in 0..steps {
+            let tab = dice.pick(&self.tabs).ok_or("a tab")?;
+            let name = format!("{}-{step}", self.row);
+            match dice.below(10) {
+                0..=3 => self.write(tab, &name, dice)?,
+                4..=6 => self.undo(tab, &name, dice, tally)?,
+                _ => {
+                    let percent = dice.pick(&[50, 90, 100]).ok_or("a share")?;
+                    self.hear(tab, percent, dice)?;
+                }
+            }
+        }
+        let mut all = BTreeSet::new();
+        for tab in self.tabs.clone() {
+            for _ in 0..2 {
+                self.hear(tab, 100, dice)?;
+            }
+            all.insert(self.standing(tab)?);
+        }
+        if all.len() != 1 {
+            return Err(format!("the nodes do not agree: {all:?}").into());
+        }
+        count(tally, "histories");
+        Ok(())
+    }
+}
+
+/// The histories of one town, and the first that failed.
+fn town_of_histories(first: u64, tally: &mut Tally) -> Outcome {
+    let mut town = Town::new()?;
+    let mut tabs = Vec::new();
+    for (login, server) in [(0, 0), (2, 0), (3, 1), (1, 1)] {
+        tabs.push(town.sign_in(&format!("tab {login}"), server, login)?);
+    }
+    let nodes: Vec<Who> = tabs.iter().map(|tab| tab.node).collect();
+    town.share(&nodes)?;
+    for history in first..first.saturating_add(IN_A_TOWN) {
+        let mut dice = Dice(history.wrapping_mul(0x9e6c_63d0_876a_9a47));
+        // Two people, three, or three with one of them in two sessions.
+        let people = dice.below(3).saturating_add(2);
+        let mut shared = Shared {
+            town: &mut town,
+            tabs: tabs.iter().copied().take(people).collect(),
+            row: format!("h{history}"),
+            by: BTreeMap::new(),
+            made: Vec::new(),
+            wrote: BTreeMap::new(),
+        };
+        // What came before is no part of this one.
+        for tab in &tabs {
+            for record in shared
+                .town
+                .w
+                .mesh
+                .node(tab.node)?
+                .records(&shared.town.w.project)?
+            {
+                shared.by.insert(record.header().id(), tab.person);
+            }
+        }
+        let done = shared.run(&mut dice, tally);
+        if let Err(error) = done {
+            return Err(format!("history {history}: {error}").into());
+        }
+        let made = std::mem::take(&mut shared.made);
+        for tab in tabs.iter().skip(people) {
+            for entry in made.iter().chain(&made) {
+                hand(&mut town, tab.node, entry)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// `MYKO_UNDO_HISTORIES` sets how many histories run, `MYKO_HISTORY_THREADS` on
+/// how many threads, and `MYKO_UNDO_HISTORY_FROM` the number of the first.
+#[test]
+fn no_undo_takes_away_what_another_person_wrote() -> Outcome {
+    let histories = setting("MYKO_UNDO_HISTORIES", 400);
+    let threads = setting("MYKO_HISTORY_THREADS", 2).max(1);
+    let first = setting("MYKO_UNDO_HISTORY_FROM", 0);
+    let towns = histories.div_ceil(IN_A_TOWN);
+    let workers: Vec<_> = (0..threads)
+        .map(|thread| {
+            std::thread::spawn(move || {
+                let (mut tally, mut failures) = (Tally::new(), Vec::new());
+                for town in (0..towns).filter(|town| town.checked_rem(threads) == Some(thread)) {
+                    let from = first.saturating_add(town.saturating_mul(IN_A_TOWN));
+                    if let Err(error) = town_of_histories(from, &mut tally) {
+                        failures.push(error.to_string());
+                    }
+                }
+                (tally, failures)
+            })
+        })
+        .collect();
+    let (mut tally, mut failures) = (Tally::new(), Vec::new());
+    for worker in workers {
+        let (counted, failed) = worker.join().map_err(|_| "a worker")?;
+        for (what, times) in counted {
+            let held = tally.entry(what).or_default();
+            *held = held.saturating_add(times);
+        }
+        failures.extend(failed);
+    }
+    for (what, times) in &tally {
+        println!("  {what}: {times}");
+    }
+    let shown: Vec<_> = failures.iter().take(5).collect();
+    assert!(failures.is_empty(), "{} failed: {shown:#?}", failures.len());
     Ok(())
 }

@@ -24,5 +24,6 @@ pub use standing::{Standing, reference::standing};
 pub use state::{Alternate, Shown, shown_by};
 pub use strict::ProposalRefused;
 pub use verdict::{
-    Awaiting, ChainStop, Comparison, Fork, HeadReading, Lapse, Missing, Refusal, StoppedBy, Verdict,
+    Awaiting, ChainStop, Comparison, Fork, HeadReading, Lapse, Missing, Refusal, SessionOver,
+    StoppedBy, Verdict,
 };

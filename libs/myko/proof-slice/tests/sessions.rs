@@ -2152,6 +2152,35 @@ fn a_voter_accepts_under_the_root_of_the_entry() -> Outcome {
     Ok(())
 }
 
+/// The end of a session waits for the word of a voter, and a node holds its
+/// header alone. A word under another root is no word, so the node does not wait
+/// for what the header says.
+#[test]
+fn a_word_under_another_root_vouches_for_no_hidden_end() -> Outcome {
+    for is_under_its_root in [false, true] {
+        let mut desk = Desk::new()?;
+        let session = desk.session("tab")?;
+        let elsewhere = desk.session("other-tab")?;
+        let write = desk.write("tab", session, None, "one")?;
+        desk.hear(&write, &desk.everybody())?;
+        let (home, project) = (desk.home(), desk.w.project);
+        let [a, b, _] = desk.voters;
+        let end = Desk::removal(session, &[])?;
+        let end = desk.through(("other-tab", elsewhere), (home, None), end, |_, _| {})?;
+        let word = Statement::ProofAccepted(myko_entry::ProofAccepted {
+            entry: end.header().id(),
+        });
+        let root = if is_under_its_root { home } else { project };
+        let word = desk.forged(a, root, word)?;
+        desk.w.mesh.deliver_header(b, &end)?;
+        desk.hear(&word, &[b])?;
+        let standing = desk.w.mesh.node(b)?.standing_of(&write.header().id());
+        let lacks = standing.ok_or("the write")?.lacks;
+        assert_eq!(lacks, is_under_its_root.then(|| end.header().id()));
+    }
+    Ok(())
+}
+
 /// The voter signs its word and then something else in that place. Nobody
 /// knows which was first until most voters say so.
 #[test]
@@ -4356,6 +4385,33 @@ fn a_receipt_signer_with_no_vote_gives_an_ended_session_no_time() -> Outcome {
     desk.w.mesh.set_now(NOW + 50_001);
     desk.hear(&by_a_voter, &[b])?;
     assert!(standing(&desk, b, &in_time)?.is_settled());
+    Ok(())
+}
+
+/// A late write waits for no receipt of a signer with no vote. Its word would
+/// change nothing, so a node that holds its header lacks nothing.
+#[test]
+fn a_late_write_lacks_the_receipt_of_a_voter_and_of_nobody_else() -> Outcome {
+    let mut desk = Desk::with(Signs::Receipts)?;
+    let session = desk.session("tab")?;
+    let project = desk.w.project;
+    let [a, b, c] = desk.voters;
+    let write = desk.write("tab", session, None, "one")?;
+    desk.hear(&write, &[a, b, c])?;
+    let by_the_signer = desk.w.mesh.receipt(c, project)?;
+    let by_a_voter = desk.w.mesh.receipt(b, project)?;
+    desk.w.mesh.set_now(NOW + 50_001);
+    desk.w.mesh.expire(a)?;
+    for (receipt, is_a_voters) in [(by_the_signer, false), (by_a_voter, true)] {
+        desk.w.mesh.deliver_header(a, &receipt)?;
+        let standing = desk.w.mesh.node(a)?.standing_of(&write.header().id());
+        let standing = standing.ok_or("the write")?;
+        assert_eq!(
+            standing.verdict,
+            Verdict::NotInForce(Lapse::Expired { statement: session })
+        );
+        assert_eq!(standing.lacks, is_a_voters.then(|| receipt.header().id()));
+    }
     Ok(())
 }
 
