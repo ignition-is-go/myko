@@ -378,12 +378,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// node shows or serves: its signer has the right to write there, and
     /// nothing speaks against it.
     fn counts(&self, kept: &Kept, verdict: &Verdict) -> bool {
+        // NOTE(ts): what names a statement of another root would wait if this
+        // node did not hold that one, so it counts as if it did.
         let is_sound = matches!(
             verdict,
             Verdict::Accepted | Verdict::Withheld | Verdict::Pending(_) | Verdict::Unjudged(_)
-        )
-            // It would wait if this node did not hold the other root.
-            || self.engine.elsewhere(kept, verdict).is_some();
+        ) || self.engine.elsewhere(kept, verdict).is_some();
         is_sound && self.engine.right(kept) == Right::Yes
     }
 
@@ -391,10 +391,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// node of the owner gives is kept. The two entries that say who owns a
     /// root are taken always. Their ids are known before they come.
     fn place(&mut self, walk: &mut Walk, kept: &Kept, size: usize) -> Result<Place, JournalError> {
-        let is_founding = kept.founds.is_some_and(|root| {
-            root == walk.root || self.engine.awaits_founding(&root, Some(&walk.root))
-        });
-        if is_founding
+        // A founding comes here only when it is of the root, or when something
+        // under the root waits for it.
+        if kept.founds.is_some()
             || self.engine.lists(&walk.root, &walk.source)
             || self.counts(kept, &self.engine.would(kept).verdict)
         {
