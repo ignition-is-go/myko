@@ -1490,7 +1490,13 @@ impl History {
                 proof: None,
                 statement: Statement::Removal(end),
             };
-            let content = Content::Through(Box::new(through));
+            // The person who signed in may end it. Said as somebody who could
+            // withdraw anything, it would need a proof, and is refused.
+            let content = if self.dice.chance(80) {
+                Content::Statement(Box::new(through.statement))
+            } else {
+                Content::Through(Box::new(through))
+            };
             tally.signed_out = tally.signed_out.saturating_add(1);
             self.w.mesh.forge_in_session(session, project, &content)?
         } else {
