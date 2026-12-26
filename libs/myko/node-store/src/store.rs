@@ -83,7 +83,7 @@ pub const STALL_TIMEOUT_ENV: &str = "MYKO_NODE_STORE_STALL_TIMEOUT_SECS";
 const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(10);
 
 /// How long a flush looks for a place where no command is open, in
-/// milliseconds, and 20 when unset.
+/// milliseconds, and 5 when unset.
 ///
 /// A flush that ends there leaves every command whole after a crash. Without
 /// one for this long, it goes through the commands that run, and they are
@@ -91,8 +91,16 @@ const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(10);
 /// wait. A larger number keeps longer commands whole, and an answer that comes
 /// while such a command runs can be that much later. It is so once for each
 /// command, because one that is in parts already holds up nothing.
+///
+/// Short commands alone are answered as soon with any number. Where others have
+/// a command open all the time, each answer comes later by about this much. An
+/// answer took 2.3 ms with 0 then, 6.9 ms with 5 and 21 ms with 20 (measured,
+/// medians on a busy machine). 5 costs about two commits, and most commands
+/// that wait for nothing are shorter. One that is not, on a machine with too
+/// much to do, is in parts on the disk. That shows only when a crash comes
+/// before its end, and it is listed then.
 pub const GAP_ENV: &str = "MYKO_NODE_STORE_GAP_MS";
-const GAP_DEFAULT: Duration = Duration::from_millis(20);
+const GAP_DEFAULT: Duration = Duration::from_millis(5);
 
 /// How long a close that gave up waits for a try that is under way.
 const LAST_WAIT: Duration = Duration::from_secs(1);

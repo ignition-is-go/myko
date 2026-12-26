@@ -19,7 +19,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use basket::{InBasket, InBasketId};
@@ -33,7 +33,7 @@ use feather::InFeather;
 use myko::{
     command::{CommandContext, CommandError, CommandHandler as _},
     entities::{
-        framework_reports::SeeInterruptedCommands,
+        framework_reports::{GetInterruptedCommands, SeeInterruptedCommands},
         undo::{GetUndoTransactions, UndoTransaction},
     },
     prelude::*,
@@ -292,6 +292,11 @@ fn it_is_shown_everywhere_and_the_person_can_undo_it() {
     assert_eq!(rows, ["a", "b"]);
     assert!(!one.seen);
     assert!(life.trouble().unwrap().contains(&*one.id));
+    let reported = command(&life.server, "op", "report")
+        .exec_report(GetInterruptedCommands {})
+        .unwrap();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].id, one.id);
     assert_eq!(
         life.history("ann"),
         [("t1".into(), true), ("t0".into(), false)]
@@ -310,7 +315,18 @@ fn it_is_shown_everywhere_and_the_person_can_undo_it() {
     assert!(life.trouble().is_some());
     let error = life.see(vec!["nobody".into()]).unwrap_err();
     assert!(error.message.contains("nobody"), "{error:?}");
-    assert_eq!(life.see(vec![one.id.clone()]).unwrap(), 1);
+    // A command that runs is stored in parts too, and is not one of them.
+    life.run("ben", "t3", |ctx| {
+        set(ctx, "e", 1);
+        life.store.flush().unwrap();
+        let seen = std::thread::scope(|scope| {
+            let see = scope.spawn(|| life.see(vec![one.id.clone()]));
+            see.join().unwrap()
+        });
+        assert_eq!(seen.unwrap(), 1);
+        assert_eq!(life.only().id, one.id);
+        assert_eq!(life.trouble(), None);
+    });
     assert_eq!(life.trouble(), None);
     assert!(life.only().seen);
     let life = life.restart();
@@ -550,6 +566,35 @@ fn a_start_ends_the_delete_of_an_owner_that_was_interrupted() {
     life.close();
 }
 
+/// The command that was interrupted removed the row and made it again. What
+/// belongs to the new one stays.
+#[test]
+fn a_start_removes_nothing_of_a_row_that_was_made_again() {
+    let life = Life::open("interrupted-again");
+    let nest = InNest {
+        id: InNestId::from("n"),
+        name: "n".to_owned(),
+    };
+    life.run("ann", "made", |ctx| ctx.emit_set(&nest).unwrap());
+    let mut after = None;
+    life.run("ann", "again", |ctx| {
+        ctx.emit_del(&nest).unwrap();
+        ctx.emit_set(&nest).unwrap();
+        ctx.emit_set(&InEgg {
+            id: InEggId::from("e"),
+            nest_id: InNestId::from("n"),
+        })
+        .unwrap();
+        life.store.flush().unwrap();
+        after = Some(life.crash("interrupted-again-cut"));
+    });
+    life.close();
+    let life = after.unwrap();
+    assert_eq!(life.server.interrupted_commands().len(), 1);
+    assert_eq!((life.count("InNest"), life.count("InEgg")), (1, 1));
+    life.close();
+}
+
 /// A batch that a caller hands over as one is one item. No commit goes through
 /// it, however often somebody flushes.
 #[test]
@@ -623,6 +668,39 @@ fn a_short_command_stays_whole_unless_the_setting_is_0() {
         assert_eq!(listed, !whole);
         life.close();
     }
+}
+
+/// A long command costs the others the wait for a gap once, and not at each
+/// answer.
+#[test]
+fn a_long_command_makes_the_others_wait_once() {
+    let gap = Duration::from_millis(500);
+    let options = StoreOptions { gap, ..NO_WAIT };
+    let (store, control, path) = held::open("interrupted-once", options);
+    let life = Life::on(store, control, path);
+    life.run("ann", "long", |ctx| {
+        set(ctx, "a", 0);
+        let store = Arc::clone(&life.store);
+        let beside = held::spawn(move || {
+            let persister = store.persister();
+            let began = Instant::now();
+            for number in 0..20 {
+                let write = || persister.persist(note(&format!("n{number}"))).unwrap();
+                Operation::run(write).1.wait().unwrap();
+            }
+            began.elapsed()
+        });
+        // It goes on, so that each flush has a write of it.
+        let took = loop {
+            set(ctx, "a", 1);
+            if let Ok(took) = beside.recv_timeout(Duration::from_millis(2)) {
+                break took;
+            }
+        };
+        assert!(took >= gap, "{took:?}");
+        assert!(took < gap * 4, "{took:?}");
+    });
+    life.close();
 }
 
 /// A crash can leave a later write in one journal without an earlier one in

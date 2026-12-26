@@ -1,4 +1,5 @@
-//! A command that was answered is on the disk, and one command is one commit:
+//! A command that was answered is on the disk as a whole, and one of which a
+//! part is there without an answer is listed as interrupted:
 //! many clients load a server, which is killed at a random moment, many times
 //! over. What was answered is then compared with what the journal holds.
 //!
@@ -43,7 +44,7 @@ use myko::{
     wire::{MEvent, MEventType},
 };
 use myko_node_store::{NodeStore, StoreOptions};
-use myko_server::MykoServer;
+use myko_server::{DurableStore as _, MykoServer};
 
 mod many {
     use myko::{
@@ -93,6 +94,44 @@ mod many {
             }
             .execute(ctx.clone())?;
             ctx.exec_report(CountAllLoadRows {}).map(drop)
+        }
+    }
+
+    /// Hands over so many rows of a type of its own as one batch.
+    #[myko_command]
+    pub struct PutBatch {
+        pub rows: u64,
+    }
+
+    impl CommandHandler for PutBatch {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            let rows: Vec<_> = (0..self.rows)
+                .map(|number| super::slow::SlowRow {
+                    id: format!("batch {number}").as_str().into(),
+                    number,
+                })
+                .collect();
+            ctx.emit_set_batch(&rows)
+        }
+    }
+
+    /// Writes a row, waits, and writes another one.
+    #[myko_command]
+    pub struct PutAndWait {
+        pub id: String,
+        pub millis: u64,
+    }
+
+    impl CommandHandler for PutAndWait {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            for number in 0..2 {
+                ctx.emit_set(&super::slow::SlowRow {
+                    id: format!("{} {number}", self.id).as_str().into(),
+                    number,
+                })?;
+                std::thread::sleep(std::time::Duration::from_millis(self.millis));
+            }
+            Ok(())
         }
     }
 
@@ -381,7 +420,7 @@ fn until_answered(answered: &AtomicU64, count: u64, still: Duration) {
 /// The kill comes after a number of answers and not after a time, so a slow
 /// machine changes nothing about what the round shows.
 #[test]
-fn a_kill_loses_no_answered_command_and_leaves_no_half_of_one() {
+fn a_kill_loses_no_answered_command_and_hides_no_half_of_one() {
     let kills: u64 = std::env::var(KILLS_ENV).map_or(10, |set| set.parse().unwrap());
     run(
         "answered-kills",
@@ -397,7 +436,8 @@ fn a_kill_loses_no_answered_command_and_leaves_no_half_of_one() {
 }
 
 /// A disk that hangs answers nobody. What was answered before is there after
-/// the kill, and what was not is there as a whole or not at all.
+/// the kill, and what was not is there as a whole, or listed as interrupted, or
+/// not at all.
 #[test]
 fn a_kill_while_the_disk_hangs_loses_no_answered_command() {
     let hangs: u64 = std::env::var(HANGS_ENV).map_or(4, |set| set.parse().unwrap());
@@ -407,6 +447,14 @@ fn a_kill_while_the_disk_hangs_loses_no_answered_command() {
         |draws| Some(Duration::from_millis(draws.below(1500))),
         |_, answered| until_answered(answered, u64::MAX, Duration::from_secs(2)),
     );
+}
+
+/// The rows of the commands that a start lists as interrupted.
+fn listed(folder: &Path) -> BTreeSet<String> {
+    let store = NodeStore::open(folder).unwrap();
+    let commands = store.persister().interrupted();
+    let rows = commands.iter().flat_map(|command| &command.rows);
+    rows.map(|row| row.id.to_string()).collect()
 }
 
 fn run(
@@ -423,7 +471,7 @@ fn run(
     let draws = Draws::new(u64::from(std::process::id()));
     let mut folder = common::folder(name);
     let mut sent = Vec::new();
-    let (mut answered, mut whole, mut absent) = (0_u64, 0_u64, 0_u64);
+    let (mut answered, mut whole, mut absent, mut in_part) = (0_u64, 0_u64, 0_u64, 0_u64);
     for round in 0..kills {
         if round % KILLS_EACH == 0 {
             let _ = std::fs::remove_dir_all(&folder);
@@ -452,26 +500,31 @@ fn run(
                 sent.push((what, ok));
             }
         }
-        let mut rows = BTreeMap::<String, usize>::new();
+        let listed = listed(&folder);
+        let mut rows = BTreeMap::<String, Vec<String>>::new();
         let mut removed = BTreeSet::new();
         for (id, title) in common::changes_on_disk(&folder) {
             match title {
-                Some(title) => *rows.entry(title).or_default() += 1,
+                Some(title) => rows.entry(title).or_default().push(id),
                 None => drop(removed.insert(id)),
             }
         }
         for (what, ok) in &sent {
             match what {
                 Sent::Rows(title, count) => {
-                    let stored = rows.get(title).copied().unwrap_or(0);
+                    let ids = rows.get(title).map_or(&[][..], Vec::as_slice);
+                    let stored = ids.len();
+                    let without_an_end = ids.iter().filter(|id| listed.contains(*id)).count();
                     assert!(
                         stored > 0 || !ok,
                         "round {round}: {title} was answered and is lost"
                     );
                     assert!(
-                        stored == 0 || stored == *count,
-                        "round {round}: {stored} of the {count} rows of {title} are stored"
+                        stored == 0 || stored == *count || (!ok && without_an_end == stored),
+                        "round {round}: {stored} of the {count} rows of {title} are stored, and \
+                         {without_an_end} of them listed"
                     );
+                    in_part += u64::from(stored > 0 && stored < *count);
                     if !ok {
                         whole += u64::from(stored > 0);
                         absent += u64::from(stored == 0);
@@ -484,8 +537,9 @@ fn run(
         }
     }
     println!(
-        "{kills} kills, {CLIENTS} clients, {answered} commands answered, 0 lost, 0 in part; of \
-         those not answered {whole} were found stored and {absent} not, counted at each kill"
+        "{kills} kills, {CLIENTS} clients, {answered} commands answered, 0 lost; of those \
+         not answered {whole} were found stored, {in_part} of them in part and listed, and \
+         {absent} not, counted at each kill"
     );
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -494,7 +548,9 @@ fn run(
 /// is how many values a second a sender writes beside them that nobody waits
 /// for. `_LONG` is a command that runs all the time beside them: `other` writes
 /// rows of another type, `same` rows of the same one, and with `counted` the
-/// clients count the rows of that type as well.
+/// clients count the rows of that type as well. With `batch` it writes
+/// `_BATCH` rows once, as one batch. `_OPEN` is how many callers beside them have
+/// a command open for `_OPEN_MS` milliseconds, one after the other.
 #[test]
 #[ignore = "a measurement"]
 #[allow(clippy::too_many_lines)]
@@ -507,6 +563,11 @@ fn delay() {
     let seconds = number("SECONDS", 5);
     let long = std::env::var("MYKO_NODE_STORE_DELAY_LONG").unwrap_or_default();
     let counted = long == "counted";
+    let batch = if long == "batch" {
+        number("BATCH", 100_000)
+    } else {
+        0
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -547,8 +608,7 @@ fn delay() {
                         } else {
                             caller.call(&put)
                         };
-                        if let Err(error) = answer.unwrap() {
-                            assert!(error.contains("PutSlowly"), "{error}");
+                        if answer.unwrap().is_err() {
                             late += 1;
                         } else if counts {
                             took.push(began.elapsed());
@@ -586,6 +646,23 @@ fn delay() {
                 }
             })
         };
+        let millis = number("OPEN_MS", 10) / 2;
+        let open: Vec<_> = (0..number("OPEN", 0))
+            .map(|of| {
+                let (ends, handle) = (Arc::clone(&ends), runtime.handle().clone());
+                std::thread::spawn(move || {
+                    let _entered = handle.enter();
+                    let caller = Caller::connect(address, &AtomicBool::new(false)).unwrap();
+                    while !ends.load(Ordering::SeqCst) {
+                        let id = format!("open {of}");
+                        caller
+                            .call(&many::PutAndWait { id, millis })
+                            .unwrap()
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
         while ready.load(Ordering::SeqCst) < clients {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -598,7 +675,14 @@ fn delay() {
             std::thread::spawn(move || {
                 let _entered = handle.enter();
                 let caller = Caller::connect(address, &AtomicBool::new(false)).unwrap();
-                caller.call(&put).unwrap().unwrap();
+                if batch > 0 {
+                    std::thread::sleep(Duration::from_millis(1_500));
+                    let began = Instant::now();
+                    let answer = caller.call(&many::PutBatch { rows: batch });
+                    println!("BATCH {batch} rows: {:?} {answer:?}", began.elapsed());
+                } else {
+                    caller.call(&put).unwrap().unwrap();
+                }
             })
         });
         std::thread::sleep(Duration::from_secs(1));
@@ -612,15 +696,19 @@ fn delay() {
             late += of_it;
         }
         sender.join().unwrap();
+        for caller in open {
+            caller.join().unwrap();
+        }
         if let Some(slow) = slow {
             slow.join().unwrap();
         }
         took.sort_unstable();
         let at = |of: usize| took.get(took.len() * of / 100).copied();
         println!(
-            "DELAY round {round} clients {clients} rows {rows} median {:?} p99 {:?} rate {} late {late}",
+            "DELAY round {round} clients {clients} rows {rows} median {:?} p99 {:?} max {:?} rate {} late {late}",
             at(50),
             at(99),
+            took.last(),
             u64::try_from(took.len()).unwrap() / seconds,
         );
         drop(server);
