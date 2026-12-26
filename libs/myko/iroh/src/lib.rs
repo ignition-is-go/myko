@@ -33,6 +33,7 @@ use events::Readers;
 pub use events::{Events, Lost};
 use inbox::Inbox;
 pub use options::Options;
+pub use thread::{Stepped, Stepper};
 
 /// What this protocol is called when two endpoints agree on one.
 pub const ALPN: &[u8] = b"myko/peer/1";
@@ -186,12 +187,38 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
         + Send
         + 'static,
     ) -> Result<Self, Error> {
+        thread::start(endpoint, options, open).await
+    }
+
+    /// The same for a program with a thread that has more to do than this. That
+    /// thread calls this one and then steps the node, see [`Stepper`]. `open` runs
+    /// at once.
+    ///
+    /// `wake` is called whenever something came that the thread should not sleep
+    /// on. It is called from other threads, also between [`Stepper::rest`] and the
+    /// sleep that follows, and must end such a sleep too. It must not block, and
+    /// must not call the node.
+    ///
+    /// # Errors
+    ///
+    /// The error of `open`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when it is called outside of a tokio runtime. A thread of its own
+    /// enters one with [`tokio::runtime::Handle::enter`].
+    pub fn stepped(
+        endpoint: Endpoint,
+        options: Options,
+        wake: impl Fn() + Send + Sync + 'static,
+        open: impl FnOnce(myko_peer::Options, [u8; 16]) -> Result<Hub<J, S>, JournalError>,
+    ) -> Result<(Self, Stepper<J, S>), Error> {
         let mut run = [0; 16];
         getrandom::fill(&mut run)
             .map_err(|error| Error::Stopped(JournalError(format!("no random bytes: {error}"))))?;
         let options = options.without_zeros();
         let shared = Arc::new(Shared {
-            inbox: Inbox::new(),
+            inbox: Inbox::new(Box::new(wake)),
             readers: Readers::new(options.events),
             dialers: Mutex::new(BTreeMap::new()),
             nudges: watch::Sender::new(0),
@@ -200,7 +227,7 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
             endpoint,
             options,
         });
-        thread::start(Arc::clone(&shared), run, open).await?;
+        let stepper = Stepper::new(Arc::clone(&shared), run, open)?;
         let mut addresses = shared.endpoint.watch_addr();
         let watched = Arc::clone(&shared);
         // NOTE(ts): with other addresses of its own, a node may reach what
@@ -214,10 +241,11 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
             .watcher
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(task);
-        Ok(Self {
+        let peering = Self {
             guard: Arc::new(Guard(Arc::clone(&shared))),
             shared,
-        })
+        };
+        Ok((peering, stepper))
     }
 
     #[must_use]

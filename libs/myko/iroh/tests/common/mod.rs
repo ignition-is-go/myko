@@ -4,10 +4,14 @@
 #![allow(dead_code, clippy::panic)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -30,6 +34,7 @@ use myko_proof_slice::{EVERY_ROLE, note, relaxed};
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 pub type Outcome<T = ()> = Result<T, Failure>;
 pub type Handle = Peering<Disk, Keypair>;
+pub type TestHub = Hub<Disk, Keypair>;
 pub type TestNode = Node<Held<Disk>, Keypair>;
 
 pub const SLOW: &str = "test/slow/1";
@@ -225,8 +230,20 @@ pub async fn start(
     number: u8,
     options: Options,
 ) -> Outcome<Handle> {
+    let open = opening(folder, number);
+    Ok(match Driver::of(number) {
+        Driver::Own => Peering::start(endpoint, options, open).await?,
+        Driver::Caller => stepped(endpoint, options, open).await?.0,
+    })
+}
+
+/// Opens node `number` on the journal in `folder`, with what the tests ask it.
+pub fn opening(
+    folder: &Path,
+    number: u8,
+) -> impl FnOnce(myko_peer::Options, [u8; 16]) -> Result<TestHub, JournalError> + Send + 'static {
     let path = folder.join(format!("node-{number}.redb"));
-    Ok(Peering::start(endpoint, options, move |options, run| {
+    move |options, run| {
         let journal = RedbJournal::open(&path, myko_journal_redb::Options::default())
             .map_err(|error| myko_journal::JournalError(error.to_string()))?;
         let millis = std::fs::read_to_string(path.with_file_name(SLOW_DISK));
@@ -302,8 +319,112 @@ pub async fn start(
             }),
         );
         Ok(hub)
-    })
-    .await?)
+    }
+}
+
+/// Which thread runs the loop of a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Driver {
+    /// One of its own.
+    Own,
+    /// One that has more to do, and steps it.
+    Caller,
+}
+
+impl Driver {
+    /// `MYKO_DRIVER` says which. Without it one half of the nodes has the one and
+    /// the other half the other.
+    fn of(number: u8) -> Self {
+        match std::env::var("MYKO_DRIVER").as_deref() {
+            Ok("own") => Self::Own,
+            Ok("caller") => Self::Caller,
+            _ if number.is_multiple_of(2) => Self::Own,
+            _ => Self::Caller,
+        }
+    }
+}
+
+type Job = Box<dyn FnOnce(&mut TestHub) + Send>;
+
+/// The work of a thread that has a store too and steps the node beside that. It
+/// takes one thing in each round and stores it with what the peers brought.
+#[derive(Clone)]
+pub struct Store {
+    jobs: Arc<Mutex<VecDeque<Job>>>,
+    bell: SyncSender<()>,
+}
+
+impl Store {
+    fn next(&self) -> Option<Job> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs.pop_front()
+    }
+
+    fn leave(&self, job: Job) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs.push_back(job);
+    }
+
+    /// Runs `work` in a round. Answers once that is over, and how long it took
+    /// from now on.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut TestHub) -> T + Send + 'static,
+    ) -> Outcome<(T, Duration)> {
+        let since = std::time::Instant::now();
+        let (sender, given) = tokio::sync::oneshot::channel();
+        let job: Job = Box::new(move |hub| drop(sender.send(work(hub))));
+        self.leave(job);
+        self.bell.try_send(()).ok();
+        Ok((given.await?, since.elapsed()))
+    }
+}
+
+/// Has such a thread run a node.
+pub async fn stepped(
+    endpoint: Endpoint,
+    options: Options,
+    open: impl FnOnce(myko_peer::Options, [u8; 16]) -> Result<TestHub, JournalError> + Send + 'static,
+) -> Outcome<(Handle, Store)> {
+    let (made, handle) = tokio::sync::oneshot::channel();
+    let runtime = tokio::runtime::Handle::current();
+    // When there is one in it already, the thread wakes anyhow.
+    let (bell, queue) = sync_channel(1);
+    let store = Store {
+        jobs: Arc::default(),
+        bell: bell.clone(),
+    };
+    let own = store.clone();
+    std::thread::spawn(move || {
+        let wake = move || {
+            bell.try_send(()).ok();
+        };
+        let entered = runtime.enter();
+        let opened = Peering::stepped(endpoint, options, wake, open);
+        drop(entered);
+        let mut node = match opened {
+            Ok((handle, node)) => {
+                made.send(Ok(handle)).ok();
+                node
+            }
+            Err(error) => {
+                made.send(Err(error)).ok();
+                return;
+            }
+        };
+        loop {
+            let job = own.next();
+            let rest = node.rest();
+            if job.is_none() && !rest.is_zero() {
+                queue.recv_timeout(rest).ok();
+                continue;
+            }
+            if node.step(|hub| job.map(|job| job(hub))).is_over {
+                return;
+            }
+        }
+    });
+    Ok((handle.await??, store))
 }
 
 pub fn at(number: u8, port: u16) -> EndpointAddr {

@@ -2,8 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, atomic::AtomicUsize},
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicUsize},
 };
 
 use iroh::endpoint::Connection;
@@ -80,14 +79,15 @@ pub struct Batch<J: Journal, S: Signer> {
 
 pub struct Inbox<J: Journal, S: Signer> {
     state: Mutex<State<J, S>>,
-    bell: Condvar,
+    /// Wakes the thread that has the node, from whichever thread.
+    wake: Box<dyn Fn() + Send + Sync>,
     over: watch::Sender<bool>,
     /// The peers that are named and connected.
     pub open: watch::Sender<BTreeSet<PublicKey>>,
 }
 
 impl<J: Journal, S: Signer> Inbox<J, S> {
-    pub fn new() -> Self {
+    pub fn new(wake: Box<dyn Fn() + Send + Sync>) -> Self {
         Self {
             state: Mutex::new(State {
                 works: VecDeque::new(),
@@ -95,7 +95,7 @@ impl<J: Journal, S: Signer> Inbox<J, S> {
                 next: 0,
                 stopping: false,
             }),
-            bell: Condvar::new(),
+            wake,
             over: watch::Sender::new(false),
             open: watch::Sender::new(BTreeSet::new()),
         }
@@ -113,7 +113,7 @@ impl<J: Journal, S: Signer> Inbox<J, S> {
             state.works.push_back(work);
         }
         drop(state);
-        self.bell.notify_one();
+        (self.wake)();
     }
 
     /// Leaves a new connection. `None` when the node is gone.
@@ -130,7 +130,7 @@ impl<J: Journal, S: Signer> Inbox<J, S> {
         };
         state.lanes.insert(id, lane);
         drop(state);
-        self.bell.notify_one();
+        (self.wake)();
         Some(id)
     }
 
@@ -141,7 +141,7 @@ impl<J: Journal, S: Signer> Inbox<J, S> {
             change(state.lanes.entry(id).or_default());
         }
         drop(state);
-        self.bell.notify_one();
+        (self.wake)();
     }
 
     /// Whether the node's thread is done.
@@ -151,7 +151,7 @@ impl<J: Journal, S: Signer> Inbox<J, S> {
 
     pub fn stop(&self) {
         self.state().stopping = true;
-        self.bell.notify_one();
+        (self.wake)();
     }
 
     /// Waits until the node's thread is done.
@@ -170,20 +170,19 @@ impl<J: Journal, S: Signer> Inbox<J, S> {
         self.open.send_replace(BTreeSet::new());
     }
 
-    /// Waits until there is something, or for `most`, and takes all of it.
-    pub fn take(&self, most: Duration) -> Batch<J, S> {
-        let (mut state, _) = self
-            .bell
-            .wait_timeout_while(self.state(), most, |state| {
-                state.works.is_empty() && state.lanes.is_empty() && !state.stopping
-            })
-            .unwrap_or_else(PoisonError::into_inner);
-        let batch = Batch {
+    /// Whether nothing waits.
+    pub fn is_empty(&self) -> bool {
+        let state = self.state();
+        state.works.is_empty() && state.lanes.is_empty() && !state.stopping
+    }
+
+    /// Takes all that waits.
+    pub fn take(&self) -> Batch<J, S> {
+        let mut state = self.state();
+        Batch {
             works: std::mem::take(&mut state.works),
             lanes: std::mem::take(&mut state.lanes),
             stopping: state.stopping,
-        };
-        drop(state);
-        batch
+        }
     }
 }
