@@ -15,6 +15,12 @@
 //! hides a change of it. A node was given no content that the statements at
 //! the source did not let it read.
 //!
+//! Every node also holds entries of another root of the same owner. Each ask
+//! and each honest answer is read as well. An ask names what the asker holds
+//! under the root of the walk, or what a receipt there names, and nothing of
+//! the other root. An answer gives and names nothing that the statements at the
+//! source do not let the asker know.
+//!
 //! The owner's nodes are its voters too. While all of that goes on they decide
 //! versions of the notes and the links. A message between them is lost,
 //! repeated or late, a voter loses a commit or is stopped in the middle, and
@@ -42,7 +48,7 @@ use myko_entry::{
     Entry, EntryId, FieldEdit, FieldEdits, Finished, Grant, Holder, Lending, LendingAccepted,
     Message, Motion, NodeId, Opened, Part, Payload, Placing, PrincipalId, RecordId, RecordVersion,
     Removal, Removed, Reply, Roles, Root, Scope, Seen, Sequence, Statement, Subject, TypeName,
-    WallTime,
+    Unverified, WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{
@@ -143,8 +149,14 @@ fn change_entries<'a>(
     }
 }
 
+/// The chains and the removals that receipts name.
+#[derive(Default)]
+struct Reported(BTreeSet<ChainId>, BTreeSet<EntryId>);
+
 #[derive(Debug, Default)]
 struct Tally {
+    /// Asks that were read, each with its answer.
+    read: u64,
     histories: u64,
     walks: u64,
     cut_walks: u64,
@@ -183,6 +195,7 @@ struct Tally {
 impl Tally {
     fn add(&mut self, other: &Self) {
         for (mine, theirs) in [
+            (&mut self.read, other.read),
             (&mut self.histories, other.histories),
             (&mut self.walks, other.walks),
             (&mut self.cut_walks, other.cut_walks),
@@ -252,6 +265,14 @@ struct History {
     /// forked and a node with a fork writes nothing.
     stranded: BTreeSet<(RecordId, RecordVersion)>,
     trace: Vec<String>,
+    /// The root of every chain that any node here has.
+    roots: BTreeMap<ChainId, Root>,
+    /// The other root.
+    elsewhere: Option<Root>,
+    /// Who lied to whom. It can have given what it does not hold.
+    lied: Vec<(Who, Who)>,
+    /// The asks and the answers that were read.
+    read: u64,
 }
 
 fn link() -> TypeName {
@@ -384,6 +405,10 @@ impl History {
             finished: BTreeMap::new(),
             stranded: BTreeSet::new(),
             trace: Vec::new(),
+            roots: BTreeMap::new(),
+            elsewhere: None,
+            lied: Vec::new(),
+            read: 0,
             w,
         };
         for entry in history
@@ -407,7 +432,241 @@ impl History {
         for who in history.partial().into_iter().chain([relay]) {
             history.rescope(who)?;
         }
+        history.write_elsewhere(seed.is_multiple_of(2))?;
         Ok(history)
+    }
+
+    /// Has the owner's nodes write under another root, and the nodes that know
+    /// the owner hold all of it. With `all_know` the others hold it too, and a guest
+    /// writes there. They know the owner from the start then.
+    fn write_elsewhere(&mut self, all_know: bool) -> Outcome {
+        let [a, b, c] = self.servers;
+        let owner = self.w.owner;
+        let mesh = &mut self.w.mesh;
+        let (thing, founding) = mesh.found_thing(a, owner, &note())?;
+        let root = Root::Thing(thing);
+        self.elsewhere = Some(root);
+        let guest = self.guests[0];
+        let knows = self.w.foundings[0].clone();
+        for who in [b, c, self.phone]
+            .into_iter()
+            .chain(all_know.then_some(guest))
+        {
+            mesh.node_mut(who)?.want(root, [Part::All])?;
+            mesh.deliver(who, &founding)?;
+            mesh.deliver(who, &knows)?;
+        }
+        let grant = mesh.grant(a, root, guest, "x")?;
+        let mut all = vec![founding, grant.clone()];
+        for who in [a, b, c, self.phone, a, b] {
+            all.push(mesh.write(who, root, "x", "title", b"elsewhere")?);
+        }
+        if all_know {
+            mesh.deliver(guest, &grant)?;
+            let draft = myko_proof_slice::relaxed("x", "title", b"elsewhere")?;
+            all.push(mesh.write_under(guest, &grant, root, &draft)?);
+        }
+        all.insert(1, knows);
+        let everyone: Vec<_> = self
+            .everyone()
+            .into_iter()
+            .chain([self.relay, self.lent, self.stranger])
+            .collect();
+        let holders: Vec<_> = if all_know {
+            everyone.clone()
+        } else {
+            vec![a, b, c, self.phone, self.relay]
+        };
+        for who in holders {
+            let mesh = &mut self.w.mesh;
+            mesh.node_mut(who)?.want(root, [Part::All])?;
+            for entry in &all {
+                mesh.deliver(who, entry)?;
+            }
+        }
+        let principals = self
+            .made
+            .values()
+            .filter_map(|entry| entry.header().founds());
+        let roots: BTreeSet<_> = principals.chain([root, self.w.project]).collect();
+        for who in everyone {
+            let key = self.w.mesh.node(who)?.key();
+            for root in &roots {
+                self.roots.insert(ChainId::of(&key, root), *root);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails when an ask or an honest answer names something that the one who
+    /// gets it may not know. `may` is what `to` may read at `from`.
+    fn check_said(
+        &mut self,
+        from: Who,
+        to: Who,
+        ask: &Ask,
+        reply: &Reply,
+        may: &[Part],
+    ) -> Outcome {
+        self.read = self.read.saturating_add(1);
+        self.check_ask(from, to, ask)
+            .and_then(|()| self.check_reply(from, to, ask, reply, may))
+            .map_err(|failure| {
+                format!("{failure}, in what {to:?} asked {from:?}: {ask:?} {reply:?}").into()
+            })
+    }
+
+    /// The chain of each entry of the project that `who` holds, and what the
+    /// receipts there name.
+    fn known_at(&self, who: Who) -> Outcome<(BTreeMap<EntryId, ChainId>, Reported)> {
+        let (mut held, mut reported) = (BTreeMap::new(), Reported::default());
+        for record in self.w.mesh.node(who)?.journal().records() {
+            let header = record.header();
+            if self.roots.get(&header.chain()) != Some(&self.w.project) {
+                continue;
+            }
+            held.insert(header.id(), header.chain());
+            if let Delivery::Full(entry) = record.delivery()
+                && let Some(Content::Receipt(receipt)) = content_of(entry)
+            {
+                reported
+                    .0
+                    .extend(receipt.heads().iter().map(|head| head.chain));
+                reported.1.extend(receipt.removals());
+            }
+        }
+        Ok((held, reported))
+    }
+
+    fn check_ask(&self, from: Who, to: Who, ask: &Ask) -> Outcome {
+        let (held, reported) = self.known_at(to)?;
+        let chains: BTreeSet<_> = held.values().copied().collect();
+        match ask {
+            Ask::Entries {
+                after, until, tips, ..
+            } => {
+                if let Some((chain, id)) =
+                    tips.iter().find(|(chain, id)| held.get(id) != Some(chain))
+                {
+                    return Err(format!("it lists {id} of {chain}").into());
+                }
+                if until.is_some_and(|until| !chains.contains(&until)) {
+                    return Err("it goes up to a chain that it holds nothing of".into());
+                }
+                let theirs: BTreeSet<_> = self.known_at(from)?.0.into_values().collect();
+                if !self.lied.contains(&(from, to))
+                    && after
+                        .is_some_and(|after| !chains.contains(&after) && !theirs.contains(&after))
+                {
+                    return Err("it goes on after a chain that neither of the two holds".into());
+                }
+            }
+            Ask::Named {
+                runs, lacks, rests, ..
+            } => {
+                let is_known =
+                    |chain: &ChainId| chains.contains(chain) || reported.0.contains(chain);
+                if let Some((chain, _)) = runs.iter().find(|(chain, _)| !is_known(chain)) {
+                    return Err(format!("it names {chain}").into());
+                }
+                let is_named = |id: &&EntryId| held.contains_key(*id) || reported.1.contains(*id);
+                if let Some(id) = lacks.iter().find(|id| !is_named(id)) {
+                    return Err(format!("it lacks {id}").into());
+                }
+                if let Some(id) = rests.iter().find(|id| !held.contains_key(*id)) {
+                    return Err(format!("it asks what {id} rests on").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_reply(&self, from: Who, to: Who, ask: &Ask, reply: &Reply, may: &[Part]) -> Outcome {
+        if may.is_empty() {
+            return match reply {
+                Reply::Nothing => Ok(()),
+                _ => Err("it answers who may read nothing".into()),
+            };
+        }
+        let held = self.known_at(from)?.0;
+        let (entries, heads) = match reply {
+            Reply::Nothing => return Ok(()),
+            Reply::Entries { entries, heads, .. } => (entries, heads),
+            Reply::Named {
+                entries,
+                by,
+                labels,
+                ..
+            } => {
+                let reads_every = |part: &Part| matches!(part, Part::All | Part::Of(Scope::Root));
+                if !labels.is_empty() && !may.iter().any(reads_every) {
+                    return Err("it says what a header changes".into());
+                }
+                (entries, by)
+            }
+        };
+        if let Some(head) = heads
+            .iter()
+            .find(|head| held.get(&head.entry) != Some(&head.chain))
+        {
+            return Err(format!("it names {head:?}").into());
+        }
+        let mut whole = BTreeSet::new();
+        let mut shown = BTreeSet::new();
+        for bytes in entries {
+            let given = Unverified::decode(bytes)?;
+            let header = given.header();
+            if header.founds().is_some() {
+                continue;
+            }
+            if held.get(&header.id()) != Some(&header.chain()) {
+                return Err(format!("it gives {} of another root", header.id()).into());
+            }
+            shown.insert(header.chain());
+            if given.is_full() {
+                whole.insert(header.id());
+            }
+        }
+        let mut bases = full(&self.w, to)?;
+        bases.extend(&whole);
+        self.check_content(from, to, &whole, &bases, may)?;
+        if let Ask::Entries { tips, .. } = ask {
+            for chain in shown {
+                if !tips.iter().any(|(of, _)| *of == chain) && !self.is_for(from, &chain, may)? {
+                    return Err(format!("it tells of {chain}, which has nothing for it").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `chain` has something, by what `from` holds, for one that may
+    /// read `may`, or something that `from` cannot rule out.
+    fn is_for(&self, from: Who, chain: &ChainId, may: &[Part]) -> Outcome<bool> {
+        let mut numbers = BTreeSet::new();
+        for record in self.w.mesh.node(from)?.journal().records() {
+            if record.header().chain() != *chain {
+                continue;
+            }
+            // A fork: no number tells the branches apart.
+            if !numbers.insert(record.header().number()) {
+                return Ok(true);
+            }
+            let Delivery::Full(entry) = record.delivery() else {
+                return Ok(true);
+            };
+            let Some(change) = change_of(entry) else {
+                return Ok(true);
+            };
+            if &*change.ty.package == myko_entry::CONTROL
+                || may
+                    .iter()
+                    .any(|part| part_has(part, &change, &|_| BTreeSet::new()))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Those that copy some parts.
@@ -654,6 +913,7 @@ impl History {
     /// about what a header hides, so it lies about the rest alone.
     fn lie(&mut self, walk: &mut Walk, from: Who, to: Who, room: usize) -> Outcome<Option<usize>> {
         let is_believed = self.is_listed(from);
+        self.lied.push((from, to));
         let stray = self.stray()?;
         // A node of the owner says by giving an entry that its chain counts,
         // and nobody can explain one of the stranger, or of a lender whose
@@ -674,7 +934,9 @@ impl History {
         }
         let parts = [self.part()?, self.part()?];
         let dice = &mut self.dice;
-        let lie = |_: &Ask, reply: &mut Reply| {
+        let mut said = None;
+        let lie = |ask: &Ask, reply: &mut Reply| {
+            said = Some((ask.clone(), reply.clone()));
             let heads: Vec<_> = others
                 .iter()
                 .chain([&stray])
@@ -747,6 +1009,10 @@ impl History {
             .w
             .mesh
             .step_changed(walk, from, to, room, |_| (), lie)?;
+        if let Some((ask, reply)) = said {
+            let may = self.may_read(from, to)?;
+            self.check_said(from, to, &ask, &reply, &may)?;
+        }
         Ok(taken.map(|taken| taken.len()))
     }
 
@@ -1008,6 +1274,9 @@ impl History {
             if !is_accepted && record.shelf != Shelf::Held {
                 continue;
             }
+            if self.roots.get(&entry.header().chain()) == self.elsewhere.as_ref() {
+                continue;
+            }
             let Some(Content::Statement(statement)) = content_of(entry) else {
                 continue;
             };
@@ -1214,10 +1483,22 @@ impl History {
     /// Fails when `to` was given content that the statements at `from` did
     /// not let it read.
     fn check_given(&self, from: Who, to: Who, had: &BTreeSet<EntryId>, may: &[Part]) -> Outcome {
-        let node = self.w.mesh.node(to)?;
-        let id = node.id();
         let full = full(&self.w, to)?;
-        let bases: BTreeSet<_> = full
+        let new: BTreeSet<_> = full.difference(had).copied().collect();
+        self.check_content(from, to, &new, &full, may)
+    }
+
+    /// The same for the entries `given`, when `to` holds `whole` with them.
+    fn check_content(
+        &self,
+        from: Who,
+        to: Who,
+        given: &BTreeSet<EntryId>,
+        whole: &BTreeSet<EntryId>,
+        may: &[Part],
+    ) -> Outcome {
+        let id = self.w.mesh.node(to)?.id();
+        let bases: BTreeSet<_> = whole
             .iter()
             .filter_map(|id| change_of(self.made.get(id)?))
             .filter_map(|change| match change.by {
@@ -1225,7 +1506,7 @@ impl History {
                 ActsBy::Designation(_) => None,
             })
             .collect();
-        for given in full.difference(had) {
+        for given in given {
             let entry = self.made_as(given)?;
             let allowed = match content_of(entry) {
                 Some(Content::Change(change)) => {
@@ -1337,7 +1618,9 @@ impl History {
     /// answer with, as after a commit that said it failed.
     fn adopt(&mut self, who: Who) -> Outcome {
         for record in self.w.mesh.node(who)?.journal().records() {
-            if let Delivery::Full(entry) = record.delivery() {
+            if let Delivery::Full(entry) = record.delivery()
+                && self.roots.get(&entry.header().chain()) == Some(&self.w.project)
+            {
                 let id = entry.header().id();
                 self.made.entry(id).or_insert_with(|| entry.clone());
             }
@@ -1666,6 +1949,8 @@ impl History {
             self.note(format!("{to:?} asks {from:?} for {room}"));
             let may = self.may_read(from, to)?;
             let reply = self.w.mesh.node_mut(from)?.serve(&asker, &ask, room)?;
+            let (ask, said) = (Ask::decode(&ask)?, Reply::decode(&reply)?);
+            self.check_said(from, to, &ask, &said, &may)?;
             flight.reply = Some((reply, may));
         }
         self.flights.push(flight);
@@ -1688,7 +1973,15 @@ impl History {
             let taken = if lies {
                 self.lie(walk, from, to, room)?
             } else {
-                let taken = self.w.mesh.step(walk, from, to, room, |_| ())?;
+                let mut said = None;
+                let read = |ask: &Ask, reply: &mut Reply| {
+                    said = Some((ask.clone(), reply.clone()));
+                };
+                let mesh = &mut self.w.mesh;
+                let taken = mesh.step_changed(walk, from, to, room, |_| (), read)?;
+                if let Some((ask, reply)) = said {
+                    self.check_said(from, to, &ask, &reply, &may)?;
+                }
                 taken.map(|taken| taken.len())
             };
             let Some(taken) = taken else {
@@ -2171,6 +2464,7 @@ fn run(number: u64, tally: &mut Tally) -> Outcome {
     }
     let outcome = outcome.and_then(|()| history.finish(tally));
     tally.histories = tally.histories.saturating_add(1);
+    tally.read = tally.read.saturating_add(history.read);
     outcome.map_err(|failure| {
         format!(
             "history {number}, size {size}\n  {}\n{failure}",
