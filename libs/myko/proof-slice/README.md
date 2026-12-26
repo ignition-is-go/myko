@@ -1714,6 +1714,26 @@ These 45 rules came with the ends that a receipt names and with undo by package 
 | Undo: an older value below is emptied unasked | `an_older_value_below_a_change_keeps_nobody_from_undoing_it` |
 | Undo: an older value of a collision is copied | `an_older_value_of_two_is_not_written_at_the_level` |
 
+These 15 came with the rule that an undo leaves what another person wrote, and with a review that broke five rules no test held. They are the first six, where a grant to read is two. Each was broken alone in the same way, and each made a test fail (measured).
+
+| Broken | A test that fails |
+| --- | --- |
+| An acceptance under any root counts for a hidden end | `a_word_under_another_root_vouches_for_no_hidden_end` |
+| A late write waits for the receipt of a signer with no vote | `a_late_write_lacks_the_receipt_of_a_voter_and_of_nobody_else` |
+| A grant to read lists a right to write | `a_grant_to_read_gives_a_session_nothing_to_write` |
+| A change names a grant to read | `a_grant_to_read_gives_a_session_nothing_to_write` |
+| Undo: the row is not compared before it is written | `an_undo_that_wrote_more_than_it_took_back_is_named_when_it_is_in_the_way` |
+| Undo: a finish names a part of another chain | `a_part_from_another_chain_is_no_part` |
+| Undo: an undo by anybody is in nobody's way | `what_somebody_else_wrote_since_is_in_the_way` |
+| Undo: an undo replaces what others wrote at the same time | `an_undo_leaves_what_another_person_undid_at_the_same_time` |
+| Undo: the displayed side is written though it stands | `an_undo_leaves_what_another_person_undid_at_the_same_time` |
+| Undo: another person's undo with the same value is never in the way | `an_undo_leaves_a_value_that_another_person_wrote_at_the_same_time` |
+| Undo: another person's undo with the same value is always in the way | `an_undo_leaves_what_another_person_undid_at_the_same_time` |
+| Undo: an undo that changes no field is an error | `a_removal_that_shows_nothing_can_be_undone` |
+| Undo: a row is taken from under what another person wrote | `a_row_that_another_person_wrote_in_at_the_same_time_is_not_taken_from_under_it` |
+| A session that the owner ended is signed out | `an_undo_in_a_session_that_is_over_says_why` |
+| A session that was ended is out of time | `an_undo_in_a_session_that_is_over_says_why` |
+
 20,000 random histories of sessions with undo (seeds 100000 to 119999) ran with no disagreement, 2,000 of them on redb, where 6,095 commits failed on purpose (measured). In each every node lists what two people did, and the list is compared with `src/plain_undo.rs`, which shares no code with the reader. A signer without a vote signs about a third of the receipts under the owner's roots (read from code). In a quarter of the histories a browser's node undoes for real: 3,609 transactions and 2,134 undos were undone, and 2,459 commits failed in between.
 
 Before undo, 19,800 random histories of sessions (seeds 30000 to 49799) ran on the merged code, 1,980 of them on redb, where 5,696 commits failed on purpose (measured). In each a voter signs real receipts, 113,342 in all, and they are compared with `plain.rs`. Two histories disagreed. In both the node was right and `finality.rs` did not know a reason for an answer to open again. It knows them now, and both seeds pass.

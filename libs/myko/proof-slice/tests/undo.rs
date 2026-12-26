@@ -988,6 +988,8 @@ fn a_part_from_another_chain_is_no_part() -> Outcome {
     let mut done = Vec::new();
     for (name, login) in [("one", 0), ("other", 2)] {
         let tab = town.sign_in(name, 0, login)?;
+        // A node reads no chain of which it holds nothing but a header.
+        town.edit(tab, "first", vec![set(note(), name, &[("body", "0")])?])?;
         let parts = town.write(tab, "edit", vec![set(note(), name, &[("title", "1")])?])?;
         done.push((tab, parts));
     }
@@ -995,6 +997,7 @@ fn a_part_from_another_chain_is_no_part() -> Outcome {
     let [one, other] = &done[..] else {
         return Err("two people".into());
     };
+    town.share(&[one.0.node, other.0.node])?;
     for ((tab, parts), (_, theirs)) in [(one, other), (other, one)] {
         let voter = town.w.mesh.clone_machine(town.voter)?;
         let theirs = theirs.first().ok_or("a change")?;
@@ -1006,7 +1009,7 @@ fn a_part_from_another_chain_is_no_part() -> Outcome {
         town.w.mesh.deliver(voter, &said)?;
         let list = town.list(voter, tab.person)?;
         let refused: Vec<_> = list.iter().map(|done| &done.refused).collect();
-        assert_eq!(refused, [&None]);
+        assert_eq!(refused, [&None, &None]);
     }
     Ok(())
 }
@@ -2044,9 +2047,12 @@ struct Shared<'a> {
     wrote: BTreeMap<String, String>,
 }
 
+/// A field, the entry of a value in it, and the value.
+type Standing = (&'static str, EntryId, Option<Vec<u8>>);
+
 impl Shared<'_> {
     /// What stands in each field at `tab`, as its writer and its value.
-    fn standing(&self, tab: Tab) -> Outcome<BTreeSet<(&'static str, EntryId, Option<Vec<u8>>)>> {
+    fn standing(&self, tab: Tab) -> Outcome<BTreeSet<Standing>> {
         let node = self.town.w.mesh.node(tab.node)?;
         let row = Subject::Entity(self.row.as_str().into());
         Ok(FIELDS
