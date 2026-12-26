@@ -28,7 +28,8 @@ use myko_server::{DurableStore as _, MykoServer};
 const PATIENT: StoreOptions = StoreOptions {
     max_pending: None,
     retry_delay: Duration::from_millis(5),
-    flush_limit: None,
+    // Nobody waits for ever when a flush never comes.
+    flush_limit: Some(LIMIT),
     stall_limit: None,
     gap: Duration::from_millis(20),
 };
@@ -146,8 +147,13 @@ fn a_command_whose_whole_takes_long_is_one_commit() {
 /// before it answers.
 #[test]
 fn a_command_whose_whole_ends_its_transaction_is_not_cut_after_it() {
-    let (store, control, path) = open("kept-ended-whole", PATIENT);
+    let options = StoreOptions {
+        gap: LIMIT * 10,
+        ..PATIENT
+    };
+    let (store, control, path) = open("kept-ended-whole", options);
     let before = store.status().commits;
+    let from = control.committed();
     let persister = store.persister();
     let ((), unstored) = Operation::run(|| {
         persister.begin_whole();
@@ -156,13 +162,21 @@ fn a_command_whose_whole_ends_its_transaction_is_not_cut_after_it() {
         persister
             .end_whole(Some(("undo", &UserId::from("ann"))))
             .unwrap();
-        control.until_committed(control.committed() + 1);
-        std::thread::sleep(PATIENT.gap * 5);
+        // It does not look for a gap either.
+        control.until_committed(from + 1);
     });
     unstored.wait().unwrap();
     assert_eq!(control.ids(), ["w1"]);
     assert_eq!(store.status().commits, before + 1);
-    // What it writes after that is a part of its own.
+    drop(persister);
+    close(store, &path);
+}
+
+/// What it writes after that is a part of its own.
+#[test]
+fn what_a_command_writes_after_its_transaction_ended_is_listed_alone() {
+    let (store, control, path) = open("kept-after-whole", PATIENT);
+    let persister = store.persister();
     let (cut, unstored) = Operation::run(|| {
         persister.begin_whole();
         persister.persist(note("w2")).unwrap();
@@ -174,7 +188,7 @@ fn a_command_whose_whole_ends_its_transaction_is_not_cut_after_it() {
         *control.ends().last().unwrap()
     });
     unstored.wait().unwrap();
-    let (half, half_path) = cut_at(&control, &path, cut, "kept-ended-whole-cut");
+    let (half, half_path) = cut_at(&control, &path, cut, "kept-after-whole-cut");
     let after = open_again(&half, &half_path, PATIENT);
     let listed = after.persister().interrupted();
     assert_eq!(listed.len(), 1);

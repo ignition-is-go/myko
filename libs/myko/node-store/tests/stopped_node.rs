@@ -182,6 +182,10 @@ fn with_a_grant(name: &str, ends: WallTime) -> (Arc<NodeStore>, Arc<Control>, Pa
     (store, control, path)
 }
 
+/// How long a grant stands, in milliseconds. A store must open before its end,
+/// also on a disk with much to do.
+const GRANT: u64 = 4000;
+
 fn now() -> WallTime {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     WallTime(u64::try_from(since.as_millis()).unwrap())
@@ -201,7 +205,7 @@ fn until(what: &str, done: impl Fn() -> bool) {
 #[test]
 fn a_node_that_stops_in_a_write_is_opened_again_and_each_write_lands_once() {
     for reads_each_open in 0..12 {
-        let ends = WallTime(now().0 + 1500);
+        let ends = WallTime(now().0 + GRANT);
         let (store, control, path) = with_a_grant("node-stops", ends);
         let _release = Release(Arc::clone(&control));
         let persister = store.persister();
@@ -282,7 +286,7 @@ fn a_node_that_stops_in_a_group_leaves_no_part_of_it() {
     const COUNT: usize = 1500;
     let ids: Vec<String> = (0..COUNT).map(|at| format!("n{at}")).collect();
     for (early, reads_each_open) in [(0, None), (5, Some(0)), (15, Some(3)), (30, None)] {
-        let ends = WallTime(now().0 + 1500);
+        let ends = WallTime(now().0 + GRANT);
         let (store, control, path) = with_a_grant("node-stops-in-group", ends);
         let _release = Release(Arc::clone(&control));
         let persister = store.persister();
@@ -342,34 +346,37 @@ fn a_node_that_stops_in_a_group_leaves_no_part_of_it() {
     }
 }
 
-/// The write that stops the node is in the middle of a batch. What is built
-/// before it is not built again.
+/// The grant ends while a long batch is built, and that stops the node. What
+/// is built before is not built again.
 #[test]
 fn a_batch_that_is_built_in_two_tries_has_each_write_once() {
-    let ends = WallTime(now().0 + 1500);
+    const COUNT: usize = 10_000;
+    let ends = WallTime(now().0 + GRANT);
     let (store, control, path) = with_a_grant("node-stops-in-batch", ends);
     let _release = Release(Arc::clone(&control));
     let persister = store.persister();
-    until("the grant did not end", || now() > ends);
-    control.set(|disk| disk.reads_left = Some(0));
-    let ids = ["b1", "b2", "mine", "b3"];
-    let writes = ids.map(|id| GroupedWrite {
+    // The same value again would change nothing, so each row has two.
+    let ids: Vec<_> = (0..COUNT * 2).map(|at| format!("b{}", at / 2)).collect();
+    let writes = ids.iter().enumerate().map(|(at, id)| GroupedWrite {
         record: EventRecord {
-            event: titled(id, "batch"),
+            event: titled(id, if at % 2 == 0 { "one" } else { "two" }),
             provenance: None,
         },
         preview: None,
     });
-    persister.persist_batch(writes.into()).unwrap();
+    let writes: Vec<_> = writes.collect();
+    control.set(|disk| disk.reads_left = Some(0));
+    let early = 200;
+    assert!(now().0 + early < ends.0, "the grant ended before the test");
+    until("the time did not come", || now().0 + early >= ends.0);
+    persister.persist_batch(writes).unwrap();
     until("the node did not stop", || store.status().failure.is_some());
-    let from = control.committed();
     control.set(|disk| disk.reads_left = None);
     until("the store did not go on", || store.flush().is_ok());
-    assert!(control.committed() > from);
-    // The first one is of the start.
     let held = common::changed_ids(&control.records());
-    let held: Vec<_> = held.into_iter().filter(|id| id != "theirs").collect();
-    assert_eq!(held, ["mine", "b1", "b2", "mine", "b3"]);
+    let held: Vec<_> = held.into_iter().filter(|id| id.starts_with('b')).collect();
+    assert_eq!(held.len(), ids.len());
+    assert!(held == ids, "not in their order");
     store.close().unwrap();
     drop((persister, store));
     std::fs::remove_dir_all(&path).unwrap();
@@ -527,7 +534,7 @@ fn deletes_and_updates_that_wait_for_the_disk_each_land_once() {
 #[test]
 fn a_delete_that_meets_a_stopped_node_is_not_dropped() {
     for stored in [true, false] {
-        let ends = WallTime(now().0 + 1500);
+        let ends = WallTime(now().0 + GRANT);
         let (store, control, path) = with_a_grant("delete-stops", ends);
         let _release = Release(Arc::clone(&control));
         let persister = store.persister();
