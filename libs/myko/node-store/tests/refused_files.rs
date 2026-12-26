@@ -125,35 +125,54 @@ fn a_journal_that_is_gone_is_not_replaced_by_an_empty_one() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// Layout 2 had no notes, layout 3 was two forms of them, layout 4 held changes
-/// that did not name their transaction, and layout 5 receipts that named no
-/// removal. Layout 6 held changes that no session made. Layout 7 is another
-/// unit's. Layout 8 held changes whose undo in a session cannot name its
-/// entries.
+/// Layout 2 had no notes, layouts 3 to 5 were forms of them built apart, and
+/// the changes in some of those did not name their transaction. Layout 6 was
+/// two forms again, with receipts that name removals and with notes of walks.
+/// Layout 7 was from before browser sign-in.
 #[test]
 fn a_journal_of_an_older_layout_is_refused_by_name_and_left_as_it_was() {
     let folder = written("older-layout");
-    for older in 1..10_u32 {
-        let db = redb::Database::create(folder.join("journal.redb")).unwrap();
-        let txn = db.begin_write().unwrap();
-        txn.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
-            .unwrap()
-            .insert("layout", older.to_be_bytes().as_slice())
-            .unwrap();
-        txn.commit().unwrap();
-        drop(db);
-        let before = files(&folder);
-        let refused = refusal(&folder);
-        assert!(
-            refused.contains("journal.redb did not open")
-                && refused.contains(&format!(
-                    "layout version {older}, and this build knows only 10"
-                )),
-            "{refused}"
+    for older in 1..myko_journal_redb::LAYOUT {
+        let says = format!(
+            "layout version {older}, and this build knows only {}",
+            myko_journal_redb::LAYOUT
         );
-        assert_eq!(files(&folder), before);
+        refuses_layout(&folder, older, &says);
     }
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_journal_of_a_trial_build_is_refused_by_name_and_left_as_it_was() {
+    let folder = written("trial-layout");
+    for trial in 8..=10 {
+        let says = format!("a trial build of browser sign-in, with trial layout {trial}");
+        refuses_layout(&folder, trial, &says);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Gives the journal in `folder` the layout number, as a build that wrote no
+/// mark did, and expects the store to refuse it and to change no file.
+fn refuses_layout(folder: &Path, layout: u32, says: &str) {
+    let db = redb::Database::create(folder.join("journal.redb")).unwrap();
+    let txn = db.begin_write().unwrap();
+    {
+        let table = redb::TableDefinition::<&str, &[u8]>::new("meta");
+        let mut meta = txn.open_table(table).unwrap();
+        meta.remove("mark").unwrap();
+        meta.insert("layout", layout.to_be_bytes().as_slice())
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+    let before = files(folder);
+    let refused = refusal(folder);
+    assert!(
+        refused.contains("journal.redb did not open") && refused.contains(says),
+        "{refused}"
+    );
+    assert_eq!(files(folder), before);
 }
 
 /// The file is damaged while the store runs, and a commit fails, so the store

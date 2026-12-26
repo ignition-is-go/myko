@@ -1453,8 +1453,8 @@ fn signed_for<J: Journal, S: Signer>(
         })
         .map(|one| one.header().id())
         .filter(|id| {
-            node.standing_of(id)
-                .is_some_and(|standing| standing.verdict == Verdict::Accepted)
+            matches!(node.standing_of(id), Ok(Some(standing))
+                if standing.verdict == Verdict::Accepted)
         })
         .collect();
     found.sort_unstable();
@@ -1473,7 +1473,7 @@ fn lists<J: Journal, S: Signer>(
     let mut failures = Vec::new();
     let (roots, people) = history;
     for root in roots {
-        let level = |package: &str| Some(node.majors(root, package)?.0);
+        let level = |package: &str| Some(node.majors(root, package).ok()??.0);
         let plain = PlainUndo::of(set, now, providers, *root, level);
         for person in people {
             let mut listed = BTreeMap::new();
@@ -1544,7 +1544,7 @@ fn against_plain(
     }
     let set = disk(mesh, at)?;
     for (id, plainly) in plain_with(&set, mesh.now(), providers) {
-        let node = mesh.node(at)?.standing_of(&id);
+        let node = mesh.node(at)?.standing_of(&id)?;
         if node.as_ref().map(Plain::of) != Some(plainly) {
             failures.push(format!("{id}: plainly {plainly:?}, the node {node:?}"));
         }
@@ -1563,7 +1563,7 @@ fn against_plain(
     }
     for id in sessions {
         let plainly = session_holds(&set, mesh.now(), providers, *id);
-        if mesh.node(at)?.session(id).is_some() != plainly {
+        if mesh.node(at)?.session(id)?.is_some() != plainly {
             failures.push(format!("session {id}: plainly holds {plainly}"));
         }
     }
@@ -1631,7 +1631,7 @@ fn judge_proofs(history: &mut History, at: Who, tally: &mut Tally) -> Outcome<Ve
         history.w.mesh.set_now(now);
         for (entry, _) in &history.proven {
             let plainly = voter_accepts(&set, WallTime(now), &history.providers, *entry);
-            let stands = history.w.mesh.node(at)?.standing_of(entry);
+            let stands = history.w.mesh.node(at)?.standing_of(entry)?;
             let said = history.w.mesh.node_mut(at)?.accept_proof(entry);
             let theirs = Verdict::Refused(Refusal::NotTheirStatement);
             let would = matches!(&said, Err(WriteError::NotAccepted(why)) if *why == theirs)
@@ -1686,7 +1686,7 @@ fn real_receipts(
             let stops = history.w.mesh.node(who)?.receipt_stops(&root)?;
             let entry = match history.w.mesh.receipt(who, root) {
                 Ok(entry) => entry,
-                Err(_) if history.w.mesh.node(who)?.is_frozen(&key) => return Ok(failures),
+                Err(_) if history.w.mesh.node(who)?.is_frozen(&key)? => return Ok(failures),
                 Err(error) => return Err(error),
             };
             let Opened::Content(Content::Receipt(receipt)) = entry.open()? else {
@@ -1818,7 +1818,7 @@ fn held_back(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Outco
         failures.extend(still_there(history, &nodes, (&confirmed, is_shown), tally)?);
         for (at, signer) in nodes.iter().enumerate() {
             let key = history.key(at)?.public();
-            if history.w.mesh.node(*signer)?.is_frozen(&key) {
+            if history.w.mesh.node(*signer)?.is_frozen(&key)? {
                 continue;
             }
             for root in history.roots.clone().into_iter().take(3) {
@@ -1860,7 +1860,7 @@ fn covered(history: &History, signer: Who, receipt: &Entry) -> Outcome<Vec<Confi
         let standing = node.standing_of(&wrote.entry);
         // One that waits for more than the receipt is not confirmed yet.
         if let Some(head) = head
-            && standing.is_some_and(|standing| standing.is_settled())
+            && standing?.is_some_and(|standing| standing.is_settled())
         {
             found.push(Confirmed {
                 entry: wrote.entry,
@@ -1927,7 +1927,7 @@ fn still_there(
                 continue;
             }
             // A receipt says nothing before every entry of its chain is here.
-            let receipt = node.standing_of(&one.receipt).ok_or("a held receipt")?;
+            let receipt = node.standing_of(&one.receipt)?.ok_or("a held receipt")?;
             if !receipt.in_chain {
                 tally.count(if is_shown {
                     "held back: a receipt that waits for its chain at the end"
@@ -1936,7 +1936,7 @@ fn still_there(
                 });
                 continue;
             }
-            let standing = node.standing_of(&one.entry).ok_or("a held entry")?;
+            let standing = node.standing_of(&one.entry)?.ok_or("a held entry")?;
             // Nor does it say anything of a chain whose head it names and this
             // node lacks. The change is shown again when that head arrives.
             if !is_shown
@@ -1949,7 +1949,8 @@ fn still_there(
             match &standing.verdict {
                 Verdict::Accepted => {
                     let session = history.wrote.iter().find(|made| made.entry == one.entry);
-                    let is_over = session.is_some_and(|made| node.session(&made.session).is_none());
+                    let is_over =
+                        session.is_some_and(|made| matches!(node.session(&made.session), Ok(None)));
                     tally.count(if is_over {
                         "held back: still there, and the session is over"
                     } else {
@@ -2134,14 +2135,14 @@ fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec
     let mut compare = |node: &Node<RedbJournal, Keypair>, now: u64| -> Outcome<usize> {
         let set = stored(node.journal())?;
         for (id, plainly) in plain_with(&set, WallTime(now), &history.providers) {
-            let said = node.standing_of(&id);
+            let said = node.standing_of(&id)?;
             if said.as_ref().map(Plain::of) != Some(plainly) {
                 failures.push(format!("on redb {id}: plainly {plainly:?}, {said:?}"));
             }
         }
         for id in &sessions {
             let plainly = session_holds(&set, WallTime(now), &history.providers, *id);
-            if node.session(id).is_some() != plainly {
+            if node.session(id)?.is_some() != plainly {
                 failures.push(format!("on redb, session {id}: plainly holds {plainly}"));
             }
         }
@@ -2159,7 +2160,7 @@ fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec
             let taken = node.receive(&Delivery::Full(entry.clone()).encode());
             *locked(&storage.fails_in) = None;
             if taken.is_err() {
-                if sessions.iter().any(|id| node.session(id).is_some())
+                if sessions.iter().any(|id| node.session(id).is_ok())
                     || node.sign_ins(&history.w.owner).is_ok()
                 {
                     return Err("a stopped node answered".into());
@@ -2271,7 +2272,7 @@ impl<'h> Browser<'h> {
     fn plainly(&self) -> Outcome<PlainUndo> {
         let set = stored(self.node.journal())?;
         let providers = &self.history.providers;
-        let level = |package: &str| Some(self.node.majors(&self.root, package)?.0);
+        let level = |package: &str| Some(self.node.majors(&self.root, package).ok()??.0);
         Ok(PlainUndo::of(&set, self.now, providers, self.root, level))
     }
 
@@ -2473,7 +2474,7 @@ fn undone_for_real(history: &History, dice: &mut Dice, tally: &mut Tally) -> Out
     let mut browser = Browser::new(history, dice)?;
     for step in 0..5 {
         browser.node.expire()?;
-        if browser.node.session(&browser.session).is_none() {
+        if browser.node.session(&browser.session)?.is_none() {
             tally.count("real: the session is over");
             break;
         }
@@ -2603,7 +2604,9 @@ fn talk(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec<St
         } else {
             Ok(())
         };
-        let heard = connection.hear(&bytes, |id| node.session(id).map(|(terms, _)| terms.key));
+        let heard = connection.hear(&bytes, |id| {
+            node.session(id).ok()?.map(|(terms, _)| terms.key)
+        });
         if heard.as_ref().err() != expected.as_ref().err() {
             failures.push(format!("said: expected {expected:?}, heard {heard:?}"));
         }
@@ -2682,7 +2685,7 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     for made in &history.made {
         let id = made.entry.header().id();
         for at in [one, two, three, late] {
-            let said = history.w.mesh.node(at)?.standing_of(&id);
+            let said = history.w.mesh.node(at)?.standing_of(&id)?;
             let broken = plainly.get(&id) == Some(&Plain::Waiting) && said.is_none();
             if !broken
                 && (said.as_ref().map(Plain::of) != plainly.get(&id).copied()
@@ -2698,7 +2701,7 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
         }
         // A holder of headers knows less. What it is sure of is so.
         let sure = history.w.mesh.node(partial)?.standing_of(&id);
-        if sure.is_some_and(|sure| sure.is_settled()) {
+        if sure?.is_some_and(|sure| sure.is_settled()) {
             tally.count("sure beside headers");
             if function.get(&id).map(|whole| &whole.verdict) != Some(&Verdict::Accepted) {
                 failures.push(format!("{}: sure beside headers, and wrong", made.name));
@@ -2944,10 +2947,10 @@ fn an_undo_whose_commit_fails_at_any_step_goes_on_when_it_is_asked_for_again() -
                     done?;
                 }
                 for row in ROWS {
-                    let shown =
-                        browser
-                            .node
-                            .shown(root, &note(), &Subject::Entity(row.into()), "title");
+                    let shown = browser
+                        .node
+                        .shown(root, &note(), &Subject::Entity(row.into()), "title")
+                        .value;
                     assert!(!matches!(shown, myko_node::Shown::Value(_)), "{shown:?}");
                 }
             }

@@ -15,7 +15,7 @@ use myko_entry::{
     Opens, Place, PrincipalId, Receipt, Removal, Removed, Roles, Root, Sequence, Signer as _,
     Signs, Starts, Statement, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record, Shelf};
 use myko_node::{
     Awaiting, Clock, Entropy, Env, HeadReading, Identity, Lapse, Node, Refusal, Verdict, WriteError,
 };
@@ -57,7 +57,7 @@ fn note_of(value: &[u8]) -> Outcome<myko_node::Draft> {
 fn stands(w: &World, at: Who, entry: &Entry) -> Outcome<Option<(Verdict, bool)>> {
     Ok(w.mesh
         .node(at)?
-        .standing_of(&entry.header().id())
+        .standing_of(&entry.header().id())?
         .map(|standing| (standing.verdict, standing.provisional)))
 }
 
@@ -467,7 +467,11 @@ impl Journal for Failing {
         self.inner.start()
     }
 
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         let Some(left) = self.commits_left.get().checked_sub(1) else {
             return Err(JournalError("the disk stopped".to_owned()));
         };
@@ -1207,7 +1211,7 @@ fn an_entry_after_a_refused_one_stands_the_same_beside_its_header() -> Outcome {
     for node in [one, other] {
         w.mesh.restart(node)?;
         let refused = refused.header().id();
-        let standing = w.mesh.node(node)?.standing_of(&refused).ok_or("kept")?;
+        let standing = w.mesh.node(node)?.standing_of(&refused)?.ok_or("kept")?;
         assert!(standing.in_chain && !standing.is_permitted());
         let kept = w
             .mesh

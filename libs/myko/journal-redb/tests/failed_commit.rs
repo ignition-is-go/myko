@@ -21,11 +21,12 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, ChainId, Declined, Delivery, Edit, EntryId, FieldEdit, FieldEdits, FoundPrincipal,
-    Keypair, Member, Message, Millis, Motion, NodeId, NodeList, Payload, RecordVersion, Roles,
-    Root, Round, Seen, Sequence, Signer as _, Signs, Starts, Subject, TypeName, WallTime,
+    Authority, ChainId, Declined, Delivery, Edit, Entry, EntryId, FieldEdit, FieldEdits,
+    FoundPrincipal, Keypair, Member, Message, Millis, Motion, NodeId, NodeList, Part, Payload,
+    RecordVersion, Roles, Root, Round, Scope, Seen, Sequence, Signer as _, Signs, Starts, Subject,
+    TypeName, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record, Shelf};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
 use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Outcome, WriteError};
 
@@ -188,7 +189,11 @@ impl Journal for Noting {
     fn start(&mut self) -> Result<Starts, JournalError> {
         self.inner.start()
     }
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         self.asked.borrow_mut().extend(
             batch
                 .iter()
@@ -341,6 +346,22 @@ fn a_node_signs_no_second_entry_for_the_number_of_a_failed_write() {
     assert!(back > 0, "no failed write came back");
 }
 
+fn note_named(id: &str) -> Draft {
+    let edit = FieldEdit {
+        field: "title".into(),
+        value: Some(Payload::new(vec![1])),
+        seen: Seen::default(),
+    };
+    Draft {
+        ty: TypeName::new("journal-redb-test", "Note", 1),
+        subject: Subject::Entity(id.into()),
+        edit: Edit::Fields(
+            FieldEdits::new(vec![edit]).unwrap_or_else(|| panic!("the draft has a field")),
+        ),
+        authority: Authority::Relaxed,
+    }
+}
+
 fn node_on<J: Journal>(seed: u8, journal: J, count: &Rc<RefCell<u64>>) -> Node<J, Keypair> {
     let env = Env {
         clock: Box::new(Still),
@@ -356,8 +377,145 @@ fn node_on<J: Journal>(seed: u8, journal: J, count: &Rc<RefCell<u64>>) -> Node<J
     .unwrap_or_else(|error| panic!("{error}"))
 }
 
+/// A node chooses what it copies, walks, narrows that and stops copying.
+/// Whichever write to the disk fails, it says so and answers nothing more.
+/// Opened again it agrees with its journal, and doing the same again ends the
+/// same. The walk notes where it is, so those writes fail as well.
+#[test]
+fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
+    let count = Rc::new(RefCell::new(0));
+    let mut source = node_on(7, MemoryJournal::new(), &count);
+    let members = [7, 8].map(|seed| {
+        let key = Keypair::from_seed(&[seed; 32]).public();
+        Member {
+            node: NodeId::of_first_key(&key),
+            key,
+            roles: Roles {
+                signs: Signs::Votes,
+                hosts_proof_page: false,
+            },
+        }
+    });
+    let founding = FoundPrincipal {
+        nodes: NodeList::new(members.to_vec()).unwrap_or_else(|error| panic!("{error}")),
+        recovery: Vec::new(),
+        undo_window: Millis(0),
+    };
+    let (owner, _) = source
+        .found_principal(founding)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let (thing, _) = source
+        .found_thing(owner, note_named("a").ty)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let root = Root::Thing(thing);
+    source
+        .want(root, [Part::All])
+        .unwrap_or_else(|error| panic!("{error}"));
+    // The walk asks what the header of the last one hides, and notes that place.
+    let mut other = note_named("a");
+    other.ty.name = "Other".into();
+    for draft in [note_named("a"), note_named("b"), note_named("a"), other] {
+        source
+            .write(root, draft)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    let key = Keypair::from_seed(&[7; 32]).public();
+    let asker = Keypair::from_seed(&[8; 32]).public();
+    let part = Part::Of(Scope::Subject {
+        ty: note_named("a").ty.plain(),
+        subject: Subject::Entity("a".into()),
+    });
+    let places = std::cell::Cell::new(0);
+    let is_place = |Note { name, .. }: &Note| {
+        name.split(|byte| *byte == 0)
+            .nth(1)
+            .is_some_and(|kind| kind.starts_with(b"b"))
+    };
+    let mut copy = |node: &mut Node<RedbJournal, Keypair>| -> Result<(), JournalError> {
+        node.want(root, [Part::Of(Scope::Type(note_named("a").ty.plain()))])?;
+        let mut walk = node.walk(root, key)?;
+        while let Some(ask) = node.ask(&mut walk, 300)? {
+            let reply = source
+                .serve(&asker, &ask, 300)
+                .unwrap_or_else(|error| panic!("{error}"));
+            node.take_reply(&mut walk, &reply)?;
+            let notes = node.journal().notes()?;
+            places.set(places.get() + notes.iter().filter(|note| is_place(note)).count());
+        }
+        node.want(root, [part.clone()])
+    };
+    let wholly = |node: &Node<RedbJournal, Keypair>| {
+        let shown = node
+            .list(root, &part)
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(shown.value.len(), 1);
+        assert!(shown.is_complete());
+    };
+    let mut stopped = 0;
+    let mut last = false;
+    for step in 0.. {
+        let disk = Faulty::new();
+        let mut first = node_on(8, opened(&disk), &count);
+        disk.arm(Some(step));
+        let result = copy(&mut first).and_then(|()| first.stop_copying(root));
+        if disk.armed() {
+            assert_eq!(result, Ok(()));
+            last = true;
+        }
+        disk.arm(None);
+        if !last {
+            assert!(result.is_err(), "write {step} failed unseen");
+            assert!(first.failure().is_some());
+            assert!(first.list(root, &part).is_err());
+            assert!(first.newest_digest(&root).is_err());
+            stopped += 1;
+        }
+        drop(first);
+        let mut second = node_on(8, opened(&disk), &count);
+        assert_eq!(second.audit(), Ok(Vec::new()), "write {step}");
+        copy(&mut second).unwrap_or_else(|error| panic!("{error}"));
+        wholly(&second);
+        drop(second);
+        wholly(&node_on(8, opened(&disk), &count));
+        if last {
+            break;
+        }
+    }
+    assert!(stopped > 20, "only {stopped} writes failed");
+    assert!(places.get() > 0, "no walk noted where it was");
+}
+
 fn only(step: myko_node::Step) -> Option<Message> {
     step.send.into_iter().next().map(|(_, message)| message)
+}
+
+/// The foundings of an owner and of a thing, each with its root.
+type Foundings = [(Root, Entry); 2];
+
+/// Has `to` copy these roots and hands it their foundings.
+fn told<J: Journal>(to: &mut Node<J, Keypair>, foundings: &Foundings) {
+    for (root, _) in foundings {
+        to.want(*root, []).unwrap_or_else(|error| panic!("{error}"));
+    }
+    for (_, entry) in foundings {
+        to.receive(&Delivery::Full(entry.clone()).encode())
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+}
+
+/// A change that sets the holder of one note.
+fn held_by(value: &str) -> Motion {
+    let edit = FieldEdit {
+        field: "holder".into(),
+        value: Some(Payload::new(value.as_bytes().to_vec())),
+        seen: Seen::default(),
+    };
+    Motion {
+        ty: TypeName::new("journal-redb-test", "Note", 1),
+        subject: Subject::Entity("note".into()),
+        edit: FieldEdits::new(vec![edit]).map_or_else(|| panic!("one field"), Edit::Fields),
+        ready: Vec::new(),
+    }
 }
 
 /// Two of three voters: one on `disk`, and one that proposes to it.
@@ -368,7 +526,7 @@ fn two_voters(
 ) -> (
     Node<RedbJournal, Keypair>,
     Node<MemoryJournal, Keypair>,
-    Root,
+    Foundings,
 ) {
     let mut voter = node_on(7, opened(disk), count);
     let mut proposer = node_on(8, MemoryJournal::new(), count);
@@ -394,12 +552,12 @@ fn two_voters(
     let (thing, second) = voter
         .found_thing(owner, ty.clone())
         .unwrap_or_else(|error| panic!("{error}"));
-    for entry in [first, second] {
-        proposer
-            .receive(&Delivery::Full(entry).encode())
-            .unwrap_or_else(|error| panic!("{error}"));
-    }
-    (voter, proposer, Root::Thing(thing))
+    let foundings = [
+        (Root::Principal(owner), first),
+        (Root::Thing(thing), second),
+    ];
+    told(&mut proposer, &foundings);
+    (voter, proposer, foundings)
 }
 
 /// A voter whose commit failed says nothing. Opened again it holds the whole
@@ -417,7 +575,7 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
         for step in 0.. {
             let disk = Faulty::new();
             let count = Rc::new(RefCell::new(0));
-            let (mut voter, mut proposer, root) = two_voters(&disk, &count, &motion.ty);
+            let (mut voter, mut proposer, [_, (root, _)]) = two_voters(&disk, &count, &motion.ty);
             let (voter_id, proposer_id) = (voter.id(), proposer.id());
             let asks = proposer
                 .decide(root, motion.clone(), RecordVersion(1))
@@ -473,7 +631,7 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
                 .answer(proposer_id, asked)
                 .unwrap_or_else(|error| panic!("{error}"));
             // What it signed and never sent is no sign that it was put back.
-            assert_eq!(voter.forgotten(), None, "step {step}");
+            assert_eq!(voter.forgotten(), Ok(None), "step {step}");
             match only(again) {
                 Some(Message::Voted { .. }) => assert!(is_vote),
                 Some(Message::Promised { .. }) => assert!(!is_vote && !is_stored),
@@ -506,19 +664,6 @@ fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
         edit: Edit::Remove(Seen::default()),
         authority: Authority::Relaxed,
     };
-    let motion = |value: &str| {
-        let edit = FieldEdit {
-            field: "holder".into(),
-            value: Some(Payload::new(value.as_bytes().to_vec())),
-            seen: Seen::default(),
-        };
-        Motion {
-            ty: ty.clone(),
-            subject: Subject::Entity("note".into()),
-            edit: FieldEdits::new(vec![edit]).map_or_else(|| panic!("one field"), Edit::Fields),
-            ready: Vec::new(),
-        }
-    };
     let (mut back, mut gone) = (0, 0);
     for step in 0.. {
         let disk = Faulty::new();
@@ -545,10 +690,13 @@ fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
         let (thing, second) = voter
             .found_thing(owner, ty.clone())
             .unwrap_or_else(|error| panic!("{error}"));
-        for entry in [first, second] {
-            twin.receive(&Delivery::Full(entry).encode())
-                .unwrap_or_else(|error| panic!("{error}"));
-        }
+        told(
+            &mut twin,
+            &[
+                (Root::Principal(owner), first),
+                (Root::Thing(thing), second),
+            ],
+        );
         let root = Root::Thing(thing);
         // Two programs with one key wrote at one number.
         voter
@@ -562,7 +710,7 @@ fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
             .unwrap_or_else(|error| panic!("{error}"));
         assert!(voter.write(root, draft()).is_err(), "its chain is forked");
 
-        let wish = motion("x");
+        let wish = held_by("x");
         let job = wish.record(root);
         disk.arm(Some(step));
         let result = voter.decide(root, wish.clone(), RecordVersion(1));
@@ -583,7 +731,7 @@ fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
         let kept = voter.newest(&job).unwrap_or_else(|error| panic!("{error}"));
         // It wants something else now, at the same version.
         let step = voter
-            .decide(root, motion("y"), RecordVersion(1))
+            .decide(root, held_by("y"), RecordVersion(1))
             .unwrap_or_else(|error| panic!("{error}"));
         let newest = voter
             .newest(&job)
@@ -596,9 +744,100 @@ fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
             assert!(!matches!(step.outcome, Some(Outcome::Decided { .. })));
             back += 1;
         } else {
-            assert_eq!(newest.motion.hash(), motion("y").hash());
+            assert_eq!(newest.motion.hash(), held_by("y").hash());
             gone += 1;
         }
+    }
+    assert!(back > 0 && gone > 0, "{back} back, {gone} gone");
+}
+
+/// A voter asks for a version while another decides it, and learns it by a
+/// walk. Whichever write to the disk fails, it says so and answers nothing
+/// more. Opened again it holds the whole version or nothing of it, signs for
+/// no other change at it once it knows it, and the next walk ends the same.
+#[test]
+fn a_voter_holds_all_or_none_of_a_version_that_a_walk_brings() {
+    let asker = Keypair::from_seed(&[7; 32]).public();
+    let source = Keypair::from_seed(&[8; 32]).public();
+    let (mut back, mut gone) = (0, 0);
+    for step in 0.. {
+        let disk = Faulty::new();
+        let count = Rc::new(RefCell::new(0));
+        let (mut voter, mut proposer, foundings) = two_voters(&disk, &count, &held_by("").ty);
+        let mut third = node_on(9, MemoryJournal::new(), &count);
+        told(&mut third, &foundings);
+        let root = foundings[1].0;
+        voter
+            .want(root, [Part::All])
+            .unwrap_or_else(|error| panic!("{error}"));
+        let open = voter
+            .decide(root, held_by("mine"), RecordVersion(1))
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(open.send.len(), 2);
+        // The proposer and the third voter decide it. The voter hears nothing.
+        let mut asks = proposer
+            .decide(root, held_by("theirs"), RecordVersion(1))
+            .unwrap_or_else(|error| panic!("{error}"));
+        while asks.outcome.is_none() {
+            let to_third = asks.send.into_iter().find(|(to, _)| *to == third.id());
+            let (_, message) = to_third.unwrap_or_else(|| panic!("it asks the third"));
+            let answer = third
+                .answer(proposer.id(), message)
+                .unwrap_or_else(|error| panic!("{error}"));
+            let answer = only(answer).unwrap_or_else(|| panic!("an answer"));
+            asks = proposer
+                .answer(third.id(), answer)
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        let job = held_by("").record(root);
+        let mut copy = |node: &mut Node<RedbJournal, Keypair>| -> Result<(), JournalError> {
+            let mut walk = node.walk(root, source)?;
+            while let Some(ask) = node.ask(&mut walk, 4_096)? {
+                let reply = proposer
+                    .serve(&asker, &ask, 4_096)
+                    .unwrap_or_else(|error| panic!("{error}"));
+                node.take_reply(&mut walk, &reply)?;
+            }
+            Ok(())
+        };
+        let knows = |node: &mut Node<RedbJournal, Keypair>| {
+            let newest = node.newest(&job).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(newest.map(|one| one.motion), Some(held_by("theirs")));
+            assert_eq!(node.waiting(), Ok(Vec::new()));
+            let again = node
+                .decide(root, held_by("mine"), RecordVersion(1))
+                .unwrap_or_else(|error| panic!("{error}"));
+            assert!(again.send.is_empty());
+            assert!(matches!(again.outcome, Some(Outcome::NotNext(Some(_)))));
+        };
+        disk.arm(Some(step));
+        let result = copy(&mut voter);
+        if disk.armed() {
+            assert_eq!(result, Ok(()));
+            disk.arm(None);
+            knows(&mut voter);
+            break;
+        }
+        disk.arm(None);
+        assert!(result.is_err(), "write {step} failed unseen");
+        assert!(voter.newest(&job).is_err());
+        assert!(voter.waiting().is_err());
+        drop(voter);
+
+        let mut voter = node_on(7, opened(&disk), &count);
+        assert_eq!(voter.audit(), Ok(Vec::new()), "write {step}");
+        let is_known = voter
+            .newest(&job)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .is_some();
+        if is_known {
+            knows(&mut voter);
+            back += 1;
+        } else {
+            gone += 1;
+        }
+        copy(&mut voter).unwrap_or_else(|error| panic!("{error}"));
+        knows(&mut voter);
     }
     assert!(back > 0 && gone > 0, "{back} back, {gone} gone");
 }

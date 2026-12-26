@@ -62,7 +62,8 @@ use myko_entry::{
     Access, ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Decision,
     Delivery, Durable, EntryId, Following, FoundPrincipal, Grant, Holder, ListVersion, Malformed,
     NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordId, RecordVersion,
-    Removal, Removed, Roles, Root, RuleSet, Sequence, Span, Statement, WallTime, is_majority,
+    Removal, Removed, Roles, Root, RuleSet, Sequence, Span, Statement, TypeName, WallTime,
+    is_majority,
 };
 use myko_journal::Shelf;
 
@@ -106,6 +107,8 @@ impl Standing {
             Verdict::Pending(_)
             | Verdict::Unjudged(_)
             | Verdict::Refused(_)
+            // Said of what is handed over, and never of a kept entry.
+            | Verdict::NotCopied(_)
             | Verdict::Duplicate => Shelf::Quarantined,
         }
     }
@@ -211,6 +214,11 @@ impl Kept {
         matches!(self.body, Body::Withheld | Body::Unread(_))
     }
 
+    /// Whether it is a change of something of type `ty`.
+    pub(crate) fn is_change_of(&self, ty: &TypeName) -> bool {
+        matches!(&self.body, Body::Read(Content::Change(change)) if change.ty == *ty)
+    }
+
     pub(crate) fn statement(&self) -> Option<&Statement> {
         match &self.body {
             Body::Read(Content::Statement(statement)) => Some(statement),
@@ -241,6 +249,31 @@ impl Kept {
             },
             _ => None,
         }
+    }
+
+    /// The session this was made through, whatever it says.
+    pub(crate) const fn used_session(&self) -> Option<&EntryId> {
+        match &self.body {
+            Body::Read(Content::Through(through)) => Some(&through.session),
+            _ => self.session(),
+        }
+    }
+
+    /// Whether this names the statement `id` under its own root, and not one
+    /// that its sign-in rests on.
+    pub(crate) fn names_here(&self, id: &EntryId) -> bool {
+        let about = match &self.body {
+            Body::Read(Content::Change(change)) => rests_on(change),
+            _ => match self.statement() {
+                Some(Statement::Removal(removal)) => {
+                    let Removed::Statement(removed) = &removal.removes;
+                    Some(removed)
+                }
+                Some(Statement::LendingAccepted(accepted)) => Some(&accepted.lending),
+                _ => None,
+            },
+        };
+        about == Some(id)
     }
 
     /// The chains this entry opens: its own, when it is the first of one,
@@ -392,7 +425,7 @@ fn designated(nodes: &NodeList, key: &PublicKey) -> bool {
 }
 
 /// Whether `key` is the key of a voter on `nodes`.
-fn votes(nodes: &NodeList, key: &PublicKey) -> bool {
+pub fn votes(nodes: &NodeList, key: &PublicKey) -> bool {
     nodes
         .members()
         .iter()
@@ -1002,7 +1035,12 @@ fn granted<V: View>(
 }
 
 fn covers(grant: &Grant, change: &Change) -> Result<(), Verdict> {
-    if grant.allows(Access::Write, &change.ty, &change.subject) {
+    // NOTE(ts): a holder of any grant may say what its own build reads.
+    // The level waits for every holder, so each must be able to answer.
+    let (reads, of_writer) = Control::reads(&change.writer);
+    if grant.allows(Access::Write, &change.ty, &change.subject)
+        || change.ty == reads && change.subject == of_writer
+    {
         Ok(())
     } else {
         Err(Verdict::Refused(Refusal::OutsideGrant))
@@ -1476,7 +1514,7 @@ impl Force {
     }
 
     /// Whether it is a lapse that no arrival undoes.
-    fn is_cut_for_good(&self) -> bool {
+    pub fn is_cut_for_good(&self) -> bool {
         self.lapse.is_some() && self.rests == Rests::NOBODY
     }
 
@@ -1628,7 +1666,7 @@ fn is_outdated_copy<V: View>(view: &V, kept: &Kept) -> bool {
 }
 
 /// Whether `kept` sits at or past the fork of its chain.
-fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
+pub fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
     view.has_twin(kept)
         || view
             .fork_point(&kept.chain)

@@ -12,8 +12,6 @@ use myko_sign_in::token::BadToken;
 /// place that still waited for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Missing {
-    #[error("walks: the serving gate, replication by walk, and widening")]
-    Walks,
     #[error("node list change: applying a change, and walking through list versions")]
     ListChange,
     #[error("recovery: ranked recovery keys and the undo window")]
@@ -273,6 +271,9 @@ pub enum Verdict {
     /// The header continues its chain. This node does not hold the content,
     /// so it says nothing of what the entry may do.
     Withheld,
+    /// Not kept, and nothing is wrong with it. This node did not found the
+    /// root and was not told to copy it.
+    NotCopied(Root),
     /// Already held, with nothing new in this delivery. An entry that was
     /// answered as refused is answered again with how it stands.
     Duplicate,

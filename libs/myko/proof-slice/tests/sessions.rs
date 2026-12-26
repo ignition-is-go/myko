@@ -379,7 +379,7 @@ impl Desk {
             .w
             .mesh
             .node(at)?
-            .standing_of(&entry.header().id())
+            .standing_of(&entry.header().id())?
             .ok_or("the node does not keep the entry")?
             .verdict)
     }
@@ -618,7 +618,7 @@ fn a_session_ends_by_its_time_as_each_node_and_each_receipt_reads_it() -> Outcom
     // anybody. What a receipt covers stands, and the rest is held.
     desk.w.mesh.set_now(NOW + 50_001);
     desk.w.mesh.expire(b)?;
-    assert!(desk.w.mesh.node(b)?.session(&session).is_none());
+    assert!(desk.w.mesh.node(b)?.session(&session)?.is_none());
     assert_eq!(desk.verdict(b, &first)?, Verdict::Accepted);
     assert!(matches!(
         desk.verdict(b, &second)?,
@@ -656,7 +656,7 @@ fn the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else()
     )?);
     for entry in by_strangers {
         assert_eq!(desk.w.mesh.deliver(a, &entry)?, REFUSED_STATEMENT);
-        assert!(desk.w.mesh.node(a)?.session(&session).is_some());
+        assert!(desk.w.mesh.node(a)?.session(&session)?.is_some());
     }
 
     let mut enders = vec![
@@ -680,7 +680,7 @@ fn the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else()
         let node = desk.w.mesh.clone_machine(b)?;
         assert_eq!(desk.w.mesh.deliver(node, &after)?, Verdict::Accepted);
         assert_eq!(desk.w.mesh.deliver(node, &ender)?, Verdict::Accepted);
-        assert!(desk.w.mesh.node(node)?.session(&session).is_none());
+        assert!(desk.w.mesh.node(node)?.session(&session)?.is_none());
         assert_eq!(desk.verdict(node, &write)?, Verdict::Accepted);
         assert!(matches!(
             desk.verdict(node, &after)?,
@@ -716,7 +716,7 @@ fn a_header_from_anybody_who_may_end_a_session_keeps_open_what_no_voter_confirme
     ];
     let is_sure = |desk: &Desk, at| -> Outcome<bool> {
         let id = write.header().id();
-        let standing = desk.w.mesh.node(at)?.standing_of(&id).ok_or("the write")?;
+        let standing = desk.w.mesh.node(at)?.standing_of(&id)?.ok_or("the write")?;
         assert_eq!(standing.verdict, Verdict::Accepted);
         Ok(standing.is_settled())
     };
@@ -828,7 +828,7 @@ fn no_word_that_waits_for_good_opens_what_a_voter_confirmed() -> Outcome {
             desk.hear(&receipt, &[at])?;
             let settled = |desk: &Desk| -> Outcome<bool> {
                 let standing = desk.w.mesh.node(at)?.standing_of(&write.header().id());
-                Ok(standing.ok_or("the write")?.is_settled())
+                Ok(standing?.ok_or("the write")?.is_settled())
             };
             assert!(settled(&desk)?);
             desk.w.mesh.deliver(at, &word)?;
@@ -916,14 +916,14 @@ fn a_server_that_ignores_a_sign_out_writes_on_until_somebody_else_ends_it() -> O
         desk.w.mesh.deliver(desk.edge, &signed_out)?,
         Verdict::Accepted
     );
-    assert!(desk.w.mesh.node(desk.edge)?.session(&session).is_none());
+    assert!(desk.w.mesh.node(desk.edge)?.session(&session)?.is_none());
 
     // Its own node says that the session is over. The owner's nodes do not
     // hear of it, and nothing they hold shows that something is missing.
     let after = desk.write("tab", session, Some(&first), "two")?;
     for voter in desk.voters {
         assert_eq!(desk.w.mesh.deliver(voter, &after)?, Verdict::Accepted);
-        assert!(desk.w.mesh.node(voter)?.session(&session).is_some());
+        assert!(desk.w.mesh.node(voter)?.session(&session)?.is_some());
     }
 
     let removal = Desk::removal(session, &[&first])?;
@@ -937,7 +937,7 @@ fn a_server_that_ignores_a_sign_out_writes_on_until_somebody_else_ends_it() -> O
     for ender in [by_a_voter, by_their_node, by_another_session, signed_out] {
         let node = desk.w.mesh.clone_machine(b)?;
         assert_eq!(desk.w.mesh.deliver(node, &ender)?, Verdict::Accepted);
-        assert!(desk.w.mesh.node(node)?.session(&session).is_none());
+        assert!(desk.w.mesh.node(node)?.session(&session)?.is_none());
         assert!(removed(desk.w.mesh.deliver(node, &later)?));
         assert!(removed(desk.verdict(node, &after)?));
         assert_eq!(desk.verdict(node, &first)?, Verdict::Accepted);
@@ -949,7 +949,7 @@ fn a_server_that_ignores_a_sign_out_writes_on_until_somebody_else_ends_it() -> O
     assert_eq!(desk.w.mesh.deliver(b, &later)?, Verdict::Accepted);
     desk.w.mesh.set_now(end + 1);
     desk.w.mesh.expire(b)?;
-    assert!(desk.w.mesh.node(b)?.session(&session).is_none());
+    assert!(desk.w.mesh.node(b)?.session(&session)?.is_none());
     let last = desk.write("tab", session, Some(&later), "four")?;
     assert!(matches!(
         desk.w.mesh.deliver(b, &last)?,
@@ -958,7 +958,7 @@ fn a_server_that_ignores_a_sign_out_writes_on_until_somebody_else_ends_it() -> O
     let receipt = desk.w.mesh.receipt(b, project)?;
     desk.w.mesh.deliver(a, &later)?;
     desk.w.mesh.deliver(a, &receipt)?;
-    assert!(desk.w.mesh.node(a)?.session(&session).is_none());
+    assert!(desk.w.mesh.node(a)?.session(&session)?.is_none());
     Ok(())
 }
 
@@ -980,7 +980,7 @@ fn a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on() -> Outcome {
         let home = desk.home();
         desk.state(home, Desk::removal(under, &[&write])?)?;
         let [a, ..] = desk.voters;
-        assert!(desk.w.mesh.node(a)?.session(&session).is_none());
+        assert!(desk.w.mesh.node(a)?.session(&session)?.is_none());
         let ended = |verdict| matches!(verdict, Verdict::NotInForce(Lapse::Removed { .. }));
         // The write it held, and one that arrives later.
         assert!(ended(desk.verdict(a, &two)?));
@@ -1091,7 +1091,7 @@ fn a_person_does_not_end_the_session_of_another() -> Outcome {
         |_, said| said.subject = "a stranger".into(),
     )?;
     assert_eq!(desk.w.mesh.deliver(a, &entry)?, REFUSED_STATEMENT);
-    assert!(desk.w.mesh.node(a)?.session(&session).is_some());
+    assert!(desk.w.mesh.node(a)?.session(&session)?.is_some());
     Ok(())
 }
 
@@ -1264,7 +1264,7 @@ fn a_provider_that_changes_its_keys_ends_no_session_and_old_keys_begin_none() ->
     assert_eq!(verdict, not_signed_in(BadToken::StaleKeys));
     // A session from before stands on.
     let [a, ..] = desk.voters;
-    assert!(desk.w.mesh.node(a)?.session(&session).is_some());
+    assert!(desk.w.mesh.node(a)?.session(&session)?.is_some());
     Ok(())
 }
 
@@ -1295,7 +1295,7 @@ fn a_person_is_the_same_person_through_two_providers() -> Outcome {
     let [a, ..] = desk.voters;
     for id in [first, entry.header().id()] {
         let node = desk.w.mesh.node(a)?;
-        assert_eq!(node.session(&id).map(|(_, who)| who), Some(desk.person));
+        assert_eq!(node.session(&id)?.map(|(_, who)| who), Some(desk.person));
     }
     let write = desk.write("second", entry.header().id(), None, "one")?;
     desk.hear(&write, &desk.everybody())?;
@@ -1327,7 +1327,7 @@ fn an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_w
     let first = std::mem::replace(&mut desk.login[0], next);
     let withdrawn = Desk::removal(first, &[])?;
     desk.state(desk.home(), withdrawn)?;
-    assert!(desk.w.mesh.node(edge)?.session(&old).is_none());
+    assert!(desk.w.mesh.node(edge)?.session(&old)?.is_none());
     assert_eq!(
         start(&mut desk)?.map(|session| session.terms.login),
         Ok(next)
@@ -1414,7 +1414,9 @@ fn a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end() -> Outco
     let first = say("tab");
     let hear = |desk: &Desk, connection: &mut Connection, bytes: &[u8]| -> Outcome<_> {
         let node = desk.w.mesh.node(a)?;
-        Ok(connection.hear(bytes, |id| node.session(id).map(|(terms, _)| terms.key)))
+        Ok(connection.hear(bytes, |id| {
+            node.session(id).ok()?.map(|(terms, _)| terms.key)
+        }))
     };
     assert_eq!(hear(&desk, &mut connection, &first)?, Ok(ask.clone()));
     assert_eq!(
@@ -1770,14 +1772,14 @@ fn a_session_whose_key_signed_two_things_in_one_place_holds_no_more() -> Outcome
     // A copy of the key and the browser each say something first. Neither
     // carries a good proof, and the fork shows all the same.
     for last in [desk.login[0], desk.page[0]] {
-        assert!(desk.w.mesh.node(a)?.session(&session).is_some());
+        assert!(desk.w.mesh.node(a)?.session(&session)?.is_some());
         let removal = Desk::removal(last, &[])?;
         let entry = desk.through(("tab", session), (home, None), removal, |_, said| {
             said.person_seen = None;
         })?;
         desk.w.mesh.deliver(a, &entry)?;
     }
-    assert!(desk.w.mesh.node(a)?.session(&session).is_none());
+    assert!(desk.w.mesh.node(a)?.session(&session)?.is_none());
     Ok(())
 }
 
@@ -1803,7 +1805,7 @@ fn a_sign_out_stands_though_the_key_forks_its_chain_there() -> Outcome {
         for entry in order {
             desk.w.mesh.deliver(node, entry)?;
         }
-        assert!(desk.w.mesh.node(node)?.session(&session).is_none());
+        assert!(desk.w.mesh.node(node)?.session(&session)?.is_none());
         let stands = desk.verdict(node, &after)?;
         assert!(matches!(stands, Verdict::NotInForce(_)), "{stands:?}");
     }
@@ -1829,7 +1831,7 @@ fn an_ended_session_does_not_come_back_when_it_is_stated_again() -> Outcome {
         for entry in order {
             desk.w.mesh.deliver(node, entry)?;
         }
-        assert!(desk.w.mesh.node(node)?.session(&id).is_none());
+        assert!(desk.w.mesh.node(node)?.session(&id)?.is_none());
         let stands = desk.verdict(node, &write)?;
         assert!(matches!(stands, Verdict::NotInForce(_)), "{stands:?}");
     }
@@ -2060,7 +2062,7 @@ fn a_voter_judges_the_login_and_the_keys_of_the_proof_itself() -> Outcome {
         let [a, b, _] = desk.voters;
         let before = desk.w.mesh.clone_machine(b)?;
         desk.state(desk.home(), Desk::removal(gone, &[])?)?;
-        assert!(desk.w.mesh.node(a)?.session(&session).is_some());
+        assert!(desk.w.mesh.node(a)?.session(&session)?.is_some());
         let refusal = Refusal::SignInWithdrawn { statement: gone };
         assert_eq!(desk.unaccepted(a, &entry)?, refusal);
         // A voter that did not hear of it accepts, and what it accepted
@@ -2175,7 +2177,7 @@ fn a_word_under_another_root_vouches_for_no_hidden_end() -> Outcome {
         desk.w.mesh.deliver_header(b, &end)?;
         desk.hear(&word, &[b])?;
         let standing = desk.w.mesh.node(b)?.standing_of(&write.header().id());
-        let lacks = standing.ok_or("the write")?.lacks;
+        let lacks = standing?.ok_or("the write")?.lacks;
         assert_eq!(lacks, is_under_its_root.then(|| end.header().id()));
     }
     Ok(())
@@ -2525,7 +2527,7 @@ fn a_fork_of_the_key_ends_the_session_under_every_root() -> Outcome {
         desk.w.mesh.deliver(c, &twin)?;
         desk.w.mesh.deliver(a, &twin)?;
     }
-    assert!(desk.w.mesh.node(c)?.session(&session).is_none());
+    assert!(desk.w.mesh.node(c)?.session(&session)?.is_none());
     let forked = Verdict::NotInForce(Lapse::KeyForked { session });
     assert_eq!(desk.verdict(c, &one)?, forked);
     desk.hear(&seen[0], &[c])?;
@@ -2548,9 +2550,9 @@ fn an_idle_node_holds_no_session_past_its_time() -> Outcome {
     let session = desk.session("tab")?;
     let [a, ..] = desk.voters;
     desk.w.mesh.set_now(NOW + 50_000);
-    assert!(desk.w.mesh.node(a)?.session(&session).is_some());
+    assert!(desk.w.mesh.node(a)?.session(&session)?.is_some());
     desk.w.mesh.set_now(NOW + 50_001);
-    assert!(desk.w.mesh.node(a)?.session(&session).is_none());
+    assert!(desk.w.mesh.node(a)?.session(&session)?.is_none());
     Ok(())
 }
 
@@ -2573,7 +2575,7 @@ fn an_end_reaches_a_session_stated_with_other_keys() -> Outcome {
     // The keys of the first alone.
     let ended = desk.state_at(a, home, Desk::removal(desk.keys[0], &[])?)?;
     desk.hear(&ended, &[b])?;
-    assert!(desk.w.mesh.node(b)?.session(&id).is_none());
+    assert!(desk.w.mesh.node(b)?.session(&id)?.is_none());
     assert!(matches!(
         desk.verdict(b, &write)?,
         Verdict::NotInForce(Lapse::Removed { .. })
@@ -2854,7 +2856,7 @@ fn an_end_counts_past_a_fork_of_the_chain_of_whoever_made_it() -> Outcome {
         for entry in order {
             desk.w.mesh.deliver(node, entry)?;
         }
-        assert!(desk.w.mesh.node(node)?.session(&session).is_none());
+        assert!(desk.w.mesh.node(node)?.session(&session)?.is_none());
         assert!(matches!(
             desk.verdict(node, &write)?,
             Verdict::NotInForce(Lapse::Removed { .. })
@@ -2868,7 +2870,7 @@ fn an_end_counts_past_a_fork_of_the_chain_of_whoever_made_it() -> Outcome {
     for entry in [&withdrawn, &more] {
         desk.w.mesh.deliver(c, entry)?;
     }
-    assert!(desk.w.mesh.node(c)?.session(&session).is_some());
+    assert!(desk.w.mesh.node(c)?.session(&session)?.is_some());
     assert_eq!(removed_statement(&desk, c, &write)?, desk.grant);
     Ok(())
 }
@@ -2897,7 +2899,7 @@ fn a_write_below_an_end_not_held_stands_for_now() -> Outcome {
     let ended = desk.forged(a, desk.home(), Desk::removal(session, &[&two])?)?;
     let is_provisional = |desk: &Desk| -> Outcome<bool> {
         let standing = desk.w.mesh.node(b)?.standing_of(&one.header().id());
-        let standing = standing.ok_or("the write")?;
+        let standing = standing?.ok_or("the write")?;
         assert_eq!(standing.verdict, Verdict::Accepted);
         Ok(standing.provisional)
     };
@@ -2923,7 +2925,7 @@ fn a_server_that_forks_its_chain_takes_back_no_session() -> Outcome {
     desk.hear(&write, &[a])?;
     desk.w.mesh.deliver(a, &other)?;
     for session in [session, other.header().id()] {
-        assert!(desk.w.mesh.node(a)?.session(&session).is_some());
+        assert!(desk.w.mesh.node(a)?.session(&session)?.is_some());
     }
     assert_eq!(desk.verdict(a, &write)?, Verdict::Accepted);
     // An end counts past the fork too.
@@ -2997,7 +2999,7 @@ fn a_write_lost_twice_waits_for_nobody_who_could_undo_one() -> Outcome {
     }
     let lacks = |desk: &Desk| -> Outcome<Option<EntryId>> {
         let standing = desk.w.mesh.node(a)?.standing_of(&write.header().id());
-        let standing = standing.ok_or("the write")?;
+        let standing = standing?.ok_or("the write")?;
         assert!(matches!(standing.verdict, Verdict::NotInForce(_)));
         Ok(standing.lacks)
     };
@@ -3129,7 +3131,7 @@ fn only_a_voter_of_the_owner_ends_what_a_voter_confirmed() -> Outcome {
             for entry in order {
                 desk.w.mesh.deliver(node, entry)?;
             }
-            assert!(desk.w.mesh.node(node)?.session(&session).is_none());
+            assert!(desk.w.mesh.node(node)?.session(&session)?.is_none());
             if stays {
                 assert_eq!(desk.verdict(node, &one)?, Verdict::Accepted);
             } else {
@@ -3293,7 +3295,7 @@ fn a_sign_out_puts_nothing_on_the_list() -> Outcome {
     let out = Content::Statement(Box::new(Desk::removal(session, &[])?));
     let out = desk.said_by("tab", desk.home(), None, &out)?;
     desk.w.mesh.deliver(a, &out)?;
-    assert!(desk.w.mesh.node(a)?.session(&session).is_none());
+    assert!(desk.w.mesh.node(a)?.session(&session)?.is_none());
     assert_eq!(desk.w.mesh.node(a)?.accepted_on_withdrawn()?, []);
     Ok(())
 }
@@ -3478,7 +3480,7 @@ fn an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew() -> Outcome {
             for entry in order {
                 desk.w.mesh.deliver(node, entry)?;
             }
-            assert!(desk.w.mesh.node(node)?.session(&session).is_none());
+            assert!(desk.w.mesh.node(node)?.session(&session)?.is_none());
             assert_eq!(desk.verdict(node, one)?, Verdict::Accepted);
             assert_eq!(
                 desk.verdict(node, two)?,
@@ -3679,12 +3681,12 @@ fn a_decision_goes_on_when_the_session_that_asked_for_it_ends() -> Outcome {
         let mut desk = Desk::new()?;
         let session = desk.session("tab")?;
         let [a, ..] = desk.voters;
-        assert!(desk.w.mesh.node(a)?.session(&session).is_some());
+        assert!(desk.w.mesh.node(a)?.session(&session)?.is_some());
         let draft = relaxed("n", "title", b"decided")?;
         let entry = decided_across(&mut desk, &draft, |desk| {
             end(desk, session)?;
             for who in desk.voters {
-                assert!(desk.w.mesh.node(who)?.session(&session).is_none());
+                assert!(desk.w.mesh.node(who)?.session(&session)?.is_none());
             }
             Ok(())
         })?;
@@ -3876,9 +3878,9 @@ fn a_server_that_is_withdrawn_takes_its_open_sessions_with_it() -> Outcome {
     desk.state(home, Desk::removal(page, &[])?)?;
     for who in desk.everybody() {
         for session in sessions {
-            assert!(desk.w.mesh.node(who)?.session(&session).is_none());
+            assert!(desk.w.mesh.node(who)?.session(&session)?.is_none());
         }
-        assert!(desk.w.mesh.node(who)?.session(&other).is_some());
+        assert!(desk.w.mesh.node(who)?.session(&other)?.is_some());
         assert_eq!(desk.verdict(who, &confirmed)?, Verdict::Accepted);
         assert_eq!(desk.verdict(who, &kept)?, Verdict::Accepted);
         for entry in &open {
@@ -3893,7 +3895,7 @@ fn a_server_that_is_withdrawn_takes_its_open_sessions_with_it() -> Outcome {
     for entry in [&stated, &write] {
         desk.w.mesh.deliver(a, entry)?;
     }
-    assert!(desk.w.mesh.node(a)?.session(&four).is_none());
+    assert!(desk.w.mesh.node(a)?.session(&four)?.is_none());
     assert_eq!(removed_statement(&desk, a, &write)?, page);
     Ok(())
 }
@@ -4119,7 +4121,7 @@ fn a_write_is_open_while_an_end_waits_for_the_keys_its_proof_names() -> Outcome 
     desk.hear(&write, &[a])?;
     let standing = |desk: &Desk| -> Outcome<_> {
         let node = desk.w.mesh.node(a)?;
-        Ok(node.standing_of(&write.header().id()).ok_or("the write")?)
+        Ok(node.standing_of(&write.header().id())?.ok_or("the write")?)
     };
     assert_eq!(standing(&desk)?.lacks, None);
 
@@ -4191,7 +4193,7 @@ fn a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header() -> Outcome {
     desk.w.mesh.deliver_header(c, &names)?;
     desk.w.mesh.deliver(c, &covers)?;
     let standing = desk.w.mesh.node(c)?.standing_of(&one.header().id());
-    let standing = standing.ok_or("the write")?;
+    let standing = standing?.ok_or("the write")?;
     assert_eq!(standing.verdict, Verdict::Accepted);
     assert!(!standing.is_settled());
     assert_eq!(standing.lacks, Some(names.header().id()));
@@ -4208,7 +4210,7 @@ fn a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header() -> Outcome {
     assert_eq!(desk.verdict(c, &one)?, Verdict::Accepted);
     desk.w.mesh.deliver(c, &out)?;
     let standing = desk.w.mesh.node(c)?.standing_of(&one.header().id());
-    let standing = standing.ok_or("the write")?;
+    let standing = standing?.ok_or("the write")?;
     assert_eq!(standing.verdict, Verdict::Accepted);
     assert_eq!(standing.lacks, Some(names.header().id()));
     desk.w.mesh.deliver(c, &names)?;
@@ -4223,7 +4225,7 @@ fn a_confirmed_write_is_open_while_an_earlier_receipt_is_a_header() -> Outcome {
     desk.w.mesh.deliver_header(c, &names)?;
     desk.w.mesh.deliver(c, &covers)?;
     let standing = desk.w.mesh.node(c)?.standing_of(&one.header().id());
-    let standing = standing.ok_or("the write")?;
+    let standing = standing?.ok_or("the write")?;
     assert_eq!(standing.verdict, Verdict::Accepted);
     assert!(!standing.is_settled());
     desk.w.mesh.deliver(c, &names)?;
@@ -4357,7 +4359,7 @@ fn a_receipt_signer_with_no_vote_gives_an_ended_session_no_time() -> Outcome {
     // The word of that node leaves the write open, and the clock decides.
     let standing = |desk: &Desk, at: Who, entry: &Entry| -> Outcome<_> {
         let node = desk.w.mesh.node(at)?;
-        Ok(node.standing_of(&entry.header().id()).ok_or("the write")?)
+        Ok(node.standing_of(&entry.header().id())?.ok_or("the write")?)
     };
     assert!(standing(&desk, a, &in_time)?.provisional);
 
@@ -4405,7 +4407,7 @@ fn a_late_write_lacks_the_receipt_of_a_voter_and_of_nobody_else() -> Outcome {
     for (receipt, is_a_voters) in [(by_the_signer, false), (by_a_voter, true)] {
         desk.w.mesh.deliver_header(a, &receipt)?;
         let standing = desk.w.mesh.node(a)?.standing_of(&write.header().id());
-        let standing = standing.ok_or("the write")?;
+        let standing = standing?.ok_or("the write")?;
         assert_eq!(
             standing.verdict,
             Verdict::NotInForce(Lapse::Expired { statement: session })
@@ -4435,7 +4437,7 @@ fn what_a_sessions_key_hides_keeps_nobody_elses_work_unsettled() -> Outcome {
         let mut sure = true;
         for entry in [&write, &own] {
             let standing = desk.w.mesh.node(b)?.standing_of(&entry.header().id());
-            sure &= standing.ok_or("the write")?.is_settled();
+            sure &= standing?.ok_or("the write")?.is_settled();
         }
         Ok(sure)
     };

@@ -51,8 +51,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use myko_entry::{Content, Control, Mark, Signature};
 use myko_entry::{
     Decision, Declined, Delivery, Entry, Finished, Following, LatestVote, ListVersion, Majors,
-    Message, Motion, NodeId, PrincipalId, Promise, Promised, Proposal, RecordId, RecordVersion,
-    Root, Round, SignedReads, Subject, Term,
+    Message, Motion, NodeId, Opened, PrincipalId, Promise, Promised, Proposal, RecordId,
+    RecordVersion, Root, Round, SignedReads, Subject, Term,
 };
 use myko_journal::{Failure, MemoryJournal, Shelf};
 use myko_node::{LevelReading, Outcome as Learned, Shown, Step, WriteError};
@@ -110,6 +110,8 @@ enum Lies {
 struct Try {
     round: paper::Round,
     wish: Option<(u64, String)>,
+    /// The version it tries to get decided.
+    aims_at: u64,
     shown: BTreeMap<usize, (Option<Cast>, u64)>,
     proposed: Option<(u64, String)>,
     votes: BTreeSet<usize>,
@@ -678,6 +680,7 @@ impl<J: Disk> History<J> {
             .map(|open| open.round)
             .filter(|round| *round > known.promised);
         let label = wish.map(|(version, motion)| (*version, self.label(motion)));
+        let aims_at = wish.map_or(known.newest + 1, |(version, _)| *version);
         let is_willing = self.is_willing(at, wish.map(|(_, motion)| motion))?;
         if let Some((version, _)) = wish
             && record == LEVELS
@@ -744,6 +747,7 @@ impl<J: Disk> History<J> {
                 Try {
                     round,
                     wish: label,
+                    aims_at,
                     shown: BTreeMap::new(),
                     proposed: None,
                     votes: BTreeSet::new(),
@@ -763,6 +767,7 @@ impl<J: Disk> History<J> {
                 return Err("it reuses a round it does not hold".into());
             }
             open.wish = label;
+            open.aims_at = aims_at;
         }
         self.took(at, step, Some(record))
     }
@@ -1416,6 +1421,7 @@ impl<J: Disk> History<J> {
     fn hand(&mut self, to: usize, entry: &Entry) -> Outcome {
         let failure = self.set_to_fail(to)?;
         let bytes = Delivery::Full(entry.clone()).encode();
+        let is_new = self.disk(to)?.entry(&entry.header().id())?.is_none();
         let taken = self.mesh.node_mut(self.voters[to])?.receive(&bytes);
         if taken.is_err() && failure.is_some() {
             let page = self.paper[to][0].clone();
@@ -1423,7 +1429,61 @@ impl<J: Disk> History<J> {
         }
         taken?;
         self.cannot_fail(to)?;
-        self.knows(to)
+        self.knows(to)?;
+        if is_new {
+            self.is_overtaken(to)?;
+        }
+        Ok(())
+    }
+
+    /// Ends the tries of a node for versions that an entry on its disk carries
+    /// by now, but for one in a round that is still its own and that led to a
+    /// finished version. The next version may come in the same round.
+    fn is_overtaken(&mut self, at: usize) -> Outcome {
+        for record in 0..RECORDS {
+            let Some(open) = self.tries.get(&(at, record)) else {
+                continue;
+            };
+            let page = &self.paper[at][record];
+            let goes_on = open.round == page.promised
+                && open
+                    .proposed
+                    .as_ref()
+                    .is_some_and(|(version, _)| *version <= page.newest);
+            let aims_at = open.aims_at;
+            if !goes_on && self.stored(at, record)? >= Some(aims_at) {
+                self.leaves(at, record);
+                self.tries.remove(&(at, record));
+            }
+        }
+        Ok(())
+    }
+
+    /// The highest decided version of a record that an entry on the disk of a
+    /// node carries. One that waits for the entry before it does not count.
+    fn stored(&mut self, at: usize, record: usize) -> Outcome<Option<u64>> {
+        let mut highest = None;
+        let on_disk = self.disk(at)?.everything()?;
+        for stored in on_disk {
+            let (Delivery::Full(entry), true) =
+                (stored.delivery(), stored.shelf != Shelf::Quarantined)
+            else {
+                continue;
+            };
+            let Ok(Opened::Content(Content::Change(change))) = entry.open() else {
+                continue;
+            };
+            let Some(decision) = change.authority.decision() else {
+                continue;
+            };
+            let (motion, version) = (Motion::of(&change), decision.record.0);
+            if motion.record(self.root) == self.records[record]
+                && self.decided(record, version).contains(&self.label(&motion))
+            {
+                highest = highest.max(Some(version));
+            }
+        }
+        Ok(highest)
     }
 
     /// Notes on the page what a node knows to be finished.
@@ -1885,7 +1945,7 @@ impl<J: Disk> History<J> {
         let mut everyone: Vec<Who> = live.iter().map(|at| self.voters[*at]).collect();
         everyone.push(joiner);
         for who in everyone {
-            if let Some(mark) = self.mesh.node(who)?.forgotten() {
+            if let Some(mark) = self.mesh.node(who)?.forgotten()? {
                 return Err(format!("it was never put back, and was shown {mark:?}").into());
             }
             for record in 0..RECORDS {

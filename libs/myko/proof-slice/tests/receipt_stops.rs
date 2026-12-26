@@ -328,7 +328,7 @@ fn a_form_that_an_older_build_could_not_read_is_judged_after_an_upgrade() -> Out
             w.mesh.deliver(c, entry)?;
         }
         let id = unread.header().id();
-        let stands = w.mesh.node(c)?.standing_of(&id).ok_or("kept")?;
+        let stands = w.mesh.node(c)?.standing_of(&id)?.ok_or("kept")?;
         assert_eq!(
             stands.verdict,
             Verdict::Pending(Awaiting::Reader(format!("myko/removal/1 with {form}")))
@@ -345,7 +345,7 @@ fn a_form_that_an_older_build_could_not_read_is_judged_after_an_upgrade() -> Out
         let stands = w
             .mesh
             .node(c)?
-            .standing_of(&write.header().id())
+            .standing_of(&write.header().id())?
             .ok_or("kept")?;
         assert!(stands.provisional);
         assert_eq!(stands.lacks, Some(id));
@@ -387,7 +387,7 @@ fn a_form_that_an_older_build_could_not_read_is_judged_after_an_upgrade() -> Out
     let verdict = |w: &World, entry: &Entry| -> Outcome<Verdict> {
         let node = w.mesh.node(c)?;
         Ok(node
-            .standing_of(&entry.header().id())
+            .standing_of(&entry.header().id())?
             .ok_or("kept")?
             .verdict)
     };

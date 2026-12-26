@@ -147,6 +147,37 @@ fn an_unknown_layout_is_refused_unchanged() {
     });
 }
 
+/// Trial builds of browser sign-in gave their files the numbers 8, 9 and 10.
+/// Layout 8 is this build's own number, so the number alone does not tell.
+#[test]
+fn a_file_of_a_trial_build_is_refused_as_one_and_unchanged() {
+    for trial in 8_u32..=10 {
+        let dir = common::scratch();
+        let path = dir.path().join("journal.redb");
+        drop(open(&path).unwrap_or_else(|error| panic!("{error}")));
+        {
+            let db = redb::Database::create(&path).unwrap_or_else(|error| panic!("{error}"));
+            let txn = db.begin_write().unwrap_or_else(|error| panic!("{error}"));
+            txn.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+                .map_err(redb::Error::from)
+                .and_then(|mut meta| {
+                    meta.remove("mark").map_err(redb::Error::from)?;
+                    meta.insert("layout", trial.to_be_bytes().as_slice())
+                        .map(|_| ())
+                        .map_err(redb::Error::from)
+                })
+                .unwrap_or_else(|error| panic!("{error}"));
+            txn.commit().unwrap_or_else(|error| panic!("{error}"));
+        }
+        refused_unchanged(&path, |error| {
+            matches!(error, OpenError::TrialLayout { found } if *found == trial)
+                && error
+                    .to_string()
+                    .contains("a trial build of browser sign-in")
+        });
+    }
+}
+
 #[test]
 fn a_creation_left_behind_is_removed_at_the_next_open() {
     let dir = common::scratch();

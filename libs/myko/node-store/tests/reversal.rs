@@ -25,9 +25,9 @@ use std::{
 use myko::item::item_origin;
 use myko_entry::{
     ActsFor, Authority, Change, Content, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finish,
-    FoundPrincipal, Keypair, Member, Millis, Motion, NodeList, Opened, Operation, Origin, Payload,
-    RecordVersion, Removal, Removed, Roles, Root, Seen, Sequence, Signer as _, Signs, Statement,
-    Subject, TypeName, Undoes, WallTime,
+    FoundPrincipal, Keypair, Member, Millis, Motion, NodeList, Opened, Operation, Origin, Part,
+    Payload, RecordVersion, Removal, Removed, Roles, Root, Seen, Sequence, Signer as _, Signs,
+    Statement, Subject, TypeName, Undoes, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Outcome, Shown, Verdict};
@@ -118,6 +118,8 @@ impl Mesh {
             })
             .unwrap();
         for node in &mut nodes[1..] {
+            // A node takes entries only of a root that it copies.
+            node.want(Root::Principal(owner), [Part::All]).unwrap();
             let verdict = node
                 .receive(&Delivery::Full(founding.clone()).encode())
                 .unwrap();
@@ -143,7 +145,8 @@ impl Mesh {
         };
         let identity = Identity::first(Keypair::from_seed(&[200; 32]));
         let build = Build::opaque().reading(PACKAGE, 1).reading(framework(), 1);
-        let node = Node::open(identity, MemoryJournal::new(), build, env).unwrap();
+        let mut node = Node::open(identity, MemoryJournal::new(), build, env).unwrap();
+        node.want(self.root, [Part::All]).unwrap();
         self.nodes.push(node);
         self.clocks.push(clock);
         self.share();

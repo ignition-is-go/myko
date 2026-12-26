@@ -26,6 +26,7 @@ mod statement;
 mod statement_rules;
 mod strict;
 mod subject;
+mod walk;
 
 pub use bytes::{Malformed, Reader, Writer};
 pub use content::{
@@ -64,3 +65,7 @@ pub use strict::{
     Vote, is_majority,
 };
 pub use subject::{EntityRef, Payload, Subject, TypeName};
+pub use walk::{
+    Ask, Bookmark, Counts, Extent, LookBack, Next, Part, Placing, Reply, Spots, Stop,
+    decode_labels, encode_labels, newest_digest, note_name,
+};

@@ -141,8 +141,8 @@ fn histories<J: Journal, S: Signer>(
 ) -> Result<Histories, JournalError> {
     let records = node.records(&root)?;
     Ok(Histories::of(root, records)
-        .with_sessions(|session| node.session(session).is_none())
-        .at_levels(|ty| Some(node.majors(&root, &ty.package)?.0)))
+        .with_sessions(|session| !matches!(node.session(session), Ok(Some(_))))
+        .at_levels(|ty| Some(node.majors(&root, &ty.package).ok()??.0)))
 }
 
 /// What `person` did under `root` in any session, the newest first.
@@ -175,25 +175,27 @@ pub fn undo<J: Journal, S: Signer>(
     asked: &Asked,
 ) -> Result<Undone, UndoRefused> {
     node.expire()?;
-    let by = super::Doer::Person {
-        person: node
-            .session(&session)
-            .map(|(_, person)| person)
-            .ok_or_else(|| match node.session_over(&session) {
-                Some(SessionOver::SignedOut) => UndoRefused::SignedOut,
-                Some(SessionOver::Expired) => UndoRefused::SessionEnded,
-                Some(SessionOver::Withdrawn) => UndoRefused::AccessWithdrawn,
-                Some(SessionOver::Unknown) | None => WriteError::no_session(session).into(),
-            })?,
-        session,
+    let Some((_, person)) = node.session(&session)? else {
+        return Err(match node.session_over(&session)? {
+            Some(SessionOver::SignedOut) => UndoRefused::SignedOut,
+            Some(SessionOver::Expired) => UndoRefused::SessionEnded,
+            Some(SessionOver::Withdrawn) => UndoRefused::AccessWithdrawn,
+            Some(SessionOver::Unknown) | None => WriteError::no_session(session).into(),
+        });
     };
+    let by = super::Doer::Person { person, session };
     if !asked.undoes.by.is_same(&by) {
         return Err(UndoRefused::NotTheirs(Box::new(asked.undoes.clone())));
     }
     let histories = histories(node, root)?;
     // A type whose level this node does not know shows nothing, and the write
     // is refused for it.
-    let level = |ty: &TypeName| node.majors(&root, &ty.package).unwrap_or_default();
+    let level = |ty: &TypeName| {
+        node.majors(&root, &ty.package)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
     let plan = histories.plan_of(&asked.undoes, &[], asked.parts, level)?;
     let beside = plan.iter().flat_map(|row| &row.beside).copied().collect();
     let drafts = plan
@@ -245,7 +247,7 @@ fn draft<J: Journal, S: Signer>(
             by: row.blocking.or(row.undo_since),
         })));
     }
-    let level = node.majors(&root, &row.ty.package);
+    let level = node.majors(&root, &row.ty.package)?;
     let major = level.map_or(row.ty.major, |(level, _)| level);
     let before = present(row.before);
     let edit = if before.is_empty() {

@@ -10,12 +10,12 @@ use std::{
 };
 
 use myko_entry::{
-    ChainId, Delivery, Entry, EntryId, Keypair, Receipt, Removal, Removed, Root, Sequence,
-    Signer as _, Starts, Statement, WallTime,
+    ChainId, Delivery, Entry, EntryId, Keypair, Part, Receipt, Removal, Removed, Root, Scope,
+    Sequence, Signer as _, Starts, Statement, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
 use myko_node::{
-    Clock, Entropy, Env, Identity, LevelReading, LevelRefused, Node, Shown, WriteError,
+    Clock, Entropy, Env, Gap, Identity, LevelReading, LevelRefused, Node, Shown, WriteError,
 };
 use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
 
@@ -45,7 +45,11 @@ impl Journal for FailsOnce {
     fn start(&mut self) -> Result<Starts, JournalError> {
         self.inner.start()
     }
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         self.commits.set(self.commits.get().saturating_add(1));
         match self.fault.get() {
             Some(Fault::Lost) => {
@@ -205,8 +209,8 @@ impl<'a> Bench<'a> {
                 }
                 for record in found {
                     let id = record.header().id();
-                    let is_session = node.session(&id).is_some();
-                    entries.push((id, record.shelf, node.standing_of(&id), is_session));
+                    let is_session = node.session(&id)?.is_some();
+                    entries.push((id, record.shelf, node.standing_of(&id)?, is_session));
                 }
                 at = number.next();
             }
@@ -217,7 +221,7 @@ impl<'a> Bench<'a> {
             "{entries:?} {:?} {:?} {:?}",
             node.sign_ins(&self.w.owner)?,
             node.level(&self.root, &note().package),
-            node.shown(self.root, &note(), &subject, "title"),
+            node.shown(self.root, &note(), &subject, "title").value,
         ))
     }
 
@@ -229,15 +233,25 @@ impl<'a> Bench<'a> {
         let subject = myko_entry::Subject::Entity("note".into());
         let asked = self.commits.get();
         assert!(node.failure().is_some());
-        assert_eq!(node.standing_of(&id), None);
         for held in self.w.mesh.node(self.who)?.journal().records() {
-            assert_eq!(node.session(&held.header().id()), None);
+            assert!(node.session(&held.header().id()).is_err());
+            assert!(node.session_over(&held.header().id()).is_err());
         }
         assert!(node.sign_ins(&self.w.owner).is_err());
         assert!(node.accepted_on_withdrawn().is_err());
-        assert_eq!(node.shown(root, &note(), &subject, "title"), Shown::Stopped);
+        assert!(node.standing_of(&id).is_err());
+        assert!(node.is_provisional(&id).is_err());
+        assert!(node.is_frozen(&node.key()).is_err());
+        assert!(node.judgments().is_err());
+        assert!(node.unread(&root).is_err());
+        assert!(node.unknown_fields(root, &note(), &subject).is_err());
+        assert!(node.unpublished(root).is_err());
+        assert!(node.forgotten().is_err());
+        let shown = node.shown(root, &note(), &subject, "title");
+        assert_eq!(shown.value, Shown::Stopped);
+        assert_eq!(shown.gaps, [Gap::Stopped]);
         assert_eq!(node.level(&root, &note().package), LevelReading::Stopped);
-        assert!(!node.serves(&root));
+        assert!(node.serves(&root).is_err());
         assert!(node.fields(root, &note(), &subject).is_err());
         assert!(node.subjects(root).is_err());
         assert!(node.first_withheld(&known.header().chain()).is_err());
@@ -248,6 +262,7 @@ impl<'a> Bench<'a> {
         assert!(node.ready(&root).is_err());
         assert!(node.held(&root).is_err());
         assert!(node.audit().is_err());
+        self.assert_no_walks(node)?;
         assert!(node.expire().is_err());
         assert_eq!(
             node.draft_levels(root, &[(note().package, 2)].into())
@@ -299,6 +314,34 @@ impl<'a> Bench<'a> {
             );
         }
         assert_eq!(self.commits.get(), asked, "the journal was asked again");
+        Ok(())
+    }
+
+    /// A stopped node knows nothing of what it copies. None of these answers
+    /// as a node does that copies nothing, lacks nothing or holds nothing.
+    fn assert_no_walks(&self, node: &mut Failing) -> Outcome {
+        let root = self.root;
+        let key = self.w.mesh.key(self.who)?.public();
+        let part = Part::Of(Scope::Root);
+        assert!(node.copies(&root).is_err());
+        assert!(node.wants(&root).is_err());
+        assert!(node.newest_digest(&root).is_err());
+        assert!(node.gaps(&root, &part).is_err());
+        assert!(node.missing(&root).is_err());
+        assert!(node.list(root, &part).is_err());
+        assert!(node.holders(&root).is_err());
+        assert!(node.readable(&root, &key).is_err());
+        assert!(node.walk(root, key).is_err());
+        assert!(node.serve(&key, &[], 100).is_err());
+        assert!(node.want(root, [part]).is_err());
+        assert!(node.stop_copying(root).is_err());
+        assert!(node.sweep(root).is_err());
+        // A walk that was under way has no end either.
+        let mut walk = self.w.mesh.node(self.who)?.walk(root, key)?;
+        let end = walk.end();
+        assert!(node.ask(&mut walk, 100).is_err());
+        assert!(node.take_reply(&mut walk, &[]).is_err());
+        assert_eq!(walk.end(), end);
         Ok(())
     }
 
@@ -536,4 +579,55 @@ fn what_is_not_stored_begins_ends_and_accepts_nothing_in_a_session() -> Outcome 
         .node_mut(edge)?
         .state(home, Statement::Removal(ended))?;
     Bench::of(&w, reader, now).each_fault(&waiting, &Step::Entry(ended), &known)
+}
+
+/// The source of one file, and of every one under a folder.
+fn sources(path: &std::path::Path, all: &mut Vec<String>) -> Outcome {
+    if !path.is_dir() {
+        all.push(std::fs::read_to_string(path)?);
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(path)? {
+        sources(&entry?.path(), all)?;
+    }
+    Ok(())
+}
+
+/// After a failed commit no read of a node may answer from memory. A new one
+/// cannot forget that when its answer has a place for the error. These have
+/// none, and none of them speaks of what the journal holds.
+#[test]
+fn every_read_of_a_node_can_answer_with_an_error() -> Outcome {
+    const FIXED: [&str; 6] = ["failure", "close", "id", "key", "starts", "journal"];
+    // `Gap::Stopped`, `Shown::Stopped` and `LevelReading::Stopped`.
+    const OWN_ERROR: [&str; 2] = ["Answer<", "LevelReading"];
+    let node = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../node/src/node");
+    let mut all = Vec::new();
+    sources(&node.with_extension("rs"), &mut all)?;
+    sources(&node, &mut all)?;
+    let mut reads = 0_u32;
+    for source in &all {
+        for block in source.split("\nimpl").skip(1) {
+            let block = block.split("\n}\n").next().unwrap_or_default();
+            let (of, methods) = block.split_once('{').ok_or("an impl without a body")?;
+            if !of.contains("Node<J, S>") {
+                continue;
+            }
+            for method in methods.split("\n    pub ").skip(1) {
+                let (head, _) = method.split_once(" {\n").ok_or("a method without a body")?;
+                let head = head.trim_start_matches("const ");
+                let Some((name, rest)) = head.strip_prefix("fn ").and_then(|it| it.split_once('('))
+                else {
+                    continue;
+                };
+                let answer = rest.rsplit_once("-> ").map_or("", |(_, answer)| answer);
+                let has_error = answer.starts_with("Result<")
+                    || OWN_ERROR.iter().any(|own| answer.starts_with(own));
+                assert!(has_error || FIXED.contains(&name), "{name} -> {answer}");
+                reads = reads.saturating_add(1);
+            }
+        }
+    }
+    assert!(reads > 40, "{reads} methods were found");
+    Ok(())
 }

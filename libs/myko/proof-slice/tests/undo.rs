@@ -541,7 +541,7 @@ fn a_person_with_no_node_works_and_undoes_at_two_servers() -> Outcome {
     for at in [near, far, town.voter] {
         assert_eq!(town.shown(at, "n", "title")?.as_deref(), Some("one"));
         let change = done.changes.first().ok_or("a change")?;
-        let standing = town.w.mesh.node(at)?.standing_of(change);
+        let standing = town.w.mesh.node(at)?.standing_of(change)?;
         assert_eq!(
             standing.map(|standing| standing.verdict),
             Some(Verdict::Accepted)
@@ -960,7 +960,7 @@ fn a_grant_to_read_gives_a_session_nothing_to_write() -> Outcome {
     town.share(&[voter, town.servers[0]])?;
     let tab = town.sign_in("tab", 0, 0)?;
     let node = town.w.mesh.node(tab.node)?;
-    let (terms, _) = node.session(&tab.session).ok_or("the session")?;
+    let (terms, _) = node.session(&tab.session)?.ok_or("the session")?;
     let listed: Vec<TypeName> = terms
         .rights()
         .iter()
@@ -1267,7 +1267,7 @@ fn a_finish_is_signed_with_the_key_of_the_session_under_a_root_it_reaches() -> O
     let standing = |town: &Town| -> Outcome<_> {
         let node = town.w.mesh.node(near_2)?;
         Ok(node
-            .standing_of(&said.header().id())
+            .standing_of(&said.header().id())?
             .ok_or("the finish")?
             .verdict)
     };
@@ -1375,7 +1375,7 @@ fn a_session_lists_no_right_that_its_person_does_not_hold() -> Outcome {
     for more in [right(task()), control, elsewhere] {
         let good = town.sign_in("good", 0, 0)?;
         let node = town.w.mesh.node(good.node)?;
-        let Some((terms, _)) = node.session(&good.session) else {
+        let Some((terms, _)) = node.session(&good.session)? else {
             return Err("a session".into());
         };
         let terms = SessionTerms::new(
@@ -2028,7 +2028,7 @@ const IN_A_TOWN: u64 = 20;
 fn hand(town: &mut Town, to: Who, entry: &Entry) -> Outcome {
     let node = town.w.mesh.node_mut(to)?;
     let held = node.standing_of(&entry.header().id());
-    if held.is_none_or(|held| held.verdict != Verdict::Accepted) {
+    if held?.is_none_or(|held| held.verdict != Verdict::Accepted) {
         node.receive(&Delivery::Full(entry.clone()).encode())?;
     }
     Ok(())

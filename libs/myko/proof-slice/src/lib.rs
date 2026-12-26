@@ -22,11 +22,11 @@ mod unbuilt;
 
 pub use forged::{Rewrite, edited, garble, renew, tamper};
 pub use mesh::{
-    Disk, EVERY_ROLE, Mesh, Outcome, TestNode, UNSEEN, Who, World, draft, head_of, named, note,
-    relaxed, removal,
+    Cursor, Disk, EVERY_ROLE, Mesh, Outcome, TestNode, UNSEEN, Who, World, draft, head_of, named,
+    note, relaxed, removal,
 };
 pub use sessions::{EdgeAttempt, Session};
 pub use unbuilt::{
-    Claim, Client, Commit, Cursor, EffectRun, Handover, Job, JobResult, LevelReading, Migration,
+    Claim, Client, Commit, EffectRun, Handover, Job, JobResult, LevelReading, Migration,
     Replacement, Shown, StartCheck,
 };

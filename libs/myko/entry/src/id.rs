@@ -11,6 +11,9 @@ macro_rules! hash_id {
         pub struct $name(pub(crate) Digest);
 
         impl $name {
+            /// The id that comes before every other, where a range starts.
+            pub const LEAST: Self = Self(Digest::LEAST);
+
             /// # Errors
             ///
             /// Refuses text that is not this id's prefix, a known hash tag and
@@ -130,7 +133,10 @@ pub enum Root {
 }
 
 impl Root {
-    pub(crate) fn parse(text: &str) -> Result<Self, Malformed> {
+    /// # Errors
+    ///
+    /// Refuses text that is not the id of a principal or of a thing.
+    pub fn parse(text: &str) -> Result<Self, Malformed> {
         // NOTE(ts): asked by its kind, so an id whose hash is of a later
         // algorithm is named as that and not as an id of no kind.
         if text.starts_with("principal-") {

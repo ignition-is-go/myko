@@ -37,7 +37,7 @@ use std::{
 pub use checked::Checked;
 use header::{FLAGS_AT, Header};
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, Starts, stored};
-use myko_journal::{Journal, JournalError, Note, Record, Shelf};
+use myko_journal::{Journal, JournalError, Note, NoteEdit, Record, Shelf};
 use probe::{Probe, Shared};
 pub use redb::StorageBackend;
 use redb::{
@@ -56,19 +56,28 @@ const NOTES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("notes");
 const FORMAT_KEY: &str = "format";
 const LAYOUT_KEY: &str = "layout";
 const STARTS_KEY: &str = "starts";
+/// Trial builds of browser sign-in used the layout numbers 8, 9 and 10 and
+/// wrote no mark. A file with such a number and without the mark is theirs.
+const MARK_KEY: &str = "mark";
+const MARK: &str = "settled";
+/// The first layout number that a trial build gave to a file.
+const FIRST_TRIAL: u32 = 8;
 
 /// The name written into every journal this crate makes.
 pub const FORMAT: &str = "myko-journal-redb";
 /// The table layout this build reads and writes.
 ///
-/// Layout 1 kept each chain's key in its own table, and layout 2 had no notes. Layout 3 was
-/// given to two different tables of notes while they were built apart. Layout 4 holds changes
-/// that do not name their transaction, and layout 5 holds receipts that name no removal. Layout
-/// 6 holds changes that are made in no session, in a kind that this build does not read. Layout 7
-/// is given to another unit of work that is not in this build. Layout 8 holds changes whose
-/// undo in a session cannot name its entries. Layout 9 holds receipts that do not tell an end
-/// from a removal. None of them is read.
-pub const LAYOUT: u32 = 10;
+/// Layout 1 kept each chain's key in its own table, and layout 2 had no
+/// notes. Layouts 3 and 4 were given to forms that were built apart, and a
+/// node that opened one could miss what a voter or a walk kept there. Layout 5
+/// was given to notes that nothing removes, and to changes that do not name
+/// their transaction. Layout 6 was given to receipts that name removals and to
+/// the notes of walks apart from each other. Layout 7 holds changes and
+/// receipts from before browser sign-in. None of them is read.
+///
+/// Trial builds of browser sign-in gave their files the numbers 8, 9 and 10
+/// too. None of those is read either ([`OpenError::TrialLayout`]).
+pub const LAYOUT: u32 = 8;
 
 /// The environment variable that sets the bytes of page cache of a journal
 /// opened without [`Options::cache_size`].
@@ -142,6 +151,11 @@ pub enum OpenError {
     Foreign,
     #[error("the journal has layout version {found}, and this build knows only {LAYOUT}")]
     UnknownLayout { found: u32 },
+    #[error(
+        "the journal was written by a trial build of browser sign-in, with trial layout {found}, \
+         and no other build reads it"
+    )]
+    TrialLayout { found: u32 },
     #[error("the journal's metadata is malformed: {0}")]
     BadMeta(&'static str),
     #[error("the journal could not be opened: {0}")]
@@ -161,6 +175,7 @@ impl OpenError {
                 | Self::Empty
                 | Self::Foreign
                 | Self::UnknownLayout { .. }
+                | Self::TrialLayout { .. }
                 | Self::BadMeta(_)
         )
     }
@@ -494,6 +509,7 @@ impl RedbJournal {
             let mut meta = txn.open_table(META)?;
             meta.insert(FORMAT_KEY, FORMAT.as_bytes())?;
             meta.insert(LAYOUT_KEY, LAYOUT.to_be_bytes().as_slice())?;
+            meta.insert(MARK_KEY, MARK.as_bytes())?;
             meta.insert(STARTS_KEY, 0_u32.to_be_bytes().as_slice())?;
             txn.open_table(RECORDS)?;
             txn.open_multimap_table(PLACES)?;
@@ -671,7 +687,11 @@ fn identify(db: &Database) -> Result<Found, OpenError> {
             .try_into()
             .map_err(|_| OpenError::BadMeta("the layout version is not four bytes"))?,
     );
-    if found == LAYOUT {
+    let mark = meta.get(MARK_KEY).map_err(open_failed)?;
+    let is_marked = mark.as_ref().map(redb::AccessGuard::value) == Some(MARK.as_bytes());
+    if found >= FIRST_TRIAL && !is_marked {
+        Err(OpenError::TrialLayout { found })
+    } else if found == LAYOUT {
         Ok(Found::Journal)
     } else {
         Err(OpenError::UnknownLayout { found })
@@ -735,7 +755,11 @@ impl Journal for RedbJournal {
         self.writing(|| self.start_unguarded())
     }
 
-    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         self.writing(|| self.commit_unguarded(&batch, &notes))
     }
 
@@ -793,7 +817,7 @@ impl RedbJournal {
         Ok(Starts(starts))
     }
 
-    fn commit_unguarded(&self, batch: &[Record], notes: &[Note]) -> Result<(), JournalError> {
+    fn commit_unguarded(&self, batch: &[Record], notes: &[NoteEdit]) -> Result<(), JournalError> {
         let txn = self.write().map_err(storage)?;
         {
             let mut records = txn.open_table(RECORDS).map_err(storage)?;
@@ -836,9 +860,14 @@ impl RedbJournal {
                 }
             }
             let mut kept = txn.open_table(NOTES).map_err(storage)?;
-            for Note { name, value } in notes {
-                kept.insert(name.as_slice(), value.as_slice())
-                    .map_err(storage)?;
+            for edit in notes {
+                match edit {
+                    NoteEdit::Keep(Note { name, value }) => {
+                        kept.insert(name.as_slice(), value.as_slice())
+                    }
+                    NoteEdit::Remove(name) => kept.remove(name.as_slice()),
+                }
+                .map_err(storage)?;
             }
         }
         // Returning early above drops the transaction, which aborts it.

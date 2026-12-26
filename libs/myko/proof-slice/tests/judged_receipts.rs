@@ -558,7 +558,7 @@ impl Story {
         let entry = match self.mesh.receipt(who, self.root) {
             Ok(entry) => entry,
             // A node whose own chain forked signs nothing more.
-            Err(_) if self.mesh.node(who)?.is_frozen(&key) => return Ok(()),
+            Err(_) if self.mesh.node(who)?.is_frozen(&key)? => return Ok(()),
             Err(error) => return Err(error),
         };
         let held: BTreeSet<EntryId> = disk.iter().map(|entry| entry.header().id()).collect();
@@ -968,7 +968,7 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
     for made in &story.made {
         let id = made.entry.header().id();
         let expected = whole.get(&id);
-        let node = story.mesh.node(one)?.standing_of(&id);
+        let node = story.mesh.node(one)?.standing_of(&id)?;
         if node.as_ref() != expected {
             wrong.push(format!("{}: {expected:?}, and a node {node:?}", made.name));
         }
@@ -979,7 +979,7 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
                 plainly.get(&id)
             ));
         }
-        let less = story.mesh.node(partial)?.standing_of(&id);
+        let less = story.mesh.node(partial)?.standing_of(&id)?;
         if less.as_ref().map(Plain::of) != partly.get(&id).copied() {
             wrong.push(format!(
                 "{}, with headers: {less:?}, plainly {:?}",

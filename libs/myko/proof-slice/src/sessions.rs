@@ -529,7 +529,7 @@ impl<J: Disk> Mesh<J> {
         }
         Ok(self
             .node(at)?
-            .standing_of(&entry)
+            .standing_of(&entry)?
             .ok_or("the entry is held")?
             .verdict)
     }
