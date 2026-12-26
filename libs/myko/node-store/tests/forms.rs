@@ -53,6 +53,16 @@ fn health(found: &Value) -> &str {
     found["health"].as_str().unwrap()
 }
 
+/// The types with rows whose form nothing says, as the health has them.
+fn not_known(found: &Value) -> Vec<&str> {
+    let Some(told) = found["not_known"].as_str() else {
+        return Vec::new();
+    };
+    assert_eq!(told.matches("nothing says in which form").count(), 1);
+    let (_, types) = told.split_once("wrote them: ").unwrap();
+    types.split_once(". They").unwrap().0.split(", ").collect()
+}
+
 /// A workflow builds its binary first and closes the file after. Its store
 /// holds nothing, and says nothing, at any start.
 #[test]
@@ -260,30 +270,34 @@ fn a_store_from_before_the_notes_says_that_a_change_of_meaning_cannot_be_told() 
     }
 
     let same = ("Same", json!({ "id": "a", "note": "n" }));
-    let mut told = Vec::new();
     for rows in [&[same][..], &[], &[]] {
         let found = write(Build::Last, &folder, rows);
         assert_eq!(found["rows"]["Timed"]["a"]["wait"], 5_000);
-        told.push(health(&found).to_owned());
+        // Nothing is wrong, as far as anybody can tell.
+        assert_eq!(health(&found), "None");
+        assert_eq!(
+            not_known(&found),
+            ["fixture-forms/Filled", "fixture-forms/Timed"]
+        );
+        let told = found["not_known"].as_str().unwrap();
+        assert_eq!(told.matches("only a copy from before the raise").count(), 1);
     }
-    assert!(told.iter().all(|one| *one == told[0]), "{told:#?}");
-    for part in [
-        "nothing says in which form",
-        "fixture-forms/Filled",
-        "fixture-forms/Timed",
-        "only a copy from before the raise",
-    ] {
-        assert_eq!(told[0].matches(part).count(), 1, "{part}: {}", told[0]);
-    }
-    assert!(!told[0].contains("Same"), "{}", told[0]);
 
-    // The type that is still there after a raise goes on saying it.
-    for _ in 0..2 {
-        let found = write(Build::Next, &folder, &[]);
-        let told = health(&found);
-        assert_eq!(told.matches("nothing says in which form").count(), 1);
-        assert_eq!(told.matches("fixture-forms/Timed").count(), 1, "{told}");
+    // A raise writes the values again, and their form is known no more than it
+    // was. The type that is gone has no rows here.
+    let late = ("Timed", json!({ "id": "late", "wait": 1 }));
+    for rows in [&[late][..], &[]] {
+        let found = write(Build::Next, &folder, rows);
+        assert_eq!(not_known(&found), ["fixture-forms/Timed"]);
     }
+    // The last row from before is gone, and the one that is left has a note.
+    let mut next = Running::start(Build::Next);
+    assert_eq!(not_known(&next.open(&folder)), ["fixture-forms/Timed"]);
+    next.del("Timed", "a").unwrap();
+    next.close();
+    let found = write(Build::Next, &folder, &[]);
+    assert_eq!(found["rows"]["Timed"].as_object().unwrap().len(), 1);
+    assert_eq!(found["not_known"], Value::Null, "{found}");
     // The remedy: the build from before does not have the rows after a raise,
     // and has them on a copy from before it.
     let found = write(Build::Trial, &folder, &[]);
@@ -534,6 +548,7 @@ impl Model {
                 .or_default() += 1;
         }
         assert_eq!(found["held"], json!(held), "{build:?}");
+        assert_eq!(found["not_known"], Value::Null, "{build:?}");
         if kept.is_empty() {
             assert_eq!(health(found), "None", "{build:?}");
         }

@@ -27,7 +27,7 @@ use crate::{
         engine::{Engine, Moves},
         reference::standing,
     },
-    state::{Changed, Forms, Shown, State},
+    state::{Changed, Forms, Shown, Sources, State},
     strict::ProposalRefused,
     tree::Tree,
     verdict::{Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
@@ -1202,6 +1202,27 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.running()?;
         let own = ChainId::of(&self.key(), &root);
         Ok(self.state.changed(root, ty, subject, &own))
+    }
+
+    /// Whose changes the values are from that [`Node::fields`] shows of the
+    /// subject. Nothing is there while the package has no level.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed, as for
+    /// [`Node::fields`].
+    pub fn sources(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+    ) -> Result<Sources, JournalError> {
+        self.running()?;
+        let own = ChainId::of(&self.key(), &root);
+        let at = self.state_level(&root, ty);
+        Ok(at.map_or_else(Sources::default, |at| {
+            self.state.sources(root, ty, subject, at, &own)
+        }))
     }
 
     /// The changes a migration has left to write, each with its id. One change

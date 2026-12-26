@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 use crate::{
     folder::{Born, DataFolder, StartError},
-    forms::{self, Forms, Kept},
+    forms::{self, Forms, Kept, Mark},
     grouped::{Grouped, Reopen, Shared},
     history::{self, History, Live, Made, Opening, Provider},
     levels::{self, HeldPackages, Readers},
@@ -2135,6 +2135,14 @@ impl Persister for NodePersister {
         self.queue(|_| Request::Seen(groups))
     }
 
+    fn see_form_notes(&self, types: &[Arc<str>]) -> Result<(), String> {
+        let marks = self.limits.marks(types)?;
+        if marks.is_empty() {
+            return Ok(());
+        }
+        self.queue(|_| Request::SeenForms(marks))
+    }
+
     fn interrupted_deletes(&self) -> Result<Vec<InterruptedDelete>, String> {
         self.history.interrupted_deletes()
     }
@@ -2388,6 +2396,8 @@ struct Worker<J> {
     ends: Vec<Group>,
     /// The interrupted commands that were seen, and no entry says so.
     seen: Vec<Group>,
+    /// What was seen of the forms of types, and no note says so.
+    seen_forms: Vec<Mark>,
     /// Whether the entries that wait change what is said of interrupted
     /// commands.
     relists: bool,
@@ -2550,7 +2560,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let left_out = left_out(&held, &kept, &rows);
         // In the health for as long as the store is open: the log line of a
         // start scrolls away, and the rows stay out of sight.
-        let limits = Limits::new(Arc::clone(&health), Arc::clone(&history), left_out);
+        let served = kept.served.clone();
+        let limits = Limits::new(Arc::clone(&health), Arc::clone(&history), left_out, served);
         let limits = Arc::new(limits);
         let kept = Arc::new(kept);
         let live = Live::start(Arc::clone(&history))
@@ -2583,6 +2594,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 begun: HashMap::new(),
                 ends: Vec::new(),
                 seen: Vec::new(),
+                seen_forms: Vec::new(),
                 relists: false,
                 ended_with: Vec::new(),
                 packages_held: held.clone(),
@@ -2988,6 +3000,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 self.seen.dedup();
                 Ok(())
             }
+            Request::SeenForms(marks) => {
+                self.seen_forms.append(marks);
+                Ok(())
+            }
             Request::Rows(reply) => {
                 let root = Root::Principal(self.owner);
                 let rows = rows(&self.node, root, &self.packages_held, &self.kept);
@@ -3106,7 +3122,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// Makes the entries that wait durable.
     fn store(&mut self) -> Result<(), Fault> {
         let started = Instant::now();
-        let flushed = self.node.journal().flush_records();
+        let notes = self.seen_forms.iter().map(Mark::note);
+        let notes = notes.collect::<Result<_, String>>()?;
+        let flushed = self.node.journal().flush_records(notes);
         self.committing = self.committing.saturating_add(started.elapsed());
         let records = flushed?;
         if !records.is_empty() {
@@ -3137,6 +3155,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
         if std::mem::take(&mut self.relists) {
             self.history.list_interrupted_again();
             self.limits.say();
+        }
+        if !self.seen_forms.is_empty() {
+            self.limits.see(std::mem::take(&mut self.seen_forms));
         }
         let ended = std::mem::take(&mut self.ended_with);
         if !ended.is_empty() {

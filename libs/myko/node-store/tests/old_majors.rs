@@ -146,8 +146,8 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
             json!({ "fixture-notes/Dropped@3": 1 })
         );
         // The build that wrote `Early` had no file for it, so it noted nothing.
-        let (types, others) = without_form(found["health"].as_str().unwrap());
-        assert_eq!((types, &*others), (vec!["fixture-early/Early"], ""));
+        assert_eq!(found["health"], "None");
+        assert_eq!(without_form(&found), ["fixture-early/Early"]);
         running.close();
     }
     // `note` is gone at major 3. A later major may take the name again, and
@@ -851,18 +851,13 @@ struct Model {
     by_hand: BTreeSet<String>,
 }
 
-/// The types of whose rows `health` says that nothing says their form, and what
-/// else it says.
-fn without_form(health: &str) -> (Vec<&str>, String) {
-    let whole = health.strip_prefix("Some(\"").unwrap_or_default();
-    let whole = whole.strip_suffix("\")").unwrap_or(whole);
-    let Some((before, rest)) = whole.split_once("nothing says in which form") else {
-        return (Vec::new(), whole.to_owned());
+/// The types of whose rows the health says that nothing says their form.
+fn without_form(found: &Value) -> Vec<&str> {
+    let Some(told) = found["not_known"].as_str() else {
+        return Vec::new();
     };
-    let (_, rest) = rest.split_once("wrote them: ").unwrap();
-    let (types, rest) = rest.split_once(". They are served").unwrap();
-    let (_, after) = rest.split_once("from before the raise will do").unwrap();
-    (types.split(", ").collect(), format!("{before}{after}"))
+    let (_, types) = told.split_once("wrote them: ").unwrap();
+    types.split_once(". They").unwrap().0.split(", ").collect()
 }
 
 /// `said` of the row `ty` as the third build has it.
@@ -1012,13 +1007,12 @@ impl Model {
         let health = found["health"].as_str().unwrap();
         let extra = unregistered.iter().find(|(ty, _)| ty.contains("/Extra@"));
         let is_well = held.is_empty() && extra.is_none();
-        let (types, others) = without_form(health);
-        assert_eq!(others.is_empty(), is_well, "{health}");
+        assert_eq!(health == "None", is_well, "{health}");
         // Only what a build without a file wrote, and what came in by hand.
-        for ty in types {
+        for ty in without_form(found) {
             assert!(
                 ty == "fixture-early/Early" || self.by_hand.contains(ty),
-                "{health}"
+                "{found}"
             );
         }
         if let Some((ty, count)) = extra {

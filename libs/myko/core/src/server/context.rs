@@ -4573,6 +4573,10 @@ impl MykoServerContext {
         super::aside(|| self.persisters.see_interrupted(ids))
     }
 
+    pub(crate) fn see_form_notes(&self, types: &[Arc<str>]) -> Result<(), String> {
+        super::aside(|| self.persisters.see_form_notes(types))
+    }
+
     /// Waits for the stores that keep a history and that no answer waits for.
     pub(crate) fn flush_what_no_answer_waits_for(&self) -> Result<(), String> {
         super::aside(|| self.persisters.flush_what_no_answer_waits_for())

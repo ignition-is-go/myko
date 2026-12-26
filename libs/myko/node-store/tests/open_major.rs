@@ -17,15 +17,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::faults::{AtForms, Faults};
+use common::{
+    faults::{AtForms, Faults},
+    held,
+};
 
 use myko::{
+    command::CommandHandler as _,
+    entities::framework_reports::SeeFormNotes,
     prelude::*,
     server::{
         DurableStore, HandlerRegistry, HistoryEntityKey, HistoryFilter, HistoryReplayProvider,
     },
     stored::{StoredTypes, as_is},
-    wire::{MEvent, QueryWindow},
+    wire::{MEvent, MEventType, QueryWindow},
 };
 use myko_entry::{
     Access, Authority, Delivery, Edit, FieldEdit, FieldEdits, Grant, Holder, Keypair, NodeId,
@@ -57,6 +62,9 @@ major 2
 
 at 2
 not released
+stored EditedRow
+  id: string
+  value: i64
 stored Task
   id: string
   title: string?
@@ -82,7 +90,7 @@ stored Task
 /// What a start of `folder` says, and what a server got from it. It then
 /// writes the row `id`.
 fn start(folder: &Path, id: &str) -> Start {
-    let ((rows, health), lines) = common::logged(|| {
+    let ((rows, health, not_known), lines) = common::logged(|| {
         let store = Arc::new(NodeStore::open_with(folder, StoreOptions::default()).unwrap());
         let server = MykoServer::builder().with_store(store.clone()).build();
         server.load_store().unwrap();
@@ -94,16 +102,18 @@ fn start(folder: &Path, id: &str) -> Start {
             .collect();
         rows.sort();
         let health = store.persister().health().trouble();
+        let not_known = store.persister().health().not_known();
         let row = json!({ "id": id, "title": "t" });
         let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
         store.persister().persist(event).unwrap();
         drop(server);
         store.close().unwrap();
-        (rows, health)
+        (rows, health, not_known)
     });
     Start {
         rows,
         health,
+        not_known,
         lines,
     }
 }
@@ -111,6 +121,7 @@ fn start(folder: &Path, id: &str) -> Start {
 struct Start {
     rows: Vec<String>,
     health: Option<String>,
+    not_known: Option<String>,
     lines: Vec<String>,
 }
 
@@ -130,9 +141,10 @@ fn a_release_that_is_built_before_its_major_is_closed_works_as_any_other() {
         let found = start(&folder, "new");
         assert_eq!(found.rows, rows);
         // The row is from before the store took notes.
-        let health = found.health.unwrap();
-        assert!(health.starts_with(UNKNOWN), "{health}");
-        assert_eq!(health.matches("myko-node-store/Task").count(), 1);
+        assert_eq!(found.health, None);
+        let told = found.not_known.unwrap();
+        assert!(told.starts_with(UNKNOWN), "{told}");
+        assert_eq!(told.matches("myko-node-store/Task").count(), 1);
         let told: Vec<_> = found
             .lines
             .iter()
@@ -185,9 +197,7 @@ fn a_raise_that_another_form_began_is_written_again() {
 
 fn row_of(id: &str, more: &[(&str, &str)]) -> Edit {
     let id = format!("\"{id}\"");
-    let edits = [("id", &*id), ("title", "\"t\"")]
-        .into_iter()
-        .chain(more.iter().copied());
+    let edits = std::iter::once(("id", &*id)).chain(more.iter().copied());
     let edits = edits.map(|(field, value)| FieldEdit {
         field: field.into(),
         value: Some(Payload::new(value.as_bytes().to_vec())),
@@ -196,15 +206,12 @@ fn row_of(id: &str, more: &[(&str, &str)]) -> Edit {
     Edit::Fields(FieldEdits::new(edits.collect()).unwrap())
 }
 
-/// Nothing says which form the rows of another node have. One with a value
-/// that this build does not read is kept, and the others are served.
-#[test]
-fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
-    let folder = common::folder("other-node");
-    common::write_key(&folder);
-    start(&folder, "mine");
+/// Another node writes these rows of `Task` at `major`, and the closed store
+/// in `folder` has them.
+fn others_write(folder: &Path, major: u32, rows: &[(&str, &[(&str, &str)])]) {
     let key = Keypair::from_seed(&[8; 32]);
-    let (mut mine, root) = common::node_of(&folder, Build::opaque().reading(PACKAGE, 2));
+    let build = || Build::opaque().reading(PACKAGE, major);
+    let (mut mine, root) = common::node_of(folder, build());
     let grant = mine
         .state(
             root,
@@ -217,9 +224,8 @@ fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
             }),
         )
         .unwrap();
-    let build = Build::opaque().reading(PACKAGE, 2);
     let env = common::fixed_env();
-    let mut other = Node::open(Identity::first(key), MemoryJournal::new(), build, env).unwrap();
+    let mut other = Node::open(Identity::first(key), MemoryJournal::new(), build(), env).unwrap();
     other.want(root, []).unwrap();
     let chain = *mine.journal().chains().unwrap().first().unwrap();
     let mut at = Some(Sequence::FIRST);
@@ -232,14 +238,10 @@ fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
             break;
         }
     }
-    for (id, more) in [
-        ("whole", &[][..]),
-        ("empty", &[("color", "null")]),
-        ("strange", &[("color", "\"red\"")]),
-    ] {
+    for (id, more) in rows {
         let draft = Draft {
-            ty: TypeName::new(PACKAGE, "Task", 2),
-            subject: Subject::Entity(id.into()),
+            ty: TypeName::new(PACKAGE, "Task", major),
+            subject: Subject::Entity((*id).into()),
             edit: row_of(id, more),
             authority: Authority::Relaxed,
         };
@@ -247,7 +249,26 @@ fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
         mine.receive(&Delivery::Full(written).encode()).unwrap();
     }
     assert_eq!(mine.held(&root).unwrap(), Vec::new());
-    drop(mine);
+}
+
+/// Nothing says which form the rows of another node have. One with a value
+/// that this build does not read is kept, and the others are served. They have
+/// the major that this build writes, so nothing more is said of them.
+#[test]
+fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
+    let folder = common::folder("other-node");
+    common::write_key(&folder);
+    start(&folder, "mine");
+    let title = ("title", "\"t\"");
+    others_write(
+        &folder,
+        2,
+        &[
+            ("whole", &[title]),
+            ("empty", &[title, ("color", "null")]),
+            ("strange", &[title, ("color", "\"red\"")]),
+        ],
+    );
     let store = Arc::new(NodeStore::open_with(&folder, StoreOptions::default()).unwrap());
     let server = MykoServer::builder().with_store(store.clone()).build();
     // The load then asks for the rows again.
@@ -265,13 +286,189 @@ fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
     assert!(told.contains("1 of myko-node-store/Task"), "{told}");
     assert!(told.contains("another node wrote it"), "{told}");
     assert!(told.contains("color"), "{told}");
-    assert_eq!(told.matches(UNKNOWN).count(), 1, "those served: {told}");
+    assert_eq!(store.persister().health().not_known(), None);
     let row = json!({ "id": "strange", "title": "mine" });
     let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
     assert!(store.persister().persist(event).is_err());
     drop(server);
     store.close().unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Another node wrote its row at an older major. Nothing says in which form,
+/// also not once this node brought the value to the new major. That is said for
+/// as long as the row is there.
+#[test]
+fn a_row_that_another_node_wrote_at_an_older_major_is_told_until_it_is_gone() {
+    let folder = common::founded_at("other-older", 1);
+    others_write(&folder, 1, &[("theirs", &[])]);
+    // Its row at the new major adds nothing to that.
+    for id in ["mine", "other"] {
+        let found = start(&folder, id);
+        assert_eq!(found.health, None);
+        let told = found.not_known.unwrap();
+        assert!(told.contains("wrote them: myko-node-store/Task."), "{told}");
+    }
+    assert_eq!(level(&folder), myko_node::LevelReading::At(2));
+    remove(&folder, "theirs");
+    let found = start(&folder, "mine");
+    assert_eq!(found.rows, ["mine", "other"]);
+    assert_eq!((found.health, found.not_known), (None, None));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+fn remove(folder: &Path, id: &str) {
+    let store = NodeStore::open_with(folder, StoreOptions::default()).unwrap();
+    let row = json!({ "id": id });
+    let mut event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
+    event.change_type = MEventType::DEL;
+    store.persister().persist(event).unwrap();
+    store.close().unwrap();
+}
+
+/// The line of a form that is not known goes when the last such row does. The
+/// rows that came since have a note, whether or not their form is another.
+#[test]
+fn what_is_not_known_is_told_until_the_last_such_row_is_gone() {
+    for major in [1, 2] {
+        let folder = common::founded_at(&format!("last-older-{major}"), major);
+        let ty = TypeName::new(PACKAGE, "Task", major);
+        for id in ["old", "older"] {
+            common::write_row(&folder, &ty, id, &[("id", &format!("\"{id}\""))]);
+        }
+        assert!(start(&folder, "new").not_known.is_some());
+        remove(&folder, "old");
+        assert!(start(&folder, "new").not_known.is_some(), "one is left");
+        remove(&folder, "older");
+        for _ in 0..2 {
+            let found = start(&folder, "new");
+            assert_eq!((found.rows, found.not_known), (vec!["new".into()], None));
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+/// Says as the user `ann` that these notes were seen.
+fn see(store: &Arc<NodeStore>, types: &[&str]) -> Result<usize, String> {
+    let server = MykoServer::builder().with_store(store.clone()).build();
+    let types = types.iter().map(|ty| Arc::from(*ty)).collect();
+    let command = common::user::command(&Arc::new(server.ctx()), "ann", "see");
+    let seen = SeeFormNotes { types }.execute(command);
+    seen.map_err(|error| error.message)
+}
+
+/// The store keeps what it noted. The health is good again, and says it again
+/// once the type lost more.
+#[test]
+fn what_an_operator_saw_is_said_again_only_when_there_is_more() {
+    const TASK: &str = "myko-node-store/Task";
+    let folder = common::founded_at("seen", 2);
+    let ty = TypeName::new(PACKAGE, "Task", 2);
+    let strange = |id: &str| {
+        let id_text = format!("\"{id}\"");
+        let fields = [("id", &*id_text), ("color", "\"red\"")];
+        common::write_row(&folder, &ty, id, &fields);
+    };
+    strange("strange");
+    let noted = {
+        let store = Arc::new(NodeStore::open_with(&folder, StoreOptions::default()).unwrap());
+        let health = store.persister().health();
+        for nothing in ["Task", "myko-node-store/StoreNote", "a/b"] {
+            let why = see(&store, &[TASK, nothing]).unwrap_err();
+            assert!(why.contains(nothing), "{why}");
+        }
+        store.flush().unwrap();
+        let told = health.trouble().unwrap();
+        assert!(told.contains("1 of myko-node-store/Task (1 in color)"));
+        assert!(told.contains("SeeFormNotes"), "{told}");
+        assert!(health.not_known().unwrap().contains("SeeFormNotes"));
+
+        assert_eq!(see(&store, &[TASK]), Ok(1));
+        store.flush().unwrap();
+        assert_eq!((health.trouble(), health.not_known()), (None, None));
+        store.close().unwrap();
+        notes_of(&folder)
+    };
+    let of = |kind: &str| {
+        let name = format!("{kind}/{TASK}");
+        noted.iter().any(|(there, _)| *there == name)
+    };
+    assert!(of("lost") && of("form") && of("seen"), "{noted:?}");
+    for _ in 0..2 {
+        let found = start(&folder, "new");
+        assert_eq!(found.rows.contains(&"strange".to_owned()), true);
+        assert_eq!((found.health, found.not_known), (None, None));
+        let again = found.lines.iter().filter(|line| line.contains(TASK));
+        assert_eq!(again.count(), 0, "it is logged again");
+    }
+
+    // The type loses more: another row from before a note of its form.
+    strange("stranger");
+    let mut journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let mut name = vec![OWNER_NOTE];
+    name.extend_from_slice(format!("form/{TASK}").as_bytes());
+    let edit = vec![NoteEdit::Remove(name)];
+    journal.commit_noted(Vec::new(), edit).unwrap();
+    drop(journal);
+    for _ in 0..2 {
+        let told = start(&folder, "new").health.unwrap();
+        assert!(told.contains(" of myko-node-store/Task ("), "{told}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// What was seen is seen once it is on the disk, and not before.
+#[test]
+fn what_an_operator_saw_is_seen_once_it_is_on_the_disk() {
+    const TASK: &str = "myko-node-store/Task";
+    let write = |store: &NodeStore, id: &str| {
+        let row = json!({ "id": id, "title": "t" });
+        let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
+        store.persister().persist(event).unwrap();
+    };
+    let options = || StoreOptions {
+        retry_delay: Duration::from_millis(10),
+        ..StoreOptions::default()
+    };
+    for lands in [false, true] {
+        let (store, control, path) = held::open(&format!("seen-fails-{lands}"), options());
+        write(&store, "a");
+        store.close().unwrap();
+        drop(store);
+        // As a build from before the notes leaves it.
+        let mut records = control.records();
+        let notes = records.notes().unwrap().into_iter();
+        let edits = notes.filter(|note| note.name.first() == Some(&OWNER_NOTE));
+        let edits = edits.map(|note| NoteEdit::Remove(note.name)).collect();
+        records.commit_noted(Vec::new(), edits).unwrap();
+        control.put_journal(records);
+
+        let store = held::open_again(&control, &path, options());
+        let health = store.persister().health();
+        assert!(health.not_known().unwrap().contains(TASK));
+        let _release = held::Release(Arc::clone(&control));
+        control.set(|disk| {
+            disk.fail = !lands;
+            disk.lands_and_fails = lands;
+        });
+        see(&store, &[TASK]).unwrap();
+        if !lands {
+            write(&store, "b");
+            assert!(store.flush().is_err());
+            assert!(health.not_known().unwrap().contains(TASK));
+            control.set(|disk| disk.fail = false);
+        }
+        let began = Instant::now();
+        while store.flush().is_err() {
+            assert!(began.elapsed() < PATIENCE);
+        }
+        assert_eq!((health.trouble(), health.not_known()), (None, None));
+        store.close().unwrap();
+        drop(store);
+        let store = held::open_again(&control, &path, options());
+        assert_eq!(store.persister().health().not_known(), None);
+        held::close(store, &path);
+    }
 }
 
 /// A store from before the notes has rows of a form that nobody noted. They

@@ -112,6 +112,16 @@ leave the first of them.
 The command `SeeInterruptedCommands` says that an operator has dealt with it.
 The health report is good again, and the list keeps it with `seen` set.
 
+## What the health says of rows that it serves
+
+The health report names what is wrong, and is not good then. What is only not
+known is in its field `notKnown`, and changes nothing else. That is so for rows
+whose form nothing says. `docs/stored-types.md` has both.
+
+The command `SeeFormNotes` says that an operator saw what is said of a type. It
+needs the right to write `Server`. The notes stay in the store, and the health
+says it again once there is more of it.
+
 ## A checked batch
 
 A batch that is written with `Persister::persist_checked`, as a policy is, is

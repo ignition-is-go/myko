@@ -60,6 +60,8 @@ pub struct PersistHealth {
     oldest_since: std::sync::RwLock<Option<Instant>>,
     /// What the store cannot do for as long as it is open.
     limited: std::sync::RwLock<Option<String>>,
+    /// What nobody can tell of the rows it has.
+    not_known: std::sync::RwLock<Option<String>>,
     /// Persisted count at the start of the current rate window.
     rate_window_count: AtomicU64,
     /// Start of the current rate window.
@@ -78,6 +80,7 @@ impl Default for PersistHealth {
             waiting_since: std::sync::RwLock::new(None),
             oldest_since: std::sync::RwLock::new(None),
             limited: std::sync::RwLock::new(None),
+            not_known: std::sync::RwLock::new(None),
             rate_window_count: AtomicU64::new(0),
             rate_window_start: std::sync::RwLock::new(Instant::now()),
         }
@@ -121,6 +124,23 @@ impl PersistHealth {
             .limited
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = why;
+    }
+
+    /// Sets what nobody can tell of the rows the store has. It may be that
+    /// nothing is wrong, so the health is not bad for it.
+    pub fn set_not_known(&self, what: Option<String>) {
+        *self
+            .not_known
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = what;
+    }
+
+    /// See [`Self::set_not_known`].
+    pub fn not_known(&self) -> Option<String> {
+        self.not_known
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Why the store is behind: it takes writes in, and one has waited for
@@ -429,6 +449,17 @@ pub trait Persister: Send + Sync + 'static {
         Err("this store lists no interrupted commands".into())
     }
 
+    /// Notes that an operator has seen what the health says of the form that
+    /// rows of these `types` were stored in, each named as there. The store
+    /// keeps what it noted, and the health says it again once there is more.
+    ///
+    /// # Errors
+    /// Returns an error when it says nothing of one of them, or when this
+    /// cannot be stored.
+    fn see_form_notes(&self, _types: &[Arc<str>]) -> Result<(), String> {
+        Err("this store takes no note of the forms of its rows".into())
+    }
+
     /// The rows that interrupted commands removed, for a start that removes
     /// what belongs to them.
     ///
@@ -660,6 +691,18 @@ impl PersisterRouter {
             .find(|persister| persister.operations().is_some())
             .ok_or("no store lists interrupted commands")?;
         store.see_interrupted(ids)
+    }
+
+    /// As [`Persister::see_form_notes`], on the default persister, whose
+    /// health is the one that a server reports.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when it says nothing of one of them, or when it cannot
+    /// be stored.
+    pub fn see_form_notes(&self, types: &[Arc<str>]) -> Result<(), String> {
+        let store = self.default.as_ref().ok_or("there is no store")?;
+        store.see_form_notes(types)
     }
 
     /// Get the shared health state from the default persister.

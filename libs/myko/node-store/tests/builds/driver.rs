@@ -108,6 +108,7 @@ fn open(folder: &str) -> Result<(Open, Value), String> {
         "unregistered": status.unregistered,
         "undecodable": status.undecodable,
         "health": format!("{:?}", store.persister().health().trouble()),
+        "not_known": store.persister().health().not_known(),
     });
     Ok((Open { store, server }, answer))
 }
@@ -272,6 +273,18 @@ fn answer(open_store: &mut Option<Open>, line: &str) -> Result<Value, String> {
                 .map(|(id, item)| (id.to_string(), item.to_value()))
                 .collect::<serde_json::Map<_, _>>()
                 .into())
+        }
+        // The rows of each interrupted command, by its transaction.
+        "interrupted" => {
+            let commands = opened()?.server.ctx().interrupted_commands();
+            let rows = commands.iter().map(|command| {
+                let rows = command.rows.iter();
+                let rows: Vec<_> = rows
+                    .map(|row| format!("{} {}", row.entity_type, row.id))
+                    .collect();
+                (command.transaction_id.to_string(), json!(rows))
+            });
+            Ok(rows.collect::<serde_json::Map<_, _>>().into())
         }
         "flush" => store()?.flush().map(|()| Value::Null),
         "close" => {

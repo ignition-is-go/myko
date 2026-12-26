@@ -475,6 +475,16 @@ pub struct Changed {
     pub has_others: bool,
 }
 
+/// Whose changes the values are from that a subject shows. A value that a
+/// migration wrote is from the changes it was made from.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Sources {
+    /// The oldest change of the node itself.
+    pub own: Option<Sequence>,
+    /// The majors of those of other nodes.
+    pub others: BTreeSet<u32>,
+}
+
 /// The merged state of every subject a node holds accepted changes of.
 #[derive(Debug, Default, Clone)]
 pub struct State {
@@ -847,6 +857,46 @@ impl State {
             }
         }
         changed
+    }
+
+    /// Whose changes the values of a subject at `at` are from.
+    pub fn sources(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+        at: At<'_>,
+        own: &ChainId,
+    ) -> Sources {
+        let mut sources = Sources::default();
+        let Some(state) = self.known(root, ty, subject, at) else {
+            return sources;
+        };
+        for field in state.fields.keys() {
+            let shown = state.current(field, at).into_iter();
+            let mut left: Vec<_> = shown
+                .filter(|alternate| alternate.value.is_some())
+                .map(|alternate| alternate.entry)
+                .collect();
+            let mut looked_at = BTreeSet::new();
+            while let Some(entry) = left.pop() {
+                let Some(by) = self.by_entry.get(&entry) else {
+                    continue;
+                };
+                if !looked_at.insert(entry) {
+                    continue;
+                }
+                if by.migrated {
+                    left.extend(by.names_in(field));
+                } else if by.at.0 == *own {
+                    let oldest = sources.own.map_or(by.at.1, |oldest| oldest.min(by.at.1));
+                    sources.own = Some(oldest);
+                } else {
+                    sources.others.insert(by.major);
+                }
+            }
+        }
+        sources
     }
 
     /// The names of the fields this node holds of a subject.
