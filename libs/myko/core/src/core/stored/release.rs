@@ -163,6 +163,10 @@ fn code_of(source: &str) -> String {
             comment_len(rest)
         } else if next == '"' {
             text_len(rest)
+        } else if let Some(len) = raw_text_len(rest) {
+            len
+        } else if let Some(len) = char_len(rest) {
+            len
         } else {
             code.push(next);
             next.len_utf8()
@@ -198,6 +202,33 @@ fn text_len(source: &str) -> usize {
         }
     }
     source.len()
+}
+
+/// How long the raw text is that `source` starts with, as in `r#"a"#`. `None`
+/// when it starts with none.
+fn raw_text_len(source: &str) -> Option<usize> {
+    let after = source.strip_prefix('r')?;
+    let text = after.trim_start_matches('#');
+    let hashes = after.len().saturating_sub(text.len());
+    let text = text.strip_prefix('"')?;
+    let end = format!("\"{}", "#".repeat(hashes));
+    let left = text.split_once(&*end).map_or("", |(_, left)| left);
+    Some(source.len().saturating_sub(left.len()))
+}
+
+/// How long the char is that `source` starts with, as in `'a'`. `None` when it
+/// starts with none, or with a lifetime.
+fn char_len(source: &str) -> Option<usize> {
+    let text = source.strip_prefix('\'')?;
+    let mut chars = text.char_indices();
+    let end = if chars.next()?.1 == '\\' {
+        // What comes after the backslash can be a quote.
+        chars.next();
+        chars.find(|(_, char)| *char == '\'')?.0
+    } else {
+        chars.next().filter(|(_, char)| *char == '\'')?.0
+    };
+    Some(end.saturating_add(2))
 }
 
 struct Git<'a>(&'a str);
@@ -1062,6 +1093,9 @@ mod tests {
             Some("// myko::check_stored_types!(it);"),
             Some("/* /* now */ myko::check_stored_types!(it); */ fn main() {}"),
             Some("const LATER: &str = \"\\\"myko::check_stored_types!(it);\";"),
+            Some("const A: char = '\"'; // \" myko::check_stored_types!(it);"),
+            Some("const A: &str = r#\"\" myko::check_stored_types!(it); \"#;"),
+            Some("const A: &[u8] = br\"\\\"; // \" myko::check_stored_types!(it);"),
         ] {
             std::fs::remove_file(made.0.join("crates/other/tests/stored_types.rs")).unwrap();
             if let Some(text) = text {
@@ -1080,6 +1114,21 @@ mod tests {
         // What stands beside the call is in nobody's way.
         let test =
             "//! It's \"one\n/* */ const A: &str = \"/*\"; myko::check_stored_types!(it); // *";
+        for before in [
+            "'\"'",
+            "b'\"'",
+            r"'\''",
+            r"'\\'",
+            r"'\u{22}'",
+            r#"r"C:\""#,
+            r##"r#"one " more"#"##,
+            r##"br#"""#"##,
+            "a::<'_>(\"\")",
+        ] {
+            let test = format!("const A: () = {before}; myko::check_stored_types!(it);");
+            made.write("crates/other/tests/stored_types.rs", &test);
+            assert_eq!(checked(last, ""), Ok(()), "{before}");
+        }
         made.write("crates/other/tests/stored_types.rs", test);
         assert_eq!(checked(last, ""), Ok(()));
         // Its file is gone.

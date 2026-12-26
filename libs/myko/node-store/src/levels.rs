@@ -227,7 +227,19 @@ pub fn settle<J: Journal, S: Signer>(
                 } else if matches!(node.left_to_migrate(root, package, *writes), Ok(1..)) {
                     // A value that no reader takes stays as it is, and its row
                     // is one that does not decode.
-                    node.migrate(root, package, *writes)
+                    let tell = |done, rows| {
+                        if done == 0 {
+                            tracing::warn!(
+                                package,
+                                to = writes,
+                                rows,
+                                "writing rows of an older major that came after the package's \
+                                 level was raised"
+                            );
+                        }
+                        progress.at(package, "writing the rows that came after", (done, rows));
+                    };
+                    node.migrate_telling(root, package, *writes, tell)
                         .map_err(|error| failed(&error))?;
                 }
             }
@@ -306,6 +318,12 @@ fn in_the_way<J: Journal, S: Signer>(
         }
         match node.level(&root, package) {
             LevelReading::At(level) if level < *writes => {
+                tracing::info!(
+                    package,
+                    from = level,
+                    to = writes,
+                    "looking whether this build reads every row of an older major"
+                );
                 match node.left_to_migrate(root, package, *writes) {
                     Ok(_) => {}
                     Err(WriteError::Level(why)) => {
