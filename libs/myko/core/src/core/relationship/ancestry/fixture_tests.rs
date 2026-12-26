@@ -143,22 +143,25 @@ fn reparenting_a_scene_changes_its_content_and_the_index() {
         under(&[&["a"]])
     );
 
-    let index = AncestryIndex::new(registry.clone());
-    let contents = index
-        .contents(AncScene::ENTITY_NAME_STATIC)
-        .expect("protected");
-    assert_eq!(contents.get_value(&"s".into()), Some(under(&[&["a"]])));
+    let index = AncestryIndex::of(&registry, AncScene::ENTITY_NAME_STATIC).expect("protected");
+    assert_eq!(
+        index.placed("s").map(|it| it.content),
+        Some(under(&[&["a"]]))
+    );
 
     let moved = put(&registry, scene("s", "b", false));
     assert_eq!(
         content_of(moved.as_ref(), registry.as_ref()),
         under(&[&["b"]])
     );
-    assert_eq!(contents.get_value(&"s".into()), Some(under(&[&["b"]])));
+    assert_eq!(
+        index.placed("s").map(|it| it.content),
+        Some(under(&[&["b"]]))
+    );
 
     // A dangling parent leaves only Root, for the function and the index.
     put(&registry, scene("s", "gone", false));
-    assert_eq!(contents.get_value(&"s".into()), Some(under(&[])));
+    assert_eq!(index.placed("s").map(|it| it.content), Some(under(&[])));
 }
 
 #[test]
@@ -173,11 +176,8 @@ fn a_shared_source_has_one_path_per_owning_project() {
             url: "u".into(),
         },
     );
-    let index = AncestryIndex::new(registry.clone());
-    let contents = index
-        .contents(AncSource::ENTITY_NAME_STATIC)
-        .expect("protected");
-    assert_eq!(contents.get_value(&"src".into()), Some(under(&[])));
+    let index = AncestryIndex::of(&registry, AncSource::ENTITY_NAME_STATIC).expect("protected");
+    assert_eq!(index.placed("src").map(|it| it.content), Some(under(&[])));
 
     for p in ["a", "b"] {
         put(
@@ -191,12 +191,15 @@ fn a_shared_source_has_one_path_per_owning_project() {
     }
     let both = under(&[&["a"], &["b"]]);
     assert_eq!(content_of(source.as_ref(), registry.as_ref()), both);
-    assert_eq!(contents.get_value(&"src".into()), Some(both));
+    assert_eq!(index.placed("src").map(|it| it.content), Some(both));
 
     registry
         .get_or_create(AncProjectSource::ENTITY_NAME_STATIC)
         .remove(&"b-src".into());
-    assert_eq!(contents.get_value(&"src".into()), Some(under(&[&["a"]])));
+    assert_eq!(
+        index.placed("src").map(|it| it.content),
+        Some(under(&[&["a"]]))
+    );
 }
 
 #[test]
@@ -213,11 +216,7 @@ fn an_unprotected_type_has_no_content_and_ignores_grants() {
         content_of(machine.as_ref(), registry.as_ref()),
         Content::Unprotected
     );
-    assert!(
-        AncestryIndex::new(registry.clone())
-            .contents(AncMachine::ENTITY_NAME_STATIC)
-            .is_none()
-    );
+    assert!(AncestryIndex::of(&registry, AncMachine::ENTITY_NAME_STATIC).is_none());
 
     let read = |entity_type| EntityScope {
         entity_type,

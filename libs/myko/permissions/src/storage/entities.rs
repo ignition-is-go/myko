@@ -12,7 +12,8 @@ use crate::{
     },
 };
 use hyphae::{
-    CellImmutable, CellMap, Gettable, JoinExt, MapExt, Materialize, SubscriptionGuard, Watchable,
+    Cell, CellImmutable, CellMap, Gettable, JoinExt, MapExt, Materialize, SubscriptionGuard,
+    Watchable,
 };
 use myko::{
     common::with_id::WithId,
@@ -41,6 +42,7 @@ struct Queries {
     grants: Rows<PermissionGrant>,
     role_rules: Rows<PermissionRoleRule>,
     snapshot: PolicyCell,
+    _in_force: Cell<(), CellImmutable>,
     _subscriptions: Vec<SubscriptionGuard>,
 }
 
@@ -177,7 +179,10 @@ impl PermissionStorage for EntityPermissionStorage {
         let subscriptions = vec![snapshot.subscribe(move |_| {
             revision.fetch_add(1, Ordering::AcqRel);
         })];
+        let in_force = snapshot.clone().map(|_| ()).materialize();
+        context.registry.judge_after(&in_force);
         *queries = Some(Arc::new(Queries {
+            _in_force: in_force,
             context,
             _authorities: authorities,
             principals,
