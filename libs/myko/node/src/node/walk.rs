@@ -32,9 +32,10 @@
 //! there are and how the walk ends follow from what it holds under that root,
 //! from its settings, and from what the other side said. An entry of another
 //! root counts as one that is not held, whatever a source gave or a receipt
-//! names. There is one exception, and the table calls it open: a principal's
-//! founding is of the principal's own root. Where this root names a principal,
-//! the other side can tell whether that founding is held.
+//! names. There are two exceptions, and the table calls them open. Both are of a
+//! principal that this root names. The other side can tell whether that
+//! principal's founding is held, which is of the principal's own root. And it can
+//! tell whether the asker copies that root, by an offer to lend a node.
 //!
 //! What an asker says, to a source that may have fewer rights than it:
 //!
@@ -47,6 +48,7 @@
 //! | `runs` | which numbers of a chain are held as headers, or are missing below what a receipt names | open, as `tips` |
 //! | `lacks` | headers held here, and removals that a receipt names | open, as `tips` |
 //! | `rests` | entries that wait for a statement or a founding | open: a principal's founding that is held through another root ends the wait. A source that knows of a grant to the principal, and sees no ask for it, learns that the asker has the founding |
+//! | an offer to lend a node, taken or not | an offer is taken from any source once the asker copies the lender's root. So a source that gives one learns that | open: that is how an invitation is taken up |
 //! | the number, order and end of the asks | what was new to the asker | open: a source that gives an entry sees whether it is asked for again |
 //!
 //! What a source says, to an asker that may read some of the root:
@@ -332,8 +334,8 @@ pub struct Walk {
     skipped: bool,
     /// The bytes that there was no room for in this pass.
     unfit: usize,
-    /// Whether an entry is among that, and not only what the source says.
-    left_entry: bool,
+    /// Those of them that entries have. The rest is what the source says.
+    unfit_entries: usize,
     /// How many of the queue the next ask names at the most, by what the last
     /// reply got through.
     pace: Option<usize>,

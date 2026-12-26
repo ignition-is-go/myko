@@ -293,7 +293,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             bare: false,
             skipped: false,
             unfit: 0,
-            left_entry: false,
+            unfit_entries: 0,
             pace: None,
             known: BTreeMap::new(),
             shared: BTreeMap::new(),
@@ -405,7 +405,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         if walk.room < size {
             walk.unfit = walk.unfit.saturating_add(size);
-            walk.left_entry = true;
+            walk.unfit_entries = walk.unfit_entries.saturating_add(size);
             return Ok(Place::Unfit);
         }
         walk.room = walk.room.saturating_sub(size);
@@ -612,7 +612,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         walk.spent = bookmark.spent;
         walk.skipped = bookmark.skipped;
         walk.unfit = usize::try_from(bookmark.unfit).unwrap_or(usize::MAX);
-        walk.left_entry = walk.unfit > 0;
+        walk.unfit_entries = walk.unfit;
         if bookmark.again {
             walk.pass = Pass::Resumed;
         } else if !matches!(bookmark.place, Stop::Entries { after: None, .. }) {
@@ -1307,7 +1307,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             let is_whole = unverified.is_full();
             if brought.unfit.contains(&chain) {
                 walk.unfit = walk.unfit.saturating_add(bytes.len());
-                walk.left_entry = true;
+                walk.unfit_entries = walk.unfit_entries.saturating_add(bytes.len());
                 walk.owe(entry, is_whole);
                 continue;
             }
@@ -1875,7 +1875,7 @@ impl Walk {
         self.until = None;
         self.skipped = false;
         self.unfit = 0;
-        self.left_entry = false;
+        self.unfit_entries = 0;
         self.walked = None;
         self.known.clear();
         self.shared.clear();
@@ -1925,7 +1925,7 @@ impl Walk {
         if self.spent > self.limits.idle && !self.is_done() {
             // NOTE(ts): only an entry can pay for a reply. So a label that did not
             // fit is not why a slow source used the replies up.
-            self.stage = Stage::Done(if self.left_entry {
+            self.stage = Stage::Done(if self.unfit_entries > 0 {
                 self.too_small()
             } else if self.is_slow {
                 End::Slow {

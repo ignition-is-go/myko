@@ -10,10 +10,10 @@ use std::collections::BTreeSet;
 
 use myko_entry::{
     Access, ActsBy, Ask, ChainHead, ChainId, Content, Counts, Delivery, EntityRef, Entry, EntryId,
-    Grant, Holder, Keypair, Link, ListVersion, Opens, Part, Place, Placing, Receipt, Reply, Root,
-    Scope, Sequence, Signer as _, Statement, Subject, WallTime,
+    Grant, Holder, Keypair, Lending, Link, ListVersion, Opens, Part, Place, Placing, Receipt,
+    Reply, Root, Scope, Sequence, Signer as _, Statement, Subject, WallTime,
 };
-use myko_node::{End, Gap, Limits, Verdict};
+use myko_node::{Awaiting, End, Gap, Limits, Verdict};
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
@@ -586,32 +586,50 @@ fn an_entry_of_another_root_fills_no_gap() -> Outcome {
     Ok(())
 }
 
-/// A person that this root says nothing of, and the founding.
-fn person(w: &mut World) -> Outcome<(myko_entry::PrincipalId, Entry)> {
+/// A person that this root says nothing of, with their node and founding.
+fn person(w: &mut World) -> Outcome<(Who, myko_entry::PrincipalId, Entry)> {
     let node = w.mesh.start("person")?;
-    w.mesh.found_principal(node, &[(node, EVERY_ROLE)])
+    let (person, founding) = w.mesh.found_principal(node, &[(node, EVERY_ROLE)])?;
+    Ok((node, person, founding))
 }
 
-/// A grant under another root waits for the founding of a person. A source that
-/// gives it in a walk of this root is not told so.
+/// A grant under another root waits for the founding of a person, or that root is
+/// of a thing which the person owns. A source that gives the founding in a walk
+/// of this root is not told so.
 #[test]
 fn a_founding_that_another_root_waits_for_is_not_taken() -> Outcome {
+    for is_owner in [false, true] {
+        founding_waits_elsewhere(is_owner)?;
+    }
+    Ok(())
+}
+
+fn founding_waits_elsewhere(is_owner: bool) -> Outcome {
     let (mut w, [a, b]) = World::pair()?;
     let liar = guest(&mut w, a, "liar")?;
     w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
     w.mesh.walk(a, b, w.project)?;
     let (twin, all) = twins(&mut w, b, a)?;
     let other = named_root(&all)?;
-    let (person, founding) = person(&mut w)?;
-    let grant = w.mesh.grant_type(a, other, person, &note())?;
-    assert_eq!(w.mesh.deliver(b, &grant)?, Verdict::Accepted);
+    let (node, person, founding) = person(&mut w)?;
+    if is_owner {
+        let (thing, waits) = w.mesh.found_thing(node, person, &note())?;
+        w.mesh.node_mut(b)?.want(Root::Thing(thing), [Part::All])?;
+        assert!(matches!(
+            w.mesh.deliver(b, &waits)?,
+            Verdict::Pending(Awaiting::Founding(_))
+        ));
+    } else {
+        let grant = w.mesh.grant_type(a, other, person, &note())?;
+        assert_eq!(w.mesh.deliver(b, &grant)?, Verdict::Accepted);
+    }
     let given = Delivery::Full(founding).encode();
     let answer = |_: usize, ask: &Ask| match ask {
         Ask::Entries { .. } => page(vec![given.clone()], Vec::new(), true),
         Ask::Named { .. } => nothing(u64::MAX),
     };
-    for idle in [0, 3] {
-        let limits = Limits { idle, ..FEW };
+    for (idle, unproved) in [(0, 0), (1, 0), (0, 3_000), (1, 3_000), (3, 3_000)] {
+        let limits = Limits { idle, unproved };
         assert_eq!(
             talk(&mut w, [liar, b], limits, &answer)?,
             talk(&mut w, [liar, twin], limits, &answer)?,
@@ -656,8 +674,8 @@ fn a_statement_of_another_root_is_asked_for_as_one_that_is_not_held() -> Outcome
             ),
             Ask::Named { .. } => nothing(1),
         };
-        for idle in [0, 3] {
-            let limits = Limits { idle, ..FEW };
+        for (idle, unproved) in [(0, 0), (1, 0), (0, 3_000), (1, 3_000), (3, 3_000)] {
+            let limits = Limits { idle, unproved };
             assert_eq!(
                 talk(&mut w, [liar, b], limits, &answer)?,
                 talk(&mut w, [liar, twin], limits, &answer)?,
@@ -724,8 +742,8 @@ fn a_link_into_another_root_is_taken_as_one_to_nothing() -> Outcome {
         ),
         Ask::Named { .. } => nothing(1),
     };
-    for idle in [0, 1, 3] {
-        let limits = Limits { idle, ..FEW };
+    for (idle, unproved) in [(0, 0), (1, 0), (0, 3_000), (1, 3_000), (3, 3_000)] {
+        let limits = Limits { idle, unproved };
         assert_eq!(
             talk(&mut w, [liar, b], limits, &answer)?,
             talk(&mut w, [liar, twin], limits, &answer)?,
@@ -735,8 +753,8 @@ fn a_link_into_another_root_is_taken_as_one_to_nothing() -> Outcome {
     Ok(())
 }
 
-/// An entry under this root names a person, and nothing that counts here does.
-/// A source that knows the person by the person's own root does not say so.
+/// An entry under this root names a person or a statement, and nothing that
+/// counts here does. A source that knows it by another root does not say so.
 #[test]
 fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
     let (mut w, [a, b]) = World::pair()?;
@@ -744,7 +762,7 @@ fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
     w.mesh.write(a, w.project, "a", "title", b"one")?;
     w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
     w.mesh.walk(a, b, w.project)?;
-    let (person, founding) = person(&mut w)?;
+    let (_, person, founding) = person(&mut w)?;
     let mut change = w
         .mesh
         .change(reader, person, relaxed("a", "title", b"x")?)?;
@@ -759,11 +777,34 @@ fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
         not_before: None,
         not_after: None,
     });
+    // An offer that the lender did not sign.
+    let offer = Statement::Lending(Lending {
+        lender: person,
+        node: w.mesh.node(reader)?.id(),
+        borrower: w.owner,
+        not_before: None,
+        not_after: None,
+    });
+    let (other, all) = elsewhere(&mut w, a, &[], 1)?;
+    let stated = w.mesh.grant(a, other, reader, "a")?;
+    w.mesh
+        .node_mut(b)?
+        .want(Root::Principal(person), [Part::All])?;
     let mut rests = Vec::new();
     for content in [
-        Content::Change(Box::new(change)),
+        Content::Change(Box::new(change.clone())),
         Content::Statement(Box::new(grant)),
+        Content::Statement(Box::new(offer)),
     ] {
+        let entry = w.mesh.forge_content(reader, w.project, &content)?;
+        w.mesh.deliver(b, &entry)?;
+        rests.push(entry.header().id());
+    }
+    let offer = *rests.last().ok_or("the offer")?;
+    for named in [offer, stated.header().id()] {
+        change.by = ActsBy::Statement(named);
+        change.made_for = w.owner;
+        let content = Content::Change(Box::new(change.clone()));
         let entry = w.mesh.forge_content(reader, w.project, &content)?;
         w.mesh.deliver(b, &entry)?;
         rests.push(entry.header().id());
@@ -771,10 +812,11 @@ fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
     let disk = w.mesh.snapshot(b)?;
     let twin = w.mesh.blank_twin(b)?;
     w.mesh.roll_back(twin, disk)?;
-    w.mesh
-        .node_mut(b)?
-        .want(Root::Principal(person), [Part::All])?;
     assert_eq!(w.mesh.deliver(b, &founding)?, Verdict::Accepted);
+    w.mesh.node_mut(b)?.want(other, [Part::All])?;
+    for entry in all.iter().chain([&stated]) {
+        assert_eq!(w.mesh.deliver(b, entry)?, Verdict::Accepted);
+    }
     for asker in [reader, a] {
         let key = w.mesh.node(asker)?.key();
         for id in &rests {
@@ -828,14 +870,20 @@ fn a_place_that_is_borrowed_names_no_chain_without_an_entry() -> Outcome {
     let owners = w.mesh.node(a)?.key();
     let node = w.mesh.node_mut(b)?;
     let mut walk = node.walk(w.project, owners)?;
-    assert!(node.ask(&mut walk, ROOM)?.is_some());
-    let entries = vec![Delivery::Full(given).encode()];
-    node.take_reply(&mut walk, &page(entries, Vec::new(), true).encode())?;
-    let after = |asks: Vec<Ask>| match asks.first() {
+    let after = |ask: Option<&Ask>| match ask {
         Some(Ask::Entries { after, .. }) => *after,
         _ => None,
     };
-    let told = after(asks(&mut w, other, b, &[])?);
+    let page = page(vec![Delivery::Full(given).encode()], Vec::new(), true).encode();
+    let mut asked = None;
+    for _ in 0..4 {
+        let ask = node.ask(&mut walk, ROOM)?.ok_or("the walk is over")?;
+        asked = Some(Ask::decode(&ask)?);
+        node.take_reply(&mut walk, &page)?;
+    }
+    // This source gave the chain, so it may be told of it.
+    assert_eq!(after(asked.as_ref()), Some(chain));
+    let told = after(asks(&mut w, other, b, &[])?.first());
     assert!(
         told.is_some_and(|told| told != chain && held.contains(&told)),
         "{told:?}"
