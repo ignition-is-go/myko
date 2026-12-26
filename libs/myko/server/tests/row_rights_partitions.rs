@@ -65,7 +65,16 @@ pub mod note {
         pub text: String,
     }
 }
+pub mod seat {
+    use myko::prelude::*;
+    /// Names the room of the notes that name it.
+    #[myko_item]
+    pub struct RpSeat {
+        pub room: std::sync::Arc<str>,
+    }
+}
 use folder::RpFolder;
+use seat::RpSeat;
 use note::{GetAllRpNotes, RpNote};
 use project::RpProject;
 use room::RpRoom;
@@ -286,6 +295,84 @@ fn a_partition_tells_a_reader_only_what_it_may_read_by_then() {
         if let Err(error) = history(seed) {
             panic!("ROW_RIGHTS_SEED={seed} ROW_RIGHTS_HISTORIES=1: {error}");
         }
+    }
+}
+
+/// A shared row names the partition of a note. One step gives that row
+/// another partition and moves the note's folder, so the note is taken out of
+/// one partition and placed in the other with other rights. Each partition
+/// tells its reader the note only as the reader may read it there.
+#[test]
+fn a_row_that_is_moved_to_another_partition_is_told_only_as_it_may_be_read() {
+    let schema = PartitionSchema::new()
+        .lifecycle::<RpRoom>()
+        .route::<RpNote>(&["RpSeat"], |root, note| {
+            let seat = root.registry.get("RpSeat")?.get_value(&note.room)?;
+            let seat = seat.as_any().downcast_ref::<RpSeat>()?;
+            Some(PartitionKey::new(seat.room.clone()))
+        });
+    let server = MykoServer::builder().with_partitions(schema).build();
+    let ctx = server.ctx();
+    for n in 0..2 {
+        let id = format!("p{n}").into();
+        ctx.set(&RpProject { id }).expect("project");
+    }
+    for room in ["here", "there"] {
+        ctx.set(&RpRoom { id: room.into() }).expect("room");
+    }
+    ctx.settle();
+    let open = |room: &str| {
+        let partition = ctx.partition(&PartitionKey::new(room)).expect("partition");
+        let reader = context(&partition, "r", &BTreeSet::from(["p0".to_owned()]));
+        (partition, reader)
+    };
+    let (first, second) = (open("here"), open("there"));
+    let (here, _here) = watch(&first.0, &first.1);
+    let (there, _there) = watch(&second.0, &second.1);
+    // The seat is in `room`, and the note's folder is under project `p`. The
+    // reader may read what is under `p0`.
+    let shared = |room: Option<&str>, p: usize| {
+        let mut rows: Vec<Arc<dyn AnyItem>> = vec![Arc::new(folder(0, p))];
+        if let Some(room) = room {
+            rows.push(Arc::new(RpSeat {
+                id: "s".into(),
+                room: room.into(),
+            }));
+        }
+        ctx.batch_set_dyn(&rows).expect("shared rows");
+        ctx.settle();
+    };
+    let write = |text: &str| {
+        ctx.set(&RpNote {
+            id: "n".into(),
+            room: "s".into(),
+            folder_id: "f0".into(),
+            text: text.into(),
+        })
+        .expect("note");
+        ctx.settle();
+    };
+    let told = |frames: &Frames| std::mem::take(&mut *frames.lock().expect("frames"));
+    let shown = |text: &str| vec![("n".to_owned(), Some(text.to_owned()))];
+    let gone = vec![("n".to_owned(), None)];
+    shared(Some("here"), 0);
+    write("first");
+    assert_eq!((told(&here), told(&there)), (shown("first"), vec![]));
+    for round in 0..40 {
+        shared(Some("there"), 1);
+        assert_eq!((told(&here), told(&there)), (gone.clone(), vec![]));
+        let text = format!("there-{round}");
+        write(&text);
+        assert_eq!((told(&here), told(&there)), (vec![], vec![]));
+        shared(None, 0);
+        assert_eq!((told(&here), told(&there)), (vec![], shown(&text)));
+        shared(Some("here"), 1);
+        assert_eq!((told(&here), told(&there)), (vec![], gone.clone()));
+        let text = format!("here-{round}");
+        write(&text);
+        assert_eq!((told(&here), told(&there)), (vec![], vec![]));
+        shared(None, 0);
+        assert_eq!((told(&here), told(&there)), (shown(&text), vec![]));
     }
 }
 

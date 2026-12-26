@@ -18,7 +18,7 @@ use std::{
 
 use myko::{
     hyphae::{Gettable as _, scheduler::Domain},
-    prelude::{GraphQuerying as _, Querying as _, Reporting as _, ToValue},
+    prelude::{GraphQuerying as _, Querying as _, Reporting as _, Searching as _, ToValue},
     server::MykoServerContext,
     store::hooks::{self, Place},
     wire::MEventType,
@@ -493,6 +493,66 @@ fn a_subscriber_can_write_in_its_own_delivery() {
     assert_eq!(worker.join().unwrap(), 0);
     assert!(wrote.load(Ordering::SeqCst) >= 2);
     assert!(texts(&ctx.query_snapshot(GetAllVrDocs {}, reader.req.clone())).is_empty());
+}
+
+/// A step gives the right to read a doc and changes its words. Until the step
+/// is delivered the index of words has the words from before. A search for
+/// them tells nothing of the doc.
+#[test]
+fn a_search_tells_no_words_from_before_the_right() {
+    let (_server, ctx) = world("t2", "SECRET words");
+    let reader = reader(&ctx, "r");
+    let found = |words: &str| reader.search("VrDoc", words, 10);
+    assert!(found("words").is_empty());
+    let (_hooked, stop) = Stop::at(Place::Stored, 1);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            stop.me();
+            let step = [
+                event(&doc("x", "d", "open words"), MEventType::SET),
+                event(&dir("d", "t"), MEventType::SET),
+            ];
+            ctx.peer_rows().show(&step, |_, _| false).expect("step");
+        });
+        stop.reached();
+        let indexed = ctx.search_index().search("VrDoc", "SECRET", 10);
+        assert_eq!(indexed, ["x".into()], "the index is behind the stores");
+        assert!(found("SECRET").is_empty());
+        assert_eq!(found("words"), ["x".into()], "the doc has this word now");
+        stop.go();
+        writer.join().unwrap();
+    });
+    Domain::root().flush();
+    assert!(found("SECRET").is_empty());
+    assert_eq!(found("open"), ["x".into()]);
+}
+
+/// A step has stored new words of a doc and not yet the team that takes the
+/// doc away. A search that begins now waits for the whole step, and then the
+/// doc is not the caller's to find.
+#[test]
+fn a_search_waits_for_a_step_that_is_half_stored() {
+    let (_server, ctx) = world("t", "open words");
+    let reader = reader(&ctx, "r");
+    assert_eq!(reader.search("VrDoc", "open", 10), ["x".into()]);
+    let (_hooked, stop) = Stop::at(Place::StoredType, 1);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            stop.me();
+            let step = [
+                event(&doc("x", "d", "open SECRET"), MEventType::SET),
+                event(&team("t", "o2"), MEventType::SET),
+            ];
+            ctx.peer_rows().show(&step, |_, _| false).expect("step");
+        });
+        stop.reached();
+        let search = scope.spawn(|| reader.search("VrDoc", "open", 10));
+        // A search that does not wait ends within this time.
+        std::thread::sleep(Duration::from_millis(100));
+        stop.go();
+        assert!(search.join().unwrap().is_empty());
+        writer.join().unwrap();
+    });
 }
 
 /// A row whose parent is of a type that the server has no row of. Nobody

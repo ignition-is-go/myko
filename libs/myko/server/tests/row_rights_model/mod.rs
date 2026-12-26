@@ -62,6 +62,7 @@ pub mod doc {
         #[belongs_to(VrDir)]
         pub dir_id: VrDirId,
         pub locked: bool,
+        #[searchable]
         pub text: String,
     }
 }

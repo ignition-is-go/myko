@@ -4,7 +4,7 @@
 #![allow(clippy::panic_in_result_fn, clippy::too_many_lines)]
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -13,9 +13,10 @@ use myko::{
     hyphae::{MapDiff, scheduler::Domain},
     item::{AnyItem, Eventable},
     prelude::ToValue as _,
-    query::ReadAccess,
+    query::{ReadAccess, readable_id},
     request::RequestContext,
     server::MykoServerContext,
+    store::hooks::{self, Place},
     wire::{MEvent, MEventType},
 };
 use myko_auth::{
@@ -88,8 +89,24 @@ fn event(item: &dyn AnyItem, change: MEventType) -> MEvent {
     event
 }
 
-#[test]
-fn a_row_is_not_told_under_the_grants_that_its_step_takes_away() -> TestResult {
+fn book(text: &str) -> OrderBook {
+    OrderBook {
+        id: "1".into(),
+        shelf_id: "a".into(),
+        text: text.into(),
+    }
+}
+
+/// alice may read the books of shelf `a` by one grant. The book there reads
+/// `open`. `step` takes the grant away and writes `SECRET` into the book.
+struct World {
+    _server: MykoServer,
+    ctx: Arc<MykoServerContext>,
+    authorizer: Arc<ScopedAuthorizer>,
+    step: [MEvent; 2],
+}
+
+fn world() -> TestResult<World> {
     let seed = MemoryPermissionStorage::new();
     bootstrap(
         &seed,
@@ -159,11 +176,6 @@ fn a_row_is_not_told_under_the_grants_that_its_step_takes_away() -> TestResult {
     .execute(admin("ApplyPermissionGrantChanges")?)
     .map_err(|error| error.message)?;
 
-    let book = |text: &str| OrderBook {
-        id: "1".into(),
-        shelf_id: "a".into(),
-        text: text.into(),
-    };
     ctx.set(&OrderShelf {
         id: "a".into(),
         name: "a".into(),
@@ -171,6 +183,31 @@ fn a_row_is_not_told_under_the_grants_that_its_step_takes_away() -> TestResult {
     ctx.set(&book("open"))?;
     Domain::root().flush();
 
+    let grant = ctx
+        .registry
+        .get(PermissionGrant::ENTITY_NAME_STATIC)
+        .and_then(|grants| grants.get_value(&id.0))
+        .ok_or("no grant")?;
+    let step = [
+        event(grant.as_ref(), MEventType::DEL),
+        event(&book("SECRET"), MEventType::SET),
+    ];
+    Ok(World {
+        _server: server,
+        ctx,
+        authorizer,
+        step,
+    })
+}
+
+#[test]
+fn a_row_is_not_told_under_the_grants_that_its_step_takes_away() -> TestResult {
+    let World {
+        _server,
+        ctx,
+        authorizer,
+        step,
+    } = world()?;
     let alice = session("alice", &authorizer)?;
     let books = ctx.query_map_untyped(GetAllOrderBooks {}, request(&ctx, alice.clone()));
     assert_eq!(books.snapshot().len(), 1);
@@ -184,15 +221,6 @@ fn a_row_is_not_told_under_the_grants_that_its_step_takes_away() -> TestResult {
             told.push(ReadAccess::of(Some(&alice)).partition() == bound);
         }
     });
-    let grant = ctx
-        .registry
-        .get(PermissionGrant::ENTITY_NAME_STATIC)
-        .and_then(|grants| grants.get_value(&id.0))
-        .ok_or("no grant")?;
-    let step = [
-        event(grant.as_ref(), MEventType::DEL),
-        event(&book("SECRET"), MEventType::SET),
-    ];
     assert_eq!(ctx.peer_rows().show(&step, |_, _| false)?.shown, 2);
     Domain::root().flush();
     let told = told.lock().map_err(|_| "poisoned")?.clone();
@@ -206,5 +234,76 @@ fn a_row_is_not_told_under_the_grants_that_its_step_takes_away() -> TestResult {
     let alice = session("alice", &authorizer)?;
     let again = ctx.query_map_untyped(GetAllOrderBooks {}, request(&ctx, alice));
     assert!(again.snapshot().is_empty());
+    Ok(())
+}
+
+/// A read resolved its caller's access. Then a step takes the grant away and
+/// writes the row. What the read judges after that, it judges by the policy
+/// that the step left.
+#[test]
+fn a_read_begun_before_the_step_is_judged_by_the_policy_after_it() -> TestResult {
+    let World {
+        _server,
+        ctx,
+        authorizer,
+        step,
+    } = world()?;
+    let alice = session("alice", &authorizer)?;
+    let mut read = ReadAccess::of(Some(&alice));
+    let name = OrderBook::ENTITY_NAME_STATIC;
+    assert!(readable_id(name, "1", &mut read, &ctx.registry).is_some());
+    assert_eq!(ctx.peer_rows().show(&step, |_, _| false)?.shown, 2);
+    assert!(readable_id(name, "1", &mut read, &ctx.registry).is_none());
+    Ok(())
+}
+
+/// The step is stored and nothing of it is delivered yet. A read that begins
+/// now has the policy of the stored step, so it has no right to the row.
+#[test]
+fn a_read_before_the_delivery_of_a_step_has_the_policy_of_that_step() -> TestResult {
+    let World {
+        _server,
+        ctx,
+        authorizer,
+        step,
+    } = world()?;
+    let alice = request(&ctx, session("alice", &authorizer)?);
+    assert_eq!(ctx.query_snapshot(GetAllOrderBooks {}, alice.clone()).len(), 1);
+    // Whether the writer is at the place, and whether it may go on.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let writer = Arc::new(Mutex::new(None));
+    let (at, who) = (gate.clone(), writer.clone());
+    let _hooked = hooks::set(move |place| {
+        let here = Some(std::thread::current().id());
+        if place != Place::Stored || *who.lock().expect("writer") != here {
+            return;
+        }
+        let mut state = at.0.lock().expect("gate");
+        state.0 = true;
+        at.1.notify_all();
+        let _state = at
+            .1
+            .wait_timeout_while(state, Duration::from_secs(20), |state| !state.1)
+            .expect("gate");
+    });
+    let shown = std::thread::scope(|scope| -> TestResult<usize> {
+        let step = scope.spawn(|| {
+            *writer.lock().expect("writer") = Some(std::thread::current().id());
+            ctx.peer_rows().show(&step, |_, _| false).map(|rows| rows.shown)
+        });
+        let state = gate.0.lock().map_err(|_| "poisoned")?;
+        let (state, late) = gate
+            .1
+            .wait_timeout_while(state, Duration::from_secs(20), |state| !state.0)
+            .map_err(|_| "poisoned")?;
+        drop(state);
+        let read = ctx.query_snapshot(GetAllOrderBooks {}, alice.clone());
+        gate.0.lock().map_err(|_| "poisoned")?.1 = true;
+        gate.1.notify_all();
+        assert!(!late.timed_out(), "the step was not stored");
+        assert!(read.is_empty(), "{:?}", read.first().map(|row| &row.text));
+        Ok(step.join().map_err(|_| "the writer panicked")??)
+    })?;
+    assert_eq!(shown, 2);
     Ok(())
 }
