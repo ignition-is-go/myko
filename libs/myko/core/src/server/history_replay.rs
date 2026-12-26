@@ -354,19 +354,18 @@ pub trait HistoryReplayProvider: Send + Sync {
         Err("historical entity lookup is unsupported".into())
     }
 
-    /// Which of `among`, transactions of `user`, changed `row` since a write
-    /// that no command did made it out of nothing. `None` when another write
-    /// changed it since, or a command made it. Changes above the log revision
-    /// `until` do not count. [`super::SinceMade`] is the rule.
+    /// For each of `rows`, which of `among`, transactions of `user`, changed it
+    /// since a write that no command did made it out of nothing. `None` when
+    /// another write changed it since, or a command made it.
+    /// [`super::SinceMade`] is the rule.
     /// # Errors
     /// Returns an error when lookup is unsupported or history is unreadable.
     fn edits_since_made(
         &self,
         _user: &crate::identity::UserId,
-        _row: &super::EnsuredRow,
+        _rows: &[super::EnsuredRow],
         _among: &[Arc<str>],
-        _until: i64,
-    ) -> Result<Option<Vec<Arc<str>>>, String> {
+    ) -> Result<Vec<Option<Vec<Arc<str>>>>, String> {
         Err("the origin of a row is unsupported".into())
     }
 

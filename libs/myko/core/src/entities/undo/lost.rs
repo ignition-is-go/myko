@@ -107,6 +107,7 @@ impl Lost {
         let user = ctx.undo_actor()?;
         for (change, taken) in deleted {
             let mut gone: Vec<EntityRef> = Vec::new();
+            let mut ensured = Vec::new();
             for (kind, goes_with) in taken {
                 let is_closed = matches!(goes_with, GoesWith::LivesIn);
                 let rows = history
@@ -116,25 +117,26 @@ impl Lost {
                     let Some(row) = server.parse_item(kind, found.last.item) else {
                         continue;
                     };
-                    let entity = EntityRef::new(kind, row.id());
-                    if !goes_with.holds(&server, &row, &change.key.item_id)
-                        || gone.contains(&entity)
-                    {
+                    if !goes_with.holds(&server, &row, &change.key.item_id) {
                         continue;
                     }
-                    // One that nobody changed is made again, and is as good.
-                    let is_made_again = match as_ensured(&server, &row) {
-                        Some(ensured) => history
-                            .edits_since_made(user, &ensured, &[], found.row_id)
-                            .map_err(|error| failure(ctx, error))?
-                            .is_some(),
-                        None => false,
-                    };
-                    if !is_made_again {
-                        gone.push(entity);
+                    match as_ensured(&server, &row, found.row_id) {
+                        Some(row) => ensured.push(row),
+                        None => gone.push(EntityRef::new(kind, row.id())),
                     }
                 }
             }
+            // One that nobody changed is made again, and is as good.
+            let since = history
+                .edits_since_made(user, &ensured, &[])
+                .map_err(|error| failure(ctx, error))?;
+            gone.extend(
+                ensured
+                    .into_iter()
+                    .zip(since)
+                    .filter(|(_, since)| since.is_none())
+                    .map(|(row, _)| EntityRef::new(row.key.item_type, row.key.item_id)),
+            );
             lost.0.entry(change.key.clone()).or_default().extend(gone);
         }
         Ok(lost)

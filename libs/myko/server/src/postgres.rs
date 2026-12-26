@@ -389,11 +389,10 @@ impl myko::server::HistoryReplayProvider for PostgresHistoryReplayProvider {
     fn edits_since_made(
         &self,
         user: &myko::identity::UserId,
-        row: &myko::server::EnsuredRow,
+        rows: &[myko::server::EnsuredRow],
         among: &[Arc<str>],
-        until: i64,
-    ) -> Result<Option<Vec<Arc<str>>>, String> {
-        PostgresHistoryStore::new(self.config.clone())?.edits_since_made(user, row, among, until)
+    ) -> Result<Vec<Option<Vec<Arc<str>>>>, String> {
+        PostgresHistoryStore::new(self.config.clone())?.edits_since_made(user, rows, among)
     }
 
     fn gone_without_command(

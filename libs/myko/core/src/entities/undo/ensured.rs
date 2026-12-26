@@ -55,14 +55,16 @@ fn parents(row: &Item, dependencies: &[EnsureForDependency]) -> Option<Vec<Histo
     })
 }
 
-/// `row` and what `ensure_for` makes it for, when it makes it.
-pub(super) fn as_ensured(server: &MykoServerContext, row: &Item) -> Option<EnsuredRow> {
+/// `row` as it was at the log revision `until`, and what `ensure_for` makes it
+/// for, when it makes it.
+pub(super) fn as_ensured(server: &MykoServerContext, row: &Item, until: i64) -> Option<EnsuredRow> {
     ensured_types(server)
         .filter(|(kind, _)| *kind == row.entity_type())
         .find_map(|(_, dependencies)| parents(row, dependencies))
         .map(|parents| EnsuredRow {
             key: key(row),
             parents,
+            until,
         })
 }
 
@@ -88,14 +90,14 @@ fn found(server: &MykoServerContext, histories: &[&TransactionHistory]) -> Vec<I
         }) {
             continue;
         }
-        let changed = changes()
+        let written = changes()
             .filter(|change| change.key.item_type.as_ref() == kind)
             .filter_map(|change| server.parse_item(kind, change.last.item.clone()));
         rows.extend(
             server
                 .admitted_rows(kind)
                 .into_iter()
-                .chain(changed)
+                .chain(written)
                 .filter(|row| {
                     parents(row, dependencies)
                         .is_some_and(|parents| parents.iter().any(|key| created.contains(key)))
@@ -134,22 +136,23 @@ impl Ensured {
             .iter()
             .map(|history| history.transaction_id.clone())
             .collect();
+        let mut stored = Vec::new();
         for row in &rows {
-            let Some(ensured) = as_ensured(&server, row) else {
+            let Some(ensured) = as_ensured(&server, row, i64::MAX) else {
                 continue;
             };
-            if edits.contains_key(&ensured.key) {
-                continue;
-            }
             // Nothing keeps it, so there is no edit of it to lose.
-            let since = if server.is_stored(row.entity_type()) {
-                history
-                    .edits_since_made(user, &ensured, &among, i64::MAX)
-                    .map_err(|error| failure(ctx, error))?
-            } else {
-                Some(Vec::new())
-            };
-            edits.insert(ensured.key, since.map(HashSet::from_iter));
+            let known = (!server.is_stored(row.entity_type())).then(HashSet::new);
+            if known.is_none() && !stored.contains(&ensured) {
+                stored.push(ensured.clone());
+            }
+            edits.insert(ensured.key, known);
+        }
+        let since = history
+            .edits_since_made(user, &stored, &among)
+            .map_err(|error| failure(ctx, error))?;
+        for (row, since) in stored.into_iter().zip(since) {
+            edits.insert(row.key, since.map(HashSet::from_iter));
         }
         Ok(Self { rows, edits })
     }
@@ -199,7 +202,7 @@ impl Reversed<'_> {
             .and_then(Option::as_ref)
             .is_some_and(|edits| edits.iter().all(|edit| self.transactions.contains(edit)));
         is_untouched
-            && as_ensured(server, row).is_some_and(|ensured| {
+            && as_ensured(server, row, i64::MAX).is_some_and(|ensured| {
                 deleted
                     .iter()
                     .any(|item| ensured.parents.contains(&key(item)))

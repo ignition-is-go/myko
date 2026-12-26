@@ -247,14 +247,13 @@ impl PostgresHistoryStore {
             .collect())
     }
     /// # Errors
-    /// Returns an error when the changes of the row cannot be read.
+    /// Returns an error when the changes of a row cannot be read.
     pub fn edits_since_made(
         &self,
         user: &myko::identity::UserId,
-        row: &EnsuredRow,
+        rows: &[EnsuredRow],
         among: &[Arc<str>],
-        until: i64,
-    ) -> Result<Option<Vec<Arc<str>>>, String> {
+    ) -> Result<Vec<Option<Vec<Arc<str>>>>, String> {
         let mut client = connect_pg_client(&self.config, "edits_since_made")?;
         let table = qi(&self.config.table);
         let completions = qi(&format!("{}_transactions", self.config.table));
@@ -265,12 +264,26 @@ impl PostgresHistoryStore {
             FROM {table} e WHERE e.item_type = $1 AND e.item_id = $2 AND e.id <= $3
             ORDER BY e.id DESC LIMIT {ROW_CHANGES}"
         );
+        let changes = client.prepare(&query).map_err(|error| error.to_string())?;
+        rows.iter()
+            .map(|row| Self::since_made(&mut client, &table, &changes, user.as_ref(), row, among))
+            .collect()
+    }
+
+    fn since_made(
+        client: &mut postgres::Client,
+        table: &str,
+        query: &postgres::Statement,
+        user: &str,
+        row: &EnsuredRow,
+        among: &[Arc<str>],
+    ) -> Result<Option<Vec<Arc<str>>>, String> {
         let mut since = SinceMade::new(among);
-        let mut until = until;
+        let mut until = row.until;
         loop {
             let changes = client
                 .query(
-                    &query,
+                    query,
                     &[
                         &row.key.item_type.as_ref(),
                         &row.key.item_id.as_ref(),
@@ -286,9 +299,8 @@ impl PostgresHistoryStore {
                 let transaction: String = change.get(1);
                 let actor: Option<String> = change.get(4);
                 let seen = since.see(RowChange {
-                    transaction: &transaction,
+                    own: (actor.as_deref() == Some(user)).then_some(&*transaction),
                     is_removal: change.get::<_, String>(2) == "DEL",
-                    is_own: actor.as_deref() == Some(user.as_ref()),
                     by_command: change.get::<_, Option<bool>>(3).unwrap_or(false),
                     is_cancelled: change.get(5),
                 });
@@ -296,7 +308,7 @@ impl PostgresHistoryStore {
                     Seen::GoOn => {}
                     Seen::InTheWay => return Ok(None),
                     Seen::Made => {
-                        let was_gone = Self::was_gone(&mut client, &table, row, until)?;
+                        let was_gone = Self::was_gone(client, table, row, until)?;
                         return Ok(was_gone.then(|| since.edits()));
                     }
                 }

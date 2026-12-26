@@ -16,7 +16,7 @@ use myko::{
     request::RequestContext,
     server::{
         HandlerRegistry, HistoryReplayProvider, MykoServerContext, MykoServerRuntime, Persister,
-        RelationshipManager, persister::PersisterRouter,
+        PersisterRouter, RelationshipManager, persister::BlackholePersister,
     },
     store::StoreRegistry,
 };
@@ -154,6 +154,7 @@ impl Fixture {
     ) -> Arc<MykoServerContext> {
         let mut router = PersisterRouter::default();
         router.set_default(Some(backend));
+        router.set_override("UndoGauge", Arc::new(BlackholePersister));
         Arc::new(MykoServerContext::new(
             host,
             registry,
@@ -1462,6 +1463,11 @@ macro_rules! for_each_undo_case {
             a_row_on_its_way_to_a_partition_counts
             an_undo_of_a_deletion_names_what_it_cannot_bring_back
             an_edit_from_before_a_type_grew_fields_is_undone
+            a_row_that_somebody_made_does_not_go_with_a_creation
+            an_edit_that_began_before_a_creation_is_not_undone_with_it
+            a_value_that_no_edit_left_is_not_undone
+            a_row_that_nothing_stores_goes_with_a_creation
+            an_undo_of_a_deletion_waits_for_what_goes_with_it
         }
     };
 }

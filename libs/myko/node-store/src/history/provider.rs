@@ -170,18 +170,17 @@ impl Reading<'_> {
 }
 
 impl Reading<'_> {
-    /// What stands between `row` as it was at entry `until` and the write that
-    /// made it, for `user` and the transactions `among`.
+    /// What stands between `row` and the write that made it, for `user` and
+    /// the transactions `among`.
     fn since_made(
         &mut self,
         row: &EnsuredRow,
         user: &str,
         among: &[Arc<str>],
-        until: u64,
     ) -> Result<Option<Vec<Arc<str>>>, String> {
         let (ty, id) = (&*row.key.item_type, &*row.key.item_id);
         let mut since = SinceMade::new(among);
-        let mut until = until;
+        let mut until = u64::try_from(row.until).unwrap_or(0);
         while let Some(place) = self.view.newest(ty, id, until)? {
             until = place.number.saturating_sub(1);
             let by_command = !place.user.is_empty()
@@ -191,9 +190,9 @@ impl Reading<'_> {
                     .as_ref()
                     .is_some_and(|origin| origin.operation.is_some());
             let seen = since.see(RowChange {
-                transaction: &place.transaction,
+                own: (!user.is_empty() && place.user == user && !place.again)
+                    .then_some(&*place.transaction),
                 is_removal: place.removal,
-                is_own: !user.is_empty() && place.user == user && !place.again,
                 by_command,
                 is_cancelled: self.view.is_compensated(&place)?,
             });
@@ -446,15 +445,14 @@ impl HistoryReplayProvider for Provider {
     fn edits_since_made(
         &self,
         user: &UserId,
-        row: &EnsuredRow,
+        rows: &[EnsuredRow],
         among: &[Arc<str>],
-        until: i64,
-    ) -> Result<Option<Vec<Arc<str>>>, String> {
-        let until = u64::try_from(until).unwrap_or(0);
+    ) -> Result<Vec<Option<Vec<Arc<str>>>>, String> {
         self.history.checked(|| {
-            self.history
-                .read()?
-                .since_made(row, user.as_ref(), among, until)
+            let mut reading = self.history.read()?;
+            rows.iter()
+                .map(|row| reading.since_made(row, user.as_ref(), among))
+                .collect()
         })
     }
 

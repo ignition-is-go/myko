@@ -69,15 +69,16 @@ pub struct GoneRow {
 pub struct EnsuredRow {
     pub key: HistoryEntityKey,
     pub parents: Vec<HistoryEntityKey>,
+    /// Only the changes up to this log revision count.
+    pub until: i64,
 }
 
 /// One change of a row, as [`SinceMade`] looks at it.
 #[derive(Clone, Copy, Debug)]
 pub struct RowChange<'a> {
-    pub transaction: &'a str,
+    /// The transaction that it is a part of, when the user in question made it.
+    pub own: Option<&'a str>,
     pub is_removal: bool,
-    /// The user in question made it, and it is a part of its transaction.
-    pub is_own: bool,
     /// A command made it, whoever sent the command.
     pub by_command: bool,
     /// Its transaction was undone, or is an undo that stands.
@@ -121,8 +122,8 @@ impl<'a> SinceMade<'a> {
         if change.is_cancelled {
             return Seen::GoOn;
         }
-        if change.is_own
-            && let Some(edit) = self.among.iter().find(|tx| ***tx == *change.transaction)
+        if let Some(own) = change.own
+            && let Some(edit) = self.among.iter().find(|tx| ***tx == *own)
         {
             if !self.edits.contains(edit) {
                 self.edits.push(Arc::clone(edit));
