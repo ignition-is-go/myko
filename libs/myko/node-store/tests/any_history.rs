@@ -1156,7 +1156,7 @@ fn a_command_that_ends_while_the_disk_refuses_its_first_part_is_one_commit() {
             removes: false,
         });
         let id = id.as_str().into();
-        ctx.emit_set(&Whole { id, n }).unwrap();
+        ctx.emit_set(&Whole { n, id }).unwrap();
     };
     let ((), unstored) = server.operate(|| {
         write(1);

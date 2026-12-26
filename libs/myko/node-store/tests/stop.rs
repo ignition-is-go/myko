@@ -450,7 +450,7 @@ fn shown(server: &MykoServer) -> BTreeMap<String, String> {
 /// given up. A second and a third signal do not cut it short.
 #[test]
 fn a_stop_takes_longer_than_the_limit_while_the_disk_stores_and_more_signals_change_nothing() {
-    let folder = common::folder("stop-slow");
+    let folder = common::folder_in_memory("stop-slow");
     let disk = folder.with_extension(DISK);
     std::fs::write(&disk, "0").unwrap();
     let (mut server, address) = spawn(&folder);
@@ -497,7 +497,7 @@ fn a_stop_takes_longer_than_the_limit_while_the_disk_stores_and_more_signals_cha
 /// for one of them.
 #[test]
 fn a_stop_on_a_disk_that_hangs_gives_up_counts_the_lost_writes_and_fails() {
-    let folder = common::folder("stop-hangs");
+    let folder = common::folder_in_memory("stop-hangs");
     let disk = folder.with_extension(DISK);
     std::fs::write(&disk, "0").unwrap();
     let (mut server, address) = spawn(&folder);
@@ -527,8 +527,10 @@ fn a_stop_on_a_disk_that_hangs_gives_up_counts_the_lost_writes_and_fails() {
             before.rsplit(['=', ' ', '"']).next()?.parse().ok()
         })
         .unwrap_or_else(|| panic!("no count: {errors:#?}"));
-    // Those whose commands were under way.
-    assert!((1..=4 * IN_FLIGHT).contains(&counted), "{counted} counted");
+    // Those whose commands were under way, and the few rows that a server
+    // writes itself when it starts and a client connects.
+    let most = 4 * IN_FLIGHT + 10;
+    assert!((1..=most).contains(&counted), "{counted} counted");
     remove(&folder);
 }
 
@@ -536,7 +538,7 @@ fn a_stop_on_a_disk_that_hangs_gives_up_counts_the_lost_writes_and_fails() {
 /// disk time for what it does once it is back.
 #[test]
 fn a_stop_on_a_disk_that_hangs_and_comes_back_stores_everything() {
-    let folder = common::folder("stop-back");
+    let folder = common::folder_in_memory("stop-back");
     let disk = folder.with_extension(DISK);
     std::fs::write(&disk, "0").unwrap();
     let (mut server, address) = spawn_with(&folder, Some(LIMIT));
