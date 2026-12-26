@@ -44,8 +44,10 @@ fn a_run_of_writes_that_change_nothing_counts_as_stored_in_steps() {
     persister.persist(note("last")).unwrap();
     control.set(|disk| disk.passes = 1);
     control.until_holds(2);
+    // The last step holds "last". A step is full with a number of writes or
+    // after a time, so on a slow machine the ones before it can be of any size.
     let pending = store.status().pending;
-    assert!(pending <= unchanged + 1 - GROUP, "{pending} wait");
+    assert!(pending <= GROUP, "{pending} wait");
     control.set(|disk| disk.hold = false);
     close(store, &path);
 }

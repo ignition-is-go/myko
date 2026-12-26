@@ -69,6 +69,14 @@ impl<J: Journal> Stored<J> {
     }
 }
 
+#[cfg(test)]
+impl<J> Stored<J> {
+    /// Keeps the journal in use, as a call that hangs in the disk does.
+    pub fn hold(&self) -> (MutexGuard<'_, Option<J>>, MutexGuard<'_, Option<J>>) {
+        (lock(&self.reader), lock(&self.inner))
+    }
+}
+
 fn lock<J>(inner: &Mutex<Option<J>>) -> MutexGuard<'_, Option<J>> {
     inner.lock().unwrap_or_else(PoisonError::into_inner)
 }

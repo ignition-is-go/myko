@@ -21,7 +21,7 @@ mod common;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -35,7 +35,7 @@ use common::{
     faults::{self, Faults},
     held::{self, Release, open_again},
     note::{StoreNote, StoreNoteId},
-    put::PutNote,
+    put::{PutNote, ReadNoteHistory},
 };
 use myko::{
     client::{ConnectionStatus, MykoClient},
@@ -51,14 +51,13 @@ use myko_node_store::{FLUSH_TIMEOUT_ENV, NodeStore, StoreOptions};
 use myko_server::MykoServer;
 
 const FOLDER_ENV: &str = "MYKO_NODE_STORE_STOP_FOLDER";
-const ADDRESS_ENV: &str = "MYKO_NODE_STORE_STOP_ADDRESS";
 const ROUNDS_ENV: &str = "MYKO_NODE_STORE_STOP_ROUNDS";
 const LIMIT: Duration = Duration::from_secs(120);
 const CLIENTS: u64 = 4;
 /// Commands each client keeps unanswered, so many writes wait at once.
 const IN_FLIGHT: usize = 200;
 /// The file beside the data folder that says how the child's disk behaves.
-/// `hang` hangs it, and a number is how long each commit takes at least, in
+/// `hang` hangs it, `hang-reads` hangs its reads alone, and a number is how long each commit takes at least, in
 /// milliseconds. With no such file the store runs on the disk as it is.
 const DISK: &str = "disk";
 
@@ -83,7 +82,6 @@ fn child() {
         .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
         .with_writer(std::io::stderr)
         .init();
-    let address: SocketAddr = std::env::var(ADDRESS_ENV).unwrap().parse().unwrap();
     let returns = folder.with_extension(RETURNS).exists();
     let disk = folder.with_extension(DISK);
     let store = if disk.exists() {
@@ -93,6 +91,8 @@ fn child() {
             loop {
                 let says = std::fs::read_to_string(&disk).unwrap_or_default();
                 faults.hang.store(says == "hang", Ordering::SeqCst);
+                let reads = says == "hang-reads";
+                faults.hang_reads.store(reads, Ordering::SeqCst);
                 faults
                     .delay
                     .store(says.parse().unwrap_or(0), Ordering::SeqCst);
@@ -105,7 +105,7 @@ fn child() {
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let server = MykoServer::builder()
-        .with_bind_addr(address)
+        .with_bind_addr(([127, 0, 0, 1], 0).into())
         .with_store(Arc::new(store))
         .build();
     let ended = runtime.block_on(server.run());
@@ -128,36 +128,42 @@ impl Drop for Kill {
     }
 }
 
-/// Starts a server with the limits a server has when nothing sets them. Its
-/// log goes to a file beside the folder.
-fn spawn(folder: &Path, address: SocketAddr) -> Kill {
-    let log = std::fs::File::create(folder.with_extension("log")).unwrap();
-    let child = Kill(
-        Command::new("sh")
-            .args(["-c", r#"ulimit -c 0; ulimit -f 4194304; exec "$0" "$@""#])
-            .arg(std::env::current_exe().unwrap())
-            .args(["child", "--exact", "--ignored", "--nocapture"])
-            .env(FOLDER_ENV, folder)
-            .env(ADDRESS_ENV, address.to_string())
-            .env_remove(FLUSH_TIMEOUT_ENV)
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap(),
-    );
+/// Starts a server with the limits a server has when nothing sets them.
+fn spawn(folder: &Path) -> (Kill, SocketAddr) {
+    spawn_with(folder, None)
+}
+
+/// As [`spawn`], where a disk that stores nothing is given up after `limit`.
+/// The log goes to a file beside the folder, and says where the server listens.
+/// The system picks the port, so no other program can take it before.
+fn spawn_with(folder: &Path, limit: Option<Duration>) -> (Kill, SocketAddr) {
+    const LISTENS: &str = "MykoServer listening on ";
+    let log_file = std::fs::File::create(folder.with_extension("log")).unwrap();
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", r#"ulimit -c 0; ulimit -f 4194304; exec "$0" "$@""#])
+        .arg(std::env::current_exe().unwrap())
+        .args(["child", "--exact", "--ignored", "--nocapture"])
+        .env(FOLDER_ENV, folder)
+        .env_remove(FLUSH_TIMEOUT_ENV)
+        .stdout(Stdio::null())
+        .stderr(log_file);
+    if let Some(limit) = limit {
+        command.env(FLUSH_TIMEOUT_ENV, limit.as_secs().to_string());
+    }
+    let mut child = Kill(command.spawn().unwrap());
     let deadline = Instant::now() + LIMIT;
-    while TcpStream::connect(address).is_err() {
+    loop {
+        let log = log(folder);
+        let listens = log.iter().find_map(|line| line.split_once(LISTENS));
+        if let Some(address) = listens.and_then(|(_, address)| address.trim().parse().ok()) {
+            return (child, address);
+        }
+        let ended = child.0.try_wait().unwrap();
+        assert!(ended.is_none(), "the server ended: {log:#?}");
         assert!(Instant::now() < deadline, "the server did not listen");
         std::thread::sleep(Duration::from_millis(10));
     }
-    child
-}
-
-fn free_address() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
 }
 
 impl Kill {
@@ -239,12 +245,19 @@ impl Load {
     /// are under way wait.
     fn hang(&self, disk: &Path) {
         std::fs::write(disk, "hang").unwrap();
-        // What was committed before is still answered.
-        std::thread::sleep(Duration::from_millis(500));
-        let before = self.answered.load(Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(500));
-        let after = self.answered.load(Ordering::SeqCst);
-        assert_eq!(after, before, "answered while the disk hangs");
+        // What was committed before is still answered, and the clients can take
+        // long to hear it.
+        let deadline = Instant::now() + LIMIT;
+        let mut before = self.answered.load(Ordering::SeqCst);
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let after = self.answered.load(Ordering::SeqCst);
+            if after == before {
+                return;
+            }
+            assert!(Instant::now() < deadline, "answered while the disk hangs");
+            before = after;
+        }
     }
 
     /// The title of every write a client was answered Ok for.
@@ -345,8 +358,7 @@ fn every_command_answered_ok_before_a_stop_is_there_after_it() {
     let folder = common::folder("stop");
     let mut ok = BTreeSet::new();
     for round in 0..rounds {
-        let address = free_address();
-        let mut server = spawn(&folder, address);
+        let (mut server, address) = spawn(&folder);
         let load = Load::start(address, round);
         load.until(writes);
         let signal = if round % 2 == 0 { "-TERM" } else { "-INT" };
@@ -412,8 +424,7 @@ fn a_stop_takes_longer_than_the_limit_while_the_disk_stores_and_more_signals_cha
     let folder = common::folder("stop-slow");
     let disk = folder.with_extension(DISK);
     std::fs::write(&disk, "0").unwrap();
-    let address = free_address();
-    let mut server = spawn(&folder, address);
+    let (mut server, address) = spawn(&folder);
     let load = Load::start(address, 0);
     load.until(500);
     std::fs::write(&disk, "7000").unwrap();
@@ -457,8 +468,7 @@ fn a_stop_on_a_disk_that_hangs_gives_up_counts_the_lost_writes_and_fails() {
     let folder = common::folder("stop-hangs");
     let disk = folder.with_extension(DISK);
     std::fs::write(&disk, "0").unwrap();
-    let address = free_address();
-    let mut server = spawn(&folder, address);
+    let (mut server, address) = spawn(&folder);
     let load = Load::start(address, 0);
     load.until(500);
     load.hang(&disk);
@@ -490,14 +500,14 @@ fn a_stop_on_a_disk_that_hangs_gives_up_counts_the_lost_writes_and_fails() {
     remove(&folder);
 }
 
-/// It hangs for less than the limit, and then works again.
+/// It hangs for less than the limit, and then works again. The limit leaves the
+/// disk time for what it does once it is back.
 #[test]
 fn a_stop_on_a_disk_that_hangs_and_comes_back_stores_everything() {
     let folder = common::folder("stop-back");
     let disk = folder.with_extension(DISK);
     std::fs::write(&disk, "0").unwrap();
-    let address = free_address();
-    let mut server = spawn(&folder, address);
+    let (mut server, address) = spawn_with(&folder, Some(LIMIT));
     let load = Load::start(address, 0);
     load.until(500);
     load.hang(&disk);
@@ -515,6 +525,14 @@ fn a_stop_on_a_disk_that_hangs_and_comes_back_stores_everything() {
     assert_eq!(missing(&folder, &ok), BTreeSet::new());
     assert!(lines_with(&log, "are not on the disk").is_empty());
     remove(&folder);
+}
+
+fn until_stored(store: &NodeStore) {
+    let deadline = Instant::now() + LIMIT;
+    while store.status().pending > 0 {
+        assert!(Instant::now() < deadline, "the writes are not stored");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// An application that drops the serving future, as `select!` with its own
@@ -539,10 +557,12 @@ fn a_server_whose_future_is_dropped_closes_its_store_and_logs_what_is_not_stored
         runtime.block_on(async {
             let serving = server.run();
             tokio::pin!(serving);
-            // Long enough to listen.
-            let early = tokio::time::timeout(Duration::from_millis(500), &mut serving).await;
+            // Long enough to listen, also on a machine with much to do.
+            let early = tokio::time::timeout(Duration::from_secs(3), &mut serving).await;
             assert!(early.is_err(), "the server ended: {early:?}");
-            store.flush().unwrap();
+            // Not a flush: that one would give up after the short limit, which a
+            // disk that is only slow can pass.
+            until_stored(&store);
             control.set(|disk| disk.hold = true);
             for id in ["n1", "n2"] {
                 server.ctx().set(&row(id)).unwrap();
@@ -566,8 +586,7 @@ fn a_server_whose_future_is_dropped_closes_its_store_and_logs_what_is_not_stored
 fn a_stop_with_a_client_connected_logs_no_error() {
     let folder = common::folder("stop-quiet");
     std::fs::write(folder.with_extension(RETURNS), "").unwrap();
-    let address = free_address();
-    let mut server = spawn(&folder, address);
+    let (mut server, address) = spawn(&folder);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _entered = runtime.enter();
     let connection = MykoClient::new_with_auto_reconnect(false);
@@ -593,6 +612,57 @@ fn a_stop_with_a_client_connected_logs_no_error() {
     let log = log(&folder);
     assert!(ended.success(), "{ended}: {log:#?}");
     assert_eq!(lines_with(&log, "ERROR"), Vec::<&String>::new());
+    remove(&folder);
+}
+
+/// A command reads the history while the disk hangs, on a thread that the
+/// application's runtime waits for as it is dropped. The server stops anyway,
+/// and says why with a failure.
+#[test]
+fn a_stop_does_not_wait_for_a_reader_that_the_disk_blocks() {
+    let folder = common::folder("stop-reader");
+    std::fs::write(folder.with_extension(RETURNS), "").unwrap();
+    let disk = folder.with_extension(DISK);
+    std::fs::write(&disk, "0").unwrap();
+    let (mut server, address) = spawn(&folder);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    let connection = MykoClient::new_with_auto_reconnect(false);
+    connection.set_address(Some(format!("ws://{address}/myko")));
+    let deadline = Instant::now() + LIMIT;
+    while !connected(&connection) {
+        assert!(Instant::now() < deadline, "the client did not connect");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let put = connection.send_command::<_, ()>(&PutNote {
+        id: "n1".into(),
+        title: "one".into(),
+    });
+    while put.get().is_none() {
+        assert!(Instant::now() < deadline, "no answer");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(&disk, "hang-reads").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let _read = connection.send_command::<_, usize>(&ReadNoteHistory { id: "n1".into() });
+    until_logged(&folder, "reading the history of a row");
+    std::thread::sleep(Duration::from_millis(500));
+    let before = log(&folder);
+    assert!(
+        lines_with(&before, "the read of the history ended").is_empty(),
+        "nothing blocked it: {before:#?}"
+    );
+    server.signal("-TERM");
+    let asked = Instant::now();
+    let ended = server.ended();
+    let took = asked.elapsed();
+    let log = log(&folder);
+    println!("stopped in {took:?}: {log:#?}");
+    assert_eq!(ended.code(), Some(1));
+    // One limit, which is 10 seconds when nothing sets it.
+    assert!(took > Duration::from_secs(9) && took < Duration::from_secs(20));
+    let ends = lines_with(&log, "ENDED ");
+    assert!(ends.iter().any(|line| line.contains("journal")), "{log:#?}");
     remove(&folder);
 }
 

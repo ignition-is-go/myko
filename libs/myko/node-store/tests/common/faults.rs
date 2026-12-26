@@ -6,7 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use myko_entry::{ChainId, EntryId, Sequence, Starts};
@@ -33,6 +33,8 @@ impl Draws {
 /// What the disk does wrong. The test and the journal share it.
 pub struct Faults {
     pub hang: AtomicBool,
+    /// Reads hang too.
+    pub hang_reads: AtomicBool,
     /// How long each commit takes at least, in milliseconds.
     pub delay: AtomicU64,
     /// Commits in 1,000 that fail before anything is written.
@@ -52,6 +54,7 @@ impl Faults {
     pub fn new(seed: u64) -> Arc<Self> {
         Arc::new(Self {
             hang: AtomicBool::new(false),
+            hang_reads: AtomicBool::new(false),
             delay: AtomicU64::new(0),
             commits: AtomicU64::new(0),
             landed: AtomicU64::new(0),
@@ -116,6 +119,9 @@ impl Faulty {
         &self,
         call: impl FnOnce(&RedbJournal) -> Result<T, JournalError>,
     ) -> Result<T, JournalError> {
+        while self.faults.hang_reads.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         self.check(self.faults.strikes(&self.faults.reads, 100_000), "read")?;
         call(&self.inner)
     }
@@ -132,11 +138,12 @@ impl Journal for Faulty {
         notes: Vec<NoteEdit>,
     ) -> Result<(), JournalError> {
         self.wait_for_the_disk();
-        std::thread::sleep(Duration::from_millis(
-            self.faults.delay.load(Ordering::SeqCst),
-        ));
+        let began = Instant::now();
         self.check(self.faults.strikes(&self.faults.commits, 1000), "commit")?;
         self.inner.commit_noted(batch, notes)?;
+        // What the real disk took is a part of it.
+        let least = Duration::from_millis(self.faults.delay.load(Ordering::SeqCst));
+        std::thread::sleep(least.saturating_sub(began.elapsed()));
         self.wait_for_the_disk();
         self.check(
             self.faults.strikes(&self.faults.landed, 1000),

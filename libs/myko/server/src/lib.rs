@@ -1349,10 +1349,12 @@ impl MykoServer {
         // once the gateway is actually available to serve requests, not just
         // listening.
         let listener = TcpListener::bind(&self.config.bind_addr).await?;
-        tracing::info!("MykoServer listening on {}", self.config.bind_addr);
+        // With port 0 the system picks one, which only the listener knows.
+        let bound = listener.local_addr()?;
+        tracing::info!("MykoServer listening on {bound}");
         tracing::info!(
             "Myko gateway: ws://{}{} | MCP: {} (POST + WS + SSE)",
-            self.config.bind_addr,
+            bound,
             self.websocket_path,
             self.mcp_path
         );
@@ -1376,10 +1378,12 @@ impl MykoServer {
         AllowedOrigins::from_env()?;
         self.validate_endpoint_paths()?;
         let listener = TcpListener::bind(&self.config.bind_addr).await?;
-        tracing::info!("MykoServer listening on {}", self.config.bind_addr);
+        // With port 0 the system picks one, which only the listener knows.
+        let bound = listener.local_addr()?;
+        tracing::info!("MykoServer listening on {bound}");
         tracing::info!(
             "Myko gateway: ws://{}{} | MCP: {} (POST + WS + SSE)",
-            self.config.bind_addr,
+            bound,
             self.websocket_path,
             self.mcp_path
         );

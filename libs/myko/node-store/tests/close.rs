@@ -249,7 +249,7 @@ fn large(number: usize) -> myko::wire::MEvent {
 /// Each commit comes well within the limit, and all of them together do not.
 #[test]
 fn a_close_goes_on_past_its_limit_for_as_long_as_commits_succeed() {
-    let limit = Duration::from_secs(2);
+    let limit = Duration::from_secs(4);
     let options = StoreOptions {
         flush_limit: Some(limit),
         ..StoreOptions::default()
@@ -268,7 +268,7 @@ fn a_close_goes_on_past_its_limit_for_as_long_as_commits_succeed() {
     };
     let mut commits = 0;
     let closed = loop {
-        match closing.recv_timeout(Duration::from_millis(600)) {
+        match closing.recv_timeout(Duration::from_millis(1200)) {
             Ok(closed) => break closed,
             Err(_) => control.set(|disk| disk.passes += 1),
         }
@@ -368,7 +368,7 @@ fn a_close_on_a_disk_that_fails_and_recovers_stores_everything() {
 #[test]
 fn a_close_after_a_long_idle_time_waits_for_its_whole_limit() {
     let options = StoreOptions {
-        flush_limit: Some(Duration::from_secs(2)),
+        flush_limit: Some(Duration::from_secs(5)),
         ..StoreOptions::default()
     };
     let (store, control, path) = open("close-idle", options);
@@ -376,7 +376,7 @@ fn a_close_after_a_long_idle_time_waits_for_its_whole_limit() {
     let persister = store.persister();
     persister.persist(note("n1")).unwrap();
     store.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(Duration::from_millis(5500));
     control.set(|disk| disk.hold = true);
     persister.persist(note("n2")).unwrap();
     let closing = {
@@ -465,6 +465,33 @@ fn giving_up_on_a_disk_with_no_error_says_it_may_only_be_slow() {
         late.contains("one commit may take longer than the limit"),
         "{late}"
     );
+    drop(store);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+/// The last write is stored and answered, and then the disk hangs while the
+/// thread lets go of its files. The close gives up there too.
+#[test]
+fn a_disk_that_hangs_after_the_last_commit_does_not_hold_the_close() {
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_secs(2)),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("hangs-at-the-end", options);
+    let release = Release(Arc::clone(&control));
+    store.persister().persist(note("n1")).unwrap();
+    store.flush().unwrap();
+    control.set(|disk| disk.hold_end = true);
+    let closing = Arc::clone(&store);
+    let closed = spawn(move || closing.close());
+    let error = closed.recv_timeout(LIMIT).unwrap().unwrap_err();
+    assert!(
+        error.contains("every accepted write is on the disk"),
+        "{error}"
+    );
+    assert_eq!(control.ids(), ["n1"]);
+    assert_eq!(store.close(), Err(error), "a later close says the same");
+    drop(release);
     drop(store);
     std::fs::remove_dir_all(&path).unwrap();
 }

@@ -358,7 +358,8 @@ const fn options() -> StoreOptions {
     StoreOptions {
         max_pending: None,
         retry_delay: Duration::from_millis(1),
-        flush_limit: Some(Duration::from_millis(600)),
+        // The index is on a real disk, and one flush of it can take long.
+        flush_limit: Some(Duration::from_secs(2)),
         stall_limit: None,
         gap: Duration::from_millis(20),
     }

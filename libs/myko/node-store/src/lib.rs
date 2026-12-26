@@ -124,7 +124,9 @@
 //!
 //! [`NodeStore::close`] lets the commands that run write until their end. One
 //! that has not ended after [`FLUSH_TIMEOUT_ENV`] is stored as far as it came,
-//! and the next start lists it as interrupted.
+//! and the next start lists it as interrupted. A read of the history returns
+//! that the store is closed from the start of the close on, so a command that
+//! the disk blocks in one ends too.
 //!
 //! A close goes on for as long as writes reach the disk. When
 //! none did for [`FLUSH_TIMEOUT_ENV`], it gives up and returns how many are
@@ -133,6 +135,15 @@
 //! longer than the disk's slowest commit. A server logs that at ERROR, and `MykoServer::run` returns the error.
 //! A second signal to a server that closes its store is logged and changes
 //! nothing.
+//!
+//! After the last commit it lets go of the history index and of the journal,
+//! and each has the same limit. For a store with 1,000,000 rows that took 0.3
+//! seconds at most for the index and 0.04 for the journal, and in a debug build
+//! 0.7 and 0.04 (measured). The index holds at most 65,536 entries that are not
+//! flushed, so that part does not grow with the store (read from the code). A
+//! disk that others write to can take seconds for one flush, and says nothing
+//! until it is done. Freeing the memory of that store took 6 to 20 seconds, and
+//! a close does not wait for it.
 //!
 //! # Memory
 //!

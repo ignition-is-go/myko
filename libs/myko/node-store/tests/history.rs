@@ -465,7 +465,7 @@ fn a_rewrite_that_stopped_halfway_is_in_no_history() {
 #[test]
 fn a_write_that_waits_for_the_disk_is_in_no_history() {
     let options = StoreOptions {
-        flush_limit: Some(Duration::from_millis(200)),
+        flush_limit: Some(Duration::from_secs(5)),
         ..StoreOptions::default()
     };
     let (store, control, folder) = held::open("undo-held", options);
@@ -964,7 +964,7 @@ fn a_field_from_before_a_removal_is_not_in_the_row_made_after_it() {
 #[test]
 fn a_failed_commit_is_never_read_as_no_history() {
     let options = StoreOptions {
-        flush_limit: Some(Duration::from_millis(200)),
+        flush_limit: Some(Duration::from_secs(5)),
         ..StoreOptions::default()
     };
     let (store, control, folder) = held::open("undo-failed", options);

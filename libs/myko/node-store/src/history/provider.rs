@@ -2,13 +2,14 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
 };
 
 use myko::{
     entities::undo::UndoLogSnapshot,
     hyphae::{Cell, CellImmutable},
     identity::UserId,
+    item::ItemParseFn,
     server::{
         CommittedHistoryEvent, HandlerRegistry, HistoryEntityKey, HistoryFilter, HistoryPage,
         HistoryReplayProvider, HistorySubscription, TransactionChange, TransactionHistory,
@@ -20,24 +21,127 @@ use myko::{
 use serde_json::Value;
 
 use super::{
-    History, Live, Reading,
+    CLOSED, History, Live, Reading,
     feed::{Feed, history_event},
     index::{self, Whose},
     row_id,
 };
+
+#[cfg(test)]
+use crate::store::LetGo;
 
 /// The most transactions one page of a user's history holds.
 const PAGE: usize = 200;
 
 /// Undo, history and replay over the chain of one store.
 pub struct Provider {
-    history: Arc<History>,
+    reads: Reads,
     live: Arc<Live>,
 }
 
 impl Provider {
-    pub(crate) const fn new(history: Arc<History>, live: Arc<Live>) -> Self {
-        Self { history, live }
+    pub(crate) fn new(history: Arc<History>, live: Arc<Live>) -> Self {
+        let reads = Reads {
+            history,
+            callers: Arc::default(),
+        };
+        Self { reads, live }
+    }
+
+    /// Has every caller that waits for the disk return, and refuses every
+    /// later one.
+    pub(crate) fn release(&self) {
+        *self.reads.callers.lock() = true;
+        self.reads.callers.moved.notify_all();
+    }
+}
+
+/// The history, read on another thread than the caller's.
+///
+/// A disk that hangs blocks the reader for good, and a caller can be a thread
+/// that the end of the process waits for.
+#[derive(Clone)]
+pub(super) struct Reads {
+    pub(super) history: Arc<History>,
+    callers: Arc<Callers>,
+}
+
+/// Those who wait for a read.
+#[derive(Default)]
+struct Callers {
+    /// Set as the store closes. Nobody waits after that, and no read begins.
+    released: Mutex<bool>,
+    moved: Condvar,
+    /// How many reads got a thread.
+    #[cfg(test)]
+    begun: std::sync::atomic::AtomicU64,
+}
+
+impl Callers {
+    fn lock(&self) -> MutexGuard<'_, bool> {
+        self.released.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Reads {
+    /// What `read` finds, or that the store is closed when that comes first.
+    pub(super) fn read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&History) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        // Each read of a disk that hangs would keep a thread for good.
+        if *self.callers.lock() {
+            return Err(CLOSED.to_owned());
+        }
+        let Self { history, callers } = self.clone();
+        #[cfg(test)]
+        callers
+            .begun
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (done, found) = flume::bounded(1);
+        std::thread::Builder::new()
+            .name("myko-node-read".to_owned())
+            .spawn(move || {
+                drop(done.send(history.checked(|| read(&history))));
+                // Under the lock, so it does not fall between a caller's look
+                // and its wait.
+                drop(callers.lock());
+                callers.moved.notify_all();
+            })
+            .map_err(|error| format!("history is not available: {error}"))?;
+        let waits = |released: &mut bool| !*released && found.is_empty();
+        drop(
+            self.callers
+                .moved
+                .wait_while(self.callers.lock(), waits)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        found.try_recv().map_err(|_| CLOSED.to_owned())?
+    }
+}
+
+#[cfg(test)]
+impl Provider {
+    /// Keeps the index in use, as a call that hangs in the disk does.
+    pub(crate) fn hold_index(&self) -> impl Drop + '_ {
+        self.reads.history.index_mut()
+    }
+
+    /// How many reads got a thread so far.
+    pub(crate) fn reads_begun(&self) -> u64 {
+        let begun = &self.reads.callers.begun;
+        begun.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// As when the index is made again, on a thread that ends with `until`.
+    pub(crate) fn remakes_until(&self, until: flume::Receiver<()>) {
+        let thread = std::thread::spawn(move || drop(until.recv()));
+        self.reads.history.lock().remaking = Some(thread);
+    }
+
+    /// As the node's thread does at its end.
+    pub(crate) fn close_files(&self, done: impl Fn(LetGo)) {
+        self.reads.history.close(done);
     }
 }
 
@@ -206,23 +310,23 @@ impl Reading<'_> {
         })
     }
 
-    /// Every row that `registry` reads as it was at the time `until`, in
+    /// Every row that one of `parsers` reads as it was at the time `until`, in
     /// milliseconds.
     fn replay(
         &mut self,
         until: u64,
-        handler_registry: &HandlerRegistry,
+        parsers: &HashMap<String, ItemParseFn>,
     ) -> Result<Arc<StoreRegistry>, String> {
         let mut rows: HashMap<String, Vec<String>> = HashMap::new();
         self.view.rows(|ty, id| {
-            if handler_registry.item_parser(ty).is_some() {
+            if parsers.contains_key(ty) {
                 rows.entry(ty.to_owned()).or_default().push(id.to_owned());
             }
             Ok(())
         })?;
         let registry = StoreRegistry::new();
         for (name, ids) in rows {
-            let Some(parse) = handler_registry.item_parser(&name) else {
+            let Some(parse) = parsers.get(&name) else {
                 continue;
             };
             let ty = self.ty(&name)?;
@@ -256,17 +360,19 @@ impl Reading<'_> {
 
 impl HistoryReplayProvider for Provider {
     fn history_identity(&self) -> Option<String> {
-        Some(self.history.identity())
+        Some(self.reads.history.identity())
     }
 
     fn undo_boundary_exists(&self, id: &str) -> Result<bool, String> {
-        self.history
-            .checked(|| self.history.view()?.has_boundary(id))
+        let id = id.to_owned();
+        self.reads
+            .read(move |history| history.view()?.has_boundary(&id))
     }
 
     fn transaction_exists(&self, tx: &str) -> Result<bool, String> {
-        self.history
-            .checked(|| Ok(!self.history.view()?.users(tx)?.is_empty()))
+        let tx = tx.to_owned();
+        self.reads
+            .read(move |history| Ok(!history.view()?.users(&tx)?.is_empty()))
     }
 
     fn transaction_history(&self, tx: &str) -> Result<TransactionHistory, String> {
@@ -278,8 +384,9 @@ impl HistoryReplayProvider for Provider {
         tx: &str,
         ignored: &[Arc<str>],
     ) -> Result<TransactionHistory, String> {
-        self.history
-            .checked(|| self.history.read()?.only_transaction(tx, ignored))
+        let (tx, ignored) = (tx.to_owned(), ignored.to_vec());
+        self.reads
+            .read(move |history| history.read()?.only_transaction(&tx, &ignored))
     }
 
     fn user_transaction_history(
@@ -288,16 +395,17 @@ impl HistoryReplayProvider for Provider {
         tx: &str,
         ignored: &[Arc<str>],
     ) -> Result<TransactionHistory, String> {
-        let whose = Whose {
-            transaction: tx,
-            user: user.as_ref(),
-        };
-        self.history.checked(|| {
-            let mut reading = self.history.read()?;
+        let (user, tx, ignored) = (user.clone(), tx.to_owned(), ignored.to_vec());
+        self.reads.read(move |history| {
+            let whose = Whose {
+                transaction: &tx,
+                user: user.as_ref(),
+            };
+            let mut reading = history.read()?;
             if reading.view.transaction(whose)?.is_some() {
-                reading.transaction(whose, ignored)
+                reading.transaction(whose, &ignored)
             } else {
-                reading.only_transaction(tx, ignored)
+                reading.only_transaction(&tx, &ignored)
             }
         })
     }
@@ -322,9 +430,10 @@ impl HistoryReplayProvider for Provider {
             ));
         }
         let before = before_first_id.map_or(u64::MAX, |id| u64::try_from(id).unwrap_or(0));
-        self.history.checked(|| {
+        let user = user.clone();
+        self.reads.read(move |history| {
             let mut page = Vec::new();
-            self.history
+            history
                 .read()?
                 .open(user.as_ref(), before, |first, whose| {
                     page.push(UserTransaction {
@@ -343,8 +452,9 @@ impl HistoryReplayProvider for Provider {
         row_id: i64,
     ) -> Result<Option<MEvent>, String> {
         let until = u64::try_from(row_id).unwrap_or(0);
-        self.history.checked(|| {
-            let mut reading = self.history.read()?;
+        let key = key.clone();
+        self.reads.read(move |history| {
+            let mut reading = history.read()?;
             let Some(place) = reading.view.newest(&key.item_type, &key.item_id, until)? else {
                 return Ok(None);
             };
@@ -358,7 +468,7 @@ impl HistoryReplayProvider for Provider {
         &self,
         filter: HistoryFilter,
     ) -> Result<Box<dyn HistorySubscription>, String> {
-        Ok(Box::new(Feed::new(Arc::clone(&self.history), filter)))
+        Ok(Box::new(Feed::new(self.reads.clone(), filter)))
     }
 
     fn undo_list_source(
@@ -377,8 +487,9 @@ impl HistoryReplayProvider for Provider {
         key: &HistoryEntityKey,
         window: &QueryWindow,
     ) -> Result<HistoryPage, String> {
-        self.history
-            .checked(|| self.history.read()?.page(key, window))
+        let (key, window) = (key.clone(), window.clone());
+        self.reads
+            .read(move |history| history.read()?.page(&key, &window))
     }
 
     fn replay_to_store(
@@ -390,7 +501,11 @@ impl HistoryReplayProvider for Provider {
             .map_err(|error| format!("{until:?} is not a time: {error}"))?
             .timestamp_millis();
         let until = u64::try_from(until).unwrap_or(0);
-        self.history
-            .checked(|| self.history.read()?.replay(until, handler_registry))
+        let parsers = handler_registry
+            .entity_types()
+            .filter_map(|ty| Some((ty.to_string(), handler_registry.item_parser(ty)?)))
+            .collect();
+        self.reads
+            .read(move |history| history.read()?.replay(until, &parsers))
     }
 }

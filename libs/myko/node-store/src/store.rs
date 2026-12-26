@@ -54,7 +54,9 @@ use crate::{
 ///
 /// It must be longer than the slowest commit of the disk. A commit says
 /// nothing until it returns, so one that takes longer than this looks the same
-/// as a disk that hangs, and a close then gives up what still waits.
+/// as a disk that hangs, and a close then gives up what still waits. The same
+/// holds for the history index and for the journal, which a close lets go of
+/// one after the other after the last commit.
 pub const FLUSH_TIMEOUT_ENV: &str = "MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS";
 const FLUSH_LIMIT_DEFAULT: Duration = Duration::from_secs(10);
 
@@ -382,9 +384,54 @@ struct Left {
 }
 
 enum Life {
-    Running(JoinHandle<()>),
+    Running(Thread),
     /// What the close returned.
     Closed(Answer),
+}
+
+/// The node's thread, and what it lets go of at its end.
+struct Thread {
+    handle: JoinHandle<()>,
+    files: flume::Receiver<LetGo>,
+}
+
+/// What the node's thread is done with, in this order. A disk can hang in each
+/// as it can in a commit. All that is left after the last is to free memory,
+/// which can take longer than all of them.
+pub enum LetGo {
+    /// An index that was being made again.
+    Remake,
+    Index,
+    Journal,
+}
+
+impl Thread {
+    /// Waits until both files are free, for as long as the thread is done with
+    /// one thing after the other within `limit`.
+    fn lets_go(self, limit: Option<Duration>) -> Answer {
+        let mut holds = "history index";
+        loop {
+            let next = match limit {
+                Some(limit) => self.files.recv_timeout(limit),
+                None => self.files.recv().map_err(Into::into),
+            };
+            match (next, limit) {
+                (Ok(LetGo::Remake), _) => {}
+                (Ok(LetGo::Index), _) => holds = "journal",
+                (Ok(LetGo::Journal), _) => return Ok(()),
+                (Err(flume::RecvTimeoutError::Timeout), Some(limit)) => {
+                    return Err(format!(
+                        "the disk did not let go of the {holds} for {limit:?} (raise \
+                         {FLUSH_TIMEOUT_ENV}, or set it to 0 to wait without limit)"
+                    ));
+                }
+                (Err(_), _) => {
+                    drop(self.handle.join());
+                    return Err("the node store's thread panicked".to_owned());
+                }
+            }
+        }
+    }
 }
 
 struct NodePersister {
@@ -1014,7 +1061,11 @@ struct Intake(Arc<Gate>);
 impl Drop for Intake {
     fn drop(&mut self) {
         self.0.close(STOPPED);
-        drop(self.0.lock().queue.take());
+        let mut state = self.0.lock();
+        // A close that waits for the thread hears that it is gone.
+        let left = (state.queue.take(), state.stop.take());
+        drop(state);
+        drop(left);
         self.0.end();
     }
 }
@@ -1196,9 +1247,10 @@ impl NodeStore {
         let gate = Arc::new(Gate::new(Arc::clone(&health), &options, lost));
         let intake = Intake(Arc::clone(&gate));
         let (opened, open) = flume::bounded(1);
+        let (done, files) = flume::unbounded();
         let worker_health = Arc::clone(&health);
         let path = folder.path().to_owned();
-        let worker = std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("myko-node-store".to_owned())
             .spawn(move || {
                 // NOTE(ts): the node is built here because its clock and
@@ -1220,13 +1272,14 @@ impl NodeStore {
                 ) {
                     Ok((worker, report)) => {
                         if opened.send(Ok(report)).is_ok() {
-                            worker.run();
+                            worker.run(&done);
                         }
                     }
                     Err(error) => drop(opened.send(Err(error))),
                 }
             })
             .map_err(|error| StartError::Thread(error.to_string()))?;
+        let thread = Thread { handle, files };
         let report = open
             .recv()
             .map_err(|_| StartError::Thread("it stopped before the node opened".to_owned()))??;
@@ -1292,7 +1345,7 @@ impl NodeStore {
             held: Mutex::new(Some(held)),
             left: Mutex::default(),
             history: Arc::new(Provider::new(report.history, report.live)),
-            life: Mutex::new(Life::Running(worker)),
+            life: Mutex::new(Life::Running(thread)),
             folder,
         })
     }
@@ -1372,13 +1425,19 @@ impl NodeStore {
     /// It goes on for as long as writes reach the disk, and logs how far it
     /// is. A disk that fails is tried again after each
     /// [`StoreOptions::retry_delay`]. When nothing was stored for the limit
-    /// that [`FLUSH_TIMEOUT_ENV`] sets, it gives up. A later call returns what
-    /// the first returned.
+    /// that [`FLUSH_TIMEOUT_ENV`] sets, it gives up. The history index and the
+    /// journal are closed after the last write, and the same limit is there
+    /// for each. It does not wait until the thread has freed its memory. A
+    /// later call returns what the first returned.
+    ///
+    /// From the moment this begins, a read of the history returns that the
+    /// store is closed, also one that the disk blocks.
     ///
     /// # Errors
     ///
-    /// Returns an error if it gave up, with the number of writes that are not
-    /// on the disk, or if the store stopped before.
+    /// Returns all that went wrong in one error: how many writes are not on the
+    /// disk, why the store or the disk stopped, and which file the disk hangs
+    /// in.
     pub fn close(&self) -> Result<(), String> {
         let mut life = self.life.lock().unwrap_or_else(PoisonError::into_inner);
         let worker = match std::mem::replace(&mut *life, Life::Closed(Err(CLOSED.to_owned()))) {
@@ -1392,6 +1451,10 @@ impl NodeStore {
         // One lock covers both, so every accepted write is ahead of the stop
         // and nothing is behind it.
         self.persister.gate.closing.store(true, Ordering::Release);
+        // A reader that the disk blocks would keep its command, and with it
+        // this close. After the close it would keep its thread, and with it a
+        // runtime that is dropped.
+        self.history.release();
         let mut state = self.persister.until_commands_ended();
         let sent = state.may_queue().map_err(|_| Unanswered::Stopped);
         if sent.is_ok() {
@@ -1418,28 +1481,22 @@ impl NodeStore {
                 answered = Ok(last);
             }
         }
-        let last = match answered {
+        let limit = self.persister.options.flush_limit;
+        let (stored, hangs) = match answered {
             // NOTE(ts): the thread is left to the disk it hangs in. Its
             // commit can still land, and nothing waits for it.
-            Err(Unanswered::Late(why)) => {
-                let lost = self.persister.gate.lock().pending;
-                Err(not_stored(lost, &why))
-            }
-            _ if worker.join().is_err() => Err("the node store's thread panicked".to_owned()),
-            Err(Unanswered::Stopped) => {
-                let lost = self.persister.gate.lock().pending;
-                let why = self.persister.gate.why_stopped();
-                Err(if lost > 0 {
-                    not_stored(lost, &why)
-                } else {
-                    why
-                })
-            }
-            Ok(answer) => answer,
+            Err(Unanswered::Late(why)) => (Err(why), None),
+            Ok(answer) => (answer, worker.lets_go(limit).err()),
+            Err(Unanswered::Stopped) => (
+                Err(self.persister.gate.why_stopped()),
+                worker.lets_go(limit).err(),
+            ),
         };
-        *life = Life::Closed(last.clone());
+        let lost = self.persister.gate.lock().pending;
+        let answer = went_wrong(lost, stored.err(), hangs);
+        *life = Life::Closed(answer.clone());
         drop(life);
-        last
+        answer
     }
 }
 
@@ -1634,6 +1691,25 @@ const STOPPED: &str = "the node store has stopped";
 
 fn not_stored(writes: u64, why: &str) -> String {
     format!("{writes} accepted write(s) are not on the disk: {why}")
+}
+
+/// All that a close has to say: how many writes are `lost`, `why` the store
+/// did not reach its end, and what the disk hangs in.
+fn went_wrong(lost: u64, why: Option<String>, hangs: Option<String>) -> Answer {
+    let mut all = Vec::new();
+    if lost > 0 {
+        let why = why.as_deref().unwrap_or("the store gave no reason");
+        all.push(not_stored(lost, why));
+    } else if why.is_none() && hangs.is_some() {
+        all.push("every accepted write is on the disk".to_owned());
+    } else {
+        all.extend(why);
+    }
+    all.extend(hangs);
+    if all.is_empty() {
+        return Ok(());
+    }
+    Err(all.join("; "))
 }
 
 /// Why the node's thread gave no answer.
@@ -3017,13 +3093,13 @@ impl<J: Journal + Send + 'static> Worker<J> {
         Ok(())
     }
 
-    fn run(mut self) {
-        let stop = self.serve();
-        if self.gate.is_down().is_none()
-            && let Some(reply) = stop
-        {
+    fn run(mut self, done: &flume::Sender<LetGo>) {
+        if let Some(reply) = self.serve() {
             let answer = self.settle_all();
             drop(reply.send(answer));
+        } else {
+            // A close that came while the store broke down waits for this.
+            drop(self.gate.lock().stop.take());
         }
         if let Some(why) = self.gate.is_down() {
             let writes = self.gate.lock().pending;
@@ -3032,7 +3108,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             self.history.stop(&why);
         }
         // Nobody reads the history of a closed store, and its files are free.
-        self.history.close();
+        self.history.close(|what| drop(done.send(what)));
     }
 
     /// Stores what comes in, until the store closes or can go no further.
@@ -3104,12 +3180,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
         while answer.is_err() && self.gate.is_down().is_none() && self.gate.rest(self.retry_delay) {
             answer = self.settle();
         }
-        let lost = self.gate.lock().pending;
-        if lost > 0 {
-            let why = answer
-                .err()
-                .unwrap_or_else(|| "they are a part of an undo that did not end".to_owned());
-            return Err(not_stored(lost, &why));
+        if answer.is_ok() && self.gate.lock().pending > 0 {
+            return Err("they are a part of an undo that did not end".to_owned());
         }
         answer
     }
@@ -3341,6 +3413,9 @@ fn head_of<J: Journal>(
     }
     Ok(head)
 }
+
+#[cfg(test)]
+mod ending;
 
 #[cfg(test)]
 mod tests {
