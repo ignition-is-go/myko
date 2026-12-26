@@ -35,7 +35,7 @@ use common::{
     faults::{self, Faults},
     held::{self, Release, open_again},
     note::{StoreNote, StoreNoteId},
-    put::PutNote,
+    put::{PutNote, ReadNoteHistory},
 };
 use myko::{
     client::{ConnectionStatus, MykoClient},
@@ -58,7 +58,7 @@ const CLIENTS: u64 = 4;
 /// Commands each client keeps unanswered, so many writes wait at once.
 const IN_FLIGHT: usize = 200;
 /// The file beside the data folder that says how the child's disk behaves.
-/// `hang` hangs it, and a number is how long each commit takes at least, in
+/// `hang` hangs it, `hang-reads` hangs its reads alone, and a number is how long each commit takes at least, in
 /// milliseconds. With no such file the store runs on the disk as it is.
 const DISK: &str = "disk";
 
@@ -94,6 +94,8 @@ fn child() {
             loop {
                 let says = std::fs::read_to_string(&disk).unwrap_or_default();
                 faults.hang.store(says == "hang", Ordering::SeqCst);
+                let reads = says == "hang-reads";
+                faults.hang_reads.store(reads, Ordering::SeqCst);
                 faults
                     .delay
                     .store(says.parse().unwrap_or(0), Ordering::SeqCst);
@@ -583,6 +585,60 @@ fn a_stop_with_a_client_connected_logs_no_error() {
     let log = log(&folder);
     assert!(ended.success(), "{ended}: {log:#?}");
     assert_eq!(lines_with(&log, "ERROR"), Vec::<&String>::new());
+    remove(&folder);
+}
+
+/// A command reads the history while the disk hangs, on a thread that the
+/// application's runtime waits for as it is dropped. The server stops anyway,
+/// and says why with a failure.
+#[test]
+fn a_stop_does_not_wait_for_a_reader_that_the_disk_blocks() {
+    let folder = common::folder("stop-reader");
+    std::fs::write(folder.with_extension(RETURNS), "").unwrap();
+    let disk = folder.with_extension(DISK);
+    std::fs::write(&disk, "0").unwrap();
+    let address = free_address();
+    let mut server = spawn(&folder, address);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    let connection = MykoClient::new_with_auto_reconnect(false);
+    connection.set_address(Some(format!("ws://{address}/myko")));
+    let deadline = Instant::now() + LIMIT;
+    while !connected(&connection) {
+        assert!(Instant::now() < deadline, "the client did not connect");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let put = connection.send_command::<_, ()>(&PutNote {
+        id: "n1".into(),
+        title: "one".into(),
+    });
+    while put.get().is_none() {
+        assert!(Instant::now() < deadline, "no answer");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The write is answered before it is on the disk.
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::write(&disk, "hang-reads").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let _read = connection.send_command::<_, usize>(&ReadNoteHistory { id: "n1".into() });
+    until_logged(&folder, "reading the history of a row");
+    std::thread::sleep(Duration::from_millis(500));
+    let before = log(&folder);
+    assert!(
+        lines_with(&before, "the read of the history ended").is_empty(),
+        "nothing blocked it: {before:#?}"
+    );
+    server.signal("-TERM");
+    let asked = Instant::now();
+    let ended = server.ended();
+    let took = asked.elapsed();
+    let log = log(&folder);
+    println!("stopped in {took:?}: {log:#?}");
+    assert_eq!(ended.code(), Some(1));
+    // One limit, which is 10 seconds when nothing sets it.
+    assert!(took > Duration::from_secs(9) && took < Duration::from_secs(20));
+    let ends = lines_with(&log, "ENDED ");
+    assert!(ends.iter().any(|line| line.contains("journal")), "{log:#?}");
     remove(&folder);
 }
 

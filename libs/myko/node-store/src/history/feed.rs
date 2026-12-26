@@ -12,15 +12,16 @@ use myko::server::{
 };
 use myko_entry::{CONTROL, Subject};
 
-use super::{CLOSED, Event, History, Reading, index::change_of, name_of, row_id, time};
+use super::{
+    CLOSED, Event, Reading, index::change_of, name_of, provider::Reads, row_id, time,
+};
 
 /// The most entries one poll looks at, so a poll over a long history returns.
 const PAGE: u64 = 1000;
 
 pub struct Feed {
-    history: Arc<History>,
-    types: BTreeSet<Arc<str>>,
-    entities: BTreeSet<HistoryEntityKey>,
+    reads: Reads,
+    wanted: Arc<Wanted>,
     /// The last entry looked at.
     at: u64,
     /// Whether the start was announced.
@@ -29,31 +30,41 @@ pub struct Feed {
     announced: bool,
 }
 
+/// The changes a feed is of. All of them when it names none.
+struct Wanted {
+    types: BTreeSet<Arc<str>>,
+    entities: BTreeSet<HistoryEntityKey>,
+}
+
 impl Feed {
-    pub fn new(history: Arc<History>, filter: HistoryFilter) -> Self {
+    pub(super) fn new(reads: Reads, filter: HistoryFilter) -> Self {
         Self {
-            history,
-            types: filter.item_types.into_iter().collect(),
-            entities: filter.entities.into_iter().collect(),
+            reads,
+            wanted: Arc::new(Wanted {
+                types: filter.item_types.into_iter().collect(),
+                entities: filter.entities.into_iter().collect(),
+            }),
             at: 0,
             started: false,
             announced: false,
         }
     }
+}
 
+impl Wanted {
     fn row(
         &self,
         reading: &mut Reading<'_>,
         number: u64,
     ) -> Result<Option<HistoryFeedRow>, String> {
-        let record = self.history.record(number)?;
+        let record = reading.history.record(number)?;
         let Some(change) = change_of(&record) else {
             return Ok(None);
         };
         let Subject::Entity(id) = &change.subject else {
             return Ok(None);
         };
-        if &*change.ty.package == CONTROL || change.migration(&self.history.root).is_some() {
+        if &*change.ty.package == CONTROL || change.migration(&reading.history.root).is_some() {
             return Ok(None);
         }
         let wanted = (self.types.is_empty() && self.entities.is_empty())
@@ -89,19 +100,19 @@ impl HistorySubscription for Feed {
         }
         let deadline = std::time::Instant::now().checked_add(timeout);
         loop {
-            let history = Arc::clone(&self.history);
-            let (covered, rows) = history.checked(|| {
+            let (wanted, at) = (Arc::clone(&self.wanted), self.at);
+            let (covered, until, rows) = self.reads.read(move |history| {
                 let mut reading = history.read()?;
                 let covered = reading.view.covered()?;
-                let until = covered.min(self.at.saturating_add(PAGE));
+                let until = covered.min(at.saturating_add(PAGE));
                 let mut rows = Vec::new();
-                for number in self.at.saturating_add(1)..=until {
-                    rows.extend(self.row(&mut reading, number)?);
+                for number in at.saturating_add(1)..=until {
+                    rows.extend(wanted.row(&mut reading, number)?);
                     reading.forget();
                 }
-                self.at = self.at.max(until);
-                Ok((covered, rows))
+                Ok((covered, until, rows))
             })?;
+            self.at = self.at.max(until);
             if !rows.is_empty() {
                 self.announced = false;
                 return Ok(HistoryUpdate::Rows(rows));
@@ -117,18 +128,18 @@ impl HistorySubscription for Feed {
             }
             let left = deadline
                 .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
-            let state = self.history.lock();
+            let history = &self.reads.history;
+            let state = history.lock();
             let idle = |state: &mut super::State| state.covered <= self.at && !state.closed;
             let state = match left {
                 Some(left) => {
-                    self.history
+                    history
                         .moved
                         .wait_timeout_while(state, left, idle)
                         .unwrap_or_else(PoisonError::into_inner)
                         .0
                 }
-                None => self
-                    .history
+                None => history
                     .moved
                     .wait_while(state, idle)
                     .unwrap_or_else(PoisonError::into_inner),

@@ -56,14 +56,17 @@ use myko_journal::{Journal, Record};
 use myko_node::{Build, Shown, shown_by};
 use serde_json::{Map, Value};
 
-pub use self::index::user_of;
 use self::index::{Index, Source, View, Whose, change_of, name_of};
-pub use self::list::{Live, Made};
-pub use self::provider::Provider;
+pub use self::{
+    index::user_of,
+    list::{Live, Made},
+    provider::Provider,
+};
 use crate::{
     forms::Forms,
     grouped::{Grouped, Stored},
     moves,
+    store::LetGo,
 };
 
 /// The name of the index file in a data folder.
@@ -497,8 +500,9 @@ impl History {
         self.lock().failure = Some(why.to_owned());
     }
 
-    /// Flushes the index and lets go of both files.
-    pub(crate) fn close(&self) {
+    /// Flushes the index and lets go of both files. Says what it is done with
+    /// as it goes, because a disk can hang in each.
+    pub(crate) fn close(&self, done: impl Fn(LetGo)) {
         let remaking = {
             let mut state = self.lock();
             state.closed = true;
@@ -508,12 +512,15 @@ impl History {
         if let Some(thread) = remaking {
             drop(thread.join());
         }
+        done(LetGo::Remake);
         let index = self.index_mut().take();
         let (flushed, _) = index::guarded(|| index.map_or(Ok(()), |mut index| index.flush()));
         if let Err(error) = flushed {
             tracing::warn!(%error, "the next open reads part of the history index again");
         }
+        done(LetGo::Index);
         self.chain.close();
+        done(LetGo::Journal);
     }
 
     fn view(&self) -> Result<View, String> {
