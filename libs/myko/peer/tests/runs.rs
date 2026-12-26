@@ -12,11 +12,12 @@ use common::{
 };
 use myko_entry::{
     Access, Ask, Grant, Holder, NodeId, Part, PublicKey, Removal, Removed, Reply, Root,
-    Signer as _, Statement,
+    Signer as _, Statement, Unverified,
 };
 use myko_peer::{
-    About, Channel, Closing, Frame, Limit, Options, Out, Outcome as Given, Released, kind,
+    About, Channel, Closing, Event, Frame, Limit, Options, Out, Outcome as Given, Released, kind,
 };
+use myko_proof_slice::relaxed;
 
 const ROOM: usize = 4000;
 
@@ -551,7 +552,11 @@ fn asker(notes: usize) -> Outcome<Asker> {
 /// The same with a source of this name. One that is not the owner's is asked
 /// because it is named.
 fn asker_of(notes: usize, name: &str) -> Outcome<Asker> {
-    let (mut net, project) = behind(small(), notes)?;
+    asker_with(small(), notes, name)
+}
+
+fn asker_with(options: Options, notes: usize, name: &str) -> Outcome<Asker> {
+    let (mut net, project) = behind(options, notes)?;
     let key = net.key(1)?;
     let hand = Hand::new(name);
     let hub = net.hub(1)?;
@@ -730,6 +735,82 @@ fn a_run_that_was_left_does_not_go_on_for_ever() -> Outcome {
         }
     }
     Err("it goes on for ever".into())
+}
+
+/// A source gives what this node cannot believe, and never says so. There is no
+/// room for it, which is an end and no fault, and nothing begins again by itself.
+#[test]
+fn a_walk_without_room_ends_and_does_not_begin_again() -> Outcome {
+    let tight = Options {
+        walk_idle: 16,
+        walk_unproved: 1,
+        ..small()
+    };
+    let (mut net, hand, key, project, first) = asker_with(tight, 3, "stranger")?;
+    let guest = net.add("guest", options())?;
+    let grant = Statement::Grant(Grant {
+        holder: Holder::Node(NodeId::of_first_key(&net.key(guest)?)),
+        access: Access::Write,
+        scope: myko_entry::Scope::Root,
+        not_before: None,
+        not_after: None,
+    });
+    let grant = net.local(0, |node| node.state(project, grant))??;
+    let grant = grant.header().id();
+    net.local(guest, |node| node.want(project, [Part::All]))??;
+    net.name(guest, 0, About::Everything)?;
+    net.name(0, guest, About::Everything)?;
+    net.dial(guest, 0)?;
+    net.settle()?;
+    let draft = relaxed("a", "title", b"who wrote this")?;
+    let written = net.local(guest, |node| node.write_under(project, grant, draft))??;
+    net.settle()?;
+    assert!(net.stored(0)?.contains(&(written.header().id(), true)));
+    let mut waiting = vec![(first.0, kind::RUN.to_owned(), first.1.encode())];
+    let mut walks = 0;
+    let mut now = 1;
+    while let Some((id, kind, body)) = waiting.pop() {
+        let outcome = match Ask::decode(&body) {
+            _ if kind == kind::NEWS => Given::Body(Vec::new()),
+            Ok(ask) => {
+                walks += i32::from(*ask.root() == project);
+                let given = net
+                    .hub(0)?
+                    .local(|node| node.serve_on(&key, &ask, 1 << 20))??;
+                let mut reply = Reply::decode(&given.0)?;
+                if let Reply::Entries { entries, .. } | Reply::Named { entries, .. } = &mut reply {
+                    entries.retain(|entry| {
+                        Unverified::decode(entry).is_ok_and(|entry| entry.header().id() != grant)
+                    });
+                }
+                Given::Body(reply.encode())
+            }
+            Err(_) => Given::Later(1000),
+        };
+        assert!(walks < 200, "it begins again and again");
+        now += 1;
+        let answer = Frame::Answer { id, outcome };
+        let released = hand.give_at(net.hub(1)?, &answer, now);
+        assert_eq!(closed(&released), Vec::new());
+        let is_blamed = |event: &Event| matches!(event, Event::AtFault { .. });
+        assert!(!released.events.iter().any(is_blamed), "{released:?}");
+        waiting.extend(asks(&released));
+    }
+    // Nothing new is said, so no time brings another ask.
+    for _ in 0..20 {
+        now += 5000;
+        let hub = net.hub(1)?;
+        hub.tick(now);
+        let released = hub.release(now);
+        let again = asks(&released);
+        assert!(again.is_empty(), "it asks again: {again:?}");
+    }
+    assert!(
+        !net.stored(1)?
+            .iter()
+            .any(|(id, _)| *id == written.header().id())
+    );
+    Ok(())
 }
 
 #[test]

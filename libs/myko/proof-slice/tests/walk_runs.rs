@@ -9,9 +9,9 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use myko_entry::{Ask, Part, Reply, Signer as _};
-use myko_node::Hands;
-use myko_proof_slice::{Outcome, Who, World};
+use myko_entry::{Ask, Part, Reply, Signer as _, Subject, Unverified};
+use myko_node::{End, Fault, Hands, Limits};
+use myko_proof_slice::{Outcome, Who, World, note};
 
 const ROOM: usize = 2000;
 
@@ -71,6 +71,111 @@ fn what_came_from_elsewhere_ends_a_run() -> Outcome {
     w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
     assert_eq!(w.mesh.node(b)?.ask_on(&mut walk)?, None);
     Ok(())
+}
+
+/// The last reply again and again. Both ends agree on what is asked next, so
+/// only what each reply costs ends such a run.
+#[test]
+fn a_run_that_brings_nothing_costs_what_its_replies_cost() -> Outcome {
+    let (mut w, a, b) = behind()?;
+    let (source, asker) = (w.mesh.key(a)?.public(), w.mesh.key(b)?.public());
+    let limits = Limits {
+        idle: 12,
+        ..Limits::default()
+    };
+    let mut walk = w.mesh.node(b)?.walk_within(w.project, source, limits)?;
+    w.mesh.step(&mut walk, a, b, ROOM, |_| ())?;
+    let ask = w.mesh.node(b)?.ask(&mut walk, ROOM)?.ok_or("no ask")?;
+    let ask = Ask::decode(&ask)?;
+    let (reply, _) = w.mesh.node_mut(a)?.serve_on(&asker, &ask, ROOM)?;
+    let (mut went_on, mut asked) = (0, 0);
+    for _ in 0..100 {
+        w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
+        if let Some(end) = walk.end() {
+            assert_eq!(end, End::Fault(Fault::NothingBelieved));
+            assert!(went_on > asked, "{went_on} by themselves, {asked} asked");
+            return Ok(());
+        }
+        if w.mesh.node(b)?.ask_on(&mut walk)?.is_some() {
+            went_on += 1;
+        } else {
+            w.mesh.node(b)?.ask(&mut walk, ROOM)?.ok_or("no ask")?;
+            asked += 1;
+        }
+    }
+    Err(format!("{went_on} by themselves and no end").into())
+}
+
+/// What the source goes on with speaks of what was wanted before.
+#[test]
+fn a_node_that_wants_something_else_asks_for_itself() -> Outcome {
+    let (mut w, a, b) = behind()?;
+    let source = w.mesh.key(a)?.public();
+    let one = w.mesh.blank_twin(b)?;
+    let part = Part::subject(&note(), &Subject::Entity("note 1".into()));
+    let other = Part::subject(&note(), &Subject::Entity("note 2".into()));
+    w.mesh.node_mut(one)?.want(w.project, [part.clone()])?;
+    for changes in [false, true] {
+        let mut walk = w.mesh.node(one)?.walk(w.project, source)?;
+        w.mesh.step(&mut walk, a, one, 600, |_| ())?;
+        if changes {
+            let both = [part.clone(), other.clone()];
+            w.mesh.node_mut(one)?.want(w.project, both)?;
+        }
+        let on = w.mesh.node(one)?.ask_on(&mut walk)?;
+        assert_eq!(on.is_none(), changes);
+    }
+    Ok(())
+}
+
+/// Of an early chain of a page one entry is broken. The source goes on past
+/// that chain, and this node does not.
+#[test]
+fn a_run_does_not_pass_a_chain_that_was_refused() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    w.mesh.unaudited = true;
+    for note in 0..60 {
+        for by in [a, b] {
+            w.mesh
+                .write(by, w.project, &format!("note {note}"), "title", b"one")?;
+        }
+    }
+    w.mesh.node_mut(a)?.want(w.project, [Part::All])?;
+    w.mesh.walk(b, a, w.project)?;
+    w.mesh.node_mut(c)?.want(w.project, [Part::All])?;
+    let (source, asker) = (w.mesh.key(a)?.public(), w.mesh.key(c)?.public());
+    let mut walk = w.mesh.node(c)?.walk(w.project, source)?;
+    for _ in 0..200 {
+        let ask = w.mesh.node(c)?.ask(&mut walk, ROOM * 8)?.ok_or("no ask")?;
+        let ask = Ask::decode(&ask)?;
+        let (reply, next) = w.mesh.node_mut(a)?.serve_on(&asker, &ask, ROOM * 8)?;
+        let mut reply = Reply::decode(&reply)?;
+        let mut is_broken = false;
+        if let Reply::Entries { entries, .. } = &mut reply
+            && next.is_some()
+        {
+            let chains = entries
+                .iter()
+                .map(|entry| Ok(Unverified::decode(entry)?.header().chain()))
+                .collect::<Outcome<Vec<_>>>()?;
+            // The last entry of the first chain, when another follows.
+            let last = chains
+                .iter()
+                .rposition(|chain| chains.first() == Some(chain));
+            if let Some(last) = last.filter(|last| last + 1 < chains.len())
+                && let Some(byte) = entries.get_mut(last).and_then(|entry| entry.last_mut())
+            {
+                *byte ^= 1;
+                is_broken = true;
+            }
+        }
+        w.mesh.node_mut(c)?.take_reply(&mut walk, &reply.encode())?;
+        if is_broken {
+            assert_eq!(w.mesh.node(c)?.ask_on(&mut walk)?, None);
+            return Ok(());
+        }
+    }
+    Err("no page had two chains".into())
 }
 
 /// Threads that count what they were given.
