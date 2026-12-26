@@ -15,7 +15,7 @@ use std::{
 };
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use join_spike_project::SpikeProject;
+use join_spike_project::{SpikeNote, SpikeProject};
 use join_spike_shelf::ShelfClip;
 use join_spike_stage::StageCue;
 use myko::{
@@ -26,6 +26,12 @@ use myko::{
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| now.as_millis() % 100_000_000)
+}
 
 type Outcome<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type Socket =
@@ -100,8 +106,8 @@ impl Server {
             {
                 return Ok(status);
             }
-            if since.elapsed() > Duration::from_secs(120) {
-                return Err(format!("not within 120 s: {what}. Status: {:?}", self.status()).into());
+            if since.elapsed() > Duration::from_secs(40) {
+                return Err(format!("not within 40 s: {what}. Status: {:?}", self.status()).into());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -136,8 +142,17 @@ impl Server {
     }
 
     async fn set(&self, token: &str, item: &impl Eventable) -> Outcome {
+        self.event(token, MEvent::from_item(item, MEventType::SET, "client"))
+            .await
+    }
+
+    async fn del(&self, token: &str, item: &impl Eventable) -> Outcome {
+        self.event(token, MEvent::del(item, "client")).await
+    }
+
+    async fn event(&self, token: &str, event: MEvent) -> Outcome {
         let mut socket = self.connect(token).await?;
-        let message = MykoMessage::Event(MEvent::from_item(item, MEventType::SET, "client"));
+        let message = MykoMessage::Event(event);
         send(&mut socket, &message).await?;
         // A frame that is sent is not a frame that was taken.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -397,13 +412,17 @@ async fn two_servers_share_one_root() -> Outcome {
     let (first, _) = next_frame(&mut bob, "bob").await?;
     assert!(first.is_empty(), "bob read before any grant: {first:?}");
     let granted = Instant::now();
+    println!("[{:>8} ms] the grant is ordered", now_ms());
     stage.order("grant-bob")?;
     let (rows, _) = next_frame(&mut bob, "bob").await?;
+    println!("[{:>8} ms] the open query shows the project", now_ms());
     assert_eq!(ids(&rows), BTreeSet::from([project.clone()]));
     println!("the grant reached the open query at the second after {:?}", granted.elapsed());
     let removed = Instant::now();
+    println!("[{:>8} ms] the removal is ordered", now_ms());
     stage.order("remove-bob")?;
     let (rows, gone) = next_frame(&mut bob, "bob").await?;
+    println!("[{:>8} ms] the open query lost the project", now_ms());
     assert!(rows.is_empty(), "{rows:?}");
     assert_eq!(gone, BTreeSet::from([project.clone()]));
     println!("the removal stopped the open query at the second after {:?}", removed.elapsed());
@@ -463,9 +482,147 @@ async fn two_servers_share_one_root() -> Outcome {
     );
     for (name, server) in [("first", &stage), ("second", &shelf)] {
         let status = server.status().ok_or("no status")?;
-        println!("{name}: {status}");
         assert_eq!(status["writes_failed"], 0, "{name}");
     }
+
+    // 7. A probe, with no assertion: a second project row has a child of
+    // each type, and is deleted at the first. Which node writes which
+    // removals?
+    let second = SpikeProject {
+        id: "project-2".into(),
+        name: "a project to delete".into(),
+        stage_note: None,
+        shelf_note: None,
+    };
+    stage.set("alice", &second).await?;
+    shelf
+        .until_rows("alice", "GetAllSpikeProjects", "SpikeProject", "the second project", |rows| {
+            rows.len() == 2
+        })
+        .await?;
+    stage
+        .set(
+            "alice",
+            &SpikeNote {
+                id: "note-x".into(),
+                project_id: "project-2".into(),
+                text: "a child that both know".into(),
+            },
+        )
+        .await?;
+    stage
+        .set(
+            "alice",
+            &StageCue {
+                id: "cue-x".into(),
+                project_id: "project-2".into(),
+                name: "a child that only the first knows".into(),
+            },
+        )
+        .await?;
+    shelf
+        .set(
+            "alice",
+            &ShelfClip {
+                id: "clip-x".into(),
+                project_id: "project-2".into(),
+                title: "a child that only the second knows".into(),
+            },
+        )
+        .await?;
+    shelf
+        .until_rows("alice", "GetAllSpikeNotes", "SpikeNote", "the note at the second", |rows| {
+            rows.len() == 1
+        })
+        .await?;
+    stage
+        .until("the first holds the clip", |s| count(s, "ShelfClip") == 3)
+        .await?;
+    let wrote_before: Vec<Value> = [&stage, &shelf]
+        .iter()
+        .map(|server| server.status().map_or(Value::Null, |status| status["wrote"].clone()))
+        .collect();
+    stage.del("alice", &second).await?;
+    let emptied = shelf
+        .until("the clip of the deleted project is gone from both nodes", |s| {
+            count(s, "ShelfClip") == 2 && count(s, "SpikeNote") == 0 && count(s, "StageCue") == 2
+        })
+        .await;
+    println!("probe, cascade: every child is gone at the second: {}", emptied.is_ok());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for ((name, server), before) in [("first", &stage), ("second", &shelf)].into_iter().zip(wrote_before) {
+        let status = server.status().ok_or("no status")?;
+        println!(
+            "probe, cascade, {name}: wrote before {before} and after {}, rows left in the node {}",
+            status["wrote"], status["rows_in_node"]
+        );
+    }
+
+    // 8. A probe, with no assertion: the first is put back to an older copy
+    // of its journal, and then writes.
+    stage.kill()?;
+    let old = scratch.join("stage-old.redb");
+    std::fs::copy(stage_folder.join("journal.redb"), &old)?;
+    let stage = Server::start(stage_bin, &stage_folder, stage_ws, stage_iroh, &stage_args)?;
+    stage.until("the first is back", is_joined).await?;
+    stage.set("alice", &cue("cue-3")).await?;
+    shelf
+        .until("the second holds the row that the first will lose", |s| count(s, "StageCue") == 3)
+        .await?;
+    stage.kill()?;
+    std::fs::copy(&old, stage_folder.join("journal.redb"))?;
+    let stage = Server::start(stage_bin, &stage_folder, stage_ws, stage_iroh, &stage_args)?;
+    let restored = stage.until("the first is back on the older copy", is_joined).await;
+    println!("probe, older copy: started and joined: {}", restored.is_ok());
+    let got_back = stage
+        .until("the first has its lost row from the second", |s| count(s, "StageCue") == 3)
+        .await;
+    println!("probe, older copy: its own lost row came back from the peer: {}", got_back.is_ok());
+    stage.set("alice", &cue("cue-4")).await?;
+    let crossed = shelf
+        .until("the write after the restore reached the second", |s| count(s, "StageCue") == 4)
+        .await;
+    println!("probe, older copy: a write after the restore reached the peer: {}", crossed.is_ok());
+    for (name, server) in [("first", &stage), ("second", &shelf)] {
+        let status = server.status().ok_or("no status")?;
+        println!(
+            "probe, older copy, {name}: refused {} failed {} peers {} rows {}",
+            status["refused"], status["writes_failed"], status["peers"], status["rows_in_node"]
+        );
+    }
+
+    // 9. The same, and the first writes at once, before it has heard from
+    // the second what it lost.
+    stage.kill()?;
+    std::fs::copy(&old, stage_folder.join("journal.redb"))?;
+    let stage = Server::start(stage_bin, &stage_folder, stage_ws, stage_iroh, &stage_args)?;
+    stage.until("the first serves again", |s| s["ready"] == true).await?;
+    let before = stage.status().ok_or("no status")?;
+    stage.set("alice", &cue("cue-5")).await?;
+    println!(
+        "probe, older copy and a write at once: the node held {} cues and was connected {} when the write was sent",
+        count(&before, "StageCue"),
+        before["peers"][0]["connected"]
+    );
+    let crossed = shelf
+        .until("the early write reached the second", |s| count(s, "StageCue") == 5)
+        .await;
+    let whole = stage
+        .until("the first has all five", |s| count(s, "StageCue") == 5)
+        .await;
+    println!(
+        "probe, older copy and a write at once: the write reached the peer: {}, the first holds all rows: {}",
+        crossed.is_ok(),
+        whole.is_ok()
+    );
+    for (name, server) in [("first", &stage), ("second", &shelf)] {
+        let status = server.status().ok_or("no status")?;
+        println!(
+            "probe, older copy and a write at once, {name}: refused {} failed {} gaps {} held and not shown {} peers {} rows {}",
+            status["refused"], status["writes_failed"], status["gaps"], status["held_and_not_shown"], status["peers"], status["rows_in_node"]
+        );
+    }
+
     assert!(merged_at_stage.is_ok() && merged_at_shelf.is_ok(), "two writers lost a field");
     Ok(())
 }

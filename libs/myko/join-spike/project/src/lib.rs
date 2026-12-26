@@ -11,3 +11,6 @@ pub struct SpikeProject {
     pub stage_note: Option<String>,
     pub shelf_note: Option<String>,
 }
+
+mod note;
+pub use note::*;

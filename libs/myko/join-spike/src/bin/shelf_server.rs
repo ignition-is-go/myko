@@ -9,6 +9,6 @@ fn main() -> Result<(), join_spike::Failure> {
     join_spike::main_with(
         &[("join-spike-project", 1), ("join-spike-shelf", 1)],
         &[],
-        &["SpikeProject", "ShelfClip"],
+        &["SpikeProject", "SpikeNote", "ShelfClip"],
     )
 }

@@ -99,6 +99,14 @@ impl Entropy for System {
     }
 }
 
+/// A line of the log with the time of day in milliseconds, so that the lines
+/// of two processes can be put in order.
+fn stamp(what: &str) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let ms = now.map_or(0, |now| now.as_millis() % 100_000_000);
+    eprintln!("[{ms:>8} ms] {what}");
+}
+
 /// Reads the 32 bytes in `path`, or draws them and writes the file.
 fn seed(path: &Path) -> Result<[u8; 32], Failure> {
     if let Ok(text) = std::fs::read_to_string(path) {
@@ -160,6 +168,9 @@ struct Snapshot {
     bob_reads: bool,
     gaps: usize,
     listed: usize,
+    /// Entries that the node keeps and does not show, such as those past a
+    /// fork.
+    held: usize,
 }
 
 fn value_of(shown: Shown) -> Option<Value> {
@@ -203,6 +214,7 @@ fn snapshot(node: &SpikeNode, project: Root) -> Result<Snapshot, JournalError> {
             .map(|(_, gaps)| gaps.len())
             .sum(),
         listed: listed.len(),
+        held: node.held(&project)?.len(),
     })
 }
 
@@ -549,8 +561,7 @@ fn settle_levels(
 /// Runs the server until the process is killed.
 #[allow(clippy::too_many_lines)]
 pub async fn run(config: Config) -> Result<(), Failure> {
-    let began = std::time::Instant::now();
-    let mark = move |what: &str| eprintln!("[{:>6} ms] {what}", began.elapsed().as_millis());
+    let mark = |what: &str| stamp(what);
     let (node_key, endpoint_key) = keys(&config.folder)?;
     let node_public = node_key.public();
     let options = Options::default();
@@ -709,6 +720,8 @@ pub async fn run(config: Config) -> Result<(), Failure> {
         grant: None,
         applied: 0,
         unknown: 0,
+        wrote: BTreeMap::new(),
+        refused: None,
     };
     std::thread::Builder::new()
         .name("spike-store".into())
@@ -746,6 +759,10 @@ struct Follower {
     grant: Option<EntryId>,
     applied: u64,
     unknown: u64,
+    /// The entries this node wrote since its start, by type and kind.
+    wrote: BTreeMap<String, u64>,
+    /// What the node said of the last write that it refused.
+    refused: Option<String>,
 }
 
 impl Follower {
@@ -773,13 +790,23 @@ impl Follower {
                 change,
             } => {
                 let written = key.clone();
+                let kind = match &change {
+                    Change::Remove => "removes",
+                    Change::Fields(_) => "sets",
+                };
                 let result = futures::executor::block_on(
                     self.handle
                         .with(move |node| write(node, project, &written, &package, change)),
                 );
-                if !matches!(result, Ok(Ok(()))) {
-                    tracing::error!(?key, ?result, "a write did not reach the node");
-                    self.writes_failed.fetch_add(1, Ordering::Relaxed);
+                match &result {
+                    Ok(Ok(())) => {
+                        *self.wrote.entry(format!("{} {kind}", key.0)).or_default() += 1;
+                    }
+                    other => {
+                        tracing::error!(?key, ?other, "a write did not reach the node");
+                        self.refused = Some(format!("{other:?}"));
+                        self.writes_failed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 let mut shared = lock(&self.shared);
                 if let Some(count) = shared.pending.get_mut(&key) {
@@ -802,6 +829,7 @@ impl Follower {
                 );
                 match result {
                     Ok(Ok(entry)) => {
+                        stamp("the grant is written");
                         let id = entry.header().id();
                         std::fs::write(grant_file, id.to_string()).ok();
                         self.grant = Some(id);
@@ -821,7 +849,9 @@ impl Follower {
                     self.handle
                         .with(move |node| node.state(project, Statement::Removal(removal))),
                 );
-                if !matches!(result, Ok(Ok(_))) {
+                if matches!(result, Ok(Ok(_))) {
+                    stamp("the removal is written");
+                } else {
                     tracing::error!(?result, "the removal was not written");
                 }
                 std::fs::remove_file(grant_file).ok();
@@ -856,6 +886,7 @@ impl Follower {
                     "key": peer.key.to_string(),
                     "connected": peer.link.is_some(),
                     "faults": peer.faults.len(),
+                    "fault": format!("{:?}", peer.faults.values().next()),
                 })
             })
             .collect();
@@ -864,6 +895,7 @@ impl Follower {
         if shared.bob_reads != read.bob_reads {
             shared.bob_reads = read.bob_reads;
             self.revision.fetch_add(1, Ordering::AcqRel);
+            stamp(&format!("the node says that bob reads: {}", read.bob_reads));
         }
         if let Some(context) = self.context.get() {
             for (key, (_, row)) in &read.rows {
@@ -873,12 +905,14 @@ impl Follower {
                 shared.shown.insert(key.clone(), row.clone());
                 events.push(event(&key.0, row.clone(), MEventType::SET));
             }
-            let gone: Vec<RowKey> = shared
+            let mut gone: Vec<RowKey> = shared
                 .shown
                 .keys()
                 .filter(|key| !read.rows.contains_key(*key) && !shared.pending.contains_key(*key))
                 .cloned()
                 .collect();
+            // NOTE(spike): the project first, as its writer removed it first.
+            gone.sort_by_key(|key| key.0 != PROJECT_TYPE);
             for key in gone {
                 if let Some(row) = shared.shown.remove(&key) {
                     events.push(event(&key.0, row, MEventType::DEL));
@@ -908,12 +942,15 @@ impl Follower {
             "rows_in_node": by_type,
             "listed": read.listed,
             "gaps": read.gaps.saturating_add(owner_gaps),
+            "held_and_not_shown": read.held,
             "complete": holds_founding && read.gaps == 0 && owner_gaps == 0,
             "bob_reads": read.bob_reads,
             "applied_from_node": self.applied,
             "applied_of_unknown_type": self.unknown,
             "writes_failed": self.writes_failed.load(Ordering::Relaxed),
             "kept_out_of_the_root": self.kept_local.load(Ordering::Relaxed),
+            "wrote": self.wrote,
+            "refused": self.refused,
         }));
     }
 

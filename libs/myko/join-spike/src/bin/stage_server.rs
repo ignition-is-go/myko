@@ -11,6 +11,6 @@ fn main() -> Result<(), join_spike::Failure> {
         // A shortcut: the founder is told the package that only the other
         // program links, so that it can record its level.
         &[("join-spike-shelf", 1)],
-        &["SpikeProject", "StageCue"],
+        &["SpikeProject", "SpikeNote", "StageCue"],
     )
 }
