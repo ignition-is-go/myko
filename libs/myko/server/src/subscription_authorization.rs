@@ -25,6 +25,8 @@ struct Subscription {
     /// The caller's row access as of `revision`.
     current: Option<ReadPartition>,
     epoch: SubscriptionEpoch,
+    /// How many responses of the binding in force went to the client.
+    delivered: u64,
 }
 impl Subscription {
     fn check(&mut self, auth: &AuthSession) -> Result<(), AuthError> {
@@ -115,6 +117,7 @@ impl SubscriptionAuthorization {
                 bound,
                 current: bound,
                 epoch: SubscriptionEpoch::default(),
+                delivered: 0,
             },
         );
         true
@@ -167,6 +170,7 @@ impl SubscriptionAuthorization {
             rechecked.rebinds.push(Rebind {
                 tx: tx.clone(),
                 epoch: subscription.epoch,
+                delivered: std::mem::take(&mut subscription.delivered),
                 request,
             });
         }
@@ -219,7 +223,10 @@ impl SubscriptionAuthorization {
         }
         let delivery = match subscription.check(auth) {
             Ok(()) if subscription.current != subscription.bound => Delivery::Drop,
-            Ok(()) => Delivery::Allow,
+            Ok(()) => {
+                subscription.delivered = subscription.delivered.saturating_add(1);
+                Delivery::Allow
+            }
             Err(error) => {
                 subscription.tombstone();
                 let _ = self.cancel.send(tx.into());
@@ -240,6 +247,9 @@ pub struct Rechecked {
 pub struct Rebind {
     pub tx: Arc<str>,
     pub epoch: SubscriptionEpoch,
+    /// How many responses of the binding before went to the client. The new
+    /// binding sends only what differs when that is all of them.
+    pub delivered: u64,
     pub request: MykoMessage,
 }
 

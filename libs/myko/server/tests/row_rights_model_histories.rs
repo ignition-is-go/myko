@@ -552,6 +552,9 @@ fn steady(island: &str, round: u64) -> MEvent {
     )
 }
 
+/// The threads that open answers and read while the writers write.
+const READERS: usize = 2;
+
 fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(), String> {
     let islands = ["a", "b"];
     let server = MykoServer::builder().build();
@@ -586,6 +589,8 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
         Vec::new()
     };
     let done = AtomicBool::new(false);
+    // The readers that open no more answers.
+    let ended = std::sync::atomic::AtomicUsize::new(0);
     let steps = number("ROW_MODEL_STEPS", 10);
     let (states, gots, reads) = std::thread::scope(|scope| {
         let writers: Vec<_> = islands
@@ -611,11 +616,12 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                 })
             })
             .collect();
-        let readers: Vec<_> = (0..2_u64)
+        let readers: Vec<_> = (0..READERS as u64)
             .map(|n| {
                 let ctx = ctx.clone();
                 let mut rng = Rng(seed.wrapping_mul(131).wrapping_add(n));
                 let done = &done;
+                let ended = &ended;
                 scope.spawn(move || {
                     let mut gots = Vec::new();
                     let mut reads = Vec::new();
@@ -657,7 +663,17 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                         }
                         std::thread::yield_now();
                     }
-                    // The writers have ended. What is still open comes to rest.
+                    // The writers have ended. What is still open comes to rest
+                    // once nobody opens an answer any more. A change that is
+                    // stored while an answer is being opened on its store is
+                    // delivered when that answer is open, on the thread that
+                    // opened it. Frames taken before that lack the change
+                    // (measured: 17 answers in 28,000 histories on new
+                    // servers, and none with this wait, on the same seeds).
+                    ended.fetch_add(1, Ordering::SeqCst);
+                    while ended.load(Ordering::SeqCst) < READERS {
+                        std::thread::yield_now();
+                    }
                     Domain::root().flush();
                     for (who, grants, kind, tap) in open {
                         gots.push(Got { who, grants, kind, frames: tap.taken(), at_rest: true });

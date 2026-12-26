@@ -814,7 +814,7 @@ impl WsHandler {
     ) {
         state.placements.forget(&rebind.tx);
         state.subscription_builds.cancel(&rebind.tx);
-        session.rebind(&rebind.tx, rebind.epoch);
+        session.rebind(&rebind.tx, rebind.epoch, rebind.delivered);
         Self::handle_message(
             session,
             state.ctx.clone(),

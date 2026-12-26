@@ -251,7 +251,9 @@ async fn other_subscriptions_of_the_caller_are_untouched() -> TestResult {
     policy.remove("dana", "a");
     let lost = next_frame(&mut dana, "scenes").await?;
     assert_eq!(lost.deletes, ids(&["a1", "a2", "a3"]), "{lost:?}");
-    assert_eq!(lost.upserts, ids(&["b1"]), "{lost:?}");
+    // She holds `b1` already, so it is not sent again.
+    assert_eq!(lost.upserts, ids(&[]), "{lost:?}");
+    assert_ne!(lost.sequence, 0, "{lost:?}");
     Ok(())
 }
 

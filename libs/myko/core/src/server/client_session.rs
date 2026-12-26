@@ -235,7 +235,13 @@ pub struct ClientSession<W: WsWriter> {
     epochs: HashMap<Arc<str>, SubscriptionEpoch>,
     /// Delivery state of subscriptions being rebound, kept so the new
     /// binding's first frame is computed against what the client holds.
-    rebinding: HashMap<Arc<str>, DeliveryState>,
+    rebinding: HashMap<Arc<str>, Rebound>,
+}
+
+struct Rebound {
+    state: DeliveryState,
+    /// How many frames of the earlier binding went to the client.
+    delivered: u64,
 }
 
 enum DeliveryState {
@@ -273,6 +279,8 @@ struct QueryDelivery<S> {
     /// The binding allowed to update `state`. A callback of an earlier
     /// binding still in flight when it was rebound is ignored.
     epoch: SubscriptionEpoch,
+    /// How many frames the binding in force has made.
+    produced: u64,
     pending: VecDeque<(PendingQueryResponse, SubscriptionEpoch)>,
     draining: bool,
 }
@@ -282,6 +290,7 @@ impl<S> QueryDelivery<S> {
         Self {
             state,
             epoch,
+            produced: 0,
             pending: VecDeque::new(),
             draining: false,
         }
@@ -306,6 +315,7 @@ impl<S> QueryDelivery<S> {
             let Some(response) = update(&mut delivery.state) else {
                 return false;
             };
+            delivery.produced = delivery.produced.saturating_add(1);
             let response = (response, delivery.epoch);
             if delivery.draining {
                 delivery.pending.push_back(response);
@@ -335,6 +345,9 @@ impl<S> QueryDelivery<S> {
 
 #[derive(Default)]
 struct QuerySubscriptionState {
+    /// The client holds `all_items`: every frame that the earlier binding
+    /// made was sent. Asked once, by the first rows of a new binding.
+    sent_all: bool,
     sequence: u64,
     window: Option<QueryWindow>,
     cursor_window: Option<QueryCursorWindow>,
@@ -369,9 +382,12 @@ impl<W: WsWriter> ClientSession<W> {
     /// Prepare `tx` to be subscribed again, as binding `epoch`, on a graph
     /// built for the caller's new row access. The current binding stops
     /// producing frames now. The next `subscribe_*` call for `tx` continues
-    /// from what the client was sent: its first frame replaces the client's
-    /// rows, naming the ones it loses as deletes.
-    pub fn rebind(&mut self, tx: &Arc<str>, epoch: SubscriptionEpoch) {
+    /// from what the client was sent. `delivered` is how many frames of the
+    /// current binding went to the client. When that is every frame it
+    /// made, the new binding sends only what differs, and nothing when
+    /// nothing does. Else its first frame replaces the client's rows,
+    /// naming the ones it loses as deletes.
+    pub fn rebind(&mut self, tx: &Arc<str>, epoch: SubscriptionEpoch, delivered: u64) {
         self.epochs.insert(tx.clone(), epoch);
         let Some(SubscriptionEntry::Query(subscription)) = self.subscriptions.remove(tx) else {
             return;
@@ -380,7 +396,8 @@ impl<W: WsWriter> ClientSession<W> {
             QueryWindowControl::Materialized(state) => DeliveryState::Materialized(state),
             QueryWindowControl::Pushed { state, .. } => DeliveryState::Pushed(state),
         };
-        self.rebinding.insert(tx.clone(), state);
+        self.rebinding
+            .insert(tx.clone(), Rebound { state, delivered });
     }
 
     /// The delivery state for a new binding of `tx`: the rebound one when
@@ -391,10 +408,19 @@ impl<W: WsWriter> ClientSession<W> {
         fresh: QuerySubscriptionState,
     ) -> Arc<Mutex<QueryDelivery<QuerySubscriptionState>>> {
         let epoch = self.epoch(tx);
-        if let Some(DeliveryState::Materialized(state)) = self.rebinding.remove(tx) {
+        if let Some(Rebound {
+            state: DeliveryState::Materialized(state),
+            delivered,
+        }) = self.rebinding.remove(tx)
+        {
             if let Ok(mut delivery) = state.lock() {
+                // Decided together with the change of the binding, so no
+                // frame of the earlier one is made after the count is read.
+                let sent_all = delivery.produced == delivered && delivery.pending.is_empty();
                 delivery.epoch = epoch;
+                delivery.produced = 0;
                 delivery.pending.clear();
+                delivery.state.sent_all = sent_all;
             }
             return state;
         }
@@ -495,9 +521,13 @@ impl<W: WsWriter> ClientSession<W> {
         let tx_for_diffs = tx.clone();
         let epoch = self.epoch(&tx);
         let state = match self.rebinding.remove(&tx) {
-            Some(DeliveryState::Pushed(state)) => {
+            Some(Rebound {
+                state: DeliveryState::Pushed(state),
+                ..
+            }) => {
                 if let Ok(mut delivery) = state.lock() {
                     delivery.epoch = epoch;
+                    delivery.produced = 0;
                     delivery.pending.clear();
                     // Frames of the earlier binding may have been dropped
                     // before delivery, so the first frame resends every row.
@@ -921,8 +951,9 @@ impl QuerySubscriptionState {
         diff: &hyphae::MapDiff<Arc<str>, Arc<dyn AnyItem>>,
         tx: Arc<str>,
     ) -> Option<PendingQueryResponse> {
+        let sent_all = std::mem::take(&mut self.sent_all);
         if self.window.is_none() && self.cursor_window.is_none() {
-            return self.apply_source_diff_unwindowed(diff, tx);
+            return self.apply_source_diff_unwindowed(diff, tx, sent_all);
         }
 
         let previous_total_count = self.all_items.len();
@@ -985,11 +1016,33 @@ impl QuerySubscriptionState {
         &mut self,
         diff: &hyphae::MapDiff<Arc<str>, Arc<dyn AnyItem>>,
         tx: Arc<str>,
+        sent_all: bool,
     ) -> Option<PendingQueryResponse> {
         let previous_total_count = self.all_items.len();
         let mut affected_ids = HashSet::new();
         let mut is_initial = false;
-        self.apply_source_changes(diff, &mut affected_ids, &mut is_initial);
+        match diff {
+            // The rows of a new binding, for a client that holds exactly the
+            // rows of the earlier one. Only what differs goes out, in the
+            // sequence that the client is in.
+            hyphae::MapDiff::Initial { entries } if sent_all && self.sequence > 0 => {
+                let rows: HashMap<_, _> = entries.iter().cloned().collect();
+                affected_ids.extend(
+                    self.all_items
+                        .keys()
+                        .filter(|id| !rows.contains_key(*id))
+                        .cloned(),
+                );
+                for (id, row) in &rows {
+                    let held = self.all_items.get(id);
+                    if held.is_none_or(|held| !crate::relationship::same(held, row)) {
+                        affected_ids.insert(id.clone());
+                    }
+                }
+                self.all_items = rows;
+            }
+            _ => self.apply_source_changes(diff, &mut affected_ids, &mut is_initial),
+        }
 
         // NOTE(ts): MapDiff::Initial means "here is the complete new state" —
         // reset sequence to 0 so the client performs a full replace_all instead
@@ -1333,7 +1386,7 @@ impl<W: WsWriter> Drop for ClientSession<W> {
 mod tests {
     use std::sync::Mutex;
 
-    use hyphae::{Mutable, SelectExt};
+    use hyphae::{CellMap, Mutable, SelectExt};
 
     use super::*;
     use crate::{common::with_id::WithId, store::StoreRegistry, test_util::scheduler_test_serial};
@@ -1755,7 +1808,7 @@ mod tests {
             ],
         };
 
-        let response = state.apply_source_diff_unwindowed(&diff, "tx".into());
+        let response = state.apply_source_diff_unwindowed(&diff, "tx".into(), false);
         assert!(response.is_some(), "expected a response");
         let Some(response) = response else {
             return;
@@ -1791,7 +1844,7 @@ mod tests {
             ],
         };
 
-        let response = state.apply_source_diff_unwindowed(&diff, "tx".into());
+        let response = state.apply_source_diff_unwindowed(&diff, "tx".into(), false);
         assert!(response.is_some(), "expected a response");
         let Some(response) = response else {
             return;
@@ -2160,6 +2213,91 @@ mod tests {
         // Add an entity
         store.insert("c".into(), make_entity("c", "Charlie"));
         assert!(mock.message_count() >= 2);
+    }
+
+    /// The frames of query `tx-1` that the writer got: sequence, ids of the
+    /// upserts, deletes.
+    fn frames(mock: &MockWriter) -> Vec<(u64, Vec<String>, Vec<String>)> {
+        mock.messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                MykoMessage::QueryResponse(response) => Some((
+                    response.sequence,
+                    response
+                        .upserts
+                        .iter()
+                        .map(|row| row.item.id().to_string())
+                        .collect(),
+                    response.deletes.iter().map(ToString::to_string).collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_new_binding_sends_only_what_differs_when_every_frame_was_delivered() {
+        let _serial = scheduler_test_serial();
+        let (alice, bob) = (make_entity("a", "Alice"), make_entity("b", "Bob"));
+        let before = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
+        before.insert("a".into(), alice.clone());
+        before.insert("b".into(), bob);
+        let mock = Arc::new(MockWriter::new());
+        let mut session = ClientSession::new("client-1".into(), ArcMockWriter(mock.clone()));
+        session.subscribe_query("tx-1".into(), "query-1".into(), before.clone().lock(), None);
+        assert_eq!(frames(&mock).len(), 1);
+
+        // The same rows from another graph: the client is sent nothing.
+        let same = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
+        same.insert("a".into(), alice.clone());
+        same.insert("b".into(), make_entity("b", "Bob"));
+        let epoch = SubscriptionEpoch::default().next();
+        session.rebind(&"tx-1".into(), epoch, 1);
+        session.subscribe_query("tx-1".into(), "query-1".into(), same.lock(), None);
+        assert_eq!(frames(&mock).len(), 1);
+
+        // Other rows: one frame with what differs, in the same sequence.
+        let after = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
+        after.insert("a".into(), alice);
+        after.insert("c".into(), make_entity("c", "Charlie"));
+        session.rebind(&"tx-1".into(), epoch.next(), 0);
+        session.subscribe_query("tx-1".into(), "query-1".into(), after.clone().lock(), None);
+        assert_eq!(
+            frames(&mock).get(1),
+            Some(&(1, vec!["c".to_owned()], vec!["b".to_owned()]))
+        );
+
+        // The binding goes on from there.
+        after.insert("d".into(), make_entity("d", "Dora"));
+        assert_eq!(
+            frames(&mock).get(2),
+            Some(&(2, vec!["d".to_owned()], Vec::new()))
+        );
+    }
+
+    #[test]
+    fn a_new_binding_replaces_the_rows_when_a_frame_was_not_delivered() {
+        let _serial = scheduler_test_serial();
+        let rows = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
+        rows.insert("a".into(), make_entity("a", "Alice"));
+        let mock = Arc::new(MockWriter::new());
+        let mut session = ClientSession::new("client-1".into(), ArcMockWriter(mock.clone()));
+        session.subscribe_query("tx-1".into(), "query-1".into(), rows.clone().lock(), None);
+        rows.insert("b".into(), make_entity("b", "Bob"));
+        assert_eq!(frames(&mock).len(), 2);
+
+        // Two frames were made and one went out, so the client can hold
+        // less than this session thinks.
+        session.rebind(&"tx-1".into(), SubscriptionEpoch::default().next(), 1);
+        session.subscribe_query("tx-1".into(), "query-1".into(), rows.lock(), None);
+        let mut all = frames(&mock);
+        let (sequence, mut upserts, deletes) = all.pop().expect("a frame");
+        upserts.sort();
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            (sequence, upserts, deletes),
+            (0, vec!["a".to_owned(), "b".to_owned()], Vec::new())
+        );
     }
 
     #[test]
