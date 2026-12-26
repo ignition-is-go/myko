@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Access, ChainId, Delivery, Durable, EntryId, Grant, Holder, Part, Root, Scope, Signer,
-    Statement,
+    Access, ChainId, Content, Delivery, Durable, EntryId, Grant, Holder, Opened, Part, Removed,
+    Root, Scope, Signer, Statement,
 };
 use myko_journal::{Journal, MemoryJournal};
 use myko_node::{Awaiting, Gap, Node, Verdict};
@@ -97,6 +97,18 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
         .filter(|made| made.name.contains(": lending"))
         .map(|made| made.entry.header().id())
         .collect();
+    // What takes back such an offer, by its own signer in the same chain.
+    let mut withdrawn: BTreeMap<EntryId, EntryId> = BTreeMap::new();
+    for made in &history.made {
+        if let Opened::Content(Content::Statement(statement)) = made.entry.open()?
+            && let Statement::Removal(removal) = *statement
+        {
+            let Removed::Statement(removed) = removal.removes;
+            if offers.contains(&removed) {
+                withdrawn.insert(made.entry.header().id(), removed);
+            }
+        }
+    }
     let mesh = &mut history.w.mesh;
     for (who, from) in [(whole, one), (some, partial)] {
         let held = mesh.snapshot(from)?;
@@ -146,13 +158,31 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
         // The other way round, the source may hold an entry that waits for one
         // that nobody has. It is in no chain, so no walk gives it.
         let of_the_source = mesh.node(whole)?.standing_of(id)?;
-        let waits_for = of_the_source.and_then(|standing| standing.lacks);
+        let waits_for = of_the_source.as_ref().and_then(|standing| standing.lacks);
         let is_nowhere = |lacks: EntryId| -> Outcome<bool> {
             Ok(mesh.node(whole)?.standing_of(&lacks)?.is_none())
         };
         let is_surer = waits_for.map(is_nowhere).transpose()? == Some(true);
         let lacks = said.as_ref().and_then(|said| said.lacks);
         let is_unsure = lacks.map(is_of_a_stranger).transpose()? == Some(true);
+        // The source holds a sign-in that it cannot judge itself, since the
+        // chain of an owner's node has a hole there. No walk gives it. Both say
+        // that the entry waits for that sign-in, and the walker names it.
+        let is_beyond_the_source = match (&of_the_source, &said) {
+            (Some(theirs), Some(ours)) if theirs.verdict == ours.verdict => match ours.verdict {
+                Verdict::Pending(Awaiting::Statement(on)) => {
+                    let session = mesh.node(whole)?.standing_of(&on)?;
+                    session.is_some_and(|session| !session.in_chain)
+                        && gaps.values().flatten().any(|gap| *gap == Gap::SignIn(on))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        let takes_back_an_unseen_offer = match withdrawn.get(id) {
+            Some(offer) => mesh.node(walker)?.standing_of(offer)?.is_none(),
+            None => false,
+        };
         match said.as_ref().map(Plain::of) {
             Some(said) if said == *plain => tally.count("walked: judged as by one that saw all"),
             Some(Plain::Covered | Plain::ForNow) if *plain == Plain::Final && is_unsure => {
@@ -163,6 +193,12 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
             }
             // Nothing names a lender before its offer is accepted.
             None if offers.contains(id) => tally.count("walked: an offer that nobody took up"),
+            None if takes_back_an_unseen_offer => {
+                tally.count("walked: the end of an offer that nobody took up");
+            }
+            Some(Plain::Waiting) if *plain == Plain::Refused && is_beyond_the_source => {
+                tally.count("walked: waits for a sign-in that its source cannot judge");
+            }
             // Nobody asks a source for what proves nothing.
             None if matches!(plain, Plain::Waiting) => tally.count("walked: not given"),
             _ => failures.push(format!(

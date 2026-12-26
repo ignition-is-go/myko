@@ -839,8 +839,10 @@ Nineteen kinds of sources that lie on purpose, and a mix of them, ended every wa
 - A second entry of a session's key under a root that a node does not copy is not known to it. So it can still show an unconfirmed write that other nodes hold back (read from code).
 
 - A source may hold an entry that waits for one that nobody has, and a node may hold a removal that names an entry of a stranger. No walk gives either. Then the two nodes answer the same and only one of them is sure (measured in the histories).
+- A source may hold a sign-in that it cannot judge itself, since an entry before it is missing there. No walk gives that sign-in. An entry that rests on it waits at both, and the asker names the sign-in it lacks (measured in the histories).
+- A header of a browser may come outside a walk, before what says who signs it. The asker asks about it when a receipt names its chain. It also asks when the last step of a walk brings what makes the sign-in count. Before that it stayed unsure for good, in 6 of 20,000 histories (measured).
 
-`tests/walk_sign_ins.rs` holds the first two. `tests/walked/mod.rs` gives the end of each session history to a node with an empty disk, by walks alone, and compares every answer with `src/plain.rs`.
+`tests/walk_sign_ins.rs` holds the first two and the last. `tests/walked/mod.rs` gives the end of each session history to a node with an empty disk, by walks alone, and compares every answer with `src/plain.rs`.
 
 **A walk that stops.** A source keeps nothing about an asker. An asker works out each ask from what it holds. So a walk cut anywhere goes on in a new one and is given nothing twice.
 
@@ -969,7 +971,7 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **What a source that is not believed says of headers is kept only while its walk is open.** When that walk is cut, the next one goes on after those headers. They stay a gap that `Node::missing` names. The pass that follows the end asks about them again.
 - **A node of the owner is trusted about two things.** They are what a header hides, and which chains count. One that gives the header of a stranger's entry leaves a gap that no honest source explains.
 - **An authorized writer can keep a walk running.** It can sign new valid entries as fast as it is asked, and each is one that the asker wants.
-- **An offer that nobody took up stays with the node that heard it.** No walk tells another node of the borrower about the lender's chain before the offer is accepted, save when a node of the owner gives it.
+- **An offer that nobody took up stays with the node that heard it.** No walk tells another node of the borrower about the lender's chain before the offer is accepted, save when a node of the owner gives it. The same holds for the removal by which the lender takes the offer back.
 - **Builds that disagree on what places an entity give different answers.** A label is taken from a build that knows the type, and nothing compares the two readings.
 - **A copy of a part serves no guest whose grant it was not shown.** Grants are given to their holder and to who copies everything. Any other node holds them as headers, so it answers that guest with nothing.
 - **A write that names a grant the node does not hold waits in quarantine.** It is never shown. A write for a principal that names no grant is refused.
@@ -2002,7 +2004,7 @@ Histories 0 to 59,999 ended with no disagreement (measured), in 35,413,610 deliv
 
 Rows S556 to S587 came with undo for a person. All 32 rules were broken alone, with the random histories switched off, and each made a test fail (measured). The other rows with an S and the counts beside them were measured before this branch took in rounds, undo and removals that are named.
 
-Rows S588 to S609 came when walks and sign-ins were joined. All 22 rules were broken alone, with the random histories switched off, and each made a test fail (measured). The plain function was broken in two of them too, for time and for forks, and the random histories failed each time. Before that the histories never had one voter confirm an entry past a fork, so the break of the second passed 200 of them. Now a copy of a key signs beside an entry that a voter has just confirmed. The first 3,000 histories of that kind failed in 9. Three of them showed the fault that row S607 holds.
+Rows S588 to S611 came when walks and sign-ins were joined. All 24 rules were broken alone, with the random histories switched off, and each made a test fail (measured). The plain function was broken in two of them too, for time and for forks, and the random histories failed each time. Before that the histories never had one voter confirm an entry past a fork, so the break of the second passed 200 of them. Now a copy of a key signs beside an entry that a voter has just confirmed. The first 3,000 histories of that kind failed in 9. Three of them showed the fault that row S607 holds.
 
 | # | Crate | What was broken | What failed |
 | --- | --- | --- | --- |
@@ -2028,6 +2030,8 @@ Rows S588 to S609 came when walks and sign-ins were joined. All 22 rules were br
 | S607 | myko-node | Fork: a header in the chain of a browser needs a majority | `one_voter_holds_the_headers_of_a_browsers_branch_too` (`tests/sessions.rs`) |
 | S608 | myko-node | Fork: what shows whose chain it is comes last and changes nothing | `one_voter_holds_the_headers_of_a_browsers_branch_too` (`tests/sessions.rs`) |
 | S609 | myko-node | Fork: one voter is enough in the chain of a voter that signs in | `the_chain_of_a_voter_needs_a_majority_though_its_key_signs_in` (`tests/sessions.rs`) |
+| S610 | myko-node | Walk: a header in a chain that only a receipt names is not asked about | `a_header_in_a_chain_that_only_a_receipt_names_is_asked_about` (`tests/walk_sign_ins.rs`) |
+| S611 | myko-node | Walk: what the last step names is not asked about | `a_header_of_a_browser_that_counts_at_the_end_of_a_walk_is_asked_about` (`tests/walk_sign_ins.rs`) |
 
 These 34 rules were broken alone against the code after that, and each made a rule test in `tests/sessions.rs` fail (measured). Eight passed at first, and a test was added for each. The last row was found by a random history and not by a test.
 

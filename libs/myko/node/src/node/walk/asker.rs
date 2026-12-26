@@ -527,6 +527,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
                         walk.queue_new(headers);
                     }
                 }
+                // NOTE(ts): what an entry rests on can be what names a signer,
+                // as the sign-in of a browser does. Then a chain counts that
+                // no header was asked about, and nothing asks after this.
+                Stage::Rests if walk.named != self.named(&walk.root) => {
+                    walk.stage = Stage::Headers;
+                }
                 Stage::Rests => self.end_pass(walk),
             }
         }
@@ -930,7 +936,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .collect();
         let spots: Vec<_> = facts.iter().map(|(_, facts)| facts.spots()).collect();
         let mut headers = Headers::default();
-        for chain in &self.told_chains(root) {
+        // NOTE(ts): also of a chain that only a receipt names here. A header of
+        // it can come outside a walk, before what says who signs it, and it is
+        // a gap until a source says what it is outside of.
+        let mut told = self.told_chains(root);
+        told.extend(self.engine.reported(root).map(|head| head.chain));
+        for chain in &told {
             let fork = self.engine.fork_point(chain);
             for spots in &spots {
                 for (number, id) in self.unexplained(spots, chain) {

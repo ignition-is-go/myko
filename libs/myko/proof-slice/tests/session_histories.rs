@@ -1976,6 +1976,33 @@ fn a_voter_forked(history: &History) -> bool {
     })
 }
 
+/// Whether a receipt of a voter names an entry of the chain of `id` that the
+/// node lacks. Such a receipt says nothing of that chain yet.
+fn a_named_head_is_missing(history: &History, at: Who, id: &EntryId) -> Outcome<bool> {
+    let node = history.w.mesh.node(at)?;
+    let chain = node.journal().entry(id)?.ok_or("a held entry")?;
+    let chain = chain.header().chain();
+    let voters = [0, 1, DEVICE]
+        .into_iter()
+        .map(|by| Ok(history.key(by)?.public()))
+        .collect::<Outcome<Vec<_>>>()?;
+    let chains: BTreeSet<ChainId> = voters
+        .iter()
+        .flat_map(|key| history.roots.iter().map(|root| ChainId::of(key, root)))
+        .collect();
+    for held in disk(&history.w.mesh, at)? {
+        if let Delivery::Full(entry) = held.delivery()
+            && chains.contains(&entry.header().chain())
+            && let Opened::Content(Content::Receipt(receipt)) = entry.open()?
+            && let Some(head) = receipt.head_in(&chain)
+            && node.journal().entry(&head.entry)?.is_none()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether voters of the root's owner named an entry of the chain of `id` that
 /// `id` neither links back to nor is linked back to by. Read from the entries
 /// that the node holds, wherever they lie.
@@ -2125,6 +2152,13 @@ fn still_there(
                 // This node lacks what the voter had. Nothing was taken.
                 Verdict::Pending(_) if !is_shown => {
                     tally.count("held back: waits for what is held back");
+                }
+                // The voter confirmed it late, by a receipt with a time inside
+                // the span. That one names a head that this node lacks.
+                Verdict::NotInForce(Lapse::Expired { .. })
+                    if !is_shown && a_named_head_is_missing(history, *at, &one.entry)? =>
+                {
+                    tally.count("held back: a receipt in time whose head is not here");
                 }
                 // The key of a voter is the owner's word, and a fork of it sets
                 // aside what it said.

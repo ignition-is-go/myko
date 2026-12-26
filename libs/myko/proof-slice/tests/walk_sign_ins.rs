@@ -450,3 +450,81 @@ fn a_sign_in_that_is_stated_again_is_a_gap_once_a_receipt_names_it() -> Outcome 
     assert!(!gaps(&w, c, home)?.contains(&gap));
     Ok(())
 }
+
+/// A node that wants the note `m` under the owner's root, and copied it once.
+fn wants_one_note(w: &mut World, [a, c]: [Who; 2]) -> Outcome<Part> {
+    let home = Root::Principal(w.owner);
+    w.mesh.raise(a, home, &[(&*note().package, 1)])?;
+    let part = Part::subject(&note(), &Subject::Entity("m".into()));
+    w.mesh.node_mut(c)?.want(home, [part.clone()])?;
+    w.mesh.walk_in(a, c, home, 3_000)?;
+    assert_eq!(w.mesh.node(c)?.gaps(&home, &part)?, []);
+    Ok(part)
+}
+
+/// The owner signs in with a new browser at `at` and writes to the note `id`.
+fn write_in_a_browser(w: &mut World, at: Who, id: &str) -> Outcome<Entry> {
+    let home = Root::Principal(w.owner);
+    let session = w.mesh.session(at, w.owner, &[(home, note())])?;
+    let draft = relaxed(id, "title", b"t")?;
+    let entry = w.mesh.session_write(&session, home, &draft)?;
+    assert_eq!(w.mesh.deliver(at, &entry)?, Verdict::Accepted);
+    Ok(entry)
+}
+
+/// A header of a browser comes outside a walk, to a node that a receipt tells of
+/// that chain and that nothing tells who signs it. A walk says that the header
+/// is of another note. So the node is sure of its own.
+#[test]
+fn a_header_in_a_chain_that_only_a_receipt_names_is_asked_about() -> Outcome {
+    let (mut w, [a, _, c]) = world()?;
+    let home = Root::Principal(w.owner);
+    let part = wants_one_note(&mut w, [a, c])?;
+    let other = write_in_a_browser(&mut w, a, "n")?;
+    w.mesh.deliver_header(c, &other)?;
+    w.mesh.receipt(a, home)?;
+    w.mesh.walk_in(a, c, home, 3_000)?;
+    assert_eq!(w.mesh.node(c)?.gaps(&home, &part)?, []);
+    assert!(!is_whole(&w, c, &other.header().id())?);
+    Ok(())
+}
+
+/// The same without a receipt. One browser wrote nothing that the node wants, so
+/// no source tells of its chain. The node was handed its header and its sign-in,
+/// and the keys of the provider as a header. A walk gives those keys last, for
+/// a write of another browser. The first one counts from then on, and the same
+/// walk asks about its header.
+#[test]
+fn a_header_of_a_browser_that_counts_at_the_end_of_a_walk_is_asked_about() -> Outcome {
+    let (mut w, [a, _, c]) = world()?;
+    let home = Root::Principal(w.owner);
+    let part = wants_one_note(&mut w, [a, c])?;
+    let other = write_in_a_browser(&mut w, a, "n")?;
+    let wanted = write_in_a_browser(&mut w, a, "m")?;
+    let held: Vec<Entry> = w
+        .mesh
+        .node(a)?
+        .journal()
+        .records()
+        .filter_map(|record| match record.delivery() {
+            Delivery::Full(entry) => Some(entry.clone()),
+            Delivery::Withheld(_) => None,
+        })
+        .collect();
+    for entry in &held {
+        let is_keys = matches!(entry.open()?, Opened::Content(Content::Statement(statement))
+            if matches!(*statement, Statement::IssuerKeys(_)));
+        if is_keys || *entry == other {
+            w.mesh.deliver_header(c, entry)?;
+        } else {
+            w.mesh.deliver(c, entry)?;
+        }
+    }
+    assert_ne!(verdict(&w, c, &wanted)?, Some(Verdict::Accepted));
+
+    w.mesh.walk_in(a, c, home, 3_000)?;
+    assert_eq!(verdict(&w, c, &wanted)?, Some(Verdict::Accepted));
+    assert_eq!(w.mesh.node(c)?.gaps(&home, &part)?, []);
+    assert!(!is_whole(&w, c, &other.header().id())?);
+    Ok(())
+}

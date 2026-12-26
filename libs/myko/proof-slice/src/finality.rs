@@ -492,8 +492,11 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
                 Verdict::NotInForce(Lapse::Removed { removal, .. }) => {
                     cut.insert(entry, *removal);
                 }
-                // Of two lapses the removal is the one that is given. So one
-                // that is given another says that no removal cuts it now.
+                // It is still cut. The fork of the session's key is given first,
+                // and hides the removal of a right of the session.
+                Verdict::NotInForce(Lapse::KeyForked { .. }) => {}
+                // Of other two lapses the removal is the one that is given. So
+                // one that is given another says that no removal cuts it now.
                 Verdict::Accepted | Verdict::NotInForce(_) => {
                     if let Some(removal) = cut.remove(&entry)
                         && (!may_be_finished(&set, &removal, &entry)

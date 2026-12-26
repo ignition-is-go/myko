@@ -1542,6 +1542,27 @@ impl History {
         Ok(())
     }
 
+    /// Whether an entry of a browser can stand at `who`. Once two entries share
+    /// a number the key is a copied one. Then only what a receipt of an owner's
+    /// node reaches can stand, whatever the others say. Read from the disk.
+    fn may_stand_in_a_browser(&self, who: Who, entry: &Entry) -> Outcome<bool> {
+        let chain = entry.header().chain();
+        let mut numbers = BTreeSet::new();
+        let mut is_forked = false;
+        let mut is_named = false;
+        for record in self.w.mesh.node(who)?.journal().records() {
+            let header = record.header();
+            is_forked |= header.chain() == chain && !numbers.insert(header.number());
+            if let Delivery::Full(held) = record.delivery()
+                && let Some(Content::Receipt(receipt)) = content_of(held)
+                && let Some(head) = receipt.head_in(&chain)
+            {
+                is_named |= Some(head.number) >= entry.header().number();
+            }
+        }
+        Ok(!is_forked || is_named)
+    }
+
     /// Whether `who` can know that the chain of `entry` counts: its signer is
     /// on the owner's list, or a statement that `who` holds names it.
     fn counts(&self, who: Who, entry: &Entry) -> Outcome<bool> {
@@ -1553,7 +1574,8 @@ impl History {
         if let Some(browser) = browser {
             let node = self.w.mesh.node(who)?;
             let began = node.standing_of(&browser.statement.header().id())?;
-            return Ok(began.is_some_and(|began| began.verdict == Verdict::Accepted));
+            let holds = began.is_some_and(|began| began.verdict == Verdict::Accepted);
+            return Ok(holds && self.may_stand_in_a_browser(who, entry)?);
         }
         for writer in self.everyone().into_iter().chain([self.relay, self.lent]) {
             let node = self.w.mesh.node(writer)?;
