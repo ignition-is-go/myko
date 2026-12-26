@@ -889,3 +889,53 @@ fn what_was_told_of_one_branch_gives_way_to_another() -> Outcome {
     assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
     Ok(())
 }
+
+/// A source of the owner says something of the numbers after one that it leaves
+/// out. That one stays a gap, and is what the next walk asks about. A reply that
+/// adds nothing to what is known writes only where the walk is.
+#[test]
+fn a_number_that_was_left_out_stays_a_gap() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let one = Part::subject(&note(), &Subject::Entity("a".into()));
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    w.mesh.node_mut(b)?.want(w.project, [one.clone()])?;
+    let mut writer = Writer::new(&mut w, a, 9)?;
+    w.mesh.walk(a, b, w.project)?;
+    grow(&mut w, &mut writer, a, b, 5)?;
+    let head = head_of(writer.last.as_ref().ok_or("written")?)?;
+    let (source, asker) = (w.mesh.node(a)?.key(), w.mesh.node(b)?.key());
+    // The first number and all after the second, and then some that do not go on
+    // from what was said.
+    for (counts, writes) in [(vec![(0, 0), (2, 4)], true), (vec![(1, 2)], false)] {
+        let mut walk = w.mesh.node(b)?.walk(w.project, source)?;
+        loop {
+            let ask = w.mesh.node_mut(b)?.ask(&mut walk, ROOM)?;
+            let ask = ask.ok_or("the numbers are asked about")?;
+            if let Ask::Named { runs, parts, .. } = Ask::decode(&ask)? {
+                let first = Sequence::new(if writes { 1 } else { 2 }).ok_or("a number")?;
+                assert_eq!(runs, [(head.chain, vec![(first, head.number)])]);
+                let every = (0..).zip(&parts).map(|(at, _)| (at, counts.clone()));
+                let reply = Reply::Named {
+                    entries: Vec::new(),
+                    by: vec![head],
+                    outside: every.collect(),
+                    labels: vec![(None, counts)],
+                    done: if writes { 5 } else { 1 },
+                };
+                if !writes {
+                    // Where the walk is now is the one thing to write.
+                    w.mesh.fail_after(b, Some(1), false)?;
+                }
+                w.mesh.node_mut(b)?.take_reply(&mut walk, &reply.encode())?;
+                w.mesh.fail_after(b, None, false)?;
+                break;
+            }
+            let reply = w.mesh.node_mut(a)?.serve(&asker, &ask, ROOM)?;
+            w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
+        }
+        assert!(!w.mesh.node(b)?.gaps(&w.project, &one)?.is_empty());
+    }
+    w.mesh.walk(a, b, w.project)?;
+    assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
+    Ok(())
+}
