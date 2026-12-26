@@ -362,6 +362,18 @@ fn note_named(id: &str) -> Draft {
     }
 }
 
+fn member(seed: u8) -> Member {
+    let key = Keypair::from_seed(&[seed; 32]).public();
+    Member {
+        node: NodeId::of_first_key(&key),
+        key,
+        roles: Roles {
+            signs: Signs::Votes,
+            hosts_proof_page: false,
+        },
+    }
+}
+
 fn node_on<J: Journal>(seed: u8, journal: J, count: &Rc<RefCell<u64>>) -> Node<J, Keypair> {
     let env = Env {
         clock: Box::new(Still),
@@ -385,17 +397,7 @@ fn node_on<J: Journal>(seed: u8, journal: J, count: &Rc<RefCell<u64>>) -> Node<J
 fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
     let count = Rc::new(RefCell::new(0));
     let mut source = node_on(7, MemoryJournal::new(), &count);
-    let members = [7, 8].map(|seed| {
-        let key = Keypair::from_seed(&[seed; 32]).public();
-        Member {
-            node: NodeId::of_first_key(&key),
-            key,
-            roles: Roles {
-                signs: Signs::Votes,
-                hosts_proof_page: false,
-            },
-        }
-    });
+    let members = [7, 8].map(member);
     let founding = FoundPrincipal {
         nodes: NodeList::new(members.to_vec()).unwrap_or_else(|error| panic!("{error}")),
         recovery: Vec::new(),
