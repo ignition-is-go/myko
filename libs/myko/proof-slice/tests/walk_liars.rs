@@ -143,7 +143,8 @@ fn a_far_number_is_not_walked_to_one_by_one() -> Outcome {
         };
         node.take_reply(&mut walk, &reply.encode())?;
     }
-    assert_eq!(walk.end(), Some(End::Fault(Fault::NothingBelieved)));
+    // One that has little room does the same, so no fault is named.
+    assert_eq!(walk.end(), Some(End::IdleTooSmall { needs: 21 }));
     Ok(())
 }
 
@@ -1188,5 +1189,164 @@ fn a_room_that_is_too_small_is_no_fault_of_the_source() -> Outcome {
     };
     assert_eq!(end, Some(End::Through));
     assert!(walks > 1, "the first room was enough");
+    Ok(())
+}
+
+/// A receipt names a chain of `count` entries that are nothing to `b`. An honest
+/// guest holds them.
+fn far_ahead(count: usize) -> Outcome<(World, Who, Who)> {
+    let (mut w, [a, b, honest], _) = lied_to(1)?;
+    let every = Part::Of(Scope::Root);
+    w.mesh.node_mut(honest)?.want(w.project, [every])?;
+    let one = Part::subject(&note(), &myko_entry::Subject::Entity("a".into()));
+    w.mesh.node_mut(b)?.want(w.project, [one])?;
+    let mut writer = Writer::new(&mut w, a, 9)?;
+    for _ in 0..count {
+        writer.write(&mut w, &[a], "z")?;
+    }
+    w.mesh.walk(a, honest, w.project)?;
+    let receipt = w.mesh.receipt(a, w.project)?;
+    w.mesh.relay(a, b, &receipt.header().chain(), None)?;
+    Ok((w, b, honest))
+}
+
+/// One walk from `honest` with replies of `room`.
+fn walk_slowly(
+    w: &mut World,
+    [b, honest]: [Who; 2],
+    limits: Limits,
+    room: usize,
+    cut: usize,
+) -> Outcome<(usize, Option<End>)> {
+    let source = w.mesh.node(honest)?.key();
+    let mut walk = w.mesh.node(b)?.walk_within(w.project, source, limits)?;
+    let mut replies = 0;
+    while replies < cut && w.mesh.step(&mut walk, honest, b, room, |_| ())?.is_some() {
+        replies += 1;
+    }
+    Ok((replies, walk.end()))
+}
+
+/// An honest source with little room for a reply looks at one entry of a long
+/// run with each. It is slow and not at fault, and the end names more replies
+/// to walk with next. That holds also when the walk is cut on the way.
+#[test]
+fn a_slow_source_is_not_at_fault() -> Outcome {
+    for cut in [usize::MAX, 1, 4] {
+        for count in [2, 30] {
+            let (mut w, b, honest) = far_ahead(count)?;
+            let mut limits = Limits {
+                idle: 0,
+                ..Limits::default()
+            };
+            let mut grown = 0;
+            for walks in 0.. {
+                assert!(walks < 500, "the walks do not come to an end");
+                match walk_slowly(&mut w, [b, honest], limits, 90, cut)?.1 {
+                    Some(End::IdleTooSmall { needs }) => {
+                        assert!(needs > limits.idle);
+                        limits.idle = needs;
+                        grown += 1;
+                    }
+                    None => w.mesh.restart(b)?,
+                    end => {
+                        assert_eq!(end, Some(End::Through));
+                        break;
+                    }
+                }
+            }
+            assert!(grown > 0, "{cut} {count}");
+        }
+    }
+    Ok(())
+}
+
+/// What the limits that a caller gets by default leave a slow source. Below
+/// about 200 bytes for a reply it gets through one entry with each.
+#[test]
+fn by_default_only_a_source_with_hardly_any_room_is_too_slow() -> Outcome {
+    let (mut w, b, honest) = far_ahead(1_100)?;
+    let disk = w.mesh.snapshot(b)?;
+    for (room, is_slow) in [(90, true), (200, true), (210, false), (16_384, false)] {
+        w.mesh.roll_back(b, disk.clone())?;
+        let limits = Limits::default();
+        let (replies, end) = walk_slowly(&mut w, [b, honest], limits, room, usize::MAX)?;
+        println!("room {room}: {replies} replies, {end:?}");
+        let is = matches!(end, Some(End::IdleTooSmall { needs: 2_049 }));
+        assert_eq!(is, is_slow, "{room}: {end:?}");
+        assert!(is_slow || end == Some(End::Through), "{room}: {end:?}");
+    }
+    Ok(())
+}
+
+/// What had no room is remembered where a walk is cut. So when the next one is
+/// left without anything new, the end speaks of the room and names no fault.
+#[test]
+fn what_had_no_room_is_remembered_over_a_cut() -> Outcome {
+    let (mut w, [_, b, liar], _) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let first = Delivery::Full(stray(&w, liar, 1)?).encode();
+    let limits = Limits {
+        idle: 3,
+        unproved: 0,
+    };
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk_within(w.project, source, limits)?;
+    assert!(node.ask(&mut walk, ROOM)?.is_some());
+    node.take_reply(&mut walk, &page(vec![first], Vec::new(), true).encode())?;
+    w.mesh.restart(b)?;
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk_within(w.project, source, limits)?;
+    while node.ask(&mut walk, ROOM)?.is_some() {
+        let nothing = page(Vec::new(), Vec::new(), true);
+        node.take_reply(&mut walk, &nothing.encode())?;
+    }
+    let end = walk.end();
+    assert!(matches!(end, Some(End::RoomTooSmall { .. })), "{end:?}");
+    Ok(())
+}
+
+/// A source says that it got through more than it was asked. Only what was
+/// asked is behind the asker then, and it asks about all the rest.
+#[test]
+fn a_source_gets_through_no_more_than_it_was_asked() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let chains: BTreeSet<ChainId> = (1..5)
+        .map(|seed| ChainId::of(&Keypair::from_seed(&[seed; 32]).public(), &w.project))
+        .collect();
+    let heads = chains.iter().map(|chain| ChainHead {
+        chain: *chain,
+        number: Sequence::FIRST,
+        entry: EntryId::LEAST,
+    });
+    let signer = w.mesh.node(a)?.id();
+    let list = ListVersion::FIRST;
+    let receipt = Receipt::new(w.owner, list, signer, heads.collect(), WallTime(1));
+    let receipt = Content::Receipt(receipt.ok_or("each once")?);
+    let receipt = w.mesh.forge_content(a, w.project, &receipt)?;
+    w.mesh.deliver(a, &receipt)?;
+    w.mesh.relay(a, b, &receipt.header().chain(), None)?;
+    let source = w.mesh.node(liar)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source)?;
+    let mut asked = BTreeSet::new();
+    while let Some(ask) = node.ask(&mut walk, 1)? {
+        let reply = match Ask::decode(&ask)? {
+            Ask::Entries { .. } => page(Vec::new(), Vec::new(), false),
+            Ask::Named { runs, .. } => {
+                assert_eq!(runs.len(), 1);
+                asked.extend(runs.into_iter().map(|(chain, _)| chain));
+                Reply::Named {
+                    entries: Vec::new(),
+                    by: Vec::new(),
+                    outside: Vec::new(),
+                    labels: Vec::new(),
+                    done: u64::MAX,
+                }
+            }
+        };
+        node.take_reply(&mut walk, &reply.encode())?;
+    }
+    assert_eq!(asked, chains);
     Ok(())
 }

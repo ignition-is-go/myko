@@ -414,9 +414,12 @@ fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
     source
         .want(root, [Part::All])
         .unwrap_or_else(|error| panic!("{error}"));
-    for id in ["a", "b", "a"] {
+    // The walk asks what the header of the last one hides, and notes that place.
+    let mut other = note_named("a");
+    other.ty.name = "Other".into();
+    for draft in [note_named("a"), note_named("b"), note_named("a"), other] {
         source
-            .write(root, note_named(id))
+            .write(root, draft)
             .unwrap_or_else(|error| panic!("{error}"));
     }
     let key = Keypair::from_seed(&[7; 32]).public();
