@@ -607,6 +607,7 @@ fn write_draft<T>(
 /// A disk that holds its commits, or refuses them.
 pub mod held {
     use std::{
+        collections::BTreeSet,
         path::PathBuf,
         sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
         time::Duration,
@@ -659,6 +660,10 @@ pub mod held {
         largest: usize,
         /// How many records there were after each commit.
         ends: Vec<usize>,
+        /// Whether the last commit failed.
+        failed: bool,
+        /// The commits that came after one that failed, from 1.
+        retried: BTreeSet<usize>,
         records: MemoryJournal,
     }
 
@@ -744,6 +749,11 @@ pub mod held {
         /// Times the journal opened again.
         pub fn opens(&self) -> u64 {
             self.lock().opens
+        }
+
+        /// The commits that came after one that failed, from 1.
+        pub fn retried(&self) -> BTreeSet<usize> {
+            self.lock().retried.clone()
         }
 
         pub fn reads(&self) -> u64 {
@@ -843,6 +853,7 @@ pub mod held {
             if disk.fail || disk.latched {
                 disk.latched = true;
                 disk.failures += 1;
+                disk.failed = true;
                 self.control.moved.notify_all();
                 return Err(JournalError("the disk refused the commit".to_owned()));
             }
@@ -857,11 +868,16 @@ pub mod held {
             disk.committed += count;
             let end = disk.ends.last().map_or(0, |end| *end) + new;
             disk.ends.push(end);
+            if std::mem::take(&mut disk.failed) {
+                let commit = disk.ends.len();
+                disk.retried.insert(commit);
+            }
             disk.largest = disk.largest.max(count);
             let fails = std::mem::take(&mut disk.lands_and_fails);
             if fails {
                 disk.latched = true;
                 disk.failures += 1;
+                disk.failed = true;
             }
             self.control.moved.notify_all();
             if fails {

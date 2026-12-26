@@ -31,7 +31,7 @@
 mod common;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{BufRead as _, BufReader, Write as _},
     num::NonZeroU64,
     path::{Path, PathBuf},
@@ -564,6 +564,8 @@ struct Found {
 struct Parts {
     /// The command, and the commits that hold its first statement and its end.
     listed: HashMap<String, (usize, Option<usize>)>,
+    /// The commits that came after one that failed.
+    retried: BTreeSet<usize>,
 }
 
 /// All changes in the journal, of which `ends` says where each commit ends.
@@ -809,8 +811,15 @@ fn check_all(events: &[Event], disk: &[Found], parts: &Parts, what: &str) {
             Some((began, end)) => {
                 assert!(began == first, "{what}: {tx} is listed from {began} on");
                 assert!(
-                    end.is_none_or(|end| end >= *last && end > *first),
+                    end.is_none_or(|end| end >= *last),
                     "{what}: {tx} has an end in {end:?} and a write in {last}"
+                );
+                // One commit has all of it when the one that went through the
+                // command failed. What it was to store then waits, and goes to
+                // the disk with the rest.
+                assert!(
+                    *end != Some(*first) || parts.retried.contains(first),
+                    "{what}: {tx} is whole in {first} and counts as in parts"
                 );
             }
         }
@@ -1038,7 +1047,8 @@ fn run(first: u64, tried: &Tried) {
     store.close().unwrap();
     drop(store);
     let (records, ends) = (control.records(), control.ends());
-    let (disk, parts) = found(&records, &ends);
+    let (disk, mut parts) = found(&records, &ends);
+    parts.retried = control.retried();
     assert!(
         parts.listed.values().all(|(_, end)| end.is_some()),
         "a command has no end after a close: {parts:?}"
@@ -1054,6 +1064,7 @@ fn run(first: u64, tried: &Tried) {
         let cut = (commit, ends[commit - 1]);
         start_on_a_part(&control, cut, (&disk, &parts), tried, &path);
     }
+    let retried = parts.retried;
     let mut of: HashMap<String, (Vec<Found>, Parts)> = HashMap::new();
     let name = |id: &str| id.split('.').next().unwrap().to_owned();
     for change in disk {
@@ -1062,6 +1073,7 @@ fn run(first: u64, tried: &Tried) {
     for (tx, listed) in parts.listed {
         let parts = &mut of.entry(name(&tx)).or_default().1;
         parts.listed.insert(tx, listed);
+        parts.retried.clone_from(&retried);
     }
     let mut commits = Vec::new();
     for (name, events) in &all {
@@ -1114,6 +1126,73 @@ fn whatever_commands_do_the_disk_never_holds_what_the_model_forbids() {
         count(&tried.interrupted),
     );
     assert!(histories < 1_000 || unsaved > 0 && undone > 0 && in_parts > 0);
+}
+
+/// The commit that goes through a command fails, and the command ends before
+/// the disk is back. One commit then has its start, all it wrote and its end,
+/// in this order, and no start lists it.
+#[test]
+fn a_command_that_ends_while_the_disk_refuses_its_first_part_is_one_commit() {
+    let options = StoreOptions {
+        retry_delay: Duration::from_millis(5),
+        flush_limit: Some(held::LIMIT),
+        gap: Duration::ZERO,
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = held::open("any-refused", options);
+    let server = serve(Arc::clone(&store));
+    store.flush().unwrap();
+    control.set(|disk| disk.fail = true);
+    let ctx = command(&server, "ann", "h0.0");
+    let mut events = Vec::new();
+    let mut write = |n: u64| {
+        let id = format!("h0.{n}");
+        events.push(Event::Write {
+            n,
+            by: Some("h0.0".to_owned()),
+            step: n,
+            at: CLOCK.fetch_add(1, Ordering::SeqCst),
+            row: ("Whole", id.clone()),
+            removes: false,
+        });
+        let id = id.as_str().into();
+        ctx.emit_set(&Whole { id, n }).unwrap();
+    };
+    let ((), unstored) = server.operate(|| {
+        write(1);
+        control.until_failures(1);
+        write(2);
+    });
+    drop(unstored);
+    let closing = {
+        let store = Arc::clone(&store);
+        spawn(move || store.close())
+    };
+    let persister = myko_server::DurableStore::persister(&*store);
+    let deadline = Instant::now() + held::LIMIT;
+    while !persister.closed() {
+        assert!(Instant::now() < deadline, "the close did not begin");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The first can have begun before the close, and the second has it all.
+    control.until_failures(control.failures() + 2);
+    control.set(|disk| disk.fail = false);
+    assert_eq!(closing.recv_timeout(held::LIMIT).unwrap(), Ok(()));
+    drop((ctx, persister, server, store));
+
+    let (disk, mut parts) = found(&control.records(), &control.ends());
+    let (began, end) = parts.listed["h0.0"];
+    assert_eq!(end, Some(began), "{parts:?}");
+    let commits: Vec<_> = disk.iter().map(|found| (found.commit, found.n)).collect();
+    assert_eq!(commits, [(began, Some(1)), (began, Some(2))]);
+    parts.retried = control.retried();
+    check(&events, &disk, &parts, "refused");
+    // With no failure nothing would have gone through it.
+    parts.retried.clear();
+    std::panic::catch_unwind(|| check(&events, &disk, &parts, "not refused")).unwrap_err();
+    let store = held::open_again(&control, &path, options);
+    assert_eq!(serve(Arc::clone(&store)).interrupted_commands(), []);
+    held::close(store, &path);
 }
 
 const FOLDER_ENV: &str = "MYKO_NODE_STORE_ANY_FOLDER";

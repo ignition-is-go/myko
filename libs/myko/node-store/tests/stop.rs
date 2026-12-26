@@ -385,7 +385,9 @@ fn every_command_answered_ok_before_a_stop_is_there_after_it() {
     let folder = common::folder("stop");
     let mut ok = BTreeSet::new();
     for round in 0..rounds {
-        let (mut server, address) = spawn(&folder);
+        // One commit of a busy disk can take longer than the default limit, and
+        // the clients end at the first error.
+        let (mut server, address) = spawn_with(&folder, Some(LIMIT));
         let load = Load::start(address, round);
         load.until(writes);
         let signal = if round % 2 == 0 { "-TERM" } else { "-INT" };
@@ -461,6 +463,9 @@ fn a_stop_takes_longer_than_the_limit_while_the_disk_stores_and_more_signals_cha
     std::thread::sleep(Duration::from_millis(500));
     // It can have the writes of all of them, so others write now.
     let more = Load::start(address, 1);
+    // They can take long to connect. So the stop comes when the next commit has
+    // just begun, and one more follows it.
+    load.until(load.answered.load(Ordering::SeqCst) + 1);
     std::thread::sleep(Duration::from_millis(500));
     server.signal("-TERM");
     let asked = Instant::now();

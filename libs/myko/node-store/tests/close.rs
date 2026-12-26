@@ -37,6 +37,9 @@ fn race(name: &str, max_pending: Option<NonZeroU64>) {
     let rounds: u64 = std::env::var(ROUNDS_ENV).map_or(200, |rounds| rounds.parse().unwrap());
     let options = StoreOptions {
         max_pending,
+        // This is about the writes. A close syncs the history index six times or
+        // more, and a busy disk can take longer for those than the default.
+        flush_limit: Some(LIMIT),
         ..StoreOptions::default()
     };
     let (mut accepted, mut cut_off) = (0, 0);
