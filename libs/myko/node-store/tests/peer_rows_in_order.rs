@@ -323,7 +323,8 @@ fn a_local_write_that_is_not_on_the_disk_yet_is_newer_than_a_peer_row() {
     assert_eq!(life.title("a").as_deref(), Some("peer"));
     life.store.flush().unwrap();
     assert_eq!(control.ids(), ["a", "a"], "a row of a peer was written");
-    end(life, &path);
+    drop(life.server);
+    common::held::close(life.store, &path);
 }
 
 /// Everybody sees a peer's row, and what a command made of it, before that is
