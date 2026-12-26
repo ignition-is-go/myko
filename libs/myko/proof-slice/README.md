@@ -320,7 +320,11 @@ An owner with one node is let off the rule about the proof page. Then the same m
 - An undo writes one change for each row. Each names the entries that it takes back, and counts only for entries of the same person in the same row. So a session undoes what it could write, and a small stolen session hides nothing else.
 - Two sessions that write one field are undone from the last one back. Of two values written at once, the undo of one leaves the other. Two rows that one person made at once are never in each other's way.
 - An undo is a transaction, so any session of the person undoes it.
-- What somebody else wrote in the row since is in the way, and the refusal names an entry of theirs.
+- An undo takes back only what its own person wrote. What somebody else wrote in the row since is in the way, an undo of theirs too, and the refusal names their entry. What somebody else wrote at the same time stays, and the row shows it beside what the undo put back (`no_undo_takes_away_what_another_person_wrote`).
+- The person who wrote the value beside cannot take it away alone, once an undo has put back the same value. They are told that the undo is in the way.
+- A person who wrote over a collision undoes that and gets back the side that was displayed, or one that does not stand already. The other sides went with their own write.
+- A row that somebody else wrote a field in at the same time is not taken away by the undo of the change that made it. It would leave a field in a row that has no id.
+- A refused undo says why in words for the person: they signed out, the session ended, their access was withdrawn, or this session may not write it (`an_undo_in_a_session_that_is_over_says_why`).
 - Only a change that replaces an entry takes it back. So an undo at a major above the root's level, or below the major of the entry, takes nothing back.
 - A value to put back that was written below the level needs a reader of the type, and a node has none. The undo is refused with `OlderMajor`. The person may ask for one that leaves the field empty (`Older::Empty`).
 - A node that holds a part as a header alone names it (`Refusal::Lacks`). The person may undo what is here (`Parts::Held`), and the rest when it arrives. A node that holds neither the part nor the statement that ends the transaction cannot tell, and shows the transaction as not at its end, or without that part once the session is over.
@@ -346,6 +350,7 @@ An undo is of one root. It covers no statement and no change of a control type, 
 | A major above the level of the root | Mark work as undone that everybody still shows, or stand in the way of an undo | It takes nothing back and is in nobody's way. The list says `Refusal::AboveLevel`, and it can be undone once the level is there |
 | A major below the level | Mark newer work as undone, or leave a value that no undo can put back | It takes back nothing newer. The undo of a later change is refused with `OlderMajor`, and the person may ask for one that leaves the field empty (`Older::Empty`) |
 | An undo that writes more than it takes back | Change the row under an earlier change, so that its undo fails with no reason | The refusal names that undo, and the person undoes it first |
+| Seen, in an undo | Replace what somebody else wrote at the same time | A node's own undo names nothing of theirs as seen. A key that writes by itself can, as with any write, and the person's list shows it |
 | Person and writer | Speak for somebody else | Every node checks both |
 | Content held back | Be in no list | Nobody can show what is not here. A finish that names the header makes the list say that a part is missing |
 

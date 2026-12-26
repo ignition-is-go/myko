@@ -28,7 +28,8 @@
 //! undo leaves the other's field as it is.
 //!
 //! What a level's rewrite wrote is nobody's change and never in the way.
-//! Neither is a transaction that was undone, or the undo of one.
+//! Neither is a transaction that was undone, or the undo of one. For a person
+//! the undo must be their own, as the next section says.
 //!
 //! What the owner's voters decided is a change of nobody's own. It is part of
 //! no transaction, so it is never undone, and it is in the way like a change
@@ -55,6 +56,17 @@
 //! other, and undoing it brings back what it took. The same answer comes out
 //! wherever the entries are, and an undo that stopped half way goes on from
 //! there.
+//!
+//! An undo takes back only what its own person wrote. What another person
+//! wrote is in the way when it came later, whether or not it was an undo of
+//! theirs. What another person wrote at the same time stays. The undo leaves
+//! its entries out of what it says it saw, so it replaces none of them, and the
+//! field shows their value beside the one put back. When the two are the same,
+//! the other person cannot take theirs away alone, and is told that the undo is
+//! in the way. Two concurrent changes of others are in the way all the same. One
+//! is a field in a row that the transaction made, since the row would lose its
+//! id. The other is an undo that wrote the value of a part again, since then
+//! nothing would be undone.
 //!
 //! A change in a session that names no transaction is one of its own, and so is
 //! one that names an entry's id. What a session carried and no undo takes back
@@ -187,7 +199,8 @@ pub struct RowPlan {
     /// The row without the transaction and without what came after it. No
     /// field has a value when there was no row. A field that was a collision
     /// is one again here, when the transaction settled it. An undo writes one
-    /// value, so it writes the one that was displayed, the first.
+    /// value, so it writes the one that was displayed, the first. A person's undo
+    /// writes the first that no change beside it has.
     pub before: Vec<(Box<str>, Shown)>,
     /// The row as the transaction left it, with what is concurrent to it. The
     /// undo is made only when the row is still this.

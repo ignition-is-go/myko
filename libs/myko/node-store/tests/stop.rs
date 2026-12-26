@@ -212,15 +212,27 @@ struct Load {
 }
 
 impl Load {
+    /// Returns once every client is connected. A client tries once, and a
+    /// server that was asked to stop takes no connection. The others can bring
+    /// about that stop while one of them has not begun.
     fn start(address: SocketAddr, round: u64) -> Self {
         let answered = Arc::new(AtomicU64::new(0));
+        let joined = Arc::new(AtomicU64::new(0));
         let enough = Arc::new(AtomicBool::new(false));
         let clients = (0..CLIENTS)
             .map(|client| {
                 let (answered, enough) = (Arc::clone(&answered), Arc::clone(&enough));
-                std::thread::spawn(move || load(address, round, client, &answered, &enough))
+                let joined = Arc::clone(&joined);
+                std::thread::spawn(move || {
+                    load(address, round, client, &joined, &answered, &enough)
+                })
             })
             .collect();
+        let deadline = Instant::now() + LIMIT;
+        while joined.load(Ordering::SeqCst) < CLIENTS {
+            assert!(Instant::now() < deadline, "a client did not connect");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         Self {
             clients,
             answered,
@@ -276,6 +288,7 @@ fn load(
     address: SocketAddr,
     round: u64,
     client: u64,
+    joined: &AtomicU64,
     answered: &AtomicU64,
     enough: &AtomicBool,
 ) -> BTreeSet<String> {
@@ -285,9 +298,14 @@ fn load(
     connection.set_address(Some(format!("ws://{address}/myko")));
     let deadline = Instant::now() + LIMIT;
     while !connected(&connection) {
-        assert!(Instant::now() < deadline, "a client did not connect");
+        let status = connection.connection_status_sync();
+        assert!(
+            Instant::now() < deadline,
+            "client {client} did not connect: {status:?}"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
+    joined.fetch_add(1, Ordering::SeqCst);
     let mut ok = BTreeSet::new();
     let mut waiting = VecDeque::new();
     let mut number: u64 = 0;

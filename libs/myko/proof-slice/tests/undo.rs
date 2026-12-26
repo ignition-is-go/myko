@@ -985,21 +985,29 @@ fn a_grant_to_read_gives_a_session_nothing_to_write() -> Outcome {
 #[test]
 fn a_part_from_another_chain_is_no_part() -> Outcome {
     let mut town = Town::new()?;
-    let mine = town.sign_in("mine", 0, 0)?;
-    let theirs = town.sign_in("theirs", 0, 2)?;
-    let theirs = town.edit(theirs, "theirs", vec![set(note(), "m", &[("title", "x")])?])?;
-    let theirs = theirs.first().ok_or("a change")?;
-    let parts = town.write(mine, "edit", vec![set(note(), "n", &[("title", "1")])?])?;
-    town.copy(mine.node, town.voter)?;
-    let named = ids(&parts).into_iter().chain([theirs.header().id()]);
-    let parts = FinishedParts::new("edit".into(), named).ok_or("parts")?;
-    let said = FinishedInSession::new(mine.session, vec![parts]).ok_or("one")?;
-    let said = town.forge(mine, &Content::FinishedInSession(said))?;
-    town.w.mesh.deliver_header(town.voter, theirs)?;
-    town.w.mesh.deliver(town.voter, &said)?;
-    let list = town.list(town.voter, town.guest)?;
-    let refused: Vec<_> = list.iter().map(|done| &done.refused).collect();
-    assert_eq!(refused, [&None]);
+    let mut done = Vec::new();
+    for (name, login) in [("one", 0), ("other", 2)] {
+        let tab = town.sign_in(name, 0, login)?;
+        let parts = town.write(tab, "edit", vec![set(note(), name, &[("title", "1")])?])?;
+        done.push((tab, parts));
+    }
+    // A node reads one of the two chains first, so each says it of the other.
+    let [one, other] = &done[..] else {
+        return Err("two people".into());
+    };
+    for ((tab, parts), (_, theirs)) in [(one, other), (other, one)] {
+        let voter = town.w.mesh.clone_machine(town.voter)?;
+        let theirs = theirs.first().ok_or("a change")?;
+        town.copy_but(tab.node, voter, &[theirs.header().id()])?;
+        let named = ids(parts).into_iter().chain([theirs.header().id()]);
+        let parts = FinishedParts::new("edit".into(), named).ok_or("parts")?;
+        let said = FinishedInSession::new(tab.session, vec![parts]).ok_or("one")?;
+        let said = town.forge(*tab, &Content::FinishedInSession(said))?;
+        town.w.mesh.deliver(voter, &said)?;
+        let list = town.list(voter, tab.person)?;
+        let refused: Vec<_> = list.iter().map(|done| &done.refused).collect();
+        assert_eq!(refused, [&None]);
+    }
     Ok(())
 }
 
@@ -1162,6 +1170,55 @@ fn an_undo_leaves_a_value_that_another_person_wrote_at_the_same_time() -> Outcom
         values(&town, mine.node, "title")?,
         all_of(&["mine", "theirs"])
     );
+    Ok(())
+}
+
+/// One person makes a row and another writes a field in it at the same time.
+/// Without the first the row has no id, so the undo would leave a part of one.
+#[test]
+fn a_row_that_another_person_wrote_in_at_the_same_time_is_not_taken_from_under_it() -> Outcome {
+    let mut town = Town::new()?;
+    let mine = town.sign_in("mine", 0, 0)?;
+    let theirs = town.sign_in("theirs", 0, 2)?;
+    let row = set(note(), "n", &[("id", "n"), ("title", "mine")])?;
+    town.edit(mine, "make", vec![row])?;
+    let wrote = vec![set(note(), "n", &[("body", "theirs")])?];
+    let wrote = ids(&town.edit(theirs, "edit", wrote)?);
+    town.share(&[mine.node, theirs.node])?;
+    let refused = town.undo(mine, &mine.did("make"), "u")?;
+    assert_eq!(in_the_way(&refused), wrote.first().copied(), "{refused:?}");
+    assert_eq!(values(&town, mine.node, "title")?, all_of(&["mine"]));
+    // Once they take it back, nothing of theirs is left in the row.
+    town.undo(theirs, &theirs.did("edit"), "u")??;
+    town.copy(theirs.node, mine.node)?;
+    town.undo(mine, &mine.did("make"), "u")??;
+    assert_eq!(values(&town, mine.node, "id")?, BTreeSet::new());
+    Ok(())
+}
+
+/// Two people remove a row while a third writes in it. The undo of one of the
+/// two shows nothing new, and it is an entry all the same.
+#[test]
+fn a_removal_that_shows_nothing_can_be_undone() -> Outcome {
+    let mut town = Town::new()?;
+    let mine = town.sign_in("mine", 0, 0)?;
+    let theirs = town.sign_in("theirs", 0, 2)?;
+    let third = town.sign_in("third", 1, 3)?;
+    for tab in [mine, theirs] {
+        let removal = Draft {
+            edit: Edit::Remove(Seen::default()),
+            ..set(note(), "n", &[("title", "")])?
+        };
+        town.edit(tab, "remove", vec![removal])?;
+    }
+    town.title(third, "edit", "third")?;
+    town.share(&[mine.node, theirs.node, third.node])?;
+    let removed_and_written: BTreeSet<_> = [None, Some("third".into())].into();
+    assert_eq!(values(&town, mine.node, "title")?, removed_and_written);
+    town.undo(mine, &mine.did("remove"), "u")??;
+    assert_eq!(values(&town, mine.node, "title")?, removed_and_written);
+    let again = town.undo(mine, &mine.did("remove"), "u-2")?;
+    assert_eq!(again, Err(UndoRefused::Refusal(Refusal::Undone)));
     Ok(())
 }
 
