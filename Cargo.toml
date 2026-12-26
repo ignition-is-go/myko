@@ -22,6 +22,10 @@ members = [
   "libs/myko/proof-slice",
   "libs/myko/iroh",
   "libs/myko/peer",
+  "libs/myko/join-spike",
+  "libs/myko/join-spike/project",
+  "libs/myko/join-spike/stage",
+  "libs/myko/join-spike/shelf",
 
   "libs/autosocket",
 ]

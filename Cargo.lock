@@ -4856,6 +4856,66 @@ dependencies = [
 ]
 
 [[package]]
+name = "join-spike"
+version = "1.0.0"
+dependencies = [
+ "flume 0.11.1",
+ "futures",
+ "futures-util",
+ "getrandom 0.3.4",
+ "iroh",
+ "join-spike-project",
+ "join-spike-shelf",
+ "join-spike-stage",
+ "libc",
+ "myko",
+ "myko-auth",
+ "myko-entry",
+ "myko-iroh",
+ "myko-journal",
+ "myko-journal-redb",
+ "myko-node",
+ "myko-peer",
+ "myko-server",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "join-spike-project"
+version = "1.0.0"
+dependencies = [
+ "myko",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "join-spike-shelf"
+version = "1.0.0"
+dependencies = [
+ "join-spike-project",
+ "myko",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "join-spike-stage"
+version = "1.0.0"
+dependencies = [
+ "join-spike-project",
+ "myko",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"

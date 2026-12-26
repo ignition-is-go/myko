@@ -1,0 +1,39 @@
+[package]
+name = "join-spike"
+version = "1.0.0"
+edition = "2024"
+description = "Throwaway spike: two servers, each on its own journal, share one root over the network"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+flume.workspace = true
+futures = { workspace = true }
+getrandom = "0.3"
+iroh = { workspace = true, features = ["tls-ring-ml-kem"] }
+join-spike-project = { path = "project" }
+join-spike-shelf = { path = "shelf" }
+join-spike-stage = { path = "stage" }
+myko.workspace = true
+myko-auth.workspace = true
+myko-entry.workspace = true
+myko-iroh = { path = "../iroh" }
+myko-journal.workspace = true
+myko-journal-redb.workspace = true
+myko-node.workspace = true
+myko-peer.workspace = true
+myko-server.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3.23", features = ["fmt"] }
+uuid.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
+libc = "0.2"
+
+# A spike follows no lint of the workspace.
+[lints]

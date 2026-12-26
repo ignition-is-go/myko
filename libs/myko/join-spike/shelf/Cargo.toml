@@ -1,0 +1,16 @@
+[package]
+name = "join-spike-shelf"
+version = "1.0.0"
+edition = "2024"
+description = "Throwaway spike: test types of one of two programs that share a root"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+myko.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+join-spike-project = { path = "../project" }
+
+# A spike follows no lint of the workspace.
+[lints]
