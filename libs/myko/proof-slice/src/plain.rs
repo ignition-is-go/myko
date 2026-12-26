@@ -697,25 +697,19 @@ impl Set {
             return Lies::Counts;
         }
         let bottom = DecisionId::founding(&first.owner);
+        // The one below `at` in all, or the one before it under a root. When
+        // `at` is of another list or names two, nothing tells.
+        let one_down = |at: DecisionId, root: Option<Root>| {
+            let named: BTreeSet<DecisionId> = of(at)
+                .filter(|shown| shown.list == first.list)
+                .filter(|shown| root.is_none_or(|it| it == shown.root))
+                .map(|shown| root.map_or(shown.below, |_| shown.before))
+                .collect();
+            named.first().copied().filter(|_| named.len() == 1)
+        };
         let shows_all = |root: Option<Root>| {
-            let mut at = end;
-            loop {
-                if at == first.list || at == bottom {
-                    return true;
-                }
-                let Some(shown) = of(at).find(|shown| root.is_none_or(|it| it == shown.root))
-                else {
-                    return false;
-                };
-                if shown.list != first.list {
-                    return true;
-                }
-                at = if root.is_some() {
-                    shown.before
-                } else {
-                    shown.below
-                };
-            }
+            std::iter::successors(Some(end), |at| one_down(*at, root))
+                .any(|at| at == first.list || at == bottom)
         };
         if shows_all(None) || of(decision).any(|shown| shows_all(Some(shown.root))) {
             Lies::Out

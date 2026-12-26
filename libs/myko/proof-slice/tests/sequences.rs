@@ -138,6 +138,8 @@ impl Tally {
 struct Wishes {
     list: Option<List>,
     removes: bool,
+    /// The lowest level that it asked for.
+    level: Option<u32>,
     /// Every message that it sent as a proposer. It sends some again.
     sent: BTreeSet<Vec<u8>>,
 }
@@ -189,6 +191,11 @@ struct History<J> {
     values: u64,
     disks_fail: bool,
     tally: Tally,
+}
+
+/// The level that `motion` sets.
+fn major_of(motion: &Motion) -> Option<u32> {
+    motion.levels()?.get().values().copied().max()
 }
 
 fn level(major: u32) -> Outcome<Motion> {
@@ -660,9 +667,8 @@ impl<J: Disk> History<J> {
                 }
                 // Its own wish, which waited while a higher level was decided.
                 Learned::Refused(ProposalRefused::Decision(DecisionRefused::LowersALevel))
-                    if step.outcomes.iter().any(|one| {
-                        matches!(one, Learned::Decided { .. } | Learned::Learned(_))
-                    }) =>
+                    if self.wishes[at].level.is_some()
+                        && self.wishes[at].level < self.level_at(at)? =>
                 {
                     self.tally.one("levels that others raised further");
                 }
@@ -1302,7 +1308,28 @@ impl<J: Disk> History<J> {
         Ok(Motion::from(&draft))
     }
 
+    /// The level that `at` holds as decided.
+    fn level_at(&self, at: usize) -> Outcome<Option<u32>> {
+        let record = format!("{:?}", level(LAST_LEVEL)?.record(self.root));
+        let (_, name) = self.paper[at].last(&record);
+        let leaves = self
+            .decisions
+            .get(name)
+            .into_iter()
+            .flat_map(Decision::leaves);
+        Ok(leaves
+            .filter_map(|leaf| match &leaf.act {
+                Act::Change(change) => major_of(&change.motion),
+                _ => None,
+            })
+            .max())
+    }
+
     fn asks_for(&mut self, at: usize, motion: Motion, off: u64) -> Outcome {
+        if let Some(asked) = major_of(&motion) {
+            let lowest = &mut self.wishes[at].level;
+            *lowest = Some(lowest.map_or(asked, |level| level.min(asked)));
+        }
         let root = self.root;
         let record = format!("{:?}", motion.record(root));
         let version = RecordVersion(self.paper[at].last(&record).0 + off);
