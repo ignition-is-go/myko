@@ -2,7 +2,7 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     num::NonZeroU64,
     path::PathBuf,
     rc::Rc,
@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 use crate::{
     folder::{Born, DataFolder, StartError},
+    forms::{Forms, Kept},
     grouped::{Grouped, Reopen, Shared},
     history::{self, History, Live, Made, Opening, Provider},
     levels::{self, HeldPackages, Readers},
@@ -215,7 +216,8 @@ pub struct Status {
     /// type. Empty until a server has loaded the rows.
     pub undecodable: BTreeMap<String, u64>,
     /// Rows left in the journal because their package is at a major this
-    /// build cannot take them from, by type. Empty until a server has loaded
+    /// build cannot take them from, or because this build does not read them
+    /// exactly, by type. Empty until a server has loaded
     /// the rows.
     pub held: BTreeMap<String, u64>,
     /// Rows that hold a collision, by type, as the last load found them.
@@ -338,6 +340,8 @@ struct NodePersister {
     gate: Arc<Gate>,
     /// Why each held package takes no write.
     held: HeldPackages,
+    /// The rows that take none, by the name of their type.
+    kept: BTreeMap<String, BTreeSet<Arc<str>>>,
 }
 
 /// What the persister and the node's thread share about the disk. Its lock is
@@ -549,6 +553,7 @@ struct Report {
     /// Whether the key file already records the chain.
     marked: bool,
     held: HeldPackages,
+    kept: Kept,
     rows: Vec<Found>,
     history: Arc<History>,
     live: Arc<Live>,
@@ -745,7 +750,10 @@ impl NodeStore {
 
         // In the health for as long as the store is open: the log line of a
         // start scrolls away, and the rows stay out of sight.
-        let held_back = held_back(&report);
+        let held_back = held_back(&report)
+            .into_iter()
+            .chain(report.kept.told())
+            .reduce(|one, two| format!("{one}. {two}"));
         health.set_limited(held_back.clone());
 
         let node = report.node;
@@ -778,6 +786,7 @@ impl NodeStore {
             options,
             gate,
             held: report.held,
+            kept: report.kept.refused(),
         });
         persister.check_what_is_unreadable(&report.history);
         Ok(Self {
@@ -1136,7 +1145,7 @@ fn log_left(
         tracing::error!(
             r#type = %ty,
             rows,
-            "the type is held; its rows were not loaded and stay in the journal"
+            "rows are held; they were not loaded and stay in the journal"
         );
     }
     for (ty, rows) in unregistered {
@@ -1330,8 +1339,19 @@ impl NodePersister {
         if let Some(why) = self.held.get(origin.package) {
             return Err(self.refuse(event, why.clone()));
         }
-        if event.item.get("id").and_then(Value::as_str).is_none() {
+        let Some(id) = event.item.get("id").and_then(Value::as_str) else {
             return Err(self.refuse(event, "the row has no text id".to_owned()));
+        };
+        let kept = self.kept.get(&*event.item_type);
+        if kept.is_some_and(|kept| kept.contains(id)) {
+            return Err(self.refuse(
+                event,
+                format!(
+                    "the store keeps a row {} {id} that this build does not read exactly, and \
+                     does not write over it. The health report says why",
+                    event.item_type
+                ),
+            ));
         }
         history::origin_of(record)
             .map(drop)
@@ -1780,10 +1800,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let (id, key) = (node.id(), node.key());
         let root = Root::Principal(owner);
         node.journal().spill_at(Some(GROUP));
-        let held = levels::settle(&mut node, root, packages)?;
+        let mut forms = Forms::load(node.journal())?;
+        let kept = forms.judge(&mut node, root)?;
+        let held = levels::settle(&mut node, root, packages, (&mut forms, &kept))?;
         node.journal().spill_at(None);
         let newest = head_of(&node, &chain)?;
-        let rows = rows(&node, root, &held)?;
+        let rows = rows(&node, root, &held, &kept)?;
         let source: Arc<str> = host_id_of(&id).to_string().into();
         let opening = Opening {
             folder,
@@ -1791,6 +1813,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             root,
             build,
             packages: packages.clone(),
+            forms,
             host: Arc::clone(&source),
         };
         let history = opening
@@ -1848,6 +1871,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 chain,
                 marked,
                 held,
+                kept,
                 rows,
                 history,
                 live,
@@ -2463,11 +2487,12 @@ fn same_id(id: &str) -> Result<Edit, String> {
 }
 
 /// Every row `node` holds a change of under `root`, as it shows them. `held`
-/// names what this build does not give a server.
+/// and `kept` name what this build does not give a server.
 fn rows<J: Journal>(
     node: &StoreNode<J>,
     root: Root,
     held: &HeldPackages,
+    kept: &Kept,
 ) -> Result<Vec<Found>, StartError> {
     let mut rows = Vec::new();
     for (plain, subject) in node.subjects(root)? {
@@ -2491,7 +2516,8 @@ fn rows<J: Journal>(
         let shown = Row::of(node.fields(root, &ty, subject)?, ty.major);
         let is_here = item_origin(&ty.name).is_some_and(|here| here.package == &*ty.package);
         let now = moves::now(&ty.package, &ty.name);
-        let is_held = held.contains_key(&*ty.package)
+        let is_held = kept.has(&ty, id)
+            || held.contains_key(&*ty.package)
             || now.is_some_and(|(package, _)| held.contains_key(package));
         let row = shown.value().map(|row| {
             if is_held {
@@ -2534,7 +2560,8 @@ fn held_back(report: &Report) -> Option<String> {
     }
     let mut rows: BTreeMap<String, u64> = BTreeMap::new();
     for found in &report.rows {
-        if matches!(found.row, Some(Err(NotLoaded::Held))) {
+        if matches!(found.row, Some(Err(NotLoaded::Held))) && !report.kept.has(&found.ty, &found.id)
+        {
             let count = rows.entry(found.ty.to_string()).or_default();
             *count = count.saturating_add(1);
         }

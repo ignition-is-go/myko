@@ -25,7 +25,7 @@ use crate::{
         engine::{Engine, Moves},
         reference::standing,
     },
-    state::{Shown, State, Subjects},
+    state::{Changed, Forms, Shown, State},
     strict::ProposalRefused,
     tree::Tree,
     verdict::{Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
@@ -119,8 +119,8 @@ pub struct Node<J, S> {
     state: State,
     /// What this program reads.
     build: Build,
-    /// The subjects that no migration of this node writes again.
-    left: Subjects,
+    /// What the holder said of the forms of values.
+    forms: Forms,
     /// The level of each package, rebuilt from the journal at open. It
     /// reads the answer the standing function gave each entry, and judges
     /// nothing itself.
@@ -246,7 +246,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             engine,
             state: State::default(),
             build,
-            left: Subjects::new(),
+            forms: Forms::default(),
             levels: Levels::default(),
             refused: BTreeSet::new(),
             tree: Tree::default(),
@@ -1094,38 +1094,32 @@ impl<J: Journal, S: Signer> Node<J, S> {
         at: At<'_>,
         to: u32,
     ) -> Vec<(TypeName, Subject, Vec<Rewrite>)> {
-        let remake = |ty: &TypeName, field: &str, value: &[u8]| {
-            self.build.upgrade(ty, field, value, to).ok()
-        };
+        let own = ChainId::of(&self.key(), &root);
         self.state
-            .unmigrated((root, package), at, to, &self.left, &remake)
+            .unmigrated((root, package), at, to, (&self.forms, &own))
     }
 
-    /// Has every migration of this node leave these subjects as they are, by
-    /// the package and the name of their type. Their values stay at the major
-    /// they were written at, also when the level rises past it.
-    ///
-    /// It is for values that this program knows to be in another form than its
-    /// readers take. A node that is opened again is told again.
-    pub fn leave_as_they_are(&mut self, subjects: Subjects) {
-        self.left = subjects;
+    /// Tells this node which values are in another form than their major says
+    /// to this program. A node that is opened again is told again.
+    pub fn know_forms(&mut self, forms: Forms) {
+        self.forms = forms;
     }
 
-    /// Whether another node wrote an accepted change of the subject.
+    /// Who wrote the accepted changes of the subject up to the major in `ty`.
     ///
     /// # Errors
     ///
     /// Returns the journal's error once it has failed, as for
     /// [`Node::fields`].
-    pub fn is_from_others(
+    pub fn changed(
         &self,
         root: Root,
         ty: &TypeName,
         subject: &Subject,
-    ) -> Result<bool, JournalError> {
+    ) -> Result<Changed, JournalError> {
         self.running()?;
         let own = ChainId::of(&self.key(), &root);
-        Ok(self.state.has_from_others(root, ty, subject, &own))
+        Ok(self.state.changed(root, ty, subject, &own))
     }
 
     /// The changes a migration has left to write, each with its id. One change

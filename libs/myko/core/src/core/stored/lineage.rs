@@ -233,14 +233,17 @@ impl Linked {
         self.major
     }
 
-    /// The form of `name` that rows at `major` have, as the file states it. For
-    /// a type that is first recorded after `major` it is that one: only a build
-    /// that no release has can have written such a row.
+    /// The form that a row under `name` has at `major`, as the file states it,
+    /// also when its type had another name by then. For a type that is first
+    /// recorded after `major` it is that record: only a build that no release
+    /// has can have written such a row.
     #[must_use]
     pub fn form(&self, name: &str, major: u32) -> Option<Form> {
-        let recorded = self
-            .file
-            .record_at(name, self.counted(major))
+        let major = self.counted(major);
+        let line = self.file.line(name, major);
+        let of_line = line.iter().take_while(|(_, one)| one.major <= major).last();
+        let recorded = of_line
+            .map(|(_, one)| *one)
             .or_else(|| self.file.history(name).into_iter().next())?;
         Some(Form::of(name, &recorded))
     }

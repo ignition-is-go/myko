@@ -1,0 +1,20 @@
+[package]
+name = "fixture-forms"
+version = "3.0.0-next"
+edition = "2024"
+publish = false
+
+[lib]
+path = "../../forms.rs"
+
+[features]
+default = ["next"]
+base = []
+trial = []
+last = []
+next = []
+
+[dependencies]
+myko.workspace = true
+serde.workspace = true
+serde_json.workspace = true

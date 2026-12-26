@@ -222,6 +222,7 @@ impl Reading<'_> {
         let mut rows: Vec<_> = rows.into_iter().collect();
         rows.sort_by_key(|(name, _)| handler_registry.item_parser(name).is_some());
         let registry = StoreRegistry::new();
+        let mut left_out: BTreeMap<String, u64> = BTreeMap::new();
         for (name, ids) in rows {
             let ty = if handler_registry.item_parser(&name).is_some() {
                 Some(self.ty(&name)?)
@@ -239,6 +240,11 @@ impl Reading<'_> {
                 let Some(place) = newest.filter(|place| !place.removal) else {
                     continue;
                 };
+                if self.is_of_another_form(ty.as_ref(), &name, &id, place.number)? {
+                    let left: &mut u64 = left_out.entry(name.clone()).or_default();
+                    *left = left.saturating_add(1);
+                    continue;
+                }
                 let found = match &ty {
                     Some(ty) => self.row(ty, &id, place.number)?.map(|row| (&*name, row)),
                     None => self.earlier_row(&name, &id, place.number)?,
@@ -258,6 +264,13 @@ impl Reading<'_> {
                     }
                 }
             }
+        }
+        for (name, rows) in left_out {
+            tracing::error!(
+                r#type = %name,
+                rows,
+                "a replay leaves out rows that had a form which this build does not read exactly"
+            );
         }
         Ok(Arc::new(registry))
     }

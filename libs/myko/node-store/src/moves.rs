@@ -25,6 +25,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     folder::StartError,
+    forms::Kept,
     grouped::Shared,
     levels::{HeldPackages, at_level, failed, stopped},
     rows::Row,
@@ -64,7 +65,7 @@ pub fn left_behind(packages: &BTreeMap<&'static str, u32>) -> BTreeMap<&'static 
 }
 
 /// Every row under an earlier name. A package that cannot take all of its own
-/// is put in `held`.
+/// is put in `held`. The rows that are `kept` stay where they are.
 ///
 /// # Errors
 ///
@@ -74,6 +75,7 @@ pub fn find<J: Journal, S: Signer>(
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
     held: &mut HeldPackages,
+    kept: &Kept,
 ) -> Result<Vec<Moved>, StartError> {
     let earlier: BTreeMap<_, _> = sources()
         .map(|(package, source)| {
@@ -94,6 +96,9 @@ pub fn find<J: Journal, S: Signer>(
         let (Some((package, source)), Subject::Entity(id)) = (earlier.get(&key), subject) else {
             continue;
         };
+        if kept.has(plain, id) {
+            continue;
+        }
         let (Some(from), Some(linked)) =
             (at_level(node, &root, plain)?, stored::linked().get(package))
         else {

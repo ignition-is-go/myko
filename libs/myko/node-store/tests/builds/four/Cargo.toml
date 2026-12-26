@@ -30,5 +30,6 @@ serde_json.workspace = true
 default = ["early", "split"]
 early = []
 first = []
+forms = []
 mixed = []
 split = []

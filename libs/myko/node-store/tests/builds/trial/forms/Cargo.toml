@@ -1,0 +1,20 @@
+[package]
+name = "fixture-forms"
+version = "2.0.0-trial"
+edition = "2024"
+publish = false
+
+[lib]
+path = "../../forms.rs"
+
+[features]
+default = ["trial"]
+base = []
+trial = []
+last = []
+next = []
+
+[dependencies]
+myko.workspace = true
+serde.workspace = true
+serde_json.workspace = true

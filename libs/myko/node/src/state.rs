@@ -130,6 +130,10 @@ struct SubjectKey {
 }
 
 impl SubjectKey {
+    fn plain(&self) -> PlainType {
+        (Arc::clone(&self.ty.package), Arc::clone(&self.ty.name))
+    }
+
     /// The subject whatever major a change names it at. An edge names its
     /// ends with their types, so their majors are left out too.
     fn new(root: Root, ty: &TypeName, subject: &Subject) -> Self {
@@ -445,13 +449,31 @@ impl Contribution {
     }
 }
 
-/// What a program makes of a value of a type and a field at another major. The
-/// inner `None` says that it has no such field there, and the outer one that
-/// it does not read the value.
-pub type Remake<'a> = &'a dyn Fn(&TypeName, &str, &[u8]) -> Option<Option<Vec<u8>>>;
+/// The package and the name of a type, whatever its major.
+pub type PlainType = (Arc<str>, Arc<str>);
 
-/// Subjects by the package and the name of their type.
-pub type Subjects = BTreeMap<(Arc<str>, Arc<str>), BTreeSet<Subject>>;
+/// What a program knows of the forms of values that their majors do not say.
+/// Two builds can give one major two forms until a release has it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Forms {
+    /// The subjects that no migration writes again. Their values stay at the
+    /// major they were written at, also when the level rises past it.
+    pub left: BTreeMap<PlainType, BTreeSet<Subject>>,
+    /// The number from which on the node's own chain has migrated values in
+    /// the form that this program gives them. One before it is of a migration
+    /// that stopped, and is written again.
+    pub migrated_from: BTreeMap<PlainType, Sequence>,
+}
+
+/// Who changed a subject.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Changed {
+    /// The newest change that the node itself wrote at or below the major it
+    /// was asked for: its number and its major.
+    pub own: Option<(Sequence, u32)>,
+    /// Whether another node wrote one.
+    pub has_others: bool,
+}
 
 /// The merged state of every subject a node holds accepted changes of.
 #[derive(Debug, Default, Clone)]
@@ -805,23 +827,26 @@ impl State {
             .map(|(key, _)| (&key.ty, &key.subject))
     }
 
-    /// Whether a chain other than `own` has an accepted change of the subject.
-    pub fn has_from_others(
-        &self,
-        root: Root,
-        ty: &TypeName,
-        subject: &Subject,
-        own: &ChainId,
-    ) -> bool {
-        self.subjects
-            .get(&SubjectKey::new(root, ty, subject))
-            .is_some_and(|state| {
-                let writes = state.fields.values().flat_map(|held| held.writes.keys());
-                writes
-                    .chain(state.removals.keys())
-                    .filter_map(|entry| self.by_entry.get(entry))
-                    .any(|by| by.at.0 != *own)
-            })
+    /// Who wrote the accepted changes of a subject up to the major in `ty`.
+    /// Those that others replaced play no part.
+    pub fn changed(&self, root: Root, ty: &TypeName, subject: &Subject, own: &ChainId) -> Changed {
+        let mut changed = Changed::default();
+        let Some(state) = self.subjects.get(&SubjectKey::new(root, ty, subject)) else {
+            return changed;
+        };
+        let writes = state.fields.values().flat_map(|held| held.writes.keys());
+        for by in writes
+            .chain(state.removals.keys())
+            .filter_map(|entry| self.by_entry.get(entry))
+            .filter(|by| by.major <= ty.major)
+        {
+            if by.at.0 == *own {
+                changed.own = changed.own.max(Some((by.at.1, by.major)));
+            } else {
+                changed.has_others = true;
+            }
+        }
+        changed
     }
 
     /// The names of the fields this node holds of a subject.
@@ -874,31 +899,29 @@ impl State {
     /// When `to` is the level itself, what is left is each value in an older
     /// shape in a field that has none in the shape of the level.
     ///
-    /// `remake` gives what this program makes of a value at `to`, and `None`
-    /// when it reads it not. A migration that stopped can be of a program that
-    /// made something else of it. That value is outdated too.
-    ///
-    /// The subjects in `left` stay as they are, so nothing is left of them.
+    /// What `forms` says stays as it is has nothing left, and a migrated value
+    /// of `own` that it calls older than this program's form is outdated.
     pub fn unmigrated(
         &self,
         (root, package): (Root, &str),
         at: At<'_>,
         to: u32,
-        left: &Subjects,
-        remake: Remake<'_>,
+        (forms, own): (&Forms, &ChainId),
     ) -> Vec<(TypeName, Subject, Vec<Rewrite>)> {
         self.subjects
             .iter()
             .filter(|(key, _)| key.root == root && &*key.ty.package == package)
             .filter(|(key, _)| {
-                let of_type = left.get(&(Arc::clone(&key.ty.package), Arc::clone(&key.ty.name)));
-                of_type.is_none_or(|left| !left.contains(&key.subject))
+                let left = forms.left.get(&key.plain());
+                left.is_none_or(|left| !left.contains(&key.subject))
             })
             .map(|(key, state)| {
+                let from = forms.migrated_from.get(&key.plain());
+                let from = from.map(|from| (own, *from));
                 let rewrites = state
                     .fields
                     .keys()
-                    .flat_map(|field| self.unmigrated_in(key, state, field, (at, to), remake))
+                    .flat_map(|field| self.unmigrated_in(key, state, field, (at, to), from))
                     .collect::<Vec<_>>();
                 (key.ty.clone(), key.subject.clone(), rewrites)
             })
@@ -912,7 +935,7 @@ impl State {
         state: &SubjectState,
         field: &str,
         (at, to): (At<'_>, u32),
-        remake: Remake<'_>,
+        from: Option<(&ChainId, Sequence)>,
     ) -> Vec<Rewrite> {
         // NOTE(ts): only the voters replace what they decided. It is shown as
         // it was written, and holds no level back.
@@ -936,21 +959,14 @@ impl State {
             else {
                 continue;
             };
+            let is_of_another_form =
+                from.is_some_and(|(own, from)| by.at.0 == *own && by.at.1 < from);
             let mut is_current = false;
             let mut is_known = false;
             for named in by.names_in(field) {
-                if let Some(source) = sources.iter().find(|source| source.entry == named) {
-                    let is_made_here = source.value.as_ref().is_none_or(|value| {
-                        let ty = TypeName {
-                            major: source.major,
-                            ..key.ty.clone()
-                        };
-                        remake(&ty, field, value).is_some_and(|made| made == ahead.value)
-                    });
-                    if is_made_here {
-                        is_current = true;
-                        migrated.insert(named);
-                    }
+                if !is_of_another_form && sources.iter().any(|source| source.entry == named) {
+                    is_current = true;
+                    migrated.insert(named);
                 }
                 // The source is at the level or below. Every other name is of
                 // a migrated value above it.

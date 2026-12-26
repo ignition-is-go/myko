@@ -1026,6 +1026,30 @@ impl View {
         Ok(newest)
     }
 
+    /// The entries that change the row, up to `until`, the newest first, each
+    /// with whether a migration wrote it. It stops when `each` says so.
+    pub fn writers(
+        &self,
+        (package, ty): (&str, &str),
+        id: &str,
+        until: u64,
+        mut each: impl FnMut(u64, bool) -> Result<bool, Fault>,
+    ) -> Result<(), Fault> {
+        let ty = &*format!("{package}/{ty}");
+        let entries = self.table(ENTRIES)?;
+        for found in entries
+            .range((ty, id, 0)..=(ty, id, until))
+            .map_err(fault)?
+            .rev()
+        {
+            let (key, value) = found.map_err(fault)?;
+            if !each(key.value().2, value.value().1 & MIGRATED != 0)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Every row, by type and id.
     pub fn rows(&self, mut each: impl FnMut(&str, &str) -> Result<(), Fault>) -> Result<(), Fault> {
         for row in self.table(ROWS)?.iter().map_err(fault)? {

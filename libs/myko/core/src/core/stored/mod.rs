@@ -106,7 +106,7 @@ mod release;
 mod shape;
 
 pub use check::{check_crate, problems, without_file};
-pub use form::{Again, Between, Form, dropped};
+pub use form::{Again, Between, Form};
 pub use lineage::{Linked, Source, Unread, linked, read_row, sources};
 use serde_json::Value;
 pub use shape::{Body, Field, Probe, Probed, ProbedValue, Shapes, Stored};

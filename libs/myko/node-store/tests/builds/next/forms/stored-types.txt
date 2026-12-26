@@ -1,0 +1,47 @@
+# The stored types of this crate, for each major at which one changed.
+# After a change run:  MYKO_STORED_TYPES=write cargo test --test stored_types
+# A major that was released is never edited.
+
+major 3
+
+at 3
+released in 3.0.0, sealed 04e8023b-f7e6-5416-b100-6b88ba56dce5
+stored Grown
+  id: string
+  name: string
+  other: string?
+  third: string?
+stored Late
+  id: string
+  text: string
+
+at 2
+released in 2.0.0, sealed b50d8be0-4cb7-5d6e-8ad5-708be981973b
+stored Grown
+  id: string
+  name: string
+  other: string?
+stored Timed
+  id: string
+  wait: custom "microseconds" as 3
+stored Typed
+  id: string
+  size: f64
+
+at 1
+released before this file, sealed 41f7b777-669a-560c-bf9a-2c374160f4c6
+stored First
+  id: string
+  text: string
+stored Grown
+  id: string
+  name: string
+stored Same
+  id: string
+  note: string
+stored Timed
+  id: string
+  wait: custom "seconds" as 3
+stored Typed
+  id: string
+  size: i64

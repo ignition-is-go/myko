@@ -28,12 +28,17 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use myko::stored::{self, Linked, Unread};
-use myko_entry::{Motion, Root, Signer, TypeName};
+use myko_entry::{ChainId, Motion, Root, Signer, TypeName};
 use myko_journal::Journal;
 pub use myko_node::Upgrade;
 use myko_node::{Build, LevelReading, LevelRefused, Lift, Node, Outcome, WriteError};
 
-use crate::{folder::StartError, grouped::Shared, moves};
+use crate::{
+    folder::StartError,
+    forms::{Forms, Kept},
+    grouped::Shared,
+    moves,
+};
 
 /// What reads the values of an older major, for a package that has no
 /// `stored-types.txt`: for each package and major, the function that gives a
@@ -156,7 +161,8 @@ fn unfit(package: &str) -> Option<String> {
 }
 
 /// Brings the level of each package to the major this build writes it at,
-/// where it can, and returns why each other package is held.
+/// where it can, and returns why each other package is held. The rows that are
+/// `kept` stay at the major they have.
 ///
 /// What it wrote is durable when it returns. It can be stopped at any point:
 /// the next open goes on from there, and nothing of a rewrite shows before
@@ -169,11 +175,15 @@ pub fn settle<J: Journal, S: Signer>(
     node: &mut Node<Shared<J>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
+    (forms, kept): (&mut Forms, &Kept),
 ) -> Result<HeldPackages, StartError> {
     let mut held = in_the_way(node, root, packages)?;
     // Found out before anything is written, so that a package whose rows
     // cannot all come along keeps the level it has.
-    moves::find(node, root, packages, &mut held)?;
+    moves::find(node, root, packages, &mut held, kept)?;
+    let top = node.journal().top(&ChainId::of(&node.key(), &root))?;
+    let next = top.map_or(1, |top| top.get().saturating_add(1));
+    forms.begin(node, root, (packages, &held), next, kept)?;
 
     let mut raises = BTreeMap::new();
     let mut done = Vec::new();
@@ -230,7 +240,7 @@ pub fn settle<J: Journal, S: Signer>(
         tracing::warn!(package, from, to, changes, "raised the package's level");
     }
 
-    let found = moves::find(node, root, packages, &mut held)?;
+    let found = moves::find(node, root, packages, &mut held, kept)?;
     moves::write(node, root, packages, found)?;
     node.journal().flush()?;
     Ok(held)

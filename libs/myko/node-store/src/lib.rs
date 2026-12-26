@@ -151,6 +151,7 @@
 #![forbid(unsafe_code)]
 
 mod folder;
+mod forms;
 mod grouped;
 mod history;
 mod levels;

@@ -178,6 +178,11 @@ impl<J: Journal> Grouped<J> {
         Ok(std::mem::take(&mut *self.untold.borrow_mut()))
     }
 
+    /// Stores `notes`, and all that waits with them.
+    pub(crate) fn note(&self, notes: Vec<NoteEdit>) -> Result<(), JournalError> {
+        self.flush_noted(notes)
+    }
+
     fn flush_noted(&self, notes: Vec<NoteEdit>) -> Result<(), JournalError> {
         let batch = self.waiting.borrow().batch.clone();
         if batch.is_empty() && notes.is_empty() {

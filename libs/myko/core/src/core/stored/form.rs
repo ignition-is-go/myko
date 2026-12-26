@@ -85,6 +85,34 @@ impl Form {
         })
     }
 
+    /// The first field of `row` with a value that a type of this form does not
+    /// read. It is asked of a row whose own form nobody states, as of one that
+    /// another node wrote. `again` is what the type writes once it has read
+    /// the row. Without it, only the fields of the type itself are looked at,
+    /// and none when others are among them.
+    #[must_use]
+    pub fn unread(&self, row: &Row, again: Option<&Row>) -> Option<String> {
+        let parts = Parts::of(self.shape()?);
+        if !parts.has_rest {
+            let is_unknown = |name: &&String| !parts.fields.contains_key(name.as_str());
+            let mut names = row.iter().filter(|(_, value)| !value.is_null());
+            if let Some((name, _)) = names.find(|(name, _)| is_unknown(name)) {
+                return Some(name.clone());
+            }
+        }
+        // A part that the form has was left out for what it holds, or is under
+        // its other name.
+        let inside = self.section.types.values().flat_map(|def| &def.lines);
+        let known: BTreeSet<_> = inside.filter_map(|line| Def::name_of(line)).collect();
+        row.iter().find_map(|(name, value)| match again?.get(name) {
+            Some(again) => dropped(value, again, &known).map(|inner| format!("{name}.{inner}")),
+            None => {
+                let is_known = parts.fields.contains_key(name) || known.contains(name);
+                (!is_known && !value.is_null()).then(|| name.clone())
+            }
+        })
+    }
+
     /// Whether both describe the same rows.
     #[must_use]
     pub fn is_same_as(&self, other: &Self) -> bool {
@@ -200,14 +228,14 @@ impl<'a> Between<'a> {
         })
     }
 
-    /// Whether what `row` lacks is nothing that the form it was written in
-    /// says of it, or is alike in both.
-    fn lacks_nothing(&self, row: &Row) -> bool {
+    /// Whether each field that `row` lacks means the same in both. One that the
+    /// type does not have any more means nothing: no value of it is stored.
+    fn lacks_alike(&self, row: &Row) -> bool {
         (self.is_rest_alike || !self.then.has_rest)
-            && self
-                .then
-                .absent(row)
-                .all(|name| self.is_head_alike && self.alike.contains(name))
+            && self.then.absent(row).all(|name| {
+                !self.now.fields.contains_key(self.now.target(name))
+                    || self.is_head_alike && self.alike.contains(name)
+            })
     }
 
     /// Whether the value of `row` under `name` is read without a look at it.
@@ -215,9 +243,18 @@ impl<'a> Between<'a> {
         let is_known = |parts: &Parts<'_>| parts.fields.contains_key(name);
         if is_known(&self.then) || is_known(&self.now) {
             self.alike.contains(name) && self.alike.contains(self.then.target(name))
+        } else if self.then.has_rest || self.now.has_rest {
+            self.is_rest_alike
         } else {
-            self.then.has_rest && self.is_rest_alike
+            // Neither has it, so both do the same with it.
+            self.is_head_alike
         }
+    }
+
+    /// Whether `value` says that a field which the type does not have any more
+    /// was empty, so nothing is lost with it.
+    fn is_nothing(&self, name: &str, value: &Value) -> bool {
+        value.is_null() && !self.now.has_rest && !self.now.fields.contains_key(name)
     }
 
     /// Whether `row` is in both forms, as far as they alone say. It is asked
@@ -227,8 +264,10 @@ impl<'a> Between<'a> {
     pub fn is_in_both(&self, row: &Row) -> bool {
         let needed: BTreeSet<_> = self.now.shape.def.needed().collect();
         self.is_head_alike
-            && row.keys().all(|name| self.is_alike(name))
-            && self.lacks_nothing(row)
+            && row
+                .iter()
+                .all(|(name, value)| self.is_alike(name) || self.is_nothing(name, value))
+            && self.lacks_alike(row)
             && self
                 .now
                 .absent(row)
@@ -239,9 +278,10 @@ impl<'a> Between<'a> {
     /// has read it.
     #[must_use]
     pub fn is_read_exactly(&self, row: &Row, again: &Row) -> bool {
-        self.lacks_nothing(row)
+        self.lacks_alike(row)
             && row.iter().all(|(name, value)| {
                 self.is_alike(name)
+                    || self.is_nothing(name, value)
                     || !self.restated.contains(name)
                         && again
                             .get(self.now.target(name))
@@ -324,27 +364,26 @@ fn is_same_value(one: &Value, two: &Value) -> bool {
     }
 }
 
-/// The first field with a value in `stored` that `again` does not have, at any
-/// depth. It is asked of a row whose form nobody states, as of one that another
-/// node wrote.
-#[must_use]
-pub fn dropped(stored: &Value, again: &Value) -> Option<String> {
+/// The first part with a value in `stored` that `again` does not have, at any
+/// depth, and that is not among the `known`.
+fn dropped(stored: &Value, again: &Value, known: &BTreeSet<String>) -> Option<String> {
     match (stored, again) {
         (Value::Object(stored), Value::Object(again)) => {
             stored
                 .iter()
                 .find_map(|(name, value)| match again.get(name) {
-                    Some(again) => dropped(value, again).map(|inner| format!("{name}.{inner}")),
-                    None => (!value.is_null()).then(|| name.clone()),
+                    Some(again) => {
+                        dropped(value, again, known).map(|inner| format!("{name}.{inner}"))
+                    }
+                    None => (!value.is_null() && !known.contains(name)).then(|| name.clone()),
                 })
         }
         (Value::Array(stored), Value::Array(again)) => {
             stored.iter().enumerate().find_map(|(at, one)| {
-                let is_kept = |again: &Value| dropped(one, again).is_none();
-                if again.get(at).is_some_and(is_kept) || again.iter().any(is_kept) {
-                    return None;
-                }
-                Some(at.to_string())
+                let is_whole = |again: &Value| dropped(one, again, known).is_none();
+                // A set comes back in any order.
+                let is_there = again.get(at).is_some_and(is_whole) || again.iter().any(is_whole);
+                (!is_there).then(|| at.to_string())
             })
         }
         _ => None,

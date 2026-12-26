@@ -1,0 +1,32 @@
+[workspace]
+
+[workspace.dependencies]
+myko = { path = "../../../../core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[package]
+name = "fixture-build-base"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "fixture-build-base"
+path = "../driver.rs"
+
+[dependencies]
+fixture-forms = { path = "forms" }
+myko.workspace = true
+myko-auth = { path = "../../../../auth" }
+myko-node-store = { path = "../../.." }
+myko-server = { path = "../../../../server", default-features = false }
+serde_json.workspace = true
+
+[features]
+default = ["forms"]
+early = []
+first = []
+forms = []
+mixed = []
+split = []
