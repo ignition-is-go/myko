@@ -226,9 +226,13 @@ impl Backlog {
             .map_or(0, |index| index.saturating_add(1))
     }
 
-    /// When the first item got its place.
-    pub fn oldest(&self) -> Option<Instant> {
-        self.items.front().map(|(item, _)| item.at)
+    /// Since when a flush could end somewhere. It could not before the end of
+    /// a whole that takes long, and the command that wrote it ends soon after.
+    pub fn could_end_since(&self) -> Option<Instant> {
+        let mut items = self.items.iter();
+        items
+            .find(|(_, cut)| *cut != Cut::Never)
+            .map(|(item, _)| item.at)
     }
 
     pub fn pop(&mut self) -> Option<(Item, Cut)> {

@@ -3027,9 +3027,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 self.target = self.backlog.until(Cut::Clean);
                 if self.target == 0
                     && let through @ 1.. = self.backlog.until(Cut::Through)
-                    && let Some(oldest) = self.backlog.oldest()
+                    && let Some(since) = self.backlog.could_end_since()
                 {
-                    until = oldest.checked_add(self.gap);
+                    until = since.checked_add(self.gap);
                     if until.is_none_or(|until| until <= Instant::now()) {
                         self.target = through;
                     }

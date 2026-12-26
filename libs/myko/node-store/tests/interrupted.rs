@@ -516,6 +516,14 @@ fn half_deletes() -> usize {
         assert_eq!(counts(&life), gone, "{end}");
         assert_eq!(&*listed[0].transaction_id, "gone");
         assert_eq!(listed[0].rows.len(), 2 + 3 * MANY, "{end}");
+        // Another crash, while this start removed the rest.
+        for new in life.control.ends() {
+            let cut = end + new;
+            let again = life.crash_at(cut, "interrupted-delete-again");
+            assert_eq!(counts(&again), gone, "{end} {cut}");
+            assert_eq!(again.only(), listed[0], "{end} {cut}");
+            again.close();
+        }
         // One more start changes nothing.
         let life = life.restart();
         assert_eq!(life.only(), listed[0]);

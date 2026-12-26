@@ -51,7 +51,7 @@ fn made_by(user: &str, tx: &str, mut event: MEvent) -> EventRecord {
 fn a_command_that_runs_holds_up_nobody_and_a_close_waits_for_it() {
     let (store, control, path) = open("kept-through", PATIENT);
     let persister = store.persister();
-    let ((), unstored) = Operation::run(|| {
+    let (closed, unstored) = Operation::run(|| {
         persister.persist(note("a1")).unwrap();
         // It can flush what it wrote itself.
         store.flush().unwrap();
@@ -73,8 +73,10 @@ fn a_command_that_runs_holds_up_nobody_and_a_close_waits_for_it() {
         let closed = spawn(move || closing.close());
         assert!(closed.recv_timeout(Duration::from_millis(300)).is_err());
         persister.persist(note("a3")).unwrap();
+        closed
     });
     unstored.wait().unwrap();
+    closed.recv_timeout(LIMIT).unwrap().unwrap();
     store.close().unwrap();
     assert_eq!(control.ids(), ["a1", "a2", "b", "a3"]);
     drop((persister, store));
@@ -107,6 +109,32 @@ fn a_flush_does_not_go_through_a_whole() {
         assert_eq!(control.ids(), ["before", "w1", "w2"]);
     });
     unstored.wait().unwrap();
+    drop(persister);
+    close(store, &path);
+}
+
+/// A flush could not end before the end of the whole, so it looks for a gap from
+/// there on. The command ends soon after, and all of it is one commit.
+#[test]
+fn a_command_whose_whole_takes_long_is_one_commit() {
+    let options = StoreOptions {
+        gap: Duration::from_millis(500),
+        ..PATIENT
+    };
+    let (store, control, path) = open("kept-long-whole", options);
+    let before = store.status().commits;
+    let persister = store.persister();
+    let ((), unstored) = Operation::run(|| {
+        persister.begin_whole();
+        persister.persist(note("w1")).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        persister.persist(note("w2")).unwrap();
+        persister.end_whole(None).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    });
+    unstored.wait().unwrap();
+    assert_eq!(control.ids(), ["w1", "w2"]);
+    assert_eq!(store.status().commits, before + 1);
     drop(persister);
     close(store, &path);
 }

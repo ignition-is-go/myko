@@ -365,10 +365,11 @@ fn a_batch_that_is_built_in_two_tries_has_each_write_once() {
     let from = control.committed();
     control.set(|disk| disk.reads_left = None);
     until("the store did not go on", || store.flush().is_ok());
-    let held = common::changed_ids(&control.records());
     assert!(control.committed() > from);
-    assert!(held.ends_with(&ids.map(str::to_owned)), "{held:?}");
-    assert_eq!(held.iter().filter(|id| *id == "b1").count(), 1);
+    // The first one is of the start.
+    let held = common::changed_ids(&control.records());
+    let held: Vec<_> = held.into_iter().filter(|id| id != "theirs").collect();
+    assert_eq!(held, ["mine", "b1", "b2", "mine", "b3"]);
     store.close().unwrap();
     drop((persister, store));
     std::fs::remove_dir_all(&path).unwrap();

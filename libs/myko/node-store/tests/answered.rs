@@ -223,12 +223,11 @@ fn a_node_whose_thread_is_gone_answers_everybody_who_waits() {
     std::fs::remove_dir_all(&path).unwrap();
 }
 
-/// One command, one commit. The first one writes a row and still runs when
-/// others end.
+/// The first one writes a row and still runs when others end, also those that
+/// write the same row. The disk has all of it in the order it was made.
 #[test]
-fn the_rows_of_an_operation_are_in_one_commit_and_only_its_followers_wait() {
-    let (store, control, path) = open("answered-one-commit", StoreOptions::default());
-    let founding = control.committed();
+fn who_writes_a_row_after_a_command_that_runs_is_answered_and_stored_after_it() {
+    let (store, control, path) = open("answered-one-order", StoreOptions::default());
     let persister = store.persister();
     let (go, goes) = flume::bounded::<()>(1);
     let (began, begins) = flume::bounded::<()>(1);
@@ -242,67 +241,25 @@ fn the_rows_of_an_operation_are_in_one_commit_and_only_its_followers_wait() {
         unstored.wait()
     });
     begins.recv().unwrap();
-    // Another row waits for nobody, whether somebody asks or not.
     ok(&operate(&store, vec![note("beside")]));
-    store.persister().persist(note("live")).unwrap();
-    control.until_committed(founding + 2);
-    assert_eq!(control.ids(), ["beside", "live"]);
-    // It must not come before what the row had.
-    let follows = operate(&store, vec![titled("shared", "second"), note("with it")]);
+    assert_eq!(control.ids(), ["shared", "beside"]);
     // Nobody asks about this one, and it keeps its place all the same.
-    let persister = store.persister();
-    persister.persist(titled("shared", "third")).unwrap();
-    waits(&follows);
-    assert_eq!(control.ids(), ["beside", "live"]);
-    let commits = store.status().commits;
-    go.send(()).unwrap();
-    assert_eq!(first.recv_timeout(LIMIT), Ok(Ok(())));
-    ok(&follows);
-    assert_eq!(store.status().commits, commits + 1);
+    store.persister().persist(note("live")).unwrap();
+    ok(&operate(
+        &store,
+        vec![titled("shared", "second"), note("with it")],
+    ));
     assert_eq!(
         control.ids(),
-        [
-            "beside", "live", "shared", "shared", "with it", "shared", "own"
-        ]
+        ["shared", "beside", "live", "shared", "with it"]
     );
-    close(store, &path);
-}
-
-#[test]
-fn an_operation_waits_for_one_that_runs_on_no_longer_than_the_limit() {
-    let options = StoreOptions {
-        flush_limit: Some(Duration::from_millis(600)),
-        ..StoreOptions::default()
-    };
-    let (store, control, path) = open("answered-behind", options);
-    let persister = store.persister();
-    let ((), unstored) = Operation::run(|| {
-        persister.persist(titled("shared", "first")).unwrap();
-        let follows = {
-            let store = Arc::clone(&store);
-            spawn(move || operate(&store, vec![titled("shared", "second")]))
-        };
-        let follows = follows.recv_timeout(LIMIT).unwrap();
-        // Others are stored all the time, and that gives it no more time.
-        let began = Instant::now();
-        let answer = loop {
-            let beside = Arc::clone(&store);
-            let beside = spawn(move || operate(&beside, vec![note("beside")]));
-            ok(&beside.recv_timeout(LIMIT).unwrap());
-            if let Ok(answer) = follows.try_recv() {
-                break answer;
-            }
-            assert!(began.elapsed() < LIMIT, "it has no answer");
-        };
-        let Err(NotStored::Unknown(why)) = answer else {
-            panic!("{answer:?}");
-        };
-        assert!(why.contains("has not ended"), "{why}");
-        assert!(!control.ids().contains(&"shared".to_owned()));
-    });
-    ok(&answer_of(unstored));
-    let ids = control.ids();
-    assert_eq!(ids.iter().filter(|id| *id == "shared").count(), 2);
+    assert!(first.is_empty(), "it was answered before its end");
+    go.send(()).unwrap();
+    assert_eq!(first.recv_timeout(LIMIT), Ok(Ok(())));
+    assert_eq!(
+        control.ids(),
+        ["shared", "beside", "live", "shared", "with it", "own"]
+    );
     close(store, &path);
 }
 
