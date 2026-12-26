@@ -1270,13 +1270,13 @@ fn a_slow_source_is_not_at_fault() -> Outcome {
 }
 
 /// What the limits that a caller gets by default leave a slow source. Below
-/// about 400 bytes for a reply it gets through one entry with each. Of these 200
-/// name the last entry that it speaks of, and 200 the one before the first.
+/// about 300 bytes for a reply it gets through one entry with each. Naming the two
+/// entries that say which branch it speaks of takes most of that.
 #[test]
 fn by_default_only_a_source_with_hardly_any_room_is_too_slow() -> Outcome {
     let (mut w, b, honest) = far_ahead(1_100)?;
     let disk = w.mesh.snapshot(b)?;
-    for (room, is_slow) in [(90, true), (390, true), (400, false), (16_384, false)] {
+    for (room, is_slow) in [(90, true), (200, true), (300, false), (16_384, false)] {
         w.mesh.roll_back(b, disk.clone())?;
         let limits = Limits::default();
         let (replies, end) = walk_slowly(&mut w, [b, honest], limits, room, usize::MAX)?;

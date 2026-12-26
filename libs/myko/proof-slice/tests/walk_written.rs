@@ -530,8 +530,9 @@ fn branch(w: &World, writer: &Writer, by: Who, place: Place, value: &[u8]) -> Ou
 #[test]
 fn what_is_said_by_number_is_said_of_one_branch() -> Outcome {
     for headers_first in [false, true] {
-        // How many entries the two branches share.
-        for shared in [0, 2] {
+        // How many entries the two branches share, and how many follow in the one
+        // that the receipt names. With two both end at the same number.
+        for (shared, longer) in [(0, 4), (2, 4), (0, 2), (2, 2)] {
             let (mut w, [a, b]) = World::pair()?;
             let liar = guest(&mut w, a, "liar")?;
             let one = Part::subject(&note(), &Subject::Entity("a".into()));
@@ -558,7 +559,7 @@ fn what_is_said_by_number_is_said_of_one_branch() -> Outcome {
                 place = Place::Next(Link::after(&head_of(&entry)?).ok_or("a number")?);
                 other.push(entry);
             }
-            for _ in 0..4 {
+            for _ in 0..longer {
                 writer.write(&mut w, &[a], "z")?;
             }
             let receipt = w.mesh.receipt(a, w.project)?;
@@ -598,7 +599,7 @@ fn what_is_said_by_number_is_said_of_one_branch() -> Outcome {
                     .filter(|record| ids.contains(&record.header().id()))
                     .count())
             };
-            let name = format!("headers first {headers_first}, {shared} shared");
+            let name = format!("headers first {headers_first}, {shared} shared, {longer} more");
             if headers_first {
                 give(&mut w)?;
             }
@@ -784,5 +785,107 @@ fn to_get_past_a_header_that_is_held_is_a_step() -> Outcome {
     }
     assert!(replies > 30, "{replies} {:?}", walk.end());
     assert_eq!(walk.end(), Some(End::Through));
+    Ok(())
+}
+
+/// The chain of a writer that is nothing to `b`, as `to` holds it: `count` more
+/// entries, a receipt of `by` that names the last one, and the receipt at `b`.
+fn grow(w: &mut World, writer: &mut Writer, by: Who, b: Who, count: usize) -> Outcome {
+    for _ in 0..count {
+        writer.write(w, &[by], "z")?;
+    }
+    let receipt = w.mesh.receipt(by, w.project)?;
+    w.mesh.relay(by, b, &receipt.header().chain(), None)?;
+    Ok(())
+}
+
+/// Headers of a chain are held, and a receipt names an entry further on that is
+/// not. The source says something of both, and each is noted.
+#[test]
+fn what_is_held_and_what_comes_after_it_are_both_explained() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let one = Part::subject(&note(), &Subject::Entity("a".into()));
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    w.mesh.node_mut(b)?.want(w.project, [one.clone()])?;
+    let mut writer = Writer::new(&mut w, a, 9)?;
+    w.mesh.walk(a, b, w.project)?;
+    let grant = w.mesh.node(a)?.journal().entry(&writer.grant)?;
+    let grant = grant.ok_or("the grant")?.durable().clone().stored_bytes();
+    w.mesh.node_mut(b)?.receive(&grant)?;
+    for _ in 0..3 {
+        writer.write(&mut w, &[a], "z")?;
+        let last = writer.last.clone().ok_or("written")?;
+        w.mesh.deliver_header(b, &last)?;
+    }
+    grow(&mut w, &mut writer, a, b, 4)?;
+    assert!(!w.mesh.node(b)?.gaps(&w.project, &one)?.is_empty());
+    w.mesh.walk(a, b, w.project)?;
+    assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
+    Ok(())
+}
+
+/// A walk is told of the first numbers of a chain. Then the chain grows, and a
+/// later receipt names an entry further on. What was told still counts, since the
+/// source shows that both ends are of one branch.
+#[test]
+fn what_was_told_goes_on_when_the_chain_grows() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let one = Part::subject(&note(), &Subject::Entity("a".into()));
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    w.mesh.node_mut(b)?.want(w.project, [one.clone()])?;
+    let mut writer = Writer::new(&mut w, a, 9)?;
+    w.mesh.walk(a, b, w.project)?;
+    grow(&mut w, &mut writer, a, b, 10)?;
+    let few = Limits {
+        idle: 3,
+        ..Limits::default()
+    };
+    let source = w.mesh.node(a)?.key();
+    let slowly = |w: &mut World| -> Outcome<Option<End>> {
+        let mut walk = w.mesh.node(b)?.walk_within(w.project, source, few)?;
+        while w.mesh.step(&mut walk, a, b, 1, |_| ())?.is_some() {}
+        Ok(walk.end())
+    };
+    let Some(End::Slow { left: first, .. }) = slowly(&mut w)? else {
+        return Err("the first walk is slow".into());
+    };
+    grow(&mut w, &mut writer, a, b, 6)?;
+    let Some(End::Slow { left, .. }) = slowly(&mut w)? else {
+        return Err("the second walk is slow".into());
+    };
+    assert!(left < first + 6, "{left} of {first} and 6");
+    w.mesh.walk(a, b, w.project)?;
+    assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
+    Ok(())
+}
+
+/// Two nodes of the owner hold two branches of one chain, and each names the end
+/// of its own in a receipt. What the one said of its branch does not stand in the
+/// way of what the other says.
+#[test]
+fn what_was_told_of_one_branch_gives_way_to_another() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let one = Part::subject(&note(), &Subject::Entity("a".into()));
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    w.mesh.node_mut(b)?.want(w.project, [one.clone()])?;
+    w.mesh.node_mut(c)?.want(w.project, [Part::All])?;
+    let mut writer = Writer::new(&mut w, a, 9)?;
+    let mut other = Writer::new(&mut w, a, 9)?;
+    other.grant = writer.grant;
+    w.mesh.walk(a, c, w.project)?;
+    w.mesh.walk(a, b, w.project)?;
+    grow(&mut w, &mut writer, a, b, 4)?;
+    w.mesh.walk(a, b, w.project)?;
+    assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
+    // The other branch differs from the first entry on.
+    for id in ["y", "y", "y", "y", "y", "y", "y"] {
+        other.write(&mut w, &[c], id)?;
+    }
+    grow(&mut w, &mut other, c, b, 1)?;
+    assert!(!w.mesh.node(b)?.gaps(&w.project, &one)?.is_empty());
+    for _ in 0..2 {
+        w.mesh.walk(c, b, w.project)?;
+    }
+    assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
     Ok(())
 }

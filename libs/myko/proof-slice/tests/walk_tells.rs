@@ -1224,3 +1224,45 @@ fn what_an_answer_lacks_does_not_follow_another_root() -> Outcome {
     }
     Ok(())
 }
+
+/// A node of the owner copies the root of a lender and holds its offer. Another
+/// one that does not is given the offer. It asks nothing about the lender, and
+/// the offer is no gap, since it lets nobody act. Once the owner accepted it, the
+/// other node asks who the lender is.
+#[test]
+fn an_offer_is_asked_about_once_the_owner_accepted_it() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let owners = Root::Principal(w.owner);
+    let (node, lender, founding) = person(&mut w)?;
+    w.join(node)?;
+    let offer = w.mesh.lend(node, w.owner)?;
+    for who in [a, b] {
+        w.mesh.node_mut(who)?.want(owners, [Part::All])?;
+    }
+    w.mesh
+        .node_mut(a)?
+        .want(Root::Principal(lender), [Part::All])?;
+    w.mesh.deliver(a, &founding)?;
+    assert_eq!(w.mesh.deliver(a, &offer)?, Verdict::Accepted);
+    let source = w.mesh.node(a)?.key();
+    let offered = offer.header().id();
+    for is_accepted in [false, true] {
+        if is_accepted {
+            w.mesh.accept_lending(a, &offer)?;
+        }
+        let mut walk = w.mesh.node(b)?.walk(owners, source)?;
+        let mut is_asked = false;
+        let look = |ask: &mut Ask| {
+            is_asked |= matches!(ask, Ask::Named { rests, .. } if rests.contains(&offered));
+        };
+        let (mesh, mut look) = (&mut w.mesh, look);
+        while mesh.step(&mut walk, a, b, ROOM, &mut look)?.is_some() {}
+        assert_eq!(walk.end(), Some(End::Through));
+        let node = w.mesh.node(b)?;
+        assert_eq!(node.missing(&owners)?, [], "{is_accepted}");
+        let verdict = node.verdict_of(&offered)?;
+        assert_eq!(is_asked, is_accepted);
+        assert_eq!(verdict == Some(Verdict::Accepted), is_accepted);
+    }
+    Ok(())
+}

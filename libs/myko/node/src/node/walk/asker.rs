@@ -1723,8 +1723,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 head,
                 ..known.clone()
             },
-            _ if has_held || from == Sequence::FIRST => Told::of(head),
-            _ => return None,
+            // Of a branch that may leave what is held earlier it says nothing of
+            // the first numbers. So nothing is noted then.
+            _ => Told::of(head),
         };
         if has_held {
             // What is held answers for itself.
