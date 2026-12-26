@@ -458,23 +458,23 @@ impl Forms {
                 }
             }
         }
-        let mut notes = Vec::new();
+        let mut edits = Vec::new();
         for ty in &noted {
             let eras = self.noted.get(ty).into_iter().flatten();
             let eras: Vec<Noted> = eras
                 .map(|era| (era.from, era.major, era.form.to_string()))
                 .collect();
-            notes.push((named_of(FORM, ty), serde_json::to_vec(&eras)));
+            edits.push((named_of(FORM, ty), serde_json::to_vec(&eras)));
             // Its rows are not looked at again once this is stored.
             if let Some(lost) = kept.lost.get(ty) {
-                notes.push((named_of(LOST, ty), serde_json::to_vec(lost)));
+                edits.push((named_of(LOST, ty), serde_json::to_vec(lost)));
             }
         }
         let opened = (FORMAT, BUILD.to_owned());
         if opened_by(node.journal())?.as_ref() != Some(&opened) {
-            notes.push((named(OPENED), serde_json::to_vec(&opened)));
+            edits.push((named(OPENED), serde_json::to_vec(&opened)));
         }
-        let edits = notes
+        let edits = edits
             .into_iter()
             .map(|(name, value)| {
                 let value = value.map_err(|error| StartError::Level(error.to_string()))?;
@@ -530,10 +530,11 @@ fn unread(linked: &Linked, ty: &PlainType, level: u32, row: &Map<String, Value>)
     let reads = Again::of(&ty.0, &ty.1).filter(|_| linked.major() == Some(level));
     // One that does not decode is said to be so by the load.
     let again = reads.map(|reads| move || reads.row(row).ok());
-    let again = again
-        .as_ref()
-        .map(|again| again as &dyn Fn() -> Option<Map<String, Value>>);
-    linked.form(&ty.1, level)?.unread(row, again)
+    let form = linked.form(&ty.1, level)?;
+    again.as_ref().map_or_else(
+        || form.unread(row, None),
+        |again| form.unread(row, Some(again)),
+    )
 }
 
 impl KeptType {

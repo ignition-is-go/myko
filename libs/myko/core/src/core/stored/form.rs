@@ -563,6 +563,15 @@ mod tests {
         ));
     }
 
+    /// A row can have what its own form does not know. Nobody can say then that
+    /// it means what the author states now.
+    #[test]
+    fn words_for_what_the_form_of_a_row_does_not_know_are_never_exact() {
+        let now = ["id: string", "wait: custom \"minutes\" as 3"];
+        let row = json!({ "id": "a", "wait": 3 });
+        assert!(!is_exact(&["id: string"], &now, row.clone(), row));
+    }
+
     /// What a row lacks is read from a default, and that is of the form too.
     #[test]
     fn a_default_that_changed_counts_for_a_row_that_lacks_the_field() {
@@ -626,10 +635,11 @@ mod tests {
         let now = form(&place);
         let unread = |stored: Value, again: Option<Value>| {
             let again = again.map(|again| move || Some(row(again.clone())));
-            let again = again
-                .as_ref()
-                .map(|again| again as &dyn Fn() -> Option<Row>);
-            now.unread(&row(stored), again)
+            let stored = row(stored);
+            again.as_ref().map_or_else(
+                || now.unread(&stored, None),
+                |again| now.unread(&stored, Some(again)),
+            )
         };
         let known = json!({ "id": "a", "place": { "x": 1 } });
         assert_eq!(unread(known.clone(), Some(known.clone())), None);

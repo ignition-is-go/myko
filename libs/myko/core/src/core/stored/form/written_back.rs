@@ -73,7 +73,12 @@ macro_rules! whole {
     ($($ty:ident),+) => {
         drawn! {
             $($ty: |dice| {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                #[allow(
+                    clippy::as_conversions,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap,
+                    reason = "any number will do"
+                )]
                 let any = dice.next() as $ty;
                 dice.one(&[$ty::MIN, $ty::MAX, 0, 1, 7, 100, any, any >> ($ty::BITS / 2)])
             };)+
@@ -288,6 +293,7 @@ const fn five() -> i64 {
     5
 }
 
+#[expect(clippy::unnecessary_wraps, reason = "serde calls it")]
 const fn some_five() -> Option<i64> {
     Some(5)
 }
@@ -635,8 +641,11 @@ fn as_it_was(row: &Row, then: &Form, now: &Form) -> Row {
 /// Whether the author said that the values of the two mean something else.
 fn is_restated(one: &str, two: &str) -> bool {
     let words = |name: &str| {
-        let at = name.find("Seconds").into_iter().chain(name.find("Minutes"));
-        at.min().map(|at| name[at..].starts_with("Seconds"))
+        let at = ["Seconds", "Minutes"].map(|word| name.find(word));
+        let is_first = |one: Option<usize>, two: Option<usize>| {
+            one.is_some_and(|one| two.is_none_or(|two| one < two))
+        };
+        (is_first(at[0], at[1]), is_first(at[1], at[0]))
     };
     words(one) != words(two)
 }
@@ -646,7 +655,8 @@ fn round(then: &Kind, now: &Kind, dice: &mut Dice, tally: &mut Tally) {
     let mut row = (then.draw)(dice).unwrap();
     // An older build may have left out what this one reads without.
     let mut is_whole = true;
-    for name in row.keys().cloned().collect::<Vec<_>>() {
+    let names: Vec<_> = row.keys().cloned().collect();
+    for name in names {
         if dice.below(4) == 0 {
             let value = row.remove(&name).unwrap();
             if (then.means)(&row).is_none() {
