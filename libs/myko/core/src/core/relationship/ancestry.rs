@@ -496,6 +496,8 @@ pub struct AncestryIndex {
 struct Contents {
     by_id: HashMap<Arc<str>, Content>,
     pending: Pending,
+    /// Whether to tell of the next delivery, whatever it is.
+    expecting: bool,
     /// Counts the times that the content of a row changed.
     version: u64,
     /// The rows that the last of them changed.
@@ -617,11 +619,12 @@ impl AncestryIndex {
     fn note(&self, dependency: &'static str, diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>) {
         let mut rows = Vec::new();
         let all = self.moves(dependency, diff, &mut rows);
-        if !all && rows.is_empty() {
-            return;
-        }
         {
             let mut state = self.lock();
+            let expected = std::mem::take(&mut state.expecting);
+            if !all && rows.is_empty() && !expected {
+                return;
+            }
             match &mut state.pending {
                 Pending::All => {}
                 Pending::Rows(_) if all => state.pending = Pending::All,
@@ -747,6 +750,13 @@ impl AncestryIndex {
     #[must_use]
     pub fn content(&self, id: &str) -> Option<Content> {
         self.settled().by_id.get(id).cloned()
+    }
+
+    /// Set [`Self::moved`] when the change of row `id` that the store has and
+    /// that is not yet delivered arrives. `true` when it arrived meanwhile.
+    pub(crate) fn expect(&self, id: &Arc<str>, registry: &StoreRegistry) -> bool {
+        self.lock().expecting = true;
+        self.delivered(id) == registry.row(self.entity_type, id)
     }
 
     /// Row `id` as delivered.

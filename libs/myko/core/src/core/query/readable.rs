@@ -179,13 +179,12 @@ impl ReadableRows {
             // Outside a drain a delivery can be half done. In a partition a
             // change of a shared row arrives some time after it was made.
             let sure = look != Look::First && !self.registry.lags_root();
-            return if sure
-                || is_stored_and(&self.registry, &self.entity_type, id, row, || {
-                    self.allows_now(id, row.as_ref())
-                }) {
+            return if sure {
                 Verdict::Shown
             } else {
-                Verdict::NotNow
+                stored_and(&self.registry, &self.entity_type, id, row, || {
+                    self.allows_now(id, row.as_ref())
+                })
             };
         }
         if self
@@ -196,21 +195,27 @@ impl ReadableRows {
             // Read from the store before its change was delivered. The rows
             // around it can be ahead or behind, so both have to allow it.
             let content = content_of(row.as_ref(), self.index.as_ref());
-            return if self.allows(row.as_ref(), &content)
-                && is_stored_and(&self.registry, &self.entity_type, id, row, || {
+            return if self.allows(row.as_ref(), &content) {
+                stored_and(&self.registry, &self.entity_type, id, row, || {
                     self.allows_now(id, row.as_ref())
-                }) {
-                Verdict::Shown
+                })
             } else {
-                Verdict::NotNow
+                Verdict::NotYet
             };
         }
         if !self.allows(row.as_ref(), &content) {
-            Verdict::Hidden
-        } else if self.allows_now(id, row.as_ref()) {
-            Verdict::Another
-        } else {
-            Verdict::NotNow
+            return Verdict::Hidden;
+        }
+        // While a change of the row is on its way, this can be the row of a
+        // step that has passed.
+        match stored_and(&self.registry, &self.entity_type, id, &delivered, || {
+            self.allows_now(id, row.as_ref())
+        }) {
+            Verdict::Shown => Verdict::Another,
+            // The map may have nothing to tell of the change that is on its
+            // way, so the index has to.
+            Verdict::NotYet if self.index.expect(id, &self.registry) => self.judge(id, row, look),
+            other => other,
         }
     }
 
@@ -229,23 +234,29 @@ impl ReadableRows {
     }
 }
 
-/// Whether `allowed` holds and the store has `row`, with no step in between
-/// that did both. A step can store the right before the row, or the row
-/// before it takes the right.
-pub(super) fn is_stored_and(
+/// [`Verdict::Shown`] when `allowed` holds and the store has `row`, with no
+/// step in between that did both. A step can store the right before the row,
+/// or the row before it takes the right.
+pub(super) fn stored_and(
     registry: &StoreRegistry,
     entity_type: &str,
     id: &Arc<str>,
     row: &Arc<dyn AnyItem>,
     allowed: impl FnOnce() -> bool,
-) -> bool {
+) -> Verdict {
     registry.finish_steps();
     let allowed = allowed();
     registry.finish_steps();
-    allowed
-        && registry
-            .row(entity_type, id)
-            .is_some_and(|it| same(&it, row))
+    if !registry
+        .row(entity_type, id)
+        .is_some_and(|it| same(&it, row))
+    {
+        Verdict::NotYet
+    } else if allowed {
+        Verdict::Shown
+    } else {
+        Verdict::NotNow
+    }
 }
 
 fn same(a: &Arc<dyn AnyItem>, b: &Arc<dyn AnyItem>) -> bool {
@@ -257,8 +268,10 @@ fn same(a: &Arc<dyn AnyItem>, b: &Arc<dyn AnyItem>) -> bool {
 pub(super) enum Verdict {
     Shown,
     Hidden,
-    /// Hidden because a change was made that is not yet delivered here.
+    /// Hidden by the change of another row that is not yet delivered here.
     NotNow,
+    /// Hidden while a change of the row itself is not yet delivered here.
+    NotYet,
     /// Readable, and not the row that the store holds. Either the map makes
     /// rows of its own, or the row in it is an old one.
     Another,
@@ -366,7 +379,7 @@ impl<J: Fn(&Arc<str>, &Arc<dyn AnyItem>, Look) -> Verdict> Gate<J> {
                     let hidden = match (self.judge)(&id, held, look) {
                         Verdict::Shown => false,
                         Verdict::Hidden => true,
-                        Verdict::NotNow => {
+                        Verdict::NotNow | Verdict::NotYet => {
                             state.again.insert(id.clone());
                             true
                         }
@@ -442,6 +455,9 @@ pub(super) fn gate(
     // Each owns what it runs after, which puts it behind that in a drain.
     let settled = Cell::new(());
     let late = Cell::new(());
+    // It has to be behind the changes before the first of them can set it. A
+    // drain on another thread can be about to tell it of one.
+    settled.own(Cell::new(()).subscribe(|_| {}));
     let taker = gate.clone();
     let wake = settled.downgrade();
     settled.own(source.subscribe_diffs(move |diff| {

@@ -9,7 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use super::{
     FilteredCellMap, ReadAccess,
-    readable::{ReadableRows, Verdict, Watched, gate, is_stored_and},
+    readable::{ReadableRows, Verdict, Watched, gate, stored_and},
     readable_row,
 };
 use crate::{
@@ -148,16 +148,10 @@ impl EdgeGate {
                             .is_some_and(|rows| rows.allows_id(&node.id))
                 })
             };
-            if is_stored_and(
-                &inner.registry,
-                inner.edge.edge_type,
-                id,
-                edge,
-                ends_readable,
-            ) {
-                own
-            } else {
-                Verdict::NotNow
+            let edge_type = inner.edge.edge_type;
+            match stored_and(&inner.registry, edge_type, id, edge, ends_readable) {
+                Verdict::Shown => own,
+                other => other,
             }
         })
     }
