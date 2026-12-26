@@ -1461,6 +1461,7 @@ macro_rules! for_each_undo_case {
             what_happens_while_an_undo_reads_where_rows_come_from_counts
             a_row_on_its_way_to_a_partition_counts
             an_undo_of_a_deletion_names_what_it_cannot_bring_back
+            an_edit_from_before_a_type_grew_fields_is_undone
         }
     };
 }

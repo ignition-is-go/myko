@@ -16,7 +16,11 @@ use myko::{
 };
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, mpsc},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 mod room {
@@ -258,14 +262,24 @@ impl HistoryReplayProvider for Read {
 }
 
 /// A store that counts how the records of each transaction reach it. An undo
-/// waits for the disk at `wait`.
+/// waits for the disk at `wait`. While `is_older`, the settings that it stores
+/// lack the fields that a later version of the type makes a value for.
 struct Counted {
     inner: Arc<dyn Persister>,
+    is_older: Arc<AtomicBool>,
     wait: Moment,
     alone: Arc<Mutex<Vec<Arc<str>>>>,
     whole: Arc<Mutex<Vec<Vec<Arc<str>>>>>,
 }
 impl Counted {
+    fn as_written(&self, record: &mut EventRecord) {
+        if self.is_older.load(Ordering::SeqCst)
+            && &*record.event.item_type == UndoSetting::ENTITY_NAME_STATIC
+            && let Some(fields) = record.event.item.as_object_mut()
+        {
+            fields.retain(|name, _| name != "tag" && name != "made");
+        }
+    }
     fn alone(&self, record: &EventRecord) {
         if let Ok(mut alone) = self.alone.lock() {
             alone.push(record.event.tx.clone());
@@ -276,15 +290,17 @@ impl Persister for Counted {
     fn persist(&self, event: MEvent) -> Result<(), PersistError> {
         self.inner.persist(event)
     }
-    fn persist_record(&self, record: EventRecord) -> Result<(), PersistError> {
+    fn persist_record(&self, mut record: EventRecord) -> Result<(), PersistError> {
+        self.as_written(&mut record);
         self.alone(&record);
         self.inner.persist_record(record)
     }
     fn persist_record_with_preview(
         &self,
-        record: EventRecord,
+        mut record: EventRecord,
         preview: Option<Arc<myko::entities::undo::UndoPreviewInput>>,
     ) -> Result<(), PersistError> {
+        self.as_written(&mut record);
         self.alone(&record);
         self.inner.persist_record_with_preview(record, preview)
     }
@@ -331,6 +347,7 @@ struct Rooms {
     read: Moment,
     origin: Moment,
     wait: Moment,
+    is_older: Arc<AtomicBool>,
     alone: Arc<Mutex<Vec<Arc<str>>>>,
     whole: Arc<Mutex<Vec<Vec<Arc<str>>>>>,
     store: Box<dyn Store>,
@@ -360,9 +377,11 @@ impl Rooms {
     fn over(store: Box<dyn Store>) -> Self {
         let (read, wait) = (Moment::default(), Moment::default());
         let origin = Moment::default();
+        let is_older = Arc::<AtomicBool>::default();
         let (alone, whole) = (Arc::default(), Arc::default());
         let backend: Arc<dyn Persister> = Arc::new(Counted {
             inner: store.persister(),
+            is_older: Arc::clone(&is_older),
             wait: wait.clone(),
             alone: Arc::clone(&alone),
             whole: Arc::clone(&whole),
@@ -393,6 +412,7 @@ impl Rooms {
             read,
             origin,
             wait,
+            is_older,
             alone,
             whole,
             store,
@@ -1599,5 +1619,26 @@ pub fn an_undo_of_a_deletion_names_what_it_cannot_bring_back() -> anyhow::Result
     })?;
     let lost = undo(&rooms, "close")?;
     anyhow::ensure!(lost == [his.id.to_string()], "{lost:?}");
+    Ok(())
+}
+
+pub fn an_edit_from_before_a_type_grew_fields_is_undone() -> anyhow::Result<()> {
+    for in_one in [false, true] {
+        let rooms = Rooms::new()?;
+        rooms.is_older.store(true, Ordering::SeqCst);
+        rooms.set_value("alice", "one", "red", 1)?;
+        rooms.set_value("alice", "two", "red", 2)?;
+        // The new version makes a value for the fields that no record has, and
+        // makes another each time that it reads one.
+        let rooms = rooms.restart()?;
+        anyhow::ensure!(rooms.setting("red")?.value == Some(2));
+        if in_one {
+            let undone = rooms.undo_range("alice", &["two", "one"]);
+            anyhow::ensure!(undone.is_ok(), "{undone:?}");
+        } else {
+            rooms.undo_one_by_one("alice")?;
+        }
+        anyhow::ensure!(rooms.setting("red")?.value.is_none());
+    }
     Ok(())
 }

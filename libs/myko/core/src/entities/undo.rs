@@ -439,6 +439,31 @@ fn validate_target(
     not_busy(ctx, &history.transaction_id)
 }
 
+/// Whether `current` is what `record` says, where `last` is read from it.
+///
+/// A field that the record lacks came to the type later. Each reading makes a
+/// value for it, so no two need to be equal, and it says nothing.
+fn is_as_recorded(
+    current: &Arc<dyn AnyItem>,
+    last: &dyn AnyItem,
+    record: &serde_json::Value,
+) -> bool {
+    if current.equals(last) {
+        return true;
+    }
+    let fields = |row: &dyn AnyItem| match serde_json::to_value(row) {
+        Ok(serde_json::Value::Object(fields)) => Some(fields),
+        _ => None,
+    };
+    let (Some(current), Some(last)) = (fields(current.as_ref()), fields(last)) else {
+        return false;
+    };
+    current.keys().chain(last.keys()).all(|name| {
+        let is_made_up = record.get(name).is_none() && last.contains_key(name);
+        is_made_up || current.get(name) == last.get(name)
+    })
+}
+
 /// Plans the reversal of `history`. `current` reads the value of a row now, by
 /// the value the transaction left. `watch` notes what was written since the
 /// history was read, for a caller that keeps nobody from writing.
@@ -476,9 +501,9 @@ fn prepare_changes_with(
             }
         };
         let is_set = change.last.change_type == MEventType::SET;
-        let matches = current
-            .as_ref()
-            .map_or(!is_set, |current| is_set && current.equals(last.as_ref()));
+        let matches = current.as_ref().map_or(!is_set, |current| {
+            is_set && is_as_recorded(current, last.as_ref(), &change.last.item)
+        });
         if !matches {
             // The history was read before this value was.
             if watch.is_some_and(|watch| watch.written().rows.contains(&change.key)) {
