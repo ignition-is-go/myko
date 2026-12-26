@@ -21,6 +21,7 @@ pub use filter::{
     KeyExtractor, KeyFilter, LiveFilterQuery, NumericFilter, QueryRoute, StringFilter,
     Unfilterable, in_matches, serde_index_key,
 };
+pub(crate) use readable::readable_now;
 pub use readable::{ReadAccess, ReadPartition, readable, readable_row};
 pub use readable_edges::EdgeGate;
 pub use registration::{

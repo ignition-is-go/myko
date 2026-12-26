@@ -428,6 +428,6 @@ pub fn iter_references() -> impl Iterator<Item = &'static ReferenceRegistration>
 
 pub mod ancestry;
 pub use ancestry::{
-    AccessTree, AncestryIndex, RowLookup, RowRule, RowRuleRegistration, SecurableRegistration,
+    AccessTree, AncestryIndex, Moved, RowLookup, RowRule, RowRuleRegistration, SecurableRegistration,
     SecurableViaRegistration, content_of, row_allows, row_allows_under,
 };

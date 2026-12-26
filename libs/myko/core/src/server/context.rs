@@ -3711,6 +3711,8 @@ impl MykoServerContext {
         // opens its own fresh window instead of joining (and colliding with)
         // this one.
         hyphae::batch(|| -> Result<(), PersistError> {
+            let storing =
+                (items.len() > 1 && super::affects_access(items.iter())).then(|| self.registry.storing());
             for (entity_type, group) in &by_type {
                 let store = self.registry.get_or_create(entity_type);
                 for item in group {
@@ -3736,6 +3738,7 @@ impl MykoServerContext {
                     }
                 }
             }
+            drop(storing);
 
             // Canonical state is now locally visible inside the closed batch.
             // Keep projection and durability enqueue ahead of reactive drain.
@@ -3938,6 +3941,8 @@ impl MykoServerContext {
         };
 
         hyphae::batch(|| -> Result<(), PersistError> {
+            let storing = super::affects_access(effective_deletes.iter().chain(upserts))
+                .then(|| self.registry.storing());
             for (entity_type, (type_deletes, type_upserts)) in &by_type {
                 let store = self.registry.get_or_create(entity_type);
                 let mut changes =
@@ -3982,6 +3987,7 @@ impl MykoServerContext {
                 }
                 store.apply_batch(changes);
             }
+            drop(storing);
 
             for item in &effective_deletes {
                 if let Some(graph) = coordinated_graph {
@@ -4997,7 +5003,7 @@ impl MykoServerContext {
         };
         candidates
             .into_iter()
-            .filter(|item| crate::query::readable_row(item.as_ref(), &read, self.registry.as_ref()))
+            .filter_map(|item| crate::query::readable_now(item, &read, &self.registry))
             .filter_map(|item| {
                 let typed_item =
                     downcast_any_item_arc::<Q::Item>(&item, "MykoServerContext::query_snapshot")?;

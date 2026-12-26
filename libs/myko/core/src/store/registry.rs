@@ -30,6 +30,8 @@ pub struct StoreRegistry {
     pub(crate) transactions: super::transactions::TransactionCoordinator,
     /// Read through [`Self::access_gate`]: a partition registry uses root's.
     access: super::transactions::AccessGate,
+    /// Read through [`Self::storing`]: a partition registry uses root's.
+    storing: parking_lot::RwLock<()>,
     /// Set on the registry of one partition. `None` on a root registry.
     partition: Option<PartitionStores>,
     /// Set on a root registry once its server declares partitions: whether an
@@ -138,6 +140,7 @@ impl StoreRegistry {
         Self {
             transactions: super::transactions::TransactionCoordinator::default(),
             access: super::transactions::AccessGate::default(),
+            storing: parking_lot::RwLock::new(()),
             partition: None,
             partitioned: std::sync::OnceLock::new(),
             stores: DashMap::with_hasher(ahash::RandomState::new()),
@@ -264,6 +267,32 @@ impl StoreRegistry {
         self.partition
             .as_ref()
             .map_or(&self.access, |partition| partition.root.access_gate())
+    }
+
+    /// Hold this while the stores take the rows of one step, when that is
+    /// more than one row and one of them can change who may read a row. The
+    /// holder takes no other lock meanwhile and calls nobody.
+    pub(crate) fn storing(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+        self.partition.as_ref().map_or_else(
+            || self.storing.read(),
+            |partition| partition.root.storing(),
+        )
+    }
+
+    /// Wait until every step that [`Self::storing`] is held for is stored
+    /// whole. Whoever read a row before this finds after it all that the
+    /// step which wrote the row did to the right to read it.
+    pub(crate) fn finish_steps(&self) {
+        match &self.partition {
+            Some(partition) => partition.root.finish_steps(),
+            None => drop(self.storing.write()),
+        }
+    }
+
+    /// Whether changes of shared rows are delivered here some time after
+    /// they were made, as they are to a partition.
+    pub(crate) const fn lags_root(&self) -> bool {
+        self.partition.is_some()
     }
 
     /// The rows that exist and are in no store, shared by root and every
