@@ -1617,6 +1617,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             (false, true)
         };
         let (mut new, mut new_size) = (Vec::new(), 0_usize);
+        // It is there as it was read, as a note, and once more in the journal.
+        let batch = reading.div_euclid(4);
         let mut covered = Covered::new(most);
         // NOTE(ts): some counts of a label at a time, as if each had a label.
         let pieces = labels.flat_map(|(what, mut counts)| {
@@ -1645,7 +1647,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 new.push((what, at));
                 new_size = new_size.saturating_add(size);
             }
-            if believed && new_size > reading {
+            if believed && new_size > batch {
                 is_new = true;
                 self.note_labels(root, &std::mem::take(&mut new))?;
                 new_size = 0;

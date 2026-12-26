@@ -804,7 +804,11 @@ fn a_run_that_was_left_begins_no_other_long_reply() -> Outcome {
     }
     let first = Frame::Part {
         left: 5_000,
-        bytes: run(vec![0; 9_000]).encode()[..4_000].to_vec(),
+        bytes: run(vec![0; 9_000])
+            .encode()
+            .into_iter()
+            .take(4_000)
+            .collect(),
     };
     assert_eq!(closed(&hand.give(hub, &first)), [Closing::Unasked]);
     Ok(())
@@ -919,6 +923,50 @@ fn a_source_that_is_told_to_stop_begins_no_other_reply() -> Outcome {
     Ok(())
 }
 
+/// A reply that waits behind the one of another run is dropped, and the run is
+/// over at once.
+#[test]
+fn a_reply_that_waits_does_not_begin_after_enough() -> Outcome {
+    let parts = Options {
+        reply_bytes: 3000,
+        ahead_bytes: 1000,
+        ..small()
+    };
+    let (mut net, _, ask) = source(parts, 60)?;
+    give(&mut net, &run(1, &ask))?;
+    give(&mut net, &run(2, &ask))?;
+    let mut all = vec![give(&mut net, &Frame::Enough(2))?];
+    for _ in 0..100 {
+        let hub = net.hub(0)?;
+        for channel in Channel::ALL {
+            hub.sent(LINK, channel);
+        }
+        all.push(hub.release(1));
+    }
+    let mut message = Vec::new();
+    let mut second = Vec::new();
+    for frame in all.iter().flat_map(frames) {
+        let whole = match frame {
+            Frame::Part { left, bytes } => {
+                message.extend(bytes);
+                if left > 0 {
+                    continue;
+                }
+                // The first one began before this was looked at.
+                let whole = Frame::decode(&std::mem::take(&mut message));
+                let Ok(whole) = whole else { continue };
+                whole
+            }
+            whole => whole,
+        };
+        if let Frame::Answer { id: 2, outcome } = whole {
+            second.push(outcome);
+        }
+    }
+    assert!(matches!(second.as_slice(), [Given::Over]), "{second:?}");
+    Ok(())
+}
+
 /// A source has no more on its way than the peer takes in one message, however
 /// fast the driver writes it.
 #[test]
@@ -982,33 +1030,45 @@ fn a_walk_without_room_ends_and_does_not_begin_again() -> Outcome {
     let mut walks = 0;
     let mut now = 1;
     let mut short = Vec::new();
-    while let Some((id, kind, body)) = waiting.pop() {
-        let outcome = match Ask::decode(&body) {
-            _ if kind == kind::NEWS => Given::Body(Vec::new()),
-            Ok(ask) => {
-                walks += i32::from(*ask.root() == project);
-                let given = net
-                    .hub(0)?
-                    .local(|node| node.serve_on(&key, &ask, 1 << 20))??;
-                let mut reply = Reply::decode(&given.0)?;
-                if let Reply::Entries { entries, .. } | Reply::Named { entries, .. } = &mut reply {
-                    entries.retain(|entry| {
-                        Unverified::decode(entry).is_ok_and(|entry| entry.header().id() != grant)
-                    });
+    // The second time the same setting is given again, and is as small.
+    for round in 0..2 {
+        while let Some((id, kind, body)) = waiting.pop() {
+            let outcome = match Ask::decode(&body) {
+                _ if kind == kind::NEWS => Given::Body(Vec::new()),
+                Ok(ask) => {
+                    walks += i32::from(*ask.root() == project);
+                    let given = net
+                        .hub(0)?
+                        .local(|node| node.serve_on(&key, &ask, 1 << 20))??;
+                    let mut reply = Reply::decode(&given.0)?;
+                    if let Reply::Entries { entries, .. } | Reply::Named { entries, .. } =
+                        &mut reply
+                    {
+                        entries.retain(|entry| {
+                            Unverified::decode(entry)
+                                .is_ok_and(|entry| entry.header().id() != grant)
+                        });
+                    }
+                    Given::Body(reply.encode())
                 }
-                Given::Body(reply.encode())
-            }
-            Err(_) => Given::Later(1000),
-        };
-        assert!(walks < 200, "it begins again and again");
-        now += 1;
-        let answer = Frame::Answer { id, outcome };
-        let released = hand.give_at(net.hub(1)?, &answer, now);
-        assert_eq!(closed(&released), Vec::new());
-        let is_blamed = |event: &Event| matches!(event, Event::AtFault { .. });
-        assert!(!released.events.iter().any(is_blamed), "{released:?}");
-        short.extend(too_small(&released));
-        waiting.extend(asks(&released));
+                Err(_) => Given::Later(1000),
+            };
+            assert!(walks < 200, "it begins again and again");
+            now += 1;
+            let answer = Frame::Answer { id, outcome };
+            let released = hand.give_at(net.hub(1)?, &answer, now);
+            assert_eq!(closed(&released), Vec::new());
+            let is_blamed = |event: &Event| matches!(event, Event::AtFault { .. });
+            assert!(!released.events.iter().any(is_blamed), "{released:?}");
+            short.extend(too_small(&released));
+            waiting.extend(asks(&released));
+        }
+        if round == 0 {
+            let hub = net.hub(1)?;
+            hub.set_walk_limits(16, 1, 0);
+            waiting = asks(&hub.release(now));
+            assert!(!waiting.is_empty(), "it does not try again");
+        }
     }
     // Nothing new is said, so no time brings another ask.
     for _ in 0..20 {

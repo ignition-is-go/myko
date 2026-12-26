@@ -4,7 +4,8 @@
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::panic_in_result_fn,
-    clippy::print_stdout
+    clippy::print_stdout,
+    clippy::too_many_lines
 )]
 
 use std::{
@@ -22,6 +23,7 @@ use myko_proof_slice::{Outcome, Who, World, note};
 const WIRE: usize = 8 << 20;
 const READING: usize = 1 << 20;
 const IDLE: u64 = 40;
+const LONG: &str = "placings with long names";
 
 struct Counting;
 
@@ -55,16 +57,15 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
-/// The most bytes that `work` held at once besides those that were there.
-fn most_of<T>(work: impl FnOnce() -> T) -> (T, usize) {
+/// The most bytes that `work` held at once besides those that were there, and
+/// those that it left.
+fn most_of<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
     let (now, _) = HOLDS.get();
     HOLDS.set((now, now));
     let given = work();
-    let (_, most) = HOLDS.get();
-    (
-        given,
-        usize::try_from(most.saturating_sub(now)).unwrap_or(0),
-    )
+    let (left, most) = HOLDS.get();
+    let past = |bytes: isize| usize::try_from(bytes.saturating_sub(now)).unwrap_or(0);
+    (given, past(most), past(left))
 }
 
 /// A source with many notes, a node that wants one of them, and the key of one
@@ -72,12 +73,17 @@ fn most_of<T>(work: impl FnOnce() -> T) -> (T, usize) {
 fn behind() -> Outcome<(World, Who, Who, PublicKey)> {
     let (mut w, [a, b]) = World::pair()?;
     w.mesh.unaudited = true;
+    let mut written = Vec::new();
     for note in 0..400 {
         let name = format!("note {note}");
-        w.mesh.write(a, w.project, &name, "title", b"one")?;
+        written.push(w.mesh.write(a, w.project, &name, "title", b"one")?);
     }
     let one = Part::subject(&note(), &Subject::Entity("note 1".into()));
     w.mesh.node_mut(b)?.want(w.project, [one])?;
+    // Of some it holds the header, and not what it changes.
+    for entry in &written {
+        w.mesh.deliver_header(b, entry)?;
+    }
     let stranger = w.mesh.blank_twin(b)?;
     let stranger = w.mesh.node(stranger)?.key();
     Ok((w, a, b, stranger))
@@ -134,6 +140,20 @@ fn answers(head: ChainHead) -> Vec<Case> {
         reply
     };
     vec![
+        // First, since what is said of a header once is known from then on.
+        (
+            LONG,
+            with(&|reply| {
+                if let Reply::Named { labels, .. } = reply {
+                    let count = 128;
+                    let mut placing = placing.clone();
+                    placing.entity.id = "a".repeat(WIRE / 128).into();
+                    *labels = (0..count)
+                        .map(|at| (Some(placing.clone()), vec![(at, at)]))
+                        .collect();
+                }
+            }),
+        ),
         (
             "empty entries of an answer",
             with(&|reply| {
@@ -236,13 +256,19 @@ fn a_reply_takes_a_set_amount_of_memory_besides_its_own_bytes() -> Outcome {
         number: Sequence::FIRST,
         entry: EntryId::LEAST,
     };
+    // What is said of headers counts as far as both ends hold the same.
+    let shared = ChainHead {
+        number: known.header().number().ok_or("no number")?,
+        entry: known.header().id(),
+        ..head
+    };
     let known = myko_entry::Delivery::Full(known).encode();
     let mut worst = Vec::new();
     // A stranger is asked for entries only.
     let kinds = [
         (listed, false, pages(&known, head)),
         (stranger, false, pages(&known, head)),
-        (listed, true, answers(head)),
+        (listed, true, answers(shared)),
     ];
     {
         for (by, is_named, cases) in kinds {
@@ -250,16 +276,19 @@ fn a_reply_takes_a_set_amount_of_memory_besides_its_own_bytes() -> Outcome {
                 let mut walk = at(&mut w, (a, b), by, is_named)?;
                 let reply = reply.encode();
                 let node = w.mesh.node_mut(b)?;
-                let (taken, most) = most_of(|| node.take_reply(&mut walk, &reply));
+                let (taken, most, left) = most_of(|| node.take_reply(&mut walk, &reply));
                 drop(taken?);
                 println!(
-                    "{what}: {} KiB for {} KiB, {:?}",
+                    "{what}: {} KiB for {} KiB, {} KiB kept, {:?}",
                     most / 1024,
                     reply.len() / 1024,
+                    left / 1024,
                     walk.end()
                 );
-                if most > READING + READING / 4 {
-                    worst.push((what, most));
+                // What a node of the owner says of a header is kept for good.
+                let kept = if what == LONG { left } else { 0 };
+                if most - kept > READING + READING / 4 {
+                    worst.push((what, most - kept));
                 }
                 if what.starts_with("empty") {
                     let end = Some(End::Fault(Fault::NothingBelieved));
