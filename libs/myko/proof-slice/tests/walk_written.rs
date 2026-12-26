@@ -764,9 +764,8 @@ fn to_get_past_a_header_that_is_held_is_a_step() -> Outcome {
     let other = guest(&mut w, a, "other")?;
     let one = Part::subject(&note(), &Subject::Entity("a".into()));
     w.mesh.write(a, w.project, "a", "title", b"one")?;
-    let mut writer = Writer::new(&mut w, a, 9)?;
     for _ in 0..30 {
-        writer.write(&mut w, &[a], "z")?;
+        w.mesh.write(a, w.project, "z", "title", b"two")?;
     }
     w.mesh.node_mut(other)?.want(w.project, [Part::All])?;
     w.mesh.walk(a, other, w.project)?;
@@ -783,7 +782,7 @@ fn to_get_past_a_header_that_is_held_is_a_step() -> Outcome {
     while w.mesh.step(&mut walk, other, b, 1, |_| ())?.is_some() {
         replies += 1;
     }
-    assert!(replies > 30, "{replies}");
+    assert!(replies > 30, "{replies} {:?}", walk.end());
     assert_eq!(walk.end(), Some(End::Through));
     Ok(())
 }

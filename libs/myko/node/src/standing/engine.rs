@@ -1762,8 +1762,16 @@ impl Engine {
                 .any(|kept| {
                     kept.founds.is_some()
                         || matches!(kept.statement(), Some(Statement::Lending(_)))
+                            && self.waits_for(&kept.id, root)
                             && (is_invited || self.is_taken_up(&kept.id))
                 })
+    }
+
+    /// Whether `id` waits for the founding of `root`. An offer that was judged by
+    /// it is asked again when that changes, and waits for nothing.
+    fn waits_for(&self, id: &EntryId, root: &Root) -> bool {
+        let waits = Verdict::Pending(Awaiting::Founding(*root));
+        self.standing(id).is_some_and(|now| now.verdict == waits)
     }
 
     /// Whether the statement `id` lets its holder act now, by this node's

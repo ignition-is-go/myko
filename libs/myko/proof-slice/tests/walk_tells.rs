@@ -1172,3 +1172,55 @@ fn a_grant_that_does_not_count_tells_no_node_that_its_person_is_known() -> Outco
     }
     Ok(())
 }
+
+/// A removal of a voter comes after an entry of another root, or removes one.
+/// What a write that rests on a statement lacks is the same whether that entry
+/// is held.
+#[test]
+fn what_an_answer_lacks_does_not_follow_another_root() -> Outcome {
+    for is_after in [false, true] {
+        let (mut w, [a, b]) = World::pair()?;
+        let (node, lender, founding) = person(&mut w)?;
+        w.join(node)?;
+        let offer = w.mesh.lend(node, w.owner)?;
+        let _ = (lender, &founding);
+        for who in [a, b] {
+            w.mesh.deliver(who, &founding)?;
+            assert_eq!(w.mesh.deliver(who, &offer)?, Verdict::Accepted);
+        }
+        let owners = Root::Principal(w.owner);
+        let half = w.mesh.accept_lending(a, &offer)?;
+        w.mesh.deliver(node, &half)?;
+        w.mesh.deliver(b, &half)?;
+        let draft = relaxed("a", "title", b"one")?;
+        let write = w.mesh.write_under(node, &offer, owners, &draft)?;
+        assert_eq!(w.mesh.deliver(b, &write)?, Verdict::Accepted);
+        let (twin, all) = twins(&mut w, b, a)?;
+        let last = head_of(all.last().ok_or("a last one")?)?;
+        let chain = ChainId::of(&w.mesh.node(a)?.key(), &owners);
+        let place = if is_after {
+            ChainHead { chain, ..last }
+        } else {
+            head_of(&half)?
+        };
+        let removed = if is_after {
+            half.header().id()
+        } else {
+            last.entry
+        };
+        let removal = Removal::new(Removed::Statement(removed), Vec::new());
+        let removal = Statement::Removal(removal.ok_or("no head")?);
+        let place = Place::Next(Link::after(&place).ok_or("a number")?);
+        let content = Content::Statement(Box::new(removal));
+        let removal = w.mesh.forge_at(a, place, &content)?;
+        let mut stands = Vec::new();
+        for who in [b, twin] {
+            w.mesh.deliver(who, &removal)?;
+            stands.push(w.mesh.node(who)?.standing_of(&write.header().id())?);
+        }
+        assert_eq!(stands.first(), stands.last(), "{is_after}");
+        let lacks = stands.pop().flatten().and_then(|stands| stands.lacks);
+        assert_eq!(lacks, Some(last.entry), "{is_after}");
+    }
+    Ok(())
+}

@@ -47,6 +47,37 @@
 //! that entry. An accepted write
 //! is provisional as well until a receipt of a voter covers it.
 //!
+//! # What is held through another root
+//!
+//! Any key can sign an entry under a root and name in it whatever it likes. The
+//! verdict decides what a walk asks and keeps, so the other side can learn it.
+//! So a judgment asks what this root says first, and only then who that is or
+//! what that entry says. An entry of another root counts as one that is not
+//! held. These are all the places that look up something which can be held
+//! through another root, with the order of their checks.
+//!
+//! | Place | First | Then |
+//! |---|---|---|
+//! | [`link`], the entry before | its root is this one | its chain and number |
+//! | `owner` | the founding of this root, which names the owner | the founding of the owner |
+//! | the founding of a thing | content and place agree, so it is the first entry of a root of its own | the founding of the owner it names |
+//! | a change by a grant | the grant is permitted here, is to the person whom the change names, and covers it | the founding of the person |
+//! | a change by a statement | the list of the owner | the statement is permitted here. One of another root is refused, and `Engine::elsewhere` has a walk take that as waiting |
+//! | an offer to lend | nothing here names the lender | the founding of the lender, see below |
+//! | an acceptance | its signer is a voter of the owner | the offer is permitted here |
+//! | a removal | what it removes is permitted here | the list of who said it |
+//! | `reach`, the head that a removal or a receipt names | the entry is of the root of the chain | whether the chain leads there |
+//! | `before_it_links`, `before_it_ends` | the entry is of this root | what is missing before it |
+//! | `Engine::right`, who a key belongs to | a grant or a lending that is permitted here names the person | the person's list |
+//! | `Engine::awaits_founding`, whether a founding is taken | a grant that is permitted here, an offer that the owner accepted, or an offer from a root that this node was told to copy | something here still waits for the founding |
+//! | `Engine::unheld_removals`, `Node::opening_of` in a walk | the root is this one | none |
+//! | a source that is asked, for whom a grant is | the grant is permitted here | whether the asker is a node of the person |
+//!
+//! An offer is the one entry that is judged by a founding which nothing here
+//! names. So a walk treats what the lender's list says against an offer as it
+//! treats an offer that waits, asks nothing for one that nobody took up, and
+//! takes none that no voter of the lender signed.
+//!
 //! The rules are written once, over [`View`]. [`reference`] answers a view by
 //! reading the whole set each time. [`engine`] answers the same view from
 //! indexes it keeps up to date, and judges again only what an arrival can

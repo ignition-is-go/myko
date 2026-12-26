@@ -34,8 +34,10 @@
 //! root counts as one that is not held, whatever a source gave or a receipt
 //! names. There are two exceptions, and the table calls them open. Both are of a
 //! principal that this root names. The other side can tell whether that
-//! principal's founding is held, which is of the principal's own root. And it can
-//! tell whether the asker copies that root, by an offer to lend a node.
+//! principal's founding is held, which is of the principal's own root. And a
+//! node of a lender can tell whether the asker copies the lender's root, by an
+//! offer to lend a node. The docs of `standing` list each place that looks up
+//! something of another root, and the order of its checks.
 //!
 //! What an asker says, to a source that may have fewer rights than it:
 //!
@@ -48,7 +50,7 @@
 //! | `runs` | which numbers of a chain are held as headers, or are missing below what a receipt names | open, as `tips` |
 //! | `lacks` | headers held here, and removals that a receipt names | open, as `tips` |
 //! | `rests` | entries that wait for a statement or a founding | open: a principal's founding that is held through another root ends the wait. A source that knows of a grant to the principal, and sees no ask for it, learns that the asker has the founding |
-//! | an offer to lend a node, taken or not | an offer is taken from any source once the asker copies the lender's root. So a source that gives one learns that | open: that is how an invitation is taken up |
+//! | an offer to lend a node, taken or not | an offer that a voter of the lender signed is taken from any source once the asker copies the lender's root. So a source that gives one learns that. An offer that somebody else signed tells it only while the asker copies the root and lacks its founding | open: that is how an invitation is taken up |
 //! | the number, order and end of the asks | what was new to the asker | open: a source that gives an entry sees whether it is asked for again |
 //!
 //! What a source says, to an asker that may read some of the root:
@@ -58,7 +60,7 @@
 //! | no answer | nothing: an ask that cannot be read, a root that is not served and a missing right look the same | closed, but for the time that it takes |
 //! | headers | the length and the signers of each chain that has something for the asker | needed: a chain proves itself by all its headers |
 //! | `heads` | the last entries of a chain that the asker named | needed |
-//! | `by`, `done` | how far a named chain goes here | open: who has any right and knows the id of a chain learns this also of one that has nothing for it |
+//! | `by`, `done` | how far a named chain goes here, and the entry before the first number that was asked about | open: who has any right and knows the id of a chain learns this also of one that has nothing for it |
 //! | `outside` | that a header is of no part that the asker asked for and may read. For what names the asker, silence says that a grant to an unknown principal may be there | needed |
 //! | `labels` | the entity that a header changes, only to who may read them all | closed |
 //! | `walked`, `more` | which of the parts the source has, and that there is more | needed |
@@ -96,10 +98,26 @@
 //! given. So the replies are at most `idle`, and what follows from the entries
 //! held before and the entries given. No number that is only written is in that.
 //!
-//! What a node of the owner said of the first numbers of a long run is noted, and
-//! the next walk asks about those after them. So a source with little room for
-//! a reply gets through any run in some walks. Each ends with [`End::Slow`] and
-//! says how much is left.
+//! # What is said by number
+//!
+//! A number names an entry of the branch that the source holds, and of no other.
+//! What is said of a header that is held is noted as far as both hold the same
+//! entry, since below that a chain is one line. It explains no other header.
+//!
+//! What is said of an entry that is not held is noted apart, with the entry that
+//! a receipt names at the end of its branch. It is taken only when the source
+//! names that entry, and also the last one held here when the numbers go on from
+//! there. It explains no header that comes later, so a header of another branch
+//! stays a gap. It is one record for each chain that a receipt names, with one
+//! number for each part. Only what goes on from the numbers known before moves
+//! that number, so the record does not grow with what is said.
+//!
+//! The next walk asks about the numbers after those that every part was told of.
+//! So a source of the owner with little room for a reply gets through a run in
+//! some walks. Each ends with [`End::Slow`] and says how far it came, how much
+//! is left, and whether the next one begins further on. It does not when the
+//! source is not believed, or when it may not say what each entry changes and
+//! the asker follows an entity. Then a higher [`Limits::idle`] helps.
 
 mod asker;
 mod facts;
