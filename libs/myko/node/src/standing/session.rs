@@ -27,13 +27,13 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use myko_entry::{
     ActsBy, CONTROL, Content, Digest, EntryId, Login, PrincipalId, PublicKey, Root, Session,
-    SessionTerms, SignIn, SignInPage, SignsInFor, Statement, WallTime,
+    SessionTerms, SignIn, SignInPage, SignsInFor, Span, Statement, WallTime,
 };
 use myko_sign_in::token::{BadToken, Claims, check, unexpected_claim};
 
 use super::{
     Admission, Body, Cut, Daters, Force, Kept, NodeId, Owner, Reads, Rests, Spares, View, admit,
-    before_it_links, confirmed, counts, designated_as, in_force, in_span, is_past_fork, link,
+    before_it_links, confirmed, counts, designated_as, in_force, in_spans, is_past_fork, link,
     named, obstacle, owner, permit, principal, removals, uncut, votes, voting_keys,
     vouched_waiting, waiting,
 };
@@ -651,12 +651,8 @@ pub fn awaited<V: View>(
     })
 }
 
-/// Whether the session `id` allowed `kept` at its point in its chain.
-///
-/// Every end cuts what [`uncut`] says. After a fork of the session's key,
-/// whatever the root, only what a receipt of a voter covers stands, since a
-/// fork says nothing of which entries came before it. The entries from the
-/// fork up need a majority, as in any chain.
+/// Whether the session `id` allowed `kept` at its point in its chain, and in
+/// the time of the session.
 pub fn holds<V: View>(
     view: &V,
     kept: &Kept,
@@ -664,6 +660,25 @@ pub fn holds<V: View>(
     now: WallTime,
     reads: &mut Reads,
 ) -> Force {
+    let (force, span) = allows(view, kept, id, reads);
+    force.and(in_spans(
+        view,
+        kept,
+        &[(id, span)],
+        Daters::Voters,
+        now,
+        reads,
+    ))
+}
+
+/// Whether the session `id` allowed `kept` at its point in its chain, whenever
+/// that was, and the span that the session gives.
+///
+/// Every end cuts what [`uncut`] says. After a fork of the session's key,
+/// whatever the root, only what a receipt of a voter covers stands, since a
+/// fork says nothing of which entries came before it. The entries from the
+/// fork up need a majority, as in any chain.
+pub fn allows<V: View>(view: &V, kept: &Kept, id: &EntryId, reads: &mut Reads) -> (Force, Span) {
     let doubtful = Rests {
         session: Some(*id),
         ..Rests::NOBODY
@@ -671,7 +686,7 @@ pub fn holds<V: View>(
     let set_aside = |statement| Force::lapsed(Lapse::SetAside { statement }, doubtful);
     let Some(session) = stated(view, id) else {
         // A permitted change names a session, so this is never reached.
-        return set_aside(*id);
+        return (set_aside(*id), Span::default());
     };
     let ends = ends(view, id);
     let rests = if ends.is_empty() {
@@ -700,8 +715,7 @@ pub fn holds<V: View>(
             force = force.and(set_aside(on));
         }
     }
-    let span = Statement::Session(session.clone()).span();
-    force.and(in_span(view, kept, (id, span), Daters::Voters, now, reads))
+    (force, Statement::Session(session.clone()).span())
 }
 
 /// Whether the session `id` holds at `now`: nobody ended it, its key signed

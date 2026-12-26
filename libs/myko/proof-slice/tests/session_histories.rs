@@ -151,6 +151,9 @@ struct History {
     /// The writes in sessions: the entry, its session, its root, its row and
     /// its transaction.
     wrote: Vec<Wrote>,
+    /// Draws the times of grants. None in the histories that were found before
+    /// grants had any, so that these stay what they were.
+    times: Option<Dice>,
 }
 
 #[derive(Clone)]
@@ -264,6 +267,7 @@ impl History {
             proven: Vec::new(),
             stated: Vec::new(),
             wrote: Vec::new(),
+            times: None,
         })
     }
 
@@ -1038,7 +1042,7 @@ impl History {
         let (statement, at) = match dice.below(8) {
             0 => (self.a_login(dice)?, Self::home(dice)),
             1 => (self.a_page(dice)?, Self::home(dice)),
-            2 | 3 => (self.a_grant(), dice.below(4)),
+            2 | 3 => (self.a_grant()?, dice.below(4)),
             7 => (self.a_lending()?, home),
             4 => (
                 Statement::ActsFor(ActsFor {
@@ -1078,14 +1082,27 @@ impl History {
         self.proved(dice, step, (id, at), proved)
     }
 
-    const fn a_grant(&self) -> Statement {
-        Statement::Grant(Grant {
+    /// A grant for the person. Some begin after a session has ended, or end
+    /// before one does.
+    fn a_grant(&mut self) -> Outcome<Statement> {
+        let mut bounds = (None, None);
+        if let Some(times) = &mut self.times {
+            if times.chance(35) {
+                bounds.0 = Some(WallTime(times.pick(&TIMES)?));
+            }
+            if times.chance(20) {
+                bounds.1 = Some(WallTime(times.pick(&ENDS)?));
+            }
+        }
+        Ok(Statement::Grant(Grant {
             holder: Holder::Principal(self.person),
             access: Access::Write,
             scope: Scope::Root,
-            not_before: None,
-            not_after: None,
-        })
+            not_before: bounds.0,
+            not_after: bounds
+                .1
+                .filter(|end| bounds.0.is_none_or(|start| start <= *end)),
+        }))
     }
 
     /// A removal of any statement, with the root that statement is under.
@@ -1278,7 +1295,7 @@ impl History {
                 self.state(dice, (0, 0), &format!("page of {node}"), page)?;
             }
         }
-        let grant = self.a_grant();
+        let grant = self.a_grant()?;
         self.state(dice, (0, 1), "grant", grant)?;
         self.grow_the_persons_own(dice)?;
         self.begin_well(dice)?;
@@ -1300,7 +1317,7 @@ impl History {
                     self.state(dice, place, &format!("{step}: keys"), keys)?;
                 }
                 13..=16 => {
-                    let grant = self.a_grant();
+                    let grant = self.a_grant()?;
                     let place = (Self::stater(dice), dice.below(4));
                     self.state(dice, place, &format!("{step}: grant"), grant)?;
                 }
@@ -1886,6 +1903,52 @@ fn a_voter_forked(history: &History) -> bool {
     })
 }
 
+/// Whether voters of the root's owner named an entry of the chain of `id` that
+/// `id` neither links back to nor is linked back to by. Read from the entries
+/// that the node holds, wherever they lie.
+fn voters_name_two_branches(history: &History, at: Who, id: &EntryId) -> Outcome<bool> {
+    let node = history.w.mesh.node(at)?;
+    let line = |from: &EntryId| -> Outcome<BTreeSet<EntryId>> {
+        let mut line = BTreeSet::new();
+        let mut at = Some(*from);
+        while let Some(record) = at
+            .map(|id| node.journal().entry(&id))
+            .transpose()?
+            .flatten()
+        {
+            line.insert(record.header().id());
+            at = match &record.header().fields().place {
+                Place::First { .. } | Place::Transient { .. } => None,
+                Place::Next(link) => Some(link.previous()),
+            };
+        }
+        Ok(line)
+    };
+    let chain = node.journal().entry(id)?.ok_or("a held entry")?;
+    let chain = chain.header().chain();
+    let ours = line(id)?;
+    let voters = [0, 1, DEVICE]
+        .into_iter()
+        .map(|by| Ok(history.key(by)?.public()))
+        .collect::<Outcome<Vec<_>>>()?;
+    let chains: BTreeSet<ChainId> = voters
+        .iter()
+        .flat_map(|key| history.roots.iter().map(|root| ChainId::of(key, root)))
+        .collect();
+    for held in disk(&history.w.mesh, at)? {
+        if let Delivery::Full(entry) = held.delivery()
+            && chains.contains(&entry.header().chain())
+            && let Opened::Content(Content::Receipt(receipt)) = entry.open()?
+            && let Some(head) = receipt.head_in(&chain)
+            && !ours.contains(&head.entry)
+            && !line(&head.entry)?.contains(id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the signer of `receipt` names `end` there or in an earlier one. Then
 /// it confirms nothing against that end, though it lost the end itself.
 fn named_before<J: Journal, S: Signer>(
@@ -1959,8 +2022,10 @@ fn still_there(
                         "held back: still there"
                     });
                 }
-                Verdict::Forked(_) | Verdict::Held => {
-                    tally.count("held back: gone by a second entry of its key");
+                Verdict::Forked(_) | Verdict::Held
+                    if voters_name_two_branches(history, *at, &one.entry)? =>
+                {
+                    tally.count("held back: gone, since voters named two entries of its key");
                 }
                 Verdict::NotInForce(Lapse::Removed { statement, removal }) => {
                     let ends = history
@@ -2667,9 +2732,10 @@ fn lose_one(history: &mut History, dice: &mut Dice) {
     }
 }
 
-fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
+fn run(seed: u64, size: usize, has_times: bool, tally: &mut Tally) -> Outcome {
     let mut dice = Dice(seed);
     let mut history = History::new()?;
+    history.times = has_times.then_some(Dice(!seed));
     history.grow(&mut dice, size)?;
     lose_one(&mut history, &mut dice);
     let [one, two, three, partial, late] = *history.receivers.as_slice() else {
@@ -2765,7 +2831,7 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     Err(format!("{}\n{}", listed.join("\n"), failures.join("\n")).into())
 }
 
-fn span_of_histories(from: u64, to: u64) -> (Tally, Vec<String>) {
+fn span_of_histories(from: u64, to: u64, has_times: bool) -> (Tally, Vec<String>) {
     let mut tally = Tally::default();
     let mut failures = Vec::new();
     for number in from..to {
@@ -2774,7 +2840,7 @@ fn span_of_histories(from: u64, to: u64) -> (Tally, Vec<String>) {
             .copied()
             .unwrap_or(12);
         let seed = number.wrapping_mul(6271).wrapping_add(41);
-        if let Err(failure) = run(seed, size, &mut tally) {
+        if let Err(failure) = run(seed, size, has_times, &mut tally) {
             failures.push(format!("history {number}, size {size}\n{failure}"));
         }
     }
@@ -2795,7 +2861,7 @@ fn setting(name: &str, default: u64) -> u64 {
 #[test]
 fn histories_that_disagreed_before_agree() {
     for seed in [203_397, 210_783, 300_312, 402_465] {
-        let (_, failures) = span_of_histories(seed, seed + 1);
+        let (_, failures) = span_of_histories(seed, seed + 1, false);
         assert_eq!(failures, Vec::<String>::new());
     }
 }
@@ -2811,7 +2877,7 @@ fn every_node_judges_sessions_as_the_plain_function_does() -> Outcome {
             let from = thread.saturating_mul(share).min(histories);
             let to = from.saturating_add(share).min(histories);
             std::thread::spawn(move || {
-                span_of_histories(first.saturating_add(from), first.saturating_add(to))
+                span_of_histories(first.saturating_add(from), first.saturating_add(to), true)
             })
         })
         .collect();

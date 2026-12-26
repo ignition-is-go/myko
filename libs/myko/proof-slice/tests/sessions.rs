@@ -4633,3 +4633,177 @@ fn a_forked_key_takes_back_no_grant_that_a_voter_accepted() -> Outcome {
     }
     Ok(())
 }
+
+/// A grant for the person of the desk that begins at `begins`.
+fn grant_from(desk: &Desk, begins: u64) -> Statement {
+    Statement::Grant(Grant {
+        holder: Holder::Principal(desk.person),
+        access: Access::Write,
+        scope: Scope::Type(note()),
+        not_before: Some(WallTime(begins)),
+        not_after: None,
+    })
+}
+
+/// The session ends before the grant of the person begins. A voter covers the
+/// write in the time of the session, and another in the time of the grant. No
+/// receipt lies in both, so it never counts.
+#[test]
+fn a_write_does_not_count_when_the_session_ended_before_the_right_began() -> Outcome {
+    for signs_out in [false, true] {
+        let mut desk = Desk::new()?;
+        let (home, project) = (desk.home(), desk.w.project);
+        let begins = NOW + 100_000;
+        let later = desk.state(project, grant_from(&desk, begins))?;
+        desk.grant = later;
+        let session = desk.session("tab")?;
+        let [a, b, c] = desk.voters;
+        let early = desk.write("tab", session, None, "early")?;
+        for who in [a, b, c] {
+            let verdict = desk.w.mesh.deliver(who, &early)?;
+            let not_yet = Lapse::NotYet { statement: later };
+            assert_eq!(verdict, Verdict::NotInForce(not_yet));
+        }
+        let in_session = desk.w.mesh.receipt(a, project)?;
+        desk.hear(&in_session, &[b, c])?;
+        if signs_out {
+            let out = Content::Statement(Box::new(Desk::removal(session, &[])?));
+            let out = desk.said_by("tab", home, None, &out)?;
+            desk.hear(&out, &[a, b, c])?;
+        }
+        desk.w.mesh.set_now(begins + 1_000);
+        for who in [a, b, c] {
+            desk.w.mesh.expire(who)?;
+        }
+        let after = desk.w.mesh.receipt(b, project)?;
+        desk.hear(&after, &[a, c])?;
+        let expired = Verdict::NotInForce(Lapse::Expired { statement: session });
+        for who in [a, b, c] {
+            assert_eq!(desk.verdict(who, &early)?, expired, "{who:?}");
+            desk.w.mesh.restart(who)?;
+            assert_eq!(desk.verdict(who, &early)?, expired, "{who:?} restarted");
+            assert_eq!(
+                desk.w.mesh.shown(who, project, "n", "early")?,
+                Shown::Unknown
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The grant begins inside the time of the session. A receipt that lies in both
+/// makes the write count, and it stays when both are over.
+#[test]
+fn a_write_counts_by_one_receipt_in_the_time_of_the_session_and_of_the_right() -> Outcome {
+    let mut desk = Desk::new()?;
+    let project = desk.w.project;
+    let later = desk.state(project, grant_from(&desk, NOW + 10_000))?;
+    desk.grant = later;
+    let session = desk.session("tab")?;
+    let [a, b, _] = desk.voters;
+    let early = desk.write("tab", session, None, "early")?;
+    for who in [a, b] {
+        desk.w.mesh.deliver(who, &early)?;
+    }
+    let before = desk.w.mesh.receipt(a, project)?;
+    desk.w.mesh.deliver(b, &before)?;
+    let not_yet = Verdict::NotInForce(Lapse::NotYet { statement: later });
+    assert_eq!(desk.verdict(b, &early)?, not_yet);
+    desk.w.mesh.set_now(NOW + 20_000);
+    let after = desk.w.mesh.receipt(b, project)?;
+    desk.w.mesh.deliver(a, &after)?;
+    desk.w.mesh.set_now(NOW + 1_000_000);
+    for who in [a, b] {
+        desk.w.mesh.expire(who)?;
+        assert_eq!(desk.verdict(who, &early)?, Verdict::Accepted, "{who:?}");
+    }
+    Ok(())
+}
+
+/// What one voter confirmed of a session stays, though the key of the session
+/// signs a second entry with an old number a year later. The second entry never
+/// counts, whichever of the two a node hears first.
+#[test]
+fn a_late_second_entry_takes_nothing_that_one_voter_confirmed() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let project = desk.w.project;
+    let [a, b, c] = desk.voters;
+    let one = desk.write("tab", session, None, "one")?;
+    let two = desk.write("tab", session, Some(&one), "two")?;
+    let three = desk.write("tab", session, Some(&two), "three")?;
+    let twin = desk.write("tab", session, Some(&one), "twin")?;
+    desk.hear(&one, &[a])?;
+    desk.hear(&two, &[a])?;
+    let receipt = desk.w.mesh.receipt(a, project)?;
+    desk.hear(&three, &[a])?;
+    desk.w.mesh.set_now(NOW + 31_536_000_000);
+    // The voter holds the third entry and signed no receipt for it.
+    let in_order = [&one, &two, &three, &receipt, &twin];
+    let twin_first = [&one, &twin, &two, &three, &receipt];
+    let receipt_first = [&receipt, &twin, &three, &two, &one];
+    for (who, order) in [(a, in_order), (b, twin_first), (c, receipt_first)] {
+        for entry in order {
+            desk.w.mesh.deliver(who, entry)?;
+        }
+        for again in [false, true] {
+            if again {
+                desk.w.mesh.restart(who)?;
+            }
+            assert_eq!(desk.verdict(who, &one)?, Verdict::Accepted, "{who:?}");
+            assert_eq!(desk.verdict(who, &two)?, Verdict::Accepted, "{who:?}");
+            assert_eq!(desk.verdict(who, &three)?, Verdict::Held, "{who:?}");
+            let twin = desk.verdict(who, &twin)?;
+            assert!(matches!(twin, Verdict::Forked(_)), "{who:?} {twin:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Two voters each confirmed another of the two entries. Then one voter is not
+/// enough for either, in any order. The third voter decides by the majority.
+#[test]
+fn a_majority_decides_between_two_entries_that_voters_confirmed() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let project = desk.w.project;
+    let [a, b, c] = desk.voters;
+    let one = desk.write("tab", session, None, "one")?;
+    let two = desk.write("tab", session, Some(&one), "two")?;
+    let twin = desk.write("tab", session, Some(&one), "twin")?;
+    desk.hear(&one, &[a, b])?;
+    desk.hear(&two, &[a])?;
+    desk.hear(&twin, &[b])?;
+    let for_two = desk.w.mesh.receipt(a, project)?;
+    let for_twin = desk.w.mesh.receipt(b, project)?;
+    let orders = [
+        [&one, &two, &for_two, &twin, &for_twin],
+        [&for_twin, &twin, &one, &for_two, &two],
+        [&one, &twin, &two, &for_twin, &for_two],
+    ];
+    for (who, order) in [a, b, desk.edge].into_iter().zip(orders) {
+        for entry in order {
+            desk.w.mesh.deliver(who, entry)?;
+        }
+        assert_eq!(desk.verdict(who, &one)?, Verdict::Accepted, "{who:?}");
+        for entry in [&two, &twin] {
+            let verdict = desk.verdict(who, entry)?;
+            assert!(matches!(verdict, Verdict::Forked(_)), "{who:?} {verdict:?}");
+        }
+    }
+    // The third voter saw one of them alone before it heard of the other.
+    for entry in [&one, &two] {
+        desk.w.mesh.deliver(c, entry)?;
+    }
+    let deciding = desk.w.mesh.receipt(c, project)?;
+    for entry in [&twin, &for_twin, &for_two] {
+        desk.w.mesh.deliver(c, entry)?;
+    }
+    for who in [a, b, c, desk.edge] {
+        desk.w.mesh.deliver(who, &deciding)?;
+        assert_eq!(desk.verdict(who, &two)?, Verdict::Accepted, "{who:?}");
+        let verdict = desk.verdict(who, &twin)?;
+        assert!(matches!(verdict, Verdict::Forked(_)), "{who:?} {verdict:?}");
+    }
+    Ok(())
+}

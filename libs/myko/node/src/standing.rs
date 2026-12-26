@@ -1693,6 +1693,45 @@ fn counts<V: View>(view: &V, kept: &Kept) -> bool {
     !is_past_fork(view, kept) || covered(view, kept)
 }
 
+/// Whether `kept` stands at or past the fork of its chain.
+///
+/// Receipts from a majority of the owner's voters decide it for any chain. The
+/// key of a session needs less, since whoever holds it could sign a second
+/// entry with an old number long after. There one voter is enough, as long as
+/// none covers another branch.
+fn covered<V: View>(view: &V, kept: &Kept) -> bool {
+    has_majority(view, kept)
+        || kept.used_session().is_some() && confirmed(view, kept) && !has_rival(view, kept)
+}
+
+/// Whether a voter of the owner covers an entry of the chain of `kept` that is
+/// on another branch.
+///
+/// As in [`confirmed`], where the receipt lies says nothing. A head that this
+/// node has not linked, past the number of `kept`, may be on either branch, and
+/// no rival is known then.
+fn has_rival<V: View>(view: &V, kept: &Kept) -> bool {
+    let Ok(owner) = owner(view, &kept.root) else {
+        return false;
+    };
+    let fork = view
+        .fork_point(&kept.chain)
+        .map_or(kept.number, |fork| fork.min(kept.number));
+    let line = line_from(view, kept, fork);
+    view.receipts_from(&kept.chain, fork)
+        .iter()
+        .filter_map(|id| view.kept(id))
+        .filter(|signed| signed.root == kept.root && votes(owner.nodes, &signed.key))
+        .filter_map(|signed| signed.receipt()?.head_in(&kept.chain))
+        .any(|head| {
+            if head.number < kept.number {
+                line.get(&head.number) != Some(&head.entry)
+            } else {
+                matches!(reach(view, Some(head), kept), Reach::Off)
+            }
+        })
+}
+
 /// Whether receipts from a majority of the owner's voters cover this entry.
 ///
 /// A voter speaks for one branch. That is the branch of the first head it
@@ -1705,7 +1744,7 @@ fn counts<V: View>(view: &V, kept: &Kept) -> bool {
 /// a receipt signer would change which branch stands. A receipt at or past
 /// the fork of its own signer's chain never counts either, so this asks
 /// nothing about whether a receipt is covered.
-fn covered<V: View>(view: &V, kept: &Kept) -> bool {
+fn has_majority<V: View>(view: &V, kept: &Kept) -> bool {
     owner(view, &kept.root)
         .is_ok_and(|owner| is_majority(voters_for(view, kept, owner), owner.nodes.voters()))
 }
@@ -1839,45 +1878,42 @@ fn force_of<V: View>(
     reads: &mut Reads,
 ) -> Force {
     if let ActsBy::Session { session, .. } = &change.by {
-        let force = session::holds(view, kept, session, now, reads);
-        return rests_on(change).map_or(force, |grant| {
-            force.and(granted_by(view, kept, grant, now, reads))
-        });
+        let (mut force, span) = session::allows(view, kept, session, reads);
+        let mut spans = vec![(session, span)];
+        if let Some(grant) = rests_on(change) {
+            let (granted, span) = allows(view, kept, grant, reads);
+            force = force.and(granted.and(withdrawable(view, grant)));
+            spans.push((grant, span));
+        }
+        // NOTE(ts): one receipt has to lie in every span. Two that lie in one
+        // each would let the write count though the session was over before
+        // the right began.
+        return force.and(in_spans(view, kept, &spans, Daters::Voters, now, reads));
     }
     let Some(id) = rests_on(change) else {
         return Force::FINAL;
     };
-    granted_by(view, kept, id, now, reads)
+    under(view, kept, id, now, reads).and(withdrawable(view, id))
 }
 
-/// Whether the statement `id` allowed `kept`, with who may still withdraw it.
-fn granted_by<V: View>(
-    view: &V,
-    kept: &Kept,
-    id: &EntryId,
-    now: WallTime,
-    reads: &mut Reads,
-) -> Force {
+/// Who may still withdraw the statement `id`.
+fn withdrawable<V: View>(view: &V, id: &EntryId) -> Force {
     // Whoever may withdraw the statement could have done so.
     let lender = match view.kept(id).and_then(Kept::statement) {
         Some(Statement::Lending(lending)) => Some(lending.lender),
         _ => None,
     };
-    under(view, kept, id, now, reads).and(Force {
+    Force {
         rests: Rests {
             lender,
             ..Rests::VOTERS
         },
         ..Force::FINAL
-    })
+    }
 }
 
-/// Whether the statement `id` allowed `kept` at its point in its chain.
-///
-/// A lending needs both halves in force: the lender's and one acceptance. The
-/// removal of any acceptance withdraws the borrower's half, for good. If
-/// another acceptance stood in for it, whoever delivers one late would give
-/// back what was taken away.
+/// Whether the statement `id` allowed `kept` at its point in its chain, and in
+/// the time of the statement.
 pub fn under<V: View>(
     view: &V,
     kept: &Kept,
@@ -1885,12 +1921,33 @@ pub fn under<V: View>(
     now: WallTime,
     reads: &mut Reads,
 ) -> Force {
+    let (force, span) = allows(view, kept, id, reads);
+    if force.lapse.is_some() {
+        return force;
+    }
+    // NOTE(ts): asked of who wrote, and not of what the statement is.
+    let daters = if kept.session().is_some() {
+        Daters::Voters
+    } else {
+        Daters::Signers
+    };
+    force.and(in_spans(view, kept, &[(id, span)], daters, now, reads))
+}
+
+/// Whether the statement `id` allowed `kept` at its point in its chain,
+/// whenever that was, and the span that the statement gives.
+///
+/// A lending needs both halves in force: the lender's and one acceptance. The
+/// removal of any acceptance withdraws the borrower's half, for good. If
+/// another acceptance stood in for it, whoever delivers one late would give
+/// back what was taken away.
+fn allows<V: View>(view: &V, kept: &Kept, id: &EntryId, reads: &mut Reads) -> (Force, Span) {
     let set_aside = Force::lapsed(Lapse::SetAside { statement: *id }, Rests::VOTERS);
     let Some((stated, statement)) = view
         .kept(id)
         .and_then(|stated| Some((stated, stated.statement()?)))
     else {
-        return set_aside;
+        return (set_aside, Span::default());
     };
     let halves = match statement {
         Statement::Lending(_) => Some(view.acceptances_of(id)),
@@ -1912,17 +1969,7 @@ pub fn under<V: View>(
     if !accepted || !in_force(view, stated) {
         force = force.and(set_aside);
     }
-    let span = statement.span();
-    if !span.is_bounded() || force.lapse.is_some() {
-        return force;
-    }
-    // NOTE(ts): asked of who wrote, and not of what the statement is.
-    let daters = if kept.session().is_some() {
-        Daters::Voters
-    } else {
-        Daters::Signers
-    };
-    force.and(in_span(view, kept, (id, span), daters, now, reads))
+    (force, statement.span())
 }
 
 /// Whose receipts say when an entry was there.
@@ -2163,22 +2210,37 @@ fn finished<V: View>(view: &V, receipts: &[&Kept], cut: &Cut<'_>, reads: &mut Re
     cut_by(cut, Rests::VOTERS)
 }
 
-/// Whether an entry was written inside the span of the statement it rests
-/// on.
+/// Whether an entry was written inside the span of each statement it rests on.
 ///
 /// A receipt that counts ([`dates`]), from one of the `daters` of the root's
-/// owner, that covers the entry and is dated inside the span says it was.
-/// Failing that, one dated after the end says it was not. Failing both, the
+/// owner, that covers the entry and is dated inside every span says it was.
+/// Failing that, one dated after an end says it was not. Failing both, the
 /// node's clock answers, and that answer is provisional. The writer's own date
 /// is never read.
-fn in_span<V: View>(
+fn in_spans<V: View>(
     view: &V,
     kept: &Kept,
-    (statement, span): (&EntryId, Span),
+    spans: &[(&EntryId, Span)],
     daters: Daters,
     now: WallTime,
     reads: &mut Reads,
 ) -> Force {
+    // The spans lie over each other from the last start to the first end.
+    let start = spans
+        .iter()
+        .filter_map(|(id, span)| Some((span.not_before?, *id)))
+        .max_by_key(|(start, _)| *start);
+    let end = spans
+        .iter()
+        .filter_map(|(id, span)| Some((span.not_after?, *id)))
+        .min_by_key(|(end, _)| *end);
+    let shared = Span {
+        not_before: start.map(|(start, _)| start),
+        not_after: end.map(|(end, _)| end),
+    };
+    if !shared.is_bounded() {
+        return Force::FINAL;
+    }
     let rests = match daters {
         Daters::Signers => Rests::SIGNERS,
         Daters::Voters => Rests::VOTERS,
@@ -2189,46 +2251,46 @@ fn in_span<V: View>(
             owner(view, &signed.root).is_ok_and(|owner| votes(owner.nodes, &signed.key))
         }
     };
-    let expired = Force::lapsed(
-        Lapse::Expired {
-            statement: *statement,
-        },
-        rests,
-    );
     let mut late = false;
     for (_, receipt) in
         covering(view, kept).filter(|(signed, _)| counts(signed) && dates(view, signed))
     {
-        if span.is_late(receipt.time) {
+        if shared.is_late(receipt.time) {
             late = true;
-        } else if !span.is_early(receipt.time) {
+        } else if !shared.is_early(receipt.time) {
             reads.dated(Dating::Settled);
             return Force::FINAL;
         }
     }
-    if let (true, Some(end)) = (late, span.not_after) {
-        reads.dated(Dating::Late(end));
-        return expired;
-    }
-    reads.dated(Dating::Open);
-    reads.wakes.extend(span.not_before.map(|start| start.0));
-    reads
-        .wakes
-        .extend(span.not_after.and_then(|end| end.0.checked_add(1)));
-    if span.is_early(now) {
+    let expired = |statement: &EntryId| {
         Force::lapsed(
-            Lapse::NotYet {
+            Lapse::Expired {
                 statement: *statement,
             },
             rests,
         )
-    } else if span.is_late(now) {
-        expired
-    } else {
-        Force {
+    };
+    if let (true, Some((end, statement))) = (late, end) {
+        reads.dated(Dating::Late(end));
+        return expired(statement);
+    }
+    reads.dated(Dating::Open);
+    reads.wakes.extend(start.map(|(start, _)| start.0));
+    reads
+        .wakes
+        .extend(end.and_then(|(end, _)| end.0.checked_add(1)));
+    match (start, end) {
+        (_, Some((_, statement))) if shared.is_late(now) => expired(statement),
+        (Some((_, statement)), _) if shared.is_early(now) => Force::lapsed(
+            Lapse::NotYet {
+                statement: *statement,
+            },
+            rests,
+        ),
+        _ => Force {
             provisional: true,
             rests,
             ..Force::FINAL
-        }
+        },
     }
 }

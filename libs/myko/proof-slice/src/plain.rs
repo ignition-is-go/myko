@@ -1332,7 +1332,6 @@ impl<'p> Set<'p> {
                 cuts.lapses.push(ends_hide);
             }
         }
-        self.time_cuts(one, home, id, voters_hide, &mut cuts);
         cuts
     }
 
@@ -1422,26 +1421,15 @@ impl<'p> Set<'p> {
         if halves.is_some_and(|halves| !halves.iter().any(|half| self.in_force(half))) {
             cuts.lapses.push(voters_hide);
         }
-        if cuts.lapses.is_empty() {
-            let daters_hide = if made_in(one).is_some() {
-                voters_hide
-            } else {
-                signers_hide
-            };
-            self.time_cuts(one, home, under, daters_hide, &mut cuts);
+        // What is made in a session is dated once, against all it rests on.
+        if cuts.lapses.is_empty() && made_in(one).is_none() {
+            self.time_cuts(one, &[(home, under)], signers_hide, &mut cuts);
         }
         cuts
     }
 
-    fn time_cuts(
-        &self,
-        one: &One,
-        home: Root,
-        under: EntryId,
-        signers_hide: bool,
-        cuts: &mut Cuts,
-    ) {
-        match self.in_time(one, home, under) {
+    fn time_cuts(&self, one: &One, rests: &[(Root, EntryId)], signers_hide: bool, cuts: &mut Cuts) {
+        match self.in_time(one, rests) {
             Some(true) => {}
             Some(false) => cuts.lapses.push(signers_hide),
             None => cuts.for_now = true,
@@ -1922,7 +1910,8 @@ impl<'p> Set<'p> {
     }
 
     /// Below the fork of its chain, or covered by a majority of the owner's
-    /// voters, each of which speaks for the first branch it named there.
+    /// voters, each of which speaks for the first branch it named there. What a
+    /// session made is also kept by one voter that no other contradicts.
     fn counts(&self, one: &One) -> bool {
         if !self.past_a_fork(one) {
             return true;
@@ -1930,7 +1919,29 @@ impl<'p> Set<'p> {
         let Some(owner) = self.owner(one.root).and_then(|owner| self.principal(owner)) else {
             return false;
         };
-        self.speaking_for(one, owner) > owner.nodes.voters() / 2
+        self.speaking_for(one, owner) > owner.nodes.voters() / 2 || self.is_uncontested(one)
+    }
+
+    /// Whether a session made the entry, a voter named it or a later one of its
+    /// branch, and no voter named an entry of a branch beside it.
+    fn is_uncontested(&self, one: &One) -> bool {
+        let through = matches!(&one.says, Some(Content::Through(_)));
+        if !through && made_in(one).is_none() || !self.a_voter_named(one) {
+            return false;
+        }
+        let owner = self.owner(one.root);
+        let line: Vec<EntryId> = self.back_from(one).iter().map(|before| before.id).collect();
+        !self
+            .receipts(one.root)
+            .filter(|(signed, _)| owner.is_some_and(|owner| self.votes(owner, signed.key)))
+            .filter_map(|(_, receipt)| Self::head_of(receipt, one.chain))
+            .any(|head| {
+                if head.number.get() < one.number {
+                    self.is_split_at(one.chain, head.number.get()) && !line.contains(&head.entry)
+                } else {
+                    self.reaches(head, one) == Some(false)
+                }
+            })
     }
 
     /// Whether what a receipt says of the time counts. The word of a signer
@@ -2068,6 +2079,12 @@ impl<'p> Set<'p> {
             }
             _ => Vec::new(),
         };
+        if made_in(one).is_some() {
+            let mut cuts = Cuts::default();
+            self.time_cuts(one, &rests, voters_hide, &mut cuts);
+            for_now |= cuts.for_now;
+            lapses.extend(cuts.lapses);
+        }
         for (home, under) in rests {
             let cuts = match self.statement(home, under) {
                 Some(Statement::Session(session)) => {
@@ -2244,17 +2261,21 @@ impl<'p> Set<'p> {
             })
     }
 
-    /// Whether the entry was written in the time of `statement`. `None` when
-    /// the clock alone says so.
-    fn in_time(&self, one: &One, home: Root, statement: EntryId) -> Option<bool> {
-        let (start, end) = match self.statement(home, statement)? {
-            Statement::Session(session) => (None, Some(session.terms.not_after)),
-            Statement::ActsFor(acts) => (acts.not_before, acts.not_after),
-            Statement::Grant(grant) => (grant.not_before, grant.not_after),
-            Statement::Lending(lending) => (lending.not_before, lending.not_after),
-            _ => (None, None),
-        };
-        if start.is_none() && end.is_none() {
+    /// Whether one moment lies in the time of every statement in `rests`, and
+    /// a receipt says that the entry was there at it. `None` when the clock
+    /// alone says so.
+    fn in_time(&self, one: &One, rests: &[(Root, EntryId)]) -> Option<bool> {
+        let mut times = Vec::new();
+        for (home, statement) in rests {
+            times.push(match self.statement(*home, *statement)? {
+                Statement::Session(session) => (None, Some(session.terms.not_after)),
+                Statement::ActsFor(acts) => (acts.not_before, acts.not_after),
+                Statement::Grant(grant) => (grant.not_before, grant.not_after),
+                Statement::Lending(lending) => (lending.not_before, lending.not_after),
+                _ => (None, None),
+            });
+        }
+        if times.iter().all(|time| *time == (None, None)) {
             return Some(true);
         }
         let in_a_session = made_in(one).is_some();
@@ -2264,17 +2285,23 @@ impl<'p> Set<'p> {
                     .owner(signed.root)
                     .is_some_and(|owner| self.votes(owner, signed.key))
         };
-        let early = |time: WallTime| start.is_some_and(|start| time < start);
-        let late = |time: WallTime| end.is_some_and(|end| time > end);
-        let times: Vec<WallTime> = self
+        let early = |at: WallTime| {
+            let starts = times.iter().filter_map(|(start, _)| *start);
+            starts.into_iter().any(|start| at < start)
+        };
+        let late = |at: WallTime| {
+            let ends = times.iter().filter_map(|(_, end)| *end);
+            ends.into_iter().any(|end| at > end)
+        };
+        let dated: Vec<WallTime> = self
             .covering(one)
             .iter()
             .filter(|(signed, _)| self.dates(signed) && may_date(signed))
             .map(|(_, receipt)| receipt.time)
             .collect();
-        if times.iter().any(|time| !early(*time) && !late(*time)) {
+        if dated.iter().any(|time| !early(*time) && !late(*time)) {
             Some(true)
-        } else if times.iter().any(|time| late(*time)) || early(self.now) || late(self.now) {
+        } else if dated.iter().any(|time| late(*time)) || early(self.now) || late(self.now) {
             Some(false)
         } else {
             None
