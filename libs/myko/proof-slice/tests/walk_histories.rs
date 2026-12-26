@@ -47,14 +47,14 @@ use myko_entry::{
     Access, ActsBy, ActsFor, Ask, Authority, ChainHead, ChainId, Change, Content, Delivery, Edit,
     Entry, EntryId, FieldEdit, FieldEdits, Finished, Grant, Holder, Lending, LendingAccepted,
     Message, Motion, NodeId, Opened, Part, Payload, Placing, PrincipalId, RecordId, RecordVersion,
-    Removal, Removed, Reply, Roles, Root, Scope, Seen, Sequence, Statement, Subject, TypeName,
-    Unverified, WallTime,
+    Removal, Removed, Reply, Roles, Root, Scope, Seen, Sequence, Statement, Subject, Through,
+    TypeName, Unverified, WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{
     Draft, End, Gap, Limits, Outcome as Learned, Shown, Step, Verdict, Walk, WriteError,
 };
-use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, note};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Session, Who, World, note};
 
 const DEFAULT_HISTORIES: u64 = 300;
 const NOTES: [&str; 7] = ["x", "x/a", "x/a/b", "y", "y/a", "y/b", "z"];
@@ -190,6 +190,13 @@ struct Tally {
     /// Versions that no entry carries, since every voter's chain forked.
     stranded: u64,
     failed_votes: u64,
+    /// Sign-ins with a browser, what was written in them, and their ends by the
+    /// browser.
+    signed_in: u64,
+    in_browser: u64,
+    signed_out: u64,
+    /// Second entries by the key of a browser.
+    twins: u64,
 }
 
 impl Tally {
@@ -224,6 +231,10 @@ impl Tally {
             (&mut self.late, other.late),
             (&mut self.stranded, other.stranded),
             (&mut self.failed_votes, other.failed_votes),
+            (&mut self.signed_in, other.signed_in),
+            (&mut self.in_browser, other.in_browser),
+            (&mut self.signed_out, other.signed_out),
+            (&mut self.twins, other.twins),
         ] {
             *mine = mine.saturating_add(theirs);
         }
@@ -255,6 +266,9 @@ struct History {
     stranger: Who,
     /// What the stranger signed. It counts for nothing.
     strays: BTreeSet<EntryId>,
+    /// The browsers that a person signed in with at the first server, where the
+    /// root is the owner's own. Everything that proves it lies under that root.
+    browsers: Vec<Session>,
     /// Every entry any node made, whole, with the root it sits under.
     made: BTreeMap<EntryId, Entry>,
     /// The messages between voters that are on their way.
@@ -392,6 +406,7 @@ impl History {
             lender: is_lending.then_some(Root::Principal(lender)),
             stranger,
             strays: BTreeSet::new(),
+            browsers: Vec::new(),
             dice,
             servers: [a, b, c],
             phone,
@@ -432,6 +447,7 @@ impl History {
         for who in history.partial().into_iter().chain([relay]) {
             history.rescope(who)?;
         }
+        history.w.mesh.state_quietly();
         history.write_elsewhere(seed.is_multiple_of(2))?;
         Ok(history)
     }
@@ -533,6 +549,7 @@ impl History {
                     .0
                     .extend(receipt.heads().iter().map(|head| head.chain));
                 reported.1.extend(receipt.removals());
+                reported.1.extend(receipt.ends());
             }
         }
         Ok((held, reported))
@@ -1403,10 +1420,135 @@ impl History {
         }
     }
 
+    /// What a write in the session `id` rests on: the entry that began it, and
+    /// the page, the account and the keys that this names.
+    fn sign_in_of(&self, id: &EntryId) -> Vec<EntryId> {
+        let mut on = vec![*id];
+        if let Some(Content::Statement(statement)) = self.made.get(id).and_then(content_of)
+            && let Statement::Session(session) = *statement
+        {
+            on.extend([session.terms.page, session.terms.login, session.keys]);
+        }
+        on
+    }
+
+    /// Signs the owner or the person in with a new browser at the first server.
+    /// Only that server holds what proves it. The rest have to walk it.
+    fn sign_in(&mut self, tally: &mut Tally) -> Outcome {
+        let (at, project) = (self.servers[0], self.w.project);
+        let person = self.dice.pick(&[self.w.owner, self.person])?;
+        let had = full(&self.w, at)?;
+        let rights = [(project, note()), (project, link())];
+        // A page, an account or keys that were withdrawn sign nobody in, and a
+        // server whose chain forked states nothing.
+        let begun = self.w.mesh.session(at, person, &rights);
+        for id in full(&self.w, at)?.difference(&had) {
+            let record = self.w.mesh.node(at)?.journal().entry(id)?;
+            let Some(Delivery::Full(entry)) = record.map(|record| record.delivery().clone()) else {
+                return Err("a statement of the server is not held".into());
+            };
+            self.keep(at, Ok(entry))?;
+        }
+        if let Ok(session) = begun {
+            self.roots
+                .insert(ChainId::of(&session.key, &project), project);
+            self.browsers.push(session);
+            tally.signed_in = tally.signed_in.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// A browser writes, or signs out. Now and then it says so to another server
+    /// than the first. Now and then somebody who has its key signs a second
+    /// entry with the same number.
+    fn use_browser(&mut self, tally: &mut Tally) -> Outcome {
+        if self.browsers.is_empty() {
+            return self.sign_in(tally);
+        }
+        let project = self.w.project;
+        let at = self.dice.below(self.browsers.len());
+        let signs_out = self.dice.chance(12);
+        let mut draft = self.draft()?;
+        if let myko_node::LevelReading::At(level) =
+            self.w.mesh.level(self.servers[0], project, &draft.ty)?
+        {
+            draft.ty.major = level;
+        }
+        let other = self.draft()?.edit;
+        let session = self.browsers.get(at).ok_or("a browser")?;
+        let server = self.servers[0];
+        let Ok(place) = self.w.mesh.next_place(server, &session.key, project) else {
+            // Its chain forked. It is over.
+            self.browsers.swap_remove(at);
+            return Ok(());
+        };
+        let entry = if signs_out {
+            let id = session.statement.header().id();
+            let end = Removal::new(Removed::Statement(id), Vec::new()).ok_or("an end")?;
+            let through = Through {
+                session: id,
+                proof: None,
+                statement: Statement::Removal(end),
+            };
+            let content = Content::Through(Box::new(through));
+            tally.signed_out = tally.signed_out.saturating_add(1);
+            self.w.mesh.forge_in_session(session, project, &content)?
+        } else {
+            tally.in_browser = tally.in_browser.saturating_add(1);
+            self.w.mesh.session_write(session, project, &draft)?
+        };
+        let twin = match content_of(&entry) {
+            Some(Content::Change(mut change)) if self.dice.chance(8) => {
+                change.edit = other;
+                let key = self.w.mesh.session_key(session)?;
+                let content = Content::Change(change);
+                let forge = |place| self.w.mesh.forge_with_key(&key, server, place, &content);
+                Some(forge(place)?)
+            }
+            _ => None,
+        };
+        let to = if self.dice.chance(85) {
+            self.servers[0]
+        } else {
+            self.dice.pick(&self.servers.clone())?
+        };
+        self.hear_browser(to, entry)?;
+        if let Some(twin) = twin {
+            let to = self.dice.pick(&self.servers.clone())?;
+            self.hear_browser(to, twin)?;
+            tally.twins = tally.twins.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Hands `to` what a browser said, or the first server when `to` never
+    /// heard of the sign-in and so keeps nothing of it.
+    fn hear_browser(&mut self, to: Who, entry: Entry) -> Outcome {
+        let mut at = to;
+        if let Verdict::Refused(_) = self.w.mesh.deliver(to, &entry)?
+            && let id = entry.header().id()
+            && self.w.mesh.node(to)?.journal().entry(&id)?.is_none()
+        {
+            at = self.servers[0];
+            self.w.mesh.deliver(at, &entry)?;
+        }
+        self.keep(at, Ok(entry))?;
+        Ok(())
+    }
+
     /// Whether `who` can know that the chain of `entry` counts: its signer is
     /// on the owner's list, or a statement that `who` holds names it.
     fn counts(&self, who: Who, entry: &Entry) -> Outcome<bool> {
         let chain = entry.header().chain();
+        let browser = self
+            .browsers
+            .iter()
+            .find(|browser| ChainId::of(&browser.key, &self.w.project) == chain);
+        if let Some(browser) = browser {
+            let node = self.w.mesh.node(who)?;
+            let began = node.standing_of(&browser.statement.header().id())?;
+            return Ok(began.is_some_and(|began| began.verdict == Verdict::Accepted));
+        }
         for writer in self.everyone().into_iter().chain([self.relay, self.lent]) {
             let node = self.w.mesh.node(writer)?;
             if ChainId::of(&node.key(), &self.w.project) != chain {
@@ -1501,10 +1643,23 @@ impl History {
         let bases: BTreeSet<_> = whole
             .iter()
             .filter_map(|id| change_of(self.made.get(id)?))
-            .filter_map(|change| match change.by {
-                ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => Some(id),
-                ActsBy::Designation(_) | ActsBy::Session { .. } => None,
+            .flat_map(|change| match change.by {
+                ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => vec![id],
+                ActsBy::Session { session, grant, .. } => {
+                    let mut on = self.sign_in_of(&session);
+                    on.extend(grant);
+                    on
+                }
+                ActsBy::Designation(_) => Vec::new(),
             })
+            .chain(
+                whole
+                    .iter()
+                    .flat_map(|id| match self.made.get(id).and_then(content_of) {
+                        Some(Content::Through(through)) => self.sign_in_of(&through.session),
+                        _ => Vec::new(),
+                    }),
+            )
             .collect();
         for given in given {
             let entry = self.made_as(given)?;
@@ -2027,6 +2182,9 @@ impl History {
         }
         let everyone = self.everyone();
         let (one, other) = (self.dice.pick(&everyone)?, self.dice.pick(&everyone)?);
+        if self.lender.is_some() && self.dice.chance(20) {
+            self.use_browser(tally)?;
+        }
         match self.dice.below(100) {
             0..=29 => {
                 self.write(one)?;
@@ -2066,10 +2224,11 @@ impl History {
                 let who = self.dice.pick(&self.partial())?;
                 self.stop(who, tally)?;
             }
-            71..=75 if self.lender.is_some() => {
+            71..=73 if self.lender.is_some() => {
                 let lender = self.lender.ok_or("no lender")?;
                 self.lend(lender, tally)?;
             }
+            74 | 75 if self.lender.is_some() && self.browsers.len() < 3 => self.sign_in(tally)?,
             76..=78 => {
                 if self.dice.chance(50) {
                     self.walk(self.relay, one, 50, 1500, tally)?;
@@ -2358,7 +2517,13 @@ impl History {
                 .find(|id| !offers.contains(*id))
             {
                 let what = self.made.get(id).and_then(content_of);
-                return Err(format!("{a:?} and {other:?} differ in {id}: {what:?}").into());
+                let stands = [a, other].map(|who| {
+                    let node = self.w.mesh.node(who);
+                    node.map(|node| node.standing_of(id))
+                });
+                return Err(
+                    format!("{a:?} and {other:?} differ in {id}, {stands:?}: {what:?}").into(),
+                );
             }
         }
         for server in self.servers {
@@ -2541,6 +2706,10 @@ fn every_node_holds_and_answers_what_its_scope_covers() -> Outcome {
         ("lendings", tally.lent),
         ("replies that crossed others", tally.crossed),
         ("grants to who stayed unknown", tally.unknown),
+        ("sign-ins with a browser", tally.signed_in),
+        ("writes in a browser", tally.in_browser),
+        ("sign-outs", tally.signed_out),
+        ("second entries of a browser", tally.twins),
     ] {
         assert!(count > 0 || histories < DEFAULT_HISTORIES, "no {name}");
     }

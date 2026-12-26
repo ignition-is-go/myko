@@ -60,6 +60,8 @@ pub struct SignIns {
     stated: Vec<(PrincipalId, Statement, EntryId)>,
     /// The entries with a proof that a voter judges when they arrive.
     to_judge: BTreeSet<EntryId>,
+    /// Whether what an owner's node states is handed to no other node.
+    is_quiet: bool,
 }
 
 impl Default for SignIns {
@@ -69,6 +71,7 @@ impl Default for SignIns {
             begun: BTreeMap::new(),
             stated: Vec::new(),
             to_judge: BTreeSet::new(),
+            is_quiet: false,
         }
     }
 }
@@ -97,8 +100,14 @@ impl<J: Disk> Mesh<J> {
         Ok(voters)
     }
 
+    /// From now on only the node that states a login, a page or keys holds the
+    /// entry. The others have to walk it.
+    pub const fn state_quietly(&mut self) {
+        self.sign_ins.is_quiet = true;
+    }
+
     /// The entry in which a node of the owner says this, held by every node
-    /// that holds the owner's founding.
+    /// that holds the owner's founding, unless the mesh is quiet.
     pub fn stated(&mut self, owner: PrincipalId, statement: &Statement) -> Outcome<EntryId> {
         let known = self
             .sign_ins
@@ -115,7 +124,8 @@ impl<J: Disk> Mesh<J> {
         let root = Root::Principal(owner);
         let entry = self.node_mut(voter)?.state(root, statement.clone())?;
         for who in self.all() {
-            if who != voter && self.node(who)?.owner_of(&root)?.is_some() {
+            if !self.sign_ins.is_quiet && who != voter && self.node(who)?.owner_of(&root)?.is_some()
+            {
                 let verdict = self.deliver(who, &entry)?;
                 if verdict != Verdict::Accepted {
                     return Err(
