@@ -2385,8 +2385,7 @@ impl Engine {
 
     /// The grants under `root` that stand now and whose principal this node
     /// does not hold the founding of, so it cannot tell which nodes they are
-    /// for. And the logins there of such a principal. It cannot tell which
-    /// nodes may end what the person signed in for.
+    /// for.
     pub(crate) fn unlisted(&self, root: &Root) -> Vec<EntryId> {
         self.facts
             .naming
@@ -2394,11 +2393,13 @@ impl Engine {
             .filter(|(id, roots)| roots.contains(root) && self.principal(id).is_none())
             .flat_map(|(id, _)| Facts::listed(self.facts.grants.get(&(*root, *id))))
             .filter(|id| self.speaks_now(id))
-            .chain(self.unlisted_logins(root))
             .collect()
     }
 
-    fn unlisted_logins(&self, root: &Root) -> impl Iterator<Item = EntryId> {
+    /// The logins under `root` of such a principal. This node cannot tell which
+    /// nodes may end what the person signed in for. A login lets no node hold
+    /// anything, so it is not one of [`Self::unlisted`].
+    pub(crate) fn unlisted_logins(&self, root: &Root) -> impl Iterator<Item = EntryId> {
         let stated = match root {
             Root::Principal(owner) => self.facts.sign_ins.get(owner),
             Root::Thing(_) => None,

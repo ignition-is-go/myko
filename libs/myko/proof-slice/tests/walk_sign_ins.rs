@@ -3,8 +3,8 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    Access, Content, Delivery, Entry, EntryId, Grant, Holder, Part, Removal, Removed, Root, Scope,
-    Statement, Subject,
+    Access, ChainId, Content, Delivery, Entry, EntryId, Grant, Holder, Login, Part, Removal,
+    Removed, Root, Scope, SignIn, Statement, Subject, Through,
 };
 use myko_journal::Journal as _;
 use myko_node::{Awaiting, Gap, Verdict};
@@ -162,7 +162,7 @@ fn a_guest_is_given_what_proves_the_writes_it_may_read() -> Outcome {
     for entry in [&read, &hidden] {
         assert_eq!(w.mesh.deliver(a, entry)?, Verdict::Accepted);
     }
-    let elsewhere = Statement::Login(myko_entry::Login {
+    let elsewhere = Statement::Login(Login {
         principal: person,
         issuer: "https://another.example".into(),
         subject: "somebody".into(),
@@ -177,5 +177,187 @@ fn a_guest_is_given_what_proves_the_writes_it_may_read() -> Outcome {
     assert!(is_whole(&w, guest, &session.statement.header().id())?);
     assert!(!is_whole(&w, guest, &hidden.header().id())?);
     assert!(!is_whole(&w, guest, &elsewhere)?);
+    Ok(())
+}
+
+/// The person withdraws `on` under `root` in their browser. Proofs are made at
+/// `page`, which is not where the sign-in began.
+fn withdraw(
+    w: &mut World,
+    session: &Session,
+    page: Who,
+    root: Root,
+    on: EntryId,
+) -> Outcome<(Entry, SignIn)> {
+    // The first proof only makes the page's statement, so that its id is known.
+    let blank = w.mesh.proof_with(page, session, |_| String::new(), None)?;
+    let end = Removal::new(Removed::Statement(on), Vec::new()).ok_or("an end")?;
+    let mut through = Through {
+        session: session.statement.header().id(),
+        proof: None,
+        statement: Statement::Removal(end),
+    };
+    let names = (&blank.page, &blank.login);
+    let nonce = Content::Through(Box::new(through.clone()))
+        .proof_nonce(names, &ChainId::of(&session.key, &root), None)
+        .to_string();
+    let now = w.mesh.now();
+    let proof = w.mesh.proof_with(page, session, |_| nonce, Some(now))?;
+    through.proof = Some(Box::new(proof.clone()));
+    let content = Content::Through(Box::new(through));
+    let entry = w.mesh.forge_in_session(session, root, &content)?;
+    Ok((entry, proof))
+}
+
+/// The person withdraws a right in their browser, with a fresh proof. A guest
+/// that may read one note is given the withdrawal whole, the word of the voter
+/// on its proof, and what the proof rests on. So it judges the withdrawal as
+/// the owner's nodes do.
+#[test]
+fn a_guest_judges_a_withdrawal_that_was_made_in_a_browser() -> Outcome {
+    let (mut w, [a, b, _]) = world()?;
+    let home = Root::Principal(w.owner);
+    w.mesh.raise(a, home, &[(&*note().package, 1)])?;
+    let guest = w.mesh.start("guest")?;
+    let right = w.mesh.grant(a, home, guest, "n")?;
+    w.mesh.grant(a, home, guest, "n")?;
+    let session = w.mesh.session(a, w.owner, &[(home, note())])?;
+    let (withdrawn, proof) = withdraw(&mut w, &session, b, home, right.header().id())?;
+    w.mesh.deliver(a, &withdrawn)?;
+    let word = w.mesh.node_mut(a)?.accept_proof(&withdrawn.header().id())?;
+    assert_eq!(verdict(&w, a, &withdrawn)?, Some(Verdict::Accepted));
+
+    let part = Part::subject(&note(), &Subject::Entity("n".into()));
+    w.mesh.node_mut(guest)?.want(home, [part.clone()])?;
+    w.mesh.walk_in(a, guest, home, 3_000)?;
+    for id in [
+        withdrawn.header().id(),
+        word.header().id(),
+        proof.page,
+        proof.login,
+        proof.keys,
+    ] {
+        assert!(is_whole(&w, guest, &id)?, "{id}");
+    }
+    assert_eq!(verdict(&w, guest, &withdrawn)?, Some(Verdict::Accepted));
+    assert_eq!(verdict(&w, guest, &right)?, verdict(&w, a, &right)?);
+    assert_eq!(w.mesh.node(guest)?.gaps(&home, &part)?, []);
+    Ok(())
+}
+
+/// The same under a thing. A node that copies the thing alone cannot judge
+/// the withdrawal, and says so, since a right may have ended.
+#[test]
+fn a_withdrawal_under_a_thing_is_a_gap_without_the_owners_root() -> Outcome {
+    let (mut w, [a, b, c]) = world()?;
+    let (home, project) = (Root::Principal(w.owner), w.project);
+    let guest = w.mesh.start("guest")?;
+    let right = w.mesh.grant(a, project, guest, "n")?;
+    let session = w.mesh.session(a, w.owner, &[(project, note())])?;
+    let (withdrawn, _) = withdraw(&mut w, &session, b, project, right.header().id())?;
+    w.mesh.deliver(a, &withdrawn)?;
+    w.mesh.node_mut(a)?.accept_proof(&withdrawn.header().id())?;
+
+    walk(&mut w, a, c, project)?;
+    let lacks = gaps(&w, c, project)?;
+    assert!(
+        lacks.iter().any(|gap| matches!(gap, Gap::SignIn(_))),
+        "{lacks:?}"
+    );
+    walk(&mut w, a, c, home)?;
+    assert_eq!(verdict(&w, c, &withdrawn)?, Some(Verdict::Accepted));
+    assert_eq!(gaps(&w, c, project)?, []);
+    Ok(())
+}
+
+/// A guest gives another guest a write of a browser, and neither may see what
+/// proves the sign-in. A receipt of the owner's names the write, so the second
+/// guest keeps it and says what it lacks. It does not leave the chain out.
+#[test]
+fn a_write_that_a_voter_named_is_kept_from_a_source_that_is_not_believed() -> Outcome {
+    let (mut w, [a, ..]) = world()?;
+    let project = w.project;
+    let guests = [w.mesh.start("one guest")?, w.mesh.start("another guest")?];
+    let [one, other] = guests;
+    let all = Statement::Grant(Grant {
+        holder: Holder::Node(w.mesh.node(one)?.id()),
+        access: Access::Read,
+        scope: Scope::Root,
+        not_before: None,
+        not_after: None,
+    });
+    w.mesh.node_mut(a)?.state(project, all)?;
+    let right = w.mesh.grant(a, project, other, "n")?;
+    let session = w.mesh.session(a, w.owner, &[(project, note())])?;
+    let began = session.statement.header().id();
+    let write = w
+        .mesh
+        .session_write(&session, project, &relaxed("n", "title", b"n")?)?;
+    assert_eq!(w.mesh.deliver(a, &write)?, Verdict::Accepted);
+    w.mesh.receipt(a, project)?;
+
+    let part = Part::subject(&note(), &Subject::Entity("n".into()));
+    for (from, to, part) in [(a, one, Part::Of(Scope::Root)), (one, other, part)] {
+        w.mesh.node_mut(to)?.want(project, [part.clone()])?;
+        w.mesh.walk_in(from, to, project, 3_000)?;
+        // No walk tells the first guest of the other's right, and it gives
+        // nothing to who has none. So the other shows it.
+        w.mesh.deliver(one, &right)?;
+        let waits = Verdict::Pending(Awaiting::Statement(began));
+        assert_eq!(verdict(&w, to, &write)?, Some(waits), "{to:?}");
+        let lacks = w.mesh.node(to)?.gaps(&project, &part)?;
+        assert!(lacks.contains(&Gap::SignIn(began)), "{to:?} {lacks:?}");
+    }
+    Ok(())
+}
+
+/// An owner says whose account it is, and names a person with nodes of their
+/// own. A walker is given the person's founding too, since those nodes may end
+/// what the person signs in for.
+#[test]
+fn a_login_comes_with_the_founding_of_its_person() -> Outcome {
+    let (mut w, [a, _, c]) = world()?;
+    let home = Root::Principal(w.owner);
+    let away = w.mesh.start("away")?;
+    let (person, founding) = w.mesh.found_principal(away, &[(away, EVERY_ROLE)])?;
+    let login = Statement::Login(Login {
+        principal: person,
+        issuer: "https://another.example".into(),
+        subject: "somebody".into(),
+    });
+    w.mesh.node_mut(a)?.state(home, login)?;
+    // The source does not know the person. A login lets no node hold anything,
+    // so who holds the root is known all the same.
+    walk(&mut w, a, c, home)?;
+    assert_eq!(gaps(&w, c, home)?, []);
+    assert_eq!(w.mesh.node(c)?.ready(&home)?.gaps, []);
+    assert!(!is_whole(&w, c, &founding.header().id())?);
+
+    w.mesh.deliver(a, &founding)?;
+    walk(&mut w, a, c, home)?;
+    assert!(is_whole(&w, c, &founding.header().id())?);
+    Ok(())
+}
+
+/// A receipt under the owner's root names an end that lies there too.
+#[test]
+fn an_end_beside_the_receipt_that_names_it_is_a_gap_until_it_comes() -> Outcome {
+    let (mut w, [a, _, c]) = world()?;
+    let home = Root::Principal(w.owner);
+    w.mesh.raise(a, home, &[(&*note().package, 1)])?;
+    let session = w.mesh.session(a, w.owner, &[(home, note())])?;
+    let write = w
+        .mesh
+        .session_write(&session, home, &relaxed("n", "title", b"n")?)?;
+    assert_eq!(w.mesh.deliver(a, &write)?, Verdict::Accepted);
+    walk(&mut w, a, c, home)?;
+    let out = sign_out(&w, &session, home)?;
+    w.mesh.deliver(a, &out)?;
+    let receipt = w.mesh.receipt(a, home)?;
+    w.mesh.deliver(c, &receipt)?;
+    let end = out.header().id();
+    assert!(gaps(&w, c, home)?.contains(&Gap::Removal(end)));
+    walk(&mut w, a, c, home)?;
+    assert_eq!(gaps(&w, c, home)?, []);
     Ok(())
 }
