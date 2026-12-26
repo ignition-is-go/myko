@@ -750,6 +750,66 @@ fn a_run_that_was_left_does_not_go_on_for_ever() -> Outcome {
     Err("it goes on for ever".into())
 }
 
+/// What is left may be empty each time.
+#[test]
+fn a_run_that_was_left_does_not_go_on_with_nothing() -> Outcome {
+    let most = 20_000;
+    let few = Options {
+        whole_bytes: most,
+        frame_bytes: most,
+        ..small()
+    };
+    let (mut net, hand, _, _, (id, _)) = asker_with(few, 60, "source")?;
+    let hub = net.hub(1)?;
+    let run = |reply| Frame::Answer {
+        id,
+        outcome: Given::Run {
+            reply,
+            next: [0; 32],
+        },
+    };
+    hand.give(hub, &run(Reply::Nothing.encode()));
+    for _ in 0..most {
+        if let [why] = closed(&hand.give(hub, &run(Vec::new()))).as_slice() {
+            assert_eq!(*why, Closing::Unasked);
+            return Ok(());
+        }
+    }
+    Err("it goes on for ever".into())
+}
+
+/// Of a long reply that it may not send any more, nothing but the first part is
+/// taken.
+#[test]
+fn a_run_that_was_left_begins_no_other_long_reply() -> Outcome {
+    let most = 20_000;
+    let few = Options {
+        whole_bytes: most,
+        frame_bytes: most,
+        ..small()
+    };
+    let (mut net, hand, _, _, (id, _)) = asker_with(few, 60, "source")?;
+    let hub = net.hub(1)?;
+    let run = |reply| Frame::Answer {
+        id,
+        outcome: Given::Run {
+            reply,
+            next: [0; 32],
+        },
+    };
+    hand.give(hub, &run(Reply::Nothing.encode()));
+    for _ in 0..3 {
+        let released = hand.give(hub, &run(vec![0; 9_000]));
+        assert_eq!(closed(&released), []);
+    }
+    let first = Frame::Part {
+        left: 5_000,
+        bytes: run(vec![0; 9_000]).encode()[..4_000].to_vec(),
+    };
+    assert_eq!(closed(&hand.give(hub, &first)), [Closing::Unasked]);
+    Ok(())
+}
+
 /// A source on a slow line had a reply on its way when it was told to stop.
 /// The parts of it go on to come, one each five seconds, for longer than an ask
 /// may take without a sign.

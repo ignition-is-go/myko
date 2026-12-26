@@ -587,7 +587,13 @@ impl Case {
         else {
             return;
         };
-        for bytes in entries {
+        // NOTE(ts): what a node has no memory to read is as good as not given. It
+        // asks for that again, and a liar need not give it then.
+        let read = match self.limits.reading {
+            1 => 1,
+            _ => entries.len(),
+        };
+        for bytes in entries.into_iter().take(read) {
             let Ok(unverified) = Unverified::decode(&bytes) else {
                 continue;
             };
@@ -762,10 +768,17 @@ impl Case {
         // NOTE(ts): the source can give what an honest one only shows the header
         // of, so there may be fewer of those.
         let lacks = |node: &Node<_, _>| -> Outcome<Vec<(Part, Gap)>> {
-            let all = node.missing(&root)?.into_iter();
+            let all = node.missing(&root)?;
+            // That there was no room for what it gave is said beside another gap,
+            // and is none by itself.
+            let is_room = |gap: &Gap| matches!(gap, Gap::NoRoom { .. });
+            if all.iter().any(|(_, gaps)| gaps.iter().all(is_room)) {
+                return Err("only room is lacking".into());
+            }
             Ok(all
+                .into_iter()
                 .flat_map(|(part, gaps)| gaps.into_iter().map(move |gap| (part.clone(), gap)))
-                .filter(|(_, gap)| !matches!(gap, Gap::Withheld { .. }))
+                .filter(|(_, gap)| !matches!(gap, Gap::Withheld { .. }) && !is_room(gap))
                 .collect())
         };
         // One that is believed can say of a header what it likes.

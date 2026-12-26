@@ -894,7 +894,13 @@ impl Case {
             .flat_map(|(_, gaps)| gaps)
             .collect();
         for (part, gaps) in one.missing(&root)? {
-            for gap in gaps {
+            // That there was no room for what it gave is said beside another gap,
+            // and is none by itself.
+            let is_room = |gap: &Gap| matches!(gap, Gap::NoRoom { .. });
+            if !gaps.is_empty() && gaps.iter().all(is_room) {
+                return Err(format!("only room is lacking of {part:?}").into());
+            }
+            for gap in gaps.into_iter().filter(|gap| !is_room(gap)) {
                 let ids = match &gap {
                     Gap::Withheld { chain, number } => one
                         .journal()

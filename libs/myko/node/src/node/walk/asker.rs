@@ -1356,19 +1356,27 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // NOTE(ts): half of the room is for what is noted of the reply.
         let room = walk.limits.reading.checked_div(2).unwrap_or(0);
         let mut left = entries.peekable();
+        let mut is_whole = true;
         loop {
             let slice = next_slice(&mut left, room);
+            let read = brought.given.len();
             self.take_slice(walk, &slice, &mut brought)?;
+            is_whole &= left.peek().is_none();
+            // NOTE(ts): a reply can hold any number of entries that are nothing.
+            // So each piece of it counts as a reply does. A piece with an entry
+            // that can be read is no fault by itself. Another source may have
+            // given the same, or what it rests on is in another piece.
+            walk.is_slow |= !is_whole && brought.given.len() > read && walk.tally == walk.settled;
             if left.peek().is_none() {
                 break;
             }
-            // NOTE(ts): a reply can hold any number of entries that are nothing.
-            // So each piece of it counts as a reply does. One of which all can be
-            // read is no fault, as when another source gave the same.
-            walk.is_slow |= !brought.is_bad && walk.tally == walk.settled;
-            walk.settle();
             brought.is_cut = brought.size() > room;
-            if walk.is_done() || brought.is_cut {
+            // The last piece that is read counts at the end of the reply.
+            if brought.is_cut {
+                break;
+            }
+            walk.settle();
+            if walk.is_done() {
                 break;
             }
         }

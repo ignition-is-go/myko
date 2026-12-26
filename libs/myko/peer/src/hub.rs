@@ -1504,7 +1504,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             if open.is_past_enough(ask, most) {
                 return self.close(id, Closing::Unasked);
             }
-            open.count_reply(ask, reply.len());
+            // NOTE(ts): one that is empty counts too, or no end would come of them.
+            // It is no more than the source counts, which is the whole frame.
+            open.count_reply(ask, reply.len().saturating_add(next.len()));
             return self.take_run(id, peer, ask, (reply, next));
         }
         // NOTE(ts): an answer that came twice, or to nothing.
