@@ -1543,15 +1543,29 @@ impl History {
     }
 
     /// Whether an entry of a browser can stand at `who`. Once two entries share
-    /// a number the key is a copied one. Then only what a receipt of an owner's
-    /// node reaches can stand, whatever the others say. Read from the disk.
-    fn may_stand_in_a_browser(&self, who: Who, entry: &Entry) -> Outcome<bool> {
+    /// a number the key is a copied one, and once something that the sign-in
+    /// rests on was withdrawn it is over. Then only what a receipt of an owner's
+    /// node reaches can stand, or what the end itself leaves.
+    fn may_stand_in_a_browser(&self, who: Who, by: &Session, entry: &Entry) -> Outcome<bool> {
         let chain = entry.header().chain();
+        let on = self.sign_in_of(&by.statement.header().id());
+        let node = self.w.mesh.node(who)?;
+        let mut is_over = false;
         let mut numbers = BTreeSet::new();
         let mut is_forked = false;
         let mut is_named = false;
-        for record in self.w.mesh.node(who)?.journal().records() {
+        for record in node.journal().records() {
             let header = record.header();
+            if let Some(Content::Statement(statement)) =
+                self.made.get(&header.id()).and_then(content_of)
+                && let Statement::Removal(removal) = *statement
+                && let Removed::Statement(removed) = removal.removes
+                && on.contains(&removed)
+                && removal.last_in(&chain).map(|head| head.number) < entry.header().number()
+            {
+                let end = node.standing_of(&header.id())?;
+                is_over |= end.is_some_and(|end| end.verdict == Verdict::Accepted);
+            }
             is_forked |= header.chain() == chain && !numbers.insert(header.number());
             if let Delivery::Full(held) = record.delivery()
                 && let Some(Content::Receipt(receipt)) = content_of(held)
@@ -1560,7 +1574,7 @@ impl History {
                 is_named |= Some(head.number) >= entry.header().number();
             }
         }
-        Ok(!is_forked || is_named)
+        Ok(!is_forked && !is_over || is_named)
     }
 
     /// Whether `who` can know that the chain of `entry` counts: its signer is
@@ -1575,7 +1589,7 @@ impl History {
             let node = self.w.mesh.node(who)?;
             let began = node.standing_of(&browser.statement.header().id())?;
             let holds = began.is_some_and(|began| began.verdict == Verdict::Accepted);
-            return Ok(holds && self.may_stand_in_a_browser(who, entry)?);
+            return Ok(holds && self.may_stand_in_a_browser(who, browser, entry)?);
         }
         for writer in self.everyone().into_iter().chain([self.relay, self.lent]) {
             let node = self.w.mesh.node(writer)?;

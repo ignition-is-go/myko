@@ -217,13 +217,18 @@ fn reason(
     let chain = arrival.header().chain();
     let chains = rests_on_chains(set, entry);
     // One voter held a branch of a browser, and the word of another that
-    // confirmed a second branch arrives. Then the majority decides.
-    if let Some(Content::Receipt(receipt)) = content(arrival)
-        && votes(set, &chain)
+    // confirmed a second branch arrives, or what that word waited for. Then the
+    // majority decides.
+    let names = |of: &ChainId| {
+        said_with(set, arrival)
+            .filter_map(|said| content(set.get(&said)?))
+            .any(|said| matches!(said, Content::Receipt(said) if said.head_in(of).is_some()))
+    };
+    if votes(set, &chain)
         && matches!(now.verdict, Verdict::Forked(_) | Verdict::Held)
         && set.get(entry).is_some_and(|entry| {
             let of = entry.header().chain();
-            is_forked(set, &of) && receipt.head_in(&of).is_some()
+            is_forked(set, &of) && names(&of)
         })
     {
         return Some("a voter that confirmed the other branch of a browser");
@@ -280,9 +285,19 @@ fn signed_a_receipt(set: &Set<'_>, chain: &ChainId) -> bool {
 /// waited for it. A later entry of a chain says nothing before the arrival
 /// closes the gap.
 fn accepted_with(set: &Set<'_>, arrival: &Durable) -> BTreeSet<EntryId> {
+    said_with(set, arrival)
+        .filter_map(|last| match statement(set, &last) {
+            Some(Statement::ProofAccepted(accepted)) => Some(accepted.entry),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The arrival, and what of its chain waited for it.
+fn said_with<'a>(set: &'a Set<'_>, arrival: &Durable) -> impl Iterator<Item = EntryId> + use<'a> {
     let id = arrival.header().id();
     let chain = arrival.header().chain();
-    let waited = |last: &EntryId| {
+    let waited = move |last: &EntryId| {
         std::iter::successors(Some(*last), |at| {
             match &set.get(at)?.header().fields().place {
                 Place::Next(link) => Some(link.previous()),
@@ -292,12 +307,8 @@ fn accepted_with(set: &Set<'_>, arrival: &Durable) -> BTreeSet<EntryId> {
         .any(|at| at == id)
     };
     set.iter()
-        .filter(|(last, kept)| kept.header().chain() == chain && waited(last))
-        .filter_map(|(last, _)| match statement(set, last) {
-            Some(Statement::ProofAccepted(accepted)) => Some(accepted.entry),
-            _ => None,
-        })
-        .collect()
+        .filter(move |(last, kept)| kept.header().chain() == chain && waited(last))
+        .map(|(last, _)| *last)
 }
 
 /// Whether a token in the entry carries a claim that is not allowed, or is no
@@ -348,9 +359,9 @@ fn doubt(
     }
     // A voter accepted an entry that is a header here. It may be a removal.
     if let Some(lacked) = &stands.lacks
-        && set
-            .get(lacked)
-            .is_some_and(|lacked| matches!(lacked.delivery(), Delivery::Withheld(_)))
+        && set.get(lacked).is_some_and(|lacked| {
+            matches!(lacked.delivery(), Delivery::Withheld(_)) || says_too_much(lacked)
+        })
         && accepted_with(set, arrival).contains(lacked)
     {
         return Some("still shown, beside a header that a voter accepted now");
