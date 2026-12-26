@@ -14,6 +14,13 @@
 //! says which packages the release has. When it has none of the name, each
 //! `stored-types.txt` there must be of another crate. One that is of a crate
 //! which is not here any more can be this one under its old name.
+//!
+//! # Which crates are checked
+//!
+//! Each crate is checked by its own test. So a crate that is taken away, or
+//! whose test is, would be checked by nobody. Every check therefore compares
+//! the crates of the workspace that had a file at the last release with those
+//! that have one now, in [`all_checked`].
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,8 +37,14 @@ use super::file::{File, State};
 pub(super) const VERSION: &str = "MYKO_STORED_TYPES_VERSION";
 /// The tag of the last release, or [`NONE`].
 pub(super) const LAST: &str = "MYKO_STORED_TYPES_LAST";
+/// The crates that this release takes away for good, with commas between.
+const REMOVED: &str = "MYKO_STORED_TYPES_REMOVED";
 /// Says that there was no release yet.
 const NONE: &str = "none";
+
+/// The test that checks a crate, by its name and by what it calls.
+const TEST: &str = "stored_types";
+const CALLS: [&str; 2] = ["check_stored_types!", "check_crate("];
 
 /// The file of stored types.
 const FILE: &str = "stored-types.txt";
@@ -118,6 +131,24 @@ struct Package {
     name: String,
     /// From the top of the repository, with a slash at its end, or empty.
     folder: String,
+}
+
+/// A package as cargo has it.
+struct Member {
+    name: String,
+    folder: PathBuf,
+    /// The source of its test [`TEST`].
+    test: Option<PathBuf>,
+}
+
+impl Member {
+    fn is_checked(&self) -> bool {
+        let source = self
+            .test
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        source.is_some_and(|source| CALLS.iter().any(|call| source.contains(call)))
+    }
 }
 
 struct Git<'a>(&'a str);
@@ -250,10 +281,33 @@ impl Git<'_> {
             .transpose()
     }
 
+    /// The folder of this crate, from the top of the repository.
+    fn here(&self) -> Result<String, String> {
+        let here = self.ask(&["rev-parse", "--show-prefix"])?;
+        Ok(here.unwrap_or_default().trim().to_owned())
+    }
+
+    /// Each crate that had a file at `tag` in the workspace of this one.
+    fn files_at(&self, tag: &str) -> Result<Vec<(String, File)>, String> {
+        let tree = Tree::of(self, tag)?;
+        if tree.files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let packages = tree
+            .workspace(&self.here()?)
+            .map_err(|why| format!("cargo does not say which crates {tag} has: {why}"))?;
+        let mut found = Vec::new();
+        for Package { name, folder } in packages {
+            if let Some(file) = self.file(tag, &folder)? {
+                found.push((name, file));
+            }
+        }
+        Ok(found)
+    }
+
     /// The folder of the crate at `tag`, from the top of the repository.
     fn folder(&self, tag: &str, made: &Crate<'_>) -> Result<Option<String>, String> {
-        let here = self.ask(&["rev-parse", "--show-prefix"])?;
-        let here = here.unwrap_or_default().trim().to_owned();
+        let here = self.here()?;
         let tree = Tree::of(self, tag)?;
         let (packages, broken) = tree.packages(&here, made.package);
         let is_same = |package: &&Package| plain(&package.name) == plain(made.package);
@@ -331,9 +385,8 @@ fn releases_in<'a>(
     .collect()
 }
 
-/// What cargo says of the workspace that `manifest` is in: the folder and the
-/// name of each package.
-fn metadata(manifest: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+/// What cargo says of the workspace that `manifest` is in.
+fn metadata(manifest: &Path) -> Result<Vec<Member>, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let out = Command::new(cargo)
         .args(["metadata", "--no-deps", "--offline", "--format-version=1"])
@@ -349,8 +402,17 @@ fn metadata(manifest: &Path) -> Result<Vec<(PathBuf, String)>, String> {
     let packages = said.get("packages").and_then(Value::as_array);
     let named = |package: &Value| {
         let manifest = Path::new(package.get("manifest_path")?.as_str()?);
-        let name = package.get("name")?.as_str()?.to_owned();
-        Some((manifest.parent()?.to_owned(), name))
+        let mut targets = package.get("targets")?.as_array()?.iter();
+        let test = targets.find(|target| {
+            let kinds = target.get("kind").and_then(Value::as_array);
+            let is_test = kinds.is_some_and(|kinds| kinds.iter().any(|kind| kind == "test"));
+            is_test && target.get("name").is_some_and(|name| name == TEST)
+        });
+        Some(Member {
+            name: package.get("name")?.as_str()?.to_owned(),
+            folder: manifest.parent()?.to_owned(),
+            test: test.and_then(|test| Some(test.get("src_path")?.as_str()?.into())),
+        })
     };
     Ok(packages.into_iter().flatten().filter_map(named).collect())
 }
@@ -358,7 +420,74 @@ fn metadata(manifest: &Path) -> Result<Vec<(PathBuf, String)>, String> {
 /// The names of the packages in the workspace of `directory`.
 fn packages_here(directory: &str) -> Result<Vec<String>, String> {
     let found = metadata(&Path::new(directory).join("Cargo.toml"))?;
-    Ok(found.into_iter().map(|(_, name)| name).collect())
+    Ok(found.into_iter().map(|package| package.name).collect())
+}
+
+/// Refuses a release that leaves a crate unchecked: one that had stored types
+/// at `tag` and is not here, or is here without its file or its test.
+fn all_checked(
+    git: &Git<'_>,
+    made: &Crate<'_>,
+    tag: Option<&str>,
+    removed: &str,
+) -> Result<(), String> {
+    let here = metadata(&Path::new(git.0).join("Cargo.toml"))?;
+    let mut wrong = Vec::new();
+    let mut files = BTreeMap::new();
+    let mut taken = BTreeSet::new();
+    for package in &here {
+        let Ok(text) = std::fs::read_to_string(package.folder.join(FILE)) else {
+            continue;
+        };
+        if !package.is_checked() {
+            wrong.push(format!(
+                "{name} has a {FILE}, and no test `{TEST}` compares its types with it. Put \
+                 tests/{TEST}.rs back, with `myko::check_stored_types!({crate_name});`",
+                name = package.name,
+                crate_name = plain(&package.name),
+            ));
+        }
+        let file = File::parse(&text).map_err(|why| format!("{}: {why}", package.name))?;
+        for section in file.sections.values() {
+            let was = section.stored.values().flat_map(|entry| &entry.was);
+            taken.extend(was.filter_map(|was| Some(was.split_once(" until ")?.0.to_owned())));
+        }
+        files.insert(plain(&package.name), file);
+    }
+    let then = tag.map_or_else(|| Ok(Vec::new()), |tag| git.files_at(tag))?;
+    let removed: BTreeSet<_> = removed.split(',').map(|name| plain(name.trim())).collect();
+    for (name, file) in then {
+        if files.contains_key(&plain(&name)) || removed.contains(&plain(&name)) {
+            continue;
+        }
+        let of_this = made.takes_from.contains(&*name);
+        let mut left: Vec<_> = file.newest().into_keys().collect();
+        left.retain(|ty| !of_this && !taken.contains(&format!("{name}/{ty}")));
+        if left.is_empty() {
+            continue;
+        }
+        let tag = tag.unwrap_or_default();
+        let is_here = here
+            .iter()
+            .any(|package| plain(&package.name) == plain(&name));
+        wrong.push(if is_here {
+            format!("{name} had a {FILE} at {tag}, and it is not there any more. Put it back")
+        } else {
+            format!(
+                "{name} is not here any more, and at {tag} it had the stored types {types}. A \
+                 store still has their rows. Put the crate back. If another crate has the types \
+                 now, say so there, as in `was(\"{name}/{first}\", ...)`. If they are meant to go, \
+                 run the release with {REMOVED}={name}",
+                types = left.join(", "),
+                first = left.first().copied().unwrap_or_default(),
+            )
+        });
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("\n- "))
+    }
 }
 
 /// What cargo needs of a release to say which packages it has: the manifests,
@@ -414,6 +543,20 @@ impl Tree {
         Ok(tree)
     }
 
+    /// The packages in the workspace of the folder `here`, or of the top when
+    /// the release does not have that.
+    fn workspace(&self, here: &str) -> Result<Vec<Package>, String> {
+        let is_there = self.manifests.contains(here);
+        let folder = self.folder.join(if is_there { here } else { "" });
+        let found = metadata(&folder.join("Cargo.toml"))?.into_iter();
+        let package = |package: Member| {
+            let folder = self.inside(&package.folder)?;
+            let name = package.name;
+            Some(Package { name, folder })
+        };
+        Ok(found.filter_map(package).collect())
+    }
+
     /// The packages of the release, and why cargo does not read a manifest.
     /// The workspace of the folder `here` comes first, then that of the top,
     /// and the others only while no `package` is found.
@@ -432,9 +575,9 @@ impl Tree {
             }
             match metadata(&self.folder.join(&folder).join("Cargo.toml")) {
                 Ok(packages) => {
-                    for (path, name) in packages {
-                        if let Some(folder) = self.inside(&path) {
-                            found.insert(folder, name);
+                    for package in packages {
+                        if let Some(folder) = self.inside(&package.folder) {
+                            found.insert(folder, package.name);
                         }
                     }
                 }
@@ -486,12 +629,17 @@ pub(super) fn asked(made: &Crate<'_>) -> Result<(String, Option<Last>), Vec<Stri
             )]
         })?;
     let found = before(made, &version, told(LAST).as_deref()).map_err(|why| vec![why])?;
+    let removed = told(REMOVED).unwrap_or_default();
+    all_checked(&Git(made.directory), made, found.tag.as_deref(), &removed)
+        .map_err(|why| vec![why])?;
     say(made, &found.said);
     Ok((version, found.last))
 }
 
 /// The release before one, and why it is that one.
 struct Found {
+    /// Its tag, also when it does not have the crate.
+    tag: Option<String>,
     last: Option<Last>,
     said: String,
 }
@@ -598,9 +746,9 @@ fn before(made: &Crate<'_>, version: &str, told: Option<&str>) -> Result<Found, 
         {
             return Err(format!(
                 "two releases can be the last one, and they do not have the same stored types: \
-                 {} is {}, and {} is {}. Name the one that this release goes on from, as in \
-                 {LAST}={}",
-                one.tag, one.why, two.tag, two.why, two.tag
+                 {} is {}, and {} is {}. Name the one that this release goes on from: \
+                 {LAST}={} or {LAST}={}",
+                one.tag, one.why, two.tag, two.why, one.tag, two.tag
             ));
         }
         if candidates.is_empty() {
@@ -618,6 +766,7 @@ fn before(made: &Crate<'_>, version: &str, told: Option<&str>) -> Result<Found, 
         Some(_) => "which has its file",
     };
     Ok(Found {
+        tag: Some(chosen.tag.clone()),
         said: format!(
             "compared with {}, {}, {what}{remote}",
             chosen.tag, chosen.why
@@ -662,6 +811,7 @@ fn none_before(git: &Git<'_>, all: &[Release], this: Numbers) -> Result<Found, S
         );
     }
     Ok(Found {
+        tag: None,
         last: None,
         said: "compared with nothing, because this is said to be the first release".to_owned(),
     })
@@ -835,6 +985,66 @@ mod tests {
         fn drop(&mut self) {
             drop(std::fs::remove_dir_all(&self.0));
         }
+    }
+
+    /// Every way in which a crate can come to be checked by nobody.
+    #[test]
+    fn a_crate_that_nobody_checks_any_more_is_named() {
+        let made = Repository::new("unchecked");
+        let test = "myko::check_stored_types!(it);";
+        let is_checked = |name: &str| {
+            made.write(&format!("crates/{name}/{FILE}"), NOTE);
+            made.write(&format!("crates/{name}/tests/{TEST}.rs"), test);
+        };
+        is_checked("notes");
+        is_checked("other");
+        made.release("v1.0.0");
+        let here = made.at("crates/notes");
+        let checked = |tag: Option<&str>, removed: &str| {
+            all_checked(&Git(&here), &notes(&here), tag, removed)
+        };
+        let last = Some("v1.0.0");
+        assert_eq!(checked(last, ""), Ok(()));
+
+        // Its test is gone, or checks nothing.
+        for text in [None, Some("// later")] {
+            std::fs::remove_file(made.0.join("crates/other/tests/stored_types.rs")).unwrap();
+            if let Some(text) = text {
+                made.write("crates/other/tests/stored_types.rs", text);
+            }
+            for tag in [last, None] {
+                let wrong = checked(tag, "").unwrap_err();
+                assert!(
+                    wrong.contains("other has a stored-types.txt, and no test"),
+                    "{wrong}"
+                );
+                assert!(!wrong.contains("notes has"), "{wrong}");
+            }
+            is_checked("other");
+        }
+        // Its file is gone.
+        std::fs::remove_file(made.0.join("crates/other/stored-types.txt")).unwrap();
+        let wrong = checked(last, "").unwrap_err();
+        assert!(
+            wrong.contains("other had a stored-types.txt at v1.0.0"),
+            "{wrong}"
+        );
+
+        // It is gone whole.
+        std::fs::remove_dir_all(made.0.join("crates/other")).unwrap();
+        let wrong = checked(last, "notes").unwrap_err();
+        assert!(
+            wrong.contains("other is not here any more") && wrong.contains("types Note."),
+            "{wrong}"
+        );
+        assert_eq!(checked(last, "more, other"), Ok(()));
+        // Another crate has its type now, and so says its file.
+        made.package("crates/pages", "name = \"pages\"");
+        let page = "stored Note\n  was other/Note until 2\n  id: string\n";
+        let page = NOTE.replace("stored Note\n  id: string\n", page);
+        made.write("crates/pages/stored-types.txt", &page);
+        made.write("crates/pages/tests/stored_types.rs", test);
+        assert_eq!(checked(last, ""), Ok(()));
     }
 
     fn a_crate<'a>(package: &'a str, directory: &'a str) -> Crate<'a> {

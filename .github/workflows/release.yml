@@ -3,9 +3,22 @@ name: Release
 on:
   push:
     branches: [main, dev]
+  # Runs a release again with what its check of the stored types asked for. See
+  # docs/stored-types.md.
+  workflow_dispatch:
+    inputs:
+      stored_types_last:
+        description: "The tag that the stored types are compared with, such as v1.2.3. Empty finds it."
+        type: string
+        default: ""
+      stored_types_removed:
+        description: "The crates with stored types that this release takes away for good, with commas between."
+        type: string
+        default: ""
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
     runs-on:
       group: ci-untrusted
       labels: [self-hosted, Linux, X64, ram-ge-16g, disk-ge-100g]
@@ -80,6 +93,8 @@ jobs:
         if: steps.check.outputs.skip == 'false'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          MYKO_STORED_TYPES_LAST: ${{ inputs.stored_types_last }}
+          MYKO_STORED_TYPES_REMOVED: ${{ inputs.stored_types_removed }}
         run: |
           VERSION=$(cargo flux version)
           # `cargo flux version` prints an empty string and exits 0 when no

@@ -143,11 +143,17 @@ It prints the tag that it compared with, and why that one. It fails, and leaves 
 - a change would go out in a release that is not a breaking one,
 - a reader is missing or gives the wrong type of value,
 - the last release has no crate of this name, but has a file of a crate that is gone and has types of the same names. For a crate with a new name, say so in its types, as in `was("old-name/Note", ...)`,
+- a crate that had a file at the last release is gone, or has no file any more,
+- a crate has a file, and no test `stored_types` compares its types with it,
 - it is not clear which release was the last one.
 
 Otherwise it closes what is open in the file, for this release. Commit the file with the stamp.
 
 **Which release is the last one.** Tags such as `v1.2.3` and `notes-v1.2.3` count, for a crate `notes`. The last release is the newest that this commit comes after, or the highest version below the new one when there is none. When these are two that say different things of the crate, the command stops and names both. Then name the right one, as in `MYKO_STORED_TYPES_LAST=v1.2.3`. For the very first release, say `MYKO_STORED_TYPES_LAST=none`. That is refused as soon as there is a release, so take it out after the first.
+
+**A crate that is gone.** Its rows are still stored, so the command names the crate and its types. If another crate has the types now, say so there with `was("old-crate/Note", ...)`. If they are meant to go, name the crate for this one release, as in `MYKO_STORED_TYPES_REMOVED=old-crate`. Put commas between several.
+
+**Without a commit.** Both variables can come from an input of the release run. Give the workflow a `workflow_dispatch` with two inputs, and pass them to the step as `MYKO_STORED_TYPES_LAST` and `MYKO_STORED_TYPES_REMOVED`. Empty ones count as not given. `.github/workflows/release.yml` of this repository does so.
 
 **What it needs in a workflow:** the whole history with its tags (`fetch-depth: 0`), and everything that `cargo test` needs, such as the access to private dependencies.
 
@@ -190,7 +196,7 @@ Run the same command for a canary, with its version, such as `5.0.0-canary.3`. A
 
 You change a type, start your build on a folder that has rows, change the type again and start again. Both times the major is the same, because no release came between. Only the form is another one.
 
-A store notes in which form it first wrote each type at each major. When a build brings another form of the same major, the store looks at the rows of that type. It serves each row that the build reads **exactly**: nothing that is stored would be lost or changed if the build wrote the row back. It keeps the others as they are, refuses to write over them, and names them in its health with both forms. All other types go on as before.
+A store notes in which form it first wrote each type at each major. When a build brings another form of the same major, the store looks at the rows of that type. It serves each row that the build reads **exactly**: if the build wrote the row back, the stored values would be the same. It keeps the others as they are, refuses to write over them, and names them in its health with both forms. All other types go on as before.
 
 So you can do one of these:
 
@@ -200,20 +206,43 @@ So you can do one of these:
 
 A store that only releases have opened never gets there, since a released major has one form.
 
-This has four limits:
+### Which rows are read exactly
 
-- A value got another meaning under the same type, and nobody said it with `#[stored_as(...)]`.
-- Another node wrote a row in another form. Its rows come without a note, so a row is kept only when it has a value that this build does not have a field for.
-- The store is older than these notes. Its rows are taken to have the form of the first build that takes notes. The log names what such a row loses, once.
-- A raise to a new major by a test build cannot be taken back. A later form of that major starts from the values that the test build made.
+The store compares what is stored with what the build would write. What it cannot prove to be the same counts as different.
+
+| you change | what happens to a row |
+| --- | --- |
+| `f64` to `f32`, or any number to a smaller one | served when the number is written the same way, as `0.5`. Kept when it is not, as `0.1` |
+| `i64` to `f64` | kept, since `7` would become `7.0` |
+| a list to a set | kept when the set would drop a value or put the values in another order |
+| a set to a list | served. The order of a set means nothing |
+| add a field | served |
+| remove a field | kept when the row has a value there. Served when it has none, or has a null that the old form also reads from nothing |
+| another default | kept when the row does not have the field, since the same row now means something else |
+| rename a field with an alias | served. If you go back to the build before, it keeps the rows that were written under the new name |
+| leave out a value when writing, as with `skip_serializing_if` | kept when the build would leave out a stored value that the old form does not read from nothing |
+| `DateTime<FixedOffset>` to `DateTime<Utc>` | kept, since the offset would be lost |
+
+### A test build on data that you need
+
+**Start it on a copy of the folder.** A test build that raises the store to a new major does so for good. A later form of that major starts from the values that the test build made, and a build of the release before cannot open the types again. Nothing takes a raise back.
+
+### Limits
+
+- A value got another meaning under the same type, and nobody said it with `#[stored_as(...)]`. Nothing can see that.
+- Another node wrote a row in another form. Its rows come without a note. So a row is kept when this build would lose or change a value that is there. A default that was another one, a null that meant something, and a field with another name cannot be seen.
+- The store is older than these notes. Its rows are taken to have the form of the first build that takes notes, and all are served. What that build does not keep of them is in the health from then on, also after a restart. The limits of the point above hold here too.
 
 ## What an operator sees
 
 The store starts and serves what it can read. Its health is not good for as long as it leaves something out, and names the type, the major and the number of rows. The log has the same at the start, with some ids. Nothing is lost in any of these cases.
 
 - **"holds rows back and refuses writes"**: a crate or a type waits. The text says why. A reader is missing, or a newer build raised the store. Start a build that has the reader, or the newer build.
-- **"keeps rows that this build does not read exactly"**: the text gives the reason for each type. With "stored with ..., read with ...", a build that is no release wrote them, in the first form of the two. Start that build again to have them back, or go on without them. With "another node wrote it", a node with another build sent a value that this build has no field for. Start the same build on both.
+- **"keeps rows that this build does not read exactly"**: the text gives the reason for each type. With "stored with ..., read with ...", a build that is no release wrote them, in the first form of the two. Start that build again to have them back, or go on without them. With "another node wrote it", a node with another build sent a value that this build does not keep as it is. Start the same build on both.
+- **"rows from before this store took note of the forms of its types"**: the first build that takes notes did not keep some old values as they were. The text has the type, the number of rows and the fields. The rows are served without those values, and the journal still has them. Start a build that has the types as they were on a copy of the folder to see them. This line stays for good.
 - **"a newer build wrote rows of types that this one does not have"**: they stay as they are, and the newer build has them again. An undo that would touch one is refused here.
 - **"rows do not decode as their type"**: single rows have a value that nothing reads. The others are served. A build that reads them serves them again.
+
+**The store does not open, and the text says "opened this store last".** A later build changed what the store keeps beside its rows. The text names that build. Start it, or a later one. To go back, use the copy of the folder from before. Nothing was written. Builds from before this check do not have the text, and stop with one that does not name the cause.
 
 A store that a newer build raised cannot go back to the older build. Copy the folder before the first start.
