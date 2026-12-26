@@ -417,3 +417,197 @@ impl Again {
         serde_json::from_str(text.get()).map_err(|error| error.to_string())
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "tests")]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn form(lines: &[&str]) -> Form {
+        let mut text = "stored Note\n".to_owned();
+        for line in lines {
+            let inside = line.starts_with("type ");
+            text.push_str(if inside { "" } else { "  " });
+            text.push_str(line);
+            text.push('\n');
+        }
+        Form::parse(&text).unwrap()
+    }
+
+    fn row(value: Value) -> Row {
+        let Value::Object(row) = value else {
+            return Row::new();
+        };
+        row
+    }
+
+    /// Whether a type of the form `now` that writes `again` read `stored`, a
+    /// row of the form `then`, exactly.
+    fn is_exact(then: &[&str], now: &[&str], stored: Value, again: Value) -> bool {
+        let (then, now) = (form(then), form(now));
+        let between = Between::new(&then, &now).unwrap();
+        between.is_read_exactly(&row(stored), &row(again))
+    }
+
+    #[test]
+    fn a_form_reads_as_it_was_written() {
+        for lines in [
+            &["id: string"][..],
+            &["id: string", "place: Place?", "type Place", "  x: i64"],
+        ] {
+            let one = form(lines);
+            assert_eq!(Form::parse(&one.to_string()), Ok(one.clone()));
+            assert!(Between::new(&one, &one).is_none());
+        }
+        assert!(Form::parse("").is_err());
+        assert!(Form::parse("stored A\n  id: string\nstored B\n  id: string\n").is_err());
+    }
+
+    #[test]
+    fn a_row_is_exact_when_nothing_that_is_stored_is_lost_or_changed() {
+        let red = ["id: string", "red: string?"];
+        let blue = ["id: string", "blue: string?"];
+        // A field that is gone had a value, or had none.
+        assert!(!is_exact(
+            &red,
+            &blue,
+            json!({ "id": "a", "red": "r" }),
+            json!({ "id": "a", "blue": null })
+        ));
+        assert!(is_exact(
+            &red,
+            &blue,
+            json!({ "id": "a", "red": null }),
+            json!({ "id": "a", "blue": null })
+        ));
+        assert!(is_exact(
+            &red,
+            &blue,
+            json!({ "id": "a" }),
+            json!({ "id": "a", "blue": null })
+        ));
+        // A value that comes back, and one that comes back as another.
+        let (whole, text) = (["n: i64"], ["n: string"]);
+        assert!(!is_exact(
+            &whole,
+            &text,
+            json!({ "n": 1 }),
+            json!({ "n": "1" })
+        ));
+        assert!(is_exact(
+            &whole,
+            &["n: i64?"],
+            json!({ "n": 1 }),
+            json!({ "n": 1 })
+        ));
+        // A set comes back in another order.
+        let (list, set) = (["l: [string]"], ["l: [string]?"]);
+        assert!(is_exact(
+            &list,
+            &set,
+            json!({ "l": ["a", "b"] }),
+            json!({ "l": ["b", "a"] })
+        ));
+        assert!(!is_exact(
+            &list,
+            &set,
+            json!({ "l": ["a", "a"] }),
+            json!({ "l": ["a", "b"] })
+        ));
+    }
+
+    /// The text of the value is the same, and means something else.
+    #[test]
+    fn words_that_changed_are_never_exact() {
+        let then = ["wait: custom \"seconds\" as 3"];
+        let now = ["wait: custom \"minutes\" as 3"];
+        assert!(!is_exact(
+            &then,
+            &now,
+            json!({ "wait": 3 }),
+            json!({ "wait": 3 })
+        ));
+    }
+
+    /// What a row lacks is read from a default, and that is of the form too.
+    #[test]
+    fn a_default_that_changed_counts_for_a_row_that_lacks_the_field() {
+        let (then, now) = (["id: string", "n: i64 or 0"], ["id: string", "n: i64 or 5"]);
+        assert!(!is_exact(
+            &then,
+            &now,
+            json!({ "id": "a" }),
+            json!({ "id": "a", "n": 5 })
+        ));
+        assert!(is_exact(
+            &then,
+            &now,
+            json!({ "id": "a", "n": 3 }),
+            json!({ "id": "a", "n": 3 })
+        ));
+    }
+
+    #[test]
+    fn a_name_that_is_read_under_another_is_exact() {
+        let (then, now) = (["text: string"], ["body: string", "text: alias of body"]);
+        assert!(is_exact(
+            &then,
+            &now,
+            json!({ "text": "t" }),
+            json!({ "body": "t" })
+        ));
+        assert!(!is_exact(
+            &then,
+            &now,
+            json!({ "text": "t" }),
+            json!({ "body": "" })
+        ));
+    }
+
+    /// An older major has no program that reads it, so the forms decide.
+    #[test]
+    fn without_a_reader_only_what_both_declare_is_exact() {
+        let (then, now) = (
+            form(&["id: string", "red: string?"]),
+            form(&["id: string", "n: i64"]),
+        );
+        let between = Between::new(&then, &now).unwrap();
+        assert!(
+            !between.is_in_both(&row(json!({ "id": "a" }))),
+            "n is needed"
+        );
+        let now = form(&["id: string", "blue: string?"]);
+        let between = Between::new(&then, &now).unwrap();
+        assert!(between.is_in_both(&row(json!({ "id": "a", "red": null }))));
+        assert!(!between.is_in_both(&row(json!({ "id": "a", "red": "r" }))));
+        assert_eq!(
+            between.to_string(),
+            "stored with `red: string?`, read with `blue: string?`"
+        );
+    }
+
+    #[test]
+    fn a_value_that_no_form_explains_is_named() {
+        let place = ["id: string", "place: Place?", "type Place", "  x: i64"];
+        let now = form(&place);
+        let unread =
+            |stored: Value, again: Option<Value>| now.unread(&row(stored), again.map(row).as_ref());
+        let known = json!({ "id": "a", "place": { "x": 1 } });
+        assert_eq!(unread(known.clone(), Some(known.clone())), None);
+        assert_eq!(
+            unread(
+                json!({ "id": "a", "red": null }),
+                Some(json!({ "id": "a", "place": null }))
+            ),
+            None
+        );
+        for again in [None, Some(known.clone())] {
+            let found = unread(json!({ "id": "a", "red": "r" }), again);
+            assert_eq!(found.as_deref(), Some("red"));
+        }
+        let more = json!({ "id": "a", "place": { "x": 1, "y": 2 } });
+        assert_eq!(unread(more, Some(known)).as_deref(), Some("place.y"));
+    }
+}
