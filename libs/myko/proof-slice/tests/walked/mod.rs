@@ -1,0 +1,213 @@
+//! Nodes that learn a history of sign-ins by walks alone.
+//!
+//! One node of the owner starts with an empty disk and copies the owner's roots
+//! from two others: one that holds the whole history, and one that holds some
+//! of it as headers. The walks are cut, the node starts again between them, and
+//! the roots come in any order. At the end it has to judge every entry as the
+//! plain function judges the whole set.
+//!
+//! A guest may read one thing of the owner's and not the root where the
+//! sign-ins are proved. It must not take or refuse what was written in one, and
+//! must say what it lacks.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use myko_entry::{Access, ChainId, Durable, EntryId, Grant, Holder, Part, Root, Scope, Statement};
+use myko_journal::MemoryJournal;
+use myko_node::{Awaiting, Gap, Verdict};
+use myko_proof_slice::{
+    Mesh, Outcome, Who,
+    plain::{Plain, plain_with},
+};
+
+use super::{Dice, History, Tally, against_plain, disk};
+
+const ROOMS: [usize; 4] = [1, 400, 3_000, 200_000];
+/// The owner's own root and the two things of the owner.
+const OWNED: usize = 3;
+
+/// Goes on with a walk to its end, or stops after `most` replies.
+fn walk(mesh: &mut Mesh, (from, to): (Who, Who), root: Root, room: usize, most: usize) -> Outcome {
+    let source = mesh.node(from)?.key();
+    let mut walk = mesh.node(to)?.walk(root, source)?;
+    for _ in 0..most {
+        if mesh.step(&mut walk, from, to, room, |_| ())?.is_none() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Walks `roots` from `from` until a round brings nothing.
+fn walk_all(mesh: &mut Mesh, (from, to): (Who, Who), roots: &[Root]) -> Outcome {
+    for _ in 0..12 {
+        let before = disk(mesh, to)?;
+        for root in roots {
+            walk(mesh, (from, to), *root, 3_000, usize::MAX)?;
+        }
+        if before == disk(mesh, to)? {
+            return Ok(());
+        }
+    }
+    Err("walks that bring something for ever".into())
+}
+
+/// What a copy of `roots` can hold of `set`: the entries there, and the
+/// founding of every principal. Also which entries are of the roots.
+fn copied(set: &[Durable], roots: &[Root]) -> (Vec<Durable>, BTreeSet<EntryId>) {
+    let chains: BTreeSet<ChainId> = set
+        .iter()
+        .filter_map(|one| one.header().opening())
+        .filter(|(_, root)| roots.contains(root))
+        .map(|(key, root)| ChainId::of(&key, &root))
+        .collect();
+    let mut of_the_roots = BTreeSet::new();
+    let copied = set
+        .iter()
+        .filter(|one| {
+            let header = one.header();
+            let is_of_them = chains.contains(&header.chain());
+            if is_of_them {
+                of_the_roots.insert(header.id());
+            }
+            is_of_them || matches!(header.founds(), Some(Root::Principal(_)))
+        })
+        .cloned()
+        .collect();
+    (copied, of_the_roots)
+}
+
+pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec<String>> {
+    let [whole, some, walker] = *history.cast.get(..3).ok_or("the owner's nodes")? else {
+        return Err("three nodes of the owner".into());
+    };
+    let [one, _, _, partial, _] = *history.receivers.as_slice() else {
+        return Err("five receivers".into());
+    };
+    let guest = guest(history, dice, one)?;
+    let roots: Vec<Root> = history.roots.iter().copied().take(OWNED).collect();
+    let sessions: Vec<EntryId> = history.sessions.iter().map(|(id, ..)| *id).collect();
+    let providers = history.providers.clone();
+    let mesh = &mut history.w.mesh;
+    for (who, from) in [(whole, one), (some, partial)] {
+        let held = mesh.snapshot(from)?;
+        mesh.roll_back(who, held)?;
+    }
+    mesh.roll_back(walker, MemoryJournal::new())?;
+    for root in &roots {
+        mesh.node_mut(walker)?.want(*root, [Part::All])?;
+    }
+    let mut failures = Vec::new();
+    for _ in 0..dice.below(8) {
+        let from = dice.pick(&[whole, some])?;
+        let (root, room) = (dice.pick(&roots)?, dice.pick(&ROOMS)?);
+        let most = dice.pick(&[1, 3, 10, usize::MAX])?;
+        walk(mesh, (from, walker), root, room, most)?;
+        if dice.chance(20) {
+            mesh.restart(walker)?;
+        }
+        if dice.chance(30) {
+            failures.extend(against_plain(mesh, walker, &providers, &sessions)?);
+        }
+        tally.count("walked: a walk that may be cut");
+    }
+    let mut order = roots.clone();
+    dice.shuffle(&mut order);
+    walk_all(mesh, (whole, walker), &order)?;
+    failures.extend(against_plain(mesh, walker, &providers, &sessions)?);
+
+    let all = disk(mesh, whole)?;
+    let (set, of_the_roots) = copied(&all, &roots);
+    let plainly = plain_with(&set, mesh.now(), &providers);
+    let everything = plain_with(&all, mesh.now(), &providers);
+    let mut gaps: BTreeMap<Root, Vec<Gap>> = BTreeMap::new();
+    for root in &roots {
+        gaps.insert(*root, mesh.node(walker)?.gaps(root, &Part::All)?);
+    }
+    for (id, plain) in plainly.iter().filter(|(id, _)| of_the_roots.contains(id)) {
+        let said = mesh.node(walker)?.standing_of(id)?;
+        match said.as_ref().map(Plain::of) {
+            Some(said) if said == *plain => tally.count("walked: judged as by one that saw all"),
+            // Nobody asks a source for what proves nothing.
+            None if matches!(plain, Plain::Waiting) => tally.count("walked: not given"),
+            _ => failures.push(format!(
+                "walked: {id} is plainly {plain:?}, and {said:?} by walks; {gaps:?}"
+            )),
+        }
+        if everything.get(id) != Some(plain) {
+            tally.count("walked: a root that is not copied decides");
+        }
+    }
+    if let Some(guest) = guest {
+        failures.extend(asked_by_a_guest(
+            history,
+            (whole, guest),
+            &everything,
+            tally,
+        )?);
+    }
+    Ok(failures)
+}
+
+/// A node with a grant to read the first thing. None when the entry that says
+/// so would not count, since the chain of its signer forked.
+fn guest(history: &mut History, dice: &mut Dice, one: Who) -> Outcome<Option<Who>> {
+    let who = history.w.mesh.start("guest")?;
+    let grant = Statement::Grant(Grant {
+        holder: Holder::Node(history.w.mesh.node(who)?.id()),
+        access: Access::Read,
+        scope: Scope::Root,
+        not_before: None,
+        not_after: None,
+    });
+    let by = dice.below(2);
+    let id = history.state(dice, (by, 1), "a grant to a guest", grant)?;
+    let made = history.made.last().ok_or("the grant")?.entry.clone();
+    history.w.mesh.deliver(one, &made)?;
+    let standing = history.w.mesh.node(one)?.standing_of(&id)?;
+    let counts = standing.is_some_and(|standing| standing.verdict == Verdict::Accepted);
+    Ok(counts.then_some(who))
+}
+
+fn asked_by_a_guest(
+    history: &mut History,
+    (whole, guest): (Who, Who),
+    everything: &BTreeMap<EntryId, Plain>,
+    tally: &mut Tally,
+) -> Outcome<Vec<String>> {
+    let project = history.root(1)?;
+    let home = history.root(0)?;
+    let wrote: BTreeSet<EntryId> = history.wrote.iter().map(|one| one.entry).collect();
+    let mesh = &mut history.w.mesh;
+    for root in [project, home] {
+        mesh.node_mut(guest)?.want(root, [Part::All])?;
+    }
+    walk_all(mesh, (whole, guest), &[project, home])?;
+    let mut failures = Vec::new();
+    let node = mesh.node(guest)?;
+    let gaps = node.gaps(&project, &Part::All)?;
+    for id in wrote {
+        let Some(said) = node.standing_of(&id)? else {
+            continue;
+        };
+        let is_refused = everything.get(&id) == Some(&Plain::Refused);
+        match said.verdict {
+            Verdict::Pending(Awaiting::Statement(on)) => {
+                tally.count("walked: a guest waits for the proof of a sign-in");
+                if !gaps.contains(&Gap::SignIn(on)) {
+                    failures.push(format!(
+                        "a guest does not say that {id} lacks {on}: {gaps:?}"
+                    ));
+                }
+            }
+            // A read right covers no control type, and what waits may stand
+            // behind such a header.
+            Verdict::Withheld | Verdict::Pending(_) if !gaps.is_empty() => {
+                tally.count("walked: a guest waits for something else");
+            }
+            Verdict::Refused(_) if is_refused => tally.count("walked: refused by a guest too"),
+            _ => failures.push(format!("a guest judged {id}: {said:?}")),
+        }
+    }
+    Ok(failures)
+}

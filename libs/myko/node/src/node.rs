@@ -1018,18 +1018,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// The writes of one field that nothing replaces at the root's level, in a
     /// collision's order. Those that agree are all here. None when this node
     /// shows no value.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
     pub fn current(
         &self,
         root: Root,
         ty: &TypeName,
         subject: &Subject,
         field: &str,
-    ) -> Vec<Alternate> {
-        self.state_level(&root, ty)
-            .filter(|at| self.failure.is_none() && self.above(ty, at.level).is_none())
+    ) -> Result<Vec<Alternate>, JournalError> {
+        self.running()?;
+        Ok(self
+            .state_level(&root, ty)
+            .filter(|at| self.above(ty, at.level).is_none())
             .and_then(|at| self.state.current(root, ty, subject, field, at))
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     /// What is shown for every field of `ty` when this build does not read

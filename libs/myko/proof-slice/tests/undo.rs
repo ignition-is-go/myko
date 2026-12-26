@@ -2055,14 +2055,13 @@ impl Shared<'_> {
     fn standing(&self, tab: Tab) -> Outcome<BTreeSet<Standing>> {
         let node = self.town.w.mesh.node(tab.node)?;
         let row = Subject::Entity(self.row.as_str().into());
-        Ok(FIELDS
-            .into_iter()
-            .flat_map(|field| {
-                node.current(self.town.w.project, &note(), &row, field)
-                    .into_iter()
-                    .map(move |side| (field, side.entry, side.value))
-            })
-            .collect())
+        let mut standing = BTreeSet::new();
+        for field in FIELDS {
+            let sides = node.current(self.town.w.project, &note(), &row, field)?;
+            let sides = sides.into_iter();
+            standing.extend(sides.map(|side| (field, side.entry, side.value)));
+        }
+        Ok(standing)
     }
 
     /// Takes in what the node of `tab` wrote since.

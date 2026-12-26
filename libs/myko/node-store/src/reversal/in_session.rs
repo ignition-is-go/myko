@@ -272,7 +272,7 @@ fn draft<J: Journal, S: Signer>(
         }
         let edits = fields.into_iter().map(|field| {
             // What others wrote stays, whatever the undo writes.
-            let mut stays = node.current(root, &row.ty, &row.subject, field);
+            let mut stays = node.current(root, &row.ty, &row.subject, field)?;
             stays.retain(|side| row.beside.contains(&side.entry));
             let is_there = |side: &&Alternate| {
                 stays

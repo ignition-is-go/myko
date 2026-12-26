@@ -26,6 +26,8 @@
 
 #![allow(clippy::panic_in_result_fn)]
 
+mod walked;
+
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -2110,6 +2112,14 @@ fn stored(journal: &RedbJournal) -> Result<Vec<Durable>, JournalError> {
     Ok(found)
 }
 
+/// Has the node take what it is handed of each root. It walks nobody.
+fn take_all<J: Journal, S: Signer>(node: &mut Node<J, S>, roots: &[Root]) -> Outcome {
+    for root in roots {
+        node.want(*root, [])?;
+    }
+    Ok(())
+}
+
 /// One more node takes the history on redb, whose storage fails at any step
 /// of a commit. After each failure it is stopped, says nothing of what it
 /// held, and opens again. At the end it answers as a node that never failed.
@@ -2117,7 +2127,7 @@ fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec
     let storage = Faulty::default();
     let clock = Rc::new(Cell::new(0));
     let open = || -> Outcome<Node<RedbJournal, Keypair>> {
-        Ok(Node::open(
+        let mut node = Node::open(
             Identity::first(Keypair::from_seed(&[9; 32])),
             RedbJournal::open_backend(storage.clone(), Options::default())?,
             Build::storing(),
@@ -2125,7 +2135,9 @@ fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec
                 clock: Box::new(Told(Rc::clone(&clock))),
                 entropy: Box::new(Nothing),
             },
-        )?)
+        )?;
+        take_all(&mut node, &history.roots)?;
+        Ok(node)
     };
     let mut entries: Vec<Entry> = history.w.foundings.to_vec();
     entries.extend(history.made.iter().map(|made| made.entry.clone()));
@@ -2159,6 +2171,9 @@ fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec
             *locked(&storage.fails_in) = fails.then(|| dice.below(12));
             let taken = node.receive(&Delivery::Full(entry.clone()).encode());
             *locked(&storage.fails_in) = None;
+            if matches!(taken, Ok(Verdict::NotCopied(_))) {
+                return Err("the node on redb takes nothing of a root".into());
+            }
             if taken.is_err() {
                 if sessions.iter().any(|id| node.session(id).is_ok())
                     || node.sign_ins(&history.w.owner).is_ok()
@@ -2235,6 +2250,7 @@ impl<'h> Browser<'h> {
         let seed = *blake3::hash(format!("browser {number}").as_bytes()).as_bytes();
         let storage = Faulty::default();
         let mut node = Self::open_node(&storage, &seed, now)?;
+        take_all(&mut node, &history.roots)?;
         let percent = dice.pick(&[0, 40, 60])?;
         let hidden: BTreeSet<EntryId> = history
             .wrote
@@ -2250,7 +2266,9 @@ impl<'h> Browser<'h> {
             } else {
                 Delivery::Full((*entry).clone())
             };
-            node.receive(&delivery.encode())?;
+            if let Verdict::NotCopied(root) = node.receive(&delivery.encode())? {
+                return Err(format!("the browser's node takes nothing of {root}").into());
+            }
         }
         Ok(Self {
             history,
@@ -2734,6 +2752,7 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     failures.extend(talk(&history, &mut dice, tally)?);
     failures.extend(held_back(&mut history, &mut dice, tally)?);
     failures.extend(real_receipts(&mut history, &mut dice, tally)?);
+    failures.extend(walked::by_walks(&mut history, &mut dice, tally)?);
     tally.histories = tally.histories.saturating_add(1);
     if failures.is_empty() {
         return Ok(());
@@ -2853,6 +2872,10 @@ fn every_node_judges_sessions_as_the_plain_function_does() -> Outcome {
             "held back: a change that a real voter confirmed",
             "held back: still there",
             "held back: still there, and the session is over",
+            "walked: judged as by one that saw all",
+            "walked: a guest waits for the proof of a sign-in",
+            "real: undone",
+            "real: a commit failed",
         ] {
             assert!(
                 tally.endings.contains_key(reached),
