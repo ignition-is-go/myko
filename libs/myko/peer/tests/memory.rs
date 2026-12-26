@@ -209,6 +209,12 @@ fn a_run_holds_what_it_goes_on_with_and_not_the_whole_ask() -> Outcome {
                 for released in in_parts(&mut net, 0, &whole)? {
                     assert_eq!(closed(&released), []);
                 }
+                // It is read in slices.
+                let hub = net.hub(0)?;
+                while hub.goes_on(LINK) {
+                    hub.go_on_with(LINK, 1);
+                    drop(hub.release(1));
+                }
             }
             Ok(())
         });
@@ -216,6 +222,12 @@ fn a_run_holds_what_it_goes_on_with_and_not_the_whole_ask() -> Outcome {
         held.push(left);
         let hub = net.hub(0)?;
         let (mut turns, mut spent) = (0_u32, Duration::ZERO);
+        for channel in Channel::ALL {
+            for _ in 0..100 {
+                hub.sent(LINK, channel);
+                drop(hub.release(2));
+            }
+        }
         for id in first..first + RUNS {
             let took = Frame::Took {
                 ask: id,

@@ -137,6 +137,13 @@ pub struct Options {
     pub guests: usize,
     /// How many of these may come from one endpoint.
     pub guests_each: usize,
+    /// How much of an ask of a walk is worked on in one turn of its connection,
+    /// counted in things that are looked at: a part, an id or an entry that it
+    /// names, or an entry that it is answered with. A kibibyte that is hashed or
+    /// copied is one too. All else gets its turn before the ask goes on, so this
+    /// says for how long an ask keeps the node from anything else, however long
+    /// it is. A thousand take about half a millisecond.
+    pub serve_work: usize,
     /// How long an ask may come no nearer to its answer. Then the peer is cut
     /// off, whatever else comes of it. It comes nearer with each byte of its
     /// answer, with each byte of an answer to an ask that left before it, and
@@ -207,6 +214,7 @@ impl Default for Options {
             strangers: 1024,
             guests: 64,
             guests_each: 4,
+            serve_work: 2048,
             answer_ms: 30_000,
             walk_idle: WALK.idle,
             walk_unproved: WALK.unproved,
@@ -238,6 +246,7 @@ impl Options {
             &mut self.reply_bytes,
             &mut self.run_bytes,
             &mut self.asks,
+            &mut self.serve_work,
             &mut self.tell_bytes,
             &mut self.strangers,
             &mut self.guests,

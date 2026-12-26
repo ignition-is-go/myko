@@ -13,9 +13,9 @@ use std::{
     fmt,
 };
 
-use myko_entry::{Ask, Part, PublicKey, Root, Signer, WallTime};
+use myko_entry::{Ask, Part, PublicKey, Reply, Root, Signer, WallTime};
 use myko_journal::{Journal, JournalError, Record};
-use myko_node::{Build, Env, Fault, Hands, Identity, Node, Onward, Taken};
+use myko_node::{Build, Env, Fault, Hands, Identity, Node, Onward, Serving, Slice, Taken};
 
 use crate::{
     channel::Channel,
@@ -24,7 +24,7 @@ use crate::{
     options::{Limit, Options},
     turns::Class,
 };
-use link::{Awaited, Link, Partial, Pending, Run, Sent, Stage};
+use link::{Awaited, Link, Partial, Pending, Replies, Run, Sent, Stage, Turn};
 use meter::Meters;
 use places::Places;
 
@@ -275,14 +275,6 @@ fn answer_for(link: &Link, ask: u64, outcome: Outcome) -> (Vec<u8>, bool) {
     } else {
         (frame, true)
     }
-}
-
-/// What a reply of a run answers.
-enum What<'a> {
-    /// The ask that the run began with, as it came, and its root.
-    Asked(Root, &'a [u8]),
-    /// What this node kept of it.
-    Onward(Onward),
 }
 
 /// Answers one kind of ask, or hears one kind of message, whose answer is
@@ -1181,7 +1173,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             Ok(Frame::Part { left, bytes }) => {
                 self.take_part((id, channel), &peer, left, bytes);
             }
-            Ok(frame) => self.take_frame(id, &peer, frame),
+            Ok(frame) => self.take_frame((id, channel), &peer, frame),
             Err(_) => self.close(id, Closing::Garbage),
         }
     }
@@ -1258,13 +1250,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         match Frame::decode_whole(whole) {
             Ok(frame @ (Frame::Ask { .. } | Frame::Answer { .. } | Frame::Tell { .. })) => {
-                self.take_frame(id, peer, frame);
+                self.take_frame((id, channel), peer, frame);
             }
             _ => self.close(id, Closing::Garbage),
         }
     }
 
-    fn take_frame(&mut self, id: LinkId, peer: &PublicKey, frame: Frame) {
+    fn take_frame(&mut self, (id, came): (LinkId, Channel), peer: &PublicKey, frame: Frame) {
         match frame {
             Frame::Hello(_) | Frame::Part { .. } => self.close(id, Closing::Garbage),
             Frame::Terms(mut terms) => {
@@ -1284,7 +1276,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 id: ask,
                 kind,
                 body,
-            } => self.answer(id, peer, ask, &kind, &body),
+            } => self.answer((id, came), peer, ask, &kind, body),
             Frame::Answer { id: ask, outcome } => self.answered(id, peer, ask, outcome),
             Frame::Tell { kind, body } => {
                 if self.meters.pass(&kind, peer, self.now).is_err() {
@@ -1307,7 +1299,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                     if let Some(run) = open.runs.get_mut(&ask) {
                         let space = usize::try_from(space).unwrap_or(usize::MAX);
                         let own = open.pace.length(space, reply, most);
-                        run.space = own.min(run_bytes.max(reply)).min(longest);
+                        run.to.space = own.min(run_bytes.max(reply)).min(longest);
                     }
                 }
             }
@@ -1315,7 +1307,14 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
     }
 
-    fn answer(&mut self, id: LinkId, peer: &PublicKey, ask: u64, kind: &str, body: &[u8]) {
+    fn answer(
+        &mut self,
+        (id, came): (LinkId, Channel),
+        peer: &PublicKey,
+        ask: u64,
+        kind: &str,
+        body: Vec<u8>,
+    ) {
         let (kind, is_run) = match kind {
             kind::RUN => (kind::WALK, true),
             kind => (kind, false),
@@ -1331,8 +1330,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if link.answers(place) >= self.options.asks {
             return self.close(id, Closing::TooMany);
         }
-        // NOTE(ts): the number says what is enough, so no two runs have one.
-        if is_run
+        // NOTE(ts): the number says what is enough, so no two of them have one.
+        if kind == kind::WALK
             && let Stage::Open(open) = &link.stage
             && open.runs.contains_key(&ask)
         {
@@ -1342,25 +1341,27 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if let Err(wait) = self.meters.pass(kind, peer, self.now) {
             return self.put_answer(id, (kind, place), ask, Outcome::Later(wait));
         }
-        if is_run && let Ok(root) = Ask::root_of(body) {
-            return self.give_run(id, peer, (ask, None), What::Asked(root, body), space);
-        }
         let given = match kind {
-            kind::WALK => {
-                let served = self.node.serve(peer, body, space);
-                let Some(given) = self.or_stop(served) else {
-                    return;
-                };
-                if let Ok(root) = Ask::root_of(body) {
-                    self.answered_walk(id, root);
+            kind::WALK => match Ask::root_of(&body) {
+                Ok(root) => {
+                    let to = Replies {
+                        root,
+                        is_run,
+                        channel: self.options.channel(kind),
+                        is_first: true,
+                        came,
+                        space,
+                    };
+                    let turn = Turn::Reply(Serving::new(body, space));
+                    return self.work_on(id, peer, ask, Run { turn, to });
                 }
-                Ok(Some(given))
-            }
+                Err(_) => Ok(Some(Reply::Nothing.encode())),
+            },
             kind::NEWS => {
-                self.hear(id, body);
+                self.hear(id, &body);
                 Ok(Some(Vec::new()))
             }
-            kind => self.handle(kind, peer, body).transpose(),
+            kind => self.handle(kind, peer, &body).transpose(),
         };
         let outcome = match given {
             // NOTE(ts): the journal failed, and the flush will say so.
@@ -1386,28 +1387,46 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         link.put(channel, place, frame, Sent::Answer(ask));
     }
 
-    /// Gives one reply of a run, on the channel of those before it. The run is
-    /// noted for its next turn when more follows.
-    fn give_run(
+    /// Goes on with an ask of a walk for one slice. It is noted for its next turn
+    /// while the reply is not whole, or when more follows on it.
+    fn work_on(&mut self, id: LinkId, peer: &PublicKey, ask: u64, run: Run) {
+        let Run { turn, to } = run;
+        let serving = match turn {
+            Turn::Reply(serving) => serving,
+            Turn::Next(on) => Serving::next(on, to.space),
+        };
+        if serving.is_new() {
+            // NOTE(ts): what this node becomes sure of while it works on the
+            // reply may be missing in it, so that is news to the peer.
+            self.answered_walk(id, to.root);
+        }
+        let work = self.options.serve_work;
+        let served = self.node.serve_some(peer, serving, work);
+        match self.or_stop(served) {
+            Some(Slice::More(serving)) => {
+                if let Some(open) = self.opened(id) {
+                    let turn = Turn::Reply(serving);
+                    open.runs.insert(ask, Run { turn, to });
+                }
+            }
+            Some(Slice::Done(reply, next)) => self.give_reply((id, ask), to, reply, next),
+            None => {}
+        }
+    }
+
+    /// Gives a reply of a walk, on the channel of those before it.
+    fn give_reply(
         &mut self,
-        id: LinkId,
-        peer: &PublicKey,
-        (ask, on): (u64, Option<Channel>),
-        what: What<'_>,
-        space: usize,
+        (id, ask): (LinkId, u64),
+        to: Replies,
+        reply: Vec<u8>,
+        next: Option<Box<Onward>>,
     ) {
-        let (root, served) = match what {
-            What::Asked(root, ask) => (root, self.node.serve_on(peer, ask, space)),
-            What::Onward(on) => (*on.root(), self.node.serve_next(peer, on, space)),
-        };
-        let Some((reply, next)) = self.or_stop(served) else {
-            return;
-        };
-        self.answered_walk(id, root);
         let now = self.now;
         if let Some(open) = self.opened(id) {
             open.served = now;
         }
+        let next = next.filter(|_| to.is_run);
         let outcome = match &next {
             Some(next) => Outcome::Run {
                 next: next.digest(),
@@ -1420,7 +1439,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         };
         let (frame, is_given) = answer_for(link, ask, outcome);
         let own = self.options.channel_of_answer(kind::WALK, frame.len());
-        let channel = on.unwrap_or(own);
+        let channel = if to.is_first { own } else { to.channel };
         // NOTE(ts): a long one would hold up the short ones there, and on a
         // channel of its own it could overtake those before it.
         if own == Channel::Bulk && channel != Channel::Bulk {
@@ -1438,13 +1457,27 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if let Some(next) = next
             && let Some(open) = self.opened(id)
         {
-            let run = Run {
-                on: next,
+            let to = Replies {
                 channel,
-                space,
+                is_first: false,
+                ..to
             };
-            open.runs.insert(ask, run);
+            let turn = Turn::Next(next);
+            open.runs.insert(ask, Run { turn, to });
             open.pace.gives(ask, bytes, now, most, whole);
+        }
+    }
+
+    /// Whether the next frame of a channel may be handed over now. While the
+    /// asks that are worked on hold much, it waits at the driver, see
+    /// [`Hub::waits`]. So what one peer has here is no more than two of its
+    /// longest messages.
+    #[must_use]
+    pub fn takes(&self, id: LinkId, channel: Channel) -> bool {
+        let stage = self.links.get(&id).map(|link| &link.stage);
+        match stage {
+            Some(Stage::Open(open)) => open.takes(channel, self.options.frame_bytes),
+            _ => true,
         }
     }
 
@@ -1457,10 +1490,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
     }
 
-    /// Whether a run waits for a turn of this connection: the peer takes more
-    /// without asking, and the driver has room for it. A driver asks this
-    /// after each [`Hub::sent`] and each turn, and gives it a turn as it does
-    /// to a frame that arrived.
+    /// Whether an ask of a walk waits for a turn of this connection: it is not
+    /// answered yet, or the peer takes more without asking and the driver has
+    /// room for it. A driver asks this after each [`Hub::sent`] and each turn,
+    /// and gives it a turn as it does to a frame that arrived.
     #[must_use]
     pub fn goes_on(&self, id: LinkId) -> bool {
         let link = self.links.get(&id);
@@ -1468,7 +1501,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         link.is_some_and(|link| link.next_run(ahead, most).is_some())
     }
 
-    /// Gives a peer the next reply of one of its runs, in turn.
+    /// Works on one of the asks of a peer, in turn, for as much as
+    /// [`Options::serve_work`] says.
     pub fn go_on_with(&mut self, id: LinkId, now: u64) {
         self.now = now;
         let (ahead, most) = (self.options.ahead_bytes, self.options.run_wait_ms);
@@ -1485,11 +1519,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         };
         self.journal.hold();
-        if let Err(wait) = self.meters.pass(kind::WALK, &peer, now) {
-            return self.put_last(id, ask, run.channel, Outcome::Later(wait));
+        if matches!(run.turn, Turn::Next(_))
+            && let Err(wait) = self.meters.pass(kind::WALK, &peer, now)
+        {
+            return self.put_last(id, ask, run.to.channel, Outcome::Later(wait));
         }
-        let on = What::Onward(run.on);
-        self.give_run(id, &peer, (ask, Some(run.channel)), on, run.space);
+        self.work_on(id, &peer, ask, run);
     }
 
     /// The peer wants no more of a run, and says no more what it took of it. A
@@ -1497,14 +1532,16 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     fn end_run(&mut self, id: LinkId, ask: u64) {
         let run = self.opened(id).and_then(|open| {
             open.pace.ends(ask);
-            open.runs.remove(&ask)
+            open.runs
+                .extract_if(ask..=ask, |_, run| run.to.is_run)
+                .next()
         });
         if let Some(link) = self.links.get_mut(&id) {
             let outcome = Outcome::Over;
             link.drop_replies(ask, &Frame::Answer { id: ask, outcome });
         }
-        if let Some(run) = run {
-            self.put_last(id, ask, run.channel, Outcome::Over);
+        if let Some((_, run)) = run {
+            self.put_last(id, ask, run.to.channel, Outcome::Over);
         }
     }
 

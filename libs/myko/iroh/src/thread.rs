@@ -471,11 +471,14 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             return false;
         };
         let is_walk = |channel| matches!(channel, Channel::Walk | Channel::Bulk);
-        let has_some =
-            |channel| lane.frames.of(channel).is_some() && !(is_resting && is_walk(channel));
+        let has_some = |channel| {
+            lane.frames.of(channel).is_some()
+                && !(is_resting && is_walk(channel))
+                && self.hub.takes(id, channel)
+        };
         let next = Channel::next(open.was_first, open.last, has_some);
-        // NOTE(ts): a run and the frames take turns, and what must not wait
-        // goes before both, though not twice in a row.
+        // NOTE(ts): the asks that are worked on and the frames take turns, and
+        // what must not wait goes before both, though not twice in a row.
         let is_run = self.hub.goes_on(id)
             && match next {
                 None => true,

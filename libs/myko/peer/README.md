@@ -13,8 +13,9 @@ waits(link, channel, now)            a whole frame waits here for its turn
 sent(link, channel)                  the driver is about to write the oldest frame of a channel
 line(link, millis)                   how long the line takes there and back now
 stored(millis)                       how long the last `flush` took
-goes_on(link)                        a walk that this node answers has room for one more reply
-go_on_with(link, now)                make that reply
+takes(link, channel)                 whether the next frame of a channel may be handed over, or waits
+goes_on(link)                        an ask of a walk is not answered yet, or has room for one more reply
+go_on_with(link, now)                work on that for one slice
 closed(link, now)                    the connection is gone
 tick(now)                            time passed
 local(work)                          the program's own work on the node
@@ -123,6 +124,10 @@ What a peer can learn:
 Each side walks every root it wants from each peer it may ask, one walk at a time for each root and peer. It starts when the connection opens, when the peer says that a root changed, when what is wanted changed, and at a slow refresh.
 
 News says where to look and is believed in nothing else. It is an ask with an empty answer, so a lost one shows as a missing answer and the connection is closed. There is one at a time for each connection, and roots that change meanwhile are gathered for the next. A doubled or late one costs a walk that brings nothing. No peer is taken to be current. Each is asked for what it has.
+
+An ask of a walk is answered in slices. Each is one turn of the connection and is as long as `serve_work` says, counted in what is looked at and not in time. Whatever else there is gets its turn in between, so an ask that names a great many things keeps nobody else waiting, and a peer that sends such asks waits for its own. An ask is held in the bytes that it came in, and nothing else that is held grows with it, save the reply where that has to speak of each part. While such an ask is worked on, `takes` leaves the next frames of that peer at the driver. So one peer has two of its longest messages here at the most.
+
+What the node learns between two slices may be missing in the reply, and then the peer hears of it as news. A right that ended meanwhile is heeded by the next slice, and what was put together under it is dropped. A connection that ends takes its asks with it.
 
 A source goes on with a walk by itself. The ask is of the kind `RUN`, and each reply that has more behind it names the hash of the ask that the next one answers. Both ends work that ask out from the last one and from what the reply gave. So a copy does not wait a round trip for each reply. What holds then:
 
