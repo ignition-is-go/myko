@@ -21,10 +21,10 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, ChainId, Declined, Delivery, Edit, Entry, EntryId, FieldEdit, FieldEdits,
-    FoundPrincipal, Keypair, Member, Message, Millis, Motion, NodeId, NodeList, Part, Payload,
-    RecordVersion, Roles, Root, Round, Scope, Seen, Sequence, Signer as _, Signs, Starts, Subject,
-    TypeName, WallTime,
+    Access, Authority, ChainId, Declined, Delivery, Edit, Entry, EntryId, FieldEdit, FieldEdits,
+    FoundPrincipal, Grant, Holder, Keypair, Member, Message, Millis, Motion, NodeId, NodeList,
+    Part, Payload, RecordVersion, Roles, Root, Round, Scope, Seen, Sequence, Signer as _, Signs,
+    Starts, Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record, Shelf};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
@@ -483,6 +483,123 @@ fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
     }
     assert!(stopped > 20, "only {stopped} writes failed");
     assert!(places.get() > 0, "no walk noted where it was");
+}
+
+/// A receipt names the end of a chain of which this node may be given nothing,
+/// and the source gets through its numbers in small steps. What it said is one
+/// note. Whichever write to the disk fails, the node opened again agrees with
+/// its journal, and the next walks end the same.
+#[test]
+fn what_is_said_by_number_is_there_or_not_after_any_write_failed() {
+    let count = Rc::new(RefCell::new(0));
+    let mut source = node_on(7, MemoryJournal::new(), &count);
+    let mut writer = node_on(9, MemoryJournal::new(), &count);
+    let key = Keypair::from_seed(&[7; 32]).public();
+    let asker = Keypair::from_seed(&[8; 32]).public();
+    let founding = FoundPrincipal {
+        nodes: NodeList::new(vec![Member {
+            node: NodeId::of_first_key(&key),
+            key,
+            roles: Roles {
+                signs: Signs::Votes,
+                hosts_proof_page: false,
+            },
+        }])
+        .unwrap_or_else(|error| panic!("{error}")),
+        recovery: Vec::new(),
+        undo_window: Millis(0),
+    };
+    let (owner, person) = source
+        .found_principal(founding)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let (thing, found) = source
+        .found_thing(owner, note_named("a").ty)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let root = Root::Thing(thing);
+    source
+        .want(root, [Part::All])
+        .unwrap_or_else(|error| panic!("{error}"));
+    let holders = [(9, Access::Write), (8, Access::Read)];
+    let grants = holders.map(|(seed, access)| {
+        let holder = Keypair::from_seed(&[seed; 32]).public();
+        let grant = Grant {
+            holder: Holder::Node(NodeId::of_first_key(&holder)),
+            access,
+            scope: Scope::Root,
+            not_before: None,
+            not_after: None,
+        };
+        source
+            .state(root, Statement::Grant(grant))
+            .unwrap_or_else(|error| panic!("{error}"))
+    });
+    told(
+        &mut writer,
+        &[(Root::Principal(owner), person), (root, found)],
+    );
+    writer
+        .receive(&Delivery::Full(grants[0].clone()).encode())
+        .unwrap_or_else(|error| panic!("{error}"));
+    for _ in 0..6 {
+        let entry = writer
+            .write_under(root, grants[0].header().id(), note_named("z"))
+            .unwrap_or_else(|error| panic!("{error}"));
+        source
+            .receive(&Delivery::Full(entry).encode())
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    source
+        .sign_receipt(root)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let part = Part::Of(Scope::Subject {
+        ty: note_named("a").ty.plain(),
+        subject: Subject::Entity("a".into()),
+    });
+    let is_told = |Note { name, .. }: &Note| {
+        name.split(|byte| *byte == 0)
+            .nth(1)
+            .is_some_and(|kind| kind.starts_with(b"t"))
+    };
+    let seen = std::cell::Cell::new(0);
+    let mut copy = |node: &mut Node<RedbJournal, Keypair>| -> Result<(), JournalError> {
+        node.want(root, [part.clone()])?;
+        let mut walk = node.walk(root, key)?;
+        while let Some(ask) = node.ask(&mut walk, 1)? {
+            let reply = source
+                .serve(&asker, &ask, 1)
+                .unwrap_or_else(|error| panic!("{error}"));
+            node.take_reply(&mut walk, &reply)?;
+            let notes = node.journal().notes()?;
+            seen.set(seen.get() + notes.iter().filter(|note| is_told(note)).count());
+        }
+        Ok(())
+    };
+    let wholly = |node: &Node<RedbJournal, Keypair>| {
+        assert_eq!(node.gaps(&root, &part), Ok(Vec::new()));
+    };
+    let mut stopped = 0;
+    for step in 0.. {
+        let disk = Faulty::new();
+        let mut first = node_on(8, opened(&disk), &count);
+        disk.arm(Some(step));
+        let result = copy(&mut first);
+        let is_last = disk.armed();
+        disk.arm(None);
+        assert_eq!(result.is_ok(), is_last, "write {step}");
+        stopped += usize::from(!is_last);
+        drop(first);
+        let mut second = node_on(8, opened(&disk), &count);
+        assert_eq!(second.audit(), Ok(Vec::new()), "write {step}");
+        copy(&mut second).unwrap_or_else(|error| panic!("{error}"));
+        wholly(&second);
+        drop(second);
+        wholly(&node_on(8, opened(&disk), &count));
+        if is_last {
+            break;
+        }
+    }
+    assert!(stopped > 20, "only {stopped} writes failed");
+    assert!(seen.get() > 0, "nothing was said by number");
 }
 
 fn only(step: myko_node::Step) -> Option<Message> {
