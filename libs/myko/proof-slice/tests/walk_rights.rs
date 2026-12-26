@@ -771,3 +771,107 @@ fn an_entry_that_a_receipt_names_as_a_removal_is_asked_for() -> Outcome {
     assert_eq!(gaps(&w, c)?, BTreeSet::new());
     Ok(())
 }
+
+/// A signer that may write one note signs a change of another one. That is
+/// refused and changes nothing, so it takes room and pays for nothing, though
+/// its signer has the right to write.
+#[test]
+fn what_a_writer_may_not_write_takes_room() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let (writer, liar) = (w.mesh.start("writer")?, guest(&mut w, a, "liar")?);
+    w.join(writer)?;
+    let grant = w.mesh.grant(a, w.project, writer, "a")?;
+    w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+    w.mesh.walk(a, b, w.project)?;
+    let source = w.mesh.node(liar)?.key();
+    for (id, charged) in [("a", 0), ("b", 1)] {
+        let before = w.mesh.snapshot(b)?;
+        let draft = relaxed(id, "title", b"mine")?;
+        let mut change = w.mesh.change(writer, w.owner, draft)?;
+        change.by = ActsBy::Statement(grant.header().id());
+        let content = Content::Change(Box::new(change));
+        let key = w.mesh.key(writer)?;
+        let first = Place::First {
+            key: key.public(),
+            opens: Opens::Under(w.project),
+        };
+        let entry = w.mesh.forge_with_key(&key, writer, first, &content)?;
+        let node = w.mesh.node_mut(b)?;
+        let mut walk = node.walk(w.project, source)?;
+        let _ask = node.ask(&mut walk, ROOM)?.ok_or("nothing to ask")?;
+        let reply = Reply::Entries {
+            entries: vec![Delivery::Full(entry.clone()).encode()],
+            walked: Vec::new(),
+            heads: Vec::new(),
+            more: true,
+        };
+        node.take_reply(&mut walk, &reply.encode())?;
+        let verdict = node.verdict_of(&entry.header().id())?;
+        let is_refused = matches!(verdict, Some(Verdict::Refused(_)));
+        assert_eq!(is_refused, charged == 1, "{id}: {verdict:?}");
+        assert_eq!(notes_of(&w, b, b'c')?, charged, "{id}");
+        w.mesh.roll_back(b, before)?;
+    }
+    Ok(())
+}
+
+/// Once the right to write comes, the note of what an entry took is of no use,
+/// and the next walk that ends drops it.
+#[test]
+fn a_charge_goes_once_the_entry_counts() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let liar = guest(&mut w, a, "liar")?;
+    w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+    w.mesh.walk(a, b, w.project)?;
+    let mut writer = Writer::new(&mut w, a, 1)?;
+    writer.write(&mut w, &[a], "a")?;
+    let all: Vec<_> = writer.last.into_iter().collect();
+    give_headers(&mut w, liar, b, &all)?;
+    assert_eq!(notes_of(&w, b, b'c')?, 1);
+    w.mesh.walk(a, b, w.project)?;
+    w.mesh.walk(liar, b, w.project)?;
+    assert_eq!(notes_of(&w, b, b'c')?, 0);
+    Ok(())
+}
+
+/// What a source says by number counts up to a head that both hold in the same
+/// place, or that a receipt names. An entry that the asker holds in another
+/// chain says nothing of this one.
+#[test]
+fn a_head_that_is_held_in_another_place_says_nothing() -> Outcome {
+    for is_moved in [false, true] {
+        let (mut w, [a, b]) = World::pair()?;
+        let one = Part::subject(&note(), &Subject::Entity("a".into()));
+        w.mesh.node_mut(b)?.want(w.project, [one])?;
+        let writer = w.mesh.start("writer")?;
+        w.join(writer)?;
+        let grant = w.mesh.grant(a, w.project, writer, "z")?;
+        w.mesh.walk(a, b, w.project)?;
+        for _ in 0..3 {
+            let draft = relaxed("z", "title", b"elsewhere")?;
+            let entry = w.mesh.write_under(writer, &grant, w.project, &draft)?;
+            w.mesh.deliver(a, &entry)?;
+        }
+        let receipt = w.mesh.receipt(a, w.project)?;
+        w.mesh.deliver(b, &receipt)?;
+        let source = w.mesh.node(a)?.key();
+        let mut walk = w.mesh.node(b)?.walk(w.project, source)?;
+        let held = grant.header().id();
+        let lie = |reply: &mut Reply| {
+            if let Reply::Named { by, .. } = reply
+                && is_moved
+            {
+                for head in by {
+                    head.entry = held;
+                }
+            }
+        };
+        while w
+            .mesh
+            .step_changed(&mut walk, a, b, ROOM, |_| (), |_, reply| lie(reply))?
+            .is_some()
+        {}
+        assert_eq!(gaps(&w, b)?.is_empty(), !is_moved);
+    }
+    Ok(())
+}
