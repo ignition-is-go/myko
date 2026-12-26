@@ -10,13 +10,22 @@
 
 mod common;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
+use common::faults::{AtForms, Faults};
 
 use myko::{
     prelude::*,
-    server::DurableStore,
+    server::{
+        DurableStore, HandlerRegistry, HistoryEntityKey, HistoryFilter, HistoryReplayProvider,
+    },
     stored::{StoredTypes, as_is},
-    wire::MEvent,
+    wire::{MEvent, QueryWindow},
 };
 use myko_entry::{
     Access, Authority, Delivery, Edit, FieldEdit, FieldEdits, Grant, Holder, Keypair, NodeId,
@@ -352,5 +361,270 @@ fn a_row_with_values_of_several_majors_is_kept_when_its_form_is_another() {
     assert_eq!(found.rows, Vec::<String>::new());
     let health = found.health.unwrap();
     assert!(health.contains("values of several majors"), "{health}");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+const PATIENCE: Duration = Duration::from_secs(120);
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for file in std::fs::read_dir(from).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+    }
+}
+
+const FOLDER_ENV: &str = "MYKO_NODE_STORE_FORMS_CHILD";
+const LANDED_ENV: &str = "MYKO_NODE_STORE_FORMS_LANDED";
+
+/// A server whose disk hangs in the commit of the forms. It returns at once in
+/// the test run itself.
+#[test]
+#[ignore = "runs as the process that is stopped in its start"]
+fn child() {
+    let Some(folder) = std::env::var_os(FOLDER_ENV).map(std::path::PathBuf::from) else {
+        return;
+    };
+    let landed = std::env::var_os(LANDED_ENV).is_some();
+    let faults = Faults::new(0);
+    *faults.at_forms.lock().unwrap() = Some(AtForms::Hangs { landed });
+    let seen = Arc::clone(&faults);
+    let reached = folder.with_extension("reached");
+    std::thread::spawn(move || {
+        while !seen.was_at_forms.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::fs::write(reached, "").unwrap();
+    });
+    drop(common::faults::open(
+        &folder,
+        &faults,
+        StoreOptions::default(),
+    ));
+}
+
+/// Stops a server while its start hangs in the commit of the forms.
+fn stop_in_the_start(folder: &Path, landed: bool) {
+    let reached = folder.with_extension("reached");
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["child", "--exact", "--ignored"])
+        .env(FOLDER_ENV, folder)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if landed {
+        command.env(LANDED_ENV, "1");
+    }
+    let mut child = command.spawn().unwrap();
+    let began = Instant::now();
+    while !reached.exists() && began.elapsed() < PATIENCE {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let was_reached = reached.exists();
+    let id = child.id().to_string();
+    let sent = Command::new("kill").args(["-TERM", &id]).status().unwrap();
+    let asked = Instant::now();
+    let mut ended = child.try_wait().unwrap();
+    while ended.is_none() && asked.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(5));
+        ended = child.try_wait().unwrap();
+    }
+    if ended.is_none() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert!(was_reached && sent.success(), "the start did not get there");
+    assert!(ended.is_some(), "the start held the stop");
+    std::fs::remove_file(reached).unwrap();
+}
+
+/// The forms, what the older rows lost and the build are noted in one commit.
+/// A store whose start ends there, before it lands or after, is as one that
+/// started once.
+#[test]
+fn a_start_that_ends_in_the_commit_of_the_forms_is_taken_up_by_the_next() {
+    let made = common::founded_at("forms-commit", 1);
+    let ty = TypeName::new(PACKAGE, "Task", 1);
+    common::write_row(&made, &ty, "whole", &[("id", "\"whole\"")]);
+    let more = [("id", "\"strange\""), ("color", "\"red\"")];
+    common::write_row(&made, &ty, "strange", &more);
+    let clean = made.with_extension("clean");
+    copy(&made, &clean);
+    let once = start(&clean, "new");
+    let told = once.health.clone().unwrap();
+    assert!(told.contains("1 in color"), "{told}");
+    assert_eq!(once.rows, ["strange", "whole"]);
+    let noted = notes_of(&clean);
+
+    for does in [
+        AtForms::Fails { landed: false },
+        AtForms::Fails { landed: true },
+        AtForms::Hangs { landed: false },
+        AtForms::Hangs { landed: true },
+    ] {
+        let folder = made.with_extension("trial");
+        copy(&made, &folder);
+        let landed = match does {
+            AtForms::Fails { landed } => {
+                let faults = Faults::new(0);
+                *faults.at_forms.lock().unwrap() = Some(does);
+                let opened = common::faults::try_open(&folder, &faults, StoreOptions::default());
+                let why = opened.err().expect("it opened").to_string();
+                assert!(why.contains("commit of the forms failed"), "{why}");
+                landed
+            }
+            AtForms::Hangs { landed } => {
+                stop_in_the_start(&folder, landed);
+                landed
+            }
+        };
+        // All of the commit is there or nothing, and both files are free.
+        let there = notes_of(&folder);
+        assert_eq!(
+            there,
+            if landed { noted.clone() } else { Vec::new() },
+            "{does:?}"
+        );
+        for writes in ["new", "newer"] {
+            let found = start(&folder, writes);
+            assert_eq!(found.health, once.health, "{does:?}");
+            let mut rows = once.rows.clone();
+            if writes == "newer" {
+                rows.insert(0, "new".to_owned());
+            }
+            assert_eq!(found.rows, rows, "{does:?}");
+        }
+        assert_eq!(level(&folder), myko_node::LevelReading::At(2));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    std::fs::remove_dir_all(&clean).unwrap();
+    std::fs::remove_dir_all(&made).unwrap();
+}
+
+/// A store whose rows are of another form, so each read of them looks at the
+/// entries that wrote them.
+fn of_another_form(name: &str) -> std::path::PathBuf {
+    let folder = common::founded_at(name, 2);
+    let ty = TypeName::new(PACKAGE, "Task", 2);
+    for id in ["a", "b"] {
+        common::write_row(&folder, &ty, id, &[("id", &format!("\"{id}\""))]);
+    }
+    common::write_row(
+        &folder,
+        &ty,
+        "kept",
+        &[("id", "\"kept\""), ("color", "\"red\"")],
+    );
+    let other = "stored Task\n  color: string?\n  id: string\n";
+    note_forms(&folder, &[(1, 2, other)]);
+    folder
+}
+
+const NOW: &str = "2100-01-01T00:00:00Z";
+
+/// Every kind of read that looks at the form of a row is blocked by the disk.
+/// The close gives up on it, and each reader is told that the store is closed.
+#[test]
+fn a_close_lets_go_of_those_who_read_rows_of_another_form() {
+    let folder = of_another_form("close-forms");
+    let faults = Faults::new(0);
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_secs(3)),
+        ..StoreOptions::default()
+    };
+    let store = common::faults::open(&folder, &faults, options);
+    let history = store.history().unwrap();
+    let key = HistoryEntityKey::new("Task", "kept");
+    let replayed = history
+        .replay_to_store(NOW, &HandlerRegistry::new())
+        .unwrap();
+    assert_eq!(replayed.get("Task").unwrap().snapshot().len(), 2);
+    let why = history.entity_event_at(&key, i64::MAX).unwrap_err();
+    assert!(why.contains("had another form"), "{why}");
+    let mut feed = history.subscribe_history(HistoryFilter::default()).unwrap();
+    feed.poll(Duration::ZERO).unwrap();
+
+    faults.hang_reads.store(true, Ordering::SeqCst);
+    let (done, told) = flume::bounded(4);
+    let read = |call: Box<dyn FnOnce(&dyn HistoryReplayProvider) -> Result<(), String> + Send>| {
+        let (history, done) = (Arc::clone(&history), done.clone());
+        std::thread::spawn(move || drop(done.send(call(&*history))));
+    };
+    read(Box::new(|history| {
+        history
+            .replay_to_store(NOW, &HandlerRegistry::new())
+            .map(drop)
+    }));
+    let of_page = key.clone();
+    read(Box::new(move |history| {
+        let window = QueryWindow {
+            offset: 0,
+            limit: 9,
+        };
+        history.entity_history_page(&of_page, &window).map(drop)
+    }));
+    read(Box::new(move |history| {
+        history.entity_event_at(&key, i64::MAX).map(drop)
+    }));
+    std::thread::spawn(move || drop(done.send(feed.poll(PATIENCE).map(drop))));
+    assert!(
+        told.recv_timeout(Duration::from_millis(300)).is_err(),
+        "nothing blocked it"
+    );
+    let began = Instant::now();
+    let closed = store.close().unwrap_err();
+    assert!(closed.contains("did not let go of"), "{closed}");
+    assert!(closed.contains("every accepted write is on"), "{closed}");
+    assert!(began.elapsed() < Duration::from_secs(20));
+    for _ in 0..4 {
+        let why = told.recv_timeout(PATIENCE).unwrap().unwrap_err();
+        assert!(why.contains("is closed"), "{why}");
+    }
+    faults.hang_reads.store(false, Ordering::SeqCst);
+    drop((history, store));
+    // The thread that hung lets go of the files once the disk is back.
+    let began = Instant::now();
+    while RedbJournal::open(folder.join("journal.redb"), Options::default()).is_err() {
+        assert!(began.elapsed() < PATIENCE, "the journal is not free");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let found = start(&folder, "new");
+    assert_eq!(found.rows, ["a", "b"]);
+    assert!(found.health.unwrap().contains("1 of myko-node-store/Task"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A replay gives the rows that it can, and counts each one it does not.
+#[test]
+fn a_replay_counts_what_it_leaves_out() {
+    let folder = of_another_form("replay-counts");
+    for id in ["x", "y"] {
+        let gone = TypeName::new("another-package", "Gone", 1);
+        common::write_row(&folder, &gone, id, &[("id", "\"x\"")]);
+    }
+    // The replay reads on a thread of its own.
+    let lines = common::Log::default().every_thread();
+    let store = NodeStore::open_with(&folder, StoreOptions::default()).unwrap();
+    let history = store.history().unwrap();
+    let replayed = history
+        .replay_to_store(NOW, &HandlerRegistry::new())
+        .unwrap();
+    assert_eq!(replayed.get("Task").unwrap().snapshot().len(), 2);
+    let lines = lines();
+    for (part, rows) in [
+        (
+            "rows of a type that this server does not have",
+            "type=another-package/Gone rows=2",
+        ),
+        (
+            "a form which this build does not read exactly",
+            "type=Task rows=1",
+        ),
+    ] {
+        let is_told = |line: &String| line.contains(part) && line.contains(rows);
+        assert!(lines.iter().any(is_told), "{part} {rows}: {lines:#?}");
+    }
+    store.close().unwrap();
+    drop((history, store));
     std::fs::remove_dir_all(&folder).unwrap();
 }

@@ -3,7 +3,7 @@
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -12,7 +12,7 @@ use std::{
 use myko_entry::{ChainId, EntryId, Sequence, Starts};
 use myko_journal::{Journal, JournalError, Note, NoteEdit, Record};
 use myko_journal_redb::{Options, RedbJournal};
-use myko_node_store::{DataFolder, NodeStore, StoreOptions};
+use myko_node_store::{DataFolder, NodeStore, StartError, StoreOptions};
 
 /// A small generator, so a run can be repeated from its seed.
 pub struct Draws(AtomicU64);
@@ -28,6 +28,14 @@ impl Draws {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         (z ^ (z >> 31)) % bound
     }
+}
+
+/// What the disk does in the commit in which a start notes the forms of its
+/// types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtForms {
+    Hangs { landed: bool },
+    Fails { landed: bool },
 }
 
 /// What the disk does wrong. The test and the journal share it.
@@ -47,6 +55,9 @@ pub struct Faults {
     pub reopens: AtomicU64,
     /// Everything that failed.
     pub failed: AtomicU64,
+    pub at_forms: Mutex<Option<AtForms>>,
+    /// Whether that commit did what `at_forms` says.
+    pub was_at_forms: AtomicBool,
     draws: Draws,
 }
 
@@ -61,6 +72,8 @@ impl Faults {
             reads: AtomicU64::new(0),
             reopens: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            at_forms: Mutex::new(None),
+            was_at_forms: AtomicBool::new(false),
             draws: Draws::new(seed),
         })
     }
@@ -108,6 +121,20 @@ impl Faulty {
         Ok(())
     }
 
+    fn at_forms(&self, does: Option<AtForms>, landed: bool) -> Result<(), JournalError> {
+        let is_now = [AtForms::Hangs { landed }, AtForms::Fails { landed }];
+        let Some(does) = does.filter(|does| is_now.contains(does)) else {
+            return Ok(());
+        };
+        self.faults.was_at_forms.store(true, Ordering::SeqCst);
+        if does == (AtForms::Hangs { landed }) {
+            loop {
+                std::thread::park();
+            }
+        }
+        self.check(true, "commit of the forms")
+    }
+
     fn read<T>(
         &self,
         call: impl FnOnce(&RedbJournal) -> Result<T, JournalError>,
@@ -136,8 +163,19 @@ impl Journal for Faulty {
         std::thread::sleep(Duration::from_millis(
             self.faults.delay.load(Ordering::SeqCst),
         ));
+        let is_of_forms = notes.iter().any(|note| match note {
+            NoteEdit::Keep(note) => note
+                .name
+                .get(1..)
+                .is_some_and(|name| name.starts_with(b"form/")),
+            _ => false,
+        });
+        let at_forms = *self.faults.at_forms.lock().unwrap();
+        let at_forms = at_forms.filter(|_| is_of_forms);
         self.check(self.faults.strikes(&self.faults.commits, 1000), "commit")?;
+        self.at_forms(at_forms, false)?;
         self.inner.commit_noted(batch, notes)?;
+        self.at_forms(at_forms, true)?;
         self.check(
             self.faults.strikes(&self.faults.landed, 1000),
             "commit that landed",
@@ -175,6 +213,15 @@ impl Journal for Faulty {
 
 /// A store on the redb journal in `path`, whose disk does what `faults` says.
 pub fn open(path: &Path, faults: &Arc<Faults>, options: StoreOptions) -> NodeStore {
+    try_open(path, faults, options).unwrap()
+}
+
+/// As [`open`], for a start that can fail.
+pub fn try_open(
+    path: &Path,
+    faults: &Arc<Faults>,
+    options: StoreOptions,
+) -> Result<NodeStore, StartError> {
     let folder = DataFolder::open(path).unwrap();
     let file = folder.journal_file();
     let journal = Faulty::open(&file, faults).unwrap();
@@ -185,5 +232,5 @@ pub fn open(path: &Path, faults: &Arc<Faults>, options: StoreOptions) -> NodeSto
         }
         Faulty::open(&file, &faults)
     };
-    NodeStore::start_reopening(folder, journal, options, Box::new(reopen)).unwrap()
+    NodeStore::start_reopening(folder, journal, options, Box::new(reopen))
 }

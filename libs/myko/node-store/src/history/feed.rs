@@ -12,9 +12,7 @@ use myko::server::{
 };
 use myko_entry::{CONTROL, Subject};
 
-use super::{
-    CLOSED, Event, Reading, index::change_of, name_of, provider::Reads, row_id, time,
-};
+use super::{CLOSED, Event, Reading, index::change_of, name_of, provider::Reads, row_id, time};
 
 /// The most entries one poll looks at, so a poll over a long history returns.
 const PAGE: u64 = 1000;

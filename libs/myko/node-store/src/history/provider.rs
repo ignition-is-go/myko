@@ -87,7 +87,13 @@ impl Reads {
         std::thread::Builder::new()
             .name("myko-node-read".to_owned())
             .spawn(move || {
-                drop(done.send(history.checked(|| read(&history))));
+                let mut found = history.checked(|| read(&history));
+                // A read can take a file that the close let go of for a row
+                // that does not read, and say so of the row.
+                if history.lock().closed {
+                    found = Err(CLOSED.to_owned());
+                }
+                drop(done.send(found));
                 // Under the lock, so it does not fall between a caller's look
                 // and its wait.
                 drop(callers.lock());
@@ -284,7 +290,7 @@ impl Reading<'_> {
     }
 
     /// Every row that one of `parsers` reads as it was at the time `until`, in
-    /// milliseconds.
+    /// milliseconds. The log counts the others.
     fn replay(
         &mut self,
         until: u64,
@@ -300,7 +306,12 @@ impl Reading<'_> {
         let mut rows: Vec<_> = rows.into_iter().collect();
         rows.sort_by_key(|(name, _)| parsers.contains_key(name));
         let registry = StoreRegistry::new();
-        let mut left_out: BTreeMap<String, u64> = BTreeMap::new();
+        let mut of_another_form: BTreeMap<String, u64> = BTreeMap::new();
+        let mut of_no_type: BTreeMap<String, u64> = BTreeMap::new();
+        let count = |left: &mut BTreeMap<String, u64>, name: &str| {
+            let rows = left.entry(name.to_owned()).or_default();
+            *rows = rows.saturating_add(1);
+        };
         for (name, ids) in rows {
             let ty = if parsers.contains_key(&name) {
                 Some(self.ty(&name)?)
@@ -319,18 +330,19 @@ impl Reading<'_> {
                     continue;
                 };
                 if self.is_of_another_form(ty.as_ref(), &name, &id, place.number)? {
-                    let left: &mut u64 = left_out.entry(name.clone()).or_default();
-                    *left = left.saturating_add(1);
+                    count(&mut of_another_form, &name);
                     continue;
                 }
                 let found = match &ty {
                     Some(ty) => self.row(ty, &id, place.number)?.map(|row| (&*name, row)),
                     None => self.earlier_row(&name, &id, place.number)?,
                 };
-                let Some((name, row)) = found else {
-                    continue;
-                };
-                let Some(parse) = parsers.get(name) else {
+                let read = found.and_then(|(now, row)| Some((now, row, parsers.get(now)?)));
+                let Some((name, row, parse)) = read else {
+                    // One whose type is there and that has no value is gone.
+                    if ty.is_none() {
+                        count(&mut of_no_type, &name);
+                    }
                     continue;
                 };
                 match parse(Value::Object(row)) {
@@ -343,7 +355,14 @@ impl Reading<'_> {
                 }
             }
         }
-        for (name, rows) in left_out {
+        for (name, rows) in of_no_type {
+            tracing::warn!(
+                r#type = %name,
+                rows,
+                "a replay leaves out rows of a type that this server does not have"
+            );
+        }
+        for (name, rows) in of_another_form {
             tracing::error!(
                 r#type = %name,
                 rows,
