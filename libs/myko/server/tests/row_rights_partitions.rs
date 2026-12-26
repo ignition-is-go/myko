@@ -10,7 +10,6 @@
     clippy::cast_possible_truncation,
     clippy::cmp_owned,
     clippy::missing_const_for_fn,
-    clippy::too_many_lines,
     clippy::type_complexity
 )]
 
@@ -156,6 +155,44 @@ fn folder(n: usize, project: usize) -> RpFolder {
     }
 }
 
+type Frames = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+/// Every row and removal that `reader` is told of the notes in `partition`,
+/// as id and text.
+fn watch(partition: &MykoServerContext, reader: &ReportContext) -> (Frames, impl Sized) {
+    fn take(diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>, to: &mut Vec<(String, Option<String>)>) {
+        let text = |row: &Arc<dyn AnyItem>| {
+            let note = row.as_any().downcast_ref::<RpNote>().expect("note");
+            Some(note.text.clone())
+        };
+        match diff {
+            MapDiff::Initial { entries } => {
+                to.extend(entries.iter().map(|(id, row)| (id.to_string(), text(row))));
+            }
+            MapDiff::Insert { key, value } => to.push((key.to_string(), text(value))),
+            MapDiff::Update { key, new_value, .. } => {
+                to.push((key.to_string(), text(new_value)));
+            }
+            MapDiff::Remove { key, .. } => to.push((key.to_string(), None)),
+            MapDiff::Batch { changes } => {
+                for change in changes {
+                    take(change, to);
+                }
+            }
+        }
+    }
+    let frames = Frames::default();
+    let to = frames.clone();
+    let guard = partition.in_domain(|| {
+        let answer = reader.query_map_untyped(GetAllRpNotes {});
+        let guard = answer.subscribe_diffs(move |diff| {
+            take(diff, &mut to.lock().expect("frames"));
+        });
+        (answer, guard)
+    });
+    (frames, guard)
+}
+
 /// Reader `r` may read what is under `p0`.
 fn history(seed: u64) -> Result<(), String> {
     let mut rng = Rng(seed);
@@ -177,39 +214,8 @@ fn history(seed: u64) -> Result<(), String> {
     let reader = context(&partition, "r", &BTreeSet::from(["p0".to_owned()]));
     let mut place = [0, 1];
     let mut notes: BTreeMap<String, (usize, String)> = BTreeMap::new();
-    let frames = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
-    let to = frames.clone();
     let mut held = BTreeMap::new();
-    let answer = partition.in_domain(|| reader.query_map_untyped(GetAllRpNotes {}));
-    let guard = partition.in_domain(|| {
-        answer.subscribe_diffs(move |diff| {
-            fn take(
-                diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>,
-                to: &mut Vec<(String, Option<String>)>,
-            ) {
-                let text = |row: &Arc<dyn AnyItem>| {
-                    let note = row.as_any().downcast_ref::<RpNote>().expect("note");
-                    Some(note.text.clone())
-                };
-                match diff {
-                    MapDiff::Initial { entries } => {
-                        to.extend(entries.iter().map(|(id, row)| (id.to_string(), text(row))));
-                    }
-                    MapDiff::Insert { key, value } => to.push((key.to_string(), text(value))),
-                    MapDiff::Update { key, new_value, .. } => {
-                        to.push((key.to_string(), text(new_value)));
-                    }
-                    MapDiff::Remove { key, .. } => to.push((key.to_string(), None)),
-                    MapDiff::Batch { changes } => {
-                        for change in changes {
-                            take(change, to);
-                        }
-                    }
-                }
-            }
-            take(diff, &mut to.lock().expect("frames"));
-        })
-    });
+    let (frames, guard) = watch(&partition, &reader);
     for step in 0..30 {
         let mut rows: Vec<Arc<dyn AnyItem>> = Vec::new();
         let n = rng.below(2);
@@ -281,4 +287,61 @@ fn a_partition_tells_a_reader_only_what_it_may_read_by_then() {
             panic!("ROW_RIGHTS_SEED={seed} ROW_RIGHTS_HISTORIES=1: {error}");
         }
     }
+}
+
+/// Rights that change while a partition opens or closes. Every text says
+/// whether the reader may read it at any time after it was written.
+#[test]
+fn a_partition_that_opens_or_closes_tells_no_hidden_row() {
+    let schema = PartitionSchema::new().lifecycle::<RpRoom>();
+    let server = MykoServer::builder().with_partitions(schema).build();
+    let ctx = server.ctx();
+    for n in 0..2 {
+        let id = format!("p{n}").into();
+        ctx.set(&RpProject { id }).expect("project");
+    }
+    let note = |id: &str, folder: usize, text: String| -> Arc<dyn AnyItem> {
+        Arc::new(RpNote {
+            id: id.into(),
+            room: "room".into(),
+            folder_id: format!("f{folder}").into(),
+            text,
+        })
+    };
+    let room = RpRoom { id: "room".into() };
+    let mut seen = 0;
+    for round in 0..300 {
+        // The room opens, and the reader comes, right after f0 became
+        // hidden and f1 became readable.
+        let rows: [Arc<dyn AnyItem>; 2] = [Arc::new(folder(0, 1)), Arc::new(folder(1, 0))];
+        ctx.batch_set_dyn(&rows).expect("folders");
+        ctx.set(&room).expect("open");
+        let partition = ctx
+            .partition(&PartitionKey::new("room"))
+            .expect("partition");
+        let reader = context(&partition, "r", &BTreeSet::from(["p0".to_owned()]));
+        let early = (round % 2 == 0).then(|| watch(&partition, &reader));
+        let rows = [
+            note("n0", 0, format!("hidden-{round}")),
+            note("n1", 1, format!("open-{round}")),
+        ];
+        ctx.batch_set_dyn(&rows).expect("notes");
+        let (frames, guard) = early.unwrap_or_else(|| watch(&partition, &reader));
+        ctx.settle();
+        // The room closes right after f1 became hidden and was written to.
+        ctx.set(&folder(1, 1)).expect("folder");
+        ctx.set_dyn(note("n1", 1, format!("hidden-too-{round}")))
+            .expect("note");
+        ctx.del(&room).expect("close");
+        ctx.settle();
+        let frames = frames.lock().expect("frames").clone();
+        drop(guard);
+        let texts: Vec<_> = frames.iter().filter_map(|(_, text)| text.clone()).collect();
+        assert!(
+            texts.iter().all(|text| text.starts_with("open-")),
+            "{round}: {frames:?}"
+        );
+        seen += usize::from(texts.contains(&format!("open-{round}")));
+    }
+    assert_eq!(seen, 300);
 }
