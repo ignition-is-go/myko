@@ -140,6 +140,13 @@ pub fn slow_disk(folder: &Path, millis: u64) -> Outcome {
 
 const SLOW_DISK: &str = "slow-disk";
 
+static STORES: AtomicU64 = AtomicU64::new(0);
+
+/// How often the disks of this process stored something so far.
+pub fn stores_so_far() -> u64 {
+    STORES.load(Ordering::Relaxed)
+}
+
 /// A journal that takes longer to store than its disk does, and fails while
 /// there is a file at the path.
 pub struct Disk(RedbJournal, Duration, PathBuf);
@@ -165,6 +172,7 @@ impl Journal for Disk {
         if self.2.exists() {
             return Err(JournalError("the disk is broken".into()));
         }
+        STORES.fetch_add(1, Ordering::Relaxed);
         self.0.commit_noted(batch, notes)
     }
 

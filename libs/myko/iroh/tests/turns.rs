@@ -11,10 +11,12 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use common::{Outcome, STORE, Station, Stranger, scratch, slow_disk, station, until};
+use common::{
+    Outcome, STORE, Station, Stranger, scratch, slow_disk, station, stores_so_far, until,
+};
 use myko_iroh::Options;
 use myko_peer::{About, kind};
 
@@ -125,12 +127,16 @@ async fn the_thread_shares_its_time_and_not_its_turns() -> Outcome {
         Ok(count.load(Ordering::Relaxed) > 40)
     })
     .await?;
-    let (before, since) = (count.load(Ordering::Relaxed), Instant::now());
+    let (before, earlier) = (count.load(Ordering::Relaxed), stores_so_far());
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let stored = count.load(Ordering::Relaxed).saturating_sub(before);
-    println!("{stored} writes in {:?}", since.elapsed());
-    // One for each time the disk stores would be 40.
-    assert!(stored > 120, "{stored}");
+    let done = count.load(Ordering::Relaxed).saturating_sub(before);
+    let stores = stores_so_far().saturating_sub(earlier);
+    println!("{done} writes in {stores} stores");
+    // How often the disk stores in that time is up to the machine.
+    assert!(
+        stores > 0 && done > stores.saturating_mul(3),
+        "{done} in {stores}"
+    );
     writers.shutdown().await;
     one.stop().await?;
     // Each of six peers waits for the turns of the others, which is longer
