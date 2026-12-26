@@ -7,7 +7,7 @@ use std::{
 
 use myko_entry::{
     ChainHead, ChainId, EntityRef, EntryId, Part, Placing, Root, Scope, Sequence, Signer, Spots,
-    Subject,
+    Subject, Told,
 };
 use myko_journal::Journal;
 
@@ -150,12 +150,67 @@ impl Facts<'_> {
 }
 
 /// As [`Node::joins`].
-pub(super) fn joins(engine: &Engine, chain: &ChainId, end: Sequence, start: Sequence) -> bool {
-    engine.last(chain).map(|head| head.number) >= start.previous()
+pub(super) fn joins(
+    engine: &Engine,
+    root: &Root,
+    chain: &ChainId,
+    end: Sequence,
+    start: Sequence,
+) -> bool {
+    engine.opening(chain).is_some_and(|(_, of)| of == *root)
+        && engine.last(chain).map(|head| head.number) >= start.previous()
         && engine
             .withheld(chain, Some(end))
             .next()
             .is_none_or(|(number, _)| number >= start)
+}
+
+/// Whether what changes no entity is outside `part`.
+const fn is_of_entities(part: &Part) -> bool {
+    matches!(
+        part,
+        Part::Under(_)
+            | Part::These(_)
+            | Part::Of(Scope::Subject {
+                subject: Subject::Entity(_),
+                ..
+            })
+    )
+}
+
+/// The last number up to which `told` says that all is outside `part`.
+pub(super) fn told_upto(told: &Told, part: &Part) -> Option<Sequence> {
+    let around = told.outside.iter().filter(|(held, _)| part.is_within(held));
+    let no_entity = told.no_entity.filter(|_| is_of_entities(part));
+    around.map(|(_, upto)| *upto).chain(no_entity).max()
+}
+
+/// What `told` comes to by what is said now: these numbers are outside a part,
+/// and those change no entity. Only what goes on from the numbers known before
+/// counts, so there is one number for each part whatever a source says.
+pub(super) fn tell(told: &mut Told, parts: &[Part], outside: &BTreeMap<Part, Spots>, none: &Spots) {
+    let chain = told.head.chain;
+    let further = |mut upto: Option<Sequence>, spots: &[&Spots]| {
+        while let Some(next) = upto.map_or(Some(Sequence::FIRST), Sequence::next)
+            && let Some(end) = spots
+                .iter()
+                .filter_map(|spots| spots.run_end(&chain, next))
+                .max()
+        {
+            upto = Some(end);
+        }
+        upto
+    };
+    told.no_entity = further(told.no_entity, &[none]);
+    for part in parts {
+        let before = told_upto(told, part);
+        let mut spots: Vec<_> = outside.get(part).into_iter().collect();
+        spots.extend(is_of_entities(part).then_some(none));
+        let after = further(before, &spots);
+        if let Some(upto) = after.filter(|_| after > before) {
+            told.outside.insert(part.clone(), upto);
+        }
+    }
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -300,14 +355,89 @@ impl<J: Journal, S: Signer> Node<J, S> {
         runs.chain(past)
     }
 
-    /// Whether `spots` say that the entries of the head's chain that this
-    /// node does not hold, up to the head, are nothing to it.
-    pub(super) fn is_told_of(&self, root: &Root, spots: &[&Spots], head: &ChainHead) -> bool {
-        self.unheld(root, head).is_some_and(|from| {
-            spots
-                .iter()
-                .any(|spots| spots.run_end(&head.chain, from) >= Some(head.number))
-        })
+    /// What a node of the owner said of the entries of `chain` that this node
+    /// does not hold.
+    pub(super) fn told(&self, root: &Root, chain: &ChainId) -> Option<&Told> {
+        self.walks.told.get(root)?.get(chain)
+    }
+
+    /// Whether the entries that end with `head`, as far as this node does not
+    /// hold them, are known to be nothing to `part`.
+    pub(super) fn is_told_of(&self, root: &Root, part: &Part, head: &ChainHead) -> bool {
+        self.told(root, &head.chain)
+            .filter(|told| told.head == *head)
+            .is_some_and(|told| told_upto(told, part) >= Some(head.number))
+    }
+
+    /// Whether `number` comes after all that this node holds of `chain` under
+    /// `root`.
+    pub(super) fn is_past_held(&self, root: &Root, chain: &ChainId, number: Sequence) -> bool {
+        let opening = self.engine.opening(chain);
+        opening.is_none_or(|(_, of)| of != *root)
+            || self
+                .engine
+                .last(chain)
+                .is_none_or(|last| last.number < number)
+    }
+
+    /// The first number to ask about of the entries that end with `head`, when
+    /// this node does not hold them and `told` is what it was told. That is
+    /// after what was said for each of `parts`: of what one was not told of, it
+    /// asks again.
+    pub(super) fn first_untold(
+        &self,
+        root: &Root,
+        parts: &[Part],
+        told: Option<&Told>,
+        head: &ChainHead,
+    ) -> Option<Sequence> {
+        let from = self.unheld(root, head)?;
+        // NOTE(ts): two receipts can name two branches at one number.
+        let told = told.filter(|told| told.head == *head || told.head.number < head.number);
+        let least = told.and_then(|told| parts.iter().map(|part| told_upto(told, part)).min()?);
+        let next = least.map_or(Some(Sequence::FIRST), Sequence::next)?;
+        Some(next.max(from)).filter(|from| *from <= head.number)
+    }
+
+    /// Of each chain that a receipt names further than this node holds it, the
+    /// first number that the next walk asks about.
+    pub(super) fn untold(&self, root: &Root) -> BTreeMap<ChainId, Sequence> {
+        let parts = self.walks.asked_parts(root);
+        self.engine
+            .reported(root)
+            .filter_map(|head| {
+                let told = self.told(root, &head.chain);
+                let from = self.first_untold(root, &parts, told, head)?;
+                Some((head.chain, from))
+            })
+            .collect()
+    }
+
+    /// Whether the next walk begins further on in some chain than one that
+    /// began at `began`, and further back in none.
+    pub(super) fn is_further(&self, root: &Root, began: &BTreeMap<ChainId, Sequence>) -> bool {
+        let now = self.untold(root);
+        // NOTE(ts): of a chain that a receipt named only since, this walk asked
+        // from the first number that is not held.
+        let since = self.engine.reported(root).filter_map(|head| {
+            let is_new = !began.contains_key(&head.chain);
+            let from = self.unheld(root, head).filter(|_| is_new)?;
+            Some((head.chain, from))
+        });
+        let mut is_further = false;
+        for (chain, was) in began
+            .iter()
+            .map(|(chain, from)| (*chain, *from))
+            .chain(since)
+        {
+            // `None` is that nothing is left to ask about.
+            let now = now.get(&chain);
+            if now.is_some_and(|now| *now < was) {
+                return false;
+            }
+            is_further |= now.is_none_or(|now| *now > was);
+        }
+        is_further
     }
 
     /// The first number of the head's chain that this node lacks, when it
@@ -330,9 +460,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Whether nothing between two numbers of `chain` is a header alone or
-    /// not held, so two runs that end and start there are one.
-    pub(super) fn joins(&self, chain: &ChainId, end: Sequence, start: Sequence) -> bool {
-        joins(&self.engine, chain, end, start)
+    /// not held under `root`, so two runs that end and start there are one.
+    pub(super) fn joins(
+        &self,
+        root: &Root,
+        chain: &ChainId,
+        end: Sequence,
+        start: Sequence,
+    ) -> bool {
+        joins(&self.engine, root, chain, end, start)
     }
 
     /// What a change does to where its entity is, as this build reads it.

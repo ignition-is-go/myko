@@ -10,7 +10,7 @@ use myko_node::{End, Walk};
 
 use super::{
     Closing, Event, Hub, LinkId, Setting, kind,
-    link::{Awaited, Course, Link, Open, Running, Short, Stage},
+    link::{Awaited, Course, Link, Open, Running, Short, Slow, Stage},
 };
 use crate::frame::{Frame, Front, News, OVERHEAD, Outcome};
 
@@ -633,10 +633,19 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// Notes how a walk ended.
     fn is_over(&mut self, id: LinkId, peer: &PublicKey, root: Root, running: &Running) {
         let (now, patience) = (self.now, self.options.patience());
+        let idle = self.options.walk_idle;
         let Some(course) = self.course(id, &root) else {
             return;
         };
-        if running.got {
+        // NOTE(ts): that something was noted does not say that the walks get
+        // further. A peer can say something in one and take it back in the next.
+        let is_further = match running.walk.end() {
+            Some(End::Slow { left, is_noted, .. }) => {
+                is_noted && course.slow.is_none_or(|before| left < before.left)
+            }
+            _ => false,
+        };
+        if running.got || is_further {
             course.empty = 0;
             course.stuck = None;
         } else {
@@ -656,11 +665,32 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 let needs = u64::try_from(needs).unwrap_or(u64::MAX);
                 self.is_short(id, peer, root, Setting::WalkUnproved, needs);
             }
-            Some(End::IdleTooSmall { needs }) => {
-                self.is_short(id, peer, root, Setting::WalkIdle, needs);
+            Some(End::ReadingTooSmall { needs }) => {
+                let needs = u64::try_from(needs).unwrap_or(u64::MAX);
+                self.is_short(id, peer, root, Setting::WalkReading, needs);
+            }
+            Some(End::Slow {
+                passed,
+                left,
+                is_noted,
+            }) => {
+                course.short = None;
+                course.due |= is_further;
+                let slow = Slow { left, is_noted };
+                if course.slow.replace(slow) != Some(slow) {
+                    self.events.push(Event::Slow {
+                        peer: *peer,
+                        root,
+                        passed,
+                        left,
+                        is_noted,
+                        needs: idle.saturating_add(left),
+                    });
+                }
             }
             Some(End::Through) => {
                 course.short = None;
+                course.slow = None;
                 // NOTE(ts): an earlier walk began the last pass, so this end
                 // speaks of what the peer held then.
                 course.due |= running.walk.is_resumed();
@@ -673,7 +703,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             }
             // NOTE(ts): a later walk may do better. One that brought nothing
             // waits for news or the refresh, or it would begin again and again.
-            Some(End::BrokenOff) => course.due |= running.got,
+            // One that an earlier walk began can lack only what it was given
+            // before the cut. The next one begins at the start, so this follows
+            // once.
+            Some(End::BrokenOff) => course.due |= running.got || running.walk.is_resumed(),
             Some(End::Refused) | None => {}
         }
     }
@@ -812,9 +845,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return false;
         };
         let brought = self.journal.take_stored();
-        // NOTE(ts): where the walk goes on is noted too, and that is nothing
-        // it brought.
-        running.got |= !brought.knows.is_empty() || !brought.records.is_empty();
+        // NOTE(ts): only entries count. A peer that is believed can have
+        // something noted with each reply, and take it back with the next.
+        running.got |= !brought.records.is_empty();
         self.heed(stored);
         self.heed(brought);
         if !taken.is_empty() {

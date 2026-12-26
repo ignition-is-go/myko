@@ -62,5 +62,5 @@ pub use strict::{
 pub use subject::{EntityRef, Payload, Subject, TypeName};
 pub use walk::{
     Ask, Bookmark, Counts, Extent, ListedCounts, LookBack, Next, Part, Placing, Reading, Reply,
-    Spots, Stop, decode_labels, encode_labels, newest_digest, note_name,
+    Spots, Stop, Told, decode_labels, encode_labels, newest_digest, note_name,
 };

@@ -143,14 +143,15 @@ The hub leaves the messages of a walk to the node. It knows whether a reply chan
 | End | What follows |
 | --- | --- |
 | `Through` | The next walk waits for news, a change here or the refresh. When an earlier walk began the last pass, one more follows at once, since this one speaks of what the peer held then |
-| `RoomTooSmall`, `IdleTooSmall` | `Event::TooSmall` names the peer, the root, the setting and what to set it to. It is said once for each number. The next walk waits as above. It also begins when `Hub::set_walk_limits` changes a setting, and when something that the peer gave before is believed by now, since that gives room back. A fault that the peer showed before stands. When this node lacks something of the root and there was no room, `Node::gaps` has `Gap::NoRoom` beside it |
-| `BrokenOff` | One more follows at once if this one brought something. Otherwise as above |
+| `RoomTooSmall`, `ReadingTooSmall` | `Event::TooSmall` names the peer, the root, the setting and what to set it to. It is said once for each number. The next walk waits as above. It also begins when `Hub::set_walk_limits` changes a setting, and when something that the peer gave before is believed by now, since that gives room back. A fault that the peer showed before stands. When this node lacks something of the root and there was no room, `Node::gaps` has `Gap::NoRoom` beside it |
+| `Slow` | One more follows at once if the next begins further on than this one did, and if this one left fewer of the numbers that a receipt names than the last slow one. Otherwise as above, and also when `Hub::set_walk_limits` changes a setting. So a peer that takes back what it said, or says nothing, is not walked again without a pause. `Event::Slow` names the peer, the root, how many numbers the walk got through, how many are left, and the `walk_idle` that gets one walk to the end. It is said once for each place that the walks came to |
+| `BrokenOff` | One more follows at once if this one brought an entry, or if it went on where an earlier one was cut. That one begins at the start and can say that it is through. Otherwise as above |
 | `Refused` | As above |
 | `Fault` | The peer is not asked about the root again on this connection. Its other roots go on, it is answered as before, and other peers are asked. `Event::AtFault` says so, and `Peer::faults` names the root and the fault until a later walk of it from this peer comes to its end |
 
 A new connection begins without that. So a peer that lost data in a crash, or was mended, comes back by connecting.
 
-Where a walk goes on, and what a source gave that is not believed, is kept by the node with the source. So a walk that a lost connection cut goes on after the last reply that was stored. Such a note is nothing that a walk brought, and starts none.
+Where a walk goes on, and what a source gave that is not believed, is kept by the node with the source. So a walk that a lost connection cut goes on after the last reply that was stored. Such a note is nothing that a walk brought. An entry that was stored is, and so are numbers that a slow walk got through for good.
 
 A node that copies all of a root and lacks nothing says so with a hash. News that would tell it what it has is left out. So nodes with nothing new say nothing.
 
@@ -216,7 +217,7 @@ All are fields of `Options`. Times are in milliseconds. 0 is no limit in every o
 | `asks` | 8 | Open asks of each kind each way. One more closes the connection |
 | `tell_bytes` | 1 MiB | Waiting messages that want no answer, for each channel |
 | `answer_ms` | 30 s | How long an ask may come no nearer to its answer |
-| `walk_idle` | 1024 | Replies of a walk that may bring nothing believed. Then it ends with a fault |
+| `walk_idle` | 1024 | Replies of a walk that may bring nothing believed. Then it ends, as slow, as short of a setting or with a fault |
 | `walk_unproved` | 8 MiB | What is kept of one peer and root without believing it |
 | `walk_reading` | 8 MiB | About what it takes to read a reply of a walk, besides its own bytes. A long reply is read and checked in slices, and each slice costs the walk as a reply does |
 | `refresh_ms` | 60 s | A walk without news |

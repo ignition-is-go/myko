@@ -88,6 +88,16 @@ pub(super) struct Course {
     pub stuck: Option<(u64, u64)>,
     /// What the last walk had too little of, if that is why it ended.
     pub short: Option<Short>,
+    /// What the last walk that ended slow had left, until one comes to its end.
+    pub slow: Option<Slow>,
+}
+
+/// How far the walks of a slow peer came.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Slow {
+    /// The numbers that a receipt names and that were not got through.
+    pub left: u64,
+    pub is_noted: bool,
 }
 
 /// A walk that ended since a setting of this node was too small for it.
@@ -142,7 +152,7 @@ pub(super) struct Running {
     pub walk: Walk,
     /// [`super::Hub::wants`] when it started.
     pub wants: u64,
-    /// Whether it brought anything.
+    /// Whether an entry was stored that it brought.
     pub got: bool,
     /// It waits for its turn to ask: the next thing, or the last one again
     /// after `later`. A walk that began anew each time would never get past
