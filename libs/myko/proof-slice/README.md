@@ -1469,6 +1469,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 721 | myko-node | A header of a right that was removed is left out, also when its entity is known | `a_header_of_a_lost_right_is_left_out_though_its_entity_is_known` (`tests/first_giver.rs`) | yes |
 | 722 | myko-node | A chain that was left out stays so when the right that its signer had is lost | `a_chain_that_was_left_out_stays_so_when_the_right_it_had_is_lost` (`tests/first_giver.rs`) | yes |
 | 723 | myko-node | A walk does not go past headers of which it had no room to read what was said | `a_walk_does_not_go_past_what_it_had_no_room_to_read` (`tests/walk_written.rs`) | yes |
+| 724 | myko-node | A header of a right that ended by the clock is left out, whether it came before the end or after | `a_header_of_a_right_that_ended_is_left_out_whenever_it_came` (`tests/first_giver.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
@@ -1533,7 +1534,7 @@ Rows 674 to 689 came when a source was found to learn, by one header, that an as
 
 Rows 701 to 715 came with the list of places in `standing` that look up something of another root. Each rule was broken alone in the checkout, and each break made the named test fail (measured). `what_is_kept_of_numbers_that_are_written_does_not_grow` (`tests/walk_written.rs`) holds that the notes do not grow with what is said, and `what_is_said_by_number_is_there_or_not_after_any_write_failed` (`journal-redb/tests/failed_commit.rs`) fails each write of such a walk.
 
-Rows 716 to 723 came when the walks met the reading of replies in pieces. Each rule was broken alone in the checkout, and each break made the named test fail (measured). With the rule of row 717 broken the walk of its test does not end.
+Rows 716 to 724 came when the walks met the reading of replies in pieces. Each rule was broken alone in the checkout, and each break made the named test fail (measured). With the rule of row 717 broken the walk of its test does not end.
 
 `tests/walk_histories.rs` compares a node with a plain statement of what its parts should hold and answer. Its histories hold grants, also to principals that no source knows, removals, lendings, level decisions, moves, forks, parts that change, ends of copying and restarts. The sources are partial, behind, or handed what they hold without ever walking, and some lie. Replies have room for one entry or for thousands. Several walks run at once, and their replies cross. Commits fail. Histories 0 to 59,999 ended with no failure in 4,988,816 walks (measured). 93,516 walks were cut, 190,325 replies crossed others, 42,286 walks were from a liar and 101,278 commits failed. 457,922 answers were complete and 578,518 said what they lacked. In one history the chain of every voter forked and no entry carried a decided version. The test proves that case before it lets a node lack the version. A removal is final, so the plain statement of who may read counts one past a fork too, and an offer ends with the removal of any acceptance of it. An earlier generator had each reply arrive before the next ask of any walk, so it missed the fault that row 490 holds.
 

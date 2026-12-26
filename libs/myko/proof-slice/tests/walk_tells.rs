@@ -1257,6 +1257,7 @@ fn what_an_answer_lacks_does_not_follow_another_root() -> Outcome {
 /// twin does not. The offer of a voter names the lender under this root, so what
 /// rests on it may tell the two apart. That of anybody else does not.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn what_rests_on_an_offer_tells_of_a_lender_that_signed_it_alone() -> Outcome {
     let mut differ = Vec::new();
     for is_theirs in [true, false] {

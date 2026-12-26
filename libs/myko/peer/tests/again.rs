@@ -144,8 +144,8 @@ impl Case {
         }
         let is_back = match self.says {
             Says::Nothing | Says::Outside => false,
-            Says::TakesBack => self.replies % 2 == 0,
-            Says::TakesBackLater => self.walks % 2 == 0,
+            Says::TakesBack => self.replies.is_multiple_of(2),
+            Says::TakesBackLater => self.walks.is_multiple_of(2),
         };
         let other = ChainHead {
             entry: self.net.stored(0)?.first().ok_or("an entry")?.0,

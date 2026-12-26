@@ -54,7 +54,8 @@ use myko_entry::{
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{
-    Draft, End, Gap, Limits, Onward, Outcome as Learned, Shown, Step, Verdict, Walk, WriteError,
+    Draft, End, Gap, Lapse, Limits, Onward, Outcome as Learned, Shown, Step, Verdict, Walk,
+    WriteError, standing,
 };
 use myko_proof_slice::{EVERY_ROLE, Outcome, Way, Who, World, note};
 
@@ -1450,6 +1451,33 @@ impl History {
         Ok(false)
     }
 
+    /// Whether `entry` would not be in force at `who` if it were held whole, since
+    /// the right of its signer was removed or ended. The rules of standing say so, of
+    /// all that `who` holds.
+    fn is_lost(&self, who: Who, entry: &Entry) -> Outcome<bool> {
+        let id = entry.header().id();
+        let mut set = BTreeMap::new();
+        for held in self.everyone().into_iter().chain([self.relay, self.lent]) {
+            for record in self.w.mesh.snapshot(held)?.records() {
+                let is_whole = matches!(record.delivery(), Delivery::Full(_));
+                if record.header().id() == id && is_whole {
+                    set.insert(id, record.durable().clone());
+                }
+            }
+        }
+        for record in self.w.mesh.snapshot(who)?.records() {
+            set.entry(record.header().id())
+                .or_insert_with(|| record.durable().clone());
+        }
+        let stands = standing(set.values(), self.w.mesh.now());
+        Ok(matches!(
+            stands.get(&id).map(|stands| &stands.verdict),
+            Some(Verdict::NotInForce(
+                Lapse::Removed { .. } | Lapse::Expired { .. }
+            ))
+        ))
+    }
+
     /// Fails when `who` says an answer is complete and holds a header that
     /// hides a change of it.
     fn check_claims(&self, who: Who) -> Outcome {
@@ -1488,6 +1516,7 @@ impl History {
                 let entry = self.made_as(id)?;
                 if part_has(&part, change, &|start| self.ever_under(&seen, start))
                     && self.counts(who, entry)?
+                    && !self.is_lost(who, entry)?
                 {
                     return Err(format!("{who:?} calls {part:?} complete and lacks {id}").into());
                 }

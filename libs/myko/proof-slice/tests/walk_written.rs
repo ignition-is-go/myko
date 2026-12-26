@@ -775,7 +775,7 @@ fn what_a_source_takes_back_gets_the_next_walk_no_further() -> Outcome {
                     },
                     Ask::Named { runs, .. } => {
                         let run = runs.first().and_then(|(_, runs)| runs.first().copied());
-                        first = first.or(run.map(|(from, _)| from));
+                        first = first.or_else(|| run.map(|(from, _)| from));
                         named += 1;
                         let says = named % 2 == 1;
                         let part = |part| (part, vec![(0, 0)]);

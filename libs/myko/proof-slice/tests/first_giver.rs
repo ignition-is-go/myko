@@ -7,8 +7,8 @@
 mod writers;
 
 use myko_entry::{
-    Access, Ask, Delivery, EntityRef, Grant, Holder, NodeId, Part, Removal, Removed, Reply, Scope,
-    Signer as _, Statement, Subject,
+    Access, Ask, Delivery, EntityRef, Grant, Holder, Keypair, NodeId, Part, Removal, Removed,
+    Reply, Scope, Signer as _, Statement, Subject, WallTime,
 };
 use myko_journal::Journal as _;
 use myko_node::{Gap, Limits, Shown};
@@ -169,6 +169,52 @@ fn a_chain_that_was_left_out_stays_so_when_the_right_it_had_is_lost() -> Outcome
         let is_of = |gap: &Gap| format!("{gap:?}").contains(&chain.to_string());
         assert_eq!(list.gaps.iter().any(is_of), !is_removed, "{list:?}");
         assert_eq!(list.left_out.contains(&chain), is_removed, "{list:?}");
+    }
+    Ok(())
+}
+
+/// The right of the writer ends by the clock, and no receipt says that the entry
+/// was written before. The header is a gap while the right stands. After that it
+/// is left out, whether it came before the end or after.
+#[test]
+fn a_header_of_a_right_that_ended_is_left_out_whenever_it_came() -> Outcome {
+    for is_early in [true, false] {
+        let (mut w, [a, b]) = World::pair()?;
+        w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+        let key = Keypair::from_seed(&[31; 32]);
+        let end = WallTime(w.mesh.now().0.saturating_add(1_000));
+        let grant = Statement::Grant(Grant {
+            holder: Holder::Node(NodeId::of_first_key(&key.public())),
+            access: Access::Write,
+            scope: Scope::Root,
+            not_before: None,
+            not_after: Some(end),
+        });
+        let grant = w.mesh.node_mut(a)?.state(w.project, grant)?;
+        let mut writer = Writer {
+            key,
+            grant: grant.header().id(),
+            last: None,
+        };
+        w.mesh.walk(a, b, w.project)?;
+        writer.write(&mut w, &[a], "a")?;
+        let entry = writer.last.clone().ok_or("written")?;
+        let chain = entry.header().chain();
+        if is_early {
+            w.mesh.deliver_header(b, &entry)?;
+            let list = w.mesh.node(b)?.list(w.project, &Part::All)?;
+            assert!(
+                !list.gaps.is_empty() && list.left_out.is_empty(),
+                "{list:?}"
+            );
+        }
+        w.mesh.advance(2_000);
+        w.mesh.node_mut(b)?.expire()?;
+        if !is_early {
+            w.mesh.deliver_header(b, &entry)?;
+        }
+        let list = w.mesh.node(b)?.list(w.project, &Part::All)?;
+        assert_eq!((list.gaps, list.left_out), (Vec::new(), vec![chain]));
     }
     Ok(())
 }
