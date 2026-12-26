@@ -2344,7 +2344,7 @@ impl<'h> Browser<'h> {
             done = undo(&mut self.node, self.root, self.session, &asked);
         }
         let after = self.plainly()?;
-        self.judge((&before, &after), (&chosen, asked.older), &done, tally)?;
+        self.judge((&before, &after), (&chosen, &asked), &done, tally)?;
         if done.is_err() && !fails && taken_between(&before, &after).next().is_some() {
             self.failures.push(format!("{done:?}, and took something"));
         }
@@ -2385,7 +2385,7 @@ impl<'h> Browser<'h> {
     fn judge(
         &mut self,
         (before, after): (&PlainUndo, &PlainUndo),
-        (chosen, older): (&Done, Older),
+        (chosen, asked): (&Done, &Asked),
         done: &Result<Undone, UndoRefused>,
         tally: &mut Tally,
     ) -> Outcome {
@@ -2417,6 +2417,14 @@ impl<'h> Browser<'h> {
             {
                 tally.count("real: refused as the list says");
             }
+            // The list asks for all parts. Without those that are missing, what
+            // is here may be of a major above the level.
+            Err(UndoRefused::Refusal(NotUndone::AboveLevel))
+                if asked.parts == Parts::Held
+                    && matches!(chosen.refused, Some(NotUndone::Lacks(_))) =>
+            {
+                tally.count("real: what is here is above the level");
+            }
             Err(UndoRefused::InTheWay(blocked)) => {
                 let Some(by) = blocked.by else {
                     self.failures.push("nothing is in the way".to_owned());
@@ -2437,7 +2445,7 @@ impl<'h> Browser<'h> {
                     }
                 }
             }
-            Err(UndoRefused::OlderMajor(_)) if older == Older::Refuse => {
+            Err(UndoRefused::OlderMajor(_)) if asked.older == Older::Refuse => {
                 tally.count("real: a value of an older major");
             }
             Err(UndoRefused::OutsideSession | UndoRefused::AccessWithdrawn) => {
@@ -2760,10 +2768,11 @@ fn setting(name: &str, default: u64) -> u64 {
 
 /// In 203397 a person asks for an undo in the session of another owner. In
 /// 210783 a voter forks its chain, and a finish rests on a page it stated. In
-/// 300312 a node lacks the head that a receipt names.
+/// 300312 a node lacks the head that a receipt names. In
+/// 402465 the part that is here is above the level and another is missing.
 #[test]
 fn histories_that_disagreed_before_agree() {
-    for seed in [203_397, 210_783, 300_312] {
+    for seed in [203_397, 210_783, 300_312, 402_465] {
         let (_, failures) = span_of_histories(seed, seed + 1);
         assert_eq!(failures, Vec::<String>::new());
     }
