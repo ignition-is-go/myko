@@ -8,7 +8,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use myko::{
@@ -46,6 +46,17 @@ pub enum Request {
     Rows(flume::Sender<Result<Vec<Found>, String>>),
     /// A reader could not read the journal, so the node's thread tries it too.
     Check,
+}
+
+impl Request {
+    /// The operation that has nothing open after this.
+    const fn ends(&self) -> Option<OperationId> {
+        match self {
+            // Its transaction is at its end, so nothing of it lacks.
+            Self::End(id) | Self::WholeEnds(id, Some(_)) => Some(*id),
+            _ => None,
+        }
+    }
 }
 
 pub struct Batch {
@@ -149,8 +160,10 @@ impl Write {
 pub enum Cut {
     /// A part of a whole, or a hole.
     Never,
-    /// A part of a command.
+    /// A part of a command that is short, or that nobody weighed.
     Through,
+    /// A part of commands that all run for long. See [`Backlog::weigh`].
+    Long,
     /// Every command that is not in parts yet is there with its end, or not
     /// at all.
     Clean,
@@ -190,17 +203,13 @@ impl Backlog {
                 Request::WholeBegins(id) => {
                     self.wholes.insert(*id);
                 }
-                Request::WholeEnds(id, finish) => {
+                Request::WholeEnds(id, _) => {
                     self.wholes.remove(id);
-                    // Its transaction is at its end, so nothing of it lacks.
-                    if finish.is_some() {
-                        self.open.remove(id);
-                    }
-                }
-                Request::End(id) => {
-                    self.open.remove(id);
                 }
                 _ => {}
+            }
+            if let Some(id) = item.request.ends() {
+                self.open.remove(&id);
             }
             let in_hole = |hole: &Hole| (hole.from..hole.to).contains(&item.place);
             *cut = if !self.wholes.is_empty() || self.holes.iter().any(in_hole) {
@@ -237,6 +246,58 @@ impl Backlog {
         items
             .find(|(_, cut)| *cut != Cut::Never)
             .map(|(item, _)| item.at)
+    }
+
+    /// Finds the places where every open command runs for `gap` or longer. A
+    /// command runs from its first write to its end, or until `now` without
+    /// one. How long its flush waits says nothing of it.
+    pub fn weigh(&mut self, gap: Duration, now: Instant, in_parts: impl Fn(OperationId) -> bool) {
+        let ends: HashMap<_, _> = self
+            .items
+            .iter()
+            .filter_map(|(item, _)| Some((item.request.ends()?, item.at)))
+            .collect();
+        let mut long = HashSet::new();
+        let mut short = HashSet::new();
+        for (item, cut) in &mut self.items {
+            if let Request::Write(Some(by), _) | Request::Finish(Some(by), _) = &item.request
+                && !in_parts(by.id)
+                && !long.contains(&by.id)
+            {
+                let end = ends.get(&by.id).copied().unwrap_or(now);
+                let runs = end.saturating_duration_since(item.at);
+                if runs >= gap && !short.contains(&by.id) {
+                    long.insert(by.id);
+                } else {
+                    short.insert(by.id);
+                }
+            }
+            if let Some(id) = item.request.ends() {
+                short.remove(&id);
+            }
+            if *cut == Cut::Through && short.is_empty() {
+                *cut = Cut::Long;
+            }
+        }
+    }
+
+    /// How many more items a full group takes, of the `most` that come next.
+    /// It ended with an item that was made at `at` and has the cut `here`.
+    ///
+    /// It looks for a place where no command is open as a flush without a
+    /// backlog does: in what was written within `gap`. The next best is one
+    /// where only long commands are.
+    pub fn until_better(&self, here: Cut, at: Instant, gap: Duration, most: usize) -> usize {
+        let mut best = (here, 0);
+        for (index, (item, cut)) in self.items.iter().take(most).enumerate() {
+            if best.0 == Cut::Clean || item.at.saturating_duration_since(at) > gap {
+                break;
+            }
+            if *cut > best.0 {
+                best = (*cut, index.saturating_add(1));
+            }
+        }
+        best.1
     }
 
     pub fn pop(&mut self) -> Option<(Item, Cut)> {

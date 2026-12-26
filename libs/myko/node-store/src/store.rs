@@ -2248,6 +2248,8 @@ struct Worker<J> {
     gap: Duration,
     /// What has its place and no entry.
     backlog: Backlog,
+    /// When it last had all that was queued.
+    taken_over: Instant,
     /// How many items of it the flush that is under way takes.
     target: usize,
     /// How many writes of its first item have their entries.
@@ -2434,6 +2436,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 retry_delay: options.retry_delay,
                 gap: options.gap,
                 backlog: Backlog::default(),
+                taken_over: Instant::now(),
                 target: 0,
                 built: 0,
                 reached: 0,
@@ -2760,6 +2763,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             if goes_through {
                 let commands = &self.begun;
                 self.backlog.judge_again(|id| is_in_parts(commands, id));
+                self.weigh();
             }
         }
         written.map(drop).map_err(|error| match error {
@@ -2805,11 +2809,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
 
     /// Builds the entries of the first item. When the journal fails, the item
     /// stays the first, and what it lacks is built after the next try.
-    fn build(&mut self) -> Result<Cut, Fault> {
-        let Some((mut item, cut)) = self.backlog.pop() else {
-            return Ok(Cut::Never);
-        };
+    fn build(&mut self) -> Result<(Cut, Instant), Fault> {
         let started = Instant::now();
+        let Some((mut item, cut)) = self.backlog.pop() else {
+            return Ok((Cut::Never, started));
+        };
+        let at = item.at;
         if self.taken == 0 {
             self.gathering = started;
         }
@@ -2854,7 +2859,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         }
         self.built = 0;
         self.reached = item.place;
-        Ok(cut)
+        Ok((cut, at))
     }
 
     fn build_batch(&mut self, by: Option<&By>, batch: &Batch) -> Result<(), Fault> {
@@ -2926,17 +2931,21 @@ impl<J: Journal + Send + 'static> Worker<J> {
         if self.retry_at.is_some() {
             self.open_again()?;
         }
+        // How many more items the group takes, once it is full.
+        let mut more = None;
         while self.target > 0 {
-            let cut = self.build()?;
+            let (cut, at) = self.build()?;
             self.target = self.target.saturating_sub(1);
-            let ends_here = match cut {
-                Cut::Clean => true,
-                // The command that holds this open is not a short one.
-                Cut::Through => self.gathering.elapsed() >= self.gap,
-                Cut::Never => false,
+            more = match more {
+                Some(more) => Some(usize::saturating_sub(more, 1)),
+                None if cut != Cut::Never && self.is_full() => {
+                    Some(self.backlog.until_better(cut, at, self.gap, self.target))
+                }
+                None => None,
             };
-            if ends_here && self.target > 0 && self.is_full() {
+            if more == Some(0) && self.target > 0 {
                 self.commit()?;
+                more = None;
             }
         }
         self.commit()
@@ -3033,13 +3042,19 @@ impl<J: Journal + Send + 'static> Worker<J> {
             let mut until = self.retry_at;
             if !fails {
                 self.target = self.backlog.until(Cut::Clean);
-                if self.target == 0
-                    && let through @ 1.. = self.backlog.until(Cut::Through)
-                    && let Some(since) = self.backlog.could_end_since()
-                {
+                if self.target > 0 {
+                    self.weigh();
+                } else if let Some(since) = self.backlog.could_end_since() {
                     until = since.checked_add(self.gap);
-                    if until.is_none_or(|until| until <= Instant::now()) {
-                        self.target = through;
+                    // What was queued while the last flush ran can hold the end
+                    // of a command, so it is taken over before a flush goes
+                    // through one.
+                    if until.is_none_or(|until| until <= self.taken_over) {
+                        self.weigh();
+                        self.target = match self.backlog.until(Cut::Long) {
+                            0 => self.backlog.until(Cut::Through),
+                            long => long,
+                        };
                     }
                 }
                 if self.target > 0 {
@@ -3057,6 +3072,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 drop(state);
                 drop(self.settle());
             } else {
+                self.taken_over = Instant::now();
                 let queued = state.queue.take();
                 drop(state);
                 self.take_over(queued);
@@ -3070,11 +3086,19 @@ impl<J: Journal + Send + 'static> Worker<J> {
         self.backlog.take_over(queued, |id| is_in_parts(begun, id));
     }
 
+    fn weigh(&mut self) {
+        let begun = &self.begun;
+        let in_parts = |id| is_in_parts(begun, id);
+        self.backlog.weigh(self.gap, self.taken_over, in_parts);
+    }
+
     /// Stores all that a closed store still has. Nothing more comes in, so it
     /// tries a disk that fails until that is reached or the close gives up.
     fn settle_all(&mut self) -> Answer {
+        self.taken_over = Instant::now();
         let queued = self.gate.lock().queue.take();
         self.take_over(queued);
+        self.weigh();
         self.target = self.target.max(self.backlog.until(Cut::Through));
         let mut answer = self.settle();
         while answer.is_err() && self.gate.is_down().is_none() && self.gate.rest(self.retry_delay) {
