@@ -374,7 +374,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             if work.is_over() {
                 return Ok(None);
             }
-            work.spend(1);
             if told != Told::Nothing && !reply.is_open && !reply.page.has_room() {
                 return Ok(Some(true));
             }
@@ -391,6 +390,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 }
                 reply.is_open = true;
                 let bytes = self.delivery(wanted, &to)?;
+                work.spend(1);
                 work.spend_bytes(bytes.as_ref().map_or(0, Vec::len));
                 if let Some(bytes) = bytes {
                     let had = reply.page.order.len();
@@ -406,6 +406,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             if reply.giving >= reply.looking {
                 break;
             }
+            // NOTE(ts): once it is passed. A chain that costs something each time
+            // it is come back to would take all of the least slice.
+            work.spend(1);
             reply.is_open = false;
             reply.before = Some(chain);
             reply.giving = reply.giving.saturating_add(1);
