@@ -195,6 +195,7 @@ impl Opened {
             persister.gate.accepted(&mut state);
         }
         persister.gate.queued(&mut state, true);
+        drop(state);
     }
 
     /// Waits until the node's thread works on all that was accepted. What comes
