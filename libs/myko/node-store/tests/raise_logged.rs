@@ -1,5 +1,6 @@
-//! A start that raises a package's level says so before it does. Alone in its
-//! process, because it reads what every thread logs.
+//! A start that raises a package's level says so before it does, says how far
+//! it is while it does, and says that it is done. Alone in its process, because
+//! it reads what every thread logs.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -9,25 +10,69 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use common::{
     Log, fixed_env,
     held::{Control, LIMIT, Release, close, open_again, spawn},
-    note::StoreNote,
 };
-use myko::item::{Eventable as _, item_origin};
-use myko_entry::{FoundPrincipal, Keypair, Member, Millis, NodeList, Roles, Root, Signs};
-use myko_journal::MemoryJournal;
-use myko_node::{Build, Identity, Node};
+use myko::{
+    prelude::*,
+    stored::{StoredTypes, as_is},
+};
+use myko_entry::{
+    Authority, Edit, FieldEdit, FieldEdits, FoundPrincipal, Keypair, Member, Millis, NodeList,
+    Payload, Roles, Root, Seen, Sequence, Signs, Subject, TypeName,
+};
+use myko_journal::{Journal as _, MemoryJournal};
+use myko_node::{Build, Draft, Identity, Node};
 use myko_node_store::StoreOptions;
 
-#[test]
-fn a_raise_is_logged_before_it_is_on_the_disk() {
-    let origin = item_origin(StoreNote::entity_name_static()).unwrap();
-    let before = origin.major - 1;
-    let build = Build::opaque().reading(origin.package, before);
+const PACKAGE: &str = "myko-node-store";
+
+#[myko_item(reads(1 = as_is))]
+pub struct Task {
+    pub title: Option<String>,
+}
+
+myko::submit! {
+    StoredTypes {
+        package: "myko-node-store",
+        version: "1.0.0",
+        text: "\
+major 2
+
+at 2
+not released
+stored Task
+  id: string
+  title: string?
+
+at 1
+released before this file, sealed dcf04eda-52de-5096-b260-b83039882265
+stored StoreNote
+  body: string
+  id: string
+  rank: i64
+  title: string
+stored StoreTag
+  id: string
+  label: string
+stored Task
+  id: string
+",
+        gone: &[],
+        optional: &[],
+    }
+}
+
+/// A journal with three tasks at major 1.
+fn older() -> MemoryJournal {
     let identity = Identity::first(Keypair::from_seed(&[5; 32]));
+    let build = Build::opaque().reading(PACKAGE, 1);
     let mut node = Node::open(identity, MemoryJournal::default(), build, fixed_env()).unwrap();
     let member = Member {
         node: node.id(),
@@ -44,28 +89,108 @@ fn a_raise_is_logged_before_it_is_on_the_disk() {
             undo_window: Millis(0),
         })
         .unwrap();
-    common::raise(&mut node, Root::Principal(owner), origin.package, before);
+    let root = Root::Principal(owner);
+    common::raise(&mut node, root, PACKAGE, 1);
+    for id in ["a", "b", "c"] {
+        let edit = FieldEdit {
+            field: "id".into(),
+            value: Some(Payload::new(format!("\"{id}\"").into_bytes())),
+            seen: Seen::default(),
+        };
+        let draft = Draft {
+            ty: TypeName::new(PACKAGE, "Task", 1),
+            subject: Subject::Entity(id.into()),
+            edit: Edit::Fields(FieldEdits::new(vec![edit]).unwrap()),
+            authority: Authority::Relaxed,
+        };
+        node.write(root, draft).unwrap();
+    }
+    node.journal().clone()
+}
 
-    let folder = common::folder("raise-logged");
-    common::write_key(&folder);
-    let control = Arc::new(Control::default());
-    let _release = Release(Arc::clone(&control));
-    control.put_journal(node.journal().clone());
-    control.set(|disk| disk.hold = true);
+/// The disk holds the commit of the raise, so each raise is a long one here.
+#[test]
+fn a_raise_says_what_is_ahead_how_far_it_is_and_that_it_is_done() {
+    const STILL: &str = "still raising the package's level";
+    let journal = older();
     let lines = Log::default().every_thread();
-    let says = |part: &str| lines().iter().any(|line| line.contains(part));
-    let opening = {
-        let (control, folder) = (Arc::clone(&control), folder.clone());
-        spawn(move || open_again(&control, &folder, StoreOptions::default()))
-    };
-    // The note of the forms goes first. It raises nothing.
-    control.until_holds(1);
-    control.set(|disk| disk.passes = 1);
-    control.until_holds(2);
-    assert!(says("this cannot be undone"), "{:#?}", lines());
-    assert!(!says("raised the package's level"), "{:#?}", lines());
-    control.set(|disk| disk.hold = false);
-    let store = opening.recv_timeout(LIMIT).unwrap();
-    assert!(says("raised the package's level"), "{:#?}", lines());
-    close(store, &folder);
+    let mut before = 0;
+    for (name, every) in [
+        ("often", Some(Duration::from_millis(50))),
+        ("short", StoreOptions::default().raise_logged_every),
+        ("never", None),
+    ] {
+        let said = |part: &str| -> Vec<String> {
+            let lines = lines().into_iter().skip(before);
+            lines.filter(|line| line.contains(part)).collect()
+        };
+        let folder = common::folder(&format!("raise-logged-{name}"));
+        common::write_key(&folder);
+        let control = Arc::new(Control::default());
+        let _release = Release(Arc::clone(&control));
+        control.put_journal(journal.clone());
+        control.set(|disk| disk.hold = true);
+        let options = StoreOptions {
+            raise_logged_every: every,
+            ..StoreOptions::default()
+        };
+        let opening = {
+            let (control, folder) = (Arc::clone(&control), folder.clone());
+            spawn(move || open_again(&control, &folder, options))
+        };
+        // The note of the forms goes first. It raises nothing.
+        control.until_holds(1);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(said("raising the package's level"), Vec::<String>::new());
+        control.set(|disk| disk.passes = 1);
+        control.until_holds(2);
+        let ahead = said("this cannot be undone");
+        assert_eq!(ahead.len(), 1, "{ahead:#?}");
+        assert!(
+            ahead.iter().all(|line| line.contains("rows=3")),
+            "{ahead:#?}"
+        );
+        let began = Instant::now();
+        if name == "often" {
+            // Some can be from before the disk held it.
+            let first = said(STILL).len();
+            while said(STILL).len() < first + 3 {
+                assert!(began.elapsed() < LIMIT, "{:#?}", lines());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(began.elapsed() > Duration::from_millis(90), "too often");
+            for line in said(STILL).iter().skip(first) {
+                assert!(line.contains("done=3 total=3"), "{line}");
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(said(STILL), Vec::<String>::new(), "{name}");
+        }
+        assert_eq!(said("raised the package's level"), Vec::<String>::new());
+        control.set(|disk| disk.hold = false);
+        let store = opening.recv_timeout(LIMIT).unwrap();
+        assert_eq!(said("raised the package's level").len(), 1);
+        let count = said(STILL).len();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(said(STILL).len(), count, "a line after the end");
+        close(store, &folder);
+        before = lines().len();
+    }
+}
+
+#[test]
+fn a_migration_tells_each_change_that_it_wrote() {
+    let build = Build::opaque().reading(PACKAGE, 2);
+    let build = build.upgrading(PACKAGE, 1, Arc::new(|_, _, value| Some(value.to_vec())));
+    let identity = Identity::first(Keypair::from_seed(&[5; 32]));
+    let mut node = Node::open(identity, older(), build, fixed_env()).unwrap();
+    let chain = *node.journal().chains().unwrap().first().unwrap();
+    let first = node.journal().at(&chain, Sequence::FIRST).unwrap();
+    let root = first.first().unwrap().header().founds().unwrap();
+    for all in [&[(0, 3), (1, 3), (2, 3), (3, 3)][..], &[(0, 0)]] {
+        let mut told = Vec::new();
+        let tell = |done, total| told.push((done, total));
+        node.migrate_telling(root, PACKAGE, 2, tell).unwrap();
+        assert_eq!(told, all);
+    }
 }

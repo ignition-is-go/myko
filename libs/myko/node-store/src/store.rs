@@ -77,6 +77,13 @@ const RETRY_DELAY_DEFAULT: Duration = Duration::from_secs(1);
 pub const STALL_TIMEOUT_ENV: &str = "MYKO_NODE_STORE_STALL_TIMEOUT_SECS";
 const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(10);
 
+/// How often a start says how far it is while it raises a package's level.
+///
+/// In seconds, and 10 when unset. 0 never says it. How many rows are ahead and
+/// that they are done is said in any case.
+pub const RAISE_LOG_ENV: &str = "MYKO_NODE_STORE_RAISE_LOG_SECS";
+const RAISE_LOGGED_EVERY_DEFAULT: Duration = Duration::from_secs(10);
+
 /// How long a close that gave up waits for a try that is under way.
 const LAST_WAIT: Duration = Duration::from_secs(1);
 
@@ -97,6 +104,9 @@ pub struct StoreOptions {
     /// How long writes may wait, with none stored or behind others, before the
     /// store is not healthy. `None` sets no limit.
     pub stall_limit: Option<Duration>,
+    /// How often a raise of a package's level says how far it is. `None` never
+    /// does.
+    pub raise_logged_every: Option<Duration>,
 }
 
 impl Default for StoreOptions {
@@ -106,13 +116,15 @@ impl Default for StoreOptions {
             retry_delay: RETRY_DELAY_DEFAULT,
             flush_limit: Some(FLUSH_LIMIT_DEFAULT),
             stall_limit: Some(STALL_LIMIT_DEFAULT),
+            raise_logged_every: Some(RAISE_LOGGED_EVERY_DEFAULT),
         }
     }
 }
 
 impl StoreOptions {
     /// The options [`MAX_PENDING_ENV`], [`RETRY_DELAY_ENV`],
-    /// [`FLUSH_TIMEOUT_ENV`] and [`STALL_TIMEOUT_ENV`] state.
+    /// [`FLUSH_TIMEOUT_ENV`], [`STALL_TIMEOUT_ENV`] and [`RAISE_LOG_ENV`]
+    /// state.
     ///
     /// # Errors
     ///
@@ -140,6 +152,7 @@ impl StoreOptions {
             retry_delay,
             flush_limit: time_limit(FLUSH_TIMEOUT_ENV, FLUSH_LIMIT_DEFAULT)?,
             stall_limit: time_limit(STALL_TIMEOUT_ENV, STALL_LIMIT_DEFAULT)?,
+            raise_logged_every: time_limit(RAISE_LOG_ENV, RAISE_LOGGED_EVERY_DEFAULT)?,
         })
     }
 }
@@ -799,7 +812,7 @@ impl NodeStore {
                     &packages,
                     worker_health,
                     gate,
-                    options.retry_delay,
+                    options,
                     until,
                     path,
                 ) {
@@ -1630,8 +1643,7 @@ fn time_limit(name: &str, default: Duration) -> Result<Option<Duration>, StartEr
         Ok(Some(0)) => Ok(None),
         Ok(Some(seconds)) => Ok(Some(Duration::from_secs(seconds))),
         Err(()) => Err(StartError::TimeLimit(format!(
-            "{name} must be a non-negative integer number of seconds (0 disables \
-             the limit)"
+            "{name} must be a non-negative integer number of seconds (0 turns it off)"
         ))),
     }
 }
@@ -1870,7 +1882,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         packages: &BTreeMap<&'static str, u32>,
         health: Arc<PersistHealth>,
         gate: Arc<Gate>,
-        retry_delay: Duration,
+        options: StoreOptions,
         until: Step,
         folder: PathBuf,
     ) -> Result<(Self, Report), StartError> {
@@ -1897,7 +1909,13 @@ impl<J: Journal + Send + 'static> Worker<J> {
         node.journal().spill_at(Some(GROUP));
         let mut forms = Forms::load(node.journal())?;
         let kept = forms.judge(&mut node, root)?;
-        let held = levels::settle(&mut node, root, packages, (&mut forms, &kept))?;
+        let held = levels::settle(
+            &mut node,
+            root,
+            packages,
+            (&mut forms, &kept),
+            options.raise_logged_every,
+        )?;
         node.journal().spill_at(None);
         let newest = head_of(&node, &chain)?;
         let rows = rows(&node, root, &held, &kept)?;
@@ -1934,7 +1952,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 gate,
                 head: newest,
                 stored,
-                retry_delay,
+                retry_delay: options.retry_delay,
                 retry_at: None,
                 held: VecDeque::new(),
                 finishing: Vec::new(),

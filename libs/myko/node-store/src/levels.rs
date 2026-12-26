@@ -25,7 +25,7 @@
 //! to another, so no other holder can be left behind by a raise. A level
 //! never goes down.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use myko::stored::{self, Linked, Unread};
 use myko_entry::{ChainId, Motion, Root, Signer, TypeName};
@@ -38,6 +38,7 @@ use crate::{
     forms::{Forms, Kept},
     grouped::Shared,
     moves,
+    progress::Progress,
 };
 
 /// What reads the values of an older major, for a package that has no
@@ -168,6 +169,9 @@ fn unfit(package: &str) -> Option<String> {
 /// the next open goes on from there, and nothing of a rewrite shows before
 /// the decision that raises the level.
 ///
+/// A raise says how many rows are ahead, how far it is each time that
+/// `logged_every` has passed, and when it is done.
+///
 /// # Errors
 ///
 /// Returns an error if the journal fails or the decision is not accepted.
@@ -176,6 +180,7 @@ pub fn settle<J: Journal, S: Signer>(
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
     (forms, kept): (&mut Forms, &Kept),
+    logged_every: Option<Duration>,
 ) -> Result<HeldPackages, StartError> {
     let mut held = in_the_way(node, root, packages)?;
     // Found out before anything is written, so that a package whose rows
@@ -185,6 +190,7 @@ pub fn settle<J: Journal, S: Signer>(
     let next = top.map_or(1, |top| top.get().saturating_add(1));
     forms.begin(node, root, (packages, &held), next, kept)?;
 
+    let progress = Progress::start(logged_every)?;
     let mut raises = BTreeMap::new();
     let mut done = Vec::new();
     for (package, writes) in packages
@@ -197,19 +203,25 @@ pub fn settle<J: Journal, S: Signer>(
             }
             LevelReading::At(level) => {
                 if level < *writes {
-                    // Said before anything is written, so that whoever finds
-                    // a level raised by a process that died finds the reason
-                    // too.
-                    tracing::warn!(
-                        package,
-                        from = level,
-                        to = writes,
-                        "raising the package's level; this cannot be undone, and a build of the \
-                         older major holds the package's rows from then on"
-                    );
                     raises.insert(Arc::from(*package), *writes);
+                    let tell = |done, rows| {
+                        if done == 0 {
+                            // Said before anything is written, so that whoever
+                            // finds a level raised by a process that died finds
+                            // the reason too.
+                            tracing::warn!(
+                                package,
+                                from = level,
+                                to = writes,
+                                rows,
+                                "raising the package's level; this cannot be undone, and a build \
+                                 of the older major holds the package's rows from then on"
+                            );
+                        }
+                        progress.at(package, "writing the rows", (done, rows));
+                    };
                     let migration = node
-                        .migrate(root, package, *writes)
+                        .migrate_telling(root, package, *writes, tell)
                         .map_err(|error| failed(&error))?;
                     done.push((*package, level, *writes, migration.values.len()));
                 } else if matches!(node.left_to_migrate(root, package, *writes), Ok(1..)) {
@@ -231,17 +243,20 @@ pub fn settle<J: Journal, S: Signer>(
         );
         raises.insert(Arc::from(package), until);
     }
+    progress.then("storing the rows and the level");
     if !raises.is_empty() {
         raise(node, root, &raises)?;
     }
     node.journal().flush()?;
+    progress.pause();
     // Said only now that it is on the disk.
     for (package, from, to, changes) in done {
         tracing::warn!(package, from, to, changes, "raised the package's level");
     }
 
     let found = moves::find(node, root, packages, &mut held, kept)?;
-    moves::write(node, root, packages, found)?;
+    moves::write(node, root, packages, found, &progress)?;
+    progress.then("storing the rows under the new names");
     node.journal().flush()?;
     Ok(held)
 }

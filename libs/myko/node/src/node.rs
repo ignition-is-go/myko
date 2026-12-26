@@ -1077,6 +1077,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// `to` or cannot bring a value to it. Returns an error if an entry could
     /// not be written. Those before it stand.
     pub fn migrate(&mut self, root: Root, package: &str, to: u32) -> Result<Migration, WriteError> {
+        self.migrate_telling(root, package, to, |_, _| {})
+    }
+
+    /// As [`Node::migrate`]. It calls `tell` with how many changes it has
+    /// written and how many there are, once before the first and then after
+    /// each one. That is one for each row, and more for one whose field has
+    /// several concurrent values.
+    ///
+    /// # Errors
+    ///
+    /// See [`Node::migrate`].
+    pub fn migrate_telling(
+        &mut self,
+        root: Root,
+        package: &str,
+        to: u32,
+        mut tell: impl FnMut(usize, usize),
+    ) -> Result<Migration, WriteError> {
         self.running()?;
         let package: Arc<str> = package.into();
         let at = self.readable_level(&root, &package)?;
@@ -1084,8 +1102,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let id = MigrationId::of(&root, &package, to);
         if to >= at.level {
             let acting = self.for_owner(&root)?;
-            for (draft, group) in self.rewrites(root, &package, at, to)? {
+            let rewrites = self.rewrites(root, &package, at, to)?;
+            let total = rewrites.len();
+            tell(0, total);
+            for (done, (draft, group)) in (1..).zip(rewrites) {
                 self.change(root, acting, draft, group, None)?;
+                tell(done, total);
             }
         }
         let mut values = Vec::new();

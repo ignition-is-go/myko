@@ -28,6 +28,7 @@ use crate::{
     forms::Kept,
     grouped::Shared,
     levels::{HeldPackages, at_level, failed, stopped},
+    progress::Progress,
     rows::Row,
 };
 
@@ -231,9 +232,16 @@ pub fn write<J: Journal, S: Signer>(
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
     found: Vec<Moved>,
+    progress: &Progress,
 ) -> Result<(), StartError> {
     let mut count: BTreeMap<(String, &str), u64> = BTreeMap::new();
-    for moved in found {
+    let total = found.len();
+    for (done, moved) in found.into_iter().enumerate() {
+        progress.at(
+            moved.package,
+            "writing rows under the new name of their type",
+            (done, total),
+        );
         let Some(level) = packages.get(moved.package) else {
             continue;
         };

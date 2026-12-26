@@ -63,6 +63,9 @@
 //!   report say why and how many rows of which type and major, for as long as
 //!   the store is open, and [`Status::held`] counts them. Other packages go
 //!   on. The first program that can take the rows shows them again.
+//!   A raise has no limit in time. It logs how many rows are ahead, and then
+//!   every [`RAISE_LOG_ENV`] how many are done. When the numbers stand still,
+//!   the disk hangs.
 //! - Rows of a type that has another name or another package now are written
 //!   under the new one at the start.
 //!
@@ -173,6 +176,7 @@ mod grouped;
 mod history;
 mod levels;
 mod moves;
+mod progress;
 pub mod reversal;
 mod rows;
 mod store;
@@ -181,8 +185,8 @@ pub use folder::{DataFolder, StartError};
 pub use grouped::{Grouped, Reopen};
 pub use levels::{Readers, Upgrade};
 pub use store::{
-    CLOSED, FLUSH_TIMEOUT_ENV, MAX_PENDING_ENV, NodeStore, RETRY_DELAY_ENV, STALL_TIMEOUT_ENV,
-    Status, StoreOptions,
+    CLOSED, FLUSH_TIMEOUT_ENV, MAX_PENDING_ENV, NodeStore, RAISE_LOG_ENV, RETRY_DELAY_ENV,
+    STALL_TIMEOUT_ENV, Status, StoreOptions,
 };
 
 /// An empty folder for one test, under `MYKO_NODE_STORE_TEST_DIR` when that
