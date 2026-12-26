@@ -3705,6 +3705,7 @@ impl MykoServerContext {
             if origin.should_persist() {
                 self.overtake(std::iter::once(&item));
             }
+            self.note_unstored(&item, old.as_ref(), origin);
             self.reduce_one(&item, change);
             if let Some(graph) = coordinated_graph {
                 let new = (change == MEventType::SET).then_some(item.as_ref());
@@ -3931,6 +3932,8 @@ impl MykoServerContext {
             for (entity_type, group) in &by_type {
                 let store = self.registry.get_or_create(entity_type);
                 for item in group {
+                    let old = old_by_key.get(&(item.entity_type(), item.id()));
+                    self.note_unstored(item, old.and_then(Option::as_ref), origin);
                     self.registry.unloaded().written(entity_type, &item.id());
                 }
                 match change {
@@ -4193,6 +4196,8 @@ impl MykoServerContext {
                 let mut changes =
                     Vec::with_capacity(type_deletes.len().saturating_add(type_upserts.len()));
                 for item in type_deletes.iter().chain(type_upserts) {
+                    let old = old_by_key.get(&(item.entity_type(), item.id()));
+                    self.note_unstored(item, old.and_then(Option::as_ref), origin);
                     self.registry.unloaded().written(entity_type, &item.id());
                 }
                 for item in type_deletes {
@@ -4746,25 +4751,13 @@ impl MykoServerContext {
             self.remember_partition_row(item, change);
             return Ok(());
         };
-        let super::GroupedWrite { record, preview } =
-            self.write_of(backend.as_ref(), item, change, old);
+        let record = self.record_of(item, change);
+        let preview = Self::preview_of(backend.as_ref(), item, change, &record, old);
         backend.persist_record_with_preview(record.clone(), preview)?;
         self.note_unseen_own(&backend, &record);
         self.registry.transactions.recorded(&record, backend);
         self.remember_partition_row(item, change);
         Ok(())
-    }
-
-    fn write_of(
-        &self,
-        backend: &dyn crate::server::Persister,
-        item: &Arc<dyn AnyItem>,
-        change: MEventType,
-        old: Option<&Arc<dyn AnyItem>>,
-    ) -> super::GroupedWrite {
-        let record = self.record_of(item, change);
-        let preview = Self::preview_of(backend, item, change, &record, old);
-        super::GroupedWrite { record, preview }
     }
 
     fn record_of(&self, item: &Arc<dyn AnyItem>, change: MEventType) -> super::EventRecord {
@@ -4836,6 +4829,47 @@ impl MykoServerContext {
     ) -> Option<Arc<dyn AnyItem>> {
         self.leaves_in_transit(item.entity_type(), &item.id())
             .unwrap_or_else(|| stored.cloned())
+    }
+
+    /// What the store was last given of the row of `item`, when a write of it
+    /// replaces `replaced`. The row is held.
+    fn last_stored(
+        &self,
+        item: &Arc<dyn AnyItem>,
+        replaced: Option<Arc<dyn AnyItem>>,
+    ) -> super::Replaces {
+        let (entity_type, id) = (item.entity_type(), item.id());
+        if let Some(stored) = self.registry.unstored().of(entity_type, &id) {
+            return stored;
+        }
+        match replaced {
+            Some(row) => super::Replaces::Row(row),
+            None if self.registry.unloaded().has(entity_type, &id) => super::Replaces::Unknown,
+            None => super::Replaces::Nothing,
+        }
+    }
+
+    /// Notes what a change of memory that is not handed to the store means for
+    /// what the store was last given. `old` is what memory shows. The row is
+    /// held, and memory changes after this.
+    fn note_unstored(
+        &self,
+        item: &Arc<dyn AnyItem>,
+        old: Option<&Arc<dyn AnyItem>>,
+        origin: Origin,
+    ) {
+        let unstored = self.registry.unstored();
+        match origin {
+            Origin::Transient | Origin::RelationshipFixup
+                if self.hands_over_first(item.entity_type()) =>
+            {
+                let stored = self.last_stored(item, self.replaces(item, old));
+                unstored.keep(item.entity_type(), item.id(), stored);
+            }
+            // The store had it first.
+            Origin::Peer | Origin::Logged => unstored.forget(item.entity_type(), &item.id()),
+            _ => {}
+        }
     }
 
     /// What the newest write on its way here leaves of a row.
@@ -4914,6 +4948,8 @@ impl MykoServerContext {
     ) -> Result<(), PersistError> {
         let mut batches: Vec<(Arc<dyn crate::server::Persister>, Vec<_>)> = Vec::new();
         let mut rows = Vec::with_capacity(made.len());
+        // A row that is in `made` twice replaces itself.
+        let mut earlier = HashMap::new();
         for Made {
             item,
             change,
@@ -4923,7 +4959,18 @@ impl MykoServerContext {
         {
             let old = replaced(&item);
             let preview = Self::preview_of(backend.as_ref(), &item, change, &record, old.as_ref());
-            let write = super::GroupedWrite { record, preview };
+            let leaves = match change {
+                MEventType::SET => super::Replaces::Row(Arc::clone(&item)),
+                MEventType::DEL => super::Replaces::Nothing,
+            };
+            let replaces = earlier
+                .insert((item.entity_type(), item.id()), leaves)
+                .unwrap_or_else(|| self.last_stored(&item, old));
+            let write = super::GroupedWrite {
+                record,
+                replaces,
+                preview,
+            };
             rows.push((item, change));
             match batches
                 .iter_mut()
@@ -4941,6 +4988,8 @@ impl MykoServerContext {
             backend.persist_batch(writes)?;
         }
         for (item, change) in &rows {
+            let unstored = self.registry.unstored();
+            unstored.forget(item.entity_type(), &item.id());
             self.remember_partition_row(item, *change);
         }
         Ok(())

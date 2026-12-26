@@ -13,7 +13,7 @@ use std::{
 
 use myko::{
     entities::undo::UndoPreviewInput,
-    server::{EventRecord, OperationId},
+    server::{EventRecord, OperationId, Replaces},
 };
 use myko_entry::{Finish, Group};
 
@@ -67,6 +67,7 @@ pub struct Batch {
 
 pub struct Write {
     pub record: EventRecord,
+    pub replaces: Replaces,
     /// What the undo list shows of the change. It is never stored.
     pub preview: Option<Arc<UndoPreviewInput>>,
 }
@@ -126,13 +127,25 @@ impl Queue {
     }
 
     /// Queues a live value of `row`, which takes the place of the last one
-    /// when that still waits and nobody asked for it. Returns whether it did.
-    pub fn push_live(&mut self, row: RowName, request: Request) -> bool {
-        self.push(request);
-        let Some(replaced) = self.replaceable.insert(row, self.newest) else {
+    /// when that still waits and nobody asked for it. Then it also replaces
+    /// what that one did. Returns whether it did.
+    pub fn push_live(&mut self, row: RowName, mut live: Write) -> bool {
+        let next = self.newest.saturating_add(1);
+        let replaced = self.replaceable.insert(row, next);
+        if let Some(waited) = replaced.and_then(|place| self.items.remove(&place))
+            && let Request::Write(_, batch) = waited.request
+            && let Some(write) = batch.writes.into_iter().next()
+        {
+            live.replaces = write.replaces;
+        }
+        let batch = Batch {
+            writes: vec![live],
+            part_of: None,
+        };
+        self.push(Request::Write(None, batch));
+        let Some(replaced) = replaced else {
             return false;
         };
-        self.items.remove(&replaced);
         self.hole = Some(Hole {
             from: self.hole.map_or(replaced, |hole| hole.from.min(replaced)),
             to: self.newest,

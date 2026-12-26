@@ -51,6 +51,8 @@ pub struct StoreRegistry {
     peers_write: std::sync::atomic::AtomicBool,
     /// Read through [`Self::unloaded`]: a partition registry uses root's.
     unloaded: Arc<super::unloaded::Unloaded>,
+    /// Read through [`Self::unstored`]: a partition registry uses root's.
+    unstored: super::unstored::Unstored,
 }
 
 /// What makes a registry the registry of one partition: the stores of
@@ -164,6 +166,7 @@ impl StoreRegistry {
             rows: (0..256).map(|_| std::sync::Mutex::default()).collect(),
             peers_write: std::sync::atomic::AtomicBool::new(false),
             unloaded: Arc::default(),
+            unstored: super::unstored::Unstored::default(),
         }
     }
 
@@ -292,6 +295,14 @@ impl StoreRegistry {
         self.partition
             .as_ref()
             .map_or(&self.unloaded, |partition| partition.root.unloaded())
+    }
+
+    /// What the store has of the rows that memory changed without it, shared
+    /// by root and every partition.
+    pub(crate) fn unstored(&self) -> &super::unstored::Unstored {
+        self.partition
+            .as_ref()
+            .map_or(&self.unstored, |partition| partition.root.unstored())
     }
 
     /// One row, as it is now.

@@ -50,8 +50,8 @@ Know this:
 
 Every write gets its place in one order before anybody can see it. That order is
 what the disk gets, also for rows in partitions, where memory can change later
-than the write is made. So whoever saw a change ends after it in that order, and the
-answer waits for its own place only. Nobody notes what a command read.
+than the write is made. So whoever saw a change ends after it in that order, and
+the answer waits for its own place only. Nobody notes what a command read.
 
 A long command holds up nobody. A flush looks for a moment at which no command
 runs, for `MYKO_NODE_STORE_GAP_MS`. Without one it goes through the commands that
@@ -70,6 +70,36 @@ it waits for that.
 
 The server cannot see what a client read in a live view before it sent a
 command.
+
+## What a write of a whole row says
+
+A server writes whole rows, and the journal holds changes of fields. A field of
+a row is a top-level key of its JSON. A write says what its writer changed: the
+fields that differ from the row as the store was last given it when the write
+took its place. An entry of another signer that lands between that and the
+build of the write keeps its field, and the write keeps its own.
+
+| The write | What it does |
+| --- | --- |
+| A field differs | It sets that field. When another signer changed the same field in between, the write is the later one and stands. Nothing says so to anybody. |
+| A field is as it was | It says nothing of the field, whatever the field has become. |
+| A field that was there is gone | It removes that field. |
+| No field differs | It changes nothing. When somebody else wrote the row last, it makes an entry that sets the id, so that an undo sees that a user relied on the row. |
+| The server had no such row | It sets every field, and leaves fields that the row does not have. |
+| Another signer removed the row in between | It sets every field, so the row is there again. A row is never there in part. |
+| The server did not load the row | It is compared with what the journal shows. It then also removes what the new row lacks. |
+
+A field that this build does not know is in neither row, so a write leaves it as
+it is. A field that a build added with a default is written with the first write
+of the row.
+
+A list or an object in a field is one value. Two signers who each change a part
+of it do not both keep their part. Values that are right only together, such as
+the two ends of a range, belong in one field for the same reason: in two
+fields, one signer's start can meet another's end.
+
+A value for memory alone, such as a live value of an editor, is no write. The
+next write that is stored says it too, when it still has it.
 
 ## A command that a crash interrupted
 

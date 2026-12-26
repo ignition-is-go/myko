@@ -286,9 +286,24 @@ pub enum CheckedPersistError {
     Failed(PersistError),
 }
 
+/// What a write takes the place of: the row as its store was last given it,
+/// read while nobody else can write the row.
+///
+/// A write is a whole row, and only what differs from this is a change that it
+/// makes. A store that others write too leaves the rest as it finds it.
+#[derive(Clone)]
+pub enum Replaces {
+    Row(Arc<dyn crate::item::AnyItem>),
+    /// There was no such row, or it was removed.
+    Nothing,
+    /// The writer did not know the row. The store compares with what it holds.
+    Unknown,
+}
+
 /// One write of a batch that [`Persister::persist_batch`] takes.
 pub struct GroupedWrite {
     pub record: super::EventRecord,
+    pub replaces: Replaces,
     /// As [`Persister::persist_record_with_preview`] takes it.
     pub preview: Option<Arc<crate::entities::undo::UndoPreviewInput>>,
 }
