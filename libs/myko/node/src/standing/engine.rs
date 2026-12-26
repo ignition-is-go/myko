@@ -392,7 +392,9 @@ impl Facts {
                         .or_default()
                         .entry(head.chain)
                         .and_modify(|known| {
-                            if known.number < head.number {
+                            // NOTE(ts): two branches can end at one number. Which
+                            // of them this is does not follow which came first.
+                            if (known.number, known.entry) < (head.number, head.entry) {
                                 *known = *head;
                             }
                         })
@@ -1741,12 +1743,11 @@ impl Engine {
     /// Whether this node takes the founding of `root` for what it holds under
     /// `of`, or under any root: the founding of a thing that `root` owns waits
     /// for it, or an offer that was taken up, or a permitted grant names the
-    /// principal it founds. With `is_invited` this node was told to copy
-    /// `root`, and then an offer from there is enough.
+    /// principal it founds.
     ///
     /// Any key can sign an entry that names a principal, so nothing else that
     /// waits brings a founding in.
-    pub(crate) fn awaits_founding(&self, root: &Root, of: Option<&Root>, is_invited: bool) -> bool {
+    pub(crate) fn awaits_founding(&self, root: &Root, of: Option<&Root>) -> bool {
         let is_granted = |id| {
             let roots = self.facts.granting.get(id);
             roots.is_some_and(|roots| of.is_none_or(|of| roots.contains(of)))
@@ -1763,7 +1764,7 @@ impl Engine {
                     kept.founds.is_some()
                         || matches!(kept.statement(), Some(Statement::Lending(_)))
                             && self.waits_for(&kept.id, root)
-                            && (is_invited || self.is_taken_up(&kept.id))
+                            && self.is_taken_up(&kept.id)
                 })
     }
 

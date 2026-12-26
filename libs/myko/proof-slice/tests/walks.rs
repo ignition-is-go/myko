@@ -829,11 +829,21 @@ fn an_offer_is_taken_only_from_a_lender_that_was_asked_for() -> Outcome {
     assert_eq!(after.records().count(), before.records().count());
     assert_eq!(after.notes()?, before.notes()?);
 
-    // A person takes up the first one's invitation, and a walk brings it.
+    // A person takes up the first one's invitation. A walk brings the offer once
+    // the lender's founding is here. The lender lets nobody else read its root, so
+    // a walk of that does not bring it, and the invitation has to.
     let (lender, id, founding, offer) = offers.first().ok_or("no offer")?;
     w.mesh.walk(*lender, b, root)?;
     assert_eq!(whole(&w, b, offer)?, None, "a walk brings no other offer");
-    w.mesh.node_mut(b)?.want(Root::Principal(*id), [])?;
+    w.mesh
+        .node_mut(b)?
+        .want(Root::Principal(*id), [Part::All])?;
+    w.mesh.walk(*lender, b, root)?;
+    w.mesh.walk(*lender, b, Root::Principal(*id))?;
+    w.mesh.walk(*lender, b, root)?;
+    assert_eq!(whole(&w, b, offer)?, None, "nobody can tell whose it is");
+    assert_eq!(whole(&w, b, founding)?, None);
+    w.mesh.deliver(b, founding)?;
     w.mesh.walk(*lender, b, root)?;
     assert_eq!(whole(&w, b, offer)?, Some(true));
     assert_eq!(whole(&w, b, founding)?, Some(true));

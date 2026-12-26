@@ -249,16 +249,22 @@ fn a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borr
     let offer = w.mesh.lend(lent, borrower)?;
     assert_eq!(w.mesh.deliver(other, &offer)?, Verdict::Accepted);
 
-    // A node that does not hold the lender's founding cannot tell whose node
-    // it is, and waits.
+    // A node that does not hold the lender's founding cannot tell whose offer
+    // it is, and keeps nothing of it. It takes it once it has the founding.
     let late = w.mesh.start("late")?;
     assert_eq!(w.mesh.deliver(late, &borrower_founding)?, Verdict::Accepted);
-    w.mesh.deliver(late, &not_its_node)?;
+    assert_eq!(
+        w.mesh.deliver(late, &not_its_node)?,
+        Verdict::NotCopied(Root::Principal(w.owner))
+    );
+    // The first entry of that chain was not kept, so nothing tells whose it is.
     assert_eq!(
         w.mesh.deliver(late, &offer)?,
-        Verdict::Pending(Awaiting::Founding(Root::Principal(w.owner)))
+        Verdict::Refused(Refusal::UnknownChain(offer.header().chain()))
     );
     w.join(late)?;
+    w.mesh.deliver(late, &not_its_node)?;
+    assert_eq!(w.mesh.deliver(late, &offer)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(late, &offer)?, Some(Shelf::Accepted));
     Ok(())
 }

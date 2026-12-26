@@ -35,8 +35,10 @@
 //! names. There are two exceptions, and the table calls them open. Both are of a
 //! principal that this root names. The other side can tell whether that
 //! principal's founding is held, which is of the principal's own root. And a
-//! node of a lender can tell whether the asker copies the lender's root, by an
-//! offer to lend a node. The docs of `standing` list each place that looks up
+//! node of a lender can tell whether the asker copies the lender's root or holds
+//! its founding, by an offer to lend a node and by what rests on that offer. An
+//! offer that a voter of the lender signed counts as this root naming the
+//! lender. Both are accepted. The docs of `standing` list each place that looks up
 //! something of another root, and the order of its checks.
 //!
 //! What an asker says, to a source that may have fewer rights than it:
@@ -50,7 +52,8 @@
 //! | `runs` | which numbers of a chain are held as headers, or are missing below what a receipt names | open, as `tips` |
 //! | `lacks` | headers held here, and removals that a receipt names | open, as `tips` |
 //! | `rests` | entries that wait for a statement or a founding | open: a principal's founding that is held through another root ends the wait. A source that knows of a grant to the principal, and sees no ask for it, learns that the asker has the founding |
-//! | an offer to lend a node, taken or not | an offer that a voter of the lender signed is taken from any source once the asker copies the lender's root. So a source that gives one learns that. An offer that somebody else signed tells it only while the asker copies the root and lacks its founding | open: that is how an invitation is taken up |
+//! | an offer to lend a node, taken or not | an offer that a voter of the lender signed is taken from any source once the asker copies the lender's root and holds its founding. So a source that gives one learns that. An offer that somebody else signed is taken from a node of the owner alone, and tells nothing | open: that is how an invitation is taken up |
+//! | what rests on an offer that a voter of the lender signed, asked about or not | whether the lender's founding is held. Of an offer that somebody else signed it does not tell | open: the offer names the lender |
 //! | the number, order and end of the asks | what was new to the asker | open: a source that gives an entry sees whether it is asked for again |
 //!
 //! What a source says, to an asker that may read some of the root:
@@ -117,7 +120,8 @@
 //! some walks. Each ends with [`End::Slow`] and says how far it came, how much
 //! is left, and whether the next one begins further on. It does not when the
 //! source is not believed, or when it may not say what each entry changes and
-//! the asker follows an entity. Then a higher [`Limits::idle`] helps.
+//! the asker follows an entity. Then a higher [`Limits::idle`] helps: that of the
+//! walk and what is left together.
 
 mod asker;
 mod facts;
@@ -279,12 +283,13 @@ pub enum End {
         /// may be far more than there are entries.
         left: u64,
         /// Whether the next walk begins to ask further on than this one did, by
-        /// what a node of the owner said. Then walks with the same limits come
-        /// to the end.
+        /// what came or what a node of the owner said, and by what is known when
+        /// this one ends. Then walks with the same limits come to the end, as long
+        /// as each says so.
         ///
         /// If not, the next walk with the same limits comes as far as this one.
-        /// What helps is a higher [`Limits::idle`], above `left`, or more room
-        /// for each reply. So it is with a source that is not believed, and with
+        /// What helps is a higher [`Limits::idle`], that of this walk and `left`
+        /// together, or more room for each reply. So it is with a source that is not believed, and with
         /// a part of which nothing can be noted, as when a node follows an
         /// entity and may not be told what each entry changes.
         is_noted: bool,
@@ -390,9 +395,9 @@ pub struct Walk {
     /// The numbers that they got through when they got through a part of a run
     /// and of nothing else. `None` when none did.
     slow: Option<u64>,
-    /// Whether the next walk asks about fewer of the numbers that receipts name,
-    /// by what this one was told.
-    is_noted: bool,
+    /// The first number that was to be asked about of each chain that a receipt
+    /// names, when the walk began.
+    began: BTreeMap<ChainId, Sequence>,
     /// What the replies so far came to.
     tally: Tally,
     /// The bytes that this node still keeps of the source without believing
@@ -801,9 +806,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// when a person takes up an invitation, or when a node of the owner gave
     /// it in a walk.
     ///
-    /// Once the lender's founding is here, one that no node of the lender signed
-    /// is an offer that nobody asked for. Else any source could learn whose root
-    /// this node copies, by naming that person as the lender.
+    /// One that no voter of the lender signed is an offer that nobody asked for.
+    /// Else any source could learn whose root this node copies, by naming that
+    /// person as the lender. Who the voters are the lender's founding says, so an
+    /// invited offer is not taken before that is here. A walk of the lender's root
+    /// brings it when the lender lets this node read there. Else it has to come
+    /// with the invitation.
     pub(super) fn uninvited(&self, kept: &Kept) -> Option<Root> {
         let Some(Statement::Lending(lending)) = kept.statement() else {
             return None;
@@ -812,19 +820,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let is_given = self.is_given(&kept.root, &kept.chain);
         let is_theirs = || {
             let founding = self.engine.principal(&lending.lender);
-            founding.is_none_or(|founding| votes(&founding.nodes, &kept.key))
+            founding.is_some_and(|founding| votes(&founding.nodes, &kept.key))
         };
         let is_invited = || self.is_copied(&lender) && is_theirs();
         (!is_given && kept.key != self.key() && !is_invited()).then_some(lender)
     }
 
-    /// Whether the offer `kept` is worth a question about its lender: the owner
-    /// of this root took it up, or this node was told to copy the lender's root.
-    /// Else nothing but the offer names the lender, and it lets nobody act.
+    /// Whether `kept` is an offer that is worth a question about its lender: the
+    /// owner of this root took it up. Else nothing but the offer names the lender,
+    /// and it lets nobody act.
     fn is_wanted_offer(&self, kept: &Kept) -> bool {
-        matches!(kept.statement(), Some(Statement::Lending(lending))
-            if self.is_copied(&Root::Principal(lending.lender))
-                || self.engine.is_taken_up(&kept.id))
+        matches!(kept.statement(), Some(Statement::Lending(_))) && self.engine.is_taken_up(&kept.id)
     }
 
     /// The chains whose entries can change an answer: those whose signer

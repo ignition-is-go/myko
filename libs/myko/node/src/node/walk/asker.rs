@@ -339,7 +339,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             walked: None,
             spent: 0,
             slow: None,
-            is_noted: false,
+            began: self.untold(&root),
             tally: Tally::default(),
             room: 0,
             owed: Owed::default(),
@@ -1007,9 +1007,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             // long run that no walk gets through is behind this node all the same
             // after some.
             let told = self.told(root, &head.chain);
-            if let Some(from) = self.first_untold(root, &parts, told, head)
-                && !self.is_here(root, &head.entry)
-            {
+            if let Some(from) = self.first_untold(root, &parts, told, head) {
                 // NOTE(ts): what was told is of a branch that ends earlier. The
                 // source names its entry there, which shows whether the later one
                 // is of the same.
@@ -1120,9 +1118,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let before = walk.tally;
         let taken = self.take_answer(walk, reply)?;
         walk.settle(before);
+        self.look_how_far(walk);
         self.advance(walk);
         self.note_bookmark(walk)?;
         Ok(taken)
+    }
+
+    /// Of a walk that ended slow, looks whether the next one begins further on.
+    ///
+    /// NOTE(ts): once, at the end. A source can take back with one reply what it
+    /// said with another.
+    fn look_how_far(&self, walk: &mut Walk) {
+        if let Stage::Done(End::Slow { is_noted, .. }) = &mut walk.stage {
+            *is_noted = self.is_further(&walk.root, &walk.began);
+        }
     }
 
     fn take_answer(&mut self, walk: &mut Walk, reply: &[u8]) -> Result<Vec<Taken>, JournalError> {
@@ -1367,11 +1376,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             // anything else could be made to store what it never asked for. If
             // it took what waits under another root, it would tell so.
             if under != Some(root)
-                && !header.founds().is_some_and(|founded| {
-                    let is_invited = self.is_copied(&founded);
-                    self.engine
-                        .awaits_founding(&founded, Some(&root), is_invited)
-                })
+                && !header
+                    .founds()
+                    .is_some_and(|founded| self.engine.awaits_founding(&founded, Some(&root)))
             {
                 if under.is_none() && !brought.untaken.contains(&chain) {
                     brought.is_bad = true;
@@ -1570,7 +1577,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
             let notes = label_note(&root, &new).into_iter().collect();
             self.note(notes, |node| node.keep_labels(root, &new))?;
-            return self.note_told(walk, told, &wrong, &apart, &no_entity);
+            return self.note_told(root, told, &wrong, &apart, &no_entity);
         }
         for (what, at) in &new {
             walk.labels.take(what.as_ref(), at, |chain, end, start| {
@@ -1760,19 +1767,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Notes what a node of the owner said of entries that are not held.
     fn note_told(
         &mut self,
-        walk: &mut Walk,
+        root: Root,
         told: BTreeMap<ChainId, Told>,
         wrong: &[ChainId],
         outside: &BTreeMap<Part, Spots>,
         no_entity: &Spots,
     ) -> Result<(), JournalError> {
-        let root = walk.root;
         let held: Vec<Part> = self
             .walks
             .parts(&root)
             .map(|(part, _)| part.clone())
             .collect();
-        let asked = self.walks.asked_parts(&root);
         let mut changed: BTreeMap<ChainId, Option<Told>> =
             wrong.iter().map(|chain| (*chain, None)).collect();
         for (chain, mut told) in told {
@@ -1780,14 +1785,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             let is_some = told.no_entity.is_some() || !told.outside.is_empty();
             if is_some && self.told(&root, &chain) != Some(&told) {
                 changed.insert(chain, Some(told));
-            }
-        }
-        for (chain, told) in &changed {
-            if let Some(head) = self.engine.reported_of(&root, chain) {
-                let from = |told| self.first_untold(&root, &asked, told, head);
-                // `None` is that there is nothing left to ask about.
-                let (was, is) = (from(self.told(&root, chain)), from(told.as_ref()));
-                walk.is_noted |= was.is_some() && is.is_none_or(|is| Some(is) > was);
             }
         }
         let notes = changed
@@ -2164,7 +2161,7 @@ impl Walk {
             } else if let Some(passed) = self.slow {
                 End::Slow {
                     passed,
-                    is_noted: self.is_noted,
+                    is_noted: false,
                     left: self
                         .queue
                         .iter()

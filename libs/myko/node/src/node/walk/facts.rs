@@ -399,6 +399,47 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Some(next.max(from)).filter(|from| *from <= head.number)
     }
 
+    /// Of each chain that a receipt names further than this node holds it, the
+    /// first number that the next walk asks about.
+    pub(super) fn untold(&self, root: &Root) -> BTreeMap<ChainId, Sequence> {
+        let parts = self.walks.asked_parts(root);
+        self.engine
+            .reported(root)
+            .filter_map(|head| {
+                let told = self.told(root, &head.chain);
+                let from = self.first_untold(root, &parts, told, head)?;
+                Some((head.chain, from))
+            })
+            .collect()
+    }
+
+    /// Whether the next walk begins further on in some chain than one that
+    /// began at `began`, and further back in none.
+    pub(super) fn is_further(&self, root: &Root, began: &BTreeMap<ChainId, Sequence>) -> bool {
+        let now = self.untold(root);
+        // NOTE(ts): of a chain that a receipt named only since, this walk asked
+        // from the first number that is not held.
+        let since = self.engine.reported(root).filter_map(|head| {
+            let is_new = !began.contains_key(&head.chain);
+            let from = self.unheld(root, head).filter(|_| is_new)?;
+            Some((head.chain, from))
+        });
+        let mut is_further = false;
+        for (chain, was) in began
+            .iter()
+            .map(|(chain, from)| (*chain, *from))
+            .chain(since)
+        {
+            // `None` is that nothing is left to ask about.
+            let now = now.get(&chain);
+            if now.is_some_and(|now| *now < was) {
+                return false;
+            }
+            is_further |= now.is_none_or(|now| *now > was);
+        }
+        is_further
+    }
+
     /// The first number of the head's chain that this node lacks, when it
     /// lacks all from there up to the head.
     ///

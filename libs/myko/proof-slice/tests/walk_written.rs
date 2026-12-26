@@ -13,7 +13,7 @@ use myko_entry::{
     Subject, WallTime,
 };
 use myko_journal::Journal as _;
-use myko_node::{End, Limits};
+use myko_node::{End, Gap, Limits};
 use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
@@ -73,6 +73,23 @@ const SLOW: [(&str, Said); 9] = [
     ("a thousand", |_| (vec![(0, 999)], Kind::All, 1_000)),
 ];
 
+/// The end of a chain that nobody holds. `a` names it in a receipt and gives that
+/// to `b`.
+fn far_receipt(w: &mut World, a: Who, b: Who, number: u64) -> Outcome<ChainHead> {
+    let far = ChainHead {
+        chain: ChainId::of(&Keypair::from_seed(&[5; 32]).public(), &w.project),
+        number: Sequence::new(number).ok_or("a number")?,
+        entry: EntryId::LEAST,
+    };
+    let signer = w.mesh.node(a)?.id();
+    let receipt = Receipt::new(w.owner, ListVersion::FIRST, signer, vec![far], WallTime(1));
+    let receipt = Content::Receipt(receipt.ok_or("one head")?);
+    let receipt = w.mesh.forge_content(a, w.project, &receipt)?;
+    w.mesh.deliver(a, &receipt)?;
+    w.mesh.relay(a, b, &receipt.header().chain(), None)?;
+    Ok(far)
+}
+
 /// The replies that one walk takes from a source which goes that slowly through
 /// `number` entries that a receipt names, with its end and the notes it left.
 fn go_slowly(number: u64, is_believed: bool, said: Said) -> Outcome<(u64, Option<End>, usize)> {
@@ -89,17 +106,7 @@ fn go_slowly(number: u64, is_believed: bool, said: Said) -> Outcome<(u64, Option
     w.mesh.write(a, w.project, "a", "title", b"one")?;
     w.mesh.node_mut(b)?.want(w.project, [Part::Under(start)])?;
     w.mesh.walk(a, b, w.project)?;
-    let far = ChainHead {
-        chain: ChainId::of(&Keypair::from_seed(&[5; 32]).public(), &w.project),
-        number: Sequence::new(number).ok_or("a number")?,
-        entry: EntryId::LEAST,
-    };
-    let signer = w.mesh.node(a)?.id();
-    let receipt = Receipt::new(w.owner, ListVersion::FIRST, signer, vec![far], WallTime(1));
-    let receipt = Content::Receipt(receipt.ok_or("one head")?);
-    let receipt = w.mesh.forge_content(a, w.project, &receipt)?;
-    w.mesh.deliver(a, &receipt)?;
-    w.mesh.relay(a, b, &receipt.header().chain(), None)?;
+    let far = far_receipt(&mut w, a, b, number)?;
     let before = noted(&w, b)?;
     let source = w.mesh.node(from)?.key();
     let node = w.mesh.node_mut(b)?;
@@ -702,17 +709,185 @@ fn a_slow_end_says_whether_the_next_walk_comes_further() -> Outcome {
             else {
                 return Err(format!("{name}: {end:?}").into());
             };
-            let more = Limits {
-                idle: left + few.idle + 1,
-                ..few
-            };
-            let mut walk = w.mesh.node(asker)?.walk_within(w.project, source, more)?;
-            while w.mesh.step(&mut walk, a, asker, 1, |_| ())?.is_some() {}
-            assert_eq!(walk.end(), Some(End::Through), "{name}");
+            // That is the one of this walk and what is left, and no less.
+            for (idle, is_enough) in [(left + few.idle - 1, false), (left + few.idle, true)] {
+                let more = Limits { idle, ..few };
+                let mut walk = w.mesh.node(asker)?.walk_within(w.project, source, more)?;
+                while w.mesh.step(&mut walk, a, asker, 1, |_| ())?.is_some() {}
+                let is_through = walk.end() == Some(End::Through);
+                assert_eq!(is_through, is_enough, "{name}, {idle}: {:?}", walk.end());
+            }
         } else {
             assert_eq!(end, Some(End::Through), "{name}");
             assert_eq!(w.mesh.node(asker)?.missing(&w.project)?, [], "{name}");
         }
+    }
+    Ok(())
+}
+
+/// A node of the owner says with one reply that the first number is outside every
+/// part, and with the next that it has another branch. So each walk begins where
+/// the one before began, and no end says that it comes further.
+#[test]
+fn what_a_source_takes_back_gets_the_next_walk_no_further() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let one = Part::subject(&note(), &Subject::Entity("a".into()));
+    let real = w.mesh.write(a, w.project, "a", "title", b"one")?;
+    w.mesh.node_mut(b)?.want(w.project, [one])?;
+    w.mesh.walk(a, b, w.project)?;
+    let far = far_receipt(&mut w, a, b, 1 << 62)?;
+    let other = ChainHead {
+        entry: real.header().id(),
+        ..far
+    };
+    let source = w.mesh.node(a)?.key();
+    for replies in 4..8 {
+        let limits = Limits {
+            idle: replies,
+            ..Limits::default()
+        };
+        let mut before = None;
+        for count in 0..5 {
+            let node = w.mesh.node_mut(b)?;
+            let mut walk = node.walk_within(w.project, source, limits)?;
+            let (mut named, mut first) = (0, None);
+            while let Some(ask) = node.ask(&mut walk, ROOM)? {
+                let reply = match Ask::decode(&ask)? {
+                    Ask::Entries { .. } => Reply::Entries {
+                        entries: Vec::new(),
+                        walked: Vec::new(),
+                        heads: Vec::new(),
+                        more: false,
+                    },
+                    Ask::Named { runs, .. } => {
+                        let run = runs.first().and_then(|(_, runs)| runs.first().copied());
+                        first = first.or(run.map(|(from, _)| from));
+                        named += 1;
+                        let says = named % 2 == 1;
+                        let part = |part| (part, vec![(0, 0)]);
+                        Reply::Named {
+                            entries: Vec::new(),
+                            by: if says { vec![far] } else { vec![far, other] },
+                            outside: (0..3).filter(|_| says).map(part).collect(),
+                            labels: Vec::new(),
+                            done: 1,
+                        }
+                    }
+                };
+                node.take_reply(&mut walk, &reply.encode())?;
+            }
+            if let Some((was, is_noted)) = before {
+                assert_eq!(is_noted, first > was, "{replies}, {count}");
+            }
+            let Some(End::Slow { is_noted, .. }) = walk.end() else {
+                return Err(format!("{:?}", walk.end()).into());
+            };
+            before = Some((first, is_noted));
+        }
+    }
+    Ok(())
+}
+
+/// An owner's node said of a whole branch that it is nothing to `b`. Then a
+/// receipt names a later entry. A source of the owner says something of what comes
+/// after the branch, and does not name the entry that ends it. So nobody can tell
+/// that both are of one line, and the numbers before stay a gap.
+#[test]
+fn what_was_told_is_not_joined_to_a_branch_that_does_not_name_its_end() -> Outcome {
+    for names_the_end in [true, false] {
+        let (mut w, [a, b]) = World::pair()?;
+        let one = Part::subject(&note(), &Subject::Entity("a".into()));
+        w.mesh.write(a, w.project, "a", "title", b"one")?;
+        w.mesh.node_mut(b)?.want(w.project, [one.clone()])?;
+        let mut writer = Writer::new(&mut w, a, 9)?;
+        w.mesh.walk(a, b, w.project)?;
+        grow(&mut w, &mut writer, a, b, 4)?;
+        w.mesh.walk(a, b, w.project)?;
+        assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
+        let ends = head_of(writer.last.as_ref().ok_or("written")?)?;
+        grow(&mut w, &mut writer, a, b, 3)?;
+        let further = head_of(writer.last.as_ref().ok_or("written")?)?;
+        let source = w.mesh.node(a)?.key();
+        let node = w.mesh.node_mut(b)?;
+        let mut walk = node.walk(w.project, source)?;
+        while let Some(ask) = node.ask(&mut walk, ROOM)? {
+            let reply = match Ask::decode(&ask)? {
+                Ask::Entries { .. } => Reply::Entries {
+                    entries: Vec::new(),
+                    walked: Vec::new(),
+                    heads: Vec::new(),
+                    more: false,
+                },
+                Ask::Named { parts, .. } => Reply::Named {
+                    entries: Vec::new(),
+                    by: if names_the_end {
+                        vec![ends, further]
+                    } else {
+                        vec![further]
+                    },
+                    outside: (0..)
+                        .zip(&parts)
+                        .map(|(at, _)| (at, vec![(0, 9)]))
+                        .collect(),
+                    labels: Vec::new(),
+                    done: 10,
+                },
+            };
+            node.take_reply(&mut walk, &reply.encode())?;
+        }
+        let gaps = node.gaps(&w.project, &one)?;
+        assert_eq!(gaps.is_empty(), names_the_end, "{gaps:?}");
+        w.mesh.walk(a, b, w.project)?;
+        assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
+    }
+    Ok(())
+}
+
+/// Two nodes of the owner name two entries at one number of a chain. What was
+/// said of the one is not said of the other. Which of the two is a gap does not
+/// follow which receipt came first.
+#[test]
+fn what_was_told_of_one_end_says_nothing_of_another_at_its_number() -> Outcome {
+    for swapped in [false, true] {
+        let (mut w, [a, b, c]) = World::trio()?;
+        let one = Part::subject(&note(), &Subject::Entity("a".into()));
+        w.mesh.write(a, w.project, "a", "title", b"one")?;
+        w.mesh.node_mut(b)?.want(w.project, [one.clone()])?;
+        w.mesh.node_mut(c)?.want(w.project, [Part::All])?;
+        let mut writer = Writer::new(&mut w, a, 9)?;
+        let mut other = Writer::new(&mut w, a, 9)?;
+        other.grant = writer.grant;
+        w.mesh.walk(a, c, w.project)?;
+        w.mesh.walk(a, b, w.project)?;
+        for _ in 0..4 {
+            writer.write(&mut w, &[a], "z")?;
+            other.write(&mut w, &[c], "y")?;
+        }
+        let mut ends = Vec::new();
+        for (by, writer) in [(a, &writer), (c, &other)] {
+            let receipt = w.mesh.receipt(by, w.project)?;
+            let end = head_of(writer.last.as_ref().ok_or("written")?)?;
+            ends.push((end, by, receipt.header().chain()));
+        }
+        // The first one is the one that gives way.
+        ends.sort_unstable_by_key(|(end, ..)| *end);
+        let last = ends.last().ok_or("two ends")?.0;
+        // The first is told of alone, before the other one is named.
+        let (_, by, chain) = *ends.first().ok_or("two ends")?;
+        if !swapped {
+            w.mesh.relay(by, b, &chain, None)?;
+            w.mesh.walk(by, b, w.project)?;
+            assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
+        }
+        for (_, by, chain) in ends.iter().rev() {
+            w.mesh.relay(*by, b, chain, None)?;
+        }
+        let gaps = w.mesh.node(b)?.gaps(&w.project, &one)?;
+        assert_eq!(gaps, [Gap::Behind(last)], "swapped {swapped}");
+        for (_, by, _) in &ends {
+            w.mesh.walk(*by, b, w.project)?;
+        }
+        assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
     }
     Ok(())
 }
