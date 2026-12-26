@@ -103,8 +103,9 @@ fn behind(name: &str, limit: Duration) -> Behind {
                 }
             });
             let (tell, control) = (tell.clone(), Arc::clone(&control));
-            std::thread::spawn(move || {
-                let answer = unstored.wait();
+            // Here and not on another thread, because the end of a command has
+            // its place among the writes from this call on.
+            unstored.when_stored(move |answer| {
                 drop(tell.send((name, answer, on_disk(&control))));
             });
         }

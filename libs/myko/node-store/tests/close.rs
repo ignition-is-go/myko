@@ -404,7 +404,12 @@ fn a_disk_that_only_opens_again_is_given_up() {
     let release = Release(Arc::clone(&control));
     let persister = store.persister();
     persister.persist(note("n1")).unwrap();
-    store.flush().unwrap();
+    // Not with a flush, because this real commit can take longer than the limit.
+    let deadline = Instant::now() + LIMIT;
+    while store.status().pending > 0 {
+        assert!(Instant::now() < deadline, "the first write is not stored");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     control.set(|disk| {
         disk.fail = true;
         // The one that looks for the newest entry.

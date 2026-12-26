@@ -205,6 +205,22 @@ pub mod put {
 pub fn folder(name: &str) -> PathBuf {
     let root =
         std::env::var_os("MYKO_NODE_STORE_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    empty(&root, name)
+}
+
+/// As [`folder`], in memory where the system has a folder for that. It is for
+/// a test that says itself what the disk does. A real one that is busy would
+/// add waits of its own.
+pub fn folder_in_memory(name: &str) -> PathBuf {
+    let memory = PathBuf::from("/dev/shm");
+    if memory.is_dir() {
+        empty(&memory, name)
+    } else {
+        empty(&std::env::temp_dir(), name)
+    }
+}
+
+fn empty(root: &Path, name: &str) -> PathBuf {
     let folder = root.join(format!("myko-node-store-{name}-{}", std::process::id()));
     if folder.exists() {
         std::fs::remove_dir_all(&folder).unwrap();
@@ -891,7 +907,7 @@ pub mod held {
     }
 
     pub fn open(name: &str, options: StoreOptions) -> (Arc<NodeStore>, Arc<Control>, PathBuf) {
-        let path = super::folder(name);
+        let path = super::folder_in_memory(name);
         let control = Arc::new(Control::default());
         let store = open_again(&control, &path, options);
         (store, control, path)

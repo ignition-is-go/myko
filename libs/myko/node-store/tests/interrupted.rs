@@ -619,6 +619,10 @@ fn events_that_a_client_sends_together_with_a_removal_are_one_command() {
         let from = life.control.committed();
         let ends = split(&life, || {
             let mut events = vec![event(row("new", 1), MEventType::SET)];
+            // More than one flush takes in, also when signing is slow.
+            for number in 0..MANY {
+                events.push(event(row(&format!("m{number}"), 1), MEventType::SET));
+            }
             events.push(event(row("old", 1), MEventType::DEL));
             publish(&life, "ann", events);
         });
@@ -631,7 +635,8 @@ fn events_that_a_client_sends_together_with_a_removal_are_one_command() {
                 half += 1;
                 let one = after.only();
                 assert_eq!(&*one.command, "DEL EditedRow");
-                assert_eq!(after.undo("ann", &one.transaction_id, "u1").unwrap(), 1);
+                let undone = after.undo("ann", &one.transaction_id, "u1").unwrap();
+                assert_eq!(undone, one.rows.len());
                 assert_eq!((after.value("new"), after.value("old")), (None, Some(1)));
             }
             after.close();

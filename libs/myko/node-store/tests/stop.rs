@@ -211,32 +211,58 @@ fn until_logged(folder: &Path, part: &str) {
 
 /// Clients that load a server until it is gone.
 struct Load {
+    connected: Arc<AtomicU64>,
     clients: Vec<std::thread::JoinHandle<BTreeSet<String>>>,
     answered: Arc<AtomicU64>,
     enough: Arc<AtomicBool>,
 }
 
 impl Load {
+    /// Returns once every client is connected.
     fn start(address: SocketAddr, round: u64) -> Self {
+        let connected = Arc::new(AtomicU64::new(0));
         let answered = Arc::new(AtomicU64::new(0));
         let enough = Arc::new(AtomicBool::new(false));
         let clients = (0..CLIENTS)
             .map(|client| {
                 let (answered, enough) = (Arc::clone(&answered), Arc::clone(&enough));
-                std::thread::spawn(move || load(address, round, client, &answered, &enough))
+                let connected = Arc::clone(&connected);
+                std::thread::spawn(move || {
+                    load(address, round, client, (&connected, &answered), &enough)
+                })
             })
             .collect();
-        Self {
+        let load = Self {
+            connected,
             clients,
             answered,
             enough,
+        };
+        load.until_connected();
+        load
+    }
+
+    /// However slow the disk is, as long as there are answers.
+    fn until(&self, writes: u64) {
+        let (mut last, mut deadline) = (0, Instant::now() + LIMIT);
+        loop {
+            let answered = self.answered.load(Ordering::SeqCst);
+            if answered >= writes {
+                return;
+            }
+            if answered > last {
+                (last, deadline) = (answered, Instant::now() + LIMIT);
+            }
+            assert!(Instant::now() < deadline, "no more answers");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
-    fn until(&self, writes: u64) {
+    /// A server that stops lets nobody in, so a stop comes after this.
+    fn until_connected(&self) {
         let deadline = Instant::now() + LIMIT;
-        while self.answered.load(Ordering::SeqCst) < writes {
-            assert!(Instant::now() < deadline, "too few answers");
+        while self.connected.load(Ordering::SeqCst) < CLIENTS {
+            assert!(Instant::now() < deadline, "a client did not connect");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -300,7 +326,7 @@ fn load(
     address: SocketAddr,
     round: u64,
     client: u64,
-    answered: &AtomicU64,
+    (connections, answered): (&AtomicU64, &AtomicU64),
     enough: &AtomicBool,
 ) -> BTreeSet<String> {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -312,6 +338,7 @@ fn load(
         assert!(Instant::now() < deadline, "a client did not connect");
         std::thread::sleep(Duration::from_millis(5));
     }
+    connections.fetch_add(1, Ordering::SeqCst);
     let mut ok = BTreeSet::new();
     let mut waiting = VecDeque::new();
     let mut number: u64 = 0;

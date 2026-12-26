@@ -204,7 +204,8 @@ fn what_a_command_writes_after_its_transaction_ended_is_listed_alone() {
 #[test]
 fn a_close_goes_through_a_command_that_does_not_end() {
     let options = StoreOptions {
-        flush_limit: Some(Duration::from_millis(400)),
+        // The real commits of this close have to be shorter.
+        flush_limit: Some(Duration::from_secs(5)),
         ..PATIENT
     };
     let (store, control, path) = open("kept-given-up", options);

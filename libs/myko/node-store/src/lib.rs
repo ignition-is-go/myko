@@ -188,12 +188,17 @@ pub use store::{
     STALL_TIMEOUT_ENV, Status, StoreOptions,
 };
 
-/// An empty folder for one test, under `MYKO_NODE_STORE_TEST_DIR` when that
-/// is set and under the system's temporary folder when it is not.
+/// An empty folder for one test, in memory where the system has a folder for
+/// that. The tests beside the code are about the store, and a real disk that is
+/// busy would add waits of its own.
 #[cfg(test)]
 pub(crate) fn test_folder(name: &str) -> Result<std::path::PathBuf, String> {
-    let root = std::env::var_os("MYKO_NODE_STORE_TEST_DIR")
-        .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let memory = std::path::PathBuf::from("/dev/shm");
+    let root = if memory.is_dir() {
+        memory
+    } else {
+        std::env::temp_dir()
+    };
     let folder = root.join(format!("myko-node-store-{name}-{}", std::process::id()));
     if folder.exists() {
         std::fs::remove_dir_all(&folder).map_err(|error| error.to_string())?;
