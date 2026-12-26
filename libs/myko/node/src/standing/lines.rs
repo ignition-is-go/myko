@@ -343,7 +343,7 @@ impl Lines {
             // NOTE(ts): voters sign no decision that names two under one root.
             let down = way.map_or(Some(&made.below), |root| {
                 let named = made.roots.get(&root)?;
-                named.first()
+                named.first().filter(|_| named.len() == 1)
             });
             match down {
                 Some(down) => at = *down,

@@ -320,7 +320,10 @@ Three reviews each found a sequence that broke one of these. Each has a test, in
 place is named.
 
 1. **All that an entry shows of a decision is in its hash**, the list too. So every entry shows the same, and none that
-   comes later changes it. `signed_again.rs`, `an_entry_cannot_name_another_list`.
+   comes later changes it. No list follows itself either, not even by way of others. Before, the voters of a new list
+   could vote for the decision that made it, and a node that took that entry went along the lists without an end until
+   its memory was used up (measured). `signed_again.rs`, `an_entry_cannot_name_another_list` and
+   `a_list_does_not_follow_itself`.
 2. **Votes prove a decision only under the list that it names.** `signed_again.rs`,
    `voters_that_left_take_no_true_decision_away` and `voters_to_come_take_no_true_decision_away`.
 3. **One line leads down from the change that ended a list**, in all and under each root. When a decision names two last

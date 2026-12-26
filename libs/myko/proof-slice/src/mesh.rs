@@ -289,7 +289,7 @@ impl<J: Disk> Mesh<J> {
     /// Stops a node and starts it again on the same journal.
     pub fn restart(&mut self, who: Who) -> Outcome {
         let journal = self.snapshot(who)?;
-        self.roll_back(who, journal)
+        self.start_on(who, journal)
     }
 
     /// A copy of a node's disk as it is now.
@@ -301,6 +301,10 @@ impl<J: Disk> Mesh<J> {
     /// The clocks go on meanwhile.
     pub fn roll_back(&mut self, who: Who, disk: J) -> Outcome {
         self.advance(1);
+        self.start_on(who, disk)
+    }
+
+    fn start_on(&mut self, who: Who, disk: J) -> Outcome {
         let Seat { seed, build, .. } = self.seat(who)?;
         let (seed, build) = (*seed, build.clone());
         let node = self.open(seed, disk, build)?;
