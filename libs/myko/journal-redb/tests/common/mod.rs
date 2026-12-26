@@ -47,7 +47,10 @@ impl Chain {
                 signs: Signs::Votes,
                 hosts_proof_page: false,
             },
-            admission: Admission([seed; 16]),
+            admission: Admission {
+                since: WallTime(1),
+                id: [seed; 16],
+            },
         }])
         .unwrap_or_else(|error| panic!("{error}"));
         let founding = Unsigned::new(

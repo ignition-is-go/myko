@@ -277,7 +277,11 @@ impl Readers {
         mesh.deliver(who, entry)?;
         let mut new: BTreeMap<DecisionId, BTreeSet<DecisionId>> = BTreeMap::new();
         let node = mesh.node(who)?;
-        for (id, one) in self.carried.iter().filter(|(_, one)| one.changes_the_list) {
+        let changes = self.carried.iter().filter(|(id, one)| {
+            // Votes of another list show no change of this one.
+            one.changes_the_list && !self.unproved.contains(*id)
+        });
+        for (id, one) in changes {
             if self.is_on_the_line(node.next_lists()?, one.list)
                 && node
                     .standing_of(id)

@@ -55,6 +55,7 @@ use myko_entry::{
     Act, Admission, ChainHead, ChainId, Content, Control, Cut, Decision, DecisionId, Delivery,
     Entry, EntryId, Finished, Keeps, KeptVote, Leaf, ListRefused, Majors, Message, Motion, NodeId,
     NodeList, Opened, OwnRound, Place, PrincipalId, Promise, RecordVersion, Root, Round, TypeName,
+    WallTime,
 };
 use myko_journal::{Failure, MemoryJournal, Shelf};
 use myko_node::{
@@ -178,9 +179,11 @@ struct History<J> {
     readers: Readers,
     /// It is on some lists and only signs receipts.
     witness: Who,
+    /// Every admission that each node had, in order. Its place is its number.
+    admissions: Vec<Vec<Admission>>,
     /// Whether a message of each node holds a part of what it hands over.
     in_parts: Vec<bool>,
-    /// The admission that each node last told each other one since that was
+    /// The newest admission that each node told each other one since that was
     /// opened.
     heard: Vec<BTreeMap<NodeId, Admission>>,
     values: u64,
@@ -270,8 +273,13 @@ impl<J: Disk> History<J> {
             mesh.node_mut(*who)?.set_part(part);
             in_parts.push(part < 1 << 20);
         }
+        let admissions = nodes
+            .iter()
+            .map(|who| Ok(vec![mesh.node(*who)?.admission()]))
+            .collect::<Outcome<_>>()?;
         let mut history = Self {
             dice,
+            admissions,
             owner,
             root,
             ids,
@@ -336,12 +344,11 @@ impl<J: Disk> History<J> {
             .collect()
     }
 
-    /// An admission that is not the node's present one is an older one. Which
-    /// one does not matter, since no node gets one back.
-    fn admission_number(&self, at: usize, admission: myko_entry::Admission) -> Outcome<u32> {
-        let is_now = self.mesh.node(self.nodes[at])?.admission() == admission;
-        let now = self.paper[at].admission;
-        Ok(if is_now { now } else { now.wrapping_sub(1) })
+    fn admission_number(&self, at: usize, admission: Admission) -> Outcome<u32> {
+        let number = self.admissions[at].iter().position(|one| *one == admission);
+        Ok(u32::try_from(
+            number.ok_or("an admission that nobody had")?,
+        )?)
     }
 
     /// Writes `decision` on a page of its own, once.
@@ -687,7 +694,7 @@ impl<J: Disk> History<J> {
             let place = self.rank.iter().position(|one| one == rank);
             let node = self.ids[place.ok_or("a node")?];
             let named = change.nodes.voter(&node).ok_or("a voter")?.admission;
-            let is_replaced = self.heard[at].get(&node).is_some_and(|now| *now != named);
+            let is_replaced = self.heard[at].get(&node).is_some_and(|now| *now > named);
             left += usize::from(!is_replaced);
             if is_replaced && before.get(rank) != Some(admission) {
                 return Err(format!("{at} adds {place:?}, which has another admission").into());
@@ -842,7 +849,10 @@ impl<J: Disk> History<J> {
         let behind = Message::Behind {
             owner,
             finished: DecisionId::founding(&owner),
-            admission: Admission([7; 16]),
+            admission: Admission {
+                since: WallTime(1),
+                id: [7; 16],
+            },
         };
         if node.answer(other, behind).is_ok() || node.finish(owner).is_ok() {
             return Err(format!("{at} spoke after its disk failed").into());
@@ -991,10 +1001,11 @@ impl<J: Disk> History<J> {
         }
         let disk = self.backups[at].take();
         self.opens_again(at, disk)?;
-        self.mesh.node_mut(self.nodes[at])?.renew_admission()?;
-        let admission = self.paper[at].admission + 1;
+        self.mesh.advance(1);
+        let admission = self.mesh.node_mut(self.nodes[at])?.renew_admission()?;
+        self.admissions[at].push(admission);
         self.paper[at] = self.on_disk(at)?;
-        self.paper[at].admission = admission;
+        self.paper[at].admission = self.admission_number(at, admission)?;
         self.tally.one("disks put back");
         // It tells the others of its admission.
         let step = self.mesh.node_mut(self.nodes[at])?.catch_up(self.owner)?;
@@ -1041,13 +1052,9 @@ impl<J: Disk> History<J> {
         let failure = self.set_to_fail(to)?;
         let from_id = self.ids[from];
         match message {
-            Message::Stated {
-                admission, said, ..
-            } if said.acceptance.is_some() => {
-                self.heard[to].entry(from_id).or_insert(*admission);
-            }
             Message::Behind { admission, .. } | Message::Stated { admission, .. } => {
-                self.heard[to].insert(from_id, *admission);
+                let heard = self.heard[to].entry(from_id).or_insert(*admission);
+                *heard = admission.max(heard).to_owned();
             }
             _ => {}
         }
@@ -1388,27 +1395,36 @@ impl<J: Disk> History<J> {
     /// after it.
     fn voters_sign_what_is_true_again(&mut self) -> Outcome {
         let line = self.furthest().line.clone();
+        // Each list, with how many decisions lie below it.
         let founding = named(DecisionId::founding(&self.owner));
-        let mut list = founding.clone();
-        let mut under = Vec::new();
-        let mut lists = vec![founding];
-        for page in &line {
-            under.push((page.clone(), list.clone()));
+        let mut lists = vec![(founding, 0)];
+        for (at, page) in line.iter().enumerate() {
             if page.list.is_some() {
-                list.clone_from(&page.name);
-                lists.push(list.clone());
+                lists.push((page.name.clone(), at + 1));
             }
         }
-        if lists.len() < 2 {
+        // NOTE: what a majority of the list in force signs counts until that list
+        // ends, and nobody can tell that it is a lie. So its list ended.
+        let mut later = Vec::new();
+        let mut ended = Vec::new();
+        for (at, page) in line.iter().enumerate() {
+            for pair in lists.windows(2) {
+                let [(list, start), (_, end)] = pair else {
+                    continue;
+                };
+                if at < *start {
+                    later.push((page.clone(), list.clone()));
+                } else if at >= *end {
+                    ended.push((page.clone(), list.clone()));
+                }
+            }
+        }
+        let is_later = !later.is_empty() && (ended.is_empty() || self.dice.chance(60));
+        let from = if is_later { later } else { ended };
+        if from.is_empty() {
             return Ok(());
         }
-        let in_force = list;
-        let (page, of) = under[self.dice.below(under.len())].clone();
-        let list = lists[self.dice.below(lists.len())].clone();
-        // NOTE: a majority of the list in force can change it as it likes.
-        if list == of || list == in_force && page.list.is_some() {
-            return Ok(());
-        }
+        let (page, list) = from[self.dice.below(from.len())].clone();
         let voters = self.a_majority_of(&list)?;
         let signers: Vec<Who> = voters.iter().map(|at| self.nodes[*at]).collect();
         let list = self
@@ -1426,10 +1442,6 @@ impl<J: Disk> History<J> {
             },
             voters: &signers,
         };
-        let is_later = under
-            .iter()
-            .position(|(one, _)| one.name == named(list))
-            .is_some_and(|start| under[start..].iter().all(|(one, _)| one.name != page.name));
         let finished = self.readers.lie(&self.mesh, lie)?;
         self.tally.one(if is_later {
             "true decisions signed again under a later list"
@@ -1754,8 +1766,8 @@ impl<J: Disk> History<J> {
                 self.hand(at, &entry)?;
             }
             41..43 => self.voters_taken_off_sign()?,
-            43..45 => self.voters_sign_what_is_true_again()?,
-            45..53 => self.a_reader_hears()?,
+            43..46 => self.voters_sign_what_is_true_again()?,
+            46..53 => self.a_reader_hears()?,
             53..54 => self.a_voter_hears_a_lie(at)?,
             54..56 => self.witness_acts()?,
             _ if !self.wire.is_empty() => {

@@ -10,6 +10,7 @@ use std::{collections::BTreeSet, fmt};
 
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
+    content::WallTime,
     hash::Digest,
     id::{DecisionId, NodeId, PrincipalId},
     key::{PublicKey, Signature, Signer},
@@ -128,11 +129,20 @@ impl Roles {
     }
 }
 
-/// Random bytes that a voter keeps in its journal, and that the list names it
-/// with. A disk that is put back gets new ones, so its voter is another voter
-/// to every list that there is.
+/// What a voter keeps in its journal, and what the list names it with. A disk
+/// that is put back gets a new one, so its voter is another voter to every list
+/// that there is.
+///
+/// Of two admissions of one node the greater is the newer. Nothing on the disk
+/// could say that, since all of it goes back with the disk, a count of its
+/// starts as well. So the time says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Admission(pub [u8; 16]);
+pub struct Admission {
+    /// When the node took it, by its own clock.
+    pub since: WallTime,
+    /// Random, so no two are the same.
+    pub id: [u8; 16],
+}
 
 impl Admission {
     /// The name a node stores its admission under.
@@ -141,7 +151,7 @@ impl Admission {
     /// The bytes a journal stores, which end in their own hash.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/admission-kept/1");
+        let mut writer = Writer::new("myko/admission-kept/2");
         self.write(&mut writer);
         crate::rounds::seal(&writer.finish())
     }
@@ -150,22 +160,34 @@ impl Admission {
     ///
     /// Refuses bytes that do not match their hash.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(crate::rounds::unseal(bytes)?, "myko/admission-kept/1")?;
+        let mut reader = Reader::new(crate::rounds::unseal(bytes)?, "myko/admission-kept/2")?;
         let admission = Self::read(&mut reader)?;
         reader.finish()?;
         Ok(admission)
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) {
-        writer.bytes(&self.0);
+        writer.u64(self.since.0).bytes(&self.id);
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
-        reader
-            .bytes("an admission")?
-            .try_into()
-            .map(Self)
-            .map_err(|_| Malformed::Invalid("an admission is 16 bytes"))
+        Ok(Self {
+            since: WallTime(reader.u64("when an admission was taken")?),
+            id: reader
+                .bytes("an admission")?
+                .try_into()
+                .map_err(|_| Malformed::Invalid("an admission is 16 bytes"))?,
+        })
+    }
+
+    /// The admission that follows this one at `now`. It is the greater one also
+    /// when the clock went back.
+    #[must_use]
+    pub fn next(&self, now: WallTime, id: [u8; 16]) -> Self {
+        Self {
+            since: now.max(WallTime(self.since.0.saturating_add(1))),
+            id,
+        }
     }
 }
 
@@ -375,7 +397,7 @@ impl NodeList {
 
     /// What an acceptance covers of this list.
     pub(crate) fn hash(&self) -> Digest {
-        let mut writer = Writer::new("myko/node-list/2");
+        let mut writer = Writer::new("myko/node-list/3");
         self.write(&mut writer);
         Digest::of("myko/node-list-hash/1", &writer.finish())
     }

@@ -17,6 +17,13 @@ fn thing(name: &str) -> Root {
     Root::Thing(ThingId(digest(name)))
 }
 
+const fn admission(id: u8) -> Admission {
+    Admission {
+        since: WallTime(5),
+        id: [id; 16],
+    }
+}
+
 fn decision_id(name: &str) -> DecisionId {
     DecisionId(digest(name))
 }
@@ -788,7 +795,7 @@ fn an_acceptance_covers_every_field() -> Outcome {
     assert!(!accepted.is_signed(PrincipalId(digest("other")), first_list(), &nodes));
     assert!(!accepted.is_signed(owner(), decision_id("other"), &nodes));
     let restored = Member {
-        admission: Admission([9; 16]),
+        admission: admission(9),
         ..member(3)
     };
     for list in [
@@ -932,7 +939,7 @@ fn a_list_changes_when_the_new_voters_accept_and_the_old_ones_state() -> Outcome
 fn a_restored_voter_accepts_as_a_new_one() -> Outcome {
     let old = voters(&[1, 2, 3])?;
     let restored = Member {
-        admission: Admission([9; 16]),
+        admission: admission(9),
         ..member(3, VOTER)
     };
     let other_key = Member {
@@ -1226,7 +1233,7 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
     let says = |said| Message::Stated {
         owner,
         finished,
-        admission: Admission([7; 16]),
+        admission: admission(7),
         said,
     };
     let mut all = vec![
@@ -1265,7 +1272,7 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
         Message::Behind {
             owner,
             finished,
-            admission: Admission([7; 16]),
+            admission: admission(7),
         },
         ask(Wants::default()),
         ask(Wants {
@@ -1373,7 +1380,7 @@ fn messages_reproduce_their_vector() -> Outcome {
     }
     assert_eq!(
         Digest::of("vector", &all).to_string(),
-        "blake3:5a1fd1e4c9194924103401f43ef3e690dc25ba0e825f3a5cae22967056d179ca"
+        "blake3:c5ae144f71f9daf1c2f3a942f8a1b1e212bb0c9bd5f40145ce4b1ef49695a84e"
     );
     Ok(())
 }
@@ -1401,7 +1408,7 @@ fn packages_are_named_once_in_order() -> Outcome {
     let stated = Message::Stated {
         owner: owner(),
         finished: first_list(),
-        admission: Admission([7; 16]),
+        admission: admission(7),
         said: Said {
             reads: level
                 .ready
@@ -1460,7 +1467,7 @@ fn what_a_voter_keeps_survives_or_is_refused() -> Outcome {
         since: WallTime(7),
     };
     let done = finished(&x, &[1, 2]);
-    let admission = Admission([3; 16]);
+    let admission = admission(3);
     survives(&own, &own.encode(), OwnRound::decode)?;
     survives(&kept, &kept.encode(), KeptVote::decode)?;
     survives(&done, &done.encode(), Finished::decode)?;
@@ -1477,7 +1484,7 @@ fn what_a_voter_keeps_survives_or_is_refused() -> Outcome {
     ];
     assert_eq!(
         Digest::of("vector", &all.concat()).to_string(),
-        "blake3:c2cede2da38ad67e7e87ecce09d00229e76fb5a85846dc9c31972f1f5c31a0bb"
+        "blake3:73a7dfe7d32f56184f052a996c9e7a49c270662607ed6573c1039eb32581d571"
     );
     // One kind is never read as another.
     for (at, bytes) in all.iter().enumerate() {
@@ -1569,7 +1576,7 @@ fn what_a_voter_signs_reproduces_its_vectors() -> Outcome {
         (
             "acceptance",
             accepted.signature.to_string(),
-            "ed25519:75a628bf8ca56d694955ebbe179d9e849ce62c4482b6e86c4ef03a11899f36b02039ad858a046fe62fd9efab2792740898bc483f6f6177a99090fdb4d4c9c80f",
+            "ed25519:c7861162c18a667a8e3a085d261dc9cc0b9f49058d8c28f2142e137843398798fdf738b0c86b319b72f7bd34f1d7698b942cb28c2cd9d2e2808d897f2b62b709",
         ),
     ] {
         assert_eq!(found, vector, "{what}");

@@ -191,9 +191,6 @@ struct Gathered {
     reads: BTreeMap<Root, BTreeMap<NodeId, SignedReads>>,
     /// Those for this list, after the one with this name.
     accepted_for: Option<(DecisionId, NodeList)>,
-    /// The voters of that list that said another admission before it was wished
-    /// for, and nothing since. The list may know better, so they are asked.
-    doubted: BTreeSet<NodeId>,
     acceptances: BTreeMap<NodeId, Acceptance>,
 }
 
@@ -222,9 +219,9 @@ pub struct Deciding {
     uncarried: BTreeMap<DecisionId, Finished>,
     /// The way down from the end of a list that this node is behind.
     pub descents: BTreeMap<PrincipalId, Descent>,
-    /// The admission that each node last said it has. What it accepted under
-    /// another one counts no more (12). It is not stored, and neither is what a
-    /// node accepted.
+    /// The newest admission that each node said it has. What it accepted under
+    /// an older one counts no more (12). It is not stored, and neither is what
+    /// a node accepted.
     admissions: BTreeMap<NodeId, Admission>,
     /// An entry showed this node that it was put back, and it told nobody of its
     /// new admission yet. Taking an entry sends nothing, so the next answer
@@ -361,11 +358,11 @@ fn is_leaf_carried(engine: &Engine, decision: DecisionId, leaf: &Leaf) -> bool {
 }
 
 impl Deciding {
-    /// Notes that `node` said which admission it has.
-    fn hears_admission_of(&mut self, owner: PrincipalId, node: NodeId) {
-        if let Some(trying) = self.tries.get_mut(&owner) {
-            trying.gathered.doubted.remove(&node);
-        }
+    /// Notes that `node` said which admission it has. A word that was long on
+    /// its way does not take a newer one back.
+    fn hears_admission_of(&mut self, node: NodeId, admission: Admission) {
+        let heard = self.admissions.entry(node).or_insert(admission);
+        *heard = admission.max(*heard);
     }
 
     /// What this node keeps of `owner`. `None` while it lacks the founding.
@@ -655,15 +652,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             ..
         } = message
         {
-            // NOTE(ts): an acceptance may arrive after the word that its voter
-            // was put back, so it is no newer word itself.
-            self.deciding.hears_admission_of(owner, from);
-            let heard = self.deciding.admissions.entry(from);
-            if said.acceptance.is_some() {
-                heard.or_insert(admission);
-            } else {
-                heard.insert_entry(admission);
-            }
+            self.deciding.hears_admission_of(from, admission);
             return self.hears(owner, from, finished, said);
         }
         if let Message::Behind {
@@ -672,8 +661,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             ..
         } = message
         {
-            self.deciding.hears_admission_of(owner, from);
-            self.deciding.admissions.insert(from, admission);
+            self.deciding.hears_admission_of(from, admission);
             let mut step = Step::from(self.brings(owner, from, finished)?);
             // NOTE(ts): it holds what this node lacks. Two that lack what the
             // other holds would ask for ever, so each is asked once.
@@ -690,7 +678,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .tries
                 .get(&owner)
                 .and_then(|trying| trying.wishes.list.as_ref()?.voter(&from))
-                .is_some_and(|member| member.admission != admission);
+                .is_some_and(|member| member.admission < admission);
             if wants_another {
                 step.join(self.go_on(owner)?);
             }
@@ -913,8 +901,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns an error if the journal fails.
     pub fn renew_admission(&mut self) -> Result<Admission, JournalError> {
         self.running()?;
-        let mut admission = Admission([0; 16]);
-        self.env.entropy.fill(&mut admission.0);
+        let mut id = [0; 16];
+        self.env.entropy.fill(&mut id);
+        let admission = self.admission.next(self.env.clock.now(), id);
         self.store(vec![Note {
             name: Admission::NAME.to_vec(),
             value: admission.encode(),
@@ -1874,23 +1863,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 }
                 let gathered = &mut trying.gathered;
                 let has_admission = |member: &Member| {
-                    let now = if member.node == id {
-                        Some(&self.admission)
-                    } else {
-                        self.deciding.admissions.get(&member.node)
-                    };
-                    now.is_none_or(|now| *now == member.admission)
+                    if member.node == id {
+                        return self.admission == member.admission;
+                    }
+                    let now = self.deciding.admissions.get(&member.node);
+                    // NOTE(ts): the owner may know a newer one than this node
+                    // heard of.
+                    now.is_none_or(|now| *now <= member.admission)
                 };
                 if gathered.accepted_for.as_ref() != Some(&(list, nodes.clone())) {
                     gathered.accepted_for = Some((list, nodes.clone()));
                     gathered.acceptances.clear();
-                    let others = nodes.members().iter().filter(|one| one.node != id);
-                    let doubted = others.filter(|one| !has_admission(one));
-                    gathered.doubted = doubted.map(|one| one.node).collect();
                 }
-                let may_have =
-                    |one: &Member| has_admission(one) || gathered.doubted.contains(&one.node);
-                if let Some(voter) = ListChange::left_out(old, nodes, may_have) {
+                if let Some(voter) = ListChange::left_out(old, nodes, has_admission) {
                     trying.wishes.list = None;
                     gathered.accepted_for = None;
                     trying.asked.retain(|_, (_, wants)| wants.accepts.is_none());

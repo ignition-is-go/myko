@@ -18,7 +18,7 @@ use crate::{
     subject::{Payload, Subject, TypeName},
 };
 
-const FOUND_PRINCIPAL: &str = "myko/found-principal/2";
+const FOUND_PRINCIPAL: &str = "myko/found-principal/3";
 const FOUND_THING: &str = "myko/found-thing/1";
 const CHANGE: &str = "myko/change/7";
 const RECEIPT: &str = "myko/receipt/3";
@@ -46,8 +46,8 @@ impl Salt {
 pub struct Millis(pub u64);
 
 /// A node's wall clock, in whole milliseconds since 1970 UTC. It orders
-/// nothing. On an entry it is advisory, and on a receipt it judges expiry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// nothing but the admissions of one node. On an entry it is advisory, and on a receipt it judges expiry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WallTime(pub u64);
 
 /// The command that produced an entry. Entries of one group apply together.

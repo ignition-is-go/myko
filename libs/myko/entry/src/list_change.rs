@@ -33,7 +33,7 @@ impl Acceptance {
         member: &Member,
         mark: &Marked,
     ) -> Vec<u8> {
-        let mut writer = Writer::new("myko/acceptance/1");
+        let mut writer = Writer::new("myko/acceptance/2");
         writer
             .text(&owner.to_string())
             .text(&list.to_string())

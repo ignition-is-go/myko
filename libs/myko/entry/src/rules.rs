@@ -74,7 +74,10 @@ fn member(seed: u8, roles: Roles) -> Member {
         node: node(seed),
         key: key(seed).public(),
         roles,
-        admission: Admission([seed; 16]),
+        admission: Admission {
+            since: WallTime(1),
+            id: [seed; 16],
+        },
     }
 }
 

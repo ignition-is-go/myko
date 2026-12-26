@@ -430,7 +430,10 @@ fn every_message(size: usize) -> Outcome {
             Message::Stated {
                 owner: term.owner,
                 finished: term.list,
-                admission: Admission([7; 16]),
+                admission: Admission {
+                    since: WallTime(1),
+                    id: [7; 16],
+                },
                 said: Said {
                     receipts: Some((statement, parts)),
                     ..Said::default()
@@ -482,7 +485,10 @@ fn every_message(size: usize) -> Outcome {
             Message::Stated {
                 owner: term.owner,
                 finished: term.list,
-                admission: Admission([7; 16]),
+                admission: Admission {
+                    since: WallTime(1),
+                    id: [7; 16],
+                },
                 said: Said {
                     reads: vec![(w.project, stated)],
                     ..Said::default()
@@ -515,7 +521,10 @@ fn strangers(first: usize, count: usize) -> Outcome<NodeList> {
             node: stranger_id(number),
             key: stranger(number).public(),
             roles: EVERY_ROLE,
-            admission: Admission([0; 16]),
+            admission: Admission {
+                since: WallTime(1),
+                id: [0; 16],
+            },
         })
         .collect();
     Ok(NodeList::new(members)?)

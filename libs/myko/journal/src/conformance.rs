@@ -73,7 +73,10 @@ fn fixture() -> Result<Fixture, String> {
             signs: Signs::Votes,
             hosts_proof_page: false,
         },
-        admission: Admission([1; 16]),
+        admission: Admission {
+            since: WallTime(1),
+            id: [1; 16],
+        },
     }])
     .map_err(|error| error.to_string())?;
     let founding = entry(

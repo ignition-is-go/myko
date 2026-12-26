@@ -387,7 +387,13 @@ fn two_voters(
     let founding = founding(&[
         (7, voter.admission()),
         (8, proposer.admission()),
-        (9, Admission([9; 16])),
+        (
+            9,
+            Admission {
+                since: WallTime(1),
+                id: [9; 16],
+            },
+        ),
     ]);
     let (owner, first) = voter
         .found_principal(founding)

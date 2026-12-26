@@ -32,8 +32,14 @@ const C: u8 = 3;
 const D: u8 = 4;
 const E: u8 = 5;
 const NOW: WallTime = WallTime(10);
-const HERE: Admission = Admission([1; 16]);
-const PUT_BACK: Admission = Admission([2; 16]);
+const HERE: Admission = Admission {
+    since: WallTime(1),
+    id: [1; 16],
+};
+const PUT_BACK: Admission = Admission {
+    since: WallTime(2),
+    id: [2; 16],
+};
 
 /// A signature whose voter nobody asks what it signed.
 const MARK: Mark = Mark {

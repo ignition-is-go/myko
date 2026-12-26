@@ -242,8 +242,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let admission = if let Some(admission) = loaded.admission.take() {
             admission
         } else {
-            let mut admission = Admission([0; 16]);
-            env.entropy.fill(&mut admission.0);
+            let mut id = [0; 16];
+            env.entropy.fill(&mut id);
+            let since = env.clock.now();
+            let admission = Admission { since, id };
             journal.commit_noted(
                 Vec::new(),
                 vec![Note {

@@ -527,6 +527,7 @@ mod tests {
     use myko_entry::{
         Admission, Durable, FoundPrincipal, FoundThing, Keypair, Member, NodeList, Opens, Place,
         Placed, Roles, RootKind, RuleSet, Salt, Signer as _, Signs, Starts, Unsigned, Unverified,
+        WallTime,
     };
 
     use super::*;
@@ -566,7 +567,10 @@ mod tests {
                         signs: Signs::Votes,
                         hosts_proof_page: false,
                     },
-                    admission: Admission([0; 16]),
+                    admission: Admission {
+                        since: WallTime(0),
+                        id: [0; 16],
+                    },
                 }])?,
             }),
         )?;

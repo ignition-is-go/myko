@@ -1270,6 +1270,88 @@ fn the_entry_of_a_new_list_comes_last() -> Outcome {
     Ok(())
 }
 
+/// a is the sole voter and b told it its admission. Then the disk of b is put
+/// back, and a does not hear of it. The owner asks a for a list of b alone, with
+/// the admission that b has now. That is the newer one of the two, so a asks b
+/// and decides with what b accepts.
+#[test]
+fn a_list_may_know_a_newer_admission_than_the_proposer() -> Outcome {
+    let (mut w, [a]) = World::with([("a", EVERY_ROLE)])?;
+    let b = newcomer(&mut w, "b")?;
+    let owner = w.owner;
+    let id_b = w.mesh.node(b)?.id();
+    let word = w.mesh.node_mut(b)?.catch_up(owner)?;
+    talk(&mut w, b, word, &[a, b])?;
+    w.mesh.node_mut(b)?.renew_admission()?;
+    let nodes = NodeList::new(vec![w.mesh.member(b, EVERY_ROLE)?])?;
+    let mut step = w.mesh.node_mut(a)?.change_list(owner, nodes)?;
+    let (_, ask) = step.send.pop().ok_or("a asks b")?;
+    assert!(step.outcomes.is_empty());
+    let answer = answered(&mut w, b, a, ask)?;
+    let heard = w.mesh.node_mut(a)?.answer(id_b, answer)?;
+    let is_decided = |one: &Learned| matches!(one, Learned::Decided { .. });
+    assert!(heard.outcomes.iter().any(is_decided), "{heard:?}");
+    Ok(())
+}
+
+/// The disk of b goes back over many starts. So it counts fewer starts than when
+/// b spoke before, and its new admission is the newer one all the same. A word
+/// from before that comes last takes nothing back.
+#[test]
+fn a_word_from_before_the_disk_went_back_is_the_older_one() -> Outcome {
+    let (mut w, [a]) = World::with([("a", EVERY_ROLE)])?;
+    let b = newcomer(&mut w, "b")?;
+    let owner = w.owner;
+    let id_b = w.mesh.node(b)?.id();
+    w.mesh.advance(1);
+    w.mesh.node_mut(b)?.renew_admission()?;
+    let copy = w.mesh.snapshot(b)?;
+    for _ in 0..5 {
+        w.mesh.restart(b)?;
+    }
+    w.mesh.advance(1);
+    w.mesh.node_mut(b)?.renew_admission()?;
+    let before = w.mesh.member(b, EVERY_ROLE)?;
+    let mut said = w.mesh.node_mut(b)?.catch_up(owner)?.send;
+    let (_, old_word) = said.pop().ok_or("b tells a")?;
+    let _ = w.mesh.node_mut(a)?.answer(id_b, old_word.clone())?;
+
+    w.mesh.roll_back(b, copy)?;
+    w.mesh.advance(1);
+    w.mesh.node_mut(b)?.renew_admission()?;
+    let now = w.mesh.member(b, EVERY_ROLE)?;
+    assert!(now.admission > before.admission);
+    let mut said = w.mesh.node_mut(b)?.catch_up(owner)?.send;
+    let (_, new_word) = said.pop().ok_or("b tells a")?;
+    let _ = w.mesh.node_mut(a)?.answer(id_b, new_word)?;
+    let _ = w.mesh.node_mut(a)?.answer(id_b, old_word)?;
+
+    // A list with what b had before is refused at once.
+    let old = NodeList::new(vec![before])?;
+    let step = w.mesh.node_mut(a)?.change_list(owner, old)?;
+    let is_replaced = |one: &Learned| {
+        matches!(
+            one,
+            Learned::Refused(ProposalRefused::Decision(DecisionRefused::List(
+                ListRefused::AdmissionReplaced(node)
+            ))) if *node == id_b
+        )
+    };
+    assert!(step.outcomes.iter().any(is_replaced), "{step:?}");
+    assert!(step.send.is_empty());
+    // One with what it has now is decided.
+    let mut step = w
+        .mesh
+        .node_mut(a)?
+        .change_list(owner, NodeList::new(vec![now])?)?;
+    let (_, ask) = step.send.pop().ok_or("a asks b")?;
+    let answer = answered(&mut w, b, a, ask)?;
+    let heard = w.mesh.node_mut(a)?.answer(id_b, answer)?;
+    let is_decided = |one: &Learned| matches!(one, Learned::Decided { .. });
+    assert!(heard.outcomes.iter().any(is_decided), "{heard:?}");
+    Ok(())
+}
+
 /// A voter that stays on the list accepted the new one, and then its disk was
 /// put back. The acceptance is void. The change is given up only when too few
 /// voters of the new list are left.

@@ -8,7 +8,7 @@ use myko_entry::{
     Admission, Content, Delivery, Durable, Entry, FoundPrincipal, FoundThing, KeylessId, Keypair,
     Link, Malformed, Member, NodeId, NodeList, Opens, Place, Placed, PrincipalId, PublicKey, Roles,
     Root, RootKind, RuleSet, Salt, Signer as _, Signs, Starts, TypeName, Unsigned, Unsound,
-    Unverified, stored, stored::StoredRefused,
+    Unverified, WallTime, stored, stored::StoredRefused,
 };
 
 type Outcome = Result<(), Box<dyn Error>>;
@@ -27,7 +27,10 @@ fn member(seed: u8) -> Member {
         node: NodeId::of_first_key(&key(seed).public()),
         key: key(seed).public(),
         roles: VOTER,
-        admission: Admission([seed; 16]),
+        admission: Admission {
+            since: WallTime(1),
+            id: [seed; 16],
+        },
     }
 }
 
@@ -237,7 +240,11 @@ fn flip_in(bytes: &[u8], within: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
     let last = flipped
         .get_mut(at.saturating_add(within.len()).saturating_sub(1))
         .ok_or("empty window")?;
-    *last ^= 1;
+    // A hash ends in a digit of 16, and stays one.
+    *last = match *last {
+        b'a' | b'f' => b'0',
+        other => other ^ 1,
+    };
     Ok(flipped)
 }
 
