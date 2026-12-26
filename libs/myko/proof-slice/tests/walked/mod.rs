@@ -17,7 +17,7 @@ use myko_entry::{
     Root, Scope, Signer, Statement,
 };
 use myko_journal::{Journal, MemoryJournal};
-use myko_node::{Awaiting, Gap, Node, Verdict};
+use myko_node::{Awaiting, Gap, Node, Standing, Verdict};
 use myko_proof_slice::{
     Mesh, Outcome, Who,
     plain::{Plain, plain_with},
@@ -80,6 +80,61 @@ fn copied(set: &[Durable], roots: &[Root]) -> (Vec<Durable>, BTreeSet<EntryId>) 
     (copied, of_the_roots)
 }
 
+/// The offers to lend, and what takes each back, by its own signer in the same
+/// chain.
+fn offers(history: &History) -> (BTreeSet<EntryId>, BTreeMap<EntryId, EntryId>) {
+    let offers: BTreeSet<EntryId> = history
+        .made
+        .iter()
+        .filter(|made| made.name.contains(": lending"))
+        .map(|made| made.entry.header().id())
+        .collect();
+    let mut withdrawn = BTreeMap::new();
+    for made in &history.made {
+        // What was filled in badly does not open.
+        if let Ok(Opened::Content(Content::Statement(statement))) = made.entry.open()
+            && let Statement::Removal(removal) = *statement
+        {
+            let Removed::Statement(removed) = removal.removes;
+            if offers.contains(&removed) {
+                withdrawn.insert(made.entry.header().id(), removed);
+            }
+        }
+    }
+    (offers, withdrawn)
+}
+
+/// Whether both nodes say that an entry waits for one sign-in, which `whole`
+/// cannot judge either, and the walker names it. The chain of an owner's node
+/// has a hole there, so no walk gives the sign-in.
+fn is_beyond(
+    whole: &Standing,
+    walker: &Standing,
+    sign_in: impl Fn(&EntryId) -> Outcome<Option<Standing>>,
+    gaps: &BTreeMap<Root, Vec<Gap>>,
+) -> Outcome<bool> {
+    Ok(match walker.verdict {
+        Verdict::Pending(Awaiting::Statement(on)) if whole.verdict == walker.verdict => {
+            sign_in(&on)?.is_some_and(|sign_in| !sign_in.in_chain)
+                && gaps.values().flatten().any(|gap| *gap == Gap::SignIn(on))
+        }
+        _ => false,
+    })
+}
+
+/// Gives each source the disk of a receiver, and the walker an empty one.
+fn begin(mesh: &mut Mesh, sources: [(Who, Who); 2], walker: Who, roots: &[Root]) -> Outcome {
+    for (who, from) in sources {
+        let held = mesh.snapshot(from)?;
+        mesh.roll_back(who, held)?;
+    }
+    mesh.roll_back(walker, MemoryJournal::new())?;
+    for root in roots {
+        mesh.node_mut(walker)?.want(*root, [Part::All])?;
+    }
+    Ok(())
+}
+
 pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec<String>> {
     let [whole, some, walker] = *history.cast.get(..3).ok_or("the owner's nodes")? else {
         return Err("three nodes of the owner".into());
@@ -91,33 +146,9 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
     let roots: Vec<Root> = history.roots.iter().copied().take(OWNED).collect();
     let sessions: Vec<EntryId> = history.sessions.iter().map(|(id, ..)| *id).collect();
     let providers = history.providers.clone();
-    let offers: BTreeSet<EntryId> = history
-        .made
-        .iter()
-        .filter(|made| made.name.contains(": lending"))
-        .map(|made| made.entry.header().id())
-        .collect();
-    // What takes back such an offer, by its own signer in the same chain.
-    let mut withdrawn: BTreeMap<EntryId, EntryId> = BTreeMap::new();
-    for made in &history.made {
-        if let Opened::Content(Content::Statement(statement)) = made.entry.open()?
-            && let Statement::Removal(removal) = *statement
-        {
-            let Removed::Statement(removed) = removal.removes;
-            if offers.contains(&removed) {
-                withdrawn.insert(made.entry.header().id(), removed);
-            }
-        }
-    }
+    let (offers, withdrawn) = offers(history);
     let mesh = &mut history.w.mesh;
-    for (who, from) in [(whole, one), (some, partial)] {
-        let held = mesh.snapshot(from)?;
-        mesh.roll_back(who, held)?;
-    }
-    mesh.roll_back(walker, MemoryJournal::new())?;
-    for root in &roots {
-        mesh.node_mut(walker)?.want(*root, [Part::All])?;
-    }
+    begin(mesh, [(whole, one), (some, partial)], walker, &roots)?;
     let mut failures = Vec::new();
     for _ in 0..dice.below(8) {
         let from = dice.pick(&[whole, some])?;
@@ -165,18 +196,11 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
         let is_surer = waits_for.map(is_nowhere).transpose()? == Some(true);
         let lacks = said.as_ref().and_then(|said| said.lacks);
         let is_unsure = lacks.map(is_of_a_stranger).transpose()? == Some(true);
-        // The source holds a sign-in that it cannot judge itself, since the
-        // chain of an owner's node has a hole there. No walk gives it. Both say
-        // that the entry waits for that sign-in, and the walker names it.
         let is_beyond_the_source = match (&of_the_source, &said) {
-            (Some(theirs), Some(ours)) if theirs.verdict == ours.verdict => match ours.verdict {
-                Verdict::Pending(Awaiting::Statement(on)) => {
-                    let session = mesh.node(whole)?.standing_of(&on)?;
-                    session.is_some_and(|session| !session.in_chain)
-                        && gaps.values().flatten().any(|gap| *gap == Gap::SignIn(on))
-                }
-                _ => false,
-            },
+            (Some(theirs), Some(ours)) => {
+                let sign_in = |on: &EntryId| Ok(mesh.node(whole)?.standing_of(on)?);
+                is_beyond(theirs, ours, sign_in, &gaps)?
+            }
             _ => false,
         };
         let takes_back_an_unseen_offer = match withdrawn.get(id) {

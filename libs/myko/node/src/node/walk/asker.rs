@@ -938,13 +938,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut headers = Headers::default();
         // NOTE(ts): also of a chain that only a receipt names here. A header of
         // it can come outside a walk, before what says who signs it, and it is
-        // a gap until a source says what it is outside of.
+        // a gap until a source says what it is outside of. A receipt can name a
+        // chain of another root. What is held there is told nobody.
         let mut told = self.told_chains(root);
         told.extend(self.engine.reported(root).map(|head| head.chain));
+        let is_of_the_root =
+            |id: &EntryId| self.engine.kept(id).is_some_and(|kept| kept.root == *root);
         for chain in &told {
             let fork = self.engine.fork_point(chain);
             for spots in &spots {
-                for (number, id) in self.unexplained(spots, chain) {
+                for (number, id) in self
+                    .unexplained(spots, chain)
+                    .filter(|(_, id)| is_of_the_root(id))
+                {
                     headers.add(*chain, fork, number, id);
                 }
             }

@@ -2004,7 +2004,7 @@ Histories 0 to 59,999 ended with no disagreement (measured), in 35,413,610 deliv
 
 Rows S556 to S587 came with undo for a person. All 32 rules were broken alone, with the random histories switched off, and each made a test fail (measured). The other rows with an S and the counts beside them were measured before this branch took in rounds, undo and removals that are named.
 
-Rows S588 to S611 came when walks and sign-ins were joined. All 24 rules were broken alone, with the random histories switched off, and each made a test fail (measured). The plain function was broken in two of them too, for time and for forks, and the random histories failed each time. Before that the histories never had one voter confirm an entry past a fork, so the break of the second passed 200 of them. Now a copy of a key signs beside an entry that a voter has just confirmed. The first 3,000 histories of that kind failed in 9. Three of them showed the fault that row S607 holds.
+Rows S588 to S612 came when walks and sign-ins were joined. All 25 rules were broken alone, and each made a test fail (measured). The random histories were switched off, save for the last row. The plain function was broken in two of them too, for time and for forks, and the random histories failed each time. Before that the histories never had one voter confirm an entry past a fork, so the break of the second passed 200 of them. Now a copy of a key signs beside an entry that a voter has just confirmed. The first 3,000 histories of that kind failed in 9. Three of them showed the fault that row S607 holds.
 
 | # | Crate | What was broken | What failed |
 | --- | --- | --- | --- |
@@ -2032,6 +2032,7 @@ Rows S588 to S611 came when walks and sign-ins were joined. All 24 rules were br
 | S609 | myko-node | Fork: one voter is enough in the chain of a voter that signs in | `the_chain_of_a_voter_needs_a_majority_though_its_key_signs_in` (`tests/sessions.rs`) |
 | S610 | myko-node | Walk: a header in a chain that only a receipt names is not asked about | `a_header_in_a_chain_that_only_a_receipt_names_is_asked_about` (`tests/walk_sign_ins.rs`) |
 | S611 | myko-node | Walk: what the last step names is not asked about | `a_header_of_a_browser_that_counts_at_the_end_of_a_walk_is_asked_about` (`tests/walk_sign_ins.rs`) |
+| S612 | myko-node | Walk: an ask names a header of another root that a receipt names here | `whatever_is_drawn_a_walk_costs_what_its_rule_says` (`tests/walk_hostile.rs`, random) |
 
 These 34 rules were broken alone against the code after that, and each made a rule test in `tests/sessions.rs` fail (measured). Eight passed at first, and a test was added for each. The last row was found by a random history and not by a test.
 
