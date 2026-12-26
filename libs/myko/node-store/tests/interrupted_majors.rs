@@ -29,11 +29,11 @@ fn folder(name: &str) -> PathBuf {
 type Write<'a> = (&'a str, &'a str, &'a str, Option<(&'a str, &'a str)>);
 
 /// Leaves in `folder` what a crash in the middle of the command `tx` does:
-/// `writes`, each of a package at major 1, and that they are of a command.
-fn cut(folder: &Path, tx: &str, writes: &[Write<'_>]) {
+/// `writes`, each of a package at `major`, and that they are of a command.
+fn cut(folder: &Path, tx: &str, major: u32, writes: &[Write<'_>]) {
     let reads = Reads::opaque()
-        .reading("fixture-notes", 1)
-        .reading("fixture-unread", 1);
+        .reading("fixture-notes", major)
+        .reading("fixture-unread", major);
     let (mut node, root) = common::node_of(folder, reads);
     let mut group = [0; 16];
     group[..tx.len()].copy_from_slice(tx.as_bytes());
@@ -62,7 +62,7 @@ fn cut(folder: &Path, tx: &str, writes: &[Write<'_>]) {
             },
         );
         let draft = Draft {
-            ty: TypeName::new(package, *ty, 1),
+            ty: TypeName::new(package, *ty, major),
             subject: Subject::Entity((*id).into()),
             edit,
             authority: Authority::Relaxed,
@@ -110,6 +110,7 @@ fn a_command_in_parts_is_listed_and_undone_after_a_raise() {
     cut(
         &folder,
         "cut",
+        1,
         &[
             ("fixture-notes", "Ranked", "a", Some(("rank", "8"))),
             ("fixture-notes", "Plain", "a", None),
@@ -126,6 +127,8 @@ fn a_command_in_parts_is_listed_and_undone_after_a_raise() {
                 && health(&found).contains("Cut ("),
             "{found}"
         );
+        let listed = three.ask(&json!({ "do": "interrupted" })).unwrap();
+        assert_eq!(listed, json!({ "cut": ["Plain a", "Ranked a"] }));
         three.close();
     }
     three.open(&folder);
@@ -134,6 +137,35 @@ fn a_command_in_parts_is_listed_and_undone_after_a_raise() {
     let found = three.open(&folder);
     assert_eq!(found["rows"]["Ranked"]["a"], rank(7));
     assert_eq!(found["rows"]["Plain"]["a"], plain);
+    three.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The type is of another package since. The row is listed under the name that
+/// the history has for it, which is not that of the type here.
+#[test]
+fn a_command_in_parts_names_a_row_whose_type_moved() {
+    let folder = folder("moved");
+    let mut two = Running::start(Build::Two);
+    two.open(&folder);
+    two.edit("first", "Tag", &json!({ "id": "a", "label": "l" }), false)
+        .unwrap();
+    two.close();
+    let label = ("label", "\"cut\"");
+    cut(
+        &folder,
+        "cut",
+        2,
+        &[("fixture-notes", "Tag", "a", Some(label))],
+    );
+    let mut three = Running::start(Build::Three);
+    let found = three.open(&folder);
+    assert_eq!(found["rows"]["Tag"]["a"]["label"], "cut");
+    let listed = three.ask(&json!({ "do": "interrupted" })).unwrap();
+    assert_eq!(listed, json!({ "cut": ["fixture-notes/Tag a"] }));
+    // As for any change from before the move.
+    let why = three.undo("cut", "back").unwrap_err();
+    assert!(why.contains("is fixture-tags/Tag now"), "{why}");
     three.close();
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -147,12 +179,14 @@ fn a_removed_row_that_this_build_does_not_read_stops_nothing_of_a_start() {
     cut(
         &folder,
         "removes",
+        1,
         &[("fixture-unread", "Loose", "a", None)],
     );
     let title = ("title", "\"cut\"");
     cut(
         &folder,
         "edits",
+        1,
         &[("fixture-notes", "Plain", "a", Some(title))],
     );
     common::write_row(

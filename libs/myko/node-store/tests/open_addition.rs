@@ -44,6 +44,9 @@ major 1
 
 at 1, added 1
 not released
+stored EditedRow
+  id: string
+  value: i64
 stored Label
   id: string
   taskId: string

@@ -47,6 +47,9 @@ major 2
 
 at 2
 not released
+stored EditedRow
+  id: string
+  value: i64
 stored Task
   id: string
   title: string?
