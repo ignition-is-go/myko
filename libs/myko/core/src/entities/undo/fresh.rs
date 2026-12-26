@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use super::{TransactionUndo, UndoHistoryBoundary, ensured::Ensured, failure};
+use super::{Around, TransactionUndo, UndoHistoryBoundary, failure};
 use crate::{
     command::{CommandContext, CommandError},
     identity::UserId,
@@ -21,7 +21,7 @@ use crate::{
 /// What a caller read and relies on.
 pub(super) struct Relies<'a> {
     pub histories: Vec<&'a TransactionHistory>,
-    pub ensured: Option<&'a Ensured>,
+    pub around: Option<&'a Around>,
     /// It read which transactions of this user are the latest.
     pub latest_of: Option<UserId>,
 }
@@ -56,8 +56,8 @@ impl Relies<'_> {
                         .any(|change| written.rows.contains(&change.key))
             })
             || self
-                .ensured
-                .is_some_and(|ensured| ensured.is_outdated(server, &self.histories, written))
+                .around
+                .is_some_and(|around| around.is_outdated(server, &self.histories, written))
     }
 
     /// Each changed row as the transactions left it and as they found it, and
@@ -69,7 +69,12 @@ impl Relies<'_> {
             .flat_map(|change| [Some(&change.last), change.before.as_ref()])
             .flatten()
             .filter_map(|event| server.parse_item(&event.item_type, event.item.clone()))
-            .chain(self.ensured.into_iter().flat_map(Ensured::rows).cloned())
+            .chain(
+                self.around
+                    .into_iter()
+                    .flat_map(|around| around.ensured.rows())
+                    .cloned(),
+            )
             .collect()
     }
 }

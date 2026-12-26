@@ -4481,11 +4481,10 @@ impl MykoServerContext {
             .map_or_else(Vec::new, |partitions| partitions.closes_with(entity_type))
     }
 
-    /// Whether `item` is kept in the partition `key`, by its own fields.
-    pub(crate) fn is_keyed_to(&self, item: &Arc<dyn AnyItem>, key: &str) -> bool {
+    /// The partition that `item` is kept in by its own fields.
+    pub(crate) fn keyed_to(&self, item: &Arc<dyn AnyItem>) -> Option<PartitionKey> {
         self.partitions()
             .and_then(|partitions| partitions.key_of(item))
-            .is_some_and(|found| found.as_str() == key)
     }
 
     /// The transaction id of the root mutation being applied on this thread,

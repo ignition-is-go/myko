@@ -1406,6 +1406,126 @@ pub fn live_field_diffs_coalesce_writes_and_keep_deleted_entity_fields() -> anyh
     Ok(())
 }
 
+pub fn an_undo_leaves_what_another_node_wrote() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let peers = fixture.server.peer_rows();
+    let show = |event: MEvent| -> anyhow::Result<()> {
+        let shown = peers.show(&[event], |_, _| false)?;
+        anyhow::ensure!(shown.shown == 1, "{shown:?}");
+        Ok(())
+    };
+    fixture.seed()?;
+    let node = |id: &str, scene: &str, name: &str| UndoNode {
+        id: id.into(),
+        scene_id: scene.into(),
+        name: name.into(),
+    };
+    let undo = |tx: &str, by: &str| -> Result<usize, String> {
+        UndoTransaction {
+            transaction_id: tx.into(),
+        }
+        .execute(fixture.context("alice", by))
+        .map(|undone| undone.events_applied)
+        .map_err(|error| error.message)
+    };
+    let flush = || fixture.backend.flush().map_err(anyhow::Error::msg);
+    let blocked = |tx: &str, by: &str| -> anyhow::Result<bool> {
+        let page = GetUndoTransactions { limit: 50 }
+            .execute(fixture.context("alice", by))
+            .map_err(command_error)?;
+        let entry = page
+            .entries
+            .iter()
+            .find(|entry| &*entry.transaction_id == tx);
+        let entry = entry.ok_or_else(|| anyhow::anyhow!("{tx} is not listed"))?;
+        Ok(entry.blocked_reason.is_some())
+    };
+
+    // It put a node in a scene that alice made.
+    fixture
+        .context("alice", "make")
+        .emit_set(&UndoScene {
+            id: "new".into(),
+            name: "new".into(),
+        })
+        .map_err(command_error)?;
+    flush()?;
+    let theirs = node("theirs", "new", "theirs");
+    show(MEvent::from_item(&theirs, MEventType::SET, "peer"))?;
+    let undone = undo("make", "undo-make");
+    anyhow::ensure!(
+        matches!(&undone, Err(why) if why.contains("newer dependent UndoNode:theirs")),
+        "{undone:?}"
+    );
+    anyhow::ensure!(blocked("make", "list-make")?);
+    anyhow::ensure!(fixture.node("theirs")?.name == "theirs");
+    show(MEvent::from_item(&theirs, MEventType::DEL, "peer"))?;
+    let undone = undo("make", "undo-make-2");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+
+    // It wrote over what alice wrote, and made what she deleted once more.
+    for (tx, id, is_deletion) in [("rename", "a", false), ("delete", "b", true)] {
+        let ctx = fixture.context("alice", tx);
+        if is_deletion {
+            ctx.emit_del(&node(id, "scene", id))
+                .map_err(command_error)?;
+        } else {
+            ctx.emit_set(&node(id, "scene", "hers"))
+                .map_err(command_error)?;
+        }
+        drop(ctx);
+        flush()?;
+        let theirs = node(id, "scene", "theirs");
+        show(MEvent::from_item(&theirs, MEventType::SET, "peer"))?;
+        anyhow::ensure!(blocked(tx, &format!("list-{tx}"))?);
+        let undone = undo(tx, &format!("undo-{tx}"));
+        anyhow::ensure!(
+            matches!(&undone, Err(why) if why.contains("no recorded edit")),
+            "{undone:?}"
+        );
+        anyhow::ensure!(fixture.node(id)?.name == "theirs");
+    }
+    // It removed what alice wrote.
+    let theirs = node("a", "scene", "theirs");
+    show(MEvent::from_item(&theirs, MEventType::DEL, "peer"))?;
+    let undone = undo("rename", "undo-rename-2");
+    anyhow::ensure!(undone.is_err(), "{undone:?}");
+    anyhow::ensure!(fixture.node("a").is_err());
+    Ok(())
+}
+
+/// What the history says is gone, however often it went and came.
+pub fn a_row_that_is_gone_is_found_once() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let gone = || -> anyhow::Result<Vec<String>> {
+        fixture.backend.flush().map_err(anyhow::Error::msg)?;
+        let gone = fixture
+            .provider
+            .gone_without_command(UndoScene::ENTITY_NAME_STATIC, 0, None)
+            .map_err(anyhow::Error::msg)?;
+        gone.iter()
+            .map(|row| {
+                let id = row.last.item.get("id").and_then(|id| id.as_str());
+                id.map(Into::into).ok_or_else(|| anyhow::anyhow!("no id"))
+            })
+            .collect()
+    };
+    let scene = |id: &str| UndoScene {
+        id: id.into(),
+        name: id.into(),
+    };
+    for _ in 0..2 {
+        for id in ["away", "back"] {
+            fixture.server.set(&scene(id))?;
+            fixture.server.del(&scene(id))?;
+        }
+    }
+    fixture.server.set(&scene("back"))?;
+    let found = gone()?;
+    anyhow::ensure!(found == ["away"], "{found:?}");
+    Ok(())
+}
+
 /// Gives the name of every case to the macro `$run`.
 #[macro_export]
 macro_rules! for_each_undo_case {
@@ -1471,6 +1591,15 @@ macro_rules! for_each_undo_case {
             a_deletion_that_takes_a_row_that_nothing_stores_is_undone
             rows_that_nothing_stores_go_with_a_creation
             an_undo_of_a_deletion_waits_for_what_goes_with_it
+            an_undo_asks_the_history_as_often_for_many_rows_as_for_one
+            a_deletion_in_a_range_loses_only_what_went_with_it
+            a_room_that_a_person_wrote_in_is_not_closed_by_an_undo
+            a_room_that_only_the_server_wrote_in_goes_with_its_creation
+            what_a_person_writes_in_a_room_while_its_undo_reads_is_kept
+            a_write_in_a_room_that_an_undo_is_closing_is_refused
+            a_removal_of_what_a_creation_made_is_a_later_change
+            an_undo_leaves_what_another_node_wrote
+            a_row_that_is_gone_is_found_once
         }
     };
 }

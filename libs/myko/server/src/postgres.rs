@@ -399,10 +399,14 @@ impl myko::server::HistoryReplayProvider for PostgresHistoryReplayProvider {
         &self,
         item_type: &str,
         after: i64,
-        is_closed: bool,
+        closed_at: Option<i64>,
     ) -> Result<Vec<myko::server::GoneRow>, String> {
         PostgresHistoryStore::new(self.config.clone())?
-            .gone_without_command(item_type, after, is_closed)
+            .gone_without_command(item_type, after, closed_at)
+    }
+
+    fn written_by_person(&self, rows: &[myko::server::EnsuredRow]) -> Result<Vec<bool>, String> {
+        PostgresHistoryStore::new(self.config.clone())?.written_by_person(rows)
     }
 
     fn subscribe_history(

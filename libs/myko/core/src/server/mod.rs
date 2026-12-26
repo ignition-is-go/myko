@@ -95,8 +95,8 @@ pub use proposed_state::{
     MutationReplacement, MutationRewriterRegistration, MutationValidatorRegistration, ProposedState,
 };
 pub use transaction_history::{
-    EnsuredRow, GoneRow, RowChange, Seen, SinceMade, TransactionChange, TransactionHistory,
-    UserTransaction,
+    EnsuredRow, GoneRow, OnlyServer, RowChange, RowWrite, Seen, SinceMade, TransactionChange,
+    TransactionHistory, UserTransaction,
 };
 pub(crate) use write_authority::{
     AdmittedRow, WriterScope, affects_access, authorize_rows, current_writer,

@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{UndoReadContext, failure};
+use super::{UndoReadContext, failure, keyed::Keyed};
 use crate::{
     command::CommandError,
     item::AnyItem,
@@ -22,7 +22,7 @@ use crate::{
 
 pub(super) type Item = Arc<dyn AnyItem>;
 
-fn key(row: &Item) -> HistoryEntityKey {
+pub(super) fn key(row: &Item) -> HistoryEntityKey {
     HistoryEntityKey::new(row.entity_type(), row.id())
 }
 
@@ -70,11 +70,11 @@ pub(super) fn as_ensured(server: &MykoServerContext, row: &Item, until: i64) -> 
         })
 }
 
-/// The ensured rows of every parent that `histories` created, and the ones
-/// that `histories` changed themselves.
-fn found(server: &MykoServerContext, histories: &[&TransactionHistory]) -> Vec<Item> {
-    let changes = || histories.iter().flat_map(|history| &history.changes);
-    let created: HashSet<_> = changes()
+/// The rows that `histories` created.
+pub(super) fn created<'a>(histories: &[&'a TransactionHistory]) -> HashSet<&'a HistoryEntityKey> {
+    histories
+        .iter()
+        .flat_map(|history| &history.changes)
         .filter(|change| {
             change
                 .before
@@ -82,7 +82,14 @@ fn found(server: &MykoServerContext, histories: &[&TransactionHistory]) -> Vec<I
                 .is_none_or(|before| before.change_type == MEventType::DEL)
         })
         .map(|change| &change.key)
-        .collect();
+        .collect()
+}
+
+/// The ensured rows of every parent that `histories` created, and the ones
+/// that `histories` changed themselves.
+fn found(server: &MykoServerContext, histories: &[&TransactionHistory]) -> Vec<Item> {
+    let changes = || histories.iter().flat_map(|history| &history.changes);
+    let created = created(histories);
     let mut rows = Vec::new();
     for (kind, dependencies) in ensured_types(server) {
         if !created.iter().any(|parent| {
@@ -138,14 +145,12 @@ impl Ensured {
             .iter()
             .map(|history| history.transaction_id.clone())
             .collect();
-        let mut stored = Vec::new();
-        for row in &rows {
-            if let Some(ensured) = as_ensured(&server, row, i64::MAX)
-                && !stored.contains(&ensured)
-            {
-                stored.push(ensured);
-            }
-        }
+        let stored: Vec<_> = rows
+            .iter()
+            .filter_map(|row| as_ensured(&server, row, i64::MAX))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
         let since = history
             .edits_since_made(user, &stored, &among)
             .map_err(|error| failure(ctx, error))?;
@@ -176,11 +181,11 @@ impl Ensured {
     }
 }
 
-/// Which transactions are reversed, and what is known of the rows that
-/// `ensure_for` made.
+/// Which transactions are reversed, and what is known of the rows around them.
 #[derive(Clone, Copy)]
 pub(super) struct Reversed<'a> {
     pub(super) ensured: &'a Ensured,
+    pub(super) keyed: &'a Keyed,
     pub(super) transactions: &'a [Arc<str>],
 }
 

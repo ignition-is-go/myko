@@ -3,6 +3,7 @@ use std::sync::Arc;
 mod dependencies;
 mod ensured;
 mod fresh;
+mod keyed;
 mod lost;
 
 use crate::{
@@ -11,7 +12,7 @@ use crate::{
     item::AnyItem,
     prelude::*,
     server::{HistoryEntityKey, Replacement, ReversalPlan, TransactionHistory, UntilStored},
-    store::transactions::Watch,
+    store::transactions::{Watch, Written},
     wire::MEventType,
 };
 
@@ -113,7 +114,7 @@ impl CommandHandler for UndoTransaction {
             },
             |(history, around)| fresh::Relies {
                 histories: vec![history],
-                ensured: Some(&around.ensured),
+                around: Some(around),
                 latest_of: None,
             },
             |(history, around)| reverse(ctx, &user, history, &around),
@@ -159,7 +160,7 @@ pub fn undo_latest_matching(
         &mut before_undo,
         |found| fresh::Relies {
             histories: found.iter().map(|(history, _)| history).collect(),
-            ensured: found.as_ref().map(|(_, around)| &around.ensured),
+            around: found.as_ref().map(|(_, around)| around),
             latest_of: Some(user.clone()),
         },
         |found| match found {
@@ -255,6 +256,7 @@ fn fresh_history(
 /// What the history says of rows that no transaction to reverse has written.
 struct Around {
     ensured: ensured::Ensured,
+    keyed: keyed::Keyed,
     lost: lost::Lost,
 }
 
@@ -266,8 +268,21 @@ impl Around {
         let lost = lost::Lost::read(ctx, histories)?;
         Ok(Self {
             ensured: ensured::Ensured::read(ctx, histories)?,
+            keyed: keyed::Keyed::read(ctx, histories)?,
             lost,
         })
+    }
+
+    /// Whether `written`, or a row that is there only now, can change what was
+    /// read.
+    fn is_outdated(
+        &self,
+        server: &crate::server::MykoServerContext,
+        histories: &[&TransactionHistory],
+        written: &Written,
+    ) -> bool {
+        self.ensured.is_outdated(server, histories, written)
+            || self.keyed.is_outdated(server, histories, written)
     }
 }
 
@@ -283,6 +298,7 @@ fn reverse(
         prepare_changes_with(ctx, &history, |_, last| server.admitted_row(last), None)?;
     let reversed = ensured::Reversed {
         ensured: &around.ensured,
+        keyed: &around.keyed,
         transactions: std::slice::from_ref(&history.transaction_id),
     };
     reversed.drop_ensured(server, &mut changes);

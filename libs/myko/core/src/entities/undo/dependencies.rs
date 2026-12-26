@@ -153,6 +153,9 @@ pub(super) fn validate(
         }
     }
     for parent in deletes {
+        for row in reversed.keyed.in_the_way(server, parent) {
+            require_planned(ctx, server, &planned, row.entity_type(), &row.id())?;
+        }
         for graph in server
             .graphs()
             .into_iter()

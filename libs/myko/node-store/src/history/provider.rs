@@ -12,8 +12,9 @@ use myko::{
     item::ItemParseFn,
     server::{
         CommittedHistoryEvent, EnsuredRow, GoneRow, HandlerRegistry, HistoryEntityKey,
-        HistoryFilter, HistoryPage, HistoryReplayProvider, HistorySubscription, RowChange, Seen,
-        SinceMade, TransactionChange, TransactionHistory, UserTransaction, history_storage_types,
+        HistoryFilter, HistoryPage, HistoryReplayProvider, HistorySubscription, OnlyServer,
+        RowChange, RowWrite, Seen, SinceMade, TransactionChange, TransactionHistory,
+        UserTransaction, history_storage_types,
     },
     store::StoreRegistry,
     wire::{MEvent, QueryWindow},
@@ -306,18 +307,60 @@ impl Reading<'_> {
         Ok(is_gone)
     }
 
-    /// The rows of the type `name` that are gone since entry `after`.
-    fn gone(&mut self, name: &str, after: u64, is_closed: bool) -> Result<Vec<GoneRow>, String> {
-        let mut found = Vec::new();
-        for id in self.view.ids(name)? {
-            if let Some(place) = self.view.newest(name, &id, u64::MAX)?
-                && if place.number > after {
-                    place.removal && place.user.is_empty()
-                } else {
-                    is_closed && !place.removal
+    /// Whether a person wrote `row` since it was made.
+    fn is_by_person(&self, row: &EnsuredRow) -> Result<bool, String> {
+        let until = u64::try_from(row.until).unwrap_or(0);
+        let mut removals = Vec::new();
+        for parent in &row.parents {
+            let (ty, id) = (&parent.item_type, &parent.item_id);
+            self.view.changes(ty, id, 0, until, |place| {
+                if place.removal {
+                    removals.push(row_id(place.number));
                 }
+                Ok(true)
+            })?;
+        }
+        let mut only_server = OnlyServer::new(removals);
+        let mut seen = Seen::GoOn;
+        let (ty, id) = (&row.key.item_type, &row.key.item_id);
+        self.view.changes(ty, id, 0, until, |place| {
+            seen = only_server.see(RowWrite {
+                revision: row_id(place.number),
+                is_removal: place.removal,
+                by_person: place.is_by_person(),
+                is_cancelled: self.view.is_compensated(&place)?,
+            });
+            Ok(seen == Seen::GoOn)
+        })?;
+        Ok(seen == Seen::InTheWay)
+    }
+
+    /// The rows of the type `name` that were removed since entry `after`, and
+    /// the ones that nothing changed since entry `closed_at`. Only the latter
+    /// need a look at every row of the type.
+    fn gone(
+        &mut self,
+        name: &str,
+        after: u64,
+        closed_at: Option<u64>,
+    ) -> Result<Vec<GoneRow>, String> {
+        let mut found = Vec::new();
+        for (number, id) in self.view.removals(name, after)? {
+            if let Some(place) = self.view.newest(name, &id, u64::MAX)?
+                && place.number == number
+                && place.user.is_empty()
             {
                 found.push((id, place));
+            }
+        }
+        if let Some(closed_at) = closed_at {
+            for id in self.view.ids(name)? {
+                if let Some(place) = self.view.newest(name, &id, u64::MAX)?
+                    && place.number <= closed_at
+                    && !place.removal
+                {
+                    found.push((id, place));
+                }
             }
         }
         if found.is_empty() {
@@ -545,12 +588,23 @@ impl HistoryReplayProvider for Provider {
         &self,
         item_type: &str,
         after: i64,
-        is_closed: bool,
+        closed_at: Option<i64>,
     ) -> Result<Vec<GoneRow>, String> {
-        let after = u64::try_from(after).unwrap_or(0);
+        let number = |revision| u64::try_from(revision).unwrap_or(0);
         let item_type = item_type.to_owned();
-        self.reads
-            .read(move |history| history.read()?.gone(&item_type, after, is_closed))
+        self.reads.read(move |history| {
+            history
+                .read()?
+                .gone(&item_type, number(after), closed_at.map(number))
+        })
+    }
+
+    fn written_by_person(&self, rows: &[EnsuredRow]) -> Result<Vec<bool>, String> {
+        let rows = rows.to_vec();
+        self.reads.read(move |history| {
+            let reading = history.read()?;
+            rows.iter().map(|row| reading.is_by_person(row)).collect()
+        })
     }
 
     fn subscribe_history(

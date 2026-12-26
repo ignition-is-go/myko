@@ -50,7 +50,7 @@ use redb::{
 
 /// Raised when what a table holds changes. A file of another form is made
 /// again.
-const FORM: u64 = 3;
+const FORM: u64 = 4;
 
 /// Entries indexed between two flushes of the index. It bounds what a crash
 /// makes the next open read again.
@@ -79,6 +79,8 @@ const ENTRIES: TableDefinition<RowEntry, (u64, u8, &str, &str)> = TableDefinitio
 /// The major each field was written at, and [`MIGRATED`] and [`REMOVED`].
 const WRITES: TableDefinition<(&str, &str, &str, u64), (u32, u8)> = TableDefinition::new("writes");
 const REMOVALS: TableDefinition<RowEntry, ()> = TableDefinition::new("removals");
+/// The row of each removal, by its type and its number.
+const REMOVED_AT: TableDefinition<(&str, u64), &str> = TableDefinition::new("removed_at");
 /// Each transaction, by its id and its user.
 const TRANSACTIONS: TableDefinition<Pair, Bounds> = TableDefinition::new("transactions");
 /// The row of each entry of a transaction.
@@ -100,6 +102,8 @@ const REMOVED: u8 = 2;
 const AGAIN: u8 = 4;
 /// The command that made the entry undoes a transaction.
 const UNDOES: u8 = 8;
+/// The command that made the entry names a user or a connection.
+const BY_PERSON: u8 = 16;
 
 /// One change of one row, as the index has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,7 +117,18 @@ pub struct Place {
     pub user: String,
     /// It came after its transaction was at its end, and is no part of it.
     pub again: bool,
-    undoes: bool,
+    flags: u8,
+}
+
+impl Place {
+    /// Whether a command that a person sent made it.
+    pub const fn is_by_person(&self) -> bool {
+        self.flags & BY_PERSON != 0
+    }
+
+    const fn undoes(&self) -> bool {
+        self.flags & UNDOES != 0
+    }
 }
 
 /// A transaction: its id, and the user who made it, empty for none.
@@ -360,6 +375,7 @@ struct Tables<'t> {
     entries: Table<'t, RowEntry, (u64, u8, &'static str, &'static str)>,
     writes: Table<'t, (&'static str, &'static str, &'static str, u64), (u32, u8)>,
     removals: Table<'t, RowEntry, ()>,
+    removed_at: Table<'t, (&'static str, u64), &'static str>,
     transactions: Table<'t, Pair, Bounds>,
     parts: Table<'t, RowEntry, Pair>,
     receipts: Table<'t, Triple, ()>,
@@ -380,6 +396,7 @@ impl<'t> Tables<'t> {
             entries: txn.open_table(ENTRIES).map_err(fault)?,
             writes: txn.open_table(WRITES).map_err(fault)?,
             removals: txn.open_table(REMOVALS).map_err(fault)?,
+            removed_at: txn.open_table(REMOVED_AT).map_err(fault)?,
             transactions: txn.open_table(TRANSACTIONS).map_err(fault)?,
             parts: txn.open_table(PARTS).map_err(fault)?,
             receipts: txn.open_table(RECEIPTS).map_err(fault)?,
@@ -450,6 +467,12 @@ impl<'t> Tables<'t> {
             .and_then(|origin| origin.operation.as_ref())
             .is_some_and(|operation| operation.undoes.is_some());
 
+        let by_person = change
+            .origin
+            .as_ref()
+            .and_then(|origin| origin.operation.as_ref())
+            .is_some_and(|operation| operation.user.is_some() || operation.client.is_some());
+
         let (count, tangled) = self
             .rows
             .get((ty, id))
@@ -467,6 +490,7 @@ impl<'t> Tables<'t> {
             (removal, REMOVED),
             (again, AGAIN),
             (undoes, UNDOES),
+            (by_person, BY_PERSON),
         ]
         .into_iter()
         .filter(|(is, _)| *is)
@@ -489,6 +513,7 @@ impl<'t> Tables<'t> {
             }
             Edit::Remove(_) => {
                 self.removals.insert((ty, id, number), ()).map_err(fault)?;
+                self.removed_at.insert((ty, number), id).map_err(fault)?;
             }
         }
         if migrated || again || whose.transaction.is_empty() {
@@ -790,6 +815,7 @@ impl View {
         self.table(ENTRIES)?;
         self.table(WRITES)?;
         self.table(REMOVALS)?;
+        self.table(REMOVED_AT)?;
         self.table(TRANSACTIONS)?;
         self.table(PARTS)?;
         self.table(RECEIPTS)?;
@@ -859,7 +885,7 @@ impl View {
     /// transaction was undone or is an undo that stands. It is then nobody's
     /// newer change. What an undo still does after its end belongs to it too.
     pub fn is_compensated(&self, place: &Place) -> Result<bool, Fault> {
-        if place.transaction.is_empty() || (place.again && !place.undoes) {
+        if place.transaction.is_empty() || (place.again && !place.undoes()) {
             return Ok(false);
         }
         Ok(self.is_undo(place.whose())? || (!place.again && self.is_undone(place.whose())?))
@@ -968,7 +994,7 @@ impl View {
                 transaction: transaction.to_owned(),
                 user: user.to_owned(),
                 again: flags & AGAIN != 0,
-                undoes: flags & UNDOES != 0,
+                flags,
             };
             if !each(place)? {
                 break;
@@ -995,6 +1021,19 @@ impl View {
             each(ty, id)?;
         }
         Ok(())
+    }
+
+    /// Each removal of a row of the type `ty` after entry `after`, with the
+    /// row, a migration's too.
+    pub fn removals(&self, ty: &str, after: u64) -> Result<Vec<(u64, String)>, Fault> {
+        self.table(REMOVED_AT)?
+            .range((ty, after.saturating_add(1))..=(ty, u64::MAX))
+            .map_err(fault)?
+            .map(|removal| {
+                let (key, id) = removal.map_err(fault)?;
+                Ok((key.value().1, id.value().to_owned()))
+            })
+            .collect()
     }
 
     /// The rows of the type `ty`.

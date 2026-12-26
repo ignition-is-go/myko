@@ -2,7 +2,9 @@
 use super::{
     Around, UndoReadContext, checked, contains_undoable_changes,
     ensured::{Ensured, Reversed},
-    failure, fresh, fresh_history, prepare_changes_with, user_not_busy, validate_target, write,
+    failure, fresh, fresh_history,
+    keyed::Keyed,
+    prepare_changes_with, user_not_busy, validate_target, write,
 };
 use crate::{
     command::{CommandContext, CommandError, CommandHandler},
@@ -266,19 +268,16 @@ pub fn undo_log_matching(
         .iter()
         .map(|(_, history)| history.transaction_id.clone())
         .collect();
-    let ensured = Ensured::read(
-        ctx,
-        &histories
-            .iter()
-            .map(|(_, history)| history)
-            .collect::<Vec<_>>(),
-    )?;
+    let all: Vec<_> = histories.iter().map(|(_, history)| history).collect();
+    let ensured = Ensured::read(ctx, &all)?;
+    let keyed = Keyed::read(ctx, &all)?;
     let mut overlay = Overlay::new();
     let mut hard_error: Option<String> = None;
     let mut entries = Vec::new();
     for (index, (first_id, history)) in histories.into_iter().enumerate() {
         let reversed = Reversed {
             ensured: &ensured,
+            keyed: &keyed,
             transactions: ids.get(..=index).unwrap_or_default(),
         };
         if hard_error.is_none()
@@ -338,7 +337,7 @@ pub fn undo_range_matching(
         },
         |(histories, around)| fresh::Relies {
             histories: histories.iter().map(|(_, history)| history).collect(),
-            ensured: Some(&around.ensured),
+            around: Some(around),
             // Another selection is refused, whatever was written since.
             latest_of: is_selection(histories).then(|| user.clone()),
         },
@@ -358,6 +357,7 @@ pub fn undo_range_matching(
             }
             let undone = Reversed {
                 ensured: &around.ensured,
+                keyed: &around.keyed,
                 transactions: ids,
             };
             let changes = changes(server, &overlay, undone);

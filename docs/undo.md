@@ -23,7 +23,25 @@ The history holds no mark for these rows. A row counts as made by `ensure_for` w
 
 Rows of a type that no store keeps hold no edit. They never stand in the way of an undo.
 
+A partition closes when the creation of the shared row that opened it is undone, and all of its rows go with it. A row there that a person's command wrote refuses the undo, as any newer dependent does, also when the server wrote it again later. A command counts as a person's when it names a user or a connection. A row that only the server wrote goes.
+
 A shared row that is deleted takes rows in partitions with it, or closes a partition. An undo of the deletion does not bring those rows back. The result names them in `lost`, except the ones that `ensure_for` makes again and that nobody had changed.
+
+Three limits are known:
+
+- When a shared row is created again under the id of one whose creation was undone, a row that a restart brings back can lose a later write of the server without a refusal.
+- A range that undoes both the deletion and the creation of a shared row names nothing in `lost` for it, because the row is gone at the end.
+- When the creating command also wrote the row that `ensure_for` makes, and the shared row was deleted and that deletion undone, the undo of the creation is refused.
+
+## Rows of other nodes
+
+`PeerRows::show` puts a shared row of another node into memory. No undo changes or removes such a row. One that depends on a row whose creation is undone refuses the undo as a newer dependent. One that replaced or removed what the transaction wrote refuses it too, because no recorded edit left the value that is there. An undo goes over a peer's row only when that has the same value as the transaction left.
+
+The history of a node's journal reads one chain. While the journal holds entries of another node, it answers nothing, and every undo is refused.
+
+## What an undo costs
+
+An undo of deletions asks the history once for each type that lost rows, from the oldest deletion on. On a node's journal that reads the removals since then. The undo of a deletion that closed a partition also looks at every row of the types that partitions hold.
 
 ## Live history
 

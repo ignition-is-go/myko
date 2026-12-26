@@ -1,8 +1,8 @@
 //! Indexed transaction selection and repeatable prior-state lookup.
 use super::{PostgresHistoryStore, connect_pg_client, qi, undo_list::compensated};
 use myko::server::{
-    EnsuredRow, EventRecord, GoneRow, HistoryEntityKey, RowChange, Seen, SinceMade,
-    TransactionChange, TransactionHistory,
+    EnsuredRow, EventRecord, GoneRow, HistoryEntityKey, OnlyServer, RowChange, RowWrite, Seen,
+    SinceMade, TransactionChange, TransactionHistory,
 };
 use std::sync::Arc;
 
@@ -256,29 +256,86 @@ impl PostgresHistoryStore {
     ) -> Result<Vec<Option<Vec<Arc<str>>>>, String> {
         let mut client = connect_pg_client(&self.config, "edits_since_made")?;
         let table = qi(&self.config.table);
-        let completions = qi(&format!("{}_transactions", self.config.table));
-        let cancelled = compensated(&table, &completions, "e.tx");
-        let query = format!(
-            "SELECT e.id, e.tx, e.change_type, e.event->'provenance' ? 'commandId',
-                e.event->'provenance'->>'actorUserId', {cancelled}
-            FROM {table} e WHERE e.item_type = $1 AND e.item_id = $2 AND e.id <= $3
-            ORDER BY e.id DESC LIMIT {ROW_CHANGES}"
-        );
-        let changes = client.prepare(&query).map_err(|error| error.to_string())?;
+        let changes = self.prepare_changes(&mut client)?;
         rows.iter()
-            .map(|row| Self::since_made(&mut client, &table, &changes, user.as_ref(), row, among))
+            .map(|row| {
+                let mut since = SinceMade::new(among);
+                let made =
+                    Self::changes(&mut client, &changes, user.as_ref(), row, |change, _| {
+                        since.see(change)
+                    })?;
+                match made {
+                    (Seen::Made, revision) => {
+                        let until = revision.saturating_sub(1);
+                        let was_gone = Self::was_gone(&mut client, &table, row, until)?;
+                        Ok(was_gone.then(|| since.edits()))
+                    }
+                    _ => Ok(None),
+                }
+            })
             .collect()
     }
 
-    fn since_made(
+    /// # Errors
+    /// Returns an error when the changes of a row cannot be read.
+    pub fn written_by_person(&self, rows: &[EnsuredRow]) -> Result<Vec<bool>, String> {
+        let mut client = connect_pg_client(&self.config, "written_by_person")?;
+        let changes = self.prepare_changes(&mut client)?;
+        let removals = client
+            .prepare(&format!(
+                "SELECT id FROM {} WHERE item_type = $1 AND item_id = $2 AND change_type = 'DEL'",
+                qi(&self.config.table)
+            ))
+            .map_err(|error| error.to_string())?;
+        rows.iter()
+            .map(|row| {
+                let mut removed = Vec::new();
+                for parent in &row.parents {
+                    let found = client
+                        .query(
+                            &removals,
+                            &[&parent.item_type.as_ref(), &parent.item_id.as_ref()],
+                        )
+                        .map_err(|error| error.to_string())?;
+                    removed.extend(found.iter().map(|row| row.get::<_, i64>(0)));
+                }
+                let mut only_server = OnlyServer::new(removed);
+                let (seen, _) = Self::changes(&mut client, &changes, "", row, |_, write| {
+                    only_server.see(write)
+                })?;
+                Ok(seen == Seen::InTheWay)
+            })
+            .collect()
+    }
+
+    /// The query of [`Self::changes`].
+    fn prepare_changes(
+        &self,
         client: &mut postgres::Client,
-        table: &str,
+    ) -> Result<postgres::Statement, String> {
+        let table = qi(&self.config.table);
+        let completions = qi(&format!("{}_transactions", self.config.table));
+        let cancelled = compensated(&table, &completions, "e.tx");
+        client
+            .prepare(&format!(
+                "SELECT e.id, e.tx, e.change_type, e.event->'provenance' ? 'commandId',
+                    e.event->'provenance'->>'actorUserId', {cancelled},
+                    e.event->'provenance'->>'unverifiedClientId' IS NOT NULL
+                FROM {table} e WHERE e.item_type = $1 AND e.item_id = $2 AND e.id <= $3
+                ORDER BY e.id DESC LIMIT {ROW_CHANGES}"
+            ))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Shows `see` the changes of `row`, the newest first, until it has seen
+    /// enough. Returns what it said last, and of which.
+    fn changes(
+        client: &mut postgres::Client,
         query: &postgres::Statement,
         user: &str,
         row: &EnsuredRow,
-        among: &[Arc<str>],
-    ) -> Result<Option<Vec<Arc<str>>>, String> {
-        let mut since = SinceMade::new(among);
+        mut see: impl FnMut(RowChange<'_>, RowWrite) -> Seen,
+    ) -> Result<(Seen, i64), String> {
         let mut until = row.until;
         loop {
             let changes = client
@@ -292,25 +349,31 @@ impl PostgresHistoryStore {
                 )
                 .map_err(|error| error.to_string())?;
             if changes.is_empty() {
-                return Ok(None);
+                return Ok((Seen::GoOn, until));
             }
             for change in changes {
-                until = change.get::<_, i64>(0).saturating_sub(1);
+                let revision: i64 = change.get(0);
+                until = revision.saturating_sub(1);
                 let transaction: String = change.get(1);
                 let actor: Option<String> = change.get(4);
-                let seen = since.see(RowChange {
-                    own: (actor.as_deref() == Some(user)).then_some(&*transaction),
-                    is_removal: change.get::<_, String>(2) == "DEL",
-                    by_command: change.get::<_, Option<bool>>(3).unwrap_or(false),
-                    is_cancelled: change.get(5),
-                });
-                match seen {
-                    Seen::GoOn => {}
-                    Seen::InTheWay => return Ok(None),
-                    Seen::Made => {
-                        let was_gone = Self::was_gone(client, table, row, until)?;
-                        return Ok(was_gone.then(|| since.edits()));
-                    }
+                let is_removal = change.get::<_, String>(2) == "DEL";
+                let is_cancelled = change.get(5);
+                let seen = see(
+                    RowChange {
+                        own: (actor.as_deref() == Some(user)).then_some(&*transaction),
+                        is_removal,
+                        by_command: change.get::<_, Option<bool>>(3).unwrap_or(false),
+                        is_cancelled,
+                    },
+                    RowWrite {
+                        revision,
+                        is_removal,
+                        by_person: actor.is_some() || change.get::<_, bool>(6),
+                        is_cancelled,
+                    },
+                );
+                if seen != Seen::GoOn {
+                    return Ok((seen, revision));
                 }
             }
         }
@@ -356,7 +419,7 @@ impl PostgresHistoryStore {
         &self,
         item_type: &str,
         after: i64,
-        is_closed: bool,
+        closed_at: Option<i64>,
     ) -> Result<Vec<GoneRow>, String> {
         let mut client = connect_pg_client(&self.config, "gone_without_command")?;
         let table = qi(&self.config.table);
@@ -366,12 +429,13 @@ impl PostgresHistoryStore {
                     "SELECT id, change_type, event FROM (
                         SELECT DISTINCT ON (item_id) id, change_type, event::text AS event,
                             COALESCE(event->'provenance' ? 'commandId', false) AS by_command
-                        FROM {table} WHERE item_type = $1 ORDER BY item_id, id DESC) last
+                        FROM {table} WHERE item_type = $1 AND (id > $2 OR $3::bigint IS NOT NULL)
+                        ORDER BY item_id, id DESC) last
                     WHERE (id > $2 AND change_type = 'DEL' AND NOT by_command)
-                        OR ($3 AND id <= $2 AND change_type = 'SET')
+                        OR (id <= $3 AND change_type = 'SET')
                     ORDER BY id"
                 ),
-                &[&item_type, &after, &is_closed],
+                &[&item_type, &after, &closed_at],
             )
             .map_err(|error| error.to_string())?;
         rows.into_iter()

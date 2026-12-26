@@ -369,17 +369,28 @@ pub trait HistoryReplayProvider: Send + Sync {
         Err("the origin of a row is unsupported".into())
     }
 
+    /// For each of `rows`, whether a person's command wrote it since it was
+    /// made and still counts. [`super::OnlyServer`] is the rule.
+    /// # Errors
+    /// Returns an error when lookup is unsupported or history is unreadable.
+    fn written_by_person(&self, _rows: &[super::EnsuredRow]) -> Result<Vec<bool>, String> {
+        Err("who wrote a row is unsupported".into())
+    }
+
     /// The rows of a type that something after the log revision `after`
-    /// removed without a command. With `is_closed`, also the rows that nothing
-    /// changed since. The partition that held them closed then, and the log
-    /// says nothing of its rows.
+    /// removed without a command. With `closed_at`, also the rows that nothing
+    /// removed and nothing changed since that revision. A partition that held
+    /// them closed by then, and the log says nothing of its rows.
+    ///
+    /// A caller that asks for several removals asks once, from the oldest on,
+    /// and judges each row with [`super::GoneRow::is_gone_since`].
     /// # Errors
     /// Returns an error when lookup is unsupported or history is unreadable.
     fn gone_without_command(
         &self,
         _item_type: &str,
         _after: i64,
-        _is_closed: bool,
+        _closed_at: Option<i64>,
     ) -> Result<Vec<super::GoneRow>, String> {
         Err("the rows that are gone are unsupported".into())
     }

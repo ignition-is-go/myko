@@ -200,6 +200,11 @@ impl Partitions {
             .collect()
     }
 
+    /// The partition that a row of `entity_type` with this id stands for.
+    fn opened_by(&self, entity_type: &str, id: &Arc<str>) -> Option<PartitionKey> {
+        (self.schema.lifecycle == Some(entity_type)).then(|| PartitionKey::new(Arc::clone(id)))
+    }
+
     pub(crate) fn key_of(&self, item: &Item) -> Option<PartitionKey> {
         match self.schema.routes.get(item.entity_type())? {
             Route::Keyed(key_of) => key_of(item.as_ref()),
@@ -388,6 +393,25 @@ impl MykoServerContext {
         }
     }
 
+    /// The admitted rows that close with the row `id` of `entity_type`, when
+    /// that stands for an open partition.
+    pub(crate) fn rows_closed_with(&self, entity_type: &str, id: &Arc<str>) -> Vec<Item> {
+        let Some(partitions) = self.partitions() else {
+            return Vec::new();
+        };
+        let Some(partition) = partitions
+            .opened_by(entity_type, id)
+            .and_then(|key| partitions.get(&key))
+        else {
+            return Vec::new();
+        };
+        partitions
+            .closes_with(entity_type)
+            .into_iter()
+            .flat_map(|kind| partition.admitted_rows(kind))
+            .collect()
+    }
+
     /// Whether the row exists, wherever it lives and whether or not this
     /// server loaded it.
     pub(crate) fn has_row(&self, kind: &str, id: &Arc<str>) -> bool {
@@ -420,16 +444,20 @@ impl MykoServerContext {
     }
 
     /// Runs `act` while nobody else writes shared data or a row in a
-    /// partition that `rows` live in. Returns `None` without running it when
-    /// a partition was opening, closing or being routed to, once that is
-    /// over.
+    /// partition that `rows` live in or stand for. Returns `None` without
+    /// running it when a partition was opening, closing or being routed to,
+    /// once that is over.
     pub(crate) fn hold_for_reversal<T>(&self, rows: &[Item], act: impl FnOnce() -> T) -> Option<T> {
         let Some(partitions) = self.partitions() else {
             return Some(self.registry.coordinate_exclusive(act));
         };
         let keys: BTreeSet<_> = rows
             .iter()
-            .filter_map(|item| partitions.key_of(item))
+            .filter_map(|item| {
+                partitions
+                    .key_of(item)
+                    .or_else(|| partitions.opened_by(item.entity_type(), &item.id()))
+            })
             .collect();
         let routed: BTreeSet<_> = rows.iter().map(|item| item.entity_type()).collect();
         let held = self.registry.coordinate_exclusive(|| {
