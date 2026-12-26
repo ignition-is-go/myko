@@ -7,9 +7,9 @@
 use std::collections::BTreeSet;
 
 use myko_entry::{
-    Access, ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Finish,
-    Grant, Holder, ListVersion, Part, Placing, PrincipalId, Reply, Root, Scope, Sequence,
-    Statement, Subject,
+    Access, ActsBy, Ask, Began, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId,
+    Finish, Grant, Group, Holder, ListVersion, Part, Placing, PrincipalId, Reply, Root, Scope,
+    Sequence, Statement, Subject,
 };
 use myko_journal::Journal as _;
 use myko_node::{Awaiting, Build, Draft, End, Fault, Gap, Limits, Refusal, Verdict};
@@ -442,6 +442,36 @@ fn the_end_of_a_transaction_is_not_shown_to_one_who_reads_a_part() -> Outcome {
     assert_eq!(gaps(&w, guest, &one("a"))?, []);
     walk_servers(&mut w, a, b)?;
     assert_eq!(whole(&w, b, &end)?, Some(true));
+    Ok(())
+}
+
+/// The same of a statement that a command is stored in part.
+#[test]
+fn a_command_in_parts_is_not_shown_to_one_who_reads_a_part() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let guest = guest(&mut w, a, "guest", &["a"])?;
+    let change = w.mesh.write(a, w.project, "a", "title", b"one")?;
+    let number = change.header().number().ok_or("a numbered entry")?.get();
+    let command = Group([7; 16]);
+    let began = Began {
+        command,
+        name: "Write".into(),
+        transaction: "t".into(),
+        user: Some("someone".into()),
+        entries: vec![(number, number)],
+    };
+    let node = w.mesh.node_mut(a)?;
+    let in_parts = node.state_commands(w.project, vec![began], Vec::new(), Vec::new())?;
+    let ended = node.state_commands(w.project, Vec::new(), vec![command], Vec::new())?;
+    w.mesh.write(a, w.project, "a", "title", b"two")?;
+    want(&mut w, guest, &[one("a")])?;
+    walk(&mut w, a, guest)?;
+    walk_servers(&mut w, a, b)?;
+    for entry in [&in_parts, &ended] {
+        assert_eq!(whole(&w, guest, entry)?, Some(false));
+        assert_eq!(whole(&w, b, entry)?, Some(true));
+    }
+    assert_eq!(gaps(&w, guest, &one("a"))?, []);
     Ok(())
 }
 

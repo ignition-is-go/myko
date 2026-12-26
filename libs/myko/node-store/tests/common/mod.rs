@@ -5,7 +5,9 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
+    clippy::panic_in_result_fn,
     clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
     clippy::significant_drop_tightening,
     clippy::struct_excessive_bools
 )]
@@ -27,7 +29,9 @@ use myko_node::{
     Build, Clock, Draft, Entropy, Env, Identity, LevelReading, Node, Outcome, Shown, WriteError,
 };
 
+pub mod caller;
 pub mod faults;
+pub mod user;
 
 pub mod note {
     use myko::prelude::*;
@@ -37,6 +41,16 @@ pub mod note {
         pub title: String,
         pub body: String,
         pub rank: i64,
+    }
+}
+
+pub mod edited {
+    use myko::prelude::*;
+
+    /// What a user edits, and can undo.
+    #[myko_item(undoable)]
+    pub struct EditedRow {
+        pub value: i64,
     }
 }
 
@@ -50,6 +64,8 @@ pub mod tag {
 }
 
 pub mod put {
+    use std::sync::Arc;
+
     use myko::{
         command::{CommandContext, CommandError, CommandHandler},
         core::capability::ServerScoped as _,
@@ -59,7 +75,7 @@ pub mod put {
         wire::QueryWindow,
     };
 
-    use super::note::StoreNote;
+    use super::note::{GetAllStoreNotes, GetStoreNotesByIds, StoreNote, StoreNoteId};
 
     /// Reads the changes of a row, as a page that shows its history does.
     #[myko_command(usize)]
@@ -106,6 +122,82 @@ pub mod put {
             })
         }
     }
+
+    /// Writes two rows, one after the other.
+    #[myko_command]
+    pub struct PutTwo {
+        pub first: String,
+        pub second: String,
+    }
+
+    impl CommandHandler for PutTwo {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            for id in [self.first, self.second] {
+                ctx.emit_set(&StoreNote {
+                    id: id.as_str().into(),
+                    title: id,
+                    body: String::new(),
+                    rank: 1,
+                })?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Says how many rows there are.
+    #[myko_command(HowMany)]
+    pub struct CountNotes {}
+
+    #[myko::myko_subtype]
+    #[derive(Eq)]
+    pub struct HowMany {
+        pub rows: usize,
+    }
+
+    impl CommandHandler for CountNotes {
+        fn execute(self, ctx: CommandContext) -> Result<HowMany, CommandError> {
+            let rows = ctx.exec_query(GetAllStoreNotes {})?.len();
+            Ok(HowMany { rows })
+        }
+    }
+
+    /// Writes a row, unless it is there.
+    #[myko_command]
+    pub struct PutNew {
+        pub id: String,
+    }
+
+    impl CommandHandler for PutNew {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            let key = StoreNoteId::from(Arc::<str>::from(self.id.as_str()));
+            if ctx
+                .exec_query_first(GetStoreNotesByIds { ids: vec![key] })?
+                .is_some()
+            {
+                return Err(CommandError::new("", "PutNew", "the row exists"));
+            }
+            PutNote {
+                id: self.id,
+                title: "new".into(),
+            }
+            .execute(ctx)
+        }
+    }
+
+    /// Writes nothing, and fails when the row is not there.
+    #[myko_command]
+    pub struct Glance {
+        pub id: String,
+    }
+
+    impl CommandHandler for Glance {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            let key = StoreNoteId::from(Arc::<str>::from(self.id.as_str()));
+            ctx.exec_query_first(GetStoreNotesByIds { ids: vec![key] })?
+                .map(drop)
+                .ok_or_else(|| CommandError::new("", "Glance", "no such row"))
+        }
+    }
 }
 
 /// An empty folder for one test, under `MYKO_NODE_STORE_TEST_DIR` when that
@@ -113,6 +205,22 @@ pub mod put {
 pub fn folder(name: &str) -> PathBuf {
     let root =
         std::env::var_os("MYKO_NODE_STORE_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    empty(&root, name)
+}
+
+/// As [`folder`], in memory where the system has a folder for that. It is for
+/// a test that says itself what the disk does. A real one that is busy would
+/// add waits of its own.
+pub fn folder_in_memory(name: &str) -> PathBuf {
+    let memory = PathBuf::from("/dev/shm");
+    if memory.is_dir() {
+        empty(&memory, name)
+    } else {
+        empty(&std::env::temp_dir(), name)
+    }
+}
+
+fn empty(root: &Path, name: &str) -> PathBuf {
     let folder = root.join(format!("myko-node-store-{name}-{}", std::process::id()));
     if folder.exists() {
         std::fs::remove_dir_all(&folder).unwrap();
@@ -499,6 +607,7 @@ fn write_draft<T>(
 /// A disk that holds its commits, or refuses them.
 pub mod held {
     use std::{
+        collections::BTreeSet,
         path::PathBuf,
         sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
         time::Duration,
@@ -507,6 +616,7 @@ pub mod held {
     use myko::{prelude::*, wire::MEvent};
     use myko_entry::{ChainId, EntryId, Sequence, Starts};
     use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
+    use myko_node::OWNER_NOTE;
     use myko_node_store::{DataFolder, NodeStore, StoreOptions};
 
     use super::note::StoreNote;
@@ -517,11 +627,15 @@ pub mod held {
     #[derive(Default)]
     pub struct Disk {
         pub hold: bool,
+        /// How long each commit takes.
+        pub delay: Duration,
         /// Held commits that may pass anyway, one each.
         pub passes: u32,
         /// Times a commit began to wait on the hold.
         holds: u64,
         pub fail: bool,
+        /// The next commit takes the thread down that asked for it.
+        pub breaks: bool,
         /// The next commit is stored, and says that it failed.
         pub lands_and_fails: bool,
         /// Commits that failed.
@@ -545,6 +659,12 @@ pub mod held {
         committed: usize,
         /// Records of the largest commit.
         largest: usize,
+        /// How many records there were after each commit.
+        ends: Vec<usize>,
+        /// Whether the last commit failed.
+        failed: bool,
+        /// The commits that came after one that failed, from 1.
+        retried: BTreeSet<usize>,
         records: MemoryJournal,
     }
 
@@ -607,6 +727,11 @@ pub mod held {
             self.lock().committed
         }
 
+        /// How many records there were after each commit.
+        pub fn ends(&self) -> Vec<usize> {
+            self.lock().ends.clone()
+        }
+
         /// Records of the largest commit.
         pub fn largest(&self) -> usize {
             self.lock().largest
@@ -625,6 +750,11 @@ pub mod held {
         /// Times the journal opened again.
         pub fn opens(&self) -> u64 {
             self.lock().opens
+        }
+
+        /// The commits that came after one that failed, from 1.
+        pub fn retried(&self) -> BTreeSet<usize> {
+            self.lock().retried.clone()
         }
 
         pub fn reads(&self) -> u64 {
@@ -704,6 +834,8 @@ pub mod held {
             batch: Vec<Record>,
             notes: Vec<NoteEdit>,
         ) -> Result<(), JournalError> {
+            let delay = self.control.lock().delay;
+            std::thread::sleep(delay);
             let mut disk = self.control.lock();
             if disk.hold && disk.passes == 0 {
                 disk.holds += 1;
@@ -715,26 +847,51 @@ pub mod held {
             if disk.hold {
                 disk.passes -= 1;
             }
+            if disk.breaks {
+                drop(disk);
+                panic!("the journal broke");
+            }
             if disk.fail || disk.latched {
                 disk.latched = true;
                 disk.failures += 1;
+                disk.failed = true;
                 self.control.moved.notify_all();
                 return Err(JournalError("the disk refused the commit".to_owned()));
             }
             let count = batch.len();
+            // One that failed and was stored all the same comes again.
+            let is_new = |record: &&Record| {
+                let held = disk.records.entry(&record.header().id());
+                held.is_ok_and(|held| held.is_none())
+            };
+            let new = batch.iter().filter(is_new).count();
             disk.records.commit_noted(batch, notes)?;
             disk.committed += count;
+            let end = disk.ends.last().map_or(0, |end| *end) + new;
+            disk.ends.push(end);
+            if std::mem::take(&mut disk.failed) {
+                let commit = disk.ends.len();
+                disk.retried.insert(commit);
+            }
             disk.largest = disk.largest.max(count);
             let fails = std::mem::take(&mut disk.lands_and_fails);
             if fails {
                 disk.latched = true;
                 disk.failures += 1;
+                disk.failed = true;
             }
             self.control.moved.notify_all();
             if fails {
                 return Err(JournalError("the disk said nothing more".to_owned()));
             }
             Ok(())
+        }
+
+        /// A commit that is held lets readers through, as redb does.
+        fn reader(&self) -> Option<Self> {
+            Some(Self {
+                control: Arc::clone(&self.control),
+            })
         }
 
         fn notes(&self) -> Result<Vec<Note>, JournalError> {
@@ -767,7 +924,7 @@ pub mod held {
     }
 
     pub fn open(name: &str, options: StoreOptions) -> (Arc<NodeStore>, Arc<Control>, PathBuf) {
-        let path = super::folder(name);
+        let path = super::folder_in_memory(name);
         let control = Arc::new(Control::default());
         let store = open_again(&control, &path, options);
         (store, control, path)
@@ -804,6 +961,36 @@ pub mod held {
         )
         .unwrap();
         Arc::new(store)
+    }
+
+    /// The first `end` records of `control`, as a kill at that commit leaves
+    /// them, with the folder that belongs to them.
+    pub fn cut(
+        control: &Control,
+        path: &std::path::Path,
+        end: usize,
+        name: &str,
+    ) -> (Arc<Control>, PathBuf) {
+        let records = control.records();
+        let chain = records.chains().unwrap()[0];
+        let mut kept = MemoryJournal::default();
+        let mut at = Some(Sequence::FIRST);
+        while let Some(number) = at.filter(|at| usize::try_from(at.get()).unwrap() <= end) {
+            kept.commit(records.at(&chain, number).unwrap()).unwrap();
+            at = number.next();
+        }
+        // A store notes the forms of its types before its first row.
+        let notes = records.notes().unwrap().into_iter();
+        let notes = notes.filter(|note| note.name.first() == Some(&OWNER_NOTE));
+        let notes = notes.map(NoteEdit::Keep).collect();
+        kept.commit_noted(Vec::new(), notes).unwrap();
+        let cut = Arc::new(Control::default());
+        cut.put_journal(kept);
+        // The key of the node is in its folder.
+        let folder = super::folder(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::copy(path.join("node.key"), folder.join("node.key")).unwrap();
+        (cut, folder)
     }
 
     pub fn note(id: &str) -> MEvent {

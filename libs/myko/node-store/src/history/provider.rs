@@ -27,6 +27,9 @@ use super::{
     row_id,
 };
 
+#[cfg(test)]
+use crate::store::LetGo;
+
 /// The most transactions one page of a user's history holds.
 const PAGE: usize = 200;
 
@@ -45,7 +48,8 @@ impl Provider {
         Self { reads, live }
     }
 
-    /// Has every caller that still waits for the disk return.
+    /// Has every caller that waits for the disk return, and refuses every
+    /// later one.
     pub(crate) fn release(&self) {
         *self.reads.callers.lock() = true;
         self.reads.callers.moved.notify_all();
@@ -65,9 +69,12 @@ pub(super) struct Reads {
 /// Those who wait for a read.
 #[derive(Default)]
 struct Callers {
-    /// Set once the store is closed, and nobody waits after that.
+    /// Set as the store closes. Nobody waits after that, and no read begins.
     released: Mutex<bool>,
     moved: Condvar,
+    /// How many reads got a thread.
+    #[cfg(test)]
+    begun: std::sync::atomic::AtomicU64,
 }
 
 impl Callers {
@@ -82,7 +89,15 @@ impl Reads {
         &self,
         read: impl FnOnce(&History) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
+        // Each read of a disk that hangs would keep a thread for good.
+        if *self.callers.lock() {
+            return Err(CLOSED.to_owned());
+        }
         let Self { history, callers } = self.clone();
+        #[cfg(test)]
+        callers
+            .begun
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (done, found) = flume::bounded(1);
         std::thread::Builder::new()
             .name("myko-node-read".to_owned())
@@ -115,13 +130,26 @@ impl Reads {
 impl Provider {
     /// Keeps the index in use, as a call that hangs in the disk does.
     pub(crate) fn hold_index(&self) -> impl Drop + '_ {
-        self.reads.history.index()
+        self.reads.history.index_mut()
     }
 
-    /// As when the index is made again, on a thread that ends after `time`.
-    pub(crate) fn remakes_for(&self, time: std::time::Duration) {
-        let thread = std::thread::spawn(move || std::thread::sleep(time));
+    /// How many reads got a thread so far.
+    pub(crate) fn reads_begun(&self) -> u64 {
+        let begun = &self.reads.callers.begun;
+        begun.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// As when the index is made again, on a thread that ends with `until`.
+    pub(crate) fn remakes_until(&self, until: flume::Receiver<()>) {
+        let thread = std::thread::spawn(move || {
+            let _ends = until.recv();
+        });
         self.reads.history.lock().remaking = Some(thread);
+    }
+
+    /// As the node's thread does at its end.
+    pub(crate) fn close_files(&self, done: impl Fn(LetGo)) {
+        self.reads.history.close(done);
     }
 }
 
@@ -169,6 +197,7 @@ impl Reading<'_> {
             changes,
             already_undone: self.view.is_undone(whose)?,
             complete: end.is_some(),
+            interrupted: self.is_interrupted(whose)?,
             predates_undo_boundary: first <= self.view.boundary()?,
         })
     }

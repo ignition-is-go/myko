@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use myko_entry::{ChainId, EntryId, Sequence, Starts};
@@ -135,6 +135,13 @@ impl Faulty {
         self.check(true, "commit of the forms")
     }
 
+    /// A hang can come before a commit reaches the disk, and after it.
+    fn wait_for_the_disk(&self) {
+        while self.faults.hang.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn read<T>(
         &self,
         call: impl FnOnce(&RedbJournal) -> Result<T, JournalError>,
@@ -157,12 +164,8 @@ impl Journal for Faulty {
         batch: Vec<Record>,
         notes: Vec<NoteEdit>,
     ) -> Result<(), JournalError> {
-        while self.faults.hang.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        std::thread::sleep(Duration::from_millis(
-            self.faults.delay.load(Ordering::SeqCst),
-        ));
+        self.wait_for_the_disk();
+        let began = Instant::now();
         let is_of_forms = notes.iter().any(|note| match note {
             NoteEdit::Keep(note) => note
                 .name
@@ -176,10 +179,22 @@ impl Journal for Faulty {
         self.at_forms(at_forms, false)?;
         self.inner.commit_noted(batch, notes)?;
         self.at_forms(at_forms, true)?;
+        // What the real disk took is a part of it.
+        let least = Duration::from_millis(self.faults.delay.load(Ordering::SeqCst));
+        std::thread::sleep(least.saturating_sub(began.elapsed()));
+        self.wait_for_the_disk();
         self.check(
             self.faults.strikes(&self.faults.landed, 1000),
             "commit that landed",
         )
+    }
+
+    fn reader(&self) -> Option<Self> {
+        Some(Self {
+            inner: self.inner.reader()?,
+            faults: Arc::clone(&self.faults),
+            latched: AtomicBool::new(false),
+        })
     }
 
     fn notes(&self) -> Result<Vec<Note>, JournalError> {

@@ -250,12 +250,18 @@ fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
     drop(mine);
     let store = Arc::new(NodeStore::open_with(&folder, StoreOptions::default()).unwrap());
     let server = MykoServer::builder().with_store(store.clone()).build();
+    // The load then asks for the rows again.
+    let row = json!({ "id": "newer", "title": "mine" });
+    let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
+    store.persister().persist(event).unwrap();
     server.load_store().unwrap();
     let rows = server.ctx().registry.get("Task").unwrap().snapshot();
     let mut ids: Vec<_> = rows.into_iter().map(|(id, _)| id.to_string()).collect();
     ids.sort();
-    assert_eq!(ids, ["empty", "mine", "whole"]);
+    assert_eq!(ids, ["empty", "mine", "newer", "whole"]);
     let told = store.persister().health().trouble().unwrap();
+    // Which commands a crash interrupted is in the node's own chain.
+    assert!(!told.contains("interrupted"), "{told}");
     assert!(told.contains("1 of myko-node-store/Task"), "{told}");
     assert!(told.contains("another node wrote it"), "{told}");
     assert!(told.contains("color"), "{told}");

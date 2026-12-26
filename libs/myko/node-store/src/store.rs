@@ -20,15 +20,17 @@ use myko::{
     item::{item_origin, item_origin_conflicts, registered_entity_types},
     server::{
         CheckedPersistError, DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider,
-        LogLoad, NotLoaded, PersistError, PersistHealth, Persister, RevisionGuard,
+        InterruptedCommand, InterruptedDelete, LogLoad, NotLoaded, NotStored, Operation,
+        OperationId, PersistError, PersistHealth, Persister, RevisionGuard, StoresOperations,
+        WhenStored,
     },
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
-    Authority, CONTROL, ChainHead, ChainId, Content, Delivery, Edit, Entry, EntryId, FieldEdit,
-    FieldEdits, Finish, FoundPrincipal, Keypair, Member, Millis, NodeId, NodeList, Opened, Payload,
-    PrincipalId, PublicKey, Roles, Root, Seen, Sequence, Signature, Signer, Signs, Subject,
-    TypeName, WallTime,
+    Authority, Began, CONTROL, ChainHead, ChainId, Content, Delivery, Edit, Entry, EntryId,
+    FieldEdit, FieldEdits, Finish, FoundPrincipal, Group, Keypair, Member, Millis, NodeId,
+    NodeList, Opened, Payload, PrincipalId, PublicKey, Roles, Root, Seen, Sequence, Signature,
+    Signer, Signs, Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal, JournalError, Record};
 use myko_journal_redb::RedbJournal;
@@ -42,7 +44,9 @@ use crate::{
     grouped::{Grouped, Reopen, Shared},
     history::{self, History, Live, Made, Opening, Provider},
     levels::{self, HeldPackages, Readers},
+    limits::Limits,
     moves,
+    queue::{Backlog, Batch, By, Cut, Hole, Item, Queue, Request, RowName, Write},
     rows::{Collided, Row},
 };
 
@@ -59,8 +63,14 @@ use crate::{
 pub const FLUSH_TIMEOUT_ENV: &str = "MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS";
 const FLUSH_LIMIT_DEFAULT: Duration = Duration::from_secs(10);
 
-/// How many writes may wait for the disk before [`Persister::persist`]
-/// blocks until the store catches up. 0 or unset sets no limit.
+/// How many writes may wait for the disk before the store keeps only what it
+/// must. 0 or unset sets no limit.
+///
+/// A write that somebody waits for is always kept, and so is one that a user
+/// made. Of the others, such as live values, the store then keeps the last of
+/// each row, so their number is bounded by the number of rows. The history
+/// lacks those that a later one replaced. No write ever waits for room. See
+/// [`StoreOptions::max_pending`].
 pub const MAX_PENDING_ENV: &str = "MYKO_NODE_STORE_MAX_PENDING";
 
 /// How long the store waits between tries to reach a disk that failed, in
@@ -84,8 +94,33 @@ const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(10);
 pub const RAISE_LOG_ENV: &str = "MYKO_NODE_STORE_RAISE_LOG_SECS";
 const RAISE_LOGGED_EVERY_DEFAULT: Duration = Duration::from_secs(10);
 
+/// How long a flush looks for a place where no command is open, in
+/// milliseconds, and 5 when unset.
+///
+/// A flush that ends there leaves every command whole after a crash. Without
+/// one for this long, it goes through the commands that run, and they are
+/// listed as interrupted if the process then ends before they do. 0 does not
+/// wait. A larger number keeps longer commands whole, and an answer that comes
+/// while such a command runs can be that much later. It is so once for each
+/// command, because one that is in parts already holds up nothing.
+///
+/// Short commands alone are answered as soon with any number. Where others have
+/// a command open all the time, each answer comes later by about this much. An
+/// answer took 2.3 ms with 0 then, 6.9 ms with 5 and 21 ms with 20 (measured,
+/// medians on a busy machine). 5 costs about two commits, and most commands
+/// that wait for nothing are shorter. One that is not, on a machine with too
+/// much to do, is in parts on the disk. That shows only when a crash comes
+/// before its end, and it is listed then.
+pub const GAP_ENV: &str = "MYKO_NODE_STORE_GAP_MS";
+const GAP_DEFAULT: Duration = Duration::from_millis(5);
+
 /// How long a close that gave up waits for a try that is under way.
 const LAST_WAIT: Duration = Duration::from_secs(1);
+
+/// When a disk that hangs is logged first. Each later line comes after twice
+/// the time, up to [`HANG_LOGGED_AT_MOST`].
+const HANG_LOGGED_AFTER: Duration = Duration::from_secs(2);
+const HANG_LOGGED_AT_MOST: Duration = Duration::from_mins(1);
 
 /// How often a close says how far it is.
 const CLOSE_LOGGED_EVERY: Duration = Duration::from_secs(2);
@@ -93,8 +128,10 @@ const CLOSE_LOGGED_EVERY: Duration = Duration::from_secs(2);
 /// How a store is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreOptions {
-    /// Writes that may wait for the disk before a write blocks. `None` sets
-    /// no limit. There is no default number.
+    /// Writes that may wait for the disk before the store keeps only the last
+    /// write of each row that nobody waits for and no user made. A connection
+    /// then also waits for its last command before it begins another. `None`
+    /// sets no limit. There is no default number.
     pub max_pending: Option<NonZeroU64>,
     /// The wait between tries to reach a disk that failed.
     pub retry_delay: Duration,
@@ -107,6 +144,9 @@ pub struct StoreOptions {
     /// How often a raise of a package's level says how far it is. `None` never
     /// does.
     pub raise_logged_every: Option<Duration>,
+    /// How long a flush looks for a place where no command is open. See
+    /// [`GAP_ENV`].
+    pub gap: Duration,
 }
 
 impl Default for StoreOptions {
@@ -117,14 +157,15 @@ impl Default for StoreOptions {
             flush_limit: Some(FLUSH_LIMIT_DEFAULT),
             stall_limit: Some(STALL_LIMIT_DEFAULT),
             raise_logged_every: Some(RAISE_LOGGED_EVERY_DEFAULT),
+            gap: GAP_DEFAULT,
         }
     }
 }
 
 impl StoreOptions {
     /// The options [`MAX_PENDING_ENV`], [`RETRY_DELAY_ENV`],
-    /// [`FLUSH_TIMEOUT_ENV`], [`STALL_TIMEOUT_ENV`] and [`RAISE_LOG_ENV`]
-    /// state.
+    /// [`FLUSH_TIMEOUT_ENV`], [`STALL_TIMEOUT_ENV`], [`RAISE_LOG_ENV`] and
+    /// [`GAP_ENV`] state.
     ///
     /// # Errors
     ///
@@ -147,7 +188,13 @@ impl StoreOptions {
                 )));
             }
         };
+        let gap = number(GAP_ENV).map_err(|()| {
+            StartError::Option(format!(
+                "{GAP_ENV} must be a non-negative integer number of milliseconds"
+            ))
+        })?;
         Ok(Self {
+            gap: gap.map_or(GAP_DEFAULT, Duration::from_millis),
             max_pending,
             retry_delay,
             flush_limit: time_limit(FLUSH_TIMEOUT_ENV, FLUSH_LIMIT_DEFAULT)?,
@@ -167,38 +214,6 @@ fn number(name: &str) -> Result<Option<u64>, ()> {
 }
 
 type Answer = Result<(), String>;
-
-enum Request {
-    Work(Work),
-    /// Answered once everything sent before it is durable.
-    Barrier(flume::Sender<Answer>),
-    /// A reader could not read the journal, so the node's thread tries it too.
-    Check,
-    Stop(flume::Sender<Answer>),
-}
-
-/// What the server asks to be put on the disk.
-enum Work {
-    Write(Box<Write>),
-    /// A user's transaction is at its end.
-    Finish(Finish),
-    /// Writes that reach the disk in one commit, or not at all.
-    Whole(Box<Whole>),
-}
-
-struct Whole {
-    writes: Vec<Write>,
-    /// The transaction that the writes are all of. Its end is in the commit.
-    finish: Option<Finish>,
-    /// Answered once the commit is on the disk, or when it is not to be.
-    reply: Option<flume::Sender<Answer>>,
-}
-
-struct Write {
-    record: EventRecord,
-    /// What the undo list shows of the change. It is never stored.
-    preview: Option<Arc<UndoPreviewInput>>,
-}
 
 /// What the store has put on the disk since it opened, and what waits.
 ///
@@ -251,18 +266,50 @@ pub struct Status {
 /// everything that waits and makes it durable in one flush. [`Self::flush`]
 /// returns once everything written before it is on the disk.
 ///
-/// # An answered command may not be durable yet
+/// # One order
 ///
-/// A command is answered when its writes are handed over, before their
-/// commit. The server's Postgres persister does the same: its `persist`
-/// returns once the event is queued for its own thread. So a commit can fail
-/// after a command was answered Ok, and a process killed in between loses the
-/// write. An application that needs certainty calls [`Self::flush`] and
-/// answers after it.
+/// Every write gets its place in one order before anybody sees it, and a batch
+/// is one item of it. The journal always holds a beginning of that order. So
+/// what is on the disk never lacks something that somebody saw who wrote it.
 ///
-/// An undo is answered after its commit. The rows it puts back, its receipt
-/// and the end of its transaction are one commit, so a crash leaves all of it
-/// or none.
+/// # An answered command is on the disk
+///
+/// The store joins the [`Operation`] of each write it takes. A server answers
+/// a command once all that has a place before its end is on the disk. That
+/// holds for "not found", a count and a refusal too, since each can rest on a
+/// change of somebody else. With nothing waiting the answer comes at once. One
+/// commit serves every command that waits at that moment.
+///
+/// Others see a change before it is on the disk. If the process is killed
+/// then, the change is gone at the next start, and nobody who built on it had
+/// an answer.
+///
+/// A write outside a command, a saga and an event that a client publishes tell
+/// nobody when they are stored. Code that must know runs its writes in
+/// [`Operation::run`] and waits on what that returns.
+///
+/// A command gets an error when that is not known to be on the disk: the disk
+/// failed, or nothing reached it for the limit that [`FLUSH_TIMEOUT_ENV`] sets.
+/// The rows stay as the command left them in memory, and the store may still
+/// store them, see [`NotStored::Unknown`]. One that wrote nothing gets
+/// [`NotStored::Before`].
+///
+/// # A command that a crash interrupts
+///
+/// A flush ends where no command is open, when there is such a place soon, see
+/// [`GAP_ENV`]. A crash then leaves all of a command or nothing. Otherwise the
+/// flush goes through the commands that run, so a long one holds up nobody.
+/// The commit names them, and their end is stored with the rest of them. One
+/// that has no end when the store opens was interrupted. The log, the health
+/// and [`Persister::interrupted`] name it with what it wrote. It is not taken
+/// back. The person who ran it can undo it, and the health is good again once
+/// an operator has seen it.
+///
+/// A batch and an undo are never cut. An undo is its rows, its receipt and the
+/// end of its transaction.
+///
+/// A write that the node refuses although the store took it stops the store,
+/// because others can have seen it. Nothing after it is stored or answered.
 ///
 /// # When the disk fails
 ///
@@ -287,14 +334,18 @@ pub struct Status {
 /// [`Self::status`] and the health are read from memory, so they answer while
 /// the disk hangs.
 ///
+/// Writes that wait take memory. Each caller that waits for its answer bounds
+/// what it has there. Once the oldest write has waited as long as
+/// [`StoreOptions::flush_limit`], the store keeps only the last value of each
+/// row that nobody waits for and no user made. So a disk that hangs costs no
+/// more memory than there are such rows. No flush ends between a value that
+/// was replaced and the one that replaced it. [`StoreOptions::max_pending`] starts
+/// that earlier. No write waits for room and none is refused. A disk that hangs
+/// is logged for as long as it does.
+///
 /// A journal that is damaged stops the node. The file is then read again and
 /// refused, and every later write, flush, read of the history and close says
 /// so. What waited is lost. The rows stay in the server's memory.
-///
-/// A store with [`StoreOptions::max_pending`] refuses a write at the limit
-/// while the disk fails or hangs, and blocks it there while the disk is only
-/// slow. The
-/// server has shown a refused row by then, and a restart does not find it.
 ///
 /// # Stopping
 ///
@@ -315,8 +366,6 @@ pub struct NodeStore {
     history: Arc<Provider>,
     life: Mutex<Life>,
     folder: DataFolder,
-    /// Why packages are held, as the health says it.
-    held_back: Option<String>,
 }
 
 /// One row the journal holds changes of.
@@ -329,6 +378,20 @@ struct Held {
     row: Option<Result<MEvent, NotLoaded>>,
     /// Each field that collides, as the log names it.
     collided: Vec<String>,
+}
+
+impl Held {
+    fn of(found: Found, source: &str) -> Self {
+        Self {
+            row: found
+                .row
+                .map(|row| row.map(|row| MEvent::set_from_value(&found.ty.name, row, source))),
+            ty: found.ty,
+            id: found.id,
+            now: found.now,
+            collided: found.collided,
+        }
+    }
 }
 
 /// Rows a load left in the journal, by type.
@@ -392,9 +455,10 @@ impl Thread {
 }
 
 struct NodePersister {
-    requests: flume::Sender<Request>,
-    /// The name of the history these writes are in.
-    history: String,
+    /// Joins the operations whose writes this takes.
+    operations: Arc<dyn StoresOperations>,
+    /// The history these writes are in.
+    history: Arc<History>,
     health: Arc<PersistHealth>,
     options: StoreOptions,
     gate: Arc<Gate>,
@@ -402,6 +466,7 @@ struct NodePersister {
     held: HeldPackages,
     /// The rows that take none, by the name of their type.
     kept: BTreeMap<String, BTreeSet<Arc<str>>>,
+    limits: Arc<Limits>,
 }
 
 /// What the persister and the node's thread share about the disk. Its lock is
@@ -414,23 +479,83 @@ struct Gate {
     closing: AtomicBool,
     state: Mutex<GateState>,
     moved: Condvar,
+    /// Wakes the thread that watches the disk.
+    alarm: Condvar,
+    /// Wakes the node's thread.
+    work: Condvar,
+    max_pending: Option<NonZeroU64>,
+    /// How long the disk takes in nothing before it is late.
+    late_after: Duration,
+    /// Whether a wait can end before the thread that watches wakes by itself.
+    short: bool,
     lost: Lost,
+    /// Why the store stopped although its journal is good.
+    broken: OnceLock<String>,
+}
+
+/// Who waits for an operation to be on the disk.
+struct Waiting {
+    since: Instant,
+    /// Whether it wrote something here. If not, it waits for others.
+    wrote: bool,
+    then: WhenStored,
+}
+
+impl Waiting {
+    /// When it gets an answer in any case, if the disk stored something last
+    /// at `stored_at`.
+    fn until(&self, stored_at: Instant, limit: Option<Duration>) -> Option<Instant> {
+        self.since.max(stored_at).checked_add(limit?)
+    }
+
+    /// Answers it. What became of the writes it waited for is not about its
+    /// own when it has none.
+    fn tell(self, outcome: Result<(), NotStored>) {
+        (self.then)(outcome.map_err(|error| match error {
+            NotStored::Refused(why) | NotStored::Unknown(why) if !self.wrote => {
+                NotStored::Before(why)
+            }
+            error => error,
+        }));
+    }
 }
 
 /// Why the journal's file is no journal any more, once an open of it said so.
 /// The disk works then, and trying again gives nothing back.
 type Lost = Arc<OnceLock<String>>;
 
+#[allow(clippy::struct_excessive_bools)]
 struct GateState {
+    /// What has its place and is not with the node's thread.
+    queue: Queue,
+    /// The place of the last request that changes what the disk holds.
+    last_work: u64,
+    /// The disk holds everything up to this place.
+    done: u64,
+    /// Whether somebody waits who is to have the disk tried at once.
+    urgent: bool,
+    /// Set when a close wants the thread to end.
+    stop: Option<flume::Sender<Answer>>,
     /// Writes handed over and not yet on the disk.
     pending: u64,
+    /// Since when writes wait for the disk with none stored.
+    waiting_since: Option<Instant>,
     /// Writes handed over in all.
     accepted: u64,
+    /// The operations that wrote something and are not at their end, each with
+    /// its name.
+    running: HashMap<OperationId, Option<Arc<str>>>,
+    /// The operations that are at their end and not answered.
+    waits: HashMap<OperationId, Waiting>,
+    /// Whether the thread that watches the disk sleeps until something waits.
+    asleep: bool,
+    /// Whether the node's thread is gone.
+    ended: bool,
     /// Some of the writes that wait, oldest first: which one of all it is, and
     /// when it was handed over. They tell how long writes wait.
     marks: VecDeque<(u64, Instant)>,
-    /// When writes last reached the disk, or when the node's thread last worked
-    /// on a group that is one commit. Neither is a disk that hangs.
+    /// When writes last reached the disk, or when the node's thread last built
+    /// an entry. Neither is a disk that hangs.
     stored_at: Instant,
     /// What is on the disk.
     stored: Stored,
@@ -438,14 +563,8 @@ struct GateState {
     abandoned: bool,
     /// Why the store cannot reach the disk, until it does.
     failure: Option<String>,
-    /// The first write that could be no entry since a flush last said so, and
-    /// how many there were.
-    refused: Option<(String, u64)>,
-    /// How many of the pending writes were refused. They leave with the next
-    /// commit, and no disk loses them.
-    refused_pending: u64,
-    /// Why nothing more is taken in. Requests are sent under this lock, so
-    /// none is ever sent after this is set.
+    /// Why nothing more is taken in. Requests are queued under this lock, so
+    /// none is ever queued after this is set.
     closed: Option<Arc<str>>,
 }
 
@@ -467,6 +586,35 @@ impl GateState {
     fn oldest(&self) -> Option<Instant> {
         self.marks.front().map(|(_, at)| *at)
     }
+
+    /// Whether all that a reader can see is on the disk.
+    const fn is_settled(&self) -> bool {
+        self.last_work <= self.done
+    }
+
+    fn may_queue(&self) -> Result<(), String> {
+        self.closed
+            .as_ref()
+            .map_or(Ok(()), |why| Err(why.to_string()))
+    }
+
+    /// Notes that `by` wrote something.
+    fn runs(&mut self, by: Option<&By>) {
+        if let Some(by) = by {
+            self.running.entry(by.id).or_insert_with(|| by.name.clone());
+        }
+    }
+
+    /// The names of the operations that still run.
+    fn names<'a>(&self, running: impl Iterator<Item = &'a OperationId>) -> String {
+        let mut names: Vec<&str> = running
+            .filter_map(|id| self.running.get(id))
+            .map(|name| name.as_deref().unwrap_or("one without a name"))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names.join(", ")
+    }
 }
 
 /// What a commit has put on the disk since the store opened.
@@ -480,14 +628,32 @@ struct Stored {
 }
 
 impl Gate {
-    fn new(health: Arc<PersistHealth>, lost: Lost) -> Self {
+    fn new(health: Arc<PersistHealth>, options: &StoreOptions, lost: Lost) -> Self {
         Self {
             health,
+            work: Condvar::new(),
             lost,
+            broken: OnceLock::new(),
+            max_pending: options.max_pending,
+            late_after: options.flush_limit.unwrap_or(FLUSH_LIMIT_DEFAULT),
+            short: options
+                .flush_limit
+                .is_some_and(|limit| limit < HANG_LOGGED_AFTER),
+            alarm: Condvar::new(),
             closing: AtomicBool::new(false),
             state: Mutex::new(GateState {
+                queue: Queue::default(),
+                last_work: 0,
+                done: 0,
+                urgent: false,
+                stop: None,
                 pending: 0,
+                waiting_since: None,
                 accepted: 0,
+                running: HashMap::new(),
+                waits: HashMap::new(),
+                asleep: false,
+                ended: false,
                 marks: VecDeque::new(),
                 stored_at: Instant::now(),
                 stored: Stored {
@@ -499,8 +665,6 @@ impl Gate {
                 },
                 abandoned: false,
                 failure: None,
-                refused: None,
-                refused_pending: 0,
                 closed: None,
             }),
             moved: Condvar::new(),
@@ -511,37 +675,133 @@ impl Gate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The lock, for a caller that wants to hand something over.
-    fn enter(&self) -> Result<MutexGuard<'_, GateState>, String> {
-        if self.closing.load(Ordering::Acquire) {
+    /// The lock, for a caller that wants to hand something over. While a close
+    /// waits, only an `operation` that runs can.
+    fn enter(&self, operation: Option<OperationId>) -> Result<MutexGuard<'_, GateState>, String> {
+        let closing = self.closing.load(Ordering::Acquire);
+        if closing && operation.is_none() {
             return Err(CLOSED.to_owned());
         }
-        Ok(self.lock())
+        let state = self.lock();
+        if closing && operation.is_none_or(|it| !state.running.contains_key(&it)) {
+            return Err(CLOSED.to_owned());
+        }
+        Ok(state)
     }
 
     /// Counts a write that was handed over.
     fn accepted(&self, state: &mut GateState) {
         let now = Instant::now();
-        if state.pending == 0 {
-            self.health.set_waiting_since(Some(now));
-        }
         state.pending = state.pending.saturating_add(1);
         state.accepted = state.accepted.saturating_add(1);
+        if state.waiting_since.is_none() {
+            self.waits_since(state, Some(now));
+        }
         state.mark(now);
+        self.health.set_oldest_since(state.oldest());
+        self.wake(state);
+    }
+
+    fn waits_since(&self, state: &mut GateState, since: Option<Instant>) {
+        state.waiting_since = since;
+        self.health.set_waiting_since(since);
+    }
+
+    /// Has the disk watched, now that something waits for it.
+    fn wake(&self, state: &mut GateState) {
+        if std::mem::take(&mut state.asleep) || self.short {
+            self.alarm.notify_one();
+        }
+    }
+
+    /// Whether so many writes wait that only what must be kept is.
+    fn is_crowded(&self, state: &GateState) -> bool {
+        self.max_pending
+            .is_some_and(|max| state.pending >= max.get())
+    }
+
+    /// Whether only what must be kept is. That is so while too many writes
+    /// wait, and while the disk is late.
+    fn keeps_the_last(&self, state: &GateState, now: Instant) -> bool {
+        self.is_crowded(state)
+            || state
+                .waiting_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= self.late_after)
+    }
+
+    /// Has the node's thread take what was queued. `changes` says whether that
+    /// changes what the disk holds.
+    fn queued(&self, state: &mut GateState, changes: bool) {
+        if changes {
+            state.last_work = state.queue.newest();
+        }
+        self.work.notify_one();
+    }
+
+    /// Notes that the node's thread works, so nobody takes it for a disk that
+    /// hangs.
+    fn works(&self) {
+        self.lock().stored_at = Instant::now();
+    }
+
+    /// Waits until something is queued, somebody is in a hurry, the store
+    /// closes, or it is `until`. While the disk fails, what is queued stays
+    /// there and wakes nobody.
+    fn sleep(&self, until: Option<Instant>, fails: bool) -> MutexGuard<'_, GateState> {
+        let mut state = self.lock();
+        loop {
+            let now = Instant::now();
+            let wakes = if fails {
+                state.urgent
+            } else {
+                !state.queue.is_empty()
+            };
+            if wakes || state.stop.is_some() || until.is_some_and(|until| until <= now) {
+                return state;
+            }
+            state = match until {
+                None => self
+                    .work
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(until) => {
+                    self.work
+                        .wait_timeout(state, until.saturating_duration_since(now))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+    }
+
+    /// Notes since when writes wait, once their number changed. `last` is when
+    /// one was last stored.
+    fn wait_or_rest(&self, state: &mut GateState, last: Instant) {
+        if state.pending == 0 {
+            self.waits_since(state, None);
+            state.marks.clear();
+        } else {
+            if state.waiting_since.is_none_or(|since| since < last) {
+                self.waits_since(state, Some(last));
+            }
+            if state.marks.is_empty() {
+                state.mark(Instant::now());
+            }
+            self.wake(state);
+        }
         self.health.set_oldest_since(state.oldest());
     }
 
-    /// Records that `writes` more are done with, and what the disk now holds.
-    fn committed(&self, writes: u64, stored: Stored) {
+    /// Records that `writes` more are done with, that everything up to the
+    /// place `done` is, and what the disk now holds.
+    fn committed(&self, writes: u64, done: u64, stored: Stored) {
         let mut state = self.lock();
         state.pending = state.pending.saturating_sub(writes);
+        state.done = state.done.max(done);
         state.stored = stored;
-        state.refused_pending = 0;
         if writes > 0 {
             state.stored_at = Instant::now();
         }
-        self.health
-            .set_waiting_since((state.pending > 0).then_some(state.stored_at));
         let stored = state.accepted.saturating_sub(state.pending);
         while state
             .marks
@@ -550,12 +810,43 @@ impl Gate {
         {
             state.marks.pop_front();
         }
-        if state.pending > 0 && state.marks.is_empty() {
-            state.mark(Instant::now());
-        }
-        self.health.set_oldest_since(state.oldest());
+        let last = state.stored_at;
+        self.wait_or_rest(&mut state, last);
         drop(state);
         self.moved.notify_all();
+    }
+
+    /// Answers those who wait for `operations`. One that was answered before
+    /// hears nothing more.
+    fn answer(
+        &self,
+        operations: impl IntoIterator<Item = OperationId>,
+        outcome: &Result<(), NotStored>,
+    ) {
+        let mut state = self.lock();
+        let answered: Vec<_> = operations
+            .into_iter()
+            .filter_map(|operation| state.waits.remove(&operation))
+            .collect();
+        drop(state);
+        for waiting in answered {
+            waiting.tell(outcome.clone());
+        }
+    }
+
+    /// Tells everybody who waits why nobody knows what is stored, or only who
+    /// did so already at `before`.
+    fn answer_all(&self, before: Option<Instant>, why: &str) {
+        let mut state = self.lock();
+        let (told, wait) = std::mem::take(&mut state.waits)
+            .into_iter()
+            .partition(|(_, waiting)| before.is_none_or(|before| waiting.since <= before));
+        state.waits = wait;
+        drop(state);
+        let told: HashMap<_, _> = told;
+        for waiting in told.into_values() {
+            waiting.tell(Err(NotStored::Unknown(why.to_owned())));
+        }
     }
 
     /// Waits for `delay` before a close tries the disk again. Returns whether
@@ -583,6 +874,32 @@ impl Gate {
         self.moved.notify_all();
     }
 
+    /// Says that the node's thread is gone, to everybody who waits for it.
+    fn end(&self) {
+        self.lock().ended = true;
+        self.alarm.notify_all();
+        self.answer_all(None, &self.why_stopped());
+    }
+
+    /// Takes nothing more in, for good, because a write that others can have
+    /// seen is not stored.
+    fn break_off(&self, why: &str) {
+        let why = self.broken.get_or_init(|| {
+            format!(
+                "the node store stopped, because it could not store a write that it had taken. \
+                 Nothing after that write is stored. Start again: {why}"
+            )
+        });
+        self.close(why);
+        self.health.record_error_no_dequeue(why.clone());
+        self.failed(why.clone());
+    }
+
+    /// Why the store takes nothing more in although nobody closed it.
+    fn is_down(&self) -> Option<String> {
+        self.broken.get().cloned().or_else(|| self.lost())
+    }
+
     /// Why the node stopped, when it did because its journal is lost.
     fn lost(&self) -> Option<String> {
         self.lost.get().map(|why| {
@@ -594,21 +911,197 @@ impl Gate {
     }
 
     fn why_stopped(&self) -> String {
-        self.lost().unwrap_or_else(|| STOPPED.to_owned())
+        self.is_down().unwrap_or_else(|| STOPPED.to_owned())
+    }
+
+    fn start_watch(gate: &Arc<Self>, limit: Option<Duration>) -> Result<(), StartError> {
+        let watched = Arc::clone(gate);
+        std::thread::Builder::new()
+            .name("myko-node-watch".to_owned())
+            .spawn(move || watched.watch(limit))
+            .map(drop)
+            .map_err(|error| StartError::Thread(error.to_string()))
+    }
+
+    /// Watches the disk until the node's thread is gone: ends the wait of an
+    /// operation when nothing was stored for `limit`, and logs a disk that
+    /// hangs for as long as it does.
+    fn watch(&self, limit: Option<Duration>) {
+        let mut logs_after = HANG_LOGGED_AFTER;
+        let mut state = self.lock();
+        while !state.ended {
+            let now = Instant::now();
+            let idle = state.waiting_since.map_or(Duration::ZERO, |since| {
+                now.saturating_duration_since(since.max(state.stored_at))
+            });
+            if idle < HANG_LOGGED_AFTER && logs_after > HANG_LOGGED_AFTER {
+                logs_after = HANG_LOGGED_AFTER;
+                drop(state);
+                tracing::info!("writes reach the disk of the node store again");
+                state = self.lock();
+                continue;
+            }
+            if state.waiting_since.is_none() && state.waits.is_empty() {
+                state.asleep = true;
+                state = self
+                    .alarm
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            if idle >= logs_after {
+                let (writes, operations) = (state.pending, state.waits.len());
+                let failure = state.failure.clone();
+                drop(state);
+                // A disk that answers with errors is logged at each try.
+                if failure.is_none() {
+                    tracing::warn!(
+                        writes,
+                        operations,
+                        nothing_stored_for = ?idle,
+                        gives_up_after = ?limit,
+                        "no write is reaching the disk of the node store, and it returns no error"
+                    );
+                }
+                logs_after = idle
+                    .saturating_mul(2)
+                    .min(idle.saturating_add(HANG_LOGGED_AT_MOST));
+                state = self.lock();
+                continue;
+            }
+            // As the health counts it, so that no error comes before that says
+            // the same.
+            let stored_at = state
+                .stored_at
+                .max(state.waiting_since.unwrap_or(state.stored_at));
+            let until = |waiting: &Waiting| waiting.until(stored_at, limit);
+            let late: Vec<_> = state
+                .waits
+                .iter()
+                .filter(|(_, waiting)| until(waiting).is_some_and(|until| until <= now))
+                .map(|(operation, _)| *operation)
+                .collect();
+            if let Some(limit) = limit
+                && !late.is_empty()
+            {
+                let why = nothing_reached(limit, state.failure.as_deref());
+                drop(state);
+                self.answer(late, &Err(NotStored::Unknown(why)));
+                state = self.lock();
+                continue;
+            }
+            let logs_in = logs_after.saturating_sub(idle);
+            let rests = state
+                .waits
+                .values()
+                .filter_map(until)
+                .map(|until| until.saturating_duration_since(now))
+                .chain([logs_in])
+                .min()
+                .unwrap_or(logs_in);
+            state = self
+                .alarm
+                .wait_timeout(state, rests)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(state);
     }
 }
 
-/// Ends the intake when the node's thread ends, however it ends, and drops
-/// what still waits, so no caller waits for an answer that cannot come.
-struct Intake {
-    gate: Arc<Gate>,
-    waiting: flume::Receiver<Request>,
+/// Why a wait for the disk ended with no answer.
+fn nothing_reached(limit: Duration, failure: Option<&str>) -> String {
+    let failure = failure.map_or_else(
+        || {
+            ". The disk returned no error. It may hang, or one commit may take longer than the \
+             limit: the store cannot tell which"
+                .to_owned()
+        },
+        |why| format!(". The disk: {why}"),
+    );
+    format!(
+        "nothing reached the disk for {limit:?} (raise {FLUSH_TIMEOUT_ENV}, or set it to 0 to \
+         wait without limit){failure}"
+    )
 }
+
+/// Has the node's thread end the operations that wrote to the store.
+struct Operations(Arc<Gate>);
+
+impl Operations {
+    fn end(&self, id: OperationId, wrote: bool, then: WhenStored) {
+        let gate = &self.0;
+        let mut state = gate.lock();
+        state.running.remove(&id);
+        if gate.closing.load(Ordering::Acquire) {
+            gate.moved.notify_all();
+        }
+        if !wrote && state.is_settled() {
+            drop(state);
+            then(Ok(()));
+            return;
+        }
+        let waiting = Waiting {
+            since: Instant::now(),
+            wrote,
+            then,
+        };
+        if let Err(why) = state.may_queue() {
+            drop(state);
+            waiting.tell(Err(NotStored::Unknown(why)));
+            return;
+        }
+        state.queue.push(Request::End(id));
+        state.waits.insert(id, waiting);
+        gate.queued(&mut state, false);
+        gate.wake(&mut state);
+        drop(state);
+    }
+}
+
+impl StoresOperations for Operations {
+    fn ended(&self, id: OperationId, then: WhenStored) {
+        self.end(id, true, then);
+    }
+
+    fn ended_without_a_write(&self, id: OperationId, then: WhenStored) {
+        self.end(id, false, then);
+    }
+
+    fn is_settled(&self) -> bool {
+        self.0.lock().is_settled()
+    }
+
+    fn is_crowded(&self) -> bool {
+        self.0.is_crowded(&self.0.lock())
+    }
+}
+
+/// Ends the intake when the node's thread ends, however it ends, so no caller
+/// waits for an answer that cannot come.
+struct Intake(Arc<Gate>);
 
 impl Drop for Intake {
     fn drop(&mut self) {
-        self.gate.close(STOPPED);
-        self.waiting.drain();
+        self.0.close(STOPPED);
+        let mut state = self.0.lock();
+        // A close that waits for the thread hears that it is gone.
+        let left = (state.queue.take(), state.stop.take());
+        drop(state);
+        drop(left);
+        self.0.end();
+    }
+}
+
+/// Ends the node's thread when the rest of a start fails.
+struct Starting(Option<Arc<Gate>>);
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0.take() {
+            gate.lock().stop = Some(flume::bounded(1).0);
+            gate.work.notify_one();
+        }
     }
 }
 
@@ -622,33 +1115,20 @@ struct Report {
     /// Whether the key file already records the chain.
     marked: bool,
     held: HeldPackages,
-    kept: Kept,
+    kept: Arc<Kept>,
     rows: Vec<Found>,
+    limits: Arc<Limits>,
     history: Arc<History>,
     live: Arc<Live>,
 }
 
 /// One row as the node shows it.
-struct Found {
+pub struct Found {
     ty: TypeName,
     id: Arc<str>,
     now: Option<&'static str>,
     row: Option<Result<Value, NotLoaded>>,
     collided: Vec<String>,
-}
-
-impl Found {
-    /// The row as an event of `source`, this store's server.
-    fn held(self, source: &str) -> Held {
-        let event = |row| MEvent::set_from_value(&self.ty.name, row, source);
-        Held {
-            row: self.row.map(|row| row.map(event)),
-            ty: self.ty,
-            id: self.id,
-            now: self.now,
-            collided: self.collided,
-        }
-    }
 }
 
 impl NodeStore {
@@ -766,6 +1246,10 @@ impl NodeStore {
         )
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the thread, what it opened and what watches it are put together in one place"
+    )]
     fn start_until<J: Journal + Send + 'static>(
         folder: DataFolder,
         journal: Grouped<J>,
@@ -786,12 +1270,8 @@ impl NodeStore {
         getrandom::fill(&mut seed).map_err(|error| StartError::NoEntropy(error.to_string()))?;
 
         let health = Arc::new(PersistHealth::with_stall_limit(options.stall_limit));
-        let gate = Arc::new(Gate::new(Arc::clone(&health), lost));
-        let (requests, waiting) = flume::unbounded();
-        let intake = Intake {
-            gate: Arc::clone(&gate),
-            waiting,
-        };
+        let gate = Arc::new(Gate::new(Arc::clone(&health), &options, lost));
+        let intake = Intake(Arc::clone(&gate));
         let (opened, open) = flume::bounded(1);
         let (done, files) = flume::unbounded();
         let worker_health = Arc::clone(&health);
@@ -802,7 +1282,7 @@ impl NodeStore {
                 // NOTE(ts): the node is built here because its clock and
                 // random source need not be `Send`. It never leaves this
                 // thread.
-                let gate = Arc::clone(&intake.gate);
+                let gate = Arc::clone(&intake.0);
                 match Worker::open(
                     journal,
                     key,
@@ -818,7 +1298,7 @@ impl NodeStore {
                 ) {
                     Ok((worker, report)) => {
                         if opened.send(Ok(report)).is_ok() {
-                            worker.run(&intake.waiting, &done);
+                            worker.run(&done);
                         }
                     }
                     Err(error) => drop(opened.send(Err(error))),
@@ -829,20 +1309,22 @@ impl NodeStore {
         let report = open
             .recv()
             .map_err(|_| StartError::Thread("it stopped before the node opened".to_owned()))??;
+        let mut starting = Starting(Some(Arc::clone(&gate)));
+        Gate::start_watch(&gate, options.flush_limit)?;
         if !report.marked && until == Step::Marked {
             folder.mark(&report.key, report.chain)?;
         }
 
-        // In the health for as long as the store is open: the log line of a
-        // start scrolls away, and the rows stay out of sight.
-        let held_back = left_out(&report);
-        health.set_limited(held_back.clone());
+        starting.0 = None;
 
         let node = report.node;
         let host_id = host_id_of(&node);
         let source = host_id.to_string();
-        let rows = report.rows.into_iter();
-        let held = rows.map(|found| found.held(&source)).collect();
+        let held = report
+            .rows
+            .into_iter()
+            .map(|found| Held::of(found, &source))
+            .collect();
         tracing::info!(
             node = %node,
             host_id = %host_id,
@@ -850,14 +1332,35 @@ impl NodeStore {
             folder = %folder.path().display(),
             "node store open"
         );
+        Operation::expect_stores();
         let persister = Arc::new(NodePersister {
-            requests,
-            history: report.history.identity(),
+            operations: Arc::new(Operations(Arc::clone(&gate))),
+            history: Arc::clone(&report.history),
             health,
             options,
             gate,
             held: report.held,
             kept: report.kept.refused(),
+            limits: report.limits,
+        });
+        for command in persister.interrupted().iter().filter(|it| !it.seen) {
+            let first: Vec<_> = command.rows.iter().take(IDS_LOGGED).collect();
+            tracing::error!(
+                command = %command.command,
+                id = %command.id,
+                transaction = %command.transaction_id,
+                user = command.user_id.as_deref(),
+                rows = command.rows.len(),
+                first_rows = ?first,
+                "the last run ended in the middle of this command. What it wrote until then is \
+                 stored, and nobody was told that it was done"
+            );
+        }
+        let again = Arc::downgrade(&persister.limits);
+        report.history.when_remade(move || {
+            if let Some(limits) = again.upgrade() {
+                limits.say();
+            }
         });
         persister.check_what_is_unreadable(&report.history);
         Ok(Self {
@@ -871,7 +1374,6 @@ impl NodeStore {
             history: Arc::new(Provider::new(report.history, report.live)),
             life: Mutex::new(Life::Running(thread)),
             folder,
-            held_back,
         })
     }
 
@@ -904,7 +1406,8 @@ impl NodeStore {
     #[must_use]
     pub fn status(&self) -> Status {
         let state = self.persister.gate.lock();
-        let (stored, pending, failure) = (state.stored, state.pending, state.failure.clone());
+        let pending = state.pending;
+        let (stored, failure) = (state.stored, state.failure.clone());
         drop(state);
         let left = self
             .left
@@ -930,8 +1433,7 @@ impl NodeStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if a write since the last flush cannot be an entry, if
-    /// the disk refused the commit, or if nothing reached the disk for the
+    /// Returns an error if the disk refused the commit, or if nothing reached the disk for the
     /// limit that [`FLUSH_TIMEOUT_ENV`] sets. Returns
     /// [`CLOSED`] once [`Self::close`] began.
     pub fn flush(&self) -> Result<(), String> {
@@ -942,8 +1444,10 @@ impl NodeStore {
     /// thread. When this returns Ok, each of them is on the disk.
     ///
     /// From the moment this begins, a new `persist` or `flush` returns
-    /// [`CLOSED`] and does not block. A write that waits at the pending limit
-    /// at that moment returns [`CLOSED`] too, and is not written.
+    /// [`CLOSED`] and does not block. A command that wrote something before can
+    /// go on, and this waits for its end, for the limit that
+    /// [`FLUSH_TIMEOUT_ENV`] sets at most. After that it is stored in part, and
+    /// the next start lists it as interrupted.
     ///
     /// It goes on for as long as writes reach the disk, and logs how far it
     /// is. A disk that fails is tried again after each
@@ -953,15 +1457,14 @@ impl NodeStore {
     /// for each. It does not wait until the thread has freed its memory. A
     /// later call returns what the first returned.
     ///
-    /// Once it returns, a read of the history that the disk still blocks
-    /// returns that the store is closed.
+    /// From the moment this begins, a read of the history returns that the
+    /// store is closed, also one that the disk blocks.
     ///
     /// # Errors
     ///
     /// Returns all that went wrong in one error: how many writes are not on the
-    /// disk and why, how many since the last flush were refused, and which file
-    /// the disk hangs in. A refusal that a flush already returned is not
-    /// repeated.
+    /// disk, why the store or the disk stopped, and which file the disk hangs
+    /// in.
     pub fn close(&self) -> Result<(), String> {
         let mut life = self.life.lock().unwrap_or_else(PoisonError::into_inner);
         let worker = match std::mem::replace(&mut *life, Life::Closed(Err(CLOSED.to_owned()))) {
@@ -975,11 +1478,16 @@ impl NodeStore {
         // One lock covers both, so every accepted write is ahead of the stop
         // and nothing is behind it.
         self.persister.gate.closing.store(true, Ordering::Release);
-        let mut state = self.persister.gate.lock();
-        let sent = self
-            .persister
-            .hand_over(&state, Request::Stop(reply))
-            .map_err(|_| Unanswered::Stopped);
+        // A reader that the disk blocks would keep its command, and with it
+        // this close. After the close it would keep its thread, and with it a
+        // runtime that is dropped.
+        self.history.release();
+        let mut state = self.persister.until_commands_ended();
+        let sent = state.may_queue().map_err(|_| Unanswered::Stopped);
+        if sent.is_ok() {
+            state.stop = Some(reply);
+            self.persister.gate.work.notify_one();
+        }
         state.closed.get_or_insert_with(|| CLOSED.into());
         let backlog = state.pending;
         drop(state);
@@ -1011,14 +1519,8 @@ impl NodeStore {
                 worker.lets_go(limit).err(),
             ),
         };
-        // A reader that the disk still blocks would keep its thread, and with
-        // it a runtime that is dropped.
-        self.history.release();
-        let mut state = self.persister.gate.lock();
-        let lost = state.pending.saturating_sub(state.refused_pending);
-        let refused = state.refused.take();
-        drop(state);
-        let answer = went_wrong(lost, stored.err(), refused, hangs);
+        let lost = self.persister.gate.lock().pending;
+        let answer = went_wrong(lost, stored.err(), hangs);
         *life = Life::Closed(answer.clone());
         drop(life);
         answer
@@ -1055,6 +1557,14 @@ impl DurableStore for NodeStore {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .ok_or("the store's rows were already handed over")?;
+        // What was written since the store opened is not in what it held then.
+        let held = if self.persister.gate.lock().accepted > 0 {
+            let source = self.host_id.to_string();
+            let rows = self.persister.rows()?.into_iter();
+            rows.map(|found| Held::of(found, &source)).collect()
+        } else {
+            held
+        };
         let mut kept: BTreeMap<String, u64> = BTreeMap::new();
         let mut unregistered: BTreeMap<String, u64> = BTreeMap::new();
         let mut newer: BTreeMap<String, u64> = BTreeMap::new();
@@ -1125,16 +1635,10 @@ impl DurableStore for NodeStore {
             }
         }
         log_left(&kept, &unregistered, &undecodable, &collisions);
-        let why = self
-            .held_back
-            .clone()
+        let not_loaded = not_known(&newer)
             .into_iter()
-            .chain(not_known(&newer))
             .chain(not_decoded(&undecodable));
-        let why: Vec<_> = why.collect();
-        self.persister
-            .health
-            .set_limited((!why.is_empty()).then(|| why.join(". ")));
+        self.persister.limits.loaded(not_loaded.collect());
         *self.left.lock().unwrap_or_else(PoisonError::into_inner) = Left {
             held: kept,
             unregistered,
@@ -1263,31 +1767,18 @@ fn not_stored(writes: u64, why: &str) -> String {
     format!("{writes} accepted write(s) are not on the disk: {why}")
 }
 
-fn were_refused((first, count): (String, u64)) -> String {
-    format!("{count} write(s) since the last flush were refused, the first with: {first}")
-}
-
-/// All that a close has to say: how many writes are `lost` and why the disk
-/// does not have them, what was refused, and what the disk hangs in.
-fn went_wrong(
-    lost: u64,
-    disk: Option<String>,
-    refused: Option<(String, u64)>,
-    hangs: Option<String>,
-) -> Answer {
-    let is_stored = lost == 0 && disk.is_none();
+/// All that a close has to say: how many writes are `lost`, `why` the store
+/// did not reach its end, and what the disk hangs in.
+fn went_wrong(lost: u64, why: Option<String>, hangs: Option<String>) -> Answer {
     let mut all = Vec::new();
     if lost > 0 {
-        let why = disk.as_deref().unwrap_or("the store gave no reason");
+        let why = why.as_deref().unwrap_or("the store gave no reason");
         all.push(not_stored(lost, why));
+    } else if why.is_none() && hangs.is_some() {
+        all.push("every accepted write is on the disk".to_owned());
     } else {
-        all.extend(disk);
+        all.extend(why);
     }
-    if is_stored && (refused.is_some() || hangs.is_some()) {
-        let other = if refused.is_some() { "other " } else { "" };
-        all.push(format!("every {other}accepted write is on the disk"));
-    }
-    all.extend(refused.map(were_refused));
     all.extend(hangs);
     if all.is_empty() {
         return Ok(());
@@ -1303,23 +1794,36 @@ enum Unanswered {
 }
 
 impl NodePersister {
-    /// Sends `request` to the node's thread, unless the store is closed. The
-    /// caller holds the gate, so a close cannot begin in between.
-    fn hand_over(&self, state: &GateState, request: Request) -> Result<(), String> {
-        if let Some(why) = &state.closed {
-            return Err(why.to_string());
+    /// Waits for the commands that wrote something and still run, until the
+    /// limit. Nothing more comes in from others.
+    fn until_commands_ended(&self) -> MutexGuard<'_, GateState> {
+        let own = Operation::current().map(|operation| operation.id());
+        let runs = |state: &mut GateState| {
+            state.closed.is_none() && state.running.keys().any(|id| Some(*id) != own)
+        };
+        let mut state = self.gate.lock();
+        if runs(&mut state) {
+            let names = state.names(state.running.keys());
+            tracing::info!(commands = %names, "closing the node store; it waits for their end");
         }
-        self.requests.send(request).map_err(|_| STOPPED.to_owned())
+        let moved = &self.gate.moved;
+        match self.options.flush_limit {
+            Some(limit) => {
+                moved
+                    .wait_timeout_while(state, limit, runs)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => moved
+                .wait_while(state, runs)
+                .unwrap_or_else(PoisonError::into_inner),
+        }
     }
 
     /// Waits for an answer of the node's thread, until nothing has reached the
     /// disk for the flush limit. `closing` is what waited when a close began,
     /// and makes this log how far it is.
-    fn wait(
-        &self,
-        answer: &flume::Receiver<Answer>,
-        closing: Option<u64>,
-    ) -> Result<Answer, Unanswered> {
+    fn wait<T>(&self, answer: &flume::Receiver<T>, closing: Option<u64>) -> Result<T, Unanswered> {
         let began = Instant::now();
         let mut logged = began;
         loop {
@@ -1346,24 +1850,16 @@ impl NodePersister {
             let state = self.gate.lock();
             let stored_at = state.stored_at.max(began);
             let idle = now.saturating_duration_since(stored_at);
-            let (left, failure) = (state.pending, state.failure.clone());
-            drop(state);
             if let Some(limit) = self.options.flush_limit
                 && idle >= limit
             {
-                let failure = failure.map_or_else(
-                    || {
-                        ". The disk returned no error. It may hang, or one commit may take longer \
-                         than the limit: the store cannot tell which"
-                            .to_owned()
-                    },
-                    |why| format!(". The disk: {why}"),
-                );
-                return Err(Unanswered::Late(format!(
-                    "nothing reached the disk for {limit:?} (raise {FLUSH_TIMEOUT_ENV}, or set it \
-                     to 0 to wait without limit){failure}"
+                return Err(Unanswered::Late(nothing_reached(
+                    limit,
+                    state.failure.as_deref(),
                 )));
             }
+            let (left, failure) = (state.pending, state.failure.clone());
+            drop(state);
             if let Some(backlog) = closing
                 && logs.is_some_and(|at| at <= now)
             {
@@ -1394,15 +1890,17 @@ impl NodePersister {
         let persister = Arc::downgrade(self);
         history.when_unreadable(move || {
             if let Some(persister) = persister.upgrade()
-                && let Ok(state) = persister.gate.enter()
+                && let Ok(mut state) = persister.gate.enter(None)
+                && state.may_queue().is_ok()
             {
-                drop(persister.hand_over(&state, Request::Check));
+                state.queue.push(Request::Check);
+                persister.gate.queued(&mut state, false);
             }
         });
     }
 
     /// What the node's thread answers, once it does.
-    fn answer(&self, answer: &flume::Receiver<Answer>) -> Answer {
+    fn answer<T>(&self, answer: &flume::Receiver<Result<T, String>>) -> Result<T, String> {
         match self.wait(answer, None) {
             Ok(answer) => answer,
             Err(Unanswered::Late(why)) => Err(why),
@@ -1410,28 +1908,95 @@ impl NodePersister {
         }
     }
 
-    /// Queues `whole` as one commit.
-    fn accept_whole(&self, whole: Whole) -> Result<(), PersistError> {
-        let Some(first) = whole.writes.first() else {
+    /// Every row as the node shows it, with all that has its place so far.
+    fn rows(&self) -> Result<Vec<Found>, String> {
+        let (reply, answer) = flume::bounded(1);
+        let mut state = self.gate.enter(None)?;
+        state.may_queue()?;
+        state.queue.push(Request::Rows(reply));
+        self.gate.queued(&mut state, false);
+        drop(state);
+        self.answer(&answer)
+    }
+
+    /// The operation this thread works for, which then waits for the store.
+    fn operation(&self) -> Option<By> {
+        let operation = Operation::current()?;
+        operation.join(&self.operations);
+        Some(By {
+            id: operation.id(),
+            name: operation.name(),
+        })
+    }
+
+    /// Queues what `request` makes of the operation of this thread.
+    fn queue(&self, request: impl FnOnce(Option<By>) -> Request) -> Result<(), String> {
+        let by = self.operation();
+        let mut state = self.gate.enter(by.as_ref().map(|by| by.id))?;
+        state.may_queue()?;
+        state.runs(by.as_ref());
+        state.queue.push(request(by));
+        self.gate.queued(&mut state, true);
+        drop(state);
+        Ok(())
+    }
+
+    /// Gives `writes` one place in the order.
+    fn accept(&self, writes: Vec<Write>) -> Result<(), PersistError> {
+        let Some(first) = writes.first() else {
             return Ok(());
         };
-        for write in &whole.writes {
+        for write in &writes {
             self.can_be_stored(&write.record)?;
         }
-        // The group is let in whole once there is room, or one that is larger
-        // than the limit would wait for ever.
-        let mut state = self.room(&first.record.event)?;
-        let entity_type = Arc::clone(&first.record.event.item_type);
-        let count = whole.writes.len();
-        self.hand_over(&state, Request::Work(Work::Whole(Box::new(whole))))
-            .map_err(|message| PersistError {
-                entity_type,
-                message,
-            })?;
-        for _ in 0..count {
-            self.health.record_enqueue();
-            self.gate.accepted(&mut state);
+        // The one write of a live value, which a later one can replace.
+        let live = match writes.as_slice() {
+            [write]
+                if write
+                    .record
+                    .provenance
+                    .as_ref()
+                    .is_none_or(|by| by.actor_user_id.is_none()) =>
+            {
+                Some(write)
+            }
+            _ => None,
+        };
+        let part_of = PART_OF.get();
+        let by = self.operation();
+        let mut state = match self.gate.enter(by.as_ref().map(|by| by.id)) {
+            Ok(state) => state,
+            Err(closed) => return Err(self.refuse(&first.record.event, closed)),
+        };
+        if let Err(why) = state.may_queue() {
+            drop(state);
+            return Err(self.refuse(&first.record.event, why));
         }
+        state.runs(by.as_ref());
+        let count = writes.len();
+        let replaced = if by.is_none()
+            && part_of.is_none()
+            && let Some(live) = live
+            && self.gate.keeps_the_last(&state, Instant::now())
+        {
+            let row = live.row();
+            let batch = Batch { writes, part_of };
+            state.queue.push_live(row, Request::Write(None, batch))
+        } else {
+            state.queue.written(&writes);
+            state
+                .queue
+                .push(Request::Write(by, Batch { writes, part_of }));
+            false
+        };
+        if !replaced {
+            for _ in 0..count {
+                self.health.record_enqueue();
+                self.gate.accepted(&mut state);
+            }
+        }
+        self.gate.queued(&mut state, true);
+        drop(state);
         Ok(())
     }
 
@@ -1439,12 +2004,7 @@ impl NodePersister {
     fn can_be_stored(&self, record: &EventRecord) -> Result<(), PersistError> {
         let event = &record.event;
         let Some(origin) = item_origin(&event.item_type) else {
-            return Err(self.refuse(
-                event,
-                "the type does not say which package defines it, so its entries cannot name it. \
-                 Define it with #[myko_item]."
-                    .to_owned(),
-            ));
+            return Err(self.refuse(event, NO_ORIGIN.to_owned()));
         };
         if let Some(why) = self.held.get(origin.package) {
             return Err(self.refuse(event, why.clone()));
@@ -1468,45 +2028,6 @@ impl NodePersister {
             .map_err(|why| self.refuse(event, why))
     }
 
-    /// The gate, once there is room for one more write.
-    fn room(&self, event: &MEvent) -> Result<MutexGuard<'_, GateState>, PersistError> {
-        let mut state = match self.gate.enter() {
-            Ok(state) => state,
-            Err(closed) => return Err(self.refuse(event, closed)),
-        };
-        loop {
-            if let Some(why) = &state.closed {
-                let why = why.to_string();
-                drop(state);
-                return Err(self.refuse(event, why));
-            }
-            let Some(max) = self
-                .options
-                .max_pending
-                .filter(|max| state.pending >= max.get())
-            else {
-                return Ok(state);
-            };
-            let failure = state.failure.clone().or_else(|| self.health.stalled());
-            if let Some(failure) = failure {
-                let message = format!(
-                    "{} writes wait for a disk that does not take them, and {MAX_PENDING_ENV} \
-                     allows no more than {max}. The store keeps trying: {failure}",
-                    state.pending
-                );
-                drop(state);
-                return Err(self.refuse(event, message));
-            }
-            // Woken at times to see whether the disk hangs.
-            let wake = self.options.stall_limit.unwrap_or(STALL_LIMIT_DEFAULT);
-            (state, _) = self
-                .gate
-                .moved
-                .wait_timeout(state, wake)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
     fn refuse(&self, event: &MEvent, message: String) -> PersistError {
         self.health.record_dropped(message.clone());
         PersistError {
@@ -1516,7 +2037,17 @@ impl NodePersister {
     }
 }
 
+/// Why a type that lacks an `ItemOriginRegistration` is refused.
+const NO_ORIGIN: &str = "the type does not say which package defines it, so its entries cannot \
+                         name it. Define it with #[myko_item].";
+
 impl Persister for NodePersister {
+    fn refuses_type(&self, entity_type: &str) -> Option<String> {
+        item_origin(entity_type)
+            .is_none()
+            .then(|| NO_ORIGIN.to_owned())
+    }
+
     fn persist(&self, event: MEvent) -> Result<(), PersistError> {
         self.persist_record(EventRecord {
             event,
@@ -1537,12 +2068,11 @@ impl Persister for NodePersister {
     }
 
     fn history_identity(&self) -> Option<String> {
-        Some(self.history.clone())
+        Some(self.history.identity())
     }
 
     fn complete_transaction(&self, tx: &str, user: &UserId) -> Result<(), String> {
-        let work = Work::Finish(finish_of(tx, user));
-        self.hand_over(&*self.gate.enter()?, Request::Work(work))
+        self.queue(|by| Request::Finish(by, finish_of(tx, user)))
     }
 
     fn persist_record_with_preview(
@@ -1550,50 +2080,98 @@ impl Persister for NodePersister {
         record: EventRecord,
         preview: Option<Arc<UndoPreviewInput>>,
     ) -> Result<(), PersistError> {
-        self.can_be_stored(&record)?;
-        let mut state = self.room(&record.event)?;
-        let entity_type = Arc::clone(&record.event.item_type);
-        self.health.record_enqueue();
-        let work = Work::Write(Box::new(Write { record, preview }));
-        if let Err(message) = self.hand_over(&state, Request::Work(work)) {
-            drop(state);
-            self.health.record_error(message.clone());
-            return Err(PersistError {
-                entity_type,
-                message,
-            });
-        }
-        self.gate.accepted(&mut state);
-        drop(state);
-        Ok(())
+        self.accept(vec![Write { record, preview }])
     }
 
-    fn persist_whole(
-        &self,
-        writes: Vec<GroupedWrite>,
-        finished: Option<(&str, &UserId)>,
-    ) -> Result<(), String> {
-        if writes.is_empty() {
-            return self.flush();
-        }
-        let (reply, answer) = flume::bounded(1);
-        self.accept_whole(Whole {
-            writes: writes
-                .into_iter()
-                .map(|GroupedWrite { record, preview }| Write { record, preview })
-                .collect(),
-            finish: finished.map(|(tx, user)| finish_of(tx, user)),
-            reply: Some(reply),
-        })
-        .map_err(|error| error.to_string())?;
-        self.answer(&answer)
+    fn persist_batch(&self, writes: Vec<GroupedWrite>) -> Result<(), PersistError> {
+        let writes = writes
+            .into_iter()
+            .map(|GroupedWrite { record, preview }| Write { record, preview });
+        self.accept(writes.collect())
     }
 
-    /// Queues the batch as one commit, and returns before it is on the disk,
-    /// as every other write does. Only this server writes the journal, so the
-    /// guard holds. A crash leaves the whole batch or none of it.
-    // NOTE(ts): a batch that waited and then failed would still be stored once
-    // the disk is back, while the caller had applied nothing of it.
+    fn begin_whole(&self) {
+        if let Some(by) = self.operation() {
+            // A store that is closed says so to what follows.
+            drop(self.queue(|_| Request::WholeBegins(by.id)));
+        }
+    }
+
+    fn end_whole(&self, finished: Option<(&str, &UserId)>) -> Result<(), String> {
+        let Some(by) = self.operation() else {
+            return Ok(());
+        };
+        let finish = finished.map(|(tx, user)| finish_of(tx, user));
+        self.queue(|_| Request::WholeEnds(by.id, finish))
+    }
+
+    fn interrupted(&self) -> Vec<InterruptedCommand> {
+        self.history
+            .interrupted()
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "the interrupted commands cannot be read");
+                Arc::default()
+            })
+            .to_vec()
+    }
+
+    fn see_interrupted(&self, ids: &[Arc<str>]) -> Result<(), String> {
+        let known = self.history.interrupted()?;
+        let mut groups = ids
+            .iter()
+            .map(|id| {
+                known
+                    .iter()
+                    .find(|command| command.id == *id)
+                    .and_then(|_| group_named(id))
+                    .ok_or_else(|| format!("{id} is not an interrupted command"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        groups.sort_unstable();
+        groups.dedup();
+        if groups.is_empty() {
+            return Ok(());
+        }
+        self.queue(|_| Request::Seen(groups))
+    }
+
+    fn interrupted_deletes(&self) -> Result<Vec<InterruptedDelete>, String> {
+        self.history.interrupted_deletes()
+    }
+
+    fn as_part_of(&self, id: &str, work: &mut dyn FnMut()) {
+        /// Puts back what was there, also when the work panics.
+        struct Restore(Option<Group>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PART_OF.set(self.0);
+            }
+        }
+        let _restore = Restore(PART_OF.replace(group_named(id)));
+        work();
+    }
+
+    fn end_interrupted(&self) -> Result<(), String> {
+        let interrupted = self.history.interrupted()?;
+        for command in interrupted.iter() {
+            if let Some(user) = &command.user_id {
+                let user = UserId::from(&**user);
+                self.complete_transaction(&command.transaction_id, &user)?;
+            }
+        }
+        if interrupted.iter().all(|command| command.seen) {
+            return Ok(());
+        }
+        // The list has what the start added from here on.
+        self.flush()
+    }
+
+    /// Queues the batch as one commit, and returns before it is on the disk.
+    /// The answer to the command that made it waits for the disk, as for every
+    /// other write. Only this server writes the journal, so the guard holds. A
+    /// crash leaves the whole batch or none of it.
+    // NOTE(ts): a batch that waited here and then failed would still be stored
+    // once the disk is back, while the caller had applied nothing of it.
     fn persist_checked(
         &self,
         records: Vec<EventRecord>,
@@ -1603,18 +2181,30 @@ impl Persister for NodePersister {
             record,
             preview: None,
         });
-        self.accept_whole(Whole {
-            writes: writes.collect(),
-            finish: None,
-            reply: None,
-        })
-        .map_err(CheckedPersistError::Failed)
+        self.accept(writes.collect())
+            .map_err(CheckedPersistError::Failed)
     }
 
     fn flush(&self) -> Result<(), String> {
-        let (reply, answer) = flume::bounded(1);
-        self.hand_over(&*self.gate.enter()?, Request::Barrier(reply))?;
-        self.answer(&answer)
+        let own = Operation::current().map(|operation| operation.id());
+        self.gate.enter(own)?.may_queue()?;
+        let (told, tell) = flume::bounded(1);
+        let then: WhenStored = Box::new(move |stored| drop(told.send(stored)));
+        self.operations
+            .ended_without_a_write(OperationId::fresh(), then);
+        // After it waits, so the try that this wakes is one that answers it.
+        self.gate.lock().urgent = true;
+        self.gate.work.notify_one();
+        match tell.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(NotStored::Before(why))) => Err(why),
+            Ok(Err(why)) => Err(why.to_string()),
+            Err(_) => Err(self.gate.why_stopped()),
+        }
+    }
+
+    fn operations(&self) -> Option<Arc<dyn StoresOperations>> {
+        Some(Arc::clone(&self.operations))
     }
 
     fn closed(&self) -> bool {
@@ -1624,6 +2214,16 @@ impl Persister for NodePersister {
     fn health(&self) -> Arc<PersistHealth> {
         Arc::clone(&self.health)
     }
+}
+
+thread_local! {
+    /// The interrupted command that this thread writes the rest of.
+    static PART_OF: Cell<Option<Group>> = const { Cell::new(None) };
+}
+
+/// The command that `id` names, as [`InterruptedCommand::id`] does.
+fn group_named(id: &str) -> Option<Group> {
+    Uuid::parse_str(id).ok().map(|id| Group(id.into_bytes()))
 }
 
 fn pair_of(finish: &Finish) -> (Arc<str>, Arc<str>) {
@@ -1770,11 +2370,36 @@ struct Worker<J> {
     /// What is on the disk.
     stored: Stored,
     retry_delay: Duration,
+    /// How long a flush looks for a place where no command is open.
+    gap: Duration,
+    /// What has its place and no entry.
+    backlog: Backlog,
+    /// When it last had all that was queued.
+    taken_over: Instant,
+    /// How many items of it the flush that is under way takes.
+    target: usize,
+    /// How many writes of its first item have their entries.
+    built: usize,
+    /// The place of the last item that has its entries.
+    reached: u64,
+    /// The commands that have entries and are not at their end.
+    begun: HashMap<OperationId, Begun>,
+    /// The commands in parts that are at their end, and no entry says so.
+    ends: Vec<Group>,
+    /// The interrupted commands that were seen, and no entry says so.
+    seen: Vec<Group>,
+    /// Whether the entries that wait change what is said of interrupted
+    /// commands.
+    relists: bool,
+    /// Operations at their end whose entries wait for the disk.
+    ended_with: Vec<OperationId>,
+    /// Why each held package takes no write.
+    packages_held: HeldPackages,
+    /// The rows it keeps back one by one.
+    kept: Arc<Kept>,
+    limits: Arc<Limits>,
     /// When to try the disk again. `None` while it works.
     retry_at: Option<Instant>,
-    /// Writes accepted while the disk fails, oldest first. They are built
-    /// into entries once the journal can be read again.
-    held: VecDeque<Work>,
     /// Transactions at their end that no entry says yet. One entry says it of
     /// all of them, before the commit.
     finishing: Vec<Finish>,
@@ -1784,11 +2409,6 @@ struct Worker<J> {
     ended: HashSet<(Arc<str>, Arc<str>)>,
     /// Who wrote each row last, of the entries that wait.
     writers: HashMap<RowName, Option<Arc<str>>>,
-    /// Those who wait for a group that is built and not on the disk yet.
-    asking: Vec<flume::Sender<Answer>>,
-    /// The node holds entries that were taken back, so another is opened
-    /// before anything is written.
-    stale: bool,
     /// What the entries that wait mean for the undo lists.
     made: Vec<Made>,
     /// The time in the entry the node wrote last.
@@ -1798,9 +2418,6 @@ struct Worker<J> {
     history: Arc<History>,
     live: Arc<Live>,
     /// Writes taken in since the last commit that reached the disk.
-    uncommitted: u64,
-    /// Writes taken in, refused or not, since the last commit that reached
-    /// the disk.
     taken: u64,
     /// When the first of them was taken in.
     gathering: Instant,
@@ -1830,18 +2447,20 @@ const GROUP_BYTES: usize = 8 << 20;
 /// hangs.
 const GROUP_TIME: Duration = Duration::from_millis(200);
 
-/// A row's type and its id.
-type RowName = (Arc<str>, Arc<str>);
-
-/// How far the worker was before it began a group.
-struct Before {
-    waiting: usize,
-    head: Option<ChainHead>,
-    entries: u64,
-    bytes: usize,
-    settled: usize,
-    made: usize,
+/// A command that has entries and is not at its end.
+struct Begun {
+    group: Group,
+    name: Arc<str>,
+    transaction: Arc<str>,
+    user: Option<Arc<str>>,
+    /// Its entries, as ranges of numbers, until an entry names it.
+    entries: Vec<(u64, u64)>,
+    /// Whether an entry says that it began.
+    in_parts: bool,
 }
+
+/// What a command is called that gave no name.
+const UNNAMED: &str = "a command without a name";
 
 /// A collision that a local write replaced.
 struct Settled {
@@ -1928,6 +2547,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let history = opening
             .open(node.journal(), newest)
             .map_err(StartError::History)?;
+        let left_out = left_out(&held, &kept, &rows);
+        // In the health for as long as the store is open: the log line of a
+        // start scrolls away, and the rows stay out of sight.
+        let limits = Limits::new(Arc::clone(&health), Arc::clone(&history), left_out);
+        let limits = Arc::new(limits);
+        let kept = Arc::new(kept);
         let live = Live::start(Arc::clone(&history))
             .map_err(|error| StartError::Thread(error.to_string()))?;
         let stored = Stored {
@@ -1937,7 +2562,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             writing: Duration::ZERO,
             committing: Duration::ZERO,
         };
-        gate.committed(0, stored);
+        gate.committed(0, 0, stored);
         Ok((
             Self {
                 node,
@@ -1949,20 +2574,30 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 head: newest,
                 stored,
                 retry_delay: options.retry_delay,
+                gap: options.gap,
+                backlog: Backlog::default(),
+                taken_over: Instant::now(),
+                target: 0,
+                built: 0,
+                reached: 0,
+                begun: HashMap::new(),
+                ends: Vec::new(),
+                seen: Vec::new(),
+                relists: false,
+                ended_with: Vec::new(),
+                packages_held: held.clone(),
+                kept: Arc::clone(&kept),
+                limits: Arc::clone(&limits),
                 retry_at: None,
-                held: VecDeque::new(),
                 finishing: Vec::new(),
                 transactions: HashSet::new(),
                 ended: HashSet::new(),
                 writers: HashMap::new(),
-                asking: Vec::new(),
-                stale: false,
                 made: Vec::new(),
                 clock,
                 source,
                 history: Arc::clone(&history),
                 live: Arc::clone(&live),
-                uncommitted: 0,
                 taken: 0,
                 gathering: Instant::now(),
                 bytes: 0,
@@ -1981,6 +2616,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 held,
                 kept,
                 rows,
+                limits,
                 history,
                 live,
             },
@@ -2008,7 +2644,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// one only when somebody else than the row's last writer made it: that
     /// one then relies on the row as it is, and an undo of an earlier change
     /// must not pass over it.
-    fn write(&mut self, write: &Write) -> Result<(), Fault> {
+    fn write(&mut self, write: &Write, by: Option<&By>, group: Option<Group>) -> Result<(), Fault> {
         let event = &write.record.event;
         let ty = self.name(&event.item_type)?;
         let value = event.item.get("id");
@@ -2061,15 +2697,17 @@ impl<J: Journal + Send + 'static> Worker<J> {
             edit,
             authority: Authority::Relaxed,
         };
-        let (made, written) = self.append(|node| node.write_seen_from(root, draft, origin.clone()));
-        if let Some(by) = made {
+        let (made, written) =
+            self.append(|node| node.write_seen_from(root, draft, origin.clone(), group));
+        if let Some(made) = made {
+            self.belongs(by, group, made.number.get(), &write.record);
             self.bytes = self.bytes.saturating_add(bytes);
             if !settled.is_empty() {
                 self.settled.push(Settled {
                     ty: ty.clone(),
                     id: Arc::clone(&id),
                     fields: settled,
-                    by,
+                    by: made,
                 });
             }
             if let (Some(origin), Some(user)) = (&origin, &user) {
@@ -2078,7 +2716,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             }
             self.writers
                 .insert((Arc::clone(&ty.name), id.clone()), user);
-            self.made.push(self.listed(write, by.number.get()));
+            self.made.push(self.listed(write, made.number.get()));
         }
         written.map(drop).map_err(|error| match error {
             WriteError::Journal(error) => error.into(),
@@ -2154,6 +2792,16 @@ impl<J: Journal + Send + 'static> Worker<J> {
         })
     }
 
+    /// The command wrote all of what it began. What it writes later is another
+    /// part, with an end of its own.
+    fn wrote_all(&mut self, id: OperationId) {
+        if let Some(begun) = self.begun.remove(&id)
+            && begun.in_parts
+        {
+            self.ends.push(begun.group);
+        }
+    }
+
     /// Notes that a transaction is at its end. One with no entry has nothing
     /// that could be undone, and one that is at its end stays there, so
     /// nothing is said of either.
@@ -2174,107 +2822,124 @@ impl<J: Journal + Send + 'static> Worker<J> {
         }
     }
 
-    /// Writes the entries of a group, and the end of its transaction. When one
-    /// of them cannot be written, none is left waiting.
-    fn write_whole(&mut self, whole: &Whole) -> Result<(), Fault> {
-        // What ended before the group is no part of it.
-        match self.finish() {
-            Err(Fault::Refused(error)) => self.refuse(error),
-            finished => finished?,
-        }
-        let before = Before {
-            waiting: self.node.journal().waiting(),
-            head: self.head,
-            entries: self.entries,
-            bytes: self.bytes,
-            settled: self.settled.len(),
-            made: self.made.len(),
+    /// Notes that entry `number` is of the command `by`.
+    fn belongs(
+        &mut self,
+        by: Option<&By>,
+        group: Option<Group>,
+        number: u64,
+        record: &EventRecord,
+    ) {
+        let (Some(by), Some(group)) = (by, group) else {
+            return;
         };
-        let written = whole
-            .writes
-            .iter()
-            .try_for_each(|write| {
-                self.gate.lock().stored_at = Instant::now();
-                self.write(write)
-            })
-            .and_then(|()| {
-                self.finishing.extend(whole.finish.clone());
-                self.finish()
-            });
-        written.or_else(|fault| {
-            self.take_back(&before)?;
-            if matches!(fault, Fault::Refused(_)) {
-                self.reopen()?;
-            }
-            Err(fault)
-        })
+        let author = record.provenance.as_ref();
+        let begun = self.begun.entry(by.id).or_insert_with(|| Begun {
+            group,
+            name: by.name.clone().unwrap_or_else(|| UNNAMED.into()),
+            transaction: Arc::clone(&record.event.tx),
+            user: None,
+            entries: Vec::new(),
+            in_parts: false,
+        });
+        // The first write that a person is named by says whose it is.
+        if begun.user.is_none()
+            && let Some(author) = author
+            && let Some(user) = &author.actor_user_id
+        {
+            begun.user = Some(Arc::from(user.as_ref()));
+            begun.transaction = Arc::clone(&author.request_tx);
+        }
+        if begun.in_parts {
+            return;
+        }
+        match begun.entries.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(number) => *last = number,
+            _ => begun.entries.push((number, number)),
+        }
     }
 
-    /// Takes back what was built since `before`. None of it was in a flush.
-    fn take_back(&mut self, before: &Before) -> Result<(), JournalError> {
-        self.stale = true;
-        self.finishing.clear();
-        self.head = before.head;
-        self.entries = before.entries;
-        self.bytes = before.bytes;
-        self.settled.truncate(before.settled);
-        self.made.truncate(before.made);
-        self.writers.clear();
-        self.transactions.clear();
-        self.ended.clear();
-        for made in &self.made {
-            let change = match made {
-                Made::Change(change) => change,
-                Made::Finished(_, finishes) => {
-                    self.ended.extend(finishes.iter().map(pair_of));
-                    continue;
+    /// The name that the entries of `by` have in common.
+    fn group_of(&self, by: &By) -> Group {
+        self.begun.get(&by.id).map_or_else(
+            || {
+                let mut group = [0; 16];
+                SeededEntropy {
+                    seed: self.opener.seed,
+                    drawn: Rc::clone(&self.opener.drawn),
                 }
-            };
-            let user = change.user_id.clone();
-            if let Some(user) = &user {
-                self.transactions.insert((
-                    Arc::clone(&change.transaction.transaction_id),
-                    Arc::clone(user),
-                ));
-            }
-            let key = &change.key;
-            self.writers
-                .insert((Arc::clone(&key.item_type), Arc::clone(&key.item_id)), user);
+                .fill(&mut group);
+                Group(group)
+            },
+            |begun| begun.group,
+        )
+    }
+
+    /// Writes the entry that says which commands are stored in parts, and
+    /// which of those are at their end.
+    fn state(&mut self) -> Result<(), Fault> {
+        let began: Vec<_> = self
+            .begun
+            .values()
+            .filter(|begun| !begun.in_parts)
+            .map(|begun| Began {
+                command: begun.group,
+                name: Arc::clone(&begun.name),
+                transaction: Arc::clone(&begun.transaction),
+                user: begun.user.clone(),
+                entries: begun.entries.clone(),
+            })
+            .collect();
+        if began.is_empty() && self.ends.is_empty() && self.seen.is_empty() {
+            return Ok(());
         }
-        self.node.journal().take_back(before.waiting)
+        let goes_through = !began.is_empty();
+        let root = Root::Principal(self.owner);
+        let (ends, seen) = (self.ends.clone(), self.seen.clone());
+        let (made, written) = self.append(|node| node.state_commands(root, began, ends, seen));
+        if made.is_some() {
+            self.ends.clear();
+            self.seen.clear();
+            for begun in self.begun.values_mut() {
+                begun.in_parts = true;
+                begun.entries = Vec::new();
+            }
+            if goes_through {
+                let commands = &self.begun;
+                self.backlog.judge_again(|id| is_in_parts(commands, id));
+                self.weigh();
+            }
+        }
+        written.map(drop).map_err(|error| match error {
+            WriteError::Journal(error) => error.into(),
+            error => Fault::Refused(error.to_string()),
+        })
     }
 
     /// Opens another node on the journal when this one can go no further.
     fn reopen(&mut self) -> Result<(), JournalError> {
-        if self.stale || self.node.failure().is_some() {
+        if self.node.failure().is_some() {
             self.node = self.opener.open()?;
-            self.stale = false;
         }
         Ok(())
     }
 
-    /// Takes in what was accepted: builds its entry, or holds it while the
-    /// journal fails.
-    fn take(&mut self, work: Work) {
-        if self.retry_at.is_some() {
-            self.held.push_back(work);
-        } else if let Err(error) = self.build(work) {
-            self.stall(error);
-        } else if self.is_full() {
-            // A failure is recorded, and the entries keep waiting.
-            drop(self.settle());
+    /// Reads from the disk, and opens a journal that fails again, also when
+    /// nobody writes. Whoever writes next then hears what is wrong with the
+    /// disk, and not that an earlier call failed.
+    fn check(&mut self) -> Result<(), Fault> {
+        if let Some(head) = self.stored.head
+            && self.node.journal().entry(&head.entry).is_err()
+        {
+            self.open_again()?;
         }
+        Ok(())
     }
 
-    /// Reads from the disk, so a journal that fails is opened again also when
-    /// nobody writes.
-    fn check(&mut self) {
-        if self.retry_at.is_none()
-            && let Some(head) = self.stored.head
-            && let Err(error) = self.node.journal().entry(&head.entry)
-        {
-            self.stall(error.to_string());
-        }
+    fn open_again(&mut self) -> Result<(), JournalError> {
+        let last = self.stored.head.map(|head| head.entry);
+        self.node.journal().reopen(last.as_ref())?;
+        self.reopen()
     }
 
     /// Whether what waits is enough for a commit of its own.
@@ -2286,92 +2951,71 @@ impl<J: Journal + Send + 'static> Worker<J> {
             || self.gathering.elapsed() >= GROUP_TIME
     }
 
-    /// Builds the entry of one write. A write that cannot be an entry is
-    /// refused and counted.
-    ///
-    /// # Errors
-    ///
-    /// Returns the journal's error. The write is then the first one held.
-    fn build(&mut self, mut work: Work) -> Answer {
+    /// Builds the entries of the first item. When the journal fails, the item
+    /// stays the first, and what it lacks is built after the next try.
+    fn build(&mut self) -> Result<(Cut, Instant), Fault> {
         let started = Instant::now();
+        let Some((mut item, cut)) = self.backlog.pop() else {
+            return Ok((Cut::Never, started));
+        };
+        let at = item.at;
         if self.taken == 0 {
             self.gathering = started;
         }
-        let (outcome, writes) = match &work {
-            Work::Write(write) => (self.write(write), 1),
-            Work::Whole(whole) => (
-                self.write_whole(whole),
-                u64::try_from(whole.writes.len()).unwrap_or(u64::MAX),
-            ),
-            Work::Finish(finish) => {
+        let outcome = match &mut item.request {
+            Request::Write(by, batch) => self.build_batch(by.as_ref(), batch),
+            Request::Finish(_, finish) => {
                 self.end(finish.clone());
-                return Ok(());
+                Ok(())
             }
+            Request::WholeBegins(_) => Ok(()),
+            Request::WholeEnds(id, finish) => {
+                if let Some(finish) = finish.take() {
+                    self.wrote_all(*id);
+                    self.end(finish);
+                }
+                Ok(())
+            }
+            Request::End(id) => {
+                self.wrote_all(*id);
+                self.ended_with.push(*id);
+                Ok(())
+            }
+            Request::Seen(groups) => {
+                self.relists = true;
+                self.seen.append(groups);
+                self.seen.sort_unstable();
+                self.seen.dedup();
+                Ok(())
+            }
+            Request::Rows(reply) => {
+                let root = Root::Principal(self.owner);
+                let rows = rows(&self.node, root, &self.packages_held, &self.kept);
+                drop(reply.send(rows.map_err(|error| error.to_string())));
+                Ok(())
+            }
+            Request::Check => self.check(),
         };
         self.writing = self.writing.saturating_add(started.elapsed());
-        let reply = match work {
-            Work::Whole(ref mut whole) if !matches!(outcome, Err(Fault::Journal(_))) => {
-                whole.reply.take()
-            }
-            _ => None,
-        };
-        match outcome {
-            Ok(()) => {
-                self.uncommitted = self.uncommitted.saturating_add(writes);
-                self.asking.extend(reply);
-            }
-            Err(Fault::Refused(error)) => {
-                let mut state = self.gate.lock();
-                state.refused_pending = state.refused_pending.saturating_add(writes);
-                drop(state);
-                for _ in 0..writes {
-                    self.health.record_error(error.clone());
-                }
-                match reply {
-                    Some(reply) => {
-                        tracing::error!(%error, "the node store refused a group of writes");
-                        drop(reply.send(Err(error)));
-                    }
-                    None => self.refuse(error),
-                }
-            }
-            Err(Fault::Journal(error)) => {
-                self.held.push_front(work);
-                return Err(error);
-            }
+        if let Err(fault) = outcome {
+            self.backlog.put_back((item, cut));
+            return Err(fault);
         }
-        self.taken = self.taken.saturating_add(writes);
+        self.built = 0;
+        self.reached = item.place;
+        Ok((cut, at))
+    }
+
+    fn build_batch(&mut self, by: Option<&By>, batch: &Batch) -> Result<(), Fault> {
+        let group = batch.part_of.or_else(|| by.map(|by| self.group_of(by)));
+        self.relists |= batch.part_of.is_some();
+        for write in batch.writes.iter().skip(self.built) {
+            self.gate.works();
+            self.write(write, by, group)?;
+            self.built = self.built.saturating_add(1);
+            self.taken = self.taken.saturating_add(1);
+        }
         Ok(())
-    }
-
-    /// Whether somebody waits for a group.
-    fn is_asked(&self) -> bool {
-        !self.asking.is_empty()
-            || self
-                .held
-                .iter()
-                .any(|work| matches!(work, Work::Whole(whole) if whole.reply.is_some()))
-    }
-
-    /// Answers those who wait for a group. A group that the disk did not take
-    /// stays held, and is stored later.
-    fn tell(&mut self, answer: &Answer) {
-        let held = self.held.iter_mut().filter_map(|work| match work {
-            Work::Whole(whole) => whole.reply.take(),
-            _ => None,
-        });
-        for reply in self.asking.drain(..).chain(held) {
-            drop(reply.send(answer.clone()));
-        }
-    }
-
-    /// Counts what cannot be an entry, for the next flush to report.
-    fn refuse(&self, error: String) {
-        tracing::error!(%error, "the node store refused a write");
-        let mut state = self.gate.lock();
-        let (first, count) = state.refused.take().unwrap_or((error, 0));
-        state.refused = Some((first, count.saturating_add(1)));
-        drop(state);
     }
 
     /// Records that the journal failed, and sets the time of the next try.
@@ -2390,68 +3034,81 @@ impl<J: Journal + Send + 'static> Worker<J> {
         self.gate.failed(error);
     }
 
-    /// Makes every accepted write durable. After a failure it first opens
-    /// the journal again, commits the entries that waited as they were signed,
-    /// and builds the entries of the writes held since.
+    /// Makes durable what the flush under way takes. After a failure it first
+    /// opens the journal again. The entries that waited are committed as they
+    /// were signed, together with those that the flush still lacked.
     ///
     /// A commit that failed may be stored all the same. Its entries are then
     /// committed once more, which changes nothing, since each is stored under
     /// its id. None is signed again, so no number gets a second entry.
     fn settle(&mut self) -> Answer {
-        let outcome = self.try_settle();
-        match &outcome {
+        let began = Instant::now();
+        let why = match self.try_settle() {
             Ok(()) => {
                 if self.retry_at.take().is_some() {
                     tracing::info!("the node store reached the disk again");
                 }
                 self.gate.recovered();
+                return Ok(());
             }
-            Err(error) => self.stall(error.clone()),
-        }
-        if let Some(why) = self.gate.lost() {
-            // Before anybody is answered, so no write is accepted after.
-            self.gate.close(&why);
-            return Err(why);
-        }
-        outcome
+            Err(Fault::Refused(why)) => {
+                self.gate.break_off(&why);
+                self.gate.why_stopped()
+            }
+            Err(Fault::Journal(why)) => {
+                self.stall(why.clone());
+                let lost = self.gate.lost();
+                if let Some(why) = &lost {
+                    // Before anybody is answered, so no write is accepted after.
+                    self.gate.close(why);
+                }
+                lost.unwrap_or(why)
+            }
+        };
+        self.ended_with.clear();
+        // Who came after the try began waits for the next one.
+        self.gate.answer_all(Some(began), &why);
+        Err(why)
     }
 
-    fn try_settle(&mut self) -> Answer {
+    fn try_settle(&mut self) -> Result<(), Fault> {
         if self.retry_at.is_some() {
-            self.node
-                .journal()
-                .reopen(self.stored.head.map(|head| head.entry).as_ref())
-                .map_err(|error| error.to_string())?;
-            // A node that stopped writes no more, so what ended is said by the
-            // one that follows it.
-            self.store()?;
-            self.reopen().map_err(|error| error.to_string())?;
-            while let Some(work) = self.held.pop_front() {
-                self.build(work)?;
-                if self.is_full() {
-                    self.commit()?;
+            self.open_again()?;
+        }
+        // How many more items the group takes, once it is full.
+        let mut more = None;
+        while self.target > 0 {
+            let (cut, at) = self.build()?;
+            self.target = self.target.saturating_sub(1);
+            more = match more {
+                Some(more) => Some(usize::saturating_sub(more, 1)),
+                None if cut != Cut::Never && self.is_full() => {
+                    Some(self.backlog.until_better(cut, at, self.gap, self.target))
                 }
+                None => None,
+            };
+            if more == Some(0) && self.target > 0 {
+                self.commit()?;
+                more = None;
             }
         }
         self.commit()
     }
 
-    /// Makes every entry that waits durable in one flush.
-    fn commit(&mut self) -> Answer {
-        match self.finish() {
-            Ok(()) => {}
-            Err(Fault::Refused(error)) => self.refuse(error),
-            Err(Fault::Journal(error)) => return Err(error),
-        }
+    /// Makes every entry that waits durable in one flush. The caller sees to
+    /// it that the last item is one that a flush can end after.
+    fn commit(&mut self) -> Result<(), Fault> {
+        self.finish()?;
+        self.state()?;
         self.store()
     }
 
     /// Makes the entries that wait durable.
-    fn store(&mut self) -> Answer {
+    fn store(&mut self) -> Result<(), Fault> {
         let started = Instant::now();
         let flushed = self.node.journal().flush_records();
         self.committing = self.committing.saturating_add(started.elapsed());
-        let records = flushed.map_err(|error| error.to_string())?;
+        let records = flushed?;
         if !records.is_empty() {
             self.commits = self.commits.saturating_add(1);
             // Before any flush is answered, so whoever flushed reads its own
@@ -2472,12 +3129,19 @@ impl<J: Journal + Send + 'static> Worker<J> {
             writing: self.writing,
             committing: self.committing,
         };
-        if self.uncommitted > 0 {
-            self.health.record_success_batch(self.uncommitted);
-            self.uncommitted = 0;
+        if self.taken > 0 {
+            self.health.record_success_batch(self.taken);
         }
-        self.gate.committed(self.taken, self.stored);
+        self.gate.committed(self.taken, self.reached, self.stored);
         self.taken = 0;
+        if std::mem::take(&mut self.relists) {
+            self.history.list_interrupted_again();
+            self.limits.say();
+        }
+        let ended = std::mem::take(&mut self.ended_with);
+        if !ended.is_empty() {
+            self.gate.answer(ended, &Ok(()));
+        }
         for settled in std::mem::take(&mut self.settled) {
             let replaced: Vec<_> = settled
                 .fields
@@ -2497,26 +3161,17 @@ impl<J: Journal + Send + 'static> Worker<J> {
         Ok(())
     }
 
-    /// The next request, or `None` when it is time to try the disk again.
-    fn next(
-        &self,
-        waiting: &flume::Receiver<Request>,
-    ) -> Result<Option<Request>, flume::RecvError> {
-        let Some(retry_at) = self.retry_at else {
-            return waiting.recv().map(Some);
-        };
-        match waiting.recv_deadline(retry_at) {
-            Ok(request) => Ok(Some(request)),
-            Err(flume::RecvTimeoutError::Timeout) => Ok(None),
-            Err(flume::RecvTimeoutError::Disconnected) => Err(flume::RecvError::Disconnected),
+    fn run(mut self, done: &flume::Sender<LetGo>) {
+        if let Some(reply) = self.serve() {
+            let answer = self.settle_all();
+            drop(reply.send(answer));
+        } else {
+            // A close that came while the store broke down waits for this.
+            drop(self.gate.lock().stop.take());
         }
-    }
-
-    fn run(mut self, waiting: &flume::Receiver<Request>, done: &flume::Sender<LetGo>) {
-        self.serve(waiting);
-        if let Some(why) = self.gate.lost() {
+        if let Some(why) = self.gate.is_down() {
             let writes = self.gate.lock().pending;
-            tracing::error!(writes, %why, "accepted writes are lost with the journal");
+            tracing::error!(writes, %why, "accepted writes are lost");
             self.gate.failed(why.clone());
             self.history.stop(&why);
         }
@@ -2524,62 +3179,84 @@ impl<J: Journal + Send + 'static> Worker<J> {
         self.history.close(|what| drop(done.send(what)));
     }
 
-    fn serve(&mut self, waiting: &flume::Receiver<Request>) {
-        while let Ok(first) = self.next(waiting) {
-            let mut barriers = Vec::new();
-            let mut stop = None;
-            // Only what waited when this group began. Writes that keep
-            // arriving would otherwise hold its commit off without end.
-            let group = waiting.len();
-            for request in first.into_iter().chain(waiting.try_iter().take(group)) {
-                match request {
-                    Request::Work(work) => self.take(work),
-                    Request::Barrier(reply) => barriers.push(reply),
-                    Request::Check => self.check(),
-                    Request::Stop(reply) => {
-                        stop = Some(reply);
-                        break;
+    /// Stores what comes in, until the store closes or can go no further.
+    fn serve(&mut self) -> Option<flume::Sender<Answer>> {
+        while self.gate.is_down().is_none() {
+            let fails = self.retry_at.is_some();
+            let mut until = self.retry_at;
+            if !fails {
+                self.target = self.backlog.until(Cut::Clean);
+                if self.target > 0 {
+                    self.weigh();
+                } else if let Some(since) = self.backlog.could_end_since() {
+                    until = since.checked_add(self.gap);
+                    // What was queued while the last flush ran can hold the end
+                    // of a command, so it is taken over before a flush goes
+                    // through one.
+                    if until.is_none_or(|until| until <= self.taken_over) {
+                        self.weigh();
+                        self.target = match self.backlog.until(Cut::Long) {
+                            0 => self.backlog.until(Cut::Through),
+                            long => long,
+                        };
                     }
                 }
+                if self.target > 0 {
+                    // A failure is recorded, and is tried again.
+                    drop(self.settle());
+                    continue;
+                }
             }
-            let asked = !barriers.is_empty() || stop.is_some() || self.is_asked();
-            if !asked && self.retry_at.is_some_and(|at| Instant::now() < at) {
-                continue;
+            let mut state = self.gate.sleep(until, fails);
+            if let Some(reply) = state.stop.take() {
+                return Some(reply);
             }
-            let mut answer = self.settle();
-            // Nothing more comes in, so a close tries a failed disk again
-            // until it is reached or the close gives up.
-            while stop.is_some()
-                && answer.is_err()
-                && self.gate.lost.get().is_none()
-                && self.gate.rest(self.retry_delay)
-            {
-                answer = self.settle();
-            }
-            self.tell(&answer);
-            let settled = answer.clone();
-            if answer.is_ok()
-                && !barriers.is_empty()
-                && let Some(refused) = self.gate.lock().refused.take()
-            {
-                answer = Err(were_refused(refused));
-            }
-            for reply in barriers {
-                drop(reply.send(answer.clone()));
-            }
-            if let Some(reply) = stop {
-                // The close adds what else went wrong.
-                drop(reply.send(settled));
-                return;
-            }
-            if self.gate.lost.get().is_some() {
-                return;
+            state.urgent = false;
+            if fails {
+                drop(state);
+                drop(self.settle());
+            } else {
+                self.taken_over = Instant::now();
+                let queued = state.queue.take();
+                drop(state);
+                self.take_over(queued);
             }
         }
-        if let Err(error) = self.settle() {
-            tracing::error!(%error, "the node store stopped with writes that are not on the disk");
-        }
+        None
     }
+
+    fn take_over(&mut self, queued: (BTreeMap<u64, Item>, Option<Hole>)) {
+        let begun = &self.begun;
+        self.backlog.take_over(queued, |id| is_in_parts(begun, id));
+    }
+
+    fn weigh(&mut self) {
+        let begun = &self.begun;
+        let in_parts = |id| is_in_parts(begun, id);
+        self.backlog.weigh(self.gap, self.taken_over, in_parts);
+    }
+
+    /// Stores all that a closed store still has. Nothing more comes in, so it
+    /// tries a disk that fails until that is reached or the close gives up.
+    fn settle_all(&mut self) -> Answer {
+        self.taken_over = Instant::now();
+        let queued = self.gate.lock().queue.take();
+        self.take_over(queued);
+        self.weigh();
+        self.target = self.target.max(self.backlog.until(Cut::Through));
+        let mut answer = self.settle();
+        while answer.is_err() && self.gate.is_down().is_none() && self.gate.rest(self.retry_delay) {
+            answer = self.settle();
+        }
+        if answer.is_ok() && self.gate.lock().pending > 0 {
+            return Err("they are a part of an undo that did not end".to_owned());
+        }
+        answer
+    }
+}
+
+fn is_in_parts(begun: &HashMap<OperationId, Begun>, id: OperationId) -> bool {
+    begun.get(&id).is_some_and(|begun| begun.in_parts)
 }
 
 /// An edit that sets the id of a row to the id it has. Its entry says that a
@@ -2653,15 +3330,15 @@ fn rows<J: Journal>(
 }
 
 /// What the server does not get of the store, in one text. It is also logged.
-fn left_out(report: &Report) -> Option<String> {
-    let all = held_back(report).into_iter().chain(report.kept.told());
+fn left_out(held: &HeldPackages, kept: &Kept, rows: &[Found]) -> Option<String> {
+    let all = held_back(held, kept, rows).into_iter().chain(kept.told());
     all.reduce(|one, two| format!("{one}. {two}"))
 }
 
 /// Logs each package this store holds and each crate that states no stored
 /// types, and returns what the health report says for as long as the store is
 /// open.
-fn held_back(report: &Report) -> Option<String> {
+fn held_back(held: &HeldPackages, kept: &Kept, found: &[Found]) -> Option<String> {
     for package in myko::stored::without_file() {
         tracing::warn!(
             package,
@@ -2669,14 +3346,13 @@ fn held_back(report: &Report) -> Option<String> {
              major cannot read these rows; see `myko::stored`"
         );
     }
-    let why: Vec<_> = report.held.values().map(String::as_str).collect();
+    let why: Vec<_> = held.values().map(String::as_str).collect();
     if why.is_empty() {
         return None;
     }
     let mut rows: BTreeMap<String, u64> = BTreeMap::new();
-    for found in &report.rows {
-        if matches!(found.row, Some(Err(NotLoaded::Held))) && !report.kept.has(&found.ty, &found.id)
-        {
+    for found in found {
+        if matches!(found.row, Some(Err(NotLoaded::Held))) && !kept.has(&found.ty, &found.id) {
             let count = rows.entry(found.ty.to_string()).or_default();
             *count = count.saturating_add(1);
         }
@@ -2866,11 +3542,93 @@ mod tests {
         clippy::string_slice
     )]
 
+    use std::sync::atomic::Ordering;
+
     use myko_entry::Signer as _;
     use myko_journal_redb::{Options, RedbJournal};
 
-    use super::{Lost, NodeStore, Readers, Step, StoreOptions};
+    use super::{
+        Batch, EventRecord, Lost, NodeStore, NotStored, Operation, Persister as _, Readers,
+        Request, Step, StoreOptions, Write,
+    };
     use crate::{folder::DataFolder, grouped::Grouped};
+
+    /// The persister refuses such a row before it is queued. Whatever the node
+    /// refuses later is handled as this one is.
+    fn write_without_an_id(store: &NodeStore) {
+        let persister = &store.persister;
+        let operation = persister.operation();
+        let event = myko::wire::MEvent::set_from_value(
+            "Server",
+            serde_json::json!({ "version": "no id" }),
+            "test",
+        );
+        let record = EventRecord {
+            event,
+            provenance: None,
+        };
+        let writes = vec![Write {
+            record,
+            preview: None,
+        }];
+        let mut state = persister.gate.enter(None).unwrap();
+        let batch = Batch {
+            writes,
+            part_of: None,
+        };
+        state.queue.push(Request::Write(operation, batch));
+        persister.gate.accepted(&mut state);
+        persister.gate.queued(&mut state, true);
+        drop(state);
+    }
+
+    fn write_with_an_id(store: &NodeStore, id: &str) {
+        let row = serde_json::json!({ "id": id, "version": "1" });
+        let event = myko::wire::MEvent::set_from_value("Server", row, "test");
+        store.persister.persist(event).unwrap();
+    }
+
+    /// Others can have seen the write, so nothing after it is stored, nobody
+    /// is told "done", and the store says why.
+    #[test]
+    fn a_write_that_is_refused_after_it_has_its_place_stops_the_store() {
+        let path = crate::test_folder("refused").unwrap();
+        let store = NodeStore::open(&path).unwrap();
+        let ((), stored) = Operation::run(|| write_with_an_id(&store, "a"));
+        stored.wait().unwrap();
+        let before = store.status().entries;
+
+        write_without_an_id(&store);
+        let ((), stored) = Operation::run(|| write_with_an_id(&store, "b"));
+        let answer = stored.wait();
+        assert!(matches!(answer, Err(NotStored::Unknown(_))), "{answer:?}");
+        // Neither does one that wrote nothing, and nothing more is taken in.
+        let operations = store.persister.operations().unwrap();
+        let ((), read) = Operation::run(|| Operation::current().unwrap().rest_on(&operations));
+        let answer = read.wait();
+        assert!(matches!(answer, Err(NotStored::Before(_))), "{answer:?}");
+        let why = store.flush().unwrap_err();
+        assert!(why.contains("no text id"), "{why}");
+        let event = myko::wire::MEvent::set_from_value(
+            "Server",
+            serde_json::json!({ "id": "c", "version": "1" }),
+            "test",
+        );
+        assert!(store.persister.persist(event).is_err());
+        let status = store.status();
+        assert_eq!(status.entries, before);
+        assert!(status.failure.unwrap().contains("no text id"));
+        assert!(
+            store.persister.health().trouble().is_some() || {
+                let health = store.persister.health();
+                health.consecutive_errors.load(Ordering::Relaxed) > 0
+            }
+        );
+        let why = store.close().unwrap_err();
+        assert!(why.contains("no text id"), "{why}");
+        drop(store);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
 
     /// Runs a first start in `path` that stops at `until`, as a process
     /// killed there would, and drops everything it held.

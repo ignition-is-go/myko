@@ -39,6 +39,16 @@ impl WriteAuthority {
         })
     }
 
+    /// The person who writes, when the session names one and still holds.
+    pub(crate) fn user(&self) -> Option<crate::identity::UserId> {
+        let Self::Caller(session) = self else {
+            return None;
+        };
+        session.check().ok()?;
+        let user = session.identity()?.user_id.clone();
+        user.filter(|id| !id.as_ref().is_empty())
+    }
+
     /// Whether two writers are the same writer.
     pub(crate) fn same_as(&self, other: &Self) -> bool {
         match (self, other) {

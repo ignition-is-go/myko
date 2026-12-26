@@ -13,7 +13,7 @@ use std::{
 
 use myko::{
     server::{
-        GroupedWrite, HistoryEntityKey, HistoryFilter, HistoryReplayProvider as _, Persister as _,
+        HistoryEntityKey, HistoryFilter, HistoryReplayProvider as _, Operation, Persister as _,
     },
     wire::{MEvent, QueryWindow},
 };
@@ -21,7 +21,9 @@ use myko_journal::JournalError;
 use myko_journal_redb::{Options, RedbJournal};
 use serde_json::json;
 
-use super::{EventRecord, Lost, NodeStore, Readers, Request, Step, StoreOptions, Work, Write};
+use super::{
+    Batch, EventRecord, LetGo, Lost, NodeStore, Readers, Request, Step, StoreOptions, Thread, Write,
+};
 use crate::{
     folder::DataFolder,
     grouped::{Grouped, Stored},
@@ -36,9 +38,10 @@ mod row {
     }
 }
 
-/// The files are on a real disk, which can take more than a second for one
-/// flush while others write to it.
-const LIMIT: Duration = Duration::from_secs(3);
+/// The limit where a file is held for good. What comes before that file is
+/// closed within it, and the files can be on a real disk, which can take more
+/// than a second for one flush while others write to it.
+const LIMIT: Duration = Duration::from_secs(5);
 /// The longest a test waits for something that must happen.
 const PATIENCE: Duration = Duration::from_secs(120);
 
@@ -106,6 +109,12 @@ struct Opened {
 
 /// A store with one row on the disk.
 fn open(name: &str) -> Opened {
+    open_with(name, LIMIT)
+}
+
+/// As [`open`], where the disk has `limit` for each thing. A test that expects
+/// the disk to be done with all gives it more than a slow one takes.
+fn open_with(name: &str, limit: Duration) -> Opened {
     let path = crate::test_folder(name).unwrap();
     let folder = DataFolder::open(&path).unwrap();
     let journal = RedbJournal::open(folder.journal_file(), Options::default()).unwrap();
@@ -125,7 +134,7 @@ fn open(name: &str) -> Opened {
         folder,
         journal,
         StoreOptions {
-            flush_limit: Some(LIMIT),
+            flush_limit: Some(limit),
             retry_delay: Duration::from_millis(20),
             ..StoreOptions::default()
         },
@@ -142,9 +151,7 @@ fn open(name: &str) -> Opened {
         memory: Held(release),
     };
     opened.store.persister.persist(note("n1")).unwrap();
-    // What a flush said is not said again, and is not taken off what is lost.
-    opened.accept_what_is_refused();
-    opened.store.flush().unwrap_err();
+    opened.store.flush().unwrap();
     opened
 }
 
@@ -162,22 +169,49 @@ impl Opened {
     }
 
     /// Accepts a write that no entry can say, which only the node's thread
-    /// finds out.
+    /// finds out. The persister refuses such a row before it has a place.
     fn accept_what_is_refused(&self) {
         let mut event = note("bad");
         event.item = json!({"title": "it has no id"});
-        let record = EventRecord {
-            event,
-            provenance: None,
-        };
+        self.accept(vec![event]);
+    }
+
+    /// Accepts writes that the node's thread takes over together.
+    fn accept(&self, events: Vec<MEvent>) {
         let persister = &self.store.persister;
         let mut state = persister.gate.lock();
-        let write = Work::Write(Box::new(Write {
-            record,
-            preview: None,
-        }));
-        persister.hand_over(&state, Request::Work(write)).unwrap();
-        persister.gate.accepted(&mut state);
+        for event in events {
+            let record = EventRecord {
+                event,
+                provenance: None,
+            };
+            let writes = vec![Write {
+                record,
+                preview: None,
+            }];
+            let part_of = None;
+            let batch = Batch { writes, part_of };
+            state.queue.push(Request::Write(None, batch));
+            persister.gate.accepted(&mut state);
+        }
+        persister.gate.queued(&mut state, true);
+        drop(state);
+    }
+
+    /// Waits until the node's thread works on all that was accepted. What comes
+    /// next is not in the same commit.
+    fn until_taken_over(&self) {
+        self.until("the writes were not taken over", |store| {
+            store.persister.gate.lock().queue.is_empty()
+        });
+    }
+
+    fn until(&self, what: &str, done: impl Fn(&NodeStore) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done(&self.store) {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn end(self) {
@@ -201,27 +235,58 @@ fn note(id: &str) -> MEvent {
 fn assert_gave_up(closed: &Result<(), String>, took: Duration, file: &str) {
     let error = closed.as_ref().unwrap_err();
     assert!(error.contains(file), "{error}");
-    assert!(took >= LIMIT && took < LIMIT * 2, "{took:?}: {error}");
+    assert!(took >= LIMIT && took < LIMIT * 3, "{took:?}: {error}");
 }
 
-/// Each part takes most of the limit, and all of them take longer than it.
+/// Each part takes a part of the limit, and all of them take longer than it.
+/// No disk is in this, because how long a real one takes is not known.
 #[test]
-fn a_close_goes_on_for_as_long_as_files_are_let_go() {
-    let opened = open("ending-slow-files");
-    let part = LIMIT * 7 / 10;
-    opened.store.history.remakes_for(part);
-    hold_index(&opened.store).ends_after(part * 2);
-    hold_journal(&opened).ends_after(part * 3);
-    let (closed, took) = opened.close();
+fn the_limit_is_for_each_thing_that_is_let_go_and_not_for_all() {
+    let part = LIMIT * 4 / 10;
+    let (done, files) = flume::unbounded();
+    let handle = std::thread::spawn(move || {
+        for what in [LetGo::Remake, LetGo::Index, LetGo::Journal] {
+            std::thread::sleep(part);
+            done.send(what).unwrap();
+        }
+    });
+    let began = Instant::now();
+    let thread = Thread { handle, files };
+    assert_eq!(thread.lets_go(Some(LIMIT)), Ok(()));
+    let took = began.elapsed();
+    assert!(took > LIMIT, "too fast to show anything: {took:?}");
+}
+
+/// The next thing is held until the one before it is said to be done.
+#[test]
+fn each_thing_is_said_to_be_let_go_before_the_next_one() {
+    let opened = open("ending-each");
+    let (remade, remakes) = flume::bounded::<()>(0);
+    opened.store.history.remakes_until(remakes);
+    let (index, journal) = (hold_index(&opened.store), hold_journal(&opened));
+    let (say, said) = flume::unbounded();
+    std::thread::scope(|scope| {
+        let history = Arc::clone(&opened.store.history);
+        scope.spawn(move || history.close_files(|what| say.send(what).unwrap()));
+        let early = said.recv_timeout(Duration::from_millis(100));
+        assert!(early.is_err(), "nothing held it");
+        drop(remade);
+        let next = || said.recv_timeout(PATIENCE).unwrap();
+        assert!(matches!(next(), LetGo::Remake));
+        drop(index);
+        assert!(matches!(next(), LetGo::Index));
+        drop(journal);
+        assert!(matches!(next(), LetGo::Journal));
+    });
+    let (closed, _) = opened.close();
     assert_eq!(closed, Ok(()));
-    assert!(took > LIMIT * 2, "too fast to show anything: {took:?}");
     opened.end();
 }
 
 /// A large store takes long to free its memory, and no disk is in that.
 #[test]
 fn a_close_does_not_wait_for_memory_to_be_freed() {
-    let opened = open("ending-memory");
+    let opened = open_with("ending-memory", PATIENCE);
     let (closed, _) = opened.close();
     assert_eq!(closed, Ok(()));
     assert!(!opened.freed.load(Ordering::SeqCst), "it waited");
@@ -251,118 +316,164 @@ fn a_disk_that_hangs_in_the_journal_ends_the_close_after_one_limit() {
     opened.end();
 }
 
+/// What a write says that the node refused after it had its place.
+const REFUSED: &str = "it could not store a write that it had taken";
+
 /// Every combination of what can go wrong is in the one error, and nothing
 /// else is.
 #[test]
 fn a_close_says_all_that_went_wrong() {
-    const REFUSED: &str = "1 write(s) since the last flush were refused, the first with: ";
-    const LOST: &str = "1 accepted write(s) are not on the disk: ";
-    const HANGS: &str = "the disk did not let go of the history index for 3s";
-    for (lost, refused, hangs) in (0..8).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0)) {
-        let opened = open("ending-all");
+    const HANGS: &str = "the disk did not let go of the history index for 5s";
+    for (away, refused, hangs) in (0..8).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0)) {
+        let opened = open_with("ending-all", if hangs || away { LIMIT } else { PATIENCE });
+        // First, because a store that a refusal stops closes its files at once.
+        let index = hangs.then(|| hold_index(&opened.store));
+        let mut lost = 0;
         if refused {
             opened.accept_what_is_refused();
+            lost += 1;
         }
-        if lost {
+        if away {
             // The journal is gone and does not open again.
             opened.journal.close();
-            opened.store.persister.persist(note("n2")).unwrap();
+            // A store that a refusal stopped takes nothing more in.
+            lost += u64::from(opened.store.persister.persist(note("n2")).is_ok());
         }
-        let index = hangs.then(|| hold_index(&opened.store));
         let (closed, _) = opened.close();
-        let case = format!("lost {lost}, refused {refused}, hangs {hangs}: {closed:?}");
+        let case = format!("away {away}, refused {refused}, hangs {hangs}: {closed:?}");
         println!("{case}");
         let said = closed.err().unwrap_or_default();
-        assert_eq!(said.contains(LOST), lost, "{case}");
-        assert_eq!(said.contains("the disk is away"), lost, "{case}");
+        let count = format!("{lost} accepted write(s) are not on the disk: ");
+        assert_eq!(said.contains(&count), lost > 0, "{case}");
+        // The refusal comes first in the order, and nothing after it is tried.
+        let is_away = away && !refused;
+        assert_eq!(said.contains("the disk is away"), is_away, "{case}");
         assert_eq!(said.contains(REFUSED), refused, "{case}");
         assert_eq!(said.contains(HANGS), hangs, "{case}");
         // What is there is not said to be lost, and the other way round.
         let whole = "every accepted write is on the disk; ";
-        assert_eq!(said.contains(whole), hangs && !lost && !refused, "{case}");
-        let rest = "every other accepted write is on the disk";
-        assert_eq!(said.contains(rest), refused && !lost, "{case}");
+        assert_eq!(said.contains(whole), hangs && lost == 0, "{case}");
         drop(index);
         opened.end();
     }
 }
 
-/// A write that was refused and one that the disk does not take are in one
-/// group. Only the second is lost.
+/// The disk hangs, a flush gives up, and the disk comes back. The write that
+/// the node then refuses has nobody left who waits for it but the close.
 #[test]
-fn a_refused_write_is_not_counted_as_lost() {
-    let opened = open("ending-counted");
-    let persister = &opened.store.persister;
-    // The thread waits for the index after this commit, so the next two writes
-    // are one group.
-    let next = opened.store.status().head.unwrap().number.next().unwrap();
-    let index = hold_index(&opened.store);
-    persister.persist(note("n2")).unwrap();
-    let deadline = Instant::now() + PATIENCE;
-    while opened
-        .journal
-        .at(&opened.store.chain(), next)
-        .unwrap()
-        .is_none()
-    {
-        assert!(Instant::now() < deadline, "the write is not stored");
-        std::thread::sleep(Duration::from_millis(1));
+fn a_close_says_what_was_refused_after_a_flush_gave_up() {
+    for closes_first in [false, true] {
+        let opened = open("ending-after-flush");
+        let journal = hold_journal(&opened);
+        opened.accept(vec![note("n2")]);
+        opened.until_taken_over();
+        opened.accept_what_is_refused();
+        let gave_up = opened.store.flush().unwrap_err();
+        assert!(gave_up.contains("nothing reached the disk"), "{gave_up}");
+        if closes_first {
+            // Well within the limit of the close.
+            journal.ends_after(LIMIT / 10);
+        } else {
+            drop(journal);
+            opened.until("the store did not stop", |store| {
+                store.persister.gate.is_down().is_some()
+            });
+        }
+        let (closed, _) = opened.close();
+        let error = closed.unwrap_err();
+        assert!(error.contains("1 accepted write(s) are not on"), "{error}");
+        assert!(error.contains(REFUSED), "{error}");
+        opened.end();
     }
-    opened.journal.close();
-    opened.accept_what_is_refused();
-    persister.persist(note("n3")).unwrap();
+}
+
+/// The close comes while the node's thread is at the write before the one that
+/// it refuses. It then says so at once, and does not wait for a disk that has
+/// nothing to do.
+#[test]
+fn a_close_that_meets_a_refusal_says_so_at_once() {
+    let opened = open("ending-meets");
+    let index = hold_index(&opened.store);
+    // The first changes nothing, so who wrote the row last is looked up in the
+    // index.
+    let mut bad = note("bad");
+    bad.item = json!({"title": "it has no id"});
+    opened.accept(vec![note("n1"), bad]);
+    opened.until_taken_over();
+    let store = Arc::clone(&opened.store);
+    let (done, closed) = flume::bounded(1);
+    std::thread::spawn(move || drop(done.send(store.close())));
+    opened.until("the close did not begin", |store| {
+        store.persister.gate.lock().stop.is_some()
+    });
     drop(index);
-    let (closed, _) = opened.close();
-    let error = closed.unwrap_err();
-    assert!(error.contains("1 accepted write(s) are not on"), "{error}");
-    assert!(error.contains("1 write(s) since the last"), "{error}");
+    let error = closed.recv_timeout(PATIENCE).unwrap().unwrap_err();
+    assert!(error.contains(REFUSED), "{error}");
+    assert!(!error.contains("nothing reached the disk"), "{error}");
     opened.end();
 }
 
-/// The last commit hangs, and a write before it was refused.
+/// The disk hangs for good, so each read would keep a thread for good.
 #[test]
-fn a_close_that_gives_up_in_a_commit_says_what_was_refused_before() {
-    let opened = open("ending-commit");
-    opened.accept_what_is_refused();
-    // The refusal is counted before the disk hangs.
-    let deadline = Instant::now() + PATIENCE;
-    while opened.store.status().pending > 0 {
-        assert!(Instant::now() < deadline, "the write is not done with");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+fn a_read_after_a_close_that_gave_up_is_refused_without_a_thread() {
+    let opened = open("ending-later-read");
     let journal = hold_journal(&opened);
     opened.store.persister.persist(note("n2")).unwrap();
-    let (closed, _) = opened.close();
-    let error = closed.unwrap_err();
-    assert!(error.contains("1 accepted write(s) are not on"), "{error}");
-    assert!(error.contains("nothing reached the disk for 3s"), "{error}");
-    assert!(error.contains("1 write(s) since the last"), "{error}");
+    opened.close().0.unwrap_err();
+    let before = opened.store.history.reads_begun();
+    let mut feed = opened
+        .store
+        .history
+        .subscribe_history(HistoryFilter::default())
+        .unwrap();
+    // The first poll only says that the feed is there.
+    feed.poll(Duration::ZERO).unwrap();
+    for _ in 0..10 {
+        let told = opened.store.history.transaction_exists("t").unwrap_err();
+        assert!(told.contains("is closed"), "{told}");
+        let told = feed.poll(PATIENCE).map(drop).unwrap_err();
+        assert!(told.contains("is closed"), "{told}");
+    }
+    assert_eq!(opened.store.history.reads_begun(), before);
     drop(journal);
     opened.end();
 }
 
-/// Somebody who waits for a group is told about the group alone, so a write
-/// that was refused before it is still said by the close.
+/// A command wrote a row and then reads the history, which the disk blocks. The
+/// close tells it so at once, and does not first wait for its end.
 #[test]
-fn a_group_does_not_take_the_refusal_of_another_write() {
-    let opened = open("ending-group");
-    opened.accept_what_is_refused();
-    let group = vec![GroupedWrite {
-        record: EventRecord {
-            event: note("n2"),
-            provenance: None,
-        },
-        preview: None,
-    }];
-    opened.store.persister.persist_whole(group, None).unwrap();
-    let (closed, _) = opened.close();
-    let error = closed.unwrap_err();
-    assert!(error.contains("1 write(s) since the last"), "{error}");
+fn a_command_that_the_disk_blocks_in_a_read_does_not_hold_the_close() {
+    let opened = open_with("ending-command-reads", PATIENCE);
+    let index = hold_index(&opened.store);
+    let (store, before) = (
+        Arc::clone(&opened.store),
+        opened.store.history.reads_begun(),
+    );
+    let (read, reads) = flume::bounded(1);
+    let (told, answer) = flume::bounded(1);
+    std::thread::spawn(move || {
+        let ((), unstored) = Operation::run(|| {
+            store.persister.persist(note("n2")).unwrap();
+            read.send(store.history.transaction_exists("t")).unwrap();
+        });
+        told.send(unstored.wait()).unwrap();
+    });
+    opened.until("the command does not read", |store| {
+        store.history.reads_begun() > before
+    });
+    let store = Arc::clone(&opened.store);
+    let (done, closed) = flume::bounded(1);
+    std::thread::spawn(move || drop(done.send(store.close())));
+    // The index is still in use, and the limit of the close is far away.
+    let refused = reads.recv_timeout(PATIENCE / 4).unwrap().unwrap_err();
+    assert!(refused.contains("is closed"), "{refused}");
+    drop(index);
+    assert_eq!(answer.recv_timeout(PATIENCE).unwrap(), Ok(()));
+    assert_eq!(closed.recv_timeout(PATIENCE).unwrap(), Ok(()));
     opened.end();
 }
 
-/// A reader that the disk blocks is told that the store is closed, once the
-/// close has given up on the file that it reads.
+/// A reader that the disk blocks is told that the store is closed.
 #[test]
 fn a_reader_that_the_disk_blocks_returns_once_the_store_is_closed() {
     let opened = open("ending-reader");

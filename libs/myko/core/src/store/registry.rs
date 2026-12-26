@@ -45,6 +45,8 @@ pub struct StoreRegistry {
     indexes: DashMap<String, Arc<dyn std::any::Any + Send + Sync>, ahash::RandomState>,
     /// The relationship index over the stores this registry owns.
     relations: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Read through [`Self::in_order`]: a partition registry uses root's.
+    order: [std::sync::Mutex<()>; 64],
     /// Set on a root registry whose rows peers write too. Read through
     /// [`Self::hold_rows`].
     held_rows: std::sync::OnceLock<Box<[std::sync::Mutex<()>]>>,
@@ -143,6 +145,7 @@ impl StoreRegistry {
             stores: DashMap::with_hasher(ahash::RandomState::new()),
             indexes: DashMap::with_hasher(ahash::RandomState::new()),
             relations: std::sync::OnceLock::new(),
+            order: std::array::from_fn(|_| std::sync::Mutex::default()),
             held_rows: std::sync::OnceLock::new(),
             unloaded: Arc::default(),
         }
@@ -274,6 +277,59 @@ impl StoreRegistry {
             .map_or(&self.unloaded, |partition| partition.root.unloaded())
     }
 
+    /// One row, as it is now.
+    #[must_use]
+    pub fn one_row(
+        &self,
+        entity_type: &str,
+        id: &Arc<str>,
+    ) -> Option<Arc<dyn crate::item::AnyItem>> {
+        self.get(entity_type)?.get_value(id)
+    }
+
+    /// Keeps others from writing `rows` until the guards are dropped, so that
+    /// the store has the writes of a row in the order that memory has them.
+    /// Nothing that can write is called meanwhile.
+    ///
+    /// # The order of locks
+    ///
+    /// A write takes them in this order and never the other way round. One that
+    /// it does not need is left out.
+    ///
+    /// 1. The access gate.
+    /// 2. The transaction gate of the registry.
+    /// 3. The graph authority.
+    /// 4. The rows of [`Self::hold_rows`], by rising index.
+    /// 5. The rows of this, by rising index.
+    /// 6. What the store locks to give a write its place. It waits for no disk.
+    ///
+    /// A peer's row takes 1 to 4. It has no place in the order of the store, so
+    /// it takes no more. A local write reads the row and gets its place while
+    /// it has 4, and changes memory before it lets go of it. So a peer's row is
+    /// there before the write reads the row, or it comes after the write.
+    pub(crate) fn in_order<'a>(
+        &self,
+        rows: impl Iterator<Item = &'a Arc<dyn crate::item::AnyItem>>,
+    ) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        if let Some(partition) = &self.partition {
+            return partition.root.in_order(rows);
+        }
+        // Always in this order, so nobody waits for another who waits for it.
+        let locks: std::collections::BTreeSet<usize> = rows
+            .map(|item| {
+                let row = (item.entity_type(), item.id());
+                usize::try_from(self.stores.hasher().hash_one(row) % 64).unwrap_or(0)
+            })
+            .collect();
+        let locks = locks.into_iter().filter_map(|lock| self.order.get(lock));
+        locks
+            .map(|lock| {
+                lock.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .collect()
+    }
+
     /// Say that rows other nodes wrote are shown here too, from now on.
     pub(crate) fn share_with_peers(&self) {
         self.held_rows
@@ -289,7 +345,7 @@ impl StoreRegistry {
     /// not begun. The caller writes nothing else meanwhile, and lets go before
     /// what it wrote reaches observers. Without peers this holds nothing.
     ///
-    /// The graph authority is taken before this, never after.
+    /// [`Self::in_order`] has the order of all locks.
     pub(crate) fn hold_rows<'a>(
         &self,
         rows: impl Iterator<Item = &'a Arc<dyn crate::item::AnyItem>>,

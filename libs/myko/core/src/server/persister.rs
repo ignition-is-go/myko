@@ -131,7 +131,7 @@ impl PersistHealth {
             .oldest_since
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner))?;
-        (since.elapsed() > limit).then(|| {
+        (since.elapsed() >= limit).then(|| {
             format!(
                 "{} write(s) wait, one of them for more than {limit:?}: they arrive faster than \
                  they are stored",
@@ -286,11 +286,36 @@ pub enum CheckedPersistError {
     Failed(PersistError),
 }
 
-/// One write of a group that [`Persister::persist_whole`] takes.
+/// One write of a batch that [`Persister::persist_batch`] takes.
 pub struct GroupedWrite {
     pub record: super::EventRecord,
     /// As [`Persister::persist_record_with_preview`] takes it.
     pub preview: Option<Arc<crate::entities::undo::UndoPreviewInput>>,
+}
+
+/// A command that a crash interrupted.
+///
+/// A part of what it wrote is stored. It is not taken back, and nobody was told
+/// that it was done.
+#[crate::prelude::myko_report_output]
+pub struct InterruptedCommand {
+    pub id: Arc<str>,
+    pub command: Arc<str>,
+    pub transaction_id: Arc<str>,
+    /// `None` when no person ran it.
+    pub user_id: Option<Arc<str>>,
+    /// The rows of what it wrote that is stored, each once.
+    pub rows: Vec<crate::graph::EntityRef>,
+    /// Whether an operator has dealt with it.
+    pub seen: bool,
+}
+
+/// A row that an interrupted command removed.
+pub struct InterruptedDelete {
+    /// The command.
+    pub id: Arc<str>,
+    /// The removal, with the row as it was.
+    pub record: super::EventRecord,
 }
 
 /// Trait for persisting events to a durable store.
@@ -361,27 +386,70 @@ pub trait Persister: Send + Sync + 'static {
         Err("durable persistence acknowledgement is unsupported".into())
     }
 
-    /// Write a group of records and return once they are durable. `finished`
-    /// names the transaction and the user that the group is all of, and says
-    /// that the transaction is at its end.
-    ///
-    /// A backend that can must store all of it in one step, so that a crash
-    /// leaves the whole group or none of it. This default writes one record
-    /// after the other, and leaves the end to [`Self::complete_transaction`].
+    /// Take the writes of one batch. A store that answers wait for takes them
+    /// as one item, and a crash leaves all of it or none. When it refuses one,
+    /// it takes none. This default writes one record after the other.
     ///
     /// # Errors
-    /// Returns an error when a record is refused or durable acknowledgement
-    /// fails. The backend can still store the group later.
-    fn persist_whole(
-        &self,
-        writes: Vec<GroupedWrite>,
-        _finished: Option<(&str, &crate::identity::UserId)>,
-    ) -> Result<(), String> {
-        for write in writes {
-            self.persist_record_with_preview(write.record, write.preview)
-                .map_err(|error| error.to_string())?;
-        }
-        self.flush()
+    /// Returns an error when a record is refused.
+    fn persist_batch(&self, writes: Vec<GroupedWrite>) -> Result<(), PersistError> {
+        writes
+            .into_iter()
+            .try_for_each(|write| self.persist_record_with_preview(write.record, write.preview))
+    }
+
+    /// Has all that the operation of this thread writes until
+    /// [`Self::end_whole`] stored in one step, so that a crash leaves all of it
+    /// or none. A backend that cannot does nothing.
+    fn begin_whole(&self) {}
+
+    /// Ends what [`Self::begin_whole`] began. `finished` names the transaction
+    /// and the user that the whole is all of, and its end is stored with it. A
+    /// backend that cannot leaves that to [`Self::complete_transaction`].
+    ///
+    /// # Errors
+    /// Returns an error when the end cannot be stored.
+    fn end_whole(&self, _finished: Option<(&str, &crate::identity::UserId)>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The commands that a crash interrupted, the oldest first. A part of what
+    /// each one wrote is stored, and nobody was told that it was done.
+    fn interrupted(&self) -> Vec<InterruptedCommand> {
+        Vec::new()
+    }
+
+    /// Notes that an operator has dealt with the interrupted commands `ids`.
+    /// They stay in the history, and the health is no longer bad for them.
+    ///
+    /// # Errors
+    /// Returns an error when one of them is not an interrupted command, or
+    /// when this cannot be stored.
+    fn see_interrupted(&self, _ids: &[Arc<str>]) -> Result<(), String> {
+        Err("this store lists no interrupted commands".into())
+    }
+
+    /// The rows that interrupted commands removed, for a start that removes
+    /// what belongs to them.
+    ///
+    /// # Errors
+    /// Returns an error when the history cannot be read.
+    fn interrupted_deletes(&self) -> Result<Vec<InterruptedDelete>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Runs `work` as a part of the interrupted command `id`.
+    fn as_part_of(&self, _id: &str, work: &mut dyn FnMut()) {
+        work();
+    }
+
+    /// Says that nothing more is written for an interrupted command, so the
+    /// person who ran it can undo it.
+    ///
+    /// # Errors
+    /// Returns an error when that cannot be queued.
+    fn end_interrupted(&self) -> Result<(), String> {
+        Ok(())
     }
 
     /// Write `records` together, durably, only if `guard` still holds in the
@@ -405,6 +473,12 @@ pub trait Persister: Send + Sync + 'static {
                 .map_err(CheckedPersistError::Failed)?;
         }
         Ok(())
+    }
+
+    /// The store that answers wait for, see [`Operation`](super::Operation).
+    /// `None` for a backend that makes nobody wait.
+    fn operations(&self) -> Option<Arc<dyn super::StoresOperations>> {
+        None
     }
 
     /// Whether the host later reads back, as logged events, the rows it
@@ -436,6 +510,13 @@ pub trait Persister: Send + Sync + 'static {
     /// Returns an error when the requested operation cannot be completed.
     fn startup_healthcheck(&self) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Why the backend cannot store rows of `entity_type`. A server asks for
+    /// each type it registers when it starts, and does not start on a refusal,
+    /// which is better than one at the first write.
+    fn refuses_type(&self, _entity_type: &str) -> Option<String> {
+        None
     }
 
     /// Health counters for monitoring persist throughput and errors.
@@ -503,15 +584,82 @@ impl PersisterRouter {
             .or_else(|| self.default.clone())
     }
 
-    pub(crate) fn flush_all(&self) -> Result<(), String> {
+    /// The stores that an answer waits for.
+    pub(crate) fn operations(&self) -> impl Iterator<Item = Arc<dyn super::StoresOperations>> {
+        self.default
+            .iter()
+            .chain(self.overrides.values())
+            .filter_map(|persister| persister.operations())
+    }
+
+    /// The stores that keep a history, each once.
+    pub(crate) fn histories(&self) -> impl Iterator<Item = &Arc<dyn Persister>> {
         let mut seen = std::collections::HashSet::new();
-        for persister in self.default.iter().chain(self.overrides.values()) {
-            let key = Arc::as_ptr(persister).cast::<()>().addr();
-            if persister.supports_provenance() && seen.insert(key) {
-                persister.flush()?;
-            }
+        self.default
+            .iter()
+            .chain(self.overrides.values())
+            .filter(move |persister| {
+                persister.supports_provenance()
+                    && seen.insert(Arc::as_ptr(persister).cast::<()>().addr())
+            })
+    }
+
+    /// Waits until the history has every write made before this. A store that
+    /// keeps no provenance has no history to read, so nothing waits for it
+    /// here. The answer to a command waits for every store, see
+    /// [`Operation`](super::Operation).
+    pub(crate) fn settle_all(&self) -> Result<(), String> {
+        self.histories().try_for_each(|persister| persister.flush())
+    }
+
+    pub(crate) fn flush_what_no_answer_waits_for(&self) -> Result<(), String> {
+        self.histories()
+            .filter(|persister| persister.operations().is_none())
+            .try_for_each(|persister| persister.flush())
+    }
+
+    /// Checks that at most one store keeps a journal that answers wait for.
+    ///
+    /// Such a store keeps all writes in one order. Two of them would have two
+    /// orders, and a crash could leave a later write without an earlier one.
+    ///
+    /// # Errors
+    ///
+    /// Says why such a server does not start.
+    pub fn check_one_journal(&self) -> Result<(), String> {
+        let journals = self
+            .histories()
+            .filter(|persister| persister.operations().is_some())
+            .count();
+        if journals > 1 {
+            return Err(format!(
+                "the server has {journals} journals. A crash could leave a later write in one \
+                 without an earlier write in another. Give all of its types to one store"
+            ));
         }
         Ok(())
+    }
+
+    /// The commands that a crash interrupted, of every store.
+    #[must_use]
+    pub fn interrupted(&self) -> Vec<InterruptedCommand> {
+        self.histories()
+            .flat_map(|persister| persister.interrupted())
+            .collect()
+    }
+
+    /// As [`Persister::see_interrupted`], on the store that lists them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no store lists one of them, or when it cannot be
+    /// stored.
+    pub fn see_interrupted(&self, ids: &[Arc<str>]) -> Result<(), String> {
+        let store = self
+            .histories()
+            .find(|persister| persister.operations().is_some())
+            .ok_or("no store lists interrupted commands")?;
+        store.see_interrupted(ids)
     }
 
     /// Get the shared health state from the default persister.
@@ -531,6 +679,29 @@ impl PersisterRouter {
             },
             |p| p.health(),
         )
+    }
+
+    /// Checks that the persister of each entity type can store its rows.
+    ///
+    /// # Errors
+    ///
+    /// Names every type that is refused, and why.
+    pub fn check_types(&self, entity_types: &[&str]) -> Result<(), String> {
+        let refused: Vec<_> = entity_types
+            .iter()
+            .filter_map(|entity_type| {
+                let why = self.resolve(entity_type)?.refuses_type(entity_type)?;
+                Some(format!("{entity_type}: {why}"))
+            })
+            .collect();
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "entity types that cannot be stored: {}",
+                refused.join("; ")
+            ))
+        }
     }
 
     /// Run startup healthchecks for all resolved persisters across known entity types.

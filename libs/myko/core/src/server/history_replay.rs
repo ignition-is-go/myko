@@ -130,6 +130,8 @@ impl EntityHistory {
 }
 
 impl QueryHandler for EntityHistory {
+    const ONLY_WINDOWED: bool = true;
+
     fn build_window(
         ctx: QueryWindowBuildArgs<Self>,
     ) -> Result<Option<WindowedQuerySource>, String> {

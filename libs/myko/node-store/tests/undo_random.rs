@@ -362,6 +362,7 @@ const fn options() -> StoreOptions {
         flush_limit: Some(Duration::from_secs(2)),
         stall_limit: None,
         raise_logged_every: None,
+        gap: Duration::from_millis(20),
     }
 }
 

@@ -438,7 +438,7 @@ impl Facts {
                     self.speakers.entry(root).or_default().insert(speaker);
                 }
             }
-            Content::ChangeNodes(_) | Content::FinishedTransactions(_) => {}
+            Content::ChangeNodes(_) | Content::FinishedTransactions(_) | Content::Commands(_) => {}
         }
         changed
     }
