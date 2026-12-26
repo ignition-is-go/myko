@@ -21,6 +21,7 @@ use common::{
 };
 use myko::{
     prelude::*,
+    server::DurableStore as _,
     stored::{StoredTypes, as_is},
 };
 use myko_entry::{
@@ -29,7 +30,7 @@ use myko_entry::{
 };
 use myko_journal::{Journal as _, MemoryJournal};
 use myko_node::{Build, Draft, Identity, Node};
-use myko_node_store::StoreOptions;
+use myko_node_store::{NodeStore, StoreOptions};
 
 const PACKAGE: &str = "myko-node-store";
 
@@ -177,8 +178,62 @@ fn a_raise_says_what_is_ahead_how_far_it_is_and_that_it_is_done() {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(said(STILL).len(), count, "a line after the end");
         close(store, &folder);
+        // This test is of a build that no release has made yet.
+        assert_eq!(said("release"), Vec::<String>::new());
         before = lines().len();
     }
+    let since = |before: usize, part: &str| -> Vec<String> {
+        let lines = lines().into_iter().skip(before);
+        lines.filter(|line| line.contains(part)).collect()
+    };
+    a_row_that_is_brought_along_after_a_raise_is_told_of(&since);
+    what_was_seen_is_not_logged_again(&since);
+}
+
+/// The lines after so many of them that have a text in them.
+type Since<'a> = &'a dyn Fn(usize, &str) -> Vec<String>;
+
+/// The level was raised past a row. The start that brings it along says so.
+fn a_row_that_is_brought_along_after_a_raise_is_told_of(since: Since<'_>) {
+    const LATE: &str = "writing rows of an older major";
+    let folder = common::founded_at("raise-logged-late", 1);
+    let ty = TypeName::new(PACKAGE, "Task", 1);
+    common::write_row(&folder, &ty, "late", &[("id", "\"late\"")]);
+    {
+        let (mut node, root) = common::node_of(&folder, Build::opaque().reading(PACKAGE, 2));
+        common::raise(&mut node, root, PACKAGE, 2);
+    }
+    for told in [1, 0] {
+        let before = since(0, "").len();
+        NodeStore::open(&folder).unwrap().close().unwrap();
+        let lines = since(before, LATE);
+        assert_eq!(lines.len(), told, "{lines:?}");
+        assert!(
+            lines.iter().all(|line| line.contains("rows=1")),
+            "{lines:?}"
+        );
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+fn what_was_seen_is_not_logged_again(since: Since<'_>) {
+    const TASK: &str = "myko-node-store/Task";
+    let folder = common::founded_at("raise-logged-seen", 2);
+    let ty = TypeName::new(PACKAGE, "Task", 2);
+    let fields = [("id", "\"a\""), ("color", "\"red\"")];
+    common::write_row(&folder, &ty, "a", &fields);
+    // What it lost, and that its form is not known.
+    for (told, sees) in [(2, false), (2, true), (0, false)] {
+        let before = since(0, "").len();
+        let store = NodeStore::open(&folder).unwrap();
+        let lines = since(before, TASK);
+        assert_eq!(lines.len(), told, "{lines:?}");
+        if sees {
+            store.persister().see_form_notes(&[TASK.into()]).unwrap();
+        }
+        store.close().unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

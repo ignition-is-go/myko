@@ -9,6 +9,7 @@
 )]
 
 mod builds;
+mod common;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,9 +17,6 @@ use std::{
 };
 
 use builds::{Build, FORMS, Running};
-use myko_journal::{Journal as _, NoteEdit};
-use myko_journal_redb::{Options, RedbJournal};
-use myko_node::OWNER_NOTE;
 use serde_json::{Value, json};
 
 const HISTORIES_ENV: &str = "MYKO_NODE_STORE_FORM_HISTORIES";
@@ -237,17 +235,6 @@ fn a_row_that_is_served_and_written_back_is_as_it_was() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// Takes the notes of the forms out of the journal, as in a store of a build
-/// from before them.
-fn without_notes(folder: &Path) {
-    let mut journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
-    let notes = journal.notes().unwrap().into_iter();
-    let of_forms = notes.filter(|note| note.name.first() == Some(&OWNER_NOTE));
-    let edits: Vec<_> = of_forms.map(|note| NoteEdit::Remove(note.name)).collect();
-    assert!(!edits.is_empty());
-    journal.commit_noted(Vec::new(), edits).unwrap();
-}
-
 /// A default of 5 is gone and milliseconds are microseconds now. Nothing in
 /// such a store says so, and that is said once for each type with such rows.
 #[test]
@@ -262,7 +249,7 @@ fn a_store_from_before_the_notes_says_that_a_change_of_meaning_cannot_be_told() 
     assert_eq!(health(&found), "None", "a new store");
     let found = write(Build::Trial, &folder, &[]);
     assert_eq!(health(&found), "None", "every row has a note");
-    without_notes(&folder);
+    common::without_notes(&folder);
     let before = folder.with_extension("before");
     std::fs::create_dir(&before).unwrap();
     for file in ["journal.redb", "node.key"] {

@@ -535,6 +535,19 @@ pub fn decide_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)
     );
 }
 
+/// Takes the notes of the forms out of the journal, as in a store of a build
+/// from before them.
+pub fn without_notes(folder: &Path) {
+    let mut journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let notes = journal.notes().unwrap().into_iter();
+    let of_forms = notes.filter(|note| note.name.first() == Some(&myko_node::OWNER_NOTE));
+    let edits: Vec<_> = of_forms
+        .map(|note| myko_journal::NoteEdit::Remove(note.name))
+        .collect();
+    assert!(!edits.is_empty());
+    journal.commit_noted(Vec::new(), edits).unwrap();
+}
+
 /// How many entries of the chain of a closed store carry a decision of a row.
 pub fn decisions(folder: &Path) -> usize {
     let (node, _) = node_of(folder, Build::opaque());

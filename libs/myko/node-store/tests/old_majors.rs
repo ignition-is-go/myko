@@ -851,6 +851,32 @@ struct Model {
     by_hand: BTreeSet<String>,
 }
 
+/// The rows are under the new name, and are not told from new ones there. So
+/// the line of the old name stays.
+#[test]
+fn rows_without_a_note_whose_type_got_another_name_are_told_of() {
+    let folder = folder("renamed-without-notes");
+    let mut two = Running::start(Build::Two);
+    two.open(&folder);
+    two.set("Draft", &json!({ "id": "a", "body": "b" }))
+        .unwrap();
+    two.set("Tag", &json!({ "id": "a", "label": "l" })).unwrap();
+    two.close();
+    common::without_notes(&folder);
+    for _ in 0..3 {
+        let mut three = Running::start(Build::Three);
+        let found = three.open(&folder);
+        assert_eq!(found["rows"]["Page"]["a"]["body"], "b");
+        assert_eq!(found["health"], "None");
+        assert_eq!(
+            without_form(&found),
+            ["fixture-notes/Draft", "fixture-notes/Tag"]
+        );
+        three.close();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The types of whose rows the health says that nothing says their form.
 fn without_form(found: &Value) -> Vec<&str> {
     let Some(told) = found["not_known"].as_str() else {

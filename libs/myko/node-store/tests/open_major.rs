@@ -87,34 +87,31 @@ stored Task
     }
 }
 
-/// What a start of `folder` says, and what a server got from it. It then
+/// What the health says after a start of `folder`, and what a server got from
+/// it. What the start logs is in `raise_logged.rs`. It then
 /// writes the row `id`.
 fn start(folder: &Path, id: &str) -> Start {
-    let ((rows, health, not_known), lines) = common::logged(|| {
-        let store = Arc::new(NodeStore::open_with(folder, StoreOptions::default()).unwrap());
-        let server = MykoServer::builder().with_store(store.clone()).build();
-        server.load_store().unwrap();
-        let rows = server.ctx().registry.get("Task");
-        let mut rows: Vec<_> = rows
-            .into_iter()
-            .flat_map(|all| all.snapshot())
-            .map(|(id, _)| id.to_string())
-            .collect();
-        rows.sort();
-        let health = store.persister().health().trouble();
-        let not_known = store.persister().health().not_known();
-        let row = json!({ "id": id, "title": "t" });
-        let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
-        store.persister().persist(event).unwrap();
-        drop(server);
-        store.close().unwrap();
-        (rows, health, not_known)
-    });
+    let store = Arc::new(NodeStore::open_with(folder, StoreOptions::default()).unwrap());
+    let server = MykoServer::builder().with_store(store.clone()).build();
+    server.load_store().unwrap();
+    let rows = server.ctx().registry.get("Task");
+    let mut rows: Vec<_> = rows
+        .into_iter()
+        .flat_map(|all| all.snapshot())
+        .map(|(id, _)| id.to_string())
+        .collect();
+    rows.sort();
+    let health = store.persister().health().trouble();
+    let not_known = store.persister().health().not_known();
+    let row = json!({ "id": id, "title": "t" });
+    let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
+    store.persister().persist(event).unwrap();
+    drop(server);
+    store.close().unwrap();
     Start {
         rows,
         health,
         not_known,
-        lines,
     }
 }
 
@@ -122,7 +119,6 @@ struct Start {
     rows: Vec<String>,
     health: Option<String>,
     not_known: Option<String>,
-    lines: Vec<String>,
 }
 
 fn level(folder: &Path) -> myko_node::LevelReading {
@@ -145,12 +141,6 @@ fn a_release_that_is_built_before_its_major_is_closed_works_as_any_other() {
         let told = found.not_known.unwrap();
         assert!(told.starts_with(UNKNOWN), "{told}");
         assert_eq!(told.matches("myko-node-store/Task").count(), 1);
-        let told: Vec<_> = found
-            .lines
-            .iter()
-            .filter(|line| line.contains("release"))
-            .collect();
-        assert!(told.is_empty(), "{told:?}");
     }
     assert_eq!(level(&folder), myko_node::LevelReading::At(2));
     std::fs::remove_dir_all(&folder).unwrap();
@@ -398,8 +388,6 @@ fn what_an_operator_saw_is_said_again_only_when_there_is_more() {
         let found = start(&folder, "new");
         assert_eq!(found.rows.contains(&"strange".to_owned()), true);
         assert_eq!((found.health, found.not_known), (None, None));
-        let again = found.lines.iter().filter(|line| line.contains(TASK));
-        assert_eq!(again.count(), 0, "it is logged again");
     }
 
     // The type loses more: another row from before a note of its form.
