@@ -58,7 +58,7 @@ impl std::fmt::Display for LoadSummary {
 }
 
 /// Why one row of a snapshot was not loaded. It stays in the log.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NotLoaded {
     /// This server registers no such entity type.
     Unregistered,
@@ -67,6 +67,9 @@ pub enum NotLoaded {
     Undecodable(String),
     /// The store holds the row's package at a level this build does not read.
     Held,
+    /// Another node wrote the row, and its type lives in partitions here,
+    /// where such rows are not shown.
+    Partitioned,
 }
 
 /// A snapshot being loaded into a context. Push every row, then

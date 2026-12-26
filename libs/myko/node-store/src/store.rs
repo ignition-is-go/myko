@@ -1090,7 +1090,8 @@ impl DurableStore for NodeStore {
                 }
             }
             match outcome {
-                Ok(()) => {}
+                // A load has a place for rows of partitioned types.
+                Ok(()) | Err(NotLoaded::Partitioned) => {}
                 Err(NotLoaded::Held) => {
                     let count = kept.entry(ty.to_string()).or_default();
                     *count = count.saturating_add(1);

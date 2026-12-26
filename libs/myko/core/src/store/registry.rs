@@ -45,6 +45,9 @@ pub struct StoreRegistry {
     indexes: DashMap<String, Arc<dyn std::any::Any + Send + Sync>, ahash::RandomState>,
     /// The relationship index over the stores this registry owns.
     relations: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Set on a root registry whose rows peers write too. Read through
+    /// [`Self::hold_rows`].
+    held_rows: std::sync::OnceLock<Box<[std::sync::Mutex<()>]>>,
     /// Read through [`Self::unloaded`]: a partition registry uses root's.
     unloaded: Arc<super::unloaded::Unloaded>,
 }
@@ -140,6 +143,7 @@ impl StoreRegistry {
             stores: DashMap::with_hasher(ahash::RandomState::new()),
             indexes: DashMap::with_hasher(ahash::RandomState::new()),
             relations: std::sync::OnceLock::new(),
+            held_rows: std::sync::OnceLock::new(),
             unloaded: Arc::default(),
         }
     }
@@ -268,6 +272,67 @@ impl StoreRegistry {
         self.partition
             .as_ref()
             .map_or(&self.unloaded, |partition| partition.root.unloaded())
+    }
+
+    /// Say that rows other nodes wrote are shown here too, from now on.
+    pub(crate) fn share_with_peers(&self) {
+        self.held_rows
+            .get_or_init(|| (0..256).map(|_| std::sync::Mutex::default()).collect());
+    }
+
+    pub(crate) fn shares_with_peers(&self) -> bool {
+        self.held_rows.get().is_some()
+    }
+
+    /// Keep others from changing `rows` until the guards are dropped, so that
+    /// a peer's row finds a local write either made and handed to its store or
+    /// not begun. The caller writes nothing else meanwhile, and lets go before
+    /// what it wrote reaches observers. Without peers this holds nothing.
+    ///
+    /// The graph authority is taken before this, never after.
+    pub(crate) fn hold_rows<'a>(
+        &self,
+        rows: impl Iterator<Item = &'a Arc<dyn crate::item::AnyItem>>,
+    ) -> Vec<std::sync::MutexGuard<'_, ()>> {
+        let Some(locks) = self.held_rows.get() else {
+            return Vec::new();
+        };
+        // In this order always, so no two holders wait for each other.
+        let wanted: std::collections::BTreeSet<usize> = rows
+            .filter_map(|item| self.lock_of(locks, item.entity_type(), &item.id()))
+            .collect();
+        wanted
+            .into_iter()
+            .filter_map(|index| Self::lock(locks, index))
+            .collect()
+    }
+
+    /// [`Self::hold_rows`] for one row.
+    pub(crate) fn hold_row(
+        &self,
+        entity_type: &str,
+        id: &Arc<str>,
+    ) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let locks = self.held_rows.get()?;
+        Self::lock(locks, self.lock_of(locks, entity_type, id)?)
+    }
+
+    fn lock_of(
+        &self,
+        locks: &[std::sync::Mutex<()>],
+        entity_type: &str,
+        id: &Arc<str>,
+    ) -> Option<usize> {
+        let hash = self.stores.hasher().hash_one((entity_type, id));
+        usize::try_from(hash.checked_rem(u64::try_from(locks.len()).ok()?)?).ok()
+    }
+
+    fn lock(locks: &[std::sync::Mutex<()>], index: usize) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let lock = locks.get(index)?;
+        Some(
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Hold the access gate and this registry's transaction gate

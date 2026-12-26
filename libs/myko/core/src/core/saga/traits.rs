@@ -128,6 +128,27 @@ pub trait SagaHandler: Send + Sync + 'static {
     type Command: SagaCommand;
     /// Event change type consumed by this saga.
     const EVENT_TYPE: MEventType;
+    /// Whether this saga also takes rows that another node wrote.
+    ///
+    /// A saga runs where the command ran that wrote the row, so by default it
+    /// does not see them. When this is `true`, each node that links the saga
+    /// and shows the row hands it over, and the node that wrote it does too.
+    /// Nothing elects one of them. The author has to see to these:
+    ///
+    /// - One program links the saga, and one node runs that program. Or what
+    ///   the saga does can be done twice: it writes rows whose ids follow from
+    ///   the item, or it looks at the store before it acts.
+    /// - Its command writes rows of this node, which go to the other nodes. A
+    ///   saga that sets the type it takes answers itself around the network,
+    ///   unless it stops when nothing changes.
+    /// - The item is the row as it is shown here, which can hold changes of
+    ///   several writers. Rows that changed more than once in between come
+    ///   once, with the last value.
+    /// - A row that arrives while this node is down, or that it held when it
+    ///   stopped, is not handed over again at the next start.
+    /// - The command runs as the server. The rights of the person who wrote
+    ///   the row at the other node are not checked again.
+    const PEER_ROWS: bool = false;
     /// Handle one matching event and optionally emit a command.
     fn handle(
         item: Self::EventItem,
@@ -180,6 +201,9 @@ pub struct SagaRegistration {
     pub event_entity_type: &'static str,
     /// Change type this saga listens for (for dispatch filtering).
     pub event_change_type: MEventType,
+    /// Whether it also takes rows another node wrote, see
+    /// [`SagaHandler::PEER_ROWS`].
+    pub peer_rows: bool,
     /// `module_path!()` where the saga is defined; its first segment names the crate.
     pub module_path: &'static str,
 }

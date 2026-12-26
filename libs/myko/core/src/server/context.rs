@@ -110,6 +110,11 @@ pub enum Origin {
     /// host's own writes and persist as usual; cascades are idempotent because
     /// derived IDs are deterministic.
     Logged,
+    /// A row another node wrote, judged and stored by the node here before it
+    /// comes to memory. It changes what is shown and sets off nothing that
+    /// writes; see [`peer_rows`](super::peer_rows) for what that means at each
+    /// place.
+    Peer,
 }
 
 impl Origin {
@@ -129,7 +134,7 @@ impl Origin {
     const fn should_cascade(self, _change: MEventType) -> bool {
         match self {
             Self::Local | Self::Cascade | Self::Admitted | Self::Logged => true,
-            Self::RelationshipFixup | Self::Transient | Self::Replay => false,
+            Self::RelationshipFixup | Self::Transient | Self::Replay | Self::Peer => false,
         }
     }
 
@@ -142,7 +147,10 @@ impl Origin {
     /// Whether a rewrite or validation still has to run when the mutation is
     /// applied.
     const fn should_prepare(self) -> bool {
-        !matches!(self, Self::Admitted | Self::Replay | Self::Logged)
+        !matches!(
+            self,
+            Self::Admitted | Self::Replay | Self::Logged | Self::Peer
+        )
     }
 
     /// Whether this origin's mutations should be produced to persisters/sink.
@@ -152,7 +160,7 @@ impl Origin {
     const fn should_produce(self) -> bool {
         !matches!(
             self,
-            Self::RelationshipFixup | Self::Transient | Self::Replay | Self::Logged
+            Self::RelationshipFixup | Self::Transient | Self::Replay | Self::Logged | Self::Peer
         )
     }
 }
@@ -479,7 +487,7 @@ pub struct MykoServerContext {
     /// Monotonic tick bumped on peer client register/unregister.
     peer_clients_tick: Cell<u64, CellMutable>,
     /// Optional event sink used to fan out applied events to saga runtimes.
-    event_sink: Option<flume::Sender<MEvent>>,
+    event_sink: Option<flume::Sender<super::SagaEvent>>,
     event_sink_filter: Option<Arc<EventSinkFilter>>,
     // AHash on the cache + dispatch maps below: every subscriber and every
     // applied event goes through one or more of these. Bench: ~1.6× faster
@@ -538,11 +546,16 @@ struct PartitionHome {
     domain: Domain,
 }
 
+/// Whether a peer's row is shown, asked with its change and the row that
+/// memory holds.
+pub(super) type ShowsPeerRow<'a> =
+    dyn FnMut(&Arc<dyn AnyItem>, MEventType, Option<Arc<dyn AnyItem>>) -> bool + 'a;
+
 type EventSinkFilter = dyn Fn(&str, MEventType) -> bool + Send + Sync;
 
 pub struct MykoServerRuntime {
     pub peer_clients: Arc<DashMap<Arc<str>, Arc<MykoClient>>>,
-    pub event_sink: Option<flume::Sender<MEvent>>,
+    pub event_sink: Option<flume::Sender<super::SagaEvent>>,
     pub history_replay: Option<Arc<dyn crate::server::HistoryReplayProvider>>,
 }
 
@@ -788,6 +801,17 @@ impl MykoServerContext {
     #[must_use]
     pub fn exists_unloaded(&self, entity_type: &str, id: &str) -> bool {
         self.registry.unloaded().has(entity_type, id)
+    }
+
+    /// How many rows exist that this server did not load, by type and by
+    /// cause. Rows of a type that is not registered here are held for others
+    /// and count under [`NotLoaded::Unregistered`](super::NotLoaded).
+    #[must_use]
+    pub fn not_loaded(
+        &self,
+    ) -> std::collections::BTreeMap<Arc<str>, std::collections::BTreeMap<super::NotLoaded, usize>>
+    {
+        self.registry.unloaded().by_cause()
     }
 
     /// The partition this context belongs to. `None` for the root context.
@@ -1769,31 +1793,37 @@ impl MykoServerContext {
     ) -> Result<(), PersistError> {
         let id_arc: Arc<str> = id.into();
 
-        let existing = self
-            .registry
-            .get(entity_type)
-            .and_then(|store| store.get(&id_arc).materialize().get());
-
         crate::server::entity_set_stats::record_del(entity_type);
 
-        // Reduce: remove from store
-        self.registry.get_or_create(entity_type).remove(&id_arc);
+        // Observers run when the batch closes, so none of them runs, and
+        // writes, while the row is held.
+        let existing = hyphae::batch(|| {
+            let _held = self.registry.hold_row(entity_type, &id_arc);
+            let existing = self
+                .registry
+                .get(entity_type)
+                .and_then(|store| store.get_value(&id_arc));
 
-        // Search: remove from index
-        self.search_index.remove_entity(entity_type, id);
+            // Reduce: remove from store
+            self.registry.get_or_create(entity_type).remove(&id_arc);
 
-        // Persist: produce unless this origin must not (e.g. a peer tombstone).
-        if origin.should_produce() {
-            if let Some(item) = &existing {
-                self.produce_del_dyn(item)?;
-            } else {
-                tracing::warn!(
-                    "del_by_id could not persist DEL without full entity: {}:{}",
-                    entity_type,
-                    id
-                );
+            // Search: remove from index
+            self.search_index.remove_entity(entity_type, id);
+
+            // Persist: produce unless this origin must not (e.g. a peer tombstone).
+            if origin.should_produce() {
+                if let Some(item) = &existing {
+                    self.produce_del_dyn(item)?;
+                } else {
+                    tracing::warn!(
+                        "del_by_id could not persist DEL without full entity: {}:{}",
+                        entity_type,
+                        id
+                    );
+                }
             }
-        }
+            Ok::<_, PersistError>(existing)
+        })?;
 
         if let Some(item) = existing
             && self.home.is_none()
@@ -3228,6 +3258,7 @@ impl MykoServerContext {
                             pending.origin,
                             pending.mode,
                             expected_graph_generation,
+                            None,
                         )?;
                         debug_assert!(applied, "unconditional replacement must apply");
                     }
@@ -3402,6 +3433,7 @@ impl MykoServerContext {
                             pending.origin,
                             pending.mode,
                             expected_graph_generation,
+                            None,
                         )?;
                         if !applied {
                             return Ok(false);
@@ -3480,6 +3512,7 @@ impl MykoServerContext {
             .as_ref()
             .filter(|graph| graph.coordinates(item.as_ref(), change));
         let _authority = coordinated_graph.map(|graph| graph.lock_authority());
+        let held = self.registry.hold_rows(std::iter::once(&item));
         let old = self.canonical_item(item.as_ref());
         let mut graph_cascades = Vec::new();
         if let Some(graph) = coordinated_graph {
@@ -3514,6 +3547,7 @@ impl MykoServerContext {
                 }
                 Ok(())
             };
+            drop(held);
             let watch_result = coordinated_graph
                 .filter(|graph| {
                     graph.has_watch_subscribers()
@@ -3614,6 +3648,7 @@ impl MykoServerContext {
                 .map_err(|error| Self::graph_error(first_item.as_ref(), error))?;
         }
 
+        let held = self.registry.hold_rows(items.iter());
         let mut old_by_key = HashMap::new();
         let mut graph_cascades = Vec::new();
         for group in by_type.values() {
@@ -3731,6 +3766,7 @@ impl MykoServerContext {
                 }
                 Ok(())
             })();
+            drop(held);
             let watch_result = if graph_watch_changes.is_empty() {
                 Ok(())
             } else if let Some(graph) = coordinated_graph {
@@ -3762,6 +3798,7 @@ impl MykoServerContext {
         origin: Origin,
         mode: EdgeApplyMode,
         expected_graph_generation: Option<u64>,
+        shows: Option<&mut ShowsPeerRow<'_>>,
     ) -> Result<bool, PersistError> {
         let Some(first_item) = upserts.first().or_else(|| deletes.first()) else {
             return Ok(true);
@@ -3790,6 +3827,25 @@ impl MykoServerContext {
         {
             return Ok(false);
         }
+        let held = self.registry.hold_rows(deletes.iter().chain(upserts));
+        let kept = shows.map(|shows| {
+            let mut keep = |items: &[Arc<dyn AnyItem>], change| -> Vec<_> {
+                items
+                    .iter()
+                    .filter(|item| shows(item, change, self.canonical_item(item.as_ref())))
+                    .cloned()
+                    .collect()
+            };
+            (
+                keep(upserts, MEventType::SET),
+                keep(deletes, MEventType::DEL),
+            )
+        });
+        let (upserts, deletes) = kept
+            .as_ref()
+            .map_or((upserts, deletes), |(upserts, deletes)| {
+                (upserts.as_slice(), deletes.as_slice())
+            });
         let mut old_by_key = HashMap::new();
         let mut effective_deletes = Vec::with_capacity(deletes.len());
         let mut graph_cascades = Vec::new();
@@ -3799,7 +3855,7 @@ impl MykoServerContext {
                 old_by_key.insert((item.entity_type(), item.id()), None);
                 continue;
             }
-            if let Some(graph) = coordinated_graph {
+            if let Some(graph) = coordinated_graph.filter(|_| origin != Origin::Peer) {
                 graph_cascades.extend(
                     graph
                         .endpoint_delete_plan(&crate::graph::EntityRef::new(
@@ -3819,7 +3875,7 @@ impl MykoServerContext {
                 self.canonical_item(item.as_ref()),
             );
         }
-        if let Some(graph) = coordinated_graph {
+        if let Some(graph) = coordinated_graph.filter(|_| origin != Origin::Peer) {
             graph
                 .preflight_replace_batch(upserts, &effective_deletes, mode)
                 .map_err(|error| Self::graph_error(first_item.as_ref(), error))?;
@@ -3965,6 +4021,7 @@ impl MykoServerContext {
                     )?;
                 }
             }
+            drop(held);
             if !graph_watch_changes.is_empty()
                 && let Some(graph) = coordinated_graph
             {
@@ -4009,24 +4066,13 @@ impl MykoServerContext {
         )
         .entered();
 
-        // Search: index searchable fields.
-        match change {
-            MEventType::SET => {
-                for item in items {
-                    self.search_index.index_item(item);
-                }
-            }
-            MEventType::DEL => {
-                for item in items {
-                    self.search_index
-                        .remove_entity(item.entity_type(), &item.id());
-                }
-            }
-        }
-
-        // Relationships: keep the reverse indexes current whatever the
+        // Search and relationships: keep the indexes current whatever the
         // origin, and run cascades unless this origin must not descend.
-        self.relationship_manager.track(items, change, self);
+        if self.registry.shares_with_peers() {
+            self.index_as_stored(items);
+        } else {
+            self.index_rows(items, change);
+        }
         if origin.should_cascade(change) {
             match change {
                 MEventType::SET => {
@@ -4070,6 +4116,59 @@ impl MykoServerContext {
         Ok(())
     }
 
+    /// Bring the search index and the relationship indexes to a change of
+    /// `items`.
+    fn index_rows(&self, items: &[Arc<dyn AnyItem>], change: MEventType) {
+        for item in items {
+            match change {
+                MEventType::SET => self.search_index.index_item(item),
+                MEventType::DEL => self
+                    .search_index
+                    .remove_entity(item.entity_type(), &item.id()),
+            }
+        }
+        self.relationship_manager.track(items, change, self);
+    }
+
+    /// Bring those indexes to what the store holds for `items` now. This runs
+    /// after the rows were let go, so a peer's row and a local write of one
+    /// row can come here in the other order than they had in the store.
+    fn index_as_stored(&self, items: &[Arc<dyn AnyItem>]) {
+        for item in items {
+            let _held = self.registry.hold_row(item.entity_type(), &item.id());
+            match self.canonical_item(item.as_ref()) {
+                Some(stored) => self.index_rows(std::slice::from_ref(&stored), MEventType::SET),
+                None => self.index_rows(std::slice::from_ref(item), MEventType::DEL),
+            }
+        }
+    }
+
+    /// Show rows another node wrote, in one step. `shows` is asked for each
+    /// row with the row held, so no local write of it is half made.
+    pub(super) fn show_peer_rows(
+        &self,
+        upserts: &[Arc<dyn AnyItem>],
+        deletes: &[Arc<dyn AnyItem>],
+        shows: &mut ShowsPeerRow<'_>,
+    ) -> Result<(), PersistError> {
+        let access = super::affects_access(upserts.iter().chain(deletes));
+        self.registry.access_gate().hold(false, access, || {
+            self.registry
+                .transactions
+                .coordinate_guarded(false, access, || {
+                    self.emit_replace_grouped(
+                        upserts,
+                        deletes,
+                        Origin::Peer,
+                        EdgeApplyMode::Federated,
+                        None,
+                        Some(shows),
+                    )
+                })
+        })?;
+        Ok(())
+    }
+
     /// Filter the optional event sink before constructing its JSON event.
     ///
     /// Durable persisters are unaffected. Contexts without a filter retain all
@@ -4087,7 +4186,7 @@ impl MykoServerContext {
         &self,
         entity_type: &str,
         change: MEventType,
-    ) -> Option<&flume::Sender<MEvent>> {
+    ) -> Option<&flume::Sender<super::SagaEvent>> {
         self.event_sink.as_ref().filter(|_| {
             self.event_sink_filter
                 .as_ref()
@@ -4130,22 +4229,71 @@ impl MykoServerContext {
         Ok(())
     }
 
-    fn send_record_to_saga(&self, sink: &flume::Sender<MEvent>, record: super::EventRecord) {
+    /// How many sagas take `event`.
+    fn saga_deliveries(event: &MEvent, from_peer: bool) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
         let deliveries = inventory::iter::<crate::saga::SagaRegistration>
             .into_iter()
             .filter(|registration| {
-                registration.event_entity_type == record.event.item_type.as_ref()
-                    && registration.event_change_type == record.event.change_type
+                registration.event_entity_type == event.item_type.as_ref()
+                    && registration.event_change_type == event.change_type
+                    && (registration.peer_rows || !from_peer)
             })
             .count();
         #[cfg(target_arch = "wasm32")]
-        let deliveries = 0;
+        let deliveries = {
+            let _ = (event, from_peer);
+            0
+        };
+        deliveries
+    }
+
+    /// Hand a peer's change, once shown, to the sagas that asked for such
+    /// rows. A removal carries the row as it was: its entry names only the id.
+    pub(super) fn tell_sagas_of_peer_row(&self, event: &MEvent, old: Option<&Arc<dyn AnyItem>>) {
+        let Some(sink) = self.matching_event_sink(&event.item_type, event.change_type) else {
+            return;
+        };
+        if Self::saga_deliveries(event, true) == 0 {
+            return;
+        }
+        let mut event = event.clone();
+        if event.change_type == MEventType::DEL
+            && let Some(old) = old
+        {
+            event.item = old.to_value();
+        }
+        let record = super::EventRecord {
+            event,
+            provenance: None,
+        };
+        self.send_to_sagas(sink, record, true);
+    }
+
+    fn send_record_to_saga(
+        &self,
+        sink: &flume::Sender<super::SagaEvent>,
+        record: super::EventRecord,
+    ) {
+        self.send_to_sagas(sink, record, false);
+    }
+
+    fn send_to_sagas(
+        &self,
+        sink: &flume::Sender<super::SagaEvent>,
+        record: super::EventRecord,
+        from_peer: bool,
+    ) {
+        let deliveries = Self::saga_deliveries(&record.event, from_peer);
         let tx = record.event.tx.clone();
         self.registry
             .transactions
             .queue(tx.clone(), record.provenance, deliveries);
-        if sink.send(record.event).is_err() {
+        let event = super::SagaEvent {
+            event: record.event,
+            from_peer,
+        };
+        if sink.send(event).is_err() {
             for _ in 0..deliveries {
                 drop(self.registry.transactions.receive(&tx));
             }
