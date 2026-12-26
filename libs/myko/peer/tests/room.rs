@@ -230,6 +230,15 @@ fn a_walk_begins_again_when_there_is_room_again() -> Outcome {
         "{:?}",
         case.gaps()?
     );
+    // It gives nothing now, and what there was no room for is lacked as before.
+    let gaps = case.gaps()?;
+    case.tell(None)?;
+    let refused = case.answer(|reply| {
+        *reply = Reply::Nothing;
+        Ok(())
+    })?;
+    assert!(refused > 0, "nothing was asked");
+    assert_eq!(case.gaps()?, gaps);
     let held = |case: &Case| -> Outcome<usize> {
         let stored = case.net.stored(ASKER)?;
         let is_held = |id: &&EntryId| stored.contains(&(**id, true));

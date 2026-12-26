@@ -34,7 +34,7 @@ fn a_source_and_an_asker_find_the_same_next_ask() -> Outcome {
     let mut walk = w.mesh.node(b)?.walk(w.project, source)?;
     let first = w.mesh.node(b)?.ask(&mut walk, ROOM)?.ok_or("no ask")?;
     let ask = Ask::decode(&first)?;
-    let (mut reply, mut next) = w.mesh.node_mut(a)?.serve_on(&asker, &ask, ROOM)?;
+    let (mut reply, mut next) = w.mesh.node_mut(a)?.serve_on(&asker, &ask.encode(), ROOM)?;
     let mut replies = 0;
     loop {
         w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
@@ -58,6 +58,40 @@ fn a_source_and_an_asker_find_the_same_next_ask() -> Outcome {
     Ok(())
 }
 
+/// A reply holds more than there is room to read. What was not read is asked for
+/// again, whether the source had more behind it or not. A walk that took such a
+/// reply for the last one would call a copy complete that is not.
+#[test]
+fn a_reply_that_is_not_read_to_its_end_is_not_the_last_one() -> Outcome {
+    for (space, has_more) in [(ROOM * 4, true), (1 << 20, false)] {
+        let (mut w, a, b) = behind()?;
+        let (source, asker) = (w.mesh.key(a)?.public(), w.mesh.key(b)?.public());
+        let limits = Limits {
+            reading: 6_000,
+            ..Limits::default()
+        };
+        let mut walk = w.mesh.node(b)?.walk_within(w.project, source, limits)?;
+        let mut replies = 0_usize;
+        while let Some(ask) = w.mesh.node(b)?.ask(&mut walk, space)? {
+            let (reply, next) = w.mesh.node_mut(a)?.serve_on(&asker, &ask, space)?;
+            w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
+            if replies == 0 {
+                assert_eq!(next.is_some(), has_more);
+                let held = w.mesh.node(b)?.list(w.project, &Part::All)?.value.len();
+                assert!(held < 40, "the first reply was read to its end");
+                // The source would go on after what this node did not read.
+                assert_eq!(w.mesh.node(b)?.ask_on(&mut walk)?, None);
+            }
+            replies = replies.saturating_add(1);
+            assert!(replies < 100, "the walk does not end");
+        }
+        assert_eq!(walk.end(), Some(End::Through));
+        let held = w.mesh.node(b)?.list(w.project, &Part::All)?;
+        assert_eq!((held.value.len(), held.gaps), (40, Vec::new()));
+    }
+    Ok(())
+}
+
 /// Another source brought the rest while a reply was on its way. What follows
 /// on the reply would all be known, so this node asks for itself.
 #[test]
@@ -69,7 +103,7 @@ fn what_came_from_elsewhere_ends_a_run() -> Outcome {
     w.mesh.step(&mut walk, a, b, ROOM, |_| ())?;
     let ask = w.mesh.node(b)?.ask(&mut walk, ROOM)?.ok_or("no ask")?;
     let ask = Ask::decode(&ask)?;
-    let (reply, next) = w.mesh.node_mut(a)?.serve_on(&asker, &ask, ROOM)?;
+    let (reply, next) = w.mesh.node_mut(a)?.serve_on(&asker, &ask.encode(), ROOM)?;
     assert!(next.is_some());
     w.mesh.walk(a, b, w.project)?;
     w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
@@ -91,7 +125,7 @@ fn a_run_that_brings_nothing_costs_what_its_replies_cost() -> Outcome {
     w.mesh.step(&mut walk, a, b, ROOM, |_| ())?;
     let ask = w.mesh.node(b)?.ask(&mut walk, ROOM)?.ok_or("no ask")?;
     let ask = Ask::decode(&ask)?;
-    let (reply, _) = w.mesh.node_mut(a)?.serve_on(&asker, &ask, ROOM)?;
+    let (reply, _) = w.mesh.node_mut(a)?.serve_on(&asker, &ask.encode(), ROOM)?;
     let (mut went_on, mut by_hand) = (0, 0);
     for _ in 0..100 {
         w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
@@ -155,7 +189,10 @@ fn a_run_does_not_pass_a_chain_that_was_refused() -> Outcome {
     for _ in 0..200 {
         let ask = w.mesh.node(c)?.ask(&mut walk, ROOM * 8)?.ok_or("no ask")?;
         let ask = Ask::decode(&ask)?;
-        let (reply, next) = w.mesh.node_mut(a)?.serve_on(&asker, &ask, ROOM * 8)?;
+        let (reply, next) = w
+            .mesh
+            .node_mut(a)?
+            .serve_on(&asker, &ask.encode(), ROOM * 8)?;
         let mut reply = Reply::decode(&reply)?;
         let mut is_broken = false;
         if let Reply::Entries { entries, .. } = &mut reply
