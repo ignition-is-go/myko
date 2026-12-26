@@ -14,6 +14,15 @@ pub trait Entropy {
     fn fill(&mut self, bytes: &mut [u8]);
 }
 
+/// Others that do a part of the node's work while it waits for them. A program
+/// with threads can lend some with [`crate::Node::lend`]. A node without them
+/// does all of it itself and comes to the same.
+pub trait Hands {
+    /// Calls `work` once with each number below `count`, in any order and from
+    /// any thread, and returns when all calls did.
+    fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync));
+}
+
 /// What a node takes from its surroundings. Nothing in the node reads a
 /// clock or a random source any other way.
 pub struct Env {

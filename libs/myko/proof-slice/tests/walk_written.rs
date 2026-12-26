@@ -22,6 +22,7 @@ const ROOM: usize = 16_384;
 const FEW: Limits = Limits {
     idle: 20,
     unproved: 3_000,
+    reading: 8 << 20,
 };
 
 /// The bytes of all notes that `who` keeps.

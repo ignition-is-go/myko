@@ -573,13 +573,14 @@ What moved out goes on costing its changes. A build that does not know what plac
 - `Through`: the source was asked for all that was lacking when the last pass over it began. `Node::missing` names what it did not give.
 - `Refused`: the source answers nothing of the root.
 - `BrokenOff`: the node went past something that it did not take and was not given again, or it was told to copy nothing more. No fault of the source shows.
-- `RoomTooSmall`: what the source gave did not fit in the room for what may change nothing here. No fault of the source shows. The end names the room to walk with next. That is at least twice what there was, so a few walks find the one that would do.
-- `Slow`: the replies that may bring nothing were used up, and the source only got a little further in numbers that a receipt names. It has too little room for a reply, or it does not answer as it should. The asker cannot tell which, so the end names both. It says how many of the numbers the walk got through, how many are left, and whether the next walk begins further on. When it does not, a higher `Limits::idle` helps, or more room.
+- `RoomTooSmall`: what the source gave did not fit in the room for what may change nothing here. No fault of the source shows. The end names the room to walk with next. That is at least twice what there was, so a few walks find the one that would do. Until then `Node::gaps` has `Gap::NoRoom` beside any other gap. It is no gap by itself, since anyone can give what nothing speaks for, and that must make no complete answer unsure.
+- `Slow`: the replies that may bring nothing were used up, and the source only got a little further in numbers that a receipt names. It has too little room for a reply, or it does not answer as it should. The asker cannot tell which, so the end names both. It says how many of the numbers the walk got through, how many are left, and whether the next walk begins further on. That is looked at once, when the walk ends, since a source can take back what it said. When the next one begins no further on, a higher `Limits::idle` helps, that of this walk and what is left together, or more room.
+- `ReadingTooSmall`: the replies that may bring nothing were used up by the pieces of long ones, or by replies that did not fit in `Limits::reading`. That is a limit of the asker and no fault of the source. The end names the `Limits::reading` to walk with next, about twice what there was.
 - `Fault`: the source does not answer as a node does. It names what the source did. Another one is worth asking.
 
 **What a walk may cost.** Two lists of bad replies came before this rule. Each had a price for every line, and each time a source found a reply that no line named. The list rested on one premise, that the kinds of replies can be known. They cannot, since the source makes them. So the price now follows what the asker holds after a reply, and not what the reply was.
 
-> Each reply costs one of `Limits::idle`. It gives that one back when the asker holds a new entry after it, knows something new of a header that it holds, or has one of its own questions behind it. An entry that counts gives one more. What is kept and does not count takes its bytes from `Limits::unproved`.
+> Each reply costs one of `Limits::idle`. It gives that one back when the asker holds a new entry after it, knows something new of a header that it holds, or has one of its own questions behind it. An entry that counts gives one more. What is kept and does not count takes its bytes from `Limits::unproved`. A long reply is read in slices of what half of `Limits::reading` holds, and each slice costs as a reply does. So a source that gives a great many things that are nothing loses the walk before the next slice is read.
 
 An entry counts when its signer may write there and nothing speaks against it. So a walk takes no more replies than this sum, whatever the source sends:
 
@@ -627,11 +628,11 @@ With 1,000 chains, replies of 4,000 bytes and one entry in each chain, a walk th
 
 **A sweep** removes what a removed entity contained, at any depth. It runs only on a node of the owner, and only where the node has no gap for the container and for the entity in it. It leaves an entity with a value that the voters decided, and what is in it. Only they take that value away, so a removal would change nothing and each sweep would write one more.
 
-`Node::holders` lists every node that may hold something of a root, with the time of the newest change or receipt it wrote. When a grant is for a principal whose founding the node lacks, it cannot name the nodes, and the grant is listed as a gap. A holder that keeps a level from rising and was silent for long shows there. A person decides about it, and removing its grant takes it off the list. That time is when it last wrote. When it was last connected is for the transport to say.
+`Node::holders` lists every node that may hold something of a root, with the time of the newest change or receipt it wrote. When a grant is for a principal whose founding the node lacks, it cannot name the nodes, and the grant is listed as a gap. A holder that keeps a level from rising and was silent for long shows there. A person decides about it, and removing its grant takes it off the list. That time is when it last wrote. When it was last connected is in `Node::last_seen`, which the transport keeps up to date.
 
 A quarantine limit goes with one rule. An entry that a walk brings from a node on the owner's list needs no room. Such a source gives only chains that something named there, and the asker may not be shown what names them. Without the rule a node with a narrow part refuses the headers of such a chain, cannot check what follows them, and is never complete. In a scratch copy that kept nothing of a signer that nothing names, 8,000 histories passed with the rule. With a note of each refused entry in its place, 17 of 4,000 failed (measured). An entry refused outside a walk leaves no trace, and the next walk brings it from the first of its chain on, since an ask lists what the node holds.
 
-A transport proves the key of each end before the first ask, sets the limit of bytes for each reply and for each ask, runs one walk for each root and source, and starts a new one when a connection comes back or a source says it has more. `Node::newest_digest` is what two nodes compare to learn whether a new walk can bring newer entries. The first ask of a walk does not serve for that, since it is of as many chains as fit in the room.
+A transport proves the key of each end before the first ask, sets the limit of bytes for each reply and for each ask, runs one walk for each root and source, and starts a new one when a connection comes back or a source says it has more. `Node::newest_digest` is what two nodes compare to learn whether a new walk can bring newer entries. The first ask of a walk does not serve for that, since it is of as many chains as fit in the room. `myko-peer` does this for any connection, and `myko-iroh` runs it over iroh.
 
 #### What a walk costs
 
@@ -682,7 +683,7 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 | A key outside the process | `Signer`, or `signing_bytes` then `signed` | A key store that signs elsewhere or asynchronously. |
 | A second algorithm | `PublicKey`, `Signature` and the hash name in each id | Each is an enum with one variant, and its text names the algorithm. |
 | A durable journal | `Journal` and `conformance` | A journal on disk, or one for a browser. |
-| The transport | `Node::ask`, `Node::serve` and `Node::take_reply` | Nodes exchange bytes. An endpoint proves the key of the other end and carries an ask one way and a reply back. |
+| The transport | `Node::ask`, `Node::serve` and `Node::take_reply` | Nodes exchange bytes. `myko-peer` proves the key of the other end and carries an ask one way and a reply back, and `myko-iroh` gives it connections. |
 | Rule set versions | `RuleSet` | An entry under an unknown rule set is quarantined and says so. |
 | Other content kinds | `Opened::UnknownKind` | Offers and checkpoints are new kinds. The six statement kinds came in this way. |
 | Acting evidence | `ActsBy::Statement` | A grant, an acts-for or a lending is judged. A session statement is a new statement kind. |
@@ -1634,7 +1635,7 @@ Each unit is small and turns a few cases green. A later unit builds on the earli
 | 9. Levels (built) | Type versions for each root, migration, and a node that holds. Needs 2. | Mixed versions, Late old-shape write, Crash mid-migration |
 | 10. Sessions and keyless clients | Session statements with a list of rights, fresh proofs, and a client with no key. Needs 1. | Hostile edge, Edge session beyond its rights, Keyless client |
 
-Three more units turn no case green. A journal on disk goes behind `Journal` and runs `conformance`. A transport carries `Node::ask` to `Node::serve` and the reply to `Node::take_reply`. Quarantine limits bound what waits: how many entries and how many bytes one key, and one writer, may leave in a node's quarantine, and for how long. That unit is missing. Until it is built any key can fill the quarantine of a node that copies the root it writes under. A root that the node was not told to copy costs it nothing.
+Three more units turn no case green. A journal on disk goes behind `Journal` and runs `conformance`. The transport is built, in `myko-peer` and `myko-iroh`. Quarantine limits bound what waits: how many entries and how many bytes one key, and one writer, may leave in a node's quarantine, and for how long. That unit is missing. Until it is built any key can fill the quarantine of a node that copies the root it writes under. A root that the node was not told to copy costs it nothing.
 
 ## Turning a case green
 

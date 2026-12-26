@@ -22,6 +22,7 @@ const ROOM: usize = 16_384;
 const FEW: Limits = Limits {
     idle: 2,
     unproved: 2_000,
+    reading: 8 << 20,
 };
 
 fn at(id: &str) -> EntityRef {
@@ -985,11 +986,13 @@ fn a_reply_is_no_longer_than_the_room_and_one_entry() -> Outcome {
     for number in 0..40_u8 {
         w.mesh.write(a, w.project, "a", "title", &[number; 40])?;
     }
-    // It repeats a part, names entries that are not there, and claims
+    // It names many parts, entries that are not there, and claims
     // numbers no chain has.
     let nobody = EntryId::parse(&format!("entry-blake3:{}", "3".repeat(64)))?;
     let chain = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
-    let mut ask = entries(w.project, &vec![Part::All; 50]);
+    let mut parts: Vec<_> = (0..50).map(|number| one(&number.to_string())).collect();
+    parts.insert(0, Part::All);
+    let mut ask = entries(w.project, &parts);
     let biggest = 900;
     for tips in [Vec::new(), vec![(chain, nobody); 50]] {
         if let Ask::Entries { tips: of, .. } = &mut ask {
@@ -1002,6 +1005,10 @@ fn a_reply_is_no_longer_than_the_room_and_one_entry() -> Outcome {
             assert!(size > 1_000);
         }
     }
+    // An ask that names a part twice is none.
+    let twice = entries(w.project, &[Part::All, Part::All]);
+    let got = reply(&mut w, a, b, &twice, 2_000)?;
+    assert_eq!(Reply::decode(&got)?, Reply::Nothing);
     Ok(())
 }
 
@@ -2755,6 +2762,7 @@ fn a_header_is_not_placed_by_the_word_of_a_source_that_is_not_believed() -> Outc
         let limits = Limits {
             idle: 100,
             unproved,
+            reading: 8 << 20,
         };
         let node = w.mesh.node_mut(asker)?;
         let mut walk = node.walk_within(w.project, source, limits)?;

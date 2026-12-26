@@ -1,0 +1,27 @@
+[package]
+name = "myko-peer"
+version = "8.1.0"
+edition = "2024"
+description = "What two Myko nodes say to each other over any connection: the proof of a key, walks, news and room for other kinds"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata.flux]
+tasks = ["check", "build", "test", "lint", "check-wasm"]
+
+[lints]
+workspace = true
+
+[dependencies]
+myko-entry.workspace = true
+myko-journal.workspace = true
+myko-node.workspace = true
+thiserror = "2"
+
+[dev-dependencies]
+myko-journal-redb = { path = "../journal-redb" }
+myko-proof-slice = { path = "../proof-slice" }
+
+[features]
+# flux runs every crate's tests with `--features ci`.
+ci = []

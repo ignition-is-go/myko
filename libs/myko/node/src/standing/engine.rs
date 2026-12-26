@@ -36,9 +36,9 @@ use myko_entry::{
 use myko_journal::Shelf;
 
 use super::{
-    Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Refusal, Rests, Standing,
-    Verdict, View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner, rests_on,
-    speaks_for, uncut, under, votes,
+    Admission, Awaiting, Body, Dating, Force, Judged, Kept, Lapse, Owner, Reads, Refusal, Rests,
+    Standing, Verdict, View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner,
+    rests_on, speaks_for, uncut, under, votes,
 };
 use crate::verdict::{ChainStop, Fork, StoppedBy};
 
@@ -1572,6 +1572,11 @@ impl Engine {
             .collect()
     }
 
+    /// Every root with a chain under it.
+    pub(crate) fn roots(&self) -> impl Iterator<Item = &Root> {
+        self.facts.rooted.keys()
+    }
+
     /// Every chain under `root` with a linked entry.
     pub(crate) fn rooted(&self, root: &Root) -> impl Iterator<Item = &ChainId> {
         self.facts.rooted.get(root).into_iter().flatten()
@@ -1778,19 +1783,34 @@ impl Engine {
     /// Whether the statement `id` lets its holder act now, by this node's
     /// clock and by the removals it holds.
     fn speaks_now(&self, id: &EntryId) -> bool {
+        self.force_now(id)
+            .is_some_and(|force| force.lapse.is_none())
+    }
+
+    /// Whether a statement under `root` that was for a node with `key` was
+    /// removed or is past its end.
+    pub(crate) fn lapsed_for(&self, root: &Root, key: &PublicKey) -> bool {
+        let node = NodeId::of_first_key(key);
+        let through = Facts::listed(self.facts.listed.get(key))
+            .into_iter()
+            .flat_map(|principal| Facts::listed(self.facts.grants.get(&(*root, principal))));
+        Facts::listed(self.facts.speaking.get(&(*root, node)))
+            .into_iter()
+            .chain(through)
+            .filter_map(|id| self.force_now(&id)?.lapse)
+            .any(|lapse| matches!(lapse, Lapse::Removed { .. } | Lapse::Expired { .. }))
+    }
+
+    fn force_now(&self, id: &EntryId) -> Option<Force> {
         // NOTE(ts): asked of an entry past every number, which nothing
         // finished before and no removal names.
-        let Some(next) = self.facts.kept.get(id).map(|stated| Kept {
+        let next = self.facts.kept.get(id).map(|stated| Kept {
             number: Sequence::LAST,
             body: Body::Withheld,
             ..stated.clone()
-        }) else {
-            return false;
-        };
+        })?;
         let mut reads = Reads::default();
-        under(&self.facts, &next, id, self.now, &mut reads)
-            .lapse
-            .is_none()
+        Some(under(&self.facts, &next, id, self.now, &mut reads))
     }
 
     pub(crate) fn statement(&self, id: &EntryId) -> Option<&Statement> {

@@ -413,7 +413,19 @@ struct Talk {
 const FEW: Limits = Limits {
     idle: 3,
     unproved: 3_000,
+    reading: 8 << 20,
 };
+
+/// What a walk may cost, as [`Limits`] has it. With one byte to read each entry of
+/// a reply is a piece of its own.
+const COSTS: [(u64, usize, usize); 6] = [
+    (0, 0, 8 << 20),
+    (1, 0, 8 << 20),
+    (0, 3_000, 8 << 20),
+    (1, 3_000, 8 << 20),
+    (3, 3_000, 8 << 20),
+    (3, 3_000, 1),
+];
 
 /// One walk of `to` from `from`, which answers the ask with this count so.
 fn talk(
@@ -638,8 +650,12 @@ fn founding_waits_elsewhere(is_owner: bool) -> Outcome {
         Ask::Entries { .. } => page(vec![given.clone()], Vec::new(), true),
         Ask::Named { .. } => nothing(u64::MAX),
     };
-    for (idle, unproved) in [(0, 0), (1, 0), (0, 3_000), (1, 3_000), (3, 3_000)] {
-        let limits = Limits { idle, unproved };
+    for (idle, unproved, reading) in COSTS {
+        let limits = Limits {
+            idle,
+            unproved,
+            reading,
+        };
         assert_eq!(
             talk(&mut w, [liar, b], limits, &answer)?,
             talk(&mut w, [liar, twin], limits, &answer)?,
@@ -684,8 +700,12 @@ fn a_statement_of_another_root_is_asked_for_as_one_that_is_not_held() -> Outcome
             ),
             Ask::Named { .. } => nothing(1),
         };
-        for (idle, unproved) in [(0, 0), (1, 0), (0, 3_000), (1, 3_000), (3, 3_000)] {
-            let limits = Limits { idle, unproved };
+        for (idle, unproved, reading) in COSTS {
+            let limits = Limits {
+                idle,
+                unproved,
+                reading,
+            };
             assert_eq!(
                 talk(&mut w, [liar, b], limits, &answer)?,
                 talk(&mut w, [liar, twin], limits, &answer)?,
@@ -752,8 +772,12 @@ fn a_link_into_another_root_is_taken_as_one_to_nothing() -> Outcome {
         ),
         Ask::Named { .. } => nothing(1),
     };
-    for (idle, unproved) in [(0, 0), (1, 0), (0, 3_000), (1, 3_000), (3, 3_000)] {
-        let limits = Limits { idle, unproved };
+    for (idle, unproved, reading) in COSTS {
+        let limits = Limits {
+            idle,
+            unproved,
+            reading,
+        };
         assert_eq!(
             talk(&mut w, [liar, b], limits, &answer)?,
             talk(&mut w, [liar, twin], limits, &answer)?,

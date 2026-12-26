@@ -77,9 +77,11 @@ fn length(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
+/// Writes one value.
 pub struct Writer(Vec<u8>);
 
 impl Writer {
+    #[must_use]
     pub fn new(kind: &str) -> Self {
         let mut writer = Self(Vec::new());
         writer.text(kind);
@@ -119,7 +121,7 @@ impl Writer {
         self
     }
 
-    pub const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.0.len()
     }
 
@@ -130,21 +132,28 @@ impl Writer {
         self
     }
 
-    pub fn written(&self) -> &[u8] {
+    pub(crate) fn written(&self) -> &[u8] {
         &self.0
     }
 
+    #[must_use]
     pub fn finish(self) -> Vec<u8> {
         self.0
     }
 }
 
+/// Reads one value.
+#[derive(Debug, Clone, Copy)]
 pub struct Reader<'a> {
     rest: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
     /// Opens a value of one known kind.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn new(bytes: &'a [u8], kind: &'static str) -> Result<Self, Malformed> {
         let (found, reader) = Self::any(bytes)?;
         if found == kind {
@@ -158,10 +167,19 @@ impl<'a> Reader<'a> {
     }
 
     /// Opens a value and says which kind it claims to be.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn any(bytes: &'a [u8]) -> Result<(&'a str, Self), Malformed> {
         let mut reader = Self { rest: bytes };
         let kind = reader.text("the kind")?;
         Ok((kind, reader))
+    }
+
+    /// What was not read yet.
+    pub(crate) const fn rest(&self) -> &'a [u8] {
+        self.rest
     }
 
     fn take(&mut self, len: usize, what: &'static str) -> Result<&'a [u8], Malformed> {
@@ -179,27 +197,45 @@ impl<'a> Reader<'a> {
             .map_err(|_| Malformed::Truncated(what))
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn text(&mut self, what: &'static str) -> Result<&'a str, Malformed> {
         std::str::from_utf8(self.bytes(what)?).map_err(|_| Malformed::NotUtf8(what))
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn bytes(&mut self, what: &'static str) -> Result<&'a [u8], Malformed> {
         let len = usize::try_from(self.u64(what)?).map_err(|_| Malformed::Truncated(what))?;
         self.take(len, what)
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn tag(&mut self, what: &'static str) -> Result<u8, Malformed> {
         Ok(u8::from_be_bytes(self.array(what)?))
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn u32(&mut self, what: &'static str) -> Result<u32, Malformed> {
         Ok(u32::from_be_bytes(self.array(what)?))
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn u64(&mut self, what: &'static str) -> Result<u64, Malformed> {
         Ok(u64::from_be_bytes(self.array(what)?))
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn list<T>(
         &mut self,
         what: &'static str,
@@ -213,12 +249,70 @@ impl<'a> Reader<'a> {
         Ok(items)
     }
 
+    /// Goes past a list whose items `read` reads. They are read again as they
+    /// are gone through, so however many there are they take no memory.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
+    pub fn listed<T>(
+        &mut self,
+        what: &'static str,
+        read: fn(&mut Self) -> Result<T, Malformed>,
+    ) -> Result<Listed<'a, T>, Malformed> {
+        let count = self.u64(what)?;
+        let from = *self;
+        for _ in 0..count {
+            read(self)?;
+        }
+        Ok(Listed { count, from, read })
+    }
+
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub const fn finish(self) -> Result<(), Malformed> {
         if self.rest.is_empty() {
             Ok(())
         } else {
             Err(Malformed::Trailing(self.rest.len()))
         }
+    }
+}
+
+/// A list in a value that was found to be in its one form.
+pub struct Listed<'a, T> {
+    count: u64,
+    from: Reader<'a>,
+    read: fn(&mut Reader<'a>) -> Result<T, Malformed>,
+}
+
+impl<T> Listed<'_, T> {
+    /// How many items are left.
+    #[must_use]
+    pub const fn count_left(&self) -> u64 {
+        self.count
+    }
+}
+
+impl<T> Clone for Listed<'_, T> {
+    fn clone(&self) -> Self {
+        Self { ..*self }
+    }
+}
+
+impl<T> std::fmt::Debug for Listed<'_, T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} items", self.count)
+    }
+}
+
+impl<T> Iterator for Listed<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.count = self.count.checked_sub(1)?;
+        (self.read)(&mut self.from).ok()
     }
 }
 
