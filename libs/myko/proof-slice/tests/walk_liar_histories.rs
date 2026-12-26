@@ -32,7 +32,9 @@ const DEFAULT_HISTORIES: u64 = 400;
 ///
 /// In these, entries came out of their place before anything named their
 /// signer, and the honest walk that then named it did not ask for the rest.
-const ONCE_FAILED: [u64; 1] = [131_561];
+/// That was the first. In the others a node of the owner said the same of one
+/// header with each reply, and each time that counted as new.
+const ONCE_FAILED: [u64; 3] = [131_561, 1_495, 16_657];
 
 /// What a source does instead of an honest answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -138,6 +140,7 @@ struct Tally {
     through: u64,
     broken_off: u64,
     full: u64,
+    slow: u64,
     refused: u64,
     nothing_believed: u64,
     no_answer: u64,
@@ -155,6 +158,7 @@ impl Tally {
             (&mut self.through, other.through),
             (&mut self.broken_off, other.broken_off),
             (&mut self.full, other.full),
+            (&mut self.slow, other.slow),
             (&mut self.refused, other.refused),
             (&mut self.nothing_believed, other.nothing_believed),
             (&mut self.no_answer, other.no_answer),
@@ -170,6 +174,7 @@ impl Tally {
             End::Through => &mut self.through,
             End::BrokenOff => &mut self.broken_off,
             End::RoomTooSmall { .. } => &mut self.full,
+            End::IdleTooSmall { .. } => &mut self.slow,
             End::Refused => &mut self.refused,
             End::Fault(Fault::NothingBelieved) => &mut self.nothing_believed,
             End::Fault(Fault::NoAnswer) => &mut self.no_answer,
@@ -834,6 +839,7 @@ fn whatever_a_source_says_a_walk_ends_and_keeps_a_bounded_amount() -> Outcome {
         ("through", all.through),
         ("broken off", all.broken_off),
         ("full", all.full),
+        ("slow", all.slow),
         ("nothing believed", all.nothing_believed),
         ("no answer", all.no_answer),
         ("cut", all.cut),

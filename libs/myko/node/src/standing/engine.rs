@@ -1817,7 +1817,7 @@ impl Engine {
     }
 
     /// The removals that a receipt under `root` names and this node does not
-    /// hold.
+    /// hold there.
     pub(crate) fn unheld_removals(&self, root: &Root) -> BTreeSet<EntryId> {
         let signers = self
             .owner(root)
@@ -1832,7 +1832,10 @@ impl Engine {
                     .take_while(move |((of, _), _)| *of == chain)
             })
             .map(|((_, removal), _)| *removal)
-            .filter(|removal| self.facts.kept(removal).is_none())
+            .filter(|removal| {
+                let kept = self.facts.kept.get(removal);
+                kept.is_none_or(|kept| kept.root != *root)
+            })
             .collect()
     }
 
