@@ -1445,6 +1445,7 @@ macro_rules! for_each_undo_case {
             a_row_that_was_routed_elsewhere_is_undone_where_it_is
             an_edit_that_arrives_while_the_undo_reads_is_kept
             an_edit_that_arrives_while_the_undo_writes_comes_after_it
+            an_undo_whose_id_is_taken_while_it_reads_is_refused
             an_edit_queued_behind_others_comes_after_the_undo_too
             an_undo_that_waits_for_the_disk_keeps_no_partition_waiting
             an_edit_right_after_an_undo_is_the_last_one

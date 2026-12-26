@@ -895,6 +895,29 @@ fn edit_while_the_undo_writes(asked_in: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn an_undo_whose_id_is_taken_while_it_reads_is_refused() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.set_value("alice", "warmer", "red", 7)?;
+    let server = rooms.server.clone();
+    let (taken, is_taken) = mpsc::channel();
+    rooms.read.set(move || {
+        let _ = taken.send(
+            command_on(&server, "bob", "undo", Some("blue")).and_then(|bob| {
+                bob.emit_set(&note("b", "blue", "his"))
+                    .map_err(command_error)
+            }),
+        );
+    });
+    let undone = UndoTransaction {
+        transaction_id: "warmer".into(),
+    }
+    .execute(rooms.command("alice", "undo", None)?);
+    is_taken.recv_timeout(LIMIT)??;
+    anyhow::ensure!(undone.is_err_and(|error| error.message.contains("fresh transaction ID")));
+    anyhow::ensure!(rooms.setting("red")?.value == Some(7));
+    Ok(())
+}
+
 pub fn an_edit_queued_behind_others_comes_after_the_undo_too() -> anyhow::Result<()> {
     let rooms = Rooms::new()?;
     let checked = Moment::default();

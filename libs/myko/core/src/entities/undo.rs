@@ -90,6 +90,10 @@ impl CommandHandler for UndoTransaction {
         if ctx.tx().is_empty() || ctx.tx().contains('\0') {
             return Err(failure(&ctx, "undo transaction ID is invalid"));
         }
+        // This command is itself active under that id.
+        if self.transaction_id == ctx.tx() {
+            return Err(failure(&ctx, "undo requires a fresh transaction ID"));
+        }
         let ctx = &ctx.on_root();
         fresh::act_on(
             ctx,

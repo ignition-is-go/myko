@@ -91,9 +91,12 @@ pub(super) fn act_on<H, T>(
         let rows = relies(&found).rows(server);
         let done = server.hold_for_reversal(&rows, || {
             may_go_on()?;
-            if relies(&found).is_outdated(&watch.written()) {
+            let written = watch.written();
+            // Reading looks whether another command has the id of this one.
+            if written.transactions.contains(ctx.tx()) || relies(&found).is_outdated(&written) {
                 return Ok(None);
             }
+            drop(written);
             act.take().map(|act| act(found)).transpose()
         });
         if let Some(done) = done.transpose()?.flatten() {
