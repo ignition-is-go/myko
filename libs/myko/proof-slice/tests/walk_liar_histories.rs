@@ -7,7 +7,9 @@
 //! Afterwards an honest walk still brings everything.
 //!
 //! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as in
-//! the histories of standing.
+//! the histories of standing. With `MYKO_WALK_WAY=asks` the source gives each
+//! reply when it is asked, and with `runs` it goes on without that, and says of
+//! nearly each reply that the next one is what the asker would ask for.
 
 #![allow(clippy::panic_in_result_fn)]
 
@@ -22,7 +24,7 @@ use myko_entry::{
 };
 use myko_journal::{Journal as _, Note};
 use myko_node::{End, Fault, Gap, Limits, Node, Verdict, Walk};
-use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
+use myko_proof_slice::{Outcome, Way, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
 const DEFAULT_HISTORIES: u64 = 400;
@@ -30,7 +32,9 @@ const DEFAULT_HISTORIES: u64 = 400;
 ///
 /// In these, entries came out of their place before anything named their
 /// signer, and the honest walk that then named it did not ask for the rest.
-const ONCE_FAILED: [u64; 1] = [131_561];
+/// That was the first. In the others a node of the owner said the same of one
+/// header with each reply, and each time that counted as new.
+const ONCE_FAILED: [u64; 3] = [131_561, 1_495, 16_657];
 
 /// What a source does instead of an honest answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -130,10 +134,13 @@ impl Dice {
 struct Tally {
     histories: u64,
     replies: u64,
+    /// Those of them that nobody asked for, and that the asker took.
+    went_on: u64,
     most: u64,
     through: u64,
     broken_off: u64,
     full: u64,
+    slow: u64,
     refused: u64,
     nothing_believed: u64,
     no_answer: u64,
@@ -147,9 +154,11 @@ impl Tally {
         for (mine, theirs) in [
             (&mut self.histories, other.histories),
             (&mut self.replies, other.replies),
+            (&mut self.went_on, other.went_on),
             (&mut self.through, other.through),
             (&mut self.broken_off, other.broken_off),
             (&mut self.full, other.full),
+            (&mut self.slow, other.slow),
             (&mut self.refused, other.refused),
             (&mut self.nothing_believed, other.nothing_believed),
             (&mut self.no_answer, other.no_answer),
@@ -165,6 +174,7 @@ impl Tally {
             End::Through => &mut self.through,
             End::BrokenOff => &mut self.broken_off,
             End::RoomTooSmall { .. } => &mut self.full,
+            End::IdleTooSmall { .. } => &mut self.slow,
             End::Refused => &mut self.refused,
             End::Fault(Fault::NothingBelieved) => &mut self.nothing_believed,
             End::Fault(Fault::NoAnswer) => &mut self.no_answer,
@@ -327,9 +337,16 @@ impl Case {
                 Delivery::Withheld(_) => None,
             })
             .collect();
+        let idle = dice.pick(&[0, 3, 20, 60])?;
         let limits = Limits {
-            idle: dice.pick(&[0, 3, 20, 60])?,
+            idle,
             unproved: dice.pick(&[0, 900, 3_000, 12_000])?,
+            // One entry at a time, some, and all.
+            reading: match idle {
+                3 => 1,
+                20 => 30_000,
+                _ => 8 << 20,
+            },
         };
         Ok(Self {
             w,
@@ -570,7 +587,13 @@ impl Case {
         else {
             return;
         };
-        for bytes in entries {
+        // NOTE(ts): what a node has no memory to read is as good as not given. It
+        // asks for that again, and a liar need not give it then.
+        let read = match self.limits.reading {
+            1 => 1,
+            _ => entries.len(),
+        };
+        for bytes in entries.into_iter().take(read) {
             let Ok(unverified) = Unverified::decode(&bytes) else {
                 continue;
             };
@@ -636,9 +659,20 @@ impl Case {
             .saturating_add(1)
             .saturating_mul(own.saturating_add(4))
             .saturating_add(u64::try_from(self.limits.unproved / 100)?);
-        while replies < most
-            && let Some(ask) = self.w.mesh.node(asker)?.ask(&mut walk, room)?
-        {
+        let way = Way::set();
+        while replies < most {
+            let node = self.w.mesh.node(asker)?;
+            let on = if replies > 0 && way.goes_on(replies) {
+                node.ask_on(&mut walk)?
+            } else {
+                None
+            };
+            tally.went_on = tally.went_on.saturating_add(u64::from(on.is_some()));
+            let ask = match on {
+                Some(_) => Some(walk.asked_entries().encode()),
+                None => node.ask(&mut walk, room)?,
+            };
+            let Some(ask) = ask else { break };
             replies = replies.saturating_add(1);
             if replies > bound {
                 return Err(format!("no end after {bound} replies").into());
@@ -734,10 +768,17 @@ impl Case {
         // NOTE(ts): the source can give what an honest one only shows the header
         // of, so there may be fewer of those.
         let lacks = |node: &Node<_, _>| -> Outcome<Vec<(Part, Gap)>> {
-            let all = node.missing(&root)?.into_iter();
+            let all = node.missing(&root)?;
+            // That there was no room for what it gave is said beside another gap,
+            // and is none by itself.
+            let is_room = |gap: &Gap| matches!(gap, Gap::NoRoom { .. });
+            if all.iter().any(|(_, gaps)| gaps.iter().all(is_room)) {
+                return Err("only room is lacking".into());
+            }
             Ok(all
+                .into_iter()
                 .flat_map(|(part, gaps)| gaps.into_iter().map(move |gap| (part.clone(), gap)))
-                .filter(|(_, gap)| !matches!(gap, Gap::Withheld { .. }))
+                .filter(|(_, gap)| !matches!(gap, Gap::Withheld { .. }) && !is_room(gap))
                 .collect())
         };
         // One that is believed can say of a header what it likes.
@@ -818,6 +859,7 @@ fn whatever_a_source_says_a_walk_ends_and_keeps_a_bounded_amount() -> Outcome {
         ("through", all.through),
         ("broken off", all.broken_off),
         ("full", all.full),
+        ("slow", all.slow),
         ("nothing believed", all.nothing_believed),
         ("no answer", all.no_answer),
         ("cut", all.cut),

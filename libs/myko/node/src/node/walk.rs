@@ -25,9 +25,48 @@
 //! from what it holds, and notes after each reply how far it came. So a walk
 //! that stops anywhere goes on from there, and one that is always cut still
 //! comes to every chain.
+//!
+//! # What a walk tells the other side
+//!
+//! An ask is of one root. Nothing that the asker holds of another root is in
+//! it, whatever a source gave or a receipt names, but for the two that the
+//! table calls open. An answer is of that root too, with the foundings that its
+//! entries rest on.
+//!
+//! What an asker says, to a source that may have fewer rights than it:
+//!
+//! | In an ask | What it tells | State |
+//! |---|---|---|
+//! | the root, and that it lacks the founding | that the asker copies the root | needed |
+//! | the parts | the names of the entities that it follows | needed |
+//! | `tips`, `until` | the chains of the root with an entry here, and the last entry of each | open: a source without the right to a chain learns its id and its last entry's id |
+//! | `after` | the same, or a chain that this source gave. After the walk of another source it is rounded down to a chain held here | closed |
+//! | `runs` | which numbers of a chain are held as headers, or are missing below what a receipt names | open, as `tips` |
+//! | `lacks` | headers held here, and removals that a receipt names | open, as `tips` |
+//! | `rests` | entries that wait for a statement or a founding | open: a founding that is held through another root ends the wait, which tells one bit for a principal that this root names |
+//! | the number, order and end of the asks | what was new to the asker | open: a source that gives an entry sees whether it is asked for again |
+//!
+//! What a source says, to an asker that may read some of the root:
+//!
+//! | In an answer | What it tells | State |
+//! |---|---|---|
+//! | no answer | nothing: an ask that cannot be read, a root that is not served and a missing right look the same | closed, but for the time that it takes |
+//! | headers | the length and the signers of each chain that has something for the asker | needed: a chain proves itself by all its headers |
+//! | `heads` | the last entries of a chain that the asker named | needed |
+//! | `by`, `done` | how far a named chain goes here | open: who has any right and knows the id of a chain learns this also of one that has nothing for it |
+//! | `outside` | that a header is of no part that the asker asked for and may read. For what names the asker, silence says that a grant to an unknown principal may be there | needed |
+//! | `labels` | the entity that a header changes, only to who may read them all | closed |
+//! | `walked`, `more` | which of the parts the source has, and that there is more | needed |
+//! | an entry that is not explained | that this source does not know, or cannot read it | needed: the asker has a gap there |
+//! | what an entry rests on | the statement and the foundings of its principals, for an entry that the asker may read | needed |
+//!
+//! To close `tips` for good an asker would have to know what its source may
+//! read. To close `by` a source would have to refuse a chain with a reason,
+//! which tells the same.
 
 mod asker;
 mod facts;
+mod run;
 mod source;
 
 use std::{
@@ -42,6 +81,7 @@ use myko_entry::{
     decode_labels,
 };
 use myko_journal::{Journal, JournalError, Note, NoteEdit};
+pub use run::Onward;
 
 use self::facts::Labels;
 use super::Node;
@@ -74,6 +114,15 @@ pub enum Gap {
     /// history is held. Of the start itself it can also say that this build
     /// does not know what any entity is contained in.
     Moving(EntityRef),
+    /// The last walk from this source had no room for all that it gave, as
+    /// [`End::RoomTooSmall`] has it. What this node lacks can be in there. It
+    /// is said only beside another gap: anyone can give what nothing speaks for,
+    /// and that makes no complete answer unsure.
+    NoRoom {
+        source: PublicKey,
+        /// The [`Limits::unproved`] to walk with next.
+        needs: usize,
+    },
 }
 
 /// An answer, with what the node knows it lacks to be sure of it.
@@ -123,6 +172,11 @@ pub struct Limits {
     /// takes none. What a source says of headers takes as much again while a
     /// walk is open.
     pub unproved: usize,
+    /// About the bytes of memory that it takes to read a reply, besides those
+    /// that the reply has itself. A reply that would take more is read a piece
+    /// at a time, and each piece that brings nothing costs one of
+    /// [`Limits::idle`]. An entry that takes more by itself is read alone.
+    pub reading: usize,
 }
 
 impl Default for Limits {
@@ -130,6 +184,7 @@ impl Default for Limits {
         Self {
             idle: 1_024,
             unproved: 8 << 20,
+            reading: 8 << 20,
         }
     }
 }
@@ -138,7 +193,8 @@ impl Default for Limits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     /// It used up the replies that may bring nothing, as [`Limits::idle`] has
-    /// it, and there was room for all that it gave.
+    /// it. There was room for all that it gave, and it went through none of what
+    /// it was asked a little at a time.
     NothingBelieved,
     /// It answered with something that is no answer to what it was asked.
     NoAnswer,
@@ -169,6 +225,19 @@ pub enum End {
         /// not fit, so nobody knows how long that is. This way a few walks
         /// find the room that would do.
         needs: usize,
+    },
+    /// The replies that may bring nothing, as [`Limits::idle`] has it, were used
+    /// up in a source that went a little further each time. It does so when it
+    /// has little room for a reply, and a receipt names a long chain that this
+    /// node may not be given. A reply that is read in pieces, as
+    /// [`Limits::reading`] has it, and brings nothing uses up one for each. No
+    /// fault of the source shows. Longer replies help, and so does another
+    /// source.
+    IdleTooSmall {
+        /// The [`Limits::idle`] to walk with next, about twice what there was.
+        /// A receipt can name a number that is far ahead of all there is, so no
+        /// number is sure to do.
+        needs: u64,
     },
     /// The source does not answer as a node does. Another one is worth
     /// asking.
@@ -261,13 +330,24 @@ pub struct Walk {
     tips: BTreeMap<ChainId, BTreeSet<EntryId>>,
     /// The parts that the last ask was for.
     parts: Vec<Part>,
+    /// What names the last ask for entries, also of one that the source
+    /// answered by itself.
+    digest: [u8; 32],
+    /// What the source answers next if it goes on by itself after the last
+    /// reply.
+    next: Option<run::Next>,
     /// The parts that the source knows from the founding on, by every reply
     /// so far.
     walked: Option<BTreeSet<Part>>,
     /// The replies so far that brought nothing.
     spent: u64,
+    /// Whether one of them got through a part of a run and of nothing else, or
+    /// was read in pieces of which none was bad.
+    is_slow: bool,
     /// What the replies so far came to.
     tally: Tally,
+    /// What they had come to when one was last counted as spent.
+    settled: Tally,
     /// The bytes that this node still keeps of the source without believing
     /// them.
     room: usize,
@@ -381,6 +461,9 @@ pub(super) struct Walks {
     left_out: BTreeMap<Root, BTreeMap<ChainId, LeftOut>>,
     /// The entries held whole, by each part they are of.
     index: BTreeMap<(Root, Part), Places>,
+    /// The sources that the last walk had too little room for, with what it
+    /// needs. It is not stored, since each walk finds it out again.
+    short: BTreeMap<Root, BTreeMap<PublicKey, usize>>,
     /// The chains with an entry held whole that is no change.
     stating: BTreeMap<Root, BTreeSet<ChainId>>,
 }
@@ -462,7 +545,7 @@ const BOOKMARK: u8 = b'b';
 const CHARGED: u8 = b'c';
 const LEFT_OUT: u8 = b'o';
 
-const fn keep(name: Vec<u8>, value: Vec<u8>) -> NoteEdit {
+pub(super) const fn keep(name: Vec<u8>, value: Vec<u8>) -> NoteEdit {
     NoteEdit::Keep(Note { name, value })
 }
 
@@ -474,6 +557,37 @@ fn split_key(key: &[u8]) -> Option<(Root, &[u8])> {
     let (root, rest) = key.split_at(split);
     let root = Root::parse(std::str::from_utf8(root).ok()?).ok()?;
     Some((root, rest.get(1..)?))
+}
+
+/// What a note that was written says that others may want to act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Learned {
+    /// What the node copies of the root changed.
+    Wants(Root),
+    /// The node knows more of what the headers of the root hide, or how far
+    /// its copy goes.
+    Knows(Root),
+    /// The node left out more of the root, or believes something now that it
+    /// kept without that. It is somewhere else with the root then, by
+    /// [`Node::newest_digest`] and by [`Node::gaps`], and no walk got further by
+    /// it: a signer that lost its right can go on for ever.
+    Doubts(Root),
+}
+
+impl Learned {
+    /// What a note with this name says. `None` for one that only this node
+    /// has a use for: where a walk goes on, what a voter signed, and when a peer
+    /// was seen.
+    #[must_use]
+    pub fn of_note(name: &[u8]) -> Option<Self> {
+        let (root, rest) = split_key(name)?;
+        match *rest.first()? {
+            WANTS => Some(Self::Wants(root)),
+            GIVEN | EXTENT | LABELS => Some(Self::Knows(root)),
+            LEFT_OUT | CHARGED => Some(Self::Doubts(root)),
+            _ => None,
+        }
+    }
 }
 
 /// What the notes of a node say of its walks.
@@ -677,6 +791,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
         chains
     }
 
+    /// Whether this node holds `id` in its place in a chain under `root`. What
+    /// it holds of another root plays no part in a walk of this one.
+    fn is_here(&self, root: &Root, id: &EntryId) -> bool {
+        self.engine.is_linked(id) && self.engine.kept(id).is_some_and(|kept| kept.root == *root)
+    }
+
+    /// The same for the entry that `head` names, in the place that it says.
+    fn has_head(&self, root: &Root, head: &ChainHead) -> bool {
+        self.is_here(root, &head.entry)
+            && self
+                .engine
+                .kept(&head.entry)
+                .is_some_and(|kept| (kept.chain, kept.number) == (head.chain, head.number))
+    }
+
     /// Whether `chain` is one of these.
     fn tells(&self, root: &Root, chain: &ChainId) -> bool {
         self.engine.is_under(root, chain) || self.is_given(root, chain)
@@ -818,7 +947,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.engine
                 .reported(root)
                 .filter(|head| {
-                    !self.engine.is_linked(&head.entry) && !self.is_told_of(&spots, head)
+                    !self.is_here(root, &head.entry) && !self.is_told_of(root, &spots, head)
                 })
                 .map(|head| Gap::Behind(*head)),
         );
@@ -826,6 +955,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
             let (more, left) = self.gap_set(root, &Part::Evidence);
             gaps.extend(more);
             left_out.extend(left);
+        }
+        if !gaps.is_empty() {
+            let short = self.walks.short.get(root).into_iter().flatten();
+            gaps.extend(short.map(|(source, needs)| Gap::NoRoom {
+                source: *source,
+                needs: *needs,
+            }));
         }
         (gaps, left_out)
     }
@@ -933,7 +1069,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Writes notes, and then lets `then` take them into memory. A node whose
     /// journal fails here is stopped, so what it answers is never ahead of
     /// what is stored, and never behind it for good.
-    fn note(
+    pub(super) fn note(
         &mut self,
         notes: Vec<NoteEdit>,
         then: impl FnOnce(&mut Self),

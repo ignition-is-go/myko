@@ -52,11 +52,42 @@ pub mod tag {
 pub mod put {
     use myko::{
         command::{CommandContext, CommandError, CommandHandler},
+        core::capability::ServerScoped as _,
         myko_command,
         prelude::EventPublishing as _,
+        server::HistoryEntityKey,
+        wire::QueryWindow,
     };
 
     use super::note::StoreNote;
+
+    /// Reads the changes of a row, as a page that shows its history does.
+    #[myko_command(usize)]
+    pub struct ReadNoteHistory {
+        pub id: String,
+    }
+
+    impl CommandHandler for ReadNoteHistory {
+        fn execute(self, ctx: CommandContext) -> Result<usize, CommandError> {
+            let key = HistoryEntityKey {
+                item_type: "StoreNote".into(),
+                item_id: self.id.as_str().into(),
+            };
+            let window = QueryWindow {
+                offset: 0,
+                limit: 10,
+            };
+            tracing::info!("reading the history of a row");
+            let page = ctx
+                .__server_ctx()
+                .history_replay()
+                .ok_or_else(|| "no history".to_owned())
+                .and_then(|history| history.entity_history_page(&key, &window));
+            tracing::info!("the read of the history ended");
+            page.map(|page| page.total_count)
+                .map_err(|error| CommandError::new("", "ReadNoteHistory", error))
+        }
+    }
 
     /// Writes one row, as an application's command does.
     #[myko_command]
@@ -502,6 +533,12 @@ pub mod held {
         pub reads_left: Option<u32>,
         /// What `reads_left` is each time the journal opens again.
         pub reads_each_open: Option<u32>,
+        /// The journal does not open again.
+        pub away: bool,
+        /// Times the journal opened again.
+        opens: u64,
+        /// The journal does not end when it is let go of.
+        pub hold_end: bool,
         /// Reads in all.
         pub reads: u64,
         /// Records the disk took in.
@@ -585,6 +622,11 @@ pub mod held {
             self.lock().failures
         }
 
+        /// Times the journal opened again.
+        pub fn opens(&self) -> u64 {
+            self.lock().opens
+        }
+
         pub fn reads(&self) -> u64 {
             self.lock().reads
         }
@@ -605,6 +647,8 @@ pub mod held {
                 disk.hold = false;
                 disk.fail = false;
                 disk.reads_each_open = None;
+                disk.away = false;
+                disk.hold_end = false;
             });
         }
     }
@@ -634,6 +678,19 @@ pub mod held {
                 return Err(JournalError("an earlier call failed".to_owned()));
             }
             call(&disk.records)
+        }
+    }
+
+    impl Drop for HeldJournal {
+        fn drop(&mut self) {
+            let mut disk = self.control.lock();
+            while disk.hold_end {
+                disk = self
+                    .control
+                    .moved
+                    .wait(disk)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
     }
 
@@ -733,6 +790,10 @@ pub mod held {
             options,
             Box::new(move || {
                 let mut disk = reopened.lock();
+                if disk.away {
+                    return Err(JournalError("an earlier call failed".to_owned()));
+                }
+                disk.opens += 1;
                 disk.latched = false;
                 disk.reads_left = disk.reads_each_open;
                 drop(disk);

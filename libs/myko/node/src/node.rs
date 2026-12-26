@@ -1,4 +1,6 @@
+mod checks;
 mod deciding;
+mod seen;
 pub mod walk;
 
 use std::{
@@ -17,7 +19,7 @@ use myko_entry::{
 use myko_journal::{Journal, JournalError, NoteEdit, Record, Shelf};
 
 use crate::{
-    env::Env,
+    env::{Env, Hands},
     level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness},
     marks::Marks,
     standing::{
@@ -31,6 +33,7 @@ use crate::{
     verdict::{Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
+use checks::Arrived;
 pub use deciding::{Outcome, Step, Waiting};
 use walk::{Answer, Gap, Walks};
 
@@ -133,8 +136,12 @@ pub struct Node<J, S> {
     marks: Marks,
     /// One that it was shown and did not know.
     forgotten: Option<Mark>,
+    /// When each peer was last connected, as the transport said.
+    seen: BTreeMap<PublicKey, WallTime>,
     /// Why the journal failed, once it has. The node is stopped then.
     failure: Option<JournalError>,
+    /// Who checks signatures with it.
+    hands: Option<Box<dyn Hands>>,
 }
 
 /// A kept entry whose standing in the node, or whose shelf in the journal,
@@ -206,6 +213,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut start = [0; 16];
         env.entropy.fill(&mut start);
         let mut notes = journal.notes()?;
+        let seen = seen::take_from(&mut notes)?;
         let walks = Walks::take_from(&mut notes)?;
         let marks = Marks::new(StartId(start), Marks::take_from(&mut notes)?);
         let deciding = deciding::Deciding::load(notes)?;
@@ -246,7 +254,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             deciding,
             marks,
             forgotten: None,
+            seen,
             failure: None,
+            hands: None,
         };
         node.reindex(&records);
         node.read_labels();
@@ -285,6 +295,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.refused = BTreeSet::new();
             self.tree = Tree::default();
             self.walks = Walks::default();
+            self.seen = BTreeMap::new();
             self.deciding = deciding::Deciding::default();
         }
         result
@@ -296,6 +307,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.journal
     }
 
+    /// Has `hands` check the signatures of what a walk brings. With `None` the
+    /// node does so itself, as it does at first.
+    pub fn lend(&mut self, hands: Option<Box<dyn Hands>>) {
+        self.hands = hands;
+    }
+
     #[must_use]
     pub const fn id(&self) -> NodeId {
         self.identity.node
@@ -304,6 +321,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
     #[must_use]
     pub fn key(&self) -> PublicKey {
         self.identity.key.public()
+    }
+
+    /// The key this node signs with, for a transport to prove it by. What it
+    /// signs starts with a kind of its own, so it can never pass for an entry.
+    #[must_use]
+    pub const fn signer(&self) -> &S {
+        &self.identity.key
+    }
+
+    /// The root a chain is under, when this node holds its first entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn root_of(&self, chain: &ChainId) -> Result<Option<Root>, JournalError> {
+        self.running()?;
+        Ok(self.engine.opening(chain).map(|(_, root)| root))
     }
 
     #[must_use]
@@ -1326,7 +1360,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.running()?;
         match Unverified::decode(bytes) {
             Ok(unverified) => {
-                let verdict = self.admit(unverified, |_, _| Ok(true))?;
+                let verdict = self.admit(unverified.into(), |_, _| Ok(true))?;
                 // Nothing is turned away here.
                 Ok(verdict.unwrap_or(Verdict::Duplicate))
             }
@@ -1339,11 +1373,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// when it says no, and then nothing is kept.
     fn admit(
         &mut self,
-        unverified: Unverified,
+        arrived: Arrived,
         is_wanted: impl FnOnce(&mut Self, &Kept) -> Result<bool, JournalError>,
     ) -> Result<Option<Verdict>, JournalError> {
         self.expire()?;
-        let header = unverified.header();
+        let header = arrived.header();
         let known = header.opening();
         let Some(opening) = known.or_else(|| self.opening_of(&header.chain())) else {
             return Ok(Some(Verdict::Refused(Refusal::UnknownChain(
@@ -1359,7 +1393,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         {
             return Ok(Some(Verdict::NotCopied(root)));
         }
-        let verified = match unverified.verify(&opening.0) {
+        let verified = match arrived.verify(&opening.0) {
             Ok(verified) => verified,
             Err(unsound) => return Ok(Some(Verdict::Refused(Refusal::Unsound(unsound)))),
         };

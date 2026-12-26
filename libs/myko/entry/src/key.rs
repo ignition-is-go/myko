@@ -72,7 +72,11 @@ impl fmt::Debug for PublicKey {
 }
 
 impl Signature {
-    pub(crate) fn parse(text: &str) -> Result<Self, Malformed> {
+    /// # Errors
+    ///
+    /// Refuses an unknown algorithm tag, and bytes that are not lowercase
+    /// hexadecimal of the algorithm's length.
+    pub fn parse(text: &str) -> Result<Self, Malformed> {
         text.strip_prefix(ED25519)
             .and_then(unhex)
             .map(Self::Ed25519)

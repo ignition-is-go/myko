@@ -11,8 +11,15 @@
 //! and the asker then answers as one that never met the source. In some
 //! histories the node that may only read gets the right to write in the end.
 //!
+//! The asker also holds entries of another root, and a twin of it holds the same
+//! but for those. Both are given the same replies, and the source draws some of
+//! what it gives and names from the other root. Every ask of the two is the same
+//! to the byte, so no ask tells anything of what the asker holds there.
+//!
 //! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as in
-//! the histories of standing.
+//! the histories of standing. With `MYKO_WALK_WAY=asks` the source gives each
+//! reply when it is asked, and with `runs` it goes on without that, and says of
+//! nearly each reply that the next one is what the asker would ask for.
 
 #![allow(clippy::panic_in_result_fn, clippy::arithmetic_side_effects)]
 
@@ -29,9 +36,9 @@ use myko_entry::{
     Holder, Keypair, Link, ListVersion, NodeId, NodeKey, Opens, Part, Place, Placing, Receipt,
     Removal, Removed, Reply, Root, Scope, Sequence, Signer as _, Statement, Subject, WallTime,
 };
-use myko_journal::Journal as _;
-use myko_node::{End, Fault, Gap, Limits, Verdict, Walk};
-use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
+use myko_journal::Journal;
+use myko_node::{End, Fault, Gap, Limits, Node, Verdict, Walk};
+use myko_proof_slice::{Outcome, Way, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
 const DEFAULT_HISTORIES: u64 = 400;
@@ -101,6 +108,8 @@ impl Dice {
 struct Tally {
     histories: u64,
     replies: u64,
+    /// Those of them that nobody asked for, and that the asker took.
+    went_on: u64,
     most: u64,
     ends: BTreeMap<&'static str, u64>,
     /// The entries of the source's own that were kept.
@@ -117,6 +126,7 @@ impl Tally {
     fn add(&mut self, other: Self) {
         self.histories += other.histories;
         self.replies += other.replies;
+        self.went_on += other.went_on;
         self.most = self.most.max(other.most);
         self.kept += other.kept;
         self.left_out += other.left_out;
@@ -134,6 +144,7 @@ impl Tally {
             Some(End::Refused) => "refused",
             Some(End::BrokenOff) => "broken off",
             Some(End::RoomTooSmall { .. }) => "room too small",
+            Some(End::IdleTooSmall { .. }) => "idle too small",
             Some(End::Fault(Fault::NothingBelieved)) => "nothing believed",
             Some(End::Fault(Fault::NoAnswer)) => "no answer",
         };
@@ -160,11 +171,14 @@ struct Case {
     hostile: Who,
     reader: Who,
     asker: Who,
+    /// Holds what the asker does, but for the other root.
+    twin: Who,
     limits: Limits,
     /// The entries of an honest history of the root.
     truth: Vec<Entry>,
     known: BTreeSet<EntryId>,
-    foreign: Entry,
+    /// The entries of the other root that the asker holds.
+    foreign: Vec<Entry>,
     /// Whether the asker knew of both removals before it met the source.
     has_removals: bool,
     /// The chain of the reader, once it may write.
@@ -282,6 +296,13 @@ impl Case {
         if dice.chance(60) {
             walk_some(&mut w, &mut dice)?;
         }
+        let owner = w.owner;
+        let (other, founding) = w.mesh.found_thing(honest, owner, &note())?;
+        let other = Root::Thing(other);
+        let mut foreign = vec![founding];
+        for _ in 0..3 {
+            foreign.push(w.mesh.write(honest, other, "a", "title", b"one")?);
+        }
         if dice.chance(40) {
             let far = ChainHead {
                 chain: ChainId::of(&Keypair::from_seed(&[5; 32]).public(), &root),
@@ -289,8 +310,18 @@ impl Case {
                 entry: EntryId::LEAST,
             };
             let signer = w.mesh.node(honest)?.id();
-            let receipt = Receipt::new(w.owner, ListVersion::FIRST, signer, vec![far], WallTime(1))
-                .ok_or("one head")?;
+            let mut heads = vec![far];
+            let mut removals = Vec::new();
+            if dice.chance(60) {
+                let last = head_of(&dice.pick(&foreign)?)?;
+                let number = Sequence::new(last.number.get() + dice.pick(&[0, 3])?);
+                let number = number.ok_or("a number")?;
+                heads.push(ChainHead { number, ..last });
+                removals.push(last.entry);
+            }
+            let receipt = Receipt::new(w.owner, ListVersion::FIRST, signer, heads, WallTime(1))
+                .ok_or("each chain once")?
+                .naming(removals);
             let receipt = w
                 .mesh
                 .forge_content(honest, root, &Content::Receipt(receipt))?;
@@ -298,11 +329,18 @@ impl Case {
             let chain = receipt.header().chain();
             w.mesh.relay(honest, asker, &chain, None)?;
         }
-        let owner = w.owner;
-        let (other, _) = w.mesh.node_mut(spare)?.found_thing(owner, note())?;
-        let foreign = w
-            .mesh
-            .write(spare, Root::Thing(other), "a", "title", b"one")?;
+        let disk = w.mesh.snapshot(asker)?;
+        let twin = w.mesh.blank_twin(asker)?;
+        w.mesh.roll_back(twin, disk)?;
+        w.mesh.node_mut(asker)?.want(other, [Part::All])?;
+        for entry in &foreign {
+            // Of some it holds the header alone.
+            if entry.header().founds().is_none() && dice.chance(50) {
+                w.mesh.deliver_header(asker, entry)?;
+            } else {
+                w.mesh.deliver(asker, entry)?;
+            }
+        }
         let before = records(&w, asker)?;
         let has_removals = removals.iter().all(|id| before.contains_key(id));
         let truth: Vec<Entry> = w
@@ -314,6 +352,7 @@ impl Case {
                 Delivery::Full(entry) => Some(entry.clone()),
                 Delivery::Withheld(_) => None,
             })
+            .filter(|entry| !foreign.contains(entry))
             .collect();
         let [former_line, helper_line] = lines;
         let signers = [
@@ -328,9 +367,16 @@ impl Case {
             line,
             all: BTreeMap::new(),
         });
+        let idle = dice.pick(&[0, 3, 20, 60])?;
         let limits = Limits {
-            idle: dice.pick(&[0, 3, 20, 60])?,
+            idle,
             unproved: dice.pick(&[0, 900, 3_000, 12_000])?,
+            // One entry at a time, some, and all.
+            reading: match idle {
+                3 => 1,
+                20 => 30_000,
+                _ => 8 << 20,
+            },
         };
         Ok(Self {
             known: truth
@@ -344,6 +390,7 @@ impl Case {
             hostile,
             reader,
             asker,
+            twin,
             limits,
             truth,
             foreign,
@@ -467,7 +514,7 @@ impl Case {
     fn delivery(&mut self) -> Outcome<Vec<u8>> {
         let entry = match self.dice.below(20) {
             0 => return Ok(vec![1, 2, 3]),
-            1 => self.foreign.clone(),
+            1 => self.dice.pick(&self.foreign)?,
             2..=5 if !self.given.is_empty() => return self.dice.pick(&self.given),
             6..=11 => self.dice.pick(&self.truth)?,
             _ => self.sign()?,
@@ -494,7 +541,8 @@ impl Case {
             self.sign()?
         };
         let head = head_of(&entry)?;
-        Ok(match self.dice.below(4) {
+        let foreign = head_of(&self.dice.pick(&self.foreign)?)?;
+        Ok(match self.dice.below(6) {
             0 => ChainHead {
                 entry: EntryId::LEAST,
                 ..head
@@ -502,6 +550,11 @@ impl Case {
             1 => ChainHead {
                 number: Sequence::new(self.dice.roll()).unwrap_or(Sequence::LAST),
                 entry: EntryId::LEAST,
+                ..head
+            },
+            2 => foreign,
+            3 => ChainHead {
+                entry: foreign.entry,
                 ..head
             },
             _ => head,
@@ -622,10 +675,30 @@ impl Case {
             .node(asker)?
             .walk_within(root, source, self.limits)?;
         let mut left = HOLDS.get() - before;
+        let twin = self.w.mesh.node(self.twin)?;
+        let mut other = twin.walk_within(root, source, self.limits)?;
         let mut replies = 0_u64;
+        let way = Way::set();
         loop {
+            // The source can work out what the asker would ask next. When it
+            // names something else the asker looked in vain, and asks.
+            let is_run = replies > 0 && way.goes_on(replies);
+            let is_named = is_run && !self.dice.chance(10);
+            let same = next_ask(
+                self.w.mesh.node(self.twin)?,
+                &mut other,
+                space,
+                is_run,
+                is_named,
+            )?;
             let before = HOLDS.get();
-            let ask = self.w.mesh.node(asker)?.ask(&mut walk, space)?;
+            let node = self.w.mesh.node(asker)?;
+            let next = next_ask(node, &mut walk, space, is_run, is_named)?;
+            tally.went_on += u64::from(next.went_on);
+            if next != same {
+                return Err(differ(&next, &same).into());
+            }
+            let ask = next.ask;
             let Some(ask) = ask.filter(|_| replies < cut) else {
                 break;
             };
@@ -641,6 +714,11 @@ impl Case {
             let before = HOLDS.get();
             drop(self.w.mesh.node_mut(asker)?.take_reply(&mut walk, &reply)?);
             left += HOLDS.get() - before;
+            let twin = self.w.mesh.node_mut(self.twin)?;
+            twin.take_reply(&mut other, &reply)?;
+        }
+        if walk.end() != other.end() {
+            return Err(format!("it ends with {:?} and not {:?}", walk.end(), other.end()).into());
         }
         let now = records(&self.w, asker)?;
         let most = self.most(&was, &now)?;
@@ -686,8 +764,9 @@ impl Case {
             let most = self.limits.unproved;
             return Err(format!("{unproved} bytes are kept of the source, of {most}").into());
         }
-        let foreign = self.foreign.header().id();
-        if held.contains_key(&foreign) && !self.known.contains(&foreign) {
+        let twin = records(&self.w, self.twin)?;
+        let is_kept = |entry: &Entry| twin.contains_key(&entry.header().id());
+        if self.foreign.iter().any(is_kept) {
             return Err("an entry of another root is kept".into());
         }
         // What is true, the room for the rest with a note for each entry, one
@@ -720,6 +799,7 @@ impl Case {
             self.check_disk(before, tally)?;
             if self.dice.chance(30) {
                 self.w.mesh.restart(self.asker)?;
+                self.w.mesh.restart(self.twin)?;
             }
         }
         if self.dice.chance(30) {
@@ -769,12 +849,16 @@ impl Case {
         let clean = self.w.mesh.blank_twin(self.asker)?;
         self.w.mesh.node_mut(clean)?.want(root, wants.clone())?;
         let source = self.w.mesh.node(self.honest)?.key();
-        for who in [self.asker, clean] {
+        let mut asked = Vec::new();
+        for who in [self.asker, self.twin, clean] {
+            self.w.mesh.restart_turns();
+            let mut asks = Vec::new();
             loop {
                 let mut walk = self.w.mesh.node(who)?.walk(root, source)?;
                 let mut step = || {
                     let mesh = &mut self.w.mesh;
-                    mesh.step(&mut walk, self.honest, who, 20_000, |_| ())
+                    let mut keep = |ask: &mut Ask| asks.push(ask.encode());
+                    mesh.step(&mut walk, self.honest, who, 20_000, &mut keep)
                 };
                 while step()?.is_some() {}
                 if walk.end() != Some(End::Through) {
@@ -784,6 +868,12 @@ impl Case {
                     break;
                 }
             }
+            asked.push(asks);
+        }
+        if let [one, other, _] = &asked[..]
+            && one != other
+        {
+            return Err("it asks an honest source for something else than its twin".into());
         }
         let (one, other) = (self.w.mesh.node(self.asker)?, self.w.mesh.node(clean)?);
         let mut has_forks = false;
@@ -805,7 +895,13 @@ impl Case {
             .flat_map(|(_, gaps)| gaps)
             .collect();
         for (part, gaps) in one.missing(&root)? {
-            for gap in gaps {
+            // That there was no room for what it gave is said beside another gap,
+            // and is none by itself.
+            let is_room = |gap: &Gap| matches!(gap, Gap::NoRoom { .. });
+            if !gaps.is_empty() && gaps.iter().all(is_room) {
+                return Err(format!("only room is lacking of {part:?}").into());
+            }
+            for gap in gaps.into_iter().filter(|gap| !is_room(gap)) {
                 let ids = match &gap {
                     Gap::Withheld { chain, number } => one
                         .journal()
@@ -840,6 +936,39 @@ impl Case {
         }
         Ok(())
     }
+}
+
+/// How two asks that should be the same are not.
+/// What an asker asks, and whether its source went on to that by itself.
+#[derive(PartialEq, Eq)]
+struct Asking {
+    ask: Option<Vec<u8>>,
+    went_on: bool,
+}
+
+fn next_ask<J: Journal>(
+    node: &Node<J, Keypair>,
+    walk: &mut Walk,
+    space: usize,
+    is_run: bool,
+    is_named: bool,
+) -> Outcome<Asking> {
+    let on = if is_run {
+        node.ask_on(walk)?.filter(|_| is_named)
+    } else {
+        None
+    };
+    let went_on = on.is_some();
+    let ask = match on {
+        Some(_) => Some(walk.asked_entries().encode()),
+        None => node.ask(walk, space)?,
+    };
+    Ok(Asking { ask, went_on })
+}
+
+fn differ(one: &Asking, other: &Asking) -> String {
+    let [mine, twin] = [one, other].map(|one| one.ask.as_deref().map(Ask::decode));
+    format!("it asks {mine:?}, and its twin {twin:?}")
 }
 
 fn setting(name: &str, default: u64) -> u64 {
@@ -882,7 +1011,7 @@ fn whatever_is_drawn_a_walk_costs_what_its_rule_says() -> Outcome {
     }
     assert!(failures.is_empty(), "{} histories fail", failures.len());
     if first == 0 && histories >= DEFAULT_HISTORIES {
-        assert_eq!(all.ends.len(), 7, "every end is reached: {:?}", all.ends);
+        assert_eq!(all.ends.len(), 8, "every end is reached: {:?}", all.ends);
         assert!(all.kept > 0 && all.left_out > 0);
     }
     Ok(())

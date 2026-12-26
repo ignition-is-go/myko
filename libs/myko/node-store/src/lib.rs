@@ -115,6 +115,15 @@
 //! A second signal to a server that closes its store is logged and changes
 //! nothing.
 //!
+//! After the last commit it lets go of the history index and of the journal,
+//! and each has the same limit. For a store with 1,000,000 rows that took 0.3
+//! seconds at most for the index and 0.04 for the journal, and in a debug build
+//! 0.7 and 0.04 (measured). The index holds at most 65,536 entries that are not
+//! flushed, so that part does not grow with the store (read from the code). A
+//! disk that others write to can take seconds for one flush, and says nothing
+//! until it is done. Freeing the memory of that store took 6 to 20 seconds, and
+//! a close does not wait for it.
+//!
 //! # Memory
 //!
 //! The node keeps every change it holds in memory, replaced ones included.
