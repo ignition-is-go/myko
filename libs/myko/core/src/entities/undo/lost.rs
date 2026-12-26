@@ -71,7 +71,7 @@ fn taken_along(server: &MykoServerContext, parent: &str) -> Vec<(&'static str, G
             }
         }
     }
-    taken.retain(|(kind, _)| server.is_partitioned(kind) && server.is_stored(kind));
+    taken.retain(|(kind, _)| server.is_partitioned(kind) && server.persists_durably(kind));
     taken
 }
 

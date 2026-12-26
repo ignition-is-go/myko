@@ -31,13 +31,13 @@ pub(super) fn validate(
                             && target.id == parent.id()
                     })
                 {
-                    require_planned(ctx, &planned, registration.local_type, &item.id())?;
+                    require_planned(ctx, server, &planned, registration.local_type, &item.id())?;
                 }
             }
         }
         for registration in iter_relations() {
             for (kind, id) in related_children(server, parent, &registration.relation, reversed) {
-                require_planned(ctx, &planned, kind, &id)?;
+                require_planned(ctx, server, &planned, kind, &id)?;
             }
             // Removing an owned child also rewrites its owning parent's ID array.
             if let Relation::OwnsMany {
@@ -50,7 +50,7 @@ pub(super) fn validate(
             {
                 for owner in server.admitted_rows(local_type) {
                     if extract_ids(owner.as_any()).is_some_and(|ids| ids.contains(&parent.id())) {
-                        require_planned(ctx, &planned, local_type, &owner.id())?;
+                        require_planned(ctx, server, &planned, local_type, &owner.id())?;
                     }
                 }
             }
@@ -68,7 +68,7 @@ pub(super) fn validate(
                 .map_err(|error| failure(ctx, error))?
                 .cascade_edges;
             for edge in edges {
-                require_planned(ctx, &planned, edge.entity_type(), &edge.id())?;
+                require_planned(ctx, server, &planned, edge.entity_type(), &edge.id())?;
             }
         }
     }
@@ -90,13 +90,15 @@ fn dependents(
     rows
 }
 
+/// A row that nothing stores holds no edit, so it is in nobody's way.
 fn require_planned(
     ctx: &impl UndoReadContext,
+    server: &MykoServerContext,
     planned: &HashSet<(&str, Arc<str>)>,
     kind: &str,
     id: &Arc<str>,
 ) -> Result<(), CommandError> {
-    if planned.contains(&(kind, id.clone())) {
+    if planned.contains(&(kind, id.clone())) || !server.persists_durably(kind) {
         Ok(())
     } else {
         Err(failure(

@@ -4340,13 +4340,6 @@ impl MykoServerContext {
             .is_some_and(|found| found.as_str() == key)
     }
 
-    /// Whether a store keeps the rows of `entity_type`.
-    pub(crate) fn is_stored(&self, entity_type: &str) -> bool {
-        self.persisters
-            .resolve(entity_type)
-            .is_some_and(|backend| backend.durable())
-    }
-
     /// The transaction id of the root mutation being applied on this thread,
     /// which every event it produces shares when no command supplies one.
     pub(crate) fn current_root_tx(&self) -> Option<Arc<str>> {

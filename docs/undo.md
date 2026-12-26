@@ -21,6 +21,8 @@ When a shared row is created, each partition creates the rows that `ensure_for` 
 
 The history holds no mark for these rows. A row counts as made by `ensure_for` when it has the id that `ensure_for_id` gives, and its first write found no row and came from no command.
 
+Rows of a type that no store keeps hold no edit. They never stand in the way of an undo.
+
 A shared row that is deleted takes rows in partitions with it, or closes a partition. An undo of the deletion does not bring those rows back. The result names them in `lost`, except the ones that `ensure_for` makes again and that nobody had changed.
 
 ## Live history
