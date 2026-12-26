@@ -80,6 +80,19 @@ impl Tree {
         closure(&self.contents, &self.found, root, start)
     }
 
+    /// All that `entity` is contained in, at any depth. Those and the entity are
+    /// what it is among [`Tree::under`] of.
+    pub fn around(&self, root: Root, entity: EntityRef) -> Vec<&EntityRef> {
+        let mut key = (root, entity);
+        let mut around = Vec::new();
+        let mut seen = BTreeSet::new();
+        while let Some(container) = self.container.get(&key).filter(|one| seen.insert(*one)) {
+            around.push(container);
+            key.1 = container.clone();
+        }
+        around
+    }
+
     /// Notes that an entry placed `entity` in `into`.
     pub fn place(&mut self, root: Root, entity: EntityRef, into: EntityRef) {
         if self.ever.entry((root, into)).or_default().insert(entity) {

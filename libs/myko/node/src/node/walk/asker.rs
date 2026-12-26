@@ -224,6 +224,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             by_chain.extend(told.into_iter().map(|told| (told.head.chain, told)));
             node.walks.wants.insert(root, wants);
             node.walks.held.insert(root, held);
+            node.walks.turn = node.walks.turn.wrapping_add(1);
             node.keep_labels(root, &labels);
         })
     }
@@ -278,6 +279,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.note(notes, |node| {
             node.walks.wants.remove(&root);
             node.walks.held.remove(&root);
+            node.walks.turn = node.walks.turn.wrapping_add(1);
             node.walks.given.remove(&root);
             node.walks.told.remove(&root);
             node.walks.labels.remove(&root);
@@ -1640,7 +1642,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .map(|(part, extent)| keep(note_key(&root, EXTENT, Some(part)), extent.encode()))
             .collect();
         self.note(notes, |node| {
-            node.walks.held.entry(root).or_default().extend(changed);
+            let held = node.walks.held.entry(root).or_default();
+            if changed.keys().any(|part| !held.contains_key(part)) {
+                node.walks.turn = node.walks.turn.wrapping_add(1);
+            }
+            held.extend(changed);
         })
     }
 
