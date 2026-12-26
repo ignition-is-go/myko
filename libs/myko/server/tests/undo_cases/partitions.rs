@@ -1695,7 +1695,7 @@ pub fn a_row_that_somebody_made_does_not_go_with_a_creation() -> anyhow::Result<
             kind_id: "light".into(),
             ..rooms.setting("red")?
         };
-        let make = |rooms: &Rooms| {
+        let change = |rooms: &Rooms| {
             // The server writes the one of its own, so only the id tells.
             if comes_first {
                 rooms.edit("bob", "his", Some("red"), &his)
@@ -1705,11 +1705,11 @@ pub fn a_row_that_somebody_made_does_not_go_with_a_creation() -> anyhow::Result<
             }
         };
         if comes_first {
-            make(&rooms)?;
+            change(&rooms)?;
         }
         rooms.edit("alice", "light", None, &kind("light"))?;
         if !comes_first {
-            make(&rooms)?;
+            change(&rooms)?;
         }
         let undone = rooms.undo("alice", "light");
         anyhow::ensure!(is_dependent(&undone), "{undone:?}");
@@ -1814,6 +1814,24 @@ pub fn rows_that_nothing_stores_go_with_a_creation() -> anyhow::Result<()> {
     rooms.settled()?;
     anyhow::ensure!(!rooms.has_kind("light") && gauges(&rooms).is_empty());
     anyhow::ensure!(!is_looked_at(&rooms));
+    Ok(())
+}
+
+pub fn a_deletion_that_takes_a_row_that_nothing_stores_is_undone() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.server.set(&UndoGlance {
+        id: "bob".into(),
+        kind_id: "heat".into(),
+    })?;
+    rooms
+        .command("alice", "drop", None)?
+        .emit_del(&kind("heat"))
+        .map_err(command_error)?;
+    rooms.settled()?;
+    anyhow::ensure!(!rooms.has_kind("heat"));
+    anyhow::ensure!(rooms.list("alice")?.entries.len() == 1);
+    rooms.undo_one_by_one("alice")?;
+    anyhow::ensure!(rooms.has_kind("heat"));
     Ok(())
 }
 

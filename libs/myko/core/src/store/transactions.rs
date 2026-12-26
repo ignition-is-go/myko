@@ -318,7 +318,8 @@ impl TransactionCoordinator {
         backend: Arc<dyn crate::server::Persister>,
     ) {
         self.note(record);
-        if record.provenance.is_none() {
+        // A store that keeps nothing has no part in where a command ends.
+        if record.provenance.is_none() || !backend.durable() {
             return;
         }
         let mut states = self
