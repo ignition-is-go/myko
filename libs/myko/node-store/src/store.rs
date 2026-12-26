@@ -1910,13 +1910,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
         node.journal().spill_at(Some(GROUP));
         let mut forms = Forms::load(node.journal())?;
         let kept = forms.judge(&mut node, root)?;
-        let held = levels::settle(
-            &mut node,
-            root,
-            packages,
-            (&mut forms, &kept),
-            options.raise_logged_every,
-        )?;
+        let every = options.raise_logged_every;
+        let held = levels::settle(&mut node, root, packages, (&mut forms, &kept), every)?;
         node.journal().spill_at(None);
         let newest = head_of(&node, &chain)?;
         let rows = rows(&node, root, &held, &kept)?;

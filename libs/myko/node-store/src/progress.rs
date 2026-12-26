@@ -68,9 +68,11 @@ impl Progress {
 
     /// The rows are as they were, and `step` is what comes now.
     pub fn then(&self, step: &'static str) {
-        if let Some(now) = &mut *self.now.lock().unwrap_or_else(PoisonError::into_inner) {
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(now) = &mut *now {
             now.step = step;
         }
+        drop(now);
     }
 
     /// Nothing is said until [`Progress::at`] is called again.

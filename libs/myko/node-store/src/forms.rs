@@ -388,13 +388,7 @@ impl Forms {
                 );
                 kept.keep(&key, id, why);
             } else {
-                let (rows, first, why) = kept.lost.entry(key).or_default();
-                *rows = rows.saturating_add(1);
-                if first.len() < IDS_LOGGED {
-                    first.push(Arc::clone(id));
-                }
-                let count = why.entry(field).or_default();
-                *count = count.saturating_add(1);
+                kept.lose(key, id, field);
             }
         }
         Ok(kept)
@@ -576,6 +570,17 @@ impl KeptType {
 impl Kept {
     fn keep(&mut self, ty: &PlainType, id: &Arc<str>, why: String) {
         self.rows.entry(ty.clone()).or_default().add(id, why);
+    }
+
+    /// The row `id` was loaded without what it has in `field`.
+    fn lose(&mut self, ty: PlainType, id: &Arc<str>, field: String) {
+        let (rows, first, fields) = self.lost.entry(ty).or_default();
+        *rows = rows.saturating_add(1);
+        if first.len() < IDS_LOGGED {
+            first.push(Arc::clone(id));
+        }
+        let count = fields.entry(field).or_default();
+        *count = count.saturating_add(1);
     }
 
     pub fn has(&self, ty: &TypeName, id: &str) -> bool {
