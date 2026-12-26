@@ -92,6 +92,31 @@ fn a_reply_that_is_not_read_to_its_end_is_not_the_last_one() -> Outcome {
     Ok(())
 }
 
+/// Each page is judged by all of the parts. An asker that names more of them than
+/// a page has bytes gets that page, and has to ask for the next one.
+#[test]
+fn a_source_does_not_go_on_for_more_parts_than_a_page_is_long() -> Outcome {
+    let (mut w, a, b) = behind()?;
+    let (source, asker) = (w.mesh.key(a)?.public(), w.mesh.key(b)?.public());
+    let mut walk = w.mesh.node(b)?.walk(w.project, source)?;
+    let first = w.mesh.node(b)?.ask(&mut walk, ROOM)?.ok_or("no ask")?;
+    for (count, goes_on) in [(1, true), (1_000, false)] {
+        let mut ask = Ask::decode(&first)?;
+        let Ask::Entries { parts, .. } = &mut ask else {
+            return Err("another ask".into());
+        };
+        let one = |at| Part::subject(&note(), &Subject::Entity(format!("note {at}").into()));
+        parts.extend((0..count).map(one));
+        let (reply, next) = w.mesh.node_mut(a)?.serve_on(&asker, &ask.encode(), ROOM)?;
+        assert!(matches!(
+            Reply::decode(&reply)?,
+            Reply::Entries { more: true, .. }
+        ));
+        assert_eq!(next.is_some(), goes_on, "{count} parts");
+    }
+    Ok(())
+}
+
 /// Another source brought the rest while a reply was on its way. What follows
 /// on the reply would all be known, so this node asks for itself.
 #[test]
