@@ -36,7 +36,7 @@
 //! | Rewriters, validators, edge validation, unique edge pairs, a delete that a graph policy restricts | The node judged the row. |
 //! | Persisters, the group of a command, checked revisions, own rows of a shared log | It is stored. |
 //! | History, undo records and previews, the end of a transaction | They belong to the writer. |
-//! | `ensure_for` | The writer made the row, and it arrives. |
+//! | `ensure_for` | The writer made the row, and it arrives. A local write of the parent makes one that is not here, as one command with it. |
 //! | `belongs_to` and `owns_many` cascades, edges of a removed end | The writer removed what it links. The children that stand here stay. |
 //! | The list of an `owns_many` parent when a child goes | The writer changed it. |
 //! | The same relations inside partitions | As above. |

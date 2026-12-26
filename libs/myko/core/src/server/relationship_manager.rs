@@ -1049,43 +1049,72 @@ impl RelationshipManager {
             return Ok(());
         };
         let written_ids: HashSet<Arc<str>> = written.iter().map(|item| item.id()).collect();
-        let written_set: Vec<Arc<str>> = written_ids.iter().cloned().collect();
 
         for lookup in lookups
             .iter()
             .filter(|lookup| ctx.stores_here(lookup.local_type))
         {
-            let positions: Vec<usize> = lookup
-                .dependencies
-                .iter()
-                .enumerate()
-                .filter(|(_, dependency)| dependency.foreign_type == item_type)
-                .map(|(position, _)| position)
-                .collect();
-            let dependency_ids: Vec<Vec<Arc<str>>> = lookup
-                .dependencies
-                .iter()
-                .map(|dependency| Self::get_all_ids(ctx, dependency.foreign_type))
-                .collect();
-            let mut existing_combinations =
-                Self::existing_ensure_for_combinations_with(ctx, lookup, &positions, &written_ids);
-
-            for position in positions {
-                let mut sets = dependency_ids.clone();
-                if let Some(set) = sets.get_mut(position) {
-                    set.clone_from(&written_set);
-                }
-                for combo in Self::cartesian_product(&sets) {
-                    if !existing_combinations.contains(&combo)
-                        && self.ensure_combination(lookup, &combo, ctx)?
-                    {
-                        existing_combinations.insert(combo);
-                    }
-                }
+            for combo in Self::missing_combinations(ctx, lookup, item_type, &written_ids) {
+                self.ensure_combination(lookup, &combo, ctx)?;
             }
         }
 
         Ok(())
+    }
+
+    /// Whether a write of a row that is here already makes an ensured row. One
+    /// that a peer wrote came without them. For a type whose rows are in
+    /// partitions this says yes, since they are not looked through here.
+    pub(crate) fn lacks_ensured(&self, item: &dyn AnyItem, ctx: &MykoServerContext) -> bool {
+        let written = HashSet::from([item.id()]);
+        self.ensure_for_by_dependency
+            .get(item.entity_type())
+            .is_some_and(|lookups| {
+                lookups.iter().any(|lookup| {
+                    !ctx.stores_here(lookup.local_type)
+                        || !Self::missing_combinations(ctx, lookup, item.entity_type(), &written)
+                            .is_empty()
+                })
+            })
+    }
+
+    /// The combinations with one of `written_ids`, rows of `item_type`, for
+    /// which `lookup` has no row. Each is there once.
+    fn missing_combinations(
+        ctx: &MykoServerContext,
+        lookup: &EnsureForLookup,
+        item_type: &str,
+        written_ids: &HashSet<Arc<str>>,
+    ) -> Vec<Vec<Arc<str>>> {
+        let written_set: Vec<Arc<str>> = written_ids.iter().cloned().collect();
+        let mut missing = Vec::new();
+        let positions: Vec<usize> = lookup
+            .dependencies
+            .iter()
+            .enumerate()
+            .filter(|(_, dependency)| dependency.foreign_type == item_type)
+            .map(|(position, _)| position)
+            .collect();
+        let dependency_ids: Vec<Vec<Arc<str>>> = lookup
+            .dependencies
+            .iter()
+            .map(|dependency| Self::get_all_ids(ctx, dependency.foreign_type))
+            .collect();
+        let mut known =
+            Self::existing_ensure_for_combinations_with(ctx, lookup, &positions, written_ids);
+
+        for position in positions {
+            let mut sets = dependency_ids.clone();
+            if let Some(set) = sets.get_mut(position) {
+                set.clone_from(&written_set);
+            }
+            for combo in Self::cartesian_product(&sets) {
+                if known.insert(combo.clone()) {
+                    missing.push(combo);
+                }
+            }
+        }
+        missing
     }
 
     /// Atomically reserve and create one missing dependency combination.

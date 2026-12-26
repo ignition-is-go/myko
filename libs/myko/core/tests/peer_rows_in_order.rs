@@ -26,8 +26,9 @@ use myko::{
     prelude::{Eventable, ToValue as _},
     search::SearchIndex,
     server::{
-        GroupedWrite, HandlerRegistry, MykoServerContext, MykoServerRuntime, OperationId,
-        PeerRowsShown, PersistError, RelationshipManager, StoresOperations, WhenStored,
+        GroupedWrite, HandlerRegistry, MykoServerContext, MykoServerRuntime, Operation,
+        OperationId, PeerRowsShown, PersistError, RelationshipManager, StoresOperations,
+        WhenStored,
         persister::{Persister, PersisterRouter},
     },
     store::StoreRegistry,
@@ -42,6 +43,19 @@ pub mod page {
     #[myko_item]
     pub struct PoPage {
         pub text: String,
+    }
+}
+
+pub mod cover {
+    use myko::prelude::*;
+
+    use super::page::{PoPage, PoPageId};
+
+    /// There is one for each page.
+    #[myko_item]
+    pub struct PoCover {
+        #[ensure_for(PoPage)]
+        pub page_id: PoPageId,
     }
 }
 
@@ -72,6 +86,8 @@ struct Order {
     before: Mutex<Option<Hook>>,
     /// The rows that wait. None ever reaches the disk.
     waiting: Mutex<HashSet<String>>,
+    /// The command of each batch.
+    commands: Mutex<Vec<Option<OperationId>>>,
 }
 
 impl Order {
@@ -92,6 +108,8 @@ impl Persister for Store {
         if let Some(hook) = hook {
             hook();
         }
+        let command = Operation::current().map(|operation| operation.id());
+        self.0.commands.lock().unwrap().push(command);
         let ids = writes.iter().map(|write| {
             let id = write.record.event.item.get("id").unwrap();
             id.as_str().unwrap().to_owned()
@@ -258,4 +276,27 @@ fn a_local_write_that_waited_for_a_peer_row_sees_it() {
     assert!(matches!(wrote.recv_timeout(LIMIT), Ok(Ok(()))));
     assert_eq!(text(&ctx, "a").as_deref(), Some("local"));
     assert_eq!(*replaced.lock().unwrap(), ["start", "peer"]);
+}
+
+/// A row of a peer comes without the rows that its type ensures. The first
+/// local write of it makes them, and is one command with them. The next one
+/// makes nothing, and is a value that a later one can replace.
+#[test]
+fn a_local_write_that_makes_what_a_peer_row_lacks_is_one_command() {
+    let (ctx, order) = server();
+    let covers = ctx.registry.get_or_create("PoCover");
+    let shown = ctx.peer_rows().show(&[from_peer("a")], |_, _| false);
+    assert_eq!(shown.unwrap().shown, 1);
+    assert_eq!(covers.snapshot().len(), 0);
+    let commands = || std::mem::take(&mut *order.commands.lock().unwrap());
+    assert_eq!(commands(), []);
+
+    ctx.set(&page("a", "local")).unwrap();
+    assert_eq!(covers.snapshot().len(), 1);
+    let [first, second] = commands()[..] else {
+        panic!("a page and its cover");
+    };
+    assert!(first.is_some() && first == second, "{first:?} {second:?}");
+    ctx.set(&page("a", "again")).unwrap();
+    assert_eq!(commands(), [None]);
 }

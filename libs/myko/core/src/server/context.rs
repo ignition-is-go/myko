@@ -3099,11 +3099,15 @@ impl MykoServerContext {
 
     /// Whether a change of `items` can write other rows, by a relation or as
     /// edges of a graph. A row that is there already has what its type ensures,
-    /// so a value that is set again and again sets off nothing.
+    /// so a value that is set again and again sets off nothing. With peers that
+    /// is looked up, since a row that one of them wrote came without it.
     fn sets_off(&self, items: &[Arc<dyn AnyItem>], change: MEventType) -> bool {
         items.iter().any(|item| {
             self.derives_into(item.entity_type(), change, &|_| true)
-                && (change == MEventType::DEL || self.canonical_item(item.as_ref()).is_none())
+                && (change == MEventType::DEL
+                    || self.canonical_item(item.as_ref()).is_none()
+                    || self.registry.shares_with_peers()
+                        && self.relationship_manager.lacks_ensured(item.as_ref(), self))
         })
     }
 
