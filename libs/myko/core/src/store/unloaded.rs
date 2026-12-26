@@ -15,7 +15,7 @@
 //! [`EntityStore`]: super::EntityStore
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -33,34 +33,31 @@ pub struct Unloaded {
     /// Set once anything is here, so a server that loaded everything pays one
     /// read for each write.
     any: AtomicBool,
-    rows: DashMap<Arc<str>, HashMap<Arc<str>, Stays>>,
+    rows: DashMap<Arc<str>, HashMap<Arc<str>, NotLoaded>>,
     /// Types whose writes the store refuses.
     held: DashSet<Arc<str>>,
 }
 
-/// Whether a write of this server leaves the durable row as it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stays {
-    /// The write is refused, or is of another type with the same name.
-    ThroughAWrite,
-    /// The write replaces or removes the row.
-    UntilWritten,
+/// Whether a write of this server leaves the durable row as it is: the write
+/// is refused, or is of another type with the same name. Otherwise it replaces
+/// or removes the row.
+const fn outlasts_a_write(why: &NotLoaded) -> bool {
+    match why {
+        NotLoaded::Held | NotLoaded::Unregistered => true,
+        NotLoaded::Undecodable(_) | NotLoaded::Partitioned => false,
+    }
 }
 
 impl Unloaded {
     /// Records that the row `id` exists and was not loaded.
     pub(crate) fn leave(&self, entity_type: &str, id: &str, why: &NotLoaded) {
-        let stays = match why {
-            NotLoaded::Held | NotLoaded::Unregistered => Stays::ThroughAWrite,
-            NotLoaded::Undecodable(_) => Stays::UntilWritten,
-        };
         let mut rows = self.rows.entry(Arc::from(entity_type)).or_default();
         // Two rows can share a name: one of this build's package that does not
         // decode, and one of another package. The one that outlasts a write
         // decides, in whatever order they are named.
-        let known = rows.entry(Arc::from(id)).or_insert(stays);
-        if stays == Stays::ThroughAWrite {
-            *known = stays;
+        let known = rows.entry(Arc::from(id)).or_insert_with(|| why.clone());
+        if outlasts_a_write(why) || !outlasts_a_write(known) {
+            known.clone_from(why);
         }
         drop(rows);
         self.any.store(true, Ordering::Release);
@@ -90,6 +87,19 @@ impl Unloaded {
                 .is_some_and(|rows| !rows.is_empty())
     }
 
+    /// How many rows were not loaded, by type and by cause.
+    pub(crate) fn by_cause(&self) -> BTreeMap<Arc<str>, BTreeMap<NotLoaded, usize>> {
+        let mut counts: BTreeMap<_, BTreeMap<_, usize>> = BTreeMap::new();
+        for rows in self.rows.iter().filter(|rows| !rows.is_empty()) {
+            let causes = counts.entry(Arc::clone(rows.key())).or_default();
+            for why in rows.values() {
+                let count = causes.entry(why.clone()).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+        counts
+    }
+
     /// Whether the store takes no write of `entity_type`.
     pub(crate) fn is_held(&self, entity_type: &str) -> bool {
         self.any.load(Ordering::Acquire) && self.held.contains(entity_type)
@@ -109,7 +119,7 @@ impl Unloaded {
             return;
         }
         if let Some(mut rows) = self.rows.get_mut(entity_type)
-            && rows.get(id) == Some(&Stays::UntilWritten)
+            && rows.get(id).is_some_and(|why| !outlasts_a_write(why))
         {
             rows.remove(id);
         }

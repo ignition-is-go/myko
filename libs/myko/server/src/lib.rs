@@ -63,6 +63,7 @@ struct SagaChannel {
     tx: flume::Sender<MEvent>,
     entity_type: &'static str,
     change_type: myko::event::MEventType,
+    peer_rows: bool,
 }
 
 use crate::postgres::{
@@ -505,9 +506,9 @@ pub struct MykoServer {
     /// `ServerInfo::default()`.
     server_info: Arc<mcp::dispatch::ServerInfo>,
     /// Sender for local+replicated event fan-out to saga runtime.
-    saga_event_tx: flume::Sender<MEvent>,
+    saga_event_tx: flume::Sender<SagaEvent>,
     /// Receiver consumed when saga runtime starts.
-    saga_event_rx: std::sync::Mutex<Option<flume::Receiver<MEvent>>>,
+    saga_event_rx: std::sync::Mutex<Option<flume::Receiver<SagaEvent>>>,
     /// Saga tasks kept alive for server lifetime.
     saga_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Server ownership death-watch guard (kept alive for server lifetime).
@@ -673,7 +674,7 @@ impl MykoServer {
         // Initialize the client registry for WebSocket client message dispatch
         init_client_registry();
 
-        let (saga_event_tx, saga_event_rx) = flume::unbounded::<MEvent>();
+        let (saga_event_tx, saga_event_rx) = flume::unbounded::<SagaEvent>();
         let (history_replay, postgres_producer_owner, postgres_producer, consumer_history) =
             config.postgres.as_ref().map_or_else(
                 || (None, None, None, None),
@@ -884,6 +885,7 @@ impl MykoServer {
                 tx: saga_tx,
                 entity_type: registration.event_entity_type,
                 change_type: registration.event_change_type,
+                peer_rows: registration.peer_rows,
             });
             let pulled = Arc::new(AtomicU64::new(0));
             let waiting = Arc::new(AtomicBool::new(false));
@@ -954,11 +956,14 @@ impl MykoServer {
         let checkpoints = self.saga_progress.take_requests();
         let dispatcher = tokio::spawn(async move {
             let mut dispatched = vec![0_u64; saga_channels.len()];
-            let dispatch = |event: &MEvent, dispatched: &mut [u64]| {
+            let dispatch = |event: &SagaEvent, dispatched: &mut [u64]| {
                 for (ch, count) in saga_channels.iter().zip(dispatched.iter_mut()) {
-                    if &*event.item_type == ch.entity_type && event.change_type == ch.change_type {
+                    if &*event.item_type == ch.entity_type
+                        && event.change_type == ch.change_type
+                        && (ch.peer_rows || !event.from_peer)
+                    {
                         *count = count.saturating_add(1);
-                        if ch.tx.send(event.clone()).is_err() {
+                        if ch.tx.send(event.event.clone()).is_err() {
                             drop(dispatch_context.begin_event(event));
                         }
                     }

@@ -50,6 +50,8 @@ mod log_load;
 pub use durable_store::DurableStore;
 pub use log_load::{LoadSummary, LogLoad, NotLoaded};
 pub mod partition;
+pub mod peer_rows;
+pub use peer_rows::{PeerRows, PeerRowsShown, SagaEvent};
 mod pending_writes;
 pub use pending_writes::PendingWrites;
 pub mod persister;

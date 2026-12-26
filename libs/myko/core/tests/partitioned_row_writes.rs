@@ -20,10 +20,10 @@ use myko::{
         Capability, EntityAction, EntityScope, Principal, PrincipalKind, ResourceRef, RoleKey,
         SubjectRef, Who,
     },
-    prelude::{AnyItem, Eventable, MEventType},
+    prelude::{AnyItem, Eventable, MEvent, MEventType},
     server::{
         HandlerRegistry, MutationValidatorRegistration, MykoServerContext, MykoServerRuntime,
-        PartitionSchema, ProposedState, RelationshipManager, WriteAuthority,
+        PartitionSchema, PersistError, ProposedState, RelationshipManager, WriteAuthority,
         persister::PersisterRouter,
     },
     store::StoreRegistry,
@@ -210,7 +210,24 @@ fn scene(name: &str) -> Arc<dyn AnyItem> {
 
 #[test]
 fn a_shared_move_never_lands_between_a_partitioned_rows_check_and_its_write() {
+    move_during_a_checked_write(MykoServerContext::set);
+}
+
+#[test]
+fn a_move_by_another_node_waits_for_the_check_as_well() {
+    move_during_a_checked_write(|root, folder| {
+        let row = MEvent::from_item(folder, MEventType::SET, "another-node");
+        root.peer_rows().show(&[row], |_, _| false).map(|_| ())
+    });
+}
+
+fn move_during_a_checked_write(
+    write: fn(&MykoServerContext, &PrwFolder) -> Result<(), PersistError>,
+) {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let _serial = SERIAL.lock();
     let root = Arc::new(root());
+    drop(root.peer_rows());
     for id in ["a", "b"] {
         root.set(&PrwProject {
             id: id.into(),
@@ -253,16 +270,16 @@ fn a_shared_move_never_lands_between_a_partitioned_rows_check_and_its_write() {
         let root = Arc::clone(&root);
         let written = Arc::clone(&written);
         std::thread::spawn(move || {
-            root.set(&PrwFolder {
+            let moved = PrwFolder {
                 id: "f".into(),
                 project_id: "b".into(),
-            })
-            .expect("system moves the folder to b");
+            };
+            write(&root, &moved).expect("system moves the folder to b");
             written.load(Ordering::SeqCst)
         })
     };
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while !mover.is_finished() && Instant::now() < deadline {
+    let asked = Instant::now();
+    while !mover.is_finished() && asked.elapsed() < Duration::from_millis(500) {
         std::thread::yield_now();
     }
     release.send(()).expect("release alice's write");

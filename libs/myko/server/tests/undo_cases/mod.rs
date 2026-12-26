@@ -147,7 +147,7 @@ impl Fixture {
         registry: Arc<StoreRegistry>,
         backend: Arc<dyn Persister>,
         provider: Arc<dyn HistoryReplayProvider>,
-        event_sink: Option<flume::Sender<myko::wire::MEvent>>,
+        event_sink: Option<flume::Sender<myko::server::SagaEvent>>,
     ) -> Arc<MykoServerContext> {
         let mut router = PersisterRouter::default();
         router.set_default(Some(backend));
@@ -543,7 +543,7 @@ pub fn saga_retains_verified_actor_and_delays_completion_until_causal_work_finis
         fixture.server.host_id,
         fixture.server.registry.clone(),
     ));
-    let stream = Box::pin(myko::futures::stream::iter(vec![event]));
+    let stream = Box::pin(myko::futures::stream::iter(vec![event.event]));
     let mut commands = AttributionSaga.build_boxed(stream, saga_context);
     let command = myko::futures::executor::block_on(commands.next())
         .ok_or_else(|| anyhow::anyhow!("saga produced no command"))?;

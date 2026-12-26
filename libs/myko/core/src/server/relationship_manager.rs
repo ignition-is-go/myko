@@ -2334,7 +2334,7 @@ mod ensure_for_cascade_tests {
     fn service() -> (
         MykoServerContext,
         Arc<StoreRegistry>,
-        flume::Receiver<crate::wire::MEvent>,
+        flume::Receiver<crate::server::SagaEvent>,
         Arc<CountingPersister>,
     ) {
         let registry = Arc::new(StoreRegistry::new());

@@ -5,10 +5,10 @@
 use futures_util::{SinkExt, StreamExt};
 use myko::{
     hyphae::MapQuery,
-    prelude::Querying,
+    prelude::{AnyItem, Eventable, Querying, ToValue as _},
     view::{ViewBuildArgs, ViewHandler},
     wire::{
-        MykoMessage, WrappedReport, WrappedView,
+        MEvent, MykoMessage, WrappedReport, WrappedView,
         query::{QueryChange, QueryWindow, WrappedQuery},
     },
 };
@@ -19,7 +19,8 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 mod row_access_fixture;
 use row_access_fixture::{
-    RlScene, Socket, TestResult, connect, live_fixture, next_message, scene::GetAllRlScenes, send,
+    RlProjectSource, RlScene, Socket, TestResult, connect, live_fixture, next_message,
+    scene::GetAllRlScenes, send,
 };
 
 #[myko::myko_view(RlScene)]
@@ -287,5 +288,88 @@ async fn an_open_mcp_websocket_reads_with_the_current_access() -> TestResult {
         mcp_scene_ids(&mut socket, 3).await?,
         ids(&["a1", "a2", "a3"])
     );
+    Ok(())
+}
+
+fn peer_set<T: Eventable + AnyItem>(item: &T) -> MEvent {
+    MEvent::set_from_value(T::ENTITY_NAME_STATIC, item.to_value(), "another-node")
+}
+
+fn scene(id: &str, project: &str) -> RlScene {
+    RlScene {
+        id: id.into(),
+        project_id: project.into(),
+        name: id.into(),
+    }
+}
+
+/// Rows another node wrote reach each client as far as its rights go.
+#[tokio::test]
+async fn an_open_query_gets_the_rows_of_a_peer_that_its_caller_may_read() -> TestResult {
+    let (f, _policy) = live_fixture().await?;
+    let peers = f.server.ctx().peer_rows();
+    let mut alice = connect(&f, "alice").await?;
+    let mut bob = connect(&f, "bob").await?;
+    // One is new in `a`, one is new in `b`, and one moves from `a` to `b`.
+    let rows = [
+        peer_set(&scene("a4", "a")),
+        peer_set(&scene("b2", "b")),
+        peer_set(&scene("a1", "b")),
+    ];
+    let mut held = Vec::new();
+    for socket in [&mut alice, &mut bob] {
+        subscribe_scenes(socket, "scenes", None).await?;
+        held.push(next_frame(socket, "scenes").await?.upserts);
+    }
+    assert_eq!(peers.show(&rows, |_, _| false)?.shown, 3);
+    let ends = [ids(&["a2", "a3", "a4"]), ids(&["b1", "b2", "a1"])];
+    for ((socket, mut held), end) in [&mut alice, &mut bob].into_iter().zip(held).zip(ends) {
+        while held != end {
+            let frame = next_frame(socket, "scenes").await?;
+            held.extend(frame.upserts);
+            held.retain(|id| !frame.deletes.contains(id));
+            assert!(end.contains("b2") || !held.contains("b2"), "{held:?}");
+        }
+    }
+    Ok(())
+}
+
+/// A join row of a peer opens a source to those who read its project.
+#[tokio::test]
+async fn a_row_of_a_peer_that_gives_access_shows_what_is_under_it() -> TestResult {
+    let (f, _policy) = live_fixture().await?;
+    let peers = f.server.ctx().peer_rows();
+    let mut alice = connect(&f, "alice").await?;
+    let query = WrappedQuery {
+        query: json!({ "tx": "sources" }),
+        query_id: "GetAllRlSources".into(),
+        query_item_type: "RlSource".into(),
+        window: None,
+    };
+    send(&mut alice, &MykoMessage::Query(query)).await?;
+    let first = next_frame(&mut alice, "sources").await?;
+    assert_eq!(first.upserts, ids(&["shared"]));
+    let join = RlProjectSource {
+        id: "a-b-only".into(),
+        project_id: "a".into(),
+        source_id: "b-only".into(),
+    };
+    peers.show(&[peer_set(&join)], |_, _| false)?;
+    let gained = next_frame(&mut alice, "sources").await?;
+    assert_eq!(gained.upserts, ids(&["b-only"]), "{gained:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_mcp_read_has_the_rows_of_a_peer_that_its_caller_may_read() -> TestResult {
+    let (f, _policy) = live_fixture().await?;
+    let mut request = format!("ws://{}/myko/mcp", f.addr).into_client_request()?;
+    let headers = request.headers_mut();
+    headers.insert("Authorization", "Bearer alice".parse()?);
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
+    let rows = [peer_set(&scene("a4", "a")), peer_set(&scene("b2", "b"))];
+    f.server.ctx().peer_rows().show(&rows, |_, _| false)?;
+    let read = mcp_scene_ids(&mut socket, 1).await?;
+    assert_eq!(read, ids(&["a1", "a2", "a3", "a4"]));
     Ok(())
 }

@@ -53,7 +53,7 @@ impl Persister for Recording {
 fn setup() -> (
     Arc<MykoServerContext>,
     Arc<Recording>,
-    flume::Receiver<MEvent>,
+    flume::Receiver<myko::server::SagaEvent>,
 ) {
     setup_with_recording(true)
 }
@@ -63,7 +63,7 @@ fn setup_with_recording(
 ) -> (
     Arc<MykoServerContext>,
     Arc<Recording>,
-    flume::Receiver<MEvent>,
+    flume::Receiver<myko::server::SagaEvent>,
 ) {
     let recorder = Arc::new(Recording::default());
     let mut router = PersisterRouter::default();
