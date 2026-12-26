@@ -16,6 +16,9 @@ use std::{
 };
 
 use builds::{Build, FORMS, Running};
+use myko_journal::{Journal as _, NoteEdit};
+use myko_journal_redb::{Options, RedbJournal};
+use myko_node::OWNER_NOTE;
 use serde_json::{Value, json};
 
 const HISTORIES_ENV: &str = "MYKO_NODE_STORE_FORM_HISTORIES";
@@ -221,6 +224,73 @@ fn a_row_that_is_served_and_written_back_is_as_it_was() {
     ] {
         assert!(told.contains(part), "{part}: {told}");
     }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Takes the notes of the forms out of the journal, as in a store of a build
+/// from before them.
+fn without_notes(folder: &Path) {
+    let mut journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let notes = journal.notes().unwrap().into_iter();
+    let of_forms = notes.filter(|note| note.name.first() == Some(&OWNER_NOTE));
+    let edits: Vec<_> = of_forms.map(|note| NoteEdit::Remove(note.name)).collect();
+    assert!(!edits.is_empty());
+    journal.commit_noted(Vec::new(), edits).unwrap();
+}
+
+/// A default of 5 is gone and milliseconds are microseconds now. Nothing in
+/// such a store says so, and that is said once for each type with such rows.
+#[test]
+fn a_store_from_before_the_notes_says_that_a_change_of_meaning_cannot_be_told() {
+    let folder = folder("before-the-notes");
+    let rows = [
+        ("Filled", json!({ "id": "a" })),
+        ("Filled", json!({ "id": "b" })),
+        ("Timed", json!({ "id": "a", "wait": 5_000 })),
+    ];
+    let found = write(Build::Trial, &folder, &rows);
+    assert_eq!(health(&found), "None", "a new store");
+    let found = write(Build::Trial, &folder, &[]);
+    assert_eq!(health(&found), "None", "every row has a note");
+    without_notes(&folder);
+    let before = folder.with_extension("before");
+    std::fs::create_dir(&before).unwrap();
+    for file in ["journal.redb", "node.key"] {
+        std::fs::copy(folder.join(file), before.join(file)).unwrap();
+    }
+
+    let same = ("Same", json!({ "id": "a", "note": "n" }));
+    let mut told = Vec::new();
+    for rows in [&[same][..], &[], &[]] {
+        let found = write(Build::Last, &folder, rows);
+        assert_eq!(found["rows"]["Timed"]["a"]["wait"], 5_000);
+        told.push(health(&found).to_owned());
+    }
+    assert!(told.iter().all(|one| *one == told[0]), "{told:#?}");
+    for part in [
+        "nothing says in which form",
+        "fixture-forms/Filled",
+        "fixture-forms/Timed",
+        "only a copy from before the raise",
+    ] {
+        assert_eq!(told[0].matches(part).count(), 1, "{part}: {}", told[0]);
+    }
+    assert!(!told[0].contains("Same"), "{}", told[0]);
+
+    // The type that is still there after a raise goes on saying it.
+    for _ in 0..2 {
+        let found = write(Build::Next, &folder, &[]);
+        let told = health(&found);
+        assert_eq!(told.matches("nothing says in which form").count(), 1);
+        assert_eq!(told.matches("fixture-forms/Timed").count(), 1, "{told}");
+    }
+    // The remedy: the build from before does not have the rows after a raise,
+    // and has them on a copy from before it.
+    let found = write(Build::Trial, &folder, &[]);
+    assert_eq!(found["rows"], json!({}));
+    let found = write(Build::Trial, &before, &[]);
+    assert_eq!(found["rows"]["Filled"]["a"]["size"], 5);
+    std::fs::remove_dir_all(&before).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

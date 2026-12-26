@@ -39,6 +39,8 @@ use myko_server::MykoServer;
 use serde_json::json;
 
 const PACKAGE: &str = "myko-node-store";
+/// What the health says of rows whose form nothing says.
+const UNKNOWN: &str = "nothing says in which form rows of these types were stored";
 
 /// The name was not there at major 1, which a release has.
 #[myko_item(reads(1 = as_is))]
@@ -126,10 +128,11 @@ fn a_release_that_is_built_before_its_major_is_closed_works_as_any_other() {
     common::write_row(&folder, &ty, "old", &[("id", "\"old\"")]);
     for rows in [vec!["old"], vec!["new", "old"]] {
         let found = start(&folder, "new");
-        assert_eq!(
-            (found.rows, found.health),
-            (rows.iter().map(ToString::to_string).collect(), None)
-        );
+        assert_eq!(found.rows, rows);
+        // The row is from before the store took notes.
+        let health = found.health.unwrap();
+        assert!(health.starts_with(UNKNOWN), "{health}");
+        assert_eq!(health.matches("myko-node-store/Task").count(), 1);
         let told: Vec<_> = found
             .lines
             .iter()
@@ -169,7 +172,7 @@ fn a_raise_that_another_form_began_is_written_again() {
         assert_eq!(node.migrate(root, PACKAGE, 2).unwrap().values.len(), 1);
         next
     };
-    let first = (1, 1, "stored Task\n  id: string\n");
+    let first = (2, 1, "stored Task\n  id: string\n");
     note_forms(&folder, &[first, (next, 2, "stored Task\n  id: i64\n")]);
     let found = start(&folder, "new");
     assert_eq!((found.rows, found.health), (vec!["old".to_owned()], None));
@@ -256,6 +259,7 @@ fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
     assert!(told.contains("1 of myko-node-store/Task"), "{told}");
     assert!(told.contains("another node wrote it"), "{told}");
     assert!(told.contains("color"), "{told}");
+    assert_eq!(told.matches(UNKNOWN).count(), 1, "those served: {told}");
     let row = json!({ "id": "strange", "title": "mine" });
     let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
     assert!(store.persister().persist(event).is_err());

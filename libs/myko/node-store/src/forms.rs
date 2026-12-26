@@ -15,8 +15,8 @@
 //! | --- | --- |
 //! | of the form this build has | reads them, and looks at none |
 //! | of another form | looks at each one at every start |
-//! | from before this store took notes | takes them to be of the form this build has, looks at each one once, serves them all, and says from then on how many it does not keep as they are |
-//! | of another node | looks at each one at every start. It has no note of their form, so it keeps those that this build would not write back as they are |
+//! | from before this store took notes | takes them to be of the form this build has, looks at each one once, serves them all, and says from then on how many it does not keep as they are, and that nothing says their form |
+//! | of another node | looks at each one at every start. It has no note of their form, so it keeps those that this build would not write back as they are, and says of the others that nothing says their form |
 //!
 //! The note is not an entry, because it says nothing to another node. It is
 //! in the journal, so it is stored in one commit with what waits, before any
@@ -79,6 +79,9 @@ type Lost = (usize, Vec<Arc<str>>, BTreeMap<String, u64>);
 /// `myko-node`, or another text of one that there is.
 const FORMAT: u32 = 1;
 
+/// The number of the first entry of a chain.
+const FIRST: u64 = Sequence::FIRST.get();
+
 /// This build, as the note names it.
 const BUILD: &str = concat!("myko-node-store ", env!("CARGO_PKG_VERSION"));
 
@@ -128,6 +131,8 @@ pub struct Kept {
     /// Those from before the store took notes that are loaded with something
     /// lost or changed. A start that finds none has them from the note.
     lost: BTreeMap<PlainType, Lost>,
+    /// The types with rows that are loaded and whose form nothing says.
+    unknown: BTreeSet<PlainType>,
 }
 
 #[derive(Default)]
@@ -228,6 +233,14 @@ impl Forms {
         !self.mixed.is_empty() && self.mixed.contains(&(package.into(), name.into()))
     }
 
+    /// Whether the store has rows of the type from before it took notes. The
+    /// form it took them to have is noted from the first entry on, which founds
+    /// the owner. So no form that a build noted as it began to write is.
+    fn is_older(&self, ty: &PlainType) -> bool {
+        let first = self.noted.get(ty).and_then(|eras| eras.first());
+        first.is_some_and(|era| era.from == FIRST)
+    }
+
     fn others(&self, linked: &Linked, ty: &PlainType, level: u32) -> Vec<(&Era, Form)> {
         let eras = self.noted.get(ty).into_iter().flatten();
         eras.filter(|era| era.major <= level)
@@ -314,6 +327,9 @@ impl Forms {
                     eras: self.others(linked, &key, level),
                     is_new: !self.noted.contains_key(&key),
                 };
+                if linked.knows(&key.1) && (found.is_new || self.is_older(&key)) {
+                    kept.unknown.insert(key.clone());
+                }
                 let is_one = found.is_new || has_others || !found.eras.is_empty();
                 (is_one && linked.knows(&key.1)).then_some(found)
             });
@@ -361,6 +377,9 @@ impl Forms {
                 continue;
             }
             let Some(field) = unread(linked, &key, level, &row) else {
+                if changed.has_others {
+                    kept.unknown.insert(key);
+                }
                 continue;
             };
             if changed.has_others {
@@ -438,7 +457,7 @@ impl Forms {
                     && let Some(form) = linked.form(&ty.1, level)
                 {
                     self.noted
-                        .insert(ty.clone(), vec![Era::new(1, level, form)]);
+                        .insert(ty.clone(), vec![Era::new(FIRST, level, form)]);
                     noted.insert(ty.clone());
                 }
                 let eras = self.noted.entry(ty.clone()).or_default();
@@ -497,6 +516,11 @@ impl Forms {
         Ok(())
     }
 }
+
+/// Where an older build can be started. One of an older major holds the rows
+/// once they are raised.
+const ON_A_COPY: &str = "on a copy of the folder. If the rows were raised to a newer major since \
+                         that build, only a copy from before the raise will do";
 
 /// How many rows the log names for each type.
 const IDS_LOGGED: usize = 5;
@@ -586,7 +610,29 @@ impl Kept {
     /// What the health says of the rows that lose something, and of those that
     /// are kept. It is also logged, with some ids.
     pub fn told(&self) -> impl Iterator<Item = String> {
-        self.told_lost().into_iter().chain(self.told_kept())
+        let unknown = self.told_unknown().into_iter();
+        unknown.chain(self.told_lost()).chain(self.told_kept())
+    }
+
+    fn told_unknown(&self) -> Option<String> {
+        let types = self.unknown.iter();
+        let types: Vec<_> = types
+            .map(|(package, name)| format!("{package}/{name}"))
+            .collect();
+        let types = types.join(", ");
+        (!types.is_empty()).then(|| {
+            tracing::warn!(
+                %types,
+                "nothing says in which form rows of these types were stored, so a default or a \
+                 unit that changed since cannot be told"
+            );
+            format!(
+                "nothing says in which form rows of these types were stored, because they are \
+                 from before this store took note of it or another node wrote them: {types}. They \
+                 are served, and a default or a unit that changed since cannot be told. If one \
+                 did, see what they meant in a build from before that change, {ON_A_COPY}"
+            )
+        })
     }
 
     fn told_lost(&self) -> Option<String> {
@@ -612,8 +658,8 @@ impl Kept {
                 "rows from before this store took note of the forms of its types had values that \
                  the build of that start did not keep as they were, and they are served all the \
                  same: {}. The journal still has what was stored. To see it, start a build that \
-                 has the types as they were on a copy of the folder. It reads each row that \
-                 nothing wrote over since",
+                 has the types as they were, {ON_A_COPY}. It reads each row that nothing wrote \
+                 over since",
                 told.join(", ")
             )
         })
