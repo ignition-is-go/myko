@@ -86,6 +86,9 @@ where
     C: CommandHandler + CommandIdStatic + Send + Sync + 'static,
 {
     fn execute_boxed(self: Box<Self>, ctx: CommandContext) -> Result<(), CommandError> {
+        if let Some(operation) = crate::server::Operation::current() {
+            operation.set_name(&ctx.command_id);
+        }
         let _ = (*self).execute(ctx)?;
         Ok(())
     }

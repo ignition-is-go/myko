@@ -44,6 +44,26 @@ pub struct Written {
     pub(crate) transactions: HashSet<Arc<str>>,
 }
 
+/// What a watch has to know of one write.
+pub struct Noted {
+    row: Option<HistoryEntityKey>,
+    user: Option<crate::identity::UserId>,
+    transactions: Vec<Arc<str>>,
+}
+
+impl Noted {
+    pub(crate) fn of(event: &crate::wire::MEvent, by: Option<&OperationProvenance>) -> Self {
+        let id = event.item.get("id").and_then(serde_json::Value::as_str);
+        Self {
+            row: id.map(|id| HistoryEntityKey::new(event.item_type.clone(), id)),
+            user: by.and_then(|by| by.actor_user_id.clone()),
+            transactions: std::iter::once(event.tx.clone())
+                .chain(by.map(|by| by.request_tx.clone()))
+                .collect(),
+        }
+    }
+}
+
 impl Watch {
     pub(crate) fn written(&self) -> std::sync::MutexGuard<'_, Written> {
         self.written.lock().unwrap_or_else(PoisonError::into_inner)
@@ -229,8 +249,22 @@ impl TransactionCoordinator {
         })
     }
 
-    fn note(&self, record: &crate::server::EventRecord) {
-        if self.watches.open.load(Ordering::Acquire) == 0 {
+    /// Notes a row that another node wrote, also one that changes nothing in
+    /// memory. The store has it already, so who read before has to read again.
+    /// Call it with the gate held.
+    pub(crate) fn shown(&self, event: &crate::wire::MEvent) {
+        if self.is_watched() {
+            self.note(Noted::of(event, None));
+        }
+    }
+
+    fn is_watched(&self) -> bool {
+        self.watches.open.load(Ordering::Acquire) > 0
+    }
+
+    /// Notes a write that its store has.
+    pub(crate) fn note(&self, noted: Noted) {
+        if !self.is_watched() {
             return;
         }
         let watches: Vec<_> = self
@@ -243,20 +277,9 @@ impl TransactionCoordinator {
             .collect();
         for watch in watches {
             let mut written = watch.written();
-            let event = &record.event;
-            if let Some(id) = event.item.get("id").and_then(serde_json::Value::as_str) {
-                written
-                    .rows
-                    .insert(HistoryEntityKey::new(event.item_type.clone(), id));
-            }
-            let by = record.provenance.as_ref();
-            written
-                .users
-                .extend(by.and_then(|by| by.actor_user_id.clone()));
-            written.transactions.insert(event.tx.clone());
-            written
-                .transactions
-                .extend(by.map(|by| by.request_tx.clone()));
+            written.rows.extend(noted.row.clone());
+            written.users.extend(noted.user.clone());
+            written.transactions.extend(noted.transactions.clone());
             drop(written);
         }
     }
@@ -312,12 +335,24 @@ impl TransactionCoordinator {
             })
     }
 
+    /// Notes a write that its store has, and who completes its transaction.
     pub(crate) fn recorded(
         &self,
         record: &crate::server::EventRecord,
         backend: Arc<dyn crate::server::Persister>,
     ) {
-        self.note(record);
+        if self.is_watched() {
+            self.note(Noted::of(&record.event, record.provenance.as_ref()));
+        }
+        self.completed_by(record, backend);
+    }
+
+    /// Has `backend` store the end of the transaction that `record` is of.
+    pub(crate) fn completed_by(
+        &self,
+        record: &crate::server::EventRecord,
+        backend: Arc<dyn crate::server::Persister>,
+    ) {
         // A store that keeps nothing has no part in where a command ends.
         if record.provenance.is_none() || !backend.durable() {
             return;

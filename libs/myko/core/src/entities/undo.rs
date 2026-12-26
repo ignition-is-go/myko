@@ -11,7 +11,7 @@ use crate::{
     core::capability::{EventPublishing, RequestScoped, ServerScoped},
     item::AnyItem,
     prelude::*,
-    server::{HistoryEntityKey, Replacement, ReversalPlan, TransactionHistory, UntilStored},
+    server::{HistoryEntityKey, Replacement, ReversalPlan, TransactionHistory},
     store::transactions::{Watch, Written},
     wire::MEventType,
 };
@@ -102,23 +102,25 @@ impl CommandHandler for UndoTransaction {
             return Err(failure(&ctx, "undo requires a fresh transaction ID"));
         }
         let ctx = &ctx.on_root();
-        fresh::act_on(
-            ctx,
-            || not_busy(ctx, &self.transaction_id),
-            || {
-                let history = fresh_history(ctx)?
-                    .user_transaction_history(&user, &self.transaction_id, &[])
-                    .map_err(|error| failure(ctx, error))?;
-                let around = Around::read(ctx, &[&history])?;
-                Ok((history, around))
-            },
-            |(history, around)| fresh::Relies {
-                histories: vec![history],
-                around: Some(around),
-                latest_of: None,
-            },
-            |(history, around)| reverse(ctx, &user, history, &around),
-        )
+        fresh::stored(ctx, || {
+            fresh::act_on(
+                ctx,
+                || not_busy(ctx, &self.transaction_id),
+                || {
+                    let history = fresh_history(ctx)?
+                        .user_transaction_history(&user, &self.transaction_id, &[])
+                        .map_err(|error| failure(ctx, error))?;
+                    let around = Around::read(ctx, &[&history])?;
+                    Ok((history, around))
+                },
+                |(history, around)| fresh::Relies {
+                    histories: vec![history],
+                    around: Some(around),
+                    latest_of: None,
+                },
+                |(history, around)| reverse(ctx, &user, history, &around),
+            )
+        })
     }
 }
 
@@ -130,10 +132,16 @@ impl CommandHandler for UndoLastTransaction {
 
 /// Reverse the caller's latest transaction selected by a trusted domain policy.
 ///
-/// The policy runs under the same local authority lock as conflict validation
-/// and inverse writes. A matching conflict is returned, never skipped.
+/// The policy reads the history while others write, so it can run again for the
+/// same transaction, when somebody changed what the undo rests on. Conflict
+/// validation and inverse writes run under the local authority lock. A matching
+/// conflict is returned, never skipped.
 /// # Errors
 /// Returns authentication, history, policy or reversal errors without forcing conflicts.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "a command hands over its context"
+)]
 pub fn undo_latest_matching(
     ctx: CommandContext,
     mut matches: impl FnMut(
@@ -154,23 +162,23 @@ pub fn undo_latest_matching(
             })
             .transpose()
     };
-    fresh::act_on(
-        ctx,
-        || user_not_busy(ctx, &user),
-        &mut before_undo,
-        |found| fresh::Relies {
-            histories: found.iter().map(|(history, _)| history).collect(),
-            around: found.as_ref().map(|(_, around)| around),
-            latest_of: Some(user.clone()),
-        },
-        |found| match found {
-            Some((history, around)) => {
-                let (result, stored) = reverse(ctx, &user, history, &around)?;
-                Ok((Some(result), stored))
-            }
-            None => Ok((None, Box::new(|| Ok(())))),
-        },
-    )
+    fresh::stored(ctx, || {
+        fresh::act_on(
+            ctx,
+            || is_at_rest(ctx, &user),
+            &mut before_undo,
+            |found| fresh::Relies {
+                histories: found.iter().map(|(history, _)| history).collect(),
+                around: found.as_ref().map(|(_, around)| around),
+                latest_of: Some(user.clone()),
+            },
+            |found| {
+                found
+                    .map(|(history, around)| reverse(ctx, &user, history, &around))
+                    .transpose()
+            },
+        )
+    })
 }
 
 fn latest_matching(
@@ -211,23 +219,24 @@ fn latest_matching(
     }
 }
 
-fn user_not_busy(ctx: &CommandContext, user: &crate::identity::UserId) -> Result<(), CommandError> {
-    let transactions = &ctx.__server_ctx().registry.transactions;
-    if transactions.busy_user(user, ctx.tx()) {
-        return Err(failure(
-            ctx,
-            "user still has active commands or pending saga work",
-        ));
-    }
-    Ok(())
-}
-
 fn not_busy(ctx: &impl UndoReadContext, transaction_id: &str) -> Result<(), CommandError> {
     let transactions = &ctx.__server_ctx().registry.transactions;
     if transactions.busy(transaction_id) {
         return Err(failure(
             ctx,
             "transaction still has active commands or pending saga work",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses while `user` has work under way that would be their latest.
+fn is_at_rest(ctx: &CommandContext, user: &crate::identity::UserId) -> Result<(), CommandError> {
+    let transactions = &ctx.__server_ctx().registry.transactions;
+    if transactions.busy_user(user, ctx.tx()) {
+        return Err(failure(
+            ctx,
+            "user still has active commands or pending saga work",
         ));
     }
     Ok(())
@@ -291,7 +300,7 @@ fn reverse(
     user: &crate::identity::UserId,
     history: TransactionHistory,
     around: &Around,
-) -> Result<(UndoTransactionResult, UntilStored), CommandError> {
+) -> Result<UndoTransactionResult, CommandError> {
     let server = ctx.__server_ctx();
     validate_target(ctx, user, &history)?;
     let mut changes =
@@ -317,8 +326,8 @@ fn reverse(
         events_applied: count,
         lost,
     };
-    let stored = write(ctx, user, plan, &[(target, count)])?;
-    Ok((result, stored))
+    write(ctx, user, plan, &[(target, count)])?;
+    Ok(result)
 }
 
 /// Splits a reversal by where its rows live, and runs everything that can
@@ -348,7 +357,7 @@ fn write(
     user: &crate::identity::UserId,
     plan: ReversalPlan,
     reversed: &[(Arc<str>, usize)],
-) -> Result<UntilStored, CommandError> {
+) -> Result<(), CommandError> {
     let server = ctx.__server_ctx();
     server
         .require_undo_backend(TransactionUndo::ENTITY_NAME_STATIC)
@@ -386,11 +395,7 @@ fn write(
         }
         Ok(())
     };
-    let ((), stored) =
-        crate::server::MykoServerContext::persist_whole((ctx.tx(), user), emit, |error| {
-            failure(ctx, error)
-        })?;
-    Ok(stored)
+    server.persist_whole((ctx.tx(), user), emit, |error| failure(ctx, error))
 }
 
 /// Whether a transaction contains any explicitly opted-in authored state.
@@ -499,16 +504,16 @@ fn prepare_changes_with(
             .require_undo_backend(&change.key.item_type)
             .map_err(|error| failure(ctx, error))?;
         let name = format!("{}:{}", change.key.item_type, change.key.item_id);
+        if change.has_conflict {
+            conflicts.push(name);
+            continue;
+        }
         let last = ctx
             .__server_ctx()
             .parse_item(&change.key.item_type, change.last.item.clone());
         let Some(last) = last else {
             return Err(failure(ctx, format!("cannot decode historical {name}")));
         };
-        if change.has_conflict {
-            conflicts.push(name);
-            continue;
-        }
         let current = match current(&change.key, &last) {
             Ok(current) => current,
             Err(why) => {

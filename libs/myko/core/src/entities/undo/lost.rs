@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{UndoReadContext, dependencies::links, ensured::as_ensured, failure};
+use super::{UndoReadContext, dependencies::links, ensured::as_ensured, failure, fresh};
 use crate::{
     command::CommandError,
     graph::EntityRef,
@@ -134,9 +134,7 @@ impl Lost {
         }
         if Domain::propagating().is_none() {
             server.settle();
-            server
-                .flush_history_writes()
-                .map_err(|error| failure(ctx, error))?;
+            fresh::settle(ctx)?;
         }
         let history = ctx
             .__server_ctx()

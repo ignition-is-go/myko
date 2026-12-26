@@ -10,11 +10,12 @@ use myko::{
     server::{
         EnsuredRow, EventRecord, GroupedWrite, HistoryEntityKey, MutationValidatorRegistration,
         NotLoaded, PartitionKey, PartitionSchema, PendingWrites, PersistError, ProposedState,
-        TransactionHistory, UntilStored, UserTransaction,
+        StoresOperations, TransactionHistory, UserTransaction, set_step_aside,
     },
     wire::MEvent,
 };
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     sync::{
         Mutex,
@@ -192,6 +193,18 @@ impl Moment {
     }
 }
 
+thread_local! {
+    /// Reached when this thread next waits for the disk, once it holds no lock.
+    static WAITS: RefCell<Option<Moment>> = const { RefCell::new(None) };
+}
+
+fn wait_aside(work: &mut dyn FnMut()) {
+    if let Some(waits) = WAITS.take() {
+        waits.reach();
+    }
+    work();
+}
+
 /// The history of a store. An undo has read what it undoes at `read`, where
 /// the rows around it come from at `origin`, and who wrote in a partition that
 /// it closes at `writers`. `asked` counts how often it asked about rows around
@@ -272,15 +285,18 @@ impl HistoryReplayProvider for Watched {
     }
 }
 
-/// A store that counts how the records of each transaction reach it. An undo
-/// waits for the disk at `wait`. While `is_older`, the settings that it stores
+/// A store that counts how the records of each transaction reach it. It gives a
+/// write its place after `place`. An undo waits for the disk at `wait`. While `is_older`, the settings that it stores
 /// lack the fields that a later version of the type makes a value for.
 struct Counted {
     inner: Arc<dyn Persister>,
     is_older: Arc<AtomicBool>,
+    place: Moment,
     wait: Moment,
     alone: Arc<Mutex<Vec<Arc<str>>>>,
     whole: Arc<Mutex<Vec<Vec<Arc<str>>>>>,
+    /// What the whole that is not at its end holds.
+    open: Mutex<Option<Vec<Arc<str>>>>,
 }
 impl Counted {
     fn as_written(&self, record: &mut EventRecord) {
@@ -291,9 +307,15 @@ impl Counted {
             fields.retain(|name, _| name != "tag" && name != "made");
         }
     }
-    fn alone(&self, record: &EventRecord) {
-        if let Ok(mut alone) = self.alone.lock() {
-            alone.push(record.event.tx.clone());
+    fn takes(&self, record: &mut EventRecord) {
+        self.as_written(record);
+        let tx = record.event.tx.clone();
+        if let Ok(mut open) = self.open.lock()
+            && let Some(open) = open.as_mut()
+        {
+            open.push(tx);
+        } else if let Ok(mut alone) = self.alone.lock() {
+            alone.push(tx);
         }
     }
 }
@@ -302,8 +324,8 @@ impl Persister for Counted {
         self.inner.persist(event)
     }
     fn persist_record(&self, mut record: EventRecord) -> Result<(), PersistError> {
-        self.as_written(&mut record);
-        self.alone(&record);
+        self.takes(&mut record);
+        self.place.reach();
         self.inner.persist_record(record)
     }
     fn persist_record_with_preview(
@@ -311,8 +333,8 @@ impl Persister for Counted {
         mut record: EventRecord,
         preview: Option<Arc<myko::entities::undo::UndoPreviewInput>>,
     ) -> Result<(), PersistError> {
-        self.as_written(&mut record);
-        self.alone(&record);
+        self.takes(&mut record);
+        self.place.reach();
         self.inner.persist_record_with_preview(record, preview)
     }
     fn wants_undo_preview(&self) -> bool {
@@ -330,25 +352,29 @@ impl Persister for Counted {
     fn flush(&self) -> Result<(), String> {
         self.inner.flush()
     }
-    fn persist_whole(
-        self: Arc<Self>,
-        writes: Vec<GroupedWrite>,
-        finished: Option<(&str, &myko::identity::UserId)>,
-    ) -> Result<UntilStored, String> {
-        if let Ok(mut whole) = self.whole.lock() {
-            whole.push(
-                writes
-                    .iter()
-                    .map(|write| write.record.event.tx.clone())
-                    .collect(),
-            );
+    fn persist_batch(&self, mut writes: Vec<GroupedWrite>) -> Result<(), PersistError> {
+        for write in &mut writes {
+            self.takes(&mut write.record);
         }
-        let stored = Arc::clone(&self.inner).persist_whole(writes, finished)?;
-        let wait = self.wait.clone();
-        Ok(Box::new(move || {
-            wait.reach();
-            stored()
-        }))
+        self.place.reach();
+        self.inner.persist_batch(writes)
+    }
+    fn begin_whole(&self) {
+        if let Ok(mut open) = self.open.lock() {
+            *open = Some(Vec::new());
+        }
+        self.inner.begin_whole();
+    }
+    fn end_whole(&self, finished: Option<(&str, &myko::identity::UserId)>) -> Result<(), String> {
+        let held = self.open.lock().ok().and_then(|mut open| open.take());
+        if let Ok(mut whole) = self.whole.lock() {
+            whole.extend(held);
+        }
+        WAITS.set(Some(self.wait.clone()));
+        self.inner.end_whole(finished)
+    }
+    fn operations(&self) -> Option<Arc<dyn StoresOperations>> {
+        self.inner.operations()
     }
 }
 
@@ -359,6 +385,7 @@ struct Rooms {
     origin: Moment,
     writers: Moment,
     asked: Arc<AtomicUsize>,
+    place: Moment,
     wait: Moment,
     is_older: Arc<AtomicBool>,
     alone: Arc<Mutex<Vec<Arc<str>>>>,
@@ -388,7 +415,9 @@ impl Rooms {
     }
 
     fn over(store: Box<dyn Store>) -> Self {
+        set_step_aside(wait_aside);
         let (read, wait) = (Moment::default(), Moment::default());
+        let place = Moment::default();
         let (origin, writers) = (Moment::default(), Moment::default());
         let asked = Arc::<AtomicUsize>::default();
         let is_older = Arc::<AtomicBool>::default();
@@ -396,9 +425,11 @@ impl Rooms {
         let backend: Arc<dyn Persister> = Arc::new(Counted {
             inner: store.persister(),
             is_older: Arc::clone(&is_older),
+            place: place.clone(),
             wait: wait.clone(),
             alone: Arc::clone(&alone),
             whole: Arc::clone(&whole),
+            open: Mutex::default(),
         });
         let provider: Arc<dyn HistoryReplayProvider> = Arc::new(Watched {
             inner: store.history(),
@@ -429,6 +460,7 @@ impl Rooms {
             origin,
             writers,
             asked,
+            place,
             wait,
             is_older,
             alone,
@@ -987,6 +1019,36 @@ fn edit_while_the_undo_writes(asked_in: Option<&str>) -> anyhow::Result<()> {
             "mark {round}: {left:?}"
         );
     }
+    Ok(())
+}
+
+/// His value is hers, so only the history can tell. His write began before the
+/// undo did, and it gets its place after the undo has read.
+pub fn an_edit_that_gets_its_place_while_the_undo_reads_is_seen() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "first"))?;
+    rooms.edit("alice", "change", Some("red"), &note("n", "red", "hers"))?;
+    let (began, begins) = mpsc::channel();
+    let (read, is_read) = mpsc::channel();
+    rooms.place.set(move || {
+        let _ = began.send(());
+        let _ = is_read.recv_timeout(LIMIT);
+    });
+    rooms.read.set(move || {
+        let _ = read.send(());
+    });
+    let his = rooms.command("bob", "same", Some("red"))?;
+    let edit = std::thread::spawn(move || {
+        his.emit_set(&note("n", "red", "hers"))
+            .map_err(command_error)
+    });
+    begins.recv_timeout(LIMIT)?;
+    let undone = rooms.undo("alice", "change");
+    edit.join()
+        .map_err(|_| anyhow::anyhow!("the edit panicked"))??;
+    anyhow::ensure!(is_conflict(&undone), "{undone:?}");
+    let left = rooms.row::<UndoNote>("red", "n").map(|note| note.title);
+    anyhow::ensure!(left.as_deref() == Some("hers"), "{left:?}");
     Ok(())
 }
 

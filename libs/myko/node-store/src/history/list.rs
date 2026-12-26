@@ -345,6 +345,7 @@ fn seed(
     let Some(mut seed) = UndoListSeed::from_changes(row_id(first), &changes, truncated) else {
         return Ok(None);
     };
+    seed.entry.interrupted = reading.is_interrupted(whose)?;
     seed.mixed = parts.iter().any(|(_, ty, _)| !is_undoable_entity(ty));
     let rows = rows_of(parts);
     // A row's last change may be past the ones looked at here.

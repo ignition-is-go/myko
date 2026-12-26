@@ -49,6 +49,12 @@ pub trait QueryItemType {
 ///
 /// Any deduplication of changes to this query are handled upstream in the handler logic.
 pub trait QueryHandler: QueryItemType + Sized {
+    /// Whether only [`Self::build_window`] can answer this query, because its
+    /// rows are in no store. Without a window, or for a caller who may not
+    /// read every row, it is then refused with an error, never answered with
+    /// an empty result.
+    const ONLY_WINDOWED: bool = false;
+
     /// Per-entity membership predicate.
     ///
     /// Return `true` when an item should be included in the query result.

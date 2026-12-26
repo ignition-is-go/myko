@@ -17,7 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use myko::server::WriteAuthority;
 use myko::{
     client::MykoProtocol,
-    command::{CommandContext, CommandHandlerRegistration},
+    command::{CommandContext, CommandHandlerRegistration, answer},
     entities::client::{Client, ClientId},
     query::WindowedQuerySource,
     report::AnyOutput,
@@ -414,6 +414,15 @@ struct MessageContext<'a> {
     placements: &'a SubscriptionPlacements,
 }
 
+impl MessageContext<'_> {
+    /// Answers a request that cannot be read with an error.
+    fn refuse(&self, error: MykoMessage) {
+        if let Err(error) = self.priority_tx.try_send(error) {
+            self.drop_logger.on_drop("Refusal", &error);
+        }
+    }
+}
+
 struct ReadLoopState {
     subscription_auth: Arc<SubscriptionAuthorization>,
     auth: Option<AuthSession>,
@@ -652,7 +661,7 @@ impl WsHandler {
         mut message: MykoMessage,
     ) -> bool {
         if !state.access.allows(&message) {
-            Self::reject_incoming(state, &message, "gateway is read-only".into());
+            Self::reject_incoming(state, &message, "gateway is read-only");
             return true;
         }
         // Every event is sanitized and normalized exactly once, before it is
@@ -677,7 +686,11 @@ impl WsHandler {
                 if auth.check().is_err() {
                     return false;
                 }
-                Self::reject_incoming(state, &message, error.to_string());
+                if matches!(message, MykoMessage::Command(_)) {
+                    Self::reject_command(state, message, error);
+                } else {
+                    Self::reject_incoming(state, &message, &error.to_string());
+                }
                 return true;
             }
         }
@@ -704,7 +717,7 @@ impl WsHandler {
             _ => Ok(()),
         };
         if let Err(error) = mutability {
-            Self::reject_incoming(state, &message, error.to_string());
+            Self::reject_incoming(state, &message, &error.to_string());
             return true;
         }
         if let Some(auth) = state
@@ -722,7 +735,7 @@ impl WsHandler {
                 Self::reject_incoming(
                     state,
                     &message,
-                    "subscription transaction is no longer active; use a fresh transaction".into(),
+                    "subscription transaction is no longer active; use a fresh transaction",
                 );
                 return true;
             }
@@ -810,7 +823,42 @@ impl WsHandler {
         );
     }
 
-    fn reject_incoming(state: &ReadLoopState, message: &MykoMessage, reason: String) {
+    /// Refuses a command that the caller may not run. A permission that was
+    /// just taken can come back with a kill, so this waits as an answer does.
+    fn reject_command(state: &ReadLoopState, message: MykoMessage, error: myko_auth::AuthError) {
+        let ((), unstored) = state.ctx.operate(|| ());
+        let (priority_tx, drop_logger) = (state.priority_tx.clone(), state.drop_logger.clone());
+        unstored.when_stored(move |stored| {
+            let reason = match stored {
+                Ok(()) => error.to_string(),
+                Err(not_stored) => format!("{error}; {not_stored}"),
+            };
+            if let Some(response) = Self::rejection(&message, reason)
+                && let Err(error) = priority_tx.try_send(response)
+            {
+                drop_logger.on_drop("AuthorizationError", &error);
+            }
+        });
+    }
+
+    fn reject_incoming(state: &ReadLoopState, message: &MykoMessage, reason: &str) {
+        match Self::rejection(message, reason.to_owned()) {
+            Some(response) => {
+                if let Err(error) = state.priority_tx.try_send(response) {
+                    state.drop_logger.on_drop("AuthorizationError", &error);
+                }
+            }
+            // Entity events have no request/reply transaction. Reject the complete
+            // batch before applying anything, while preserving other subscriptions.
+            None => {
+                tracing::warn!(client_id = %state.client_id, %reason, "Rejected WebSocket input");
+            }
+        }
+    }
+
+    /// The answer to a request that is refused for `reason`. `None` when it
+    /// has no answer.
+    fn rejection(message: &MykoMessage, reason: String) -> Option<MykoMessage> {
         let transaction = |value: &serde_json::Value| {
             value
                 .get("tx")
@@ -818,7 +866,7 @@ impl WsHandler {
                 .unwrap_or("")
                 .to_owned()
         };
-        let response = match message {
+        Some(match message {
             MykoMessage::Query(w) => MykoMessage::QueryError(myko::wire::QueryError::new(
                 transaction(&w.query),
                 w.query_id.to_string(),
@@ -839,16 +887,8 @@ impl WsHandler {
                 w.command_id.clone(),
                 reason,
             )),
-            // Entity events have no request/reply transaction. Reject the complete
-            // batch before applying anything, while preserving other subscriptions.
-            _ => {
-                tracing::warn!(client_id = %state.client_id, %reason, "Rejected WebSocket input");
-                return;
-            }
-        };
-        if let Err(error) = state.priority_tx.try_send(response) {
-            state.drop_logger.on_drop("AuthorizationError", &error);
-        }
+            _ => return None,
+        })
     }
 
     async fn handle_ws_frame<W: WsWriter>(
@@ -1214,8 +1254,15 @@ impl WsHandler {
         command_client_id: Arc<str>,
         command_started_cleanup: SharedTxTimes,
     ) {
+        // Answered once the last command that made the store crowded is stored.
+        let mut crowded: Option<tokio::sync::oneshot::Receiver<()>> = None;
         while let Some(job) = command_rx.recv().await {
             subscription_builds::applied(job.after.clone()).await;
+            // This connection alone waits. It holds no lane, so nobody else
+            // does.
+            if let Some(stored) = crowded.take() {
+                drop(stored.await);
+            }
             let command_ctx = command_ctx.clone();
             let command_deferred_tx = command_deferred_tx.clone();
             let command_priority_tx = command_priority_tx.clone();
@@ -1229,14 +1276,14 @@ impl WsHandler {
                         &command_ctx,
                         &command_deferred_tx,
                         &command_priority_tx,
-                        command_drop_logger.as_ref(),
+                        &command_drop_logger,
                         command_client_id,
                         job,
-                    );
+                    )
                 })
                 .await;
             match result {
-                Ok(()) => {}
+                Ok(stored) => crowded = stored,
                 Err(e) => {
                     tracing::error!("Command worker panicked: {}", e);
                 }
@@ -2091,7 +2138,13 @@ impl WsHandler {
                                         query_id,
                                         error
                                     );
-                                    return None;
+                                    return Some(Err(MykoMessage::QueryError(
+                                        myko::wire::QueryError::new(
+                                            tx_id.to_string(),
+                                            query_id.to_string(),
+                                            error,
+                                        ),
+                                    )));
                                 }
                             }
                         }
@@ -2122,12 +2175,19 @@ impl WsHandler {
                     },
                 );
             }
-            Err(error) => tracing::error!(
-                "Failed to parse query {}: {} | payload: {}",
-                query_id,
-                error,
-                serde_json::to_string(&wrapped.query).unwrap_or_default()
-            ),
+            Err(error) => {
+                tracing::error!(
+                    "Failed to parse query {}: {} | payload: {}",
+                    query_id,
+                    error,
+                    serde_json::to_string(&wrapped.query).unwrap_or_default()
+                );
+                message_context.refuse(MykoMessage::QueryError(myko::wire::QueryError::new(
+                    &*tx_id,
+                    &*query_id,
+                    format!("Failed to parse query: {error}"),
+                )));
+            }
         }
     }
 
@@ -2160,6 +2220,11 @@ impl WsHandler {
                     error,
                     serde_json::to_string(&wrapped.query).unwrap_or_default()
                 );
+                message_context.refuse(MykoMessage::QueryError(myko::wire::QueryError::new(
+                    &*tx_id,
+                    &*query_id,
+                    format!("Failed to parse query: {error}"),
+                )));
                 return;
             }
         };
@@ -2692,12 +2757,18 @@ impl WsHandler {
                             },
                         );
                     }
-                    Err(error) => tracing::error!(
-                        "Failed to parse report {}: {} | payload: {}",
-                        report_id,
-                        error,
-                        serde_json::to_string(&wrapped.report).unwrap_or_default()
-                    ),
+                    Err(error) => {
+                        tracing::error!(
+                            "Failed to parse report {}: {} | payload: {}",
+                            report_id,
+                            error,
+                            serde_json::to_string(&wrapped.report).unwrap_or_default()
+                        );
+                        let why = format!("Failed to parse report: {error}");
+                        message_context.refuse(MykoMessage::ReportError(
+                            myko::wire::ReportError::new(&*tx, &*report_id, why),
+                        ));
+                    }
                 }
             }
             MykoMessage::Event(event) => {
@@ -2850,20 +2921,31 @@ impl WsHandler {
         }
     }
 
+    /// Runs one command. Its answer is sent once what it wrote is on the
+    /// disk, without this thread: the lane is free for other commands while
+    /// the disk works or hangs.
+    ///
+    /// Returns what tells when that is, if the store is so far behind that
+    /// this connection should wait for it before its next command.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "how a command is refused, run and answered reads in one place"
+    )]
     fn execute_command_job(
         ctx: &MykoServerContext,
         deferred_tx: &mpsc::Sender<DeferredOutbound>,
         priority_tx: &mpsc::Sender<MykoMessage>,
-        drop_logger: &DropLogger,
+        drop_logger: &Arc<DropLogger>,
         client_id: Arc<str>,
         job: CommandJob,
-    ) {
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let host_id = ctx.host_id;
         let started = Instant::now();
         let queue_wait_ms = started.duration_since(job.received_at).as_millis();
         let command_id = job.command_id.clone();
 
         let mut handler_found = false;
+        let mut crowded = None;
         for registration in inventory::iter::<CommandHandlerRegistration> {
             if registration.command_id == command_id {
                 handler_found = true;
@@ -2874,6 +2956,7 @@ impl WsHandler {
                         .with_auth(job.auth.clone()),
                 );
                 let cmd_id: Arc<str> = Arc::from(command_id.clone());
+                let server = ctx;
                 let ctx = match ctx.command_context(&req, &job.command) {
                     Ok(placed) => Arc::new(placed),
                     Err(refused) => {
@@ -2886,35 +2969,47 @@ impl WsHandler {
                                 refused.to_string(),
                             )),
                         );
-                        return;
+                        return None;
                     }
                 };
                 let cmd_ctx = CommandContext::new(cmd_id, req, ctx);
                 let execute_started = Instant::now();
 
-                if let Some(auth) = &job.auth
-                    && auth
-                        .authorize(AuthorizationRequest::Execute {
+                let (result, unstored) = server.operate(|| {
+                    if let Some(auth) = &job.auth {
+                        auth.authorize(AuthorizationRequest::Execute {
                             kind: OperationKind::Command,
                             operation: &job.command_id,
                             arguments: &job.command,
                         })
-                        .is_err()
-                {
-                    return;
-                }
-                let result = match executor.execute_from_value(job.command.clone(), cmd_ctx) {
-                    Ok(response) => MykoMessage::CommandResponse(CommandResponse {
-                        response,
-                        tx: job.tx_id.to_string(),
-                    }),
-                    Err(error) => MykoMessage::CommandError(CommandError::new(
-                        job.tx_id.to_string(),
-                        command_id.clone(),
-                        error.message,
-                    )),
-                };
-                Self::send_command_result(deferred_tx, drop_logger, result);
+                        .map_err(|error| {
+                            let tx = job.tx_id.to_string();
+                            CommandError::new(tx, command_id.clone(), error.to_string())
+                        })?;
+                    }
+                    executor.execute_from_value(job.command.clone(), cmd_ctx)
+                });
+                let answered = (deferred_tx.clone(), Arc::clone(drop_logger));
+                let (tx_id, answered_id) = (job.tx_id.clone(), command_id.clone());
+                let (done, stored) = tokio::sync::oneshot::channel();
+                crowded = unstored.is_crowded().then_some(stored);
+                unstored.when_stored(move |stored| {
+                    let result = answer(result, stored, &tx_id, &answered_id);
+                    let result = match result {
+                        Ok(response) => MykoMessage::CommandResponse(CommandResponse {
+                            response,
+                            tx: tx_id.to_string(),
+                        }),
+                        Err(error) => MykoMessage::CommandError(CommandError::new(
+                            tx_id.to_string(),
+                            answered_id,
+                            error.message,
+                        )),
+                    };
+                    let (deferred_tx, drop_logger) = answered;
+                    Self::send_command_result(&deferred_tx, &drop_logger, result);
+                    drop(done);
+                });
                 let execute_ms = execute_started.elapsed().as_millis();
                 let total_ms = job.received_at.elapsed().as_millis();
                 tracing::trace!(
@@ -2956,6 +3051,7 @@ impl WsHandler {
         }
         drop(client_id);
         drop(job);
+        crowded
     }
 }
 

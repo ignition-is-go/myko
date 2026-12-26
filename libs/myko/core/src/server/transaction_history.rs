@@ -23,12 +23,15 @@ pub struct TransactionChange {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TransactionHistory {
     pub transaction_id: Arc<str>,
     pub records: Vec<EventRecord>,
     pub changes: Vec<TransactionChange>,
     pub already_undone: bool,
     pub complete: bool,
+    /// Whether a crash interrupted it, so the records are a part of it.
+    pub interrupted: bool,
     pub predates_undo_boundary: bool,
 }
 

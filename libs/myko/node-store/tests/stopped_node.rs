@@ -23,7 +23,7 @@ use common::{
 };
 use myko::{
     item::item_origin,
-    server::{EventRecord, GroupedWrite, OperationProvenance},
+    server::{EventRecord, GroupedWrite, Operation, OperationProvenance},
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
@@ -336,9 +336,13 @@ fn a_node_that_stops_in_a_group_leaves_no_part_of_it() {
             }
         });
         // The commit has every part, whether this says so or that it failed.
-        let answer = Arc::clone(&persister)
-            .persist_whole(writes.collect(), Some(("group", &"ann".into())))
-            .and_then(|stored| stored());
+        let (ended, unstored) = Operation::run(|| {
+            persister.begin_whole();
+            persister.persist_batch(writes.collect()).unwrap();
+            persister.end_whole(Some(("group", &"ann".into())))
+        });
+        ended.unwrap();
+        let answer = unstored.wait().map_err(|error| error.to_string());
         if let Err(error) = &answer {
             assert!(error.contains("an earlier call failed"), "{error}");
             let held = common::changed_ids(&control.records());
@@ -363,6 +367,39 @@ fn a_node_that_stops_in_a_group_leaves_no_part_of_it() {
         drop(store);
         std::fs::remove_dir_all(&path).unwrap();
     }
+}
+
+/// The grant ends while a long batch is built, and that stops the node. What
+/// is built before is not built again.
+#[test]
+fn a_batch_that_is_built_in_two_tries_has_each_write_once() {
+    const COUNT: usize = 10_000;
+    let (store, control, path, ends, _release) = before_the_end("node-stops-in-batch", |_, _| {});
+    let persister = store.persister();
+    // The same value again would change nothing, so each row has two.
+    let ids: Vec<_> = (0..COUNT * 2).map(|at| format!("b{}", at / 2)).collect();
+    let writes = ids.iter().enumerate().map(|(at, id)| GroupedWrite {
+        record: EventRecord {
+            event: titled(id, if at % 2 == 0 { "one" } else { "two" }),
+            provenance: None,
+        },
+        preview: None,
+    });
+    let writes: Vec<_> = writes.collect();
+    control.set(|disk| disk.reads_left = Some(0));
+    let early = 200;
+    until("the time did not come", || now().0 + early >= ends.0);
+    persister.persist_batch(writes).unwrap();
+    until("the node did not stop", || store.status().failure.is_some());
+    control.set(|disk| disk.reads_left = None);
+    until("the store did not go on", || store.flush().is_ok());
+    let held = common::changed_ids(&control.records());
+    let held: Vec<_> = held.into_iter().filter(|id| id.starts_with('b')).collect();
+    assert_eq!(held.len(), ids.len());
+    assert!(held == ids, "not in their order");
+    store.close().unwrap();
+    drop((persister, store));
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 /// The random group id of every change in the store's own chain.

@@ -32,8 +32,8 @@ use myko::{
         AuthError, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Authorizer, Principal,
         PrincipalKind,
     },
-    command::{CommandContext, CommandError},
-    entities::undo::undo_latest_matching,
+    command::{CommandContext, CommandError, CommandHandler as _},
+    entities::undo::UndoTransaction,
     graph::EntityRef,
     prelude::{AnyItem, EventPublishing as _, Eventable, ToValue as _},
     request::RequestContext,
@@ -43,7 +43,7 @@ use myko::{
         MutationRewriterRegistration, MutationValidatorRegistration, MykoServerContext,
         MykoServerRuntime, NotLoaded, OperationProvenance, PartitionKey, PartitionSchema,
         PeerRowsShown, PersistError, ProposedState, RelationshipManager, SagaEvent,
-        TransactionChange, TransactionHistory, UserTransaction,
+        TransactionChange, TransactionHistory,
         persister::{Persister, PersisterRouter},
     },
     store::StoreRegistry,
@@ -114,8 +114,17 @@ pub mod folder {
 pub mod paper {
     use myko::prelude::*;
 
-    #[myko_item(undoable)]
+    #[myko_item]
     pub struct PwPaper {
+        pub text: String,
+    }
+}
+
+pub mod sheet {
+    use myko::prelude::*;
+
+    #[myko_item(undoable)]
+    pub struct PwSheet {
         pub text: String,
     }
 }
@@ -203,6 +212,7 @@ use plan::PwPlan;
 use project::{GetAllPwProjects, GetPwProjectsByQuery, PwProject, PwProjectQuery};
 use room::PwRoom;
 use seat::PwSeat;
+use sheet::PwSheet;
 
 const PROJECT: &str = PwProject::ENTITY_NAME_STATIC;
 const NOTE: &str = PwNote::ENTITY_NAME_STATIC;
@@ -1114,88 +1124,89 @@ impl Authorizer for Anyone {
     }
 }
 
-/// Stops a thread until the test lets it go on, and tells the test.
-struct Stop {
-    reached: mpsc::SyncSender<()>,
+/// A store that keeps a history. It lets the test act when an undo writes.
+struct Keeps {
+    writes: mpsc::SyncSender<()>,
     go_on: Mutex<mpsc::Receiver<()>>,
 }
 
-impl Stop {
-    fn new() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
-        let (reached, reaching) = mpsc::sync_channel(1);
-        let (release, go_on) = mpsc::channel();
-        let go_on = Mutex::new(go_on);
-        (Self { reached, go_on }, reaching, release)
+impl Persister for Keeps {
+    fn persist(&self, _: MEvent) -> Result<(), PersistError> {
+        Ok(())
     }
 
-    fn wait(&self) {
-        self.reached.send(()).expect("the test waits");
+    fn supports_provenance(&self) -> bool {
+        true
+    }
+
+    fn history_identity(&self) -> Option<String> {
+        Some("kept".into())
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Only an undo begins a whole. It compared the rows before.
+    fn begin_whole(&self) {
+        self.writes.send(()).expect("the test waits");
         self.go_on.lock().recv().expect("the test lets it go on");
     }
 }
 
-/// A history with one transaction, in which alice made the paper `mine`. An
-/// undo that reads it stops.
-struct History(Stop);
+/// The change of one row by alice, which the first read gives and lets the
+/// test act then. Each later one also has a newer change of that row.
+struct History {
+    before: Option<PwSheet>,
+    last: Option<PwSheet>,
+    count: Arc<AtomicU64>,
+    reads: mpsc::SyncSender<()>,
+    go_on: Mutex<mpsc::Receiver<()>>,
+}
 
 impl HistoryReplayProvider for History {
     fn history_identity(&self) -> Option<String> {
-        Some("one".into())
+        Some("kept".into())
     }
 
     fn transaction_exists(&self, _tx: &str) -> Result<bool, String> {
         Ok(false)
     }
 
-    fn user_transaction_page(
-        &self,
-        _user: &myko::identity::UserId,
-        before_first_id: Option<i64>,
-        _limit: usize,
-    ) -> Result<Vec<UserTransaction>, String> {
-        self.0.wait();
-        let transaction = UserTransaction {
-            transaction_id: "make".into(),
-            first_id: 1,
-        };
-        Ok(Vec::from_iter(
-            before_first_id.is_none().then_some(transaction),
-        ))
-    }
-
-    fn user_transaction_history(
-        &self,
-        user: &myko::identity::UserId,
-        tx: &str,
-        _ignored: &[Arc<str>],
-    ) -> Result<TransactionHistory, String> {
-        let mut event = set(&paper("mine"));
-        event.tx = tx.into();
+    fn transaction_history(&self, tx: &str) -> Result<TransactionHistory, String> {
+        let is_first = self.count.fetch_add(1, Ordering::SeqCst) == 0;
+        if is_first {
+            self.reads.send(()).expect("the test waits");
+            self.go_on.lock().recv().expect("the test lets it go on");
+        }
+        let removed = || del(PwSheet::ENTITY_NAME_STATIC, "s");
+        let last = self.last.as_ref().map_or_else(removed, set);
         let provenance = OperationProvenance {
             request_tx: tx.into(),
-            actor_user_id: Some(user.clone()),
+            actor_user_id: Some("alice".into()),
             undo_of_tx: None,
             unverified_client_id: None,
-            command_id: "Make".into(),
+            command_id: "Write".into(),
             lineage: Vec::new(),
         };
         Ok(TransactionHistory {
             transaction_id: tx.into(),
             records: vec![EventRecord {
-                event: event.clone(),
+                event: last.clone(),
                 provenance: Some(provenance),
             }],
             changes: vec![TransactionChange {
-                key: HistoryEntityKey::new(PAPER, "mine"),
-                before: None,
-                last: event,
+                key: HistoryEntityKey::new(PwSheet::ENTITY_NAME_STATIC, "s"),
+                before: self.before.as_ref().map(set),
+                last,
                 last_id: 1,
-                latest_id: 1,
-                has_conflict: false,
+                latest_id: if is_first { 1 } else { 2 },
+                has_conflict: !is_first,
                 blocking_record: None,
             }],
             already_undone: false,
             complete: true,
+            interrupted: false,
             predates_undo_boundary: false,
         })
     }
@@ -1209,48 +1220,50 @@ impl HistoryReplayProvider for History {
     }
 }
 
-/// A store that stops when it takes the removal of a paper.
-struct StopsAtRemoval(Stop);
-
-impl Persister for StopsAtRemoval {
-    fn history_identity(&self) -> Option<String> {
-        Some("one".into())
-    }
-
-    fn persist(&self, event: MEvent) -> Result<(), PersistError> {
-        if &*event.item_type == PAPER && event.change_type == MEventType::DEL {
-            self.0.wait();
-        }
-        Ok(())
-    }
-
-    fn persist_record(&self, record: EventRecord) -> Result<(), PersistError> {
-        self.persist(record.event)
-    }
-
-    fn supports_provenance(&self) -> bool {
-        true
-    }
-
-    fn wants_undo_preview(&self) -> bool {
-        true
-    }
-
-    fn flush(&self) -> Result<(), String> {
-        Ok(())
+fn sheet(id: &str, text: &str) -> PwSheet {
+    PwSheet {
+        id: id.into(),
+        text: text.into(),
     }
 }
 
-/// An undo reads the history while everybody writes, and looks again at what
-/// it changes once it holds it. Rows of peers wait only for the latter.
-#[test]
-fn a_checked_undo_keeps_rows_of_peers_out_while_it_compares_and_writes() {
-    let _serial = SERIAL.lock();
-    let (reads, reading, read) = Stop::new();
-    let (writes, writing, written) = Stop::new();
-    let store = Arc::new(StopsAtRemoval(writes));
-    let (ctx, _sagas) = context_with(store, Some(Arc::new(History(reads))));
-    ctx.set(&paper("mine")).expect("set");
+/// An undo that alice asked for, and where it stops for the test.
+struct Undoing {
+    ctx: MykoServerContext,
+    undone: flume::Receiver<Result<(), String>>,
+    reads: Arc<AtomicU64>,
+    reading: mpsc::Receiver<()>,
+    read_on: mpsc::Sender<()>,
+    writing: mpsc::Receiver<()>,
+    write_on: mpsc::Sender<()>,
+}
+
+/// The longest a test waits for something that must happen.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// Alice changed the sheet `s` from `before` to `last`, and undoes that.
+fn undoing(before: Option<PwSheet>, last: Option<&PwSheet>) -> Undoing {
+    let (reads, reading) = mpsc::sync_channel(1);
+    let (read_on, go_on) = mpsc::channel();
+    let count = Arc::new(AtomicU64::new(0));
+    let history = History {
+        before,
+        last: last.cloned(),
+        count: Arc::clone(&count),
+        reads,
+        go_on: Mutex::new(go_on),
+    };
+    let (writes, writing) = mpsc::sync_channel(1);
+    let (write_on, go_on) = mpsc::channel();
+    let keeps = Keeps {
+        writes,
+        go_on: Mutex::new(go_on),
+    };
+    let (ctx, _sagas) = context_with(Arc::new(keeps), Some(Arc::new(history)));
+    let peers = ctx.peer_rows();
+    if let Some(last) = last {
+        peers.show(&[set(last)], |_, _| false).expect("show");
+    }
     let identity = AuthenticatedIdentity {
         user_id: Some("alice".into()),
         principal: Principal {
@@ -1267,28 +1280,91 @@ fn a_checked_undo_keeps_rows_of_peers_out_while_it_compares_and_writes() {
     let request = RequestContext::from_client("undo".into(), "client".into(), ctx.host_id)
         .with_auth(Some(AuthSession::new(identity, Arc::new(Anyone))));
     let command = CommandContext::new("Undo".into(), Arc::new(request), Arc::new(ctx.clone()));
-    let limit = Duration::from_secs(10);
-    let show = |id: &str| {
-        let (peers, row) = (ctx.peer_rows(), set(&paper(id)));
-        let (shown, done) = mpsc::channel();
-        std::thread::spawn(move || shown.send(peers.show(&[row], |_, _| false).is_ok()));
-        done
-    };
-    std::thread::scope(|scope| {
-        let undo = scope.spawn(|| undo_latest_matching(command, |_, _| Ok(true)));
-        reading.recv_timeout(limit).expect("the undo reads");
-        let early = show("a").recv_timeout(limit);
-        read.send(()).expect("the undo waits");
-        writing.recv_timeout(limit).expect("the undo writes");
-        let late = show("b");
-        let kept_out = late.recv_timeout(Duration::from_millis(200)).is_err();
-        let there = has(&ctx, PAPER, "b");
-        written.send(()).expect("the undo waits");
-        assert_eq!(early, Ok(true), "a row waited for a read");
-        assert!(kept_out && !there, "a row came in the middle of an undo");
-        let undone = undo.join().expect("undo").expect("undo").expect("one");
-        assert_eq!(undone.events_applied, 1);
-        assert_eq!(late.recv_timeout(limit), Ok(true));
+    let (done, undone) = flume::bounded(1);
+    std::thread::spawn(move || {
+        let undo = UndoTransaction {
+            transaction_id: "t".into(),
+        };
+        let undo = undo.execute(command);
+        drop(done.send(undo.map(drop).map_err(|error| error.message)));
     });
-    assert!(!has(&ctx, PAPER, "mine") && has(&ctx, PAPER, "a") && has(&ctx, PAPER, "b"));
+    Undoing {
+        ctx,
+        undone,
+        reads: count,
+        reading,
+        read_on,
+        writing,
+        write_on,
+    }
+}
+
+impl Undoing {
+    /// Shows `rows` on another thread.
+    fn show(&self, rows: Vec<MEvent>) -> flume::Receiver<PeerRowsShown> {
+        let peers = self.ctx.peer_rows();
+        let (done, shown) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let result = peers.show(&rows, |_, _| false).expect("show");
+            drop(done.send(result));
+        });
+        shown
+    }
+
+    fn text(&self) -> Option<String> {
+        let sheet = self.ctx.entity_snapshot::<PwSheet>(&"s".into())?;
+        Some(sheet.text.clone())
+    }
+}
+
+#[test]
+fn a_checked_undo_lets_rows_of_peers_in_while_it_reads_and_not_while_it_writes() {
+    let _serial = SERIAL.lock();
+    let undo = undoing(Some(sheet("s", "old")), Some(&sheet("s", "new")));
+    undo.reading.recv_timeout(LIMIT).expect("the undo reads");
+    let shown = undo.show(vec![set(&paper("a"))]).recv_timeout(LIMIT);
+    assert_eq!(shown.expect("it waits for the undo").shown, 1);
+    undo.read_on.send(()).expect("the undo waits");
+
+    undo.writing.recv_timeout(LIMIT).expect("the undo writes");
+    let shown = undo.show(vec![set(&sheet("s", "peer"))]);
+    let early = shown.recv_timeout(Duration::from_millis(200));
+    let text = undo.text();
+    undo.write_on.send(()).expect("the undo waits");
+    assert!(
+        early.is_err() && text.as_deref() == Some("new"),
+        "a row came in the middle of an undo"
+    );
+    assert_eq!(undo.undone.recv_timeout(LIMIT), Ok(Ok(())));
+    assert_eq!(shown.recv_timeout(LIMIT).expect("shown").shown, 1);
+    assert_eq!(undo.text().as_deref(), Some("peer"));
+    // The other paper was no reason to read again.
+    assert_eq!(undo.reads.load(Ordering::SeqCst), 1);
+}
+
+/// The rows in memory cannot tell the undo that a peer wrote the value that
+/// was there. The history can, so the undo has to read it again.
+#[test]
+fn a_checked_undo_reads_again_when_a_peer_wrote_its_row_while_it_read() {
+    let _serial = SERIAL.lock();
+    let (old, new) = (sheet("s", "old"), sheet("s", "new"));
+    let cases = [
+        (Some(old.clone()), Some(new.clone()), set(&new)),
+        (None, Some(new.clone()), set(&new)),
+        (Some(old), None, del(PwSheet::ENTITY_NAME_STATIC, "s")),
+    ];
+    for (before, last, peer) in cases {
+        let text = last.as_ref().map(|sheet| sheet.text.clone());
+        let undo = undoing(before, last.as_ref());
+        undo.reading.recv_timeout(LIMIT).expect("the undo reads");
+        let shown = undo.show(vec![peer]).recv_timeout(LIMIT).expect("shown");
+        assert_eq!((shown.shown, shown.unchanged), (0, 1));
+        undo.read_on.send(()).expect("the undo waits");
+        undo.write_on.send(()).expect("the undo is there");
+        let undone = undo.undone.recv_timeout(LIMIT).expect("the undo ends");
+        let error = undone.expect_err("it undid what a peer wrote");
+        assert!(error.contains("conflicts with later edits"), "{error}");
+        assert_eq!(undo.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(undo.text(), text);
+    }
 }

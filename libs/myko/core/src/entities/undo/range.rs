@@ -2,9 +2,9 @@
 use super::{
     Around, UndoReadContext, checked, contains_undoable_changes,
     ensured::{Ensured, Reversed},
-    failure, fresh, fresh_history,
+    failure, fresh, fresh_history, is_at_rest,
     keyed::Keyed,
-    prepare_changes_with, user_not_busy, validate_target, write,
+    prepare_changes_with, validate_target, write,
 };
 use crate::{
     command::{CommandContext, CommandError, CommandHandler},
@@ -12,7 +12,8 @@ use crate::{
     item::AnyItem,
     prelude::*,
     server::{
-        HistoryEntityKey, HistoryReplayProvider, MykoServerContext, Replacement, TransactionHistory,
+        HistoryEntityKey, HistoryReplayProvider, MykoServerContext, Replacement,
+        TransactionHistory, aside,
     },
     store::transactions::Watch,
 };
@@ -32,6 +33,7 @@ pub struct UndoConflict {
     pub created_at: Arc<str>,
 }
 #[myko_report_output]
+#[allow(clippy::struct_excessive_bools)]
 pub struct UndoLogEntry {
     pub transaction_id: Arc<str>,
     pub first_id: i64,
@@ -40,6 +42,10 @@ pub struct UndoLogEntry {
     pub created_at: Arc<str>,
     pub entity_types: Vec<Arc<str>>,
     pub entities_changed: usize,
+    /// Whether a crash interrupted it. Then this is what it wrote until then,
+    /// and nobody was told that it was done.
+    #[serde(default)]
+    pub interrupted: bool,
     #[serde(default)]
     pub entity_diffs: Arc<Vec<super::UndoEntityDiff>>,
     #[serde(default)]
@@ -237,6 +243,7 @@ fn log_entry(
             .unwrap_or_default(),
         entity_types: kinds,
         entities_changed: history.changes.len(),
+        interrupted: history.interrupted,
         entity_diffs: Arc::new(Vec::new()),
         diffs_complete: false,
         validation_deferred: false,
@@ -259,8 +266,14 @@ pub fn undo_log_matching(
     // It keeps nobody from writing. An undo checks all of it again.
     let server = ctx.__server_ctx().root();
     let watch = server.registry.transactions.watch();
-    server.flush_history_writes().map_err(|e| failure(ctx, e))?;
-    let histories = candidates(ctx, limit, &mut matches)?;
+    fresh::settle(ctx)?;
+    let (histories, ensured, keyed) = aside(|| {
+        let histories = candidates(ctx, limit, &mut matches)?;
+        let all: Vec<_> = histories.iter().map(|(_, history)| history).collect();
+        let ensured = Ensured::read(ctx, &all)?;
+        let keyed = Keyed::read(ctx, &all)?;
+        Ok((histories, ensured, keyed))
+    })?;
     let next_before = (histories.len() == limit)
         .then(|| histories.last().map(|(id, _)| *id))
         .flatten();
@@ -268,9 +281,6 @@ pub fn undo_log_matching(
         .iter()
         .map(|(_, history)| history.transaction_id.clone())
         .collect();
-    let all: Vec<_> = histories.iter().map(|(_, history)| history).collect();
-    let ensured = Ensured::read(ctx, &all)?;
-    let keyed = Keyed::read(ctx, &all)?;
     let mut overlay = Overlay::new();
     let mut hard_error: Option<String> = None;
     let mut entries = Vec::new();
@@ -321,53 +331,56 @@ pub fn undo_range_matching(
             .map(|(_, history)| &history.transaction_id)
             .eq(ids)
     };
-    fresh::act_on(
-        ctx,
-        || user_not_busy(ctx, &user),
-        || {
-            let histories = candidates(ctx, ids.len(), &mut matches)?;
-            let around = Around::read(
-                ctx,
-                &histories
-                    .iter()
-                    .map(|(_, history)| history)
-                    .collect::<Vec<_>>(),
-            )?;
-            Ok((histories, around))
-        },
-        |(histories, around)| fresh::Relies {
-            histories: histories.iter().map(|(_, history)| history).collect(),
-            around: Some(around),
-            // Another selection is refused, whatever was written since.
-            latest_of: is_selection(histories).then(|| user.clone()),
-        },
-        |(histories, around)| {
-            if !is_selection(&histories) {
-                return Err(failure(
+    fresh::stored(ctx, || {
+        fresh::act_on(
+            ctx,
+            || is_at_rest(ctx, &user),
+            || {
+                let histories = candidates(ctx, ids.len(), &mut matches)?;
+                let around = Around::read(
                     ctx,
-                    "Undo history changed. Refresh the log and select the range again.",
-                ));
-            }
-            let server = ctx.__server_ctx();
-            let mut overlay = Overlay::new();
-            let mut reversed = Vec::new();
-            for (_, history) in &histories {
-                let count = extend(ctx, server, history, &mut overlay, None)?;
-                reversed.push((history.transaction_id.clone(), count));
-            }
-            let undone = Reversed {
-                ensured: &around.ensured,
-                keyed: &around.keyed,
-                transactions: ids,
-            };
-            let changes = changes(server, &overlay, undone);
-            let result = UndoBatchResult {
-                transactions_undone: ids.len(),
-                entities_changed: changes.upserts.len().saturating_add(changes.deletes.len()),
-                lost: around.lost.after(&changes),
-            };
-            let plan = checked(ctx, changes, undone, Some(ctx.__write_authority()))?;
-            Ok((result, write(ctx, &user, plan, &reversed)?))
-        },
-    )
+                    &histories
+                        .iter()
+                        .map(|(_, history)| history)
+                        .collect::<Vec<_>>(),
+                )?;
+                Ok((histories, around))
+            },
+            |(histories, around)| fresh::Relies {
+                histories: histories.iter().map(|(_, history)| history).collect(),
+                around: Some(around),
+                // Another selection is refused, whatever was written since.
+                latest_of: is_selection(histories).then(|| user.clone()),
+            },
+            |(histories, around)| {
+                if !is_selection(&histories) {
+                    return Err(failure(
+                        ctx,
+                        "Undo history changed. Refresh the log and select the range again.",
+                    ));
+                }
+                let server = ctx.__server_ctx();
+                let mut overlay = Overlay::new();
+                let mut reversed = Vec::new();
+                for (_, history) in &histories {
+                    let count = extend(ctx, server, history, &mut overlay, None)?;
+                    reversed.push((history.transaction_id.clone(), count));
+                }
+                let undone = Reversed {
+                    ensured: &around.ensured,
+                    keyed: &around.keyed,
+                    transactions: ids,
+                };
+                let changes = changes(server, &overlay, undone);
+                let result = UndoBatchResult {
+                    transactions_undone: ids.len(),
+                    entities_changed: changes.upserts.len().saturating_add(changes.deletes.len()),
+                    lost: around.lost.after(&changes),
+                };
+                let plan = checked(ctx, changes, undone, Some(ctx.__write_authority()))?;
+                write(ctx, &user, plan, &reversed)?;
+                Ok(result)
+            },
+        )
+    })
 }

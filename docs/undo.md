@@ -35,7 +35,7 @@ Three limits are known:
 
 ## Rows of other nodes
 
-`PeerRows::show` puts a shared row of another node into memory. No undo changes or removes such a row. One that depends on a row whose creation is undone refuses the undo as a newer dependent. One that replaced or removed what the transaction wrote refuses it too, because no recorded edit left the value that is there. An undo goes over a peer's row only when that has the same value as the transaction left. Such rows can come in while an undo reads the history. They wait while it compares and writes, so it sees every one that came before.
+`PeerRows::show` puts a shared row of another node into memory. No undo changes or removes such a row. One that depends on a row whose creation is undone refuses the undo as a newer dependent. One that replaced or removed what the transaction wrote refuses it too, because no recorded edit left the value that is there. An undo goes over a peer's row only when that has the same value as the transaction left and the history does not hold it. Such rows can come in while an undo reads the history, and it reads again when one of them is a row that it relies on. They wait while it compares and writes.
 
 The history of a node's journal reads one chain. While the journal holds entries of another node, it answers nothing, and every undo is refused.
 
@@ -47,9 +47,18 @@ An undo of deletions asks the history once for each type that lost rows, from th
 
 The undo log is maintained in memory as a bounded live list with field-level diffs cached from committed mutations, so read-only history previews update without replaying the event store. `UndoHistoryBoundary` marks where history becomes durable after startup migrations; transactions before the boundary are not offered for undo.
 
+## What an undo waits for
+
+An undo reads what is on the disk. So it first waits until every command that
+wrote before it is at its end and stored, and it holds up nobody meanwhile. It
+then looks whether somebody changed what it read, and reads again if so. The
+predicate of `undo_range_matching` and `undo_latest_matching` can therefore run
+more than once for one transaction, and runs while others write.
+
 ## What a crash leaves
 
-An undo hands its events, its receipt and its end to the store as one group,
-with `Persister::persist_whole`. A store that can commit the group in one step
-leaves all of it or none after a crash. The default writes the events one by
-one, so there a crash can leave a part. The PostgreSQL store uses the default.
+An undo hands its events, its receipt and its end to the store as one whole,
+between `Persister::begin_whole` and `Persister::end_whole`. A store that can
+commit the whole in one step leaves all of it or none after a crash. By default
+these do nothing and the events are written one by one, so there a crash can
+leave a part. The PostgreSQL store uses the default.

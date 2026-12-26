@@ -9,7 +9,8 @@
 //! it does in memory.
 //!
 //! Lock order: root's gates, the topology, the partitions' gates by key, the
-//! stripes of routed rows.
+//! stripes of routed rows, and then the third and later ones of
+//! `StoreRegistry::in_order`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
