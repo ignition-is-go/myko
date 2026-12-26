@@ -88,19 +88,22 @@ fn a_run_that_brings_nothing_costs_what_its_replies_cost() -> Outcome {
     let ask = w.mesh.node(b)?.ask(&mut walk, ROOM)?.ok_or("no ask")?;
     let ask = Ask::decode(&ask)?;
     let (reply, _) = w.mesh.node_mut(a)?.serve_on(&asker, &ask, ROOM)?;
-    let (mut went_on, mut asked) = (0, 0);
+    let (mut went_on, mut by_hand) = (0, 0);
     for _ in 0..100 {
         w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
         if let Some(end) = walk.end() {
             assert_eq!(end, End::Fault(Fault::NothingBelieved));
-            assert!(went_on > asked, "{went_on} by themselves, {asked} asked");
+            assert!(
+                went_on > by_hand,
+                "{went_on} by themselves, {by_hand} by_hand"
+            );
             return Ok(());
         }
         if w.mesh.node(b)?.ask_on(&mut walk)?.is_some() {
             went_on += 1;
         } else {
             w.mesh.node(b)?.ask(&mut walk, ROOM)?.ok_or("no ask")?;
-            asked += 1;
+            by_hand += 1;
         }
     }
     Err(format!("{went_on} by themselves and no end").into())
