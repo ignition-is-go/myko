@@ -195,6 +195,46 @@ impl Frame {
     ///
     /// Refuses bytes that are not a frame of a known kind in its one form.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let (mut frame, size) = Self::read(bytes)?;
+        if let Some(body) = frame.body() {
+            let from = bytes.len().saturating_sub(size);
+            body.extend_from_slice(bytes.get(from..).unwrap_or_default());
+        }
+        Ok(frame)
+    }
+
+    /// The same of bytes that nobody needs any more. A long message is not
+    /// held twice this way.
+    pub(crate) fn decode_whole(mut bytes: Vec<u8>) -> Result<Self, Malformed> {
+        let (mut frame, size) = Self::read(&bytes)?;
+        if let Some(body) = frame.body() {
+            bytes.drain(..bytes.len().saturating_sub(size));
+            *body = bytes;
+        }
+        Ok(frame)
+    }
+
+    /// What the frame ends with, when that can be long.
+    const fn body(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Self::Ask { body, .. }
+            | Self::Tell { body, .. }
+            | Self::Part { bytes: body, .. }
+            | Self::Answer {
+                outcome: Outcome::Body(body) | Outcome::Run { reply: body, .. },
+                ..
+            } => Some(body),
+            _ => None,
+        }
+    }
+
+    /// Reads all but what it ends with, and says how long that is.
+    fn read(bytes: &[u8]) -> Result<(Self, usize), Malformed> {
+        let mut size = 0;
+        let mut last = |bytes: &[u8]| {
+            size = bytes.len();
+            Vec::new()
+        };
         let (kind, mut reader) = Reader::any(bytes)?;
         let frame = match kind {
             HELLO => Self::Hello(Hello {
@@ -218,18 +258,18 @@ impl Frame {
             ASK => Self::Ask {
                 id: reader.u64("the id")?,
                 kind: reader.text("the kind of the ask")?.to_owned(),
-                body: reader.bytes("the ask")?.to_vec(),
+                body: last(reader.bytes("the ask")?),
             },
             ANSWER => Self::Answer {
                 id: reader.u64("the id")?,
                 outcome: match reader.tag("the outcome")? {
-                    1 => Outcome::Body(reader.bytes("the answer")?.to_vec()),
+                    1 => Outcome::Body(last(reader.bytes("the answer")?)),
                     2 => Outcome::UnknownKind,
                     3 => Outcome::TooLong(reader.u64("the size")?),
                     4 => Outcome::Later(reader.u64("the wait")?),
                     5 => Outcome::Run {
                         next: fixed(&mut reader, "the next ask")?,
-                        reply: reader.bytes("the reply")?.to_vec(),
+                        reply: last(reader.bytes("the reply")?),
                     },
                     6 => Outcome::Over,
                     tag => {
@@ -242,11 +282,11 @@ impl Frame {
             },
             TELL => Self::Tell {
                 kind: reader.text("the kind of the message")?.to_owned(),
-                body: reader.bytes("the message")?.to_vec(),
+                body: last(reader.bytes("the message")?),
             },
             PART => Self::Part {
                 left: reader.u64("what is left")?,
-                bytes: reader.bytes("the part")?.to_vec(),
+                bytes: last(reader.bytes("the part")?),
             },
             HEARING => {
                 let mut came = Each::default();
@@ -260,10 +300,10 @@ impl Frame {
                 ask: reader.u64("the id")?,
                 space: reader.u64("the size of a reply")?,
             },
-            kind => return Ok(Self::Unknown(kind.to_owned())),
+            kind => return Ok((Self::Unknown(kind.to_owned()), 0)),
         };
         reader.finish()?;
-        Ok(frame)
+        Ok((frame, size))
     }
 }
 

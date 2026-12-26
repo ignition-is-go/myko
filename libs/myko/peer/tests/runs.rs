@@ -15,7 +15,8 @@ use myko_entry::{
     Signer as _, Statement, Unverified,
 };
 use myko_peer::{
-    About, Channel, Closing, Event, Frame, Limit, Options, Out, Outcome as Given, Released, kind,
+    About, Channel, Closing, Event, Frame, Limit, Options, Out, Outcome as Given, Released,
+    Setting, kind,
 };
 use myko_proof_slice::relaxed;
 
@@ -181,14 +182,15 @@ fn one_ask_brings_all_the_replies() -> Outcome {
 fn a_reply_names_the_ask_that_the_next_one_answers() -> Outcome {
     let (mut net, _, ask) = source(small(), 30)?;
     let key = net.key(1)?;
-    let mut coming = Some(Ask::decode(&ask)?);
-    let first = give(&mut net, &run(1, &ask))?;
+    let ask = Ask::decode(&ask)?;
+    let node = net.hub(0)?;
+    let mut coming = Some(node.local(|node| node.serve_on(&key, &ask, 1500))??);
+    let first = give(&mut net, &run(1, &ask.encode()))?;
     let all = whole_run(&mut net, first)?;
     assert!(all.len() > 5, "{}", all.len());
     for given in all {
-        let ask = coming.take().ok_or("more than there is")?;
+        let (reply, then) = coming.take().ok_or("more than there is")?;
         let node = net.hub(0)?;
-        let (reply, then) = node.local(|node| node.serve_on(&key, &ask, 1500))??;
         match given {
             Given::Run {
                 reply: got,
@@ -197,7 +199,7 @@ fn a_reply_names_the_ask_that_the_next_one_answers() -> Outcome {
                 assert_eq!(got, reply);
                 let then = then.ok_or("it goes on")?;
                 assert_eq!(digest, then.digest());
-                coming = Some(then);
+                coming = Some(node.local(|node| node.serve_next(&key, then, 1500))??);
             }
             Given::Body(got) => {
                 assert_eq!(got, reply);
@@ -599,11 +601,18 @@ fn a_run_that_goes_elsewhere_is_left() -> Outcome {
     let coming = coming.ok_or("it goes on")?;
     let (second, _) = net
         .hub(0)?
-        .local(|node| node.serve_on(&key, &coming, 1500))??;
+        .local(|node| node.serve_next(&key, coming, 1500))??;
     let outcome = Given::Run {
         reply,
         next: [0; 32],
     };
+    let given = given_in(
+        &Frame::Answer {
+            id,
+            outcome: outcome.clone(),
+        }
+        .encode(),
+    );
     let hub = net.hub(1)?;
     let released = hand.give(hub, &Frame::Answer { id, outcome });
     assert!(frames(&released).contains(&Frame::Enough(id)));
@@ -613,18 +622,12 @@ fn a_run_that_goes_elsewhere_is_left() -> Outcome {
         return Err(format!("{} asks", own.len()).into());
     };
     assert_ne!(*other, id);
-    // It lists what it was given, and its own chain too.
-    let (
-        Ask::Entries {
-            root, tips: own, ..
-        },
-        Ask::Entries { tips: given, .. },
-    ) = (Ask::decode(body)?, coming)
-    else {
+    // It lists what it was given.
+    let Ask::Entries { root, tips, .. } = Ask::decode(body)? else {
         return Err("another ask".into());
     };
     assert_eq!(root, project);
-    assert!(!given.is_empty() && given.iter().all(|tip| own.contains(tip)));
+    assert!(tips.iter().any(|(_, tip)| given.contains(tip)));
     // One that was on its way.
     let held = hub.known_front(&project)?;
     let outcome = Given::Run {
@@ -691,11 +694,17 @@ fn a_run_that_repeats_itself_is_not_taken_for_ever() -> Outcome {
     Err("it is taken for ever".into())
 }
 
-/// A source that was told to stop, and goes on all the same. Its replies are
-/// nothing to this node, so they do not put off the end of the ask.
+/// A source that was told to stop, and goes on all the same. It may send what
+/// it may have had on its way, and nothing after that.
 #[test]
 fn a_run_that_was_left_does_not_go_on_for_ever() -> Outcome {
-    let (mut net, hand, key, _, (id, ask)) = asker(60)?;
+    let most = 20_000;
+    let few = Options {
+        whole_bytes: most,
+        frame_bytes: most,
+        ..small()
+    };
+    let (mut net, hand, key, _, (id, ask)) = asker_with(few, 60, "source")?;
     let (reply, _) = net
         .hub(0)?
         .local(|node| node.serve_on(&key, &ask, 1500))??;
@@ -710,10 +719,11 @@ fn a_run_that_was_left_does_not_go_on_for_ever() -> Outcome {
     let mut own = asks(&hand.give(hub, &run));
     // Those that the peer left open before this one.
     own.extend((0..id).map(|id| (id, String::new(), Vec::new())));
-    let limit = options().answer_ms;
+    let size = run.encode().len();
+    let mut came = 0;
     let held = net.stored(1)?;
     let hub = net.hub(1)?;
-    for now in (1..2 * limit).step_by(1000) {
+    for now in (1..1_000_000).step_by(1000) {
         // All else is answered as it should be.
         while let Some((id, kind, _)) = own.pop() {
             let outcome = match kind.as_str() {
@@ -723,18 +733,160 @@ fn a_run_that_was_left_does_not_go_on_for_ever() -> Outcome {
             let answer = Frame::Answer { id, outcome };
             own.extend(asks(&hand.give_at(hub, &answer, now)));
         }
-        own.extend(asks(&hand.give_at(hub, &run, now)));
-        hub.tick(now);
-        let released = hub.release(now);
+        let released = hand.give_at(hub, &run, now);
         own.extend(asks(&released));
-        if let [why] = closed(&released).as_slice() {
-            assert_eq!(*why, Closing::Silent);
-            assert!(now >= limit, "too early, at {now}");
+        let ends = closed(&released);
+        hub.tick(now);
+        own.extend(asks(&hub.release(now)));
+        came += size;
+        if let [why] = ends.as_slice() {
+            assert_eq!(*why, Closing::Unasked);
+            assert!(came > most, "too early, after {came} bytes");
+            assert!(came <= most + 3 * size, "too late, after {came} bytes");
             assert_eq!(net.stored(1)?, held, "it kept what it passed over");
             return Ok(());
         }
     }
     Err("it goes on for ever".into())
+}
+
+/// A source on a slow line had a reply on its way when it was told to stop.
+/// The parts of it go on to come, one each five seconds, for longer than an ask
+/// may take without a sign.
+#[test]
+fn a_slow_line_may_finish_the_reply_that_it_had_begun() -> Outcome {
+    let (mut net, hand, key, _, (id, ask)) = asker(60)?;
+    let (first, coming) = net
+        .hub(0)?
+        .local(|node| node.serve_on(&key, &ask, 1500))??;
+    let coming = coming.ok_or("it goes on")?;
+    let (second, _) = net
+        .hub(0)?
+        .local(|node| node.serve_next(&key, coming, 1500))??;
+    let hub = net.hub(1)?;
+    let given = |reply| Frame::Answer {
+        id,
+        outcome: Given::Run {
+            reply,
+            next: [0; 32],
+        },
+    };
+    let released = hand.give(hub, &given(first));
+    assert!(frames(&released).contains(&Frame::Enough(id)));
+    let mut waiting = asks(&released);
+    waiting.extend((0..id).map(|id| (id, String::new(), Vec::new())));
+    let whole = given(second).encode();
+    let mut left = whole.len();
+    let mut now = 1;
+    for part in whole.chunks(whole.len().div_ceil(20)) {
+        now += 5000;
+        left -= part.len();
+        // The other asks are answered in time.
+        while let Some((id, kind, _)) = waiting.pop() {
+            let outcome = match kind.as_str() {
+                kind::NEWS => Given::Body(Vec::new()),
+                _ => Given::Later(1000),
+            };
+            let answer = Frame::Answer { id, outcome };
+            waiting.extend(asks(&hand.give_at(hub, &answer, now)));
+        }
+        let part = Frame::Part {
+            left: u64::try_from(left)?,
+            bytes: part.to_vec(),
+        };
+        hub.received(LINK, Channel::Bulk, &part.encode(), now);
+        hub.tick(now);
+        let released = hub.release(now);
+        waiting.extend(asks(&released));
+        assert_eq!(closed(&released), [], "at {now}, {left} bytes left");
+    }
+    assert!(now > 2 * options().answer_ms);
+    // Its last word comes too, and the ask is over.
+    let over = Frame::Answer {
+        id,
+        outcome: Given::Over,
+    };
+    assert_eq!(closed(&hand.give_at(hub, &over, now)), []);
+    Ok(())
+}
+
+/// The source finishes the reply of which some parts went, drops those that
+/// wait, and says that it is over.
+#[test]
+fn a_source_that_is_told_to_stop_begins_no_other_reply() -> Outcome {
+    let parts = Options {
+        reply_bytes: 3000,
+        ahead_bytes: 1000,
+        ..small()
+    };
+    let (mut net, _, ask) = source(parts, 60)?;
+    let mut all = vec![give(&mut net, &run(1, &ask))?];
+    all.extend(turns(&mut net)?);
+    all.push(give(&mut net, &Frame::Enough(1))?);
+    for _ in 0..100 {
+        let hub = net.hub(0)?;
+        for channel in Channel::ALL {
+            hub.sent(LINK, channel);
+        }
+        all.push(hub.release(1));
+    }
+    let (mut message, mut whole) = (Vec::new(), Vec::new());
+    for frame in all.iter().flat_map(frames) {
+        match frame {
+            Frame::Part { left, bytes } => {
+                message.extend(bytes);
+                if left == 0 {
+                    whole.push(Frame::decode(&std::mem::take(&mut message))?);
+                }
+            }
+            frame => whole.push(frame),
+        }
+    }
+    whole.retain(|frame| matches!(frame, Frame::Answer { id: 1, .. }));
+    assert!(message.is_empty(), "one was not finished");
+    let [first, last] = whole.as_slice() else {
+        return Err(format!("{} answers", whole.len()).into());
+    };
+    let is_run = |outcome: &_| matches!(outcome, Given::Run { .. });
+    assert!(matches!(first, Frame::Answer { outcome, .. } if is_run(outcome)));
+    assert!(matches!(
+        last,
+        Frame::Answer {
+            outcome: Given::Over,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+/// A source has no more on its way than the peer takes in one message, however
+/// fast the driver writes it.
+#[test]
+fn no_more_is_given_ahead_than_the_peer_takes_in_one_message() -> Outcome {
+    for run_wait_ms in [0, 1_000_000] {
+        let options = Options {
+            run_wait_ms,
+            ..small()
+        };
+        let (mut net, hand, ask) = source(options, 200)?;
+        let few = myko_peer::Terms {
+            frame_bytes: 8000,
+            whole_bytes: 8000,
+            ..terms()
+        };
+        hand.give(net.hub(0)?, &Frame::Terms(few));
+        let first = give(&mut net, &run(1, &ask))?;
+        let given = whole_run(&mut net, first)?;
+        let sizes = given.into_iter().map(|outcome| {
+            let Given::Run { reply, .. } = outcome else {
+                return 0;
+            };
+            reply.len()
+        });
+        let size: usize = sizes.sum();
+        assert!(size > 1000 && size <= 8000, "{size}");
+    }
+    Ok(())
 }
 
 /// A source gives what this node cannot believe, and never says so. There is no
@@ -769,6 +921,7 @@ fn a_walk_without_room_ends_and_does_not_begin_again() -> Outcome {
     let mut waiting = vec![(first.0, kind::RUN.to_owned(), first.1.encode())];
     let mut walks = 0;
     let mut now = 1;
+    let mut short = Vec::new();
     while let Some((id, kind, body)) = waiting.pop() {
         let outcome = match Ask::decode(&body) {
             _ if kind == kind::NEWS => Given::Body(Vec::new()),
@@ -794,23 +947,55 @@ fn a_walk_without_room_ends_and_does_not_begin_again() -> Outcome {
         assert_eq!(closed(&released), Vec::new());
         let is_blamed = |event: &Event| matches!(event, Event::AtFault { .. });
         assert!(!released.events.iter().any(is_blamed), "{released:?}");
+        short.extend(too_small(&released));
         waiting.extend(asks(&released));
     }
     // Nothing new is said, so no time brings another ask.
     for _ in 0..20 {
-        now += 5000;
+        now += 1000;
         let hub = net.hub(1)?;
         hub.tick(now);
         let released = hub.release(now);
+        assert_eq!(closed(&released), []);
         let again = asks(&released);
         assert!(again.is_empty(), "it asks again: {again:?}");
+        short.extend(too_small(&released));
     }
+    // It was said once, with the peer, the root and the setting.
+    let source = hand.keys.public();
+    let [(peer, root, Setting::WalkUnproved, needs)] = short.as_slice() else {
+        return Err(format!("{short:?}").into());
+    };
+    assert_eq!((*peer, *root), (source, project));
+    assert!(*needs > 1);
+    // With more room it asks at once.
+    let hub = net.hub(1)?;
+    hub.set_walk_limits(16, usize::try_from(*needs)?, 0);
+    let again = asks(&hub.release(now));
+    assert!(
+        again.iter().any(|(_, kind, _)| kind == kind::RUN),
+        "{again:?} {needs}"
+    );
     assert!(
         !net.stored(1)?
             .iter()
             .any(|(id, _)| *id == written.header().id())
     );
     Ok(())
+}
+
+/// Every walk that is said to have ended for a setting.
+fn too_small(released: &Released) -> Vec<(PublicKey, Root, Setting, u64)> {
+    let ends = released.events.iter().filter_map(|event| match event {
+        Event::TooSmall {
+            peer,
+            root,
+            setting,
+            needs,
+        } => Some((*peer, *root, *setting, *needs)),
+        _ => None,
+    });
+    ends.collect()
 }
 
 #[test]

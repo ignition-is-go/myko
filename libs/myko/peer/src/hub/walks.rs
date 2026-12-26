@@ -9,8 +9,8 @@ use myko_journal::{Journal, JournalError, Record};
 use myko_node::{End, Walk};
 
 use super::{
-    Closing, Event, Hub, LinkId, kind,
-    link::{Awaited, Course, Link, Open, Running, Stage},
+    Closing, Event, Hub, LinkId, Setting, kind,
+    link::{Awaited, Course, Link, Open, Running, Short, Stage},
 };
 use crate::frame::{Frame, Front, News, OVERHEAD, Outcome};
 
@@ -147,6 +147,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         for (peer, link) in open {
             if let Some(course) = self.course(link, &root) {
                 course.barred = false;
+                let short = course.short;
+                self.look_for_room(link, root, &peer, short);
             }
             let Some(parts) = self.or_stop(self.reads(&root, &peer)) else {
                 return;
@@ -650,7 +652,15 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                     fault,
                 });
             }
-            Some(End::Through | End::RoomTooSmall { .. }) => {
+            Some(End::RoomTooSmall { needs }) => {
+                let needs = u64::try_from(needs).unwrap_or(u64::MAX);
+                self.is_short(id, peer, root, Setting::WalkUnproved, needs);
+            }
+            Some(End::IdleTooSmall { needs }) => {
+                self.is_short(id, peer, root, Setting::WalkIdle, needs);
+            }
+            Some(End::Through) => {
+                course.short = None;
                 // NOTE(ts): an earlier walk began the last pass, so this end
                 // speaks of what the peer held then.
                 course.due |= running.walk.is_resumed();
@@ -664,8 +674,49 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             // NOTE(ts): a later walk may do better. One that brought nothing
             // waits for news or the refresh, or it would begin again and again.
             Some(End::BrokenOff) => course.due |= running.got,
-            // NOTE(ts): a source that only lies ends so too, and shows no fault.
-            Some(End::IdleTooSmall { .. } | End::Refused) | None => {}
+            Some(End::Refused) | None => {}
+        }
+    }
+
+    /// Notes that a walk ended since `setting` was too small, and tells the
+    /// program when that is new. A fault that the peer showed before stands.
+    fn is_short(&mut self, id: LinkId, peer: &PublicKey, root: Root, setting: Setting, needs: u64) {
+        let Some(kept) = self.or_stop(self.node.unbelieved_bytes(&root, peer)) else {
+            return;
+        };
+        let Some(course) = self.course(id, &root) else {
+            return;
+        };
+        let short = Short {
+            setting,
+            needs,
+            kept,
+        };
+        let before = course.short.replace(short);
+        if before.is_none_or(|before| (before.setting, before.needs) != (setting, needs)) {
+            self.events.push(Event::TooSmall {
+                peer: *peer,
+                root,
+                setting,
+                needs,
+            });
+        }
+    }
+
+    /// Has a root walked again for which there was no room and is some by now:
+    /// what this node kept of the peer without believing it counts now.
+    fn look_for_room(&mut self, id: LinkId, root: Root, peer: &PublicKey, short: Option<Short>) {
+        let Some(short) = short.filter(|short| short.setting == Setting::WalkUnproved) else {
+            return;
+        };
+        let Some(kept) = self.or_stop(self.node.unbelieved_bytes(&root, peer)) else {
+            return;
+        };
+        if kept < short.kept
+            && let Some(course) = self.course(id, &root)
+        {
+            course.has_room();
+            course.short = Some(Short { kept, ..short });
         }
     }
 
@@ -704,8 +755,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if self.or_stop(self.may_ask(&root, peer)) != Some(true) {
             return false;
         }
-        let ask = self.or_stop(self.node.ask_on(walk)).flatten();
-        ask.is_some_and(|ask| ask.digest() == next)
+        self.or_stop(self.node.ask_on(walk)).flatten() == Some(next)
     }
 
     /// Takes the answer to an ask of a walk. `next` is the hash of what a

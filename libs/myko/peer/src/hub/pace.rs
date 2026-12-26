@@ -22,6 +22,8 @@ struct Given {
 #[derive(Default)]
 pub(super) struct Pace {
     given: VecDeque<Given>,
+    /// The bytes of those.
+    on_way: usize,
     /// How long the line takes there and back now, as the driver knows it.
     line: Option<u64>,
     /// How long it takes when nothing is before a reply.
@@ -33,14 +35,15 @@ pub(super) struct Pace {
 }
 
 impl Pace {
-    fn on_way(&self) -> usize {
-        let bytes = self.given.iter().map(|one| one.bytes);
-        bytes.fold(0, usize::saturating_add)
-    }
-
-    /// Whether one more reply may go. One always may when none is on its way.
-    pub(super) fn has_room(&self, most: u64) -> bool {
-        most == u64::MAX || self.given.is_empty() || self.on_way() < self.room
+    /// Whether one more reply of `next` bytes may go. One always may when none is
+    /// on its way.
+    ///
+    /// NOTE(ts): never more than `whole`, the longest message that the peer
+    /// takes. One that says that it is enough takes no more than this after it.
+    pub(super) fn has_room(&self, most: u64, next: usize, whole: usize) -> bool {
+        self.given.is_empty()
+            || self.on_way.saturating_add(next) <= whole
+                && (most == u64::MAX || self.on_way < self.room)
     }
 
     /// How long the next reply is for a peer that wishes for so much, where
@@ -56,12 +59,13 @@ impl Pace {
         wish.min(half(self.room).max(half(usual)))
     }
 
-    /// Notes a reply that goes. Without a limit there is nothing to note, and
+    /// Notes a reply that goes. Without any limit there is nothing to note, and
     /// a peer that says nothing of what it took would have the list grow.
-    pub(super) fn gives(&mut self, ask: u64, bytes: usize, now: u64, most: u64) {
-        if most == u64::MAX {
+    pub(super) fn gives(&mut self, ask: u64, bytes: usize, now: u64, most: u64, whole: usize) {
+        if most == u64::MAX && whole == usize::MAX {
             return;
         }
+        self.on_way = self.on_way.saturating_add(bytes);
         self.given.push_back(Given {
             ask,
             bytes,
@@ -77,11 +81,15 @@ impl Pace {
     /// The peer took the oldest reply of a run. It may take `most` longer than
     /// one alone.
     pub(super) fn took(&mut self, ask: u64, now: u64, most: u64) {
-        let on_way = self.on_way();
+        let on_way = self.on_way;
         let place = self.given.iter().position(|one| one.ask == ask);
         let Some(one) = place.and_then(|place| self.given.remove(place)) else {
             return;
         };
+        self.on_way = on_way.saturating_sub(one.bytes);
+        if most == u64::MAX {
+            return;
+        }
         let took = self.line.unwrap_or_else(|| now.saturating_sub(one.at));
         let alone = match self.alone {
             // NOTE(ts): others may have gone after one that was given alone,
@@ -124,11 +132,14 @@ impl Pace {
     /// The peer says nothing more of this run.
     pub(super) fn ends(&mut self, ask: u64) {
         self.given.retain(|one| one.ask != ask);
+        let bytes = self.given.iter().map(|one| one.bytes);
+        self.on_way = bytes.fold(0, usize::saturating_add);
     }
 
     /// What was on its way does not come, so nobody will say that it was taken.
     pub(super) fn forget(&mut self) {
         self.given.clear();
+        self.on_way = 0;
     }
 }
 
@@ -166,6 +177,7 @@ mod tests {
     use super::{Disk, Pace};
 
     const REPLY: usize = 80_000;
+    const WHOLE: usize = usize::MAX;
 
     /// Gives a peer replies for so long over a line with this lag there and
     /// back, and this many bytes in a millisecond. Answers the bytes for each
@@ -196,8 +208,8 @@ mod tests {
                 size = pace.length(wish, REPLY, most);
                 all = all.saturating_add(bytes);
             }
-            while pace.has_room(most) {
-                pace.gives(1, size, now, most);
+            while pace.has_room(most, REPLY, WHOLE) {
+                pace.gives(1, size, now, most, WHOLE);
                 long = long.max(size);
                 let bytes = u64::try_from(size).unwrap_or(0);
                 let starts = now.max(free);
@@ -243,28 +255,46 @@ mod tests {
     fn without_a_limit_nothing_is_noted() {
         let mut pace = Pace::default();
         for _ in 0..100 {
-            assert!(pace.has_room(u64::MAX));
-            pace.gives(1, REPLY, 0, u64::MAX);
+            assert!(pace.has_room(u64::MAX, REPLY, WHOLE));
+            pace.gives(1, REPLY, 0, u64::MAX, WHOLE);
         }
         assert!(pace.given.is_empty());
+    }
+
+    /// Whatever the line takes, and also when nobody asks how long it takes.
+    #[test]
+    fn no_more_is_on_its_way_than_the_peer_takes_in_one_message() {
+        for most in [0, 50, u64::MAX] {
+            let mut pace = Pace::default();
+            for now in 0..1000 {
+                let mut count = 0_usize;
+                while pace.has_room(most, REPLY, REPLY * 5 + 1) {
+                    pace.gives(1, REPLY, now, most, REPLY * 5 + 1);
+                    count = count.saturating_add(1);
+                    assert!(count <= 5, "{count} of them");
+                }
+                assert!(most == 0 || now < 100 || count > 0);
+                pace.took(1, now, most);
+            }
+        }
     }
 
     #[test]
     fn a_peer_that_says_nothing_is_given_one_reply() {
         let mut pace = Pace::default();
-        assert!(pace.has_room(50));
-        pace.gives(1, REPLY, 0, 50);
-        assert!(!pace.has_room(50));
+        assert!(pace.has_room(50, REPLY, WHOLE));
+        pace.gives(1, REPLY, 0, 50, WHOLE);
+        assert!(!pace.has_room(50, REPLY, WHOLE));
         // Nor is it for one that nobody gave.
         pace.took(2, 5, 50);
-        assert!(!pace.has_room(50));
+        assert!(!pace.has_room(50, REPLY, WHOLE));
         pace.ends(2);
-        assert!(!pace.has_room(50));
+        assert!(!pace.has_room(50, REPLY, WHOLE));
         pace.ends(1);
-        assert!(pace.has_room(50));
-        pace.gives(1, REPLY, 0, 50);
+        assert!(pace.has_room(50, REPLY, WHOLE));
+        pace.gives(1, REPLY, 0, 50, WHOLE);
         pace.forget();
-        assert!(pace.has_room(50));
+        assert!(pace.has_room(50, REPLY, WHOLE));
     }
 
     #[test]
@@ -295,8 +325,8 @@ mod tests {
         for round in 0..40_u64 {
             pace.takes(5);
             let mut count = 0_u64;
-            while count < 32 && pace.has_room(50) {
-                pace.gives(1, REPLY, now, 50);
+            while count < 32 && pace.has_room(50, REPLY, WHOLE) {
+                pace.gives(1, REPLY, now, 50, WHOLE);
                 count = count.saturating_add(1);
             }
             now = now
@@ -309,8 +339,8 @@ mod tests {
         }
         assert_eq!(most, 32);
         // Now it is the line.
-        pace.gives(1, REPLY, now, 50);
-        pace.gives(1, REPLY, now, 50);
+        pace.gives(1, REPLY, now, 50, WHOLE);
+        pace.gives(1, REPLY, now, 50, WHOLE);
         pace.takes(500);
         let before = pace.room;
         pace.took(1, now, 50);
@@ -324,8 +354,8 @@ mod tests {
         let mut now = 0;
         for round in 0..40 {
             let mut count = 0_u64;
-            while pace.has_room(50) {
-                pace.gives(1, REPLY, now, 50);
+            while pace.has_room(50, REPLY, WHOLE) {
+                pace.gives(1, REPLY, now, 50, WHOLE);
                 count = count.saturating_add(1);
                 if count == 8 {
                     break;

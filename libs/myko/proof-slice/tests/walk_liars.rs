@@ -97,6 +97,7 @@ fn lied_to(entries: u32) -> Outcome<(World, [Who; 3], Vec<Entry>)> {
 const FEW: Limits = Limits {
     idle: 10,
     unproved: 3_000,
+    reading: 8 << 20,
 };
 
 const fn page(entries: Vec<Vec<u8>>, heads: Vec<ChainHead>, more: bool) -> Reply {
@@ -268,6 +269,7 @@ fn an_entry_that_is_believed_later_gives_its_room_back() -> Outcome {
     let limits = Limits {
         idle: 10,
         unproved: size.saturating_mul(2).saturating_add(20),
+        reading: 8 << 20,
     };
     let held = |w: &World| -> Outcome<usize> {
         let mut count = 0_usize;
@@ -319,6 +321,7 @@ fn an_entry_that_is_believed_later_leaves_its_room_to_others() -> Outcome {
     let limits = Limits {
         idle: 10,
         unproved: largest.ok_or("one")?.saturating_mul(2),
+        reading: 8 << 20,
     };
     let give = |w: &mut World, some: &[Entry]| -> Outcome<usize> {
         let node = w.mesh.node_mut(b)?;
@@ -364,6 +367,7 @@ fn an_entry_that_fits_by_the_end_of_a_pass_is_asked_for_again() -> Outcome {
     let limits = Limits {
         idle: 10,
         unproved: all.iter().map(Vec::len).sum::<usize>() / 2 + 20,
+        reading: 8 << 20,
     };
     let held = |w: &World| -> Outcome<usize> {
         let records = w.mesh.node(b)?.journal().records();
@@ -409,6 +413,7 @@ fn by_turns(w: &mut World, b: Who, source: Who, news: &[Entry]) -> Outcome<(usiz
     let limits = Limits {
         idle: 10,
         unproved: 1 << 20,
+        reading: 8 << 20,
     };
     let mut walk = node.walk_within(w.project, source, limits)?;
     let mut replies = 0_usize;
@@ -479,6 +484,7 @@ fn a_node_of_the_owner_is_charged_for_nothing() -> Outcome {
     let limits = Limits {
         idle: 10,
         unproved: 0,
+        reading: 8 << 20,
     };
     let mut walk = node.walk_within(w.project, source, limits)?;
     assert!(node.ask(&mut walk, ROOM)?.is_some());
@@ -631,6 +637,7 @@ fn the_room_that_an_end_names_would_have_done() -> Outcome {
     let mut limits = Limits {
         idle: 10,
         unproved: 0,
+        reading: 8 << 20,
     };
     for is_enough in [false, true] {
         let node = w.mesh.node_mut(b)?;
@@ -815,6 +822,7 @@ fn a_node_that_stops_copying_gives_the_room_back() -> Outcome {
     let limits = Limits {
         idle: 10,
         unproved: some.iter().map(size).max().ok_or("one")?,
+        reading: 8 << 20,
     };
     for (turn, entry) in some.iter().enumerate() {
         if turn == 1 {
@@ -1176,6 +1184,7 @@ fn a_room_that_is_too_small_is_no_fault_of_the_source() -> Outcome {
     let mut limits = Limits {
         idle: 3,
         unproved: 0,
+        reading: 8 << 20,
     };
     let mut walks = 0;
     let end = loop {
@@ -1289,6 +1298,7 @@ fn what_had_no_room_is_remembered_over_a_cut() -> Outcome {
     let limits = Limits {
         idle: 3,
         unproved: 0,
+        reading: 8 << 20,
     };
     let node = w.mesh.node_mut(b)?;
     let mut walk = node.walk_within(w.project, source, limits)?;

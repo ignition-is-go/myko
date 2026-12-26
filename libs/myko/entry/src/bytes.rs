@@ -143,6 +143,7 @@ impl Writer {
 }
 
 /// Reads one value.
+#[derive(Debug, Clone, Copy)]
 pub struct Reader<'a> {
     rest: &'a [u8],
 }
@@ -243,6 +244,25 @@ impl<'a> Reader<'a> {
         Ok(items)
     }
 
+    /// Goes past a list whose items `read` reads. They are read again as they
+    /// are gone through, so however many there are they take no memory.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
+    pub fn listed<T>(
+        &mut self,
+        what: &'static str,
+        read: fn(&mut Self) -> Result<T, Malformed>,
+    ) -> Result<Listed<'a, T>, Malformed> {
+        let count = self.u64(what)?;
+        let from = *self;
+        for _ in 0..count {
+            read(self)?;
+        }
+        Ok(Listed { count, from, read })
+    }
+
     /// # Errors
     ///
     /// Refuses bytes in any other form.
@@ -252,6 +272,42 @@ impl<'a> Reader<'a> {
         } else {
             Err(Malformed::Trailing(self.rest.len()))
         }
+    }
+}
+
+/// A list in a value that was found to be in its one form.
+pub struct Listed<'a, T> {
+    count: u64,
+    from: Reader<'a>,
+    read: fn(&mut Reader<'a>) -> Result<T, Malformed>,
+}
+
+impl<T> Listed<'_, T> {
+    /// How many items are left.
+    #[must_use]
+    pub const fn count_left(&self) -> u64 {
+        self.count
+    }
+}
+
+impl<T> Clone for Listed<'_, T> {
+    fn clone(&self) -> Self {
+        Self { ..*self }
+    }
+}
+
+impl<T> std::fmt::Debug for Listed<'_, T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} items", self.count)
+    }
+}
+
+impl<T> Iterator for Listed<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.count = self.count.checked_sub(1)?;
+        (self.read)(&mut self.from).ok()
     }
 }
 

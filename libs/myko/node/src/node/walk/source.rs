@@ -20,7 +20,7 @@ use super::{
     Places, change_of,
     facts::{Facts, Label},
     is_of, may_read, merged,
-    run::Next,
+    run::{Onward, Tips},
 };
 use crate::{
     node::Node,
@@ -38,6 +38,22 @@ struct Asker<'a> {
     own: &'a [Part],
 }
 
+/// What an asker and the source may read of a root now.
+struct Rights {
+    theirs: Vec<Part>,
+    own: Vec<Part>,
+}
+
+impl Rights {
+    fn asker<'a>(&'a self, key: &'a PublicKey) -> Asker<'a> {
+        Asker {
+            key,
+            reads_all: self.theirs.contains(&Part::All),
+            own: &self.own,
+        }
+    }
+}
+
 /// A part an asker asks for, as the source sees it.
 struct Served {
     /// Its place in the ask.
@@ -53,14 +69,6 @@ impl Served {
         static NONE: BTreeSet<EntityRef> = BTreeSet::new();
         is_of(kept, &self.part, self.members.as_deref().unwrap_or(&NONE))
     }
-}
-
-/// Which part of an ask a reply can speak of the entries of.
-struct Window {
-    /// The asker lacks the foundings of the root.
-    bare: bool,
-    after: Option<ChainId>,
-    until: Option<ChainId>,
 }
 
 /// What a source says of one entry it was asked about.
@@ -129,7 +137,7 @@ impl<'a, J: Journal, S: Signer> Relevant<'a, J, S> {
     }
 
     /// `listed` is what the asker named of the chain.
-    fn has(&self, chain: &ChainId, listed: &[EntryId]) -> bool {
+    fn has(&self, chain: &ChainId, listed: Option<&BTreeSet<EntryId>>) -> bool {
         self.all
             || self.stating.is_some_and(|chains| chains.contains(chain))
             || self.places.iter().any(|places| {
@@ -138,7 +146,10 @@ impl<'a, J: Journal, S: Signer> Relevant<'a, J, S> {
                 first.is_some_and(|(of, _, _)| of == chain)
             })
             || self.is_named_past_a_fork(chain)
-            || listed.iter().any(|id| self.node.holds(chain, id))
+            || listed
+                .into_iter()
+                .flatten()
+                .any(|id| self.node.holds(chain, id))
             || self.hides(chain)
     }
 
@@ -327,9 +338,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
     }
 
-    /// As [`Node::serve`], with the ask that the asker has for this node once
-    /// it took the reply. It may be answered at once, and is the same as
-    /// [`Node::ask_on`] gives there. `None` when this node cannot tell.
+    /// As [`Node::serve`], with what the asker has for this node to answer once
+    /// it took the reply. [`Node::serve_next`] answers it, at once if need be.
+    /// `None` when this node cannot tell.
     ///
     /// # Errors
     ///
@@ -339,106 +350,112 @@ impl<J: Journal, S: Signer> Node<J, S> {
         asker: &PublicKey,
         ask: &Ask,
         space: usize,
-    ) -> Result<(Vec<u8>, Option<Ask>), JournalError> {
+    ) -> Result<(Vec<u8>, Option<Onward>), JournalError> {
+        if let Some(on) = Onward::of(ask) {
+            return self.serve_next(asker, on, space);
+        }
         self.expire()?;
-        let mut given = Vec::new();
-        let reply = self.reply_to(asker, ask, space, &mut given)?;
-        let next = matches!(reply, Reply::Entries { more: true, .. })
-            .then(|| self.following(ask, &given))
-            .flatten();
-        Ok((reply.encode(), next.map(Next::into_ask)))
+        Ok((self.reply_named(asker, ask, space)?.encode(), None))
     }
 
-    /// `given` takes the entries of a page.
-    fn reply_to(
+    /// Answers what follows on the reply that gave `on`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::serve`].
+    pub fn serve_next(
+        &mut self,
+        asker: &PublicKey,
+        on: Onward,
+        space: usize,
+    ) -> Result<(Vec<u8>, Option<Onward>), JournalError> {
+        self.expire()?;
+        let root = on.root;
+        let Some(rights) = self.rights(&root, asker)? else {
+            return Ok((Reply::Nothing.encode(), None));
+        };
+        let mut page = Page::new(space);
+        let parts = self.served(&root, &on.parts, &rights.theirs);
+        let (reply, passed) = self.give(&rights.asker(asker), &on, &parts, &mut page)?;
+        let has_more = matches!(reply, Reply::Entries { more: true, .. });
+        let reply = reply.encode();
+        let next = has_more.then(|| self.onward(on, &page.order, passed, reply.len()));
+        Ok((reply, next.flatten()))
+    }
+
+    /// What decides what `asker` gets. `None` when that is nothing.
+    fn rights(&self, root: &Root, asker: &PublicKey) -> Result<Option<Rights>, JournalError> {
+        if !self.serves(root)? {
+            return Ok(None);
+        }
+        let rights = Rights {
+            theirs: self.may_be_read(root, asker),
+            own: self.may_be_read(root, &self.key()),
+        };
+        Ok(Some(rights).filter(|rights| !rights.theirs.is_empty()))
+    }
+
+    /// Those of `parts` that who may read `theirs` is answered about.
+    fn served(&self, root: &Root, parts: &[Part], theirs: &[Part]) -> Vec<Served> {
+        let mut seen = BTreeSet::new();
+        (0_u64..)
+            .zip(parts)
+            .filter(|(_, part)| may_read(theirs, part) && seen.insert(*part))
+            .map(|(place, part)| Served {
+                place,
+                part: part.clone(),
+                members: match part {
+                    Part::Under(start) => Some(self.tree.under(*root, start)),
+                    _ => None,
+                },
+            })
+            .collect()
+    }
+
+    fn reply_named(
         &self,
         asker: &PublicKey,
         ask: &Ask,
         space: usize,
-        given: &mut Vec<EntryId>,
     ) -> Result<Reply, JournalError> {
-        let root = *ask.root();
-        if !self.serves(&root)? {
+        let Ask::Named {
+            root,
+            parts,
+            places,
+            runs,
+            lacks,
+            rests,
+        } = ask
+        else {
             return Ok(Reply::Nothing);
-        }
-        let theirs = self.may_be_read(&root, asker);
-        let own = self.may_be_read(&root, &self.key());
-        if theirs.is_empty() {
+        };
+        let Some(rights) = self.rights(root, asker)? else {
             return Ok(Reply::Nothing);
-        }
-        let to = Asker {
-            key: asker,
-            reads_all: theirs.contains(&Part::All),
-            own: &own,
         };
-        let served = |parts: &[Part]| {
-            let mut seen = BTreeSet::new();
-            (0_u64..)
-                .zip(parts)
-                .filter(|(_, part)| may_read(&theirs, part) && seen.insert((*part).clone()))
-                .map(|(place, part)| Served {
-                    place,
-                    part: part.clone(),
-                    members: match part {
-                        Part::Under(start) => Some(self.tree.under(root, start)),
-                        _ => None,
-                    },
-                })
-                .collect::<Vec<_>>()
+        // NOTE(ts): which entity an entry changes is told only to who
+        // may read every entity.
+        let every = Part::Of(Scope::Root);
+        let places = *places && may_read(&rights.theirs, &every) && may_read(&rights.own, &every);
+        let parts = self.served(root, parts, &rights.theirs);
+        let mut answer = Answering {
+            node: self,
+            to: &rights.asker(asker),
+            root: *root,
+            is_believed: self.engine.lists(root, &self.key()),
+            facts: parts
+                .iter()
+                .map(|one| self.facts(root, &one.part))
+                .collect(),
+            parts: &parts,
+            places,
+            page: Page::new(space),
+            by: Vec::new(),
+            outside: Tallied(BTreeMap::new()),
+            labels: Tallied(BTreeMap::new()),
+            done: 0,
         };
-        match ask {
-            Ask::Entries {
-                bare,
-                after,
-                until,
-                tips,
-                parts,
-                ..
-            } => {
-                let window = Window {
-                    bare: *bare,
-                    after: *after,
-                    until: *until,
-                };
-                let mut page = Page::new(space);
-                let reply = self.give(&root, &to, &window, tips, &served(parts), &mut page)?;
-                *given = page.order;
-                Ok(reply)
-            }
-            Ask::Named {
-                parts,
-                places,
-                runs,
-                lacks,
-                rests,
-                ..
-            } => {
-                // NOTE(ts): which entity an entry changes is told only to who
-                // may read every entity.
-                let every = Part::Of(Scope::Root);
-                let places = *places && may_read(&theirs, &every) && may_read(&own, &every);
-                let parts = served(parts);
-                let mut answer = Answering {
-                    node: self,
-                    to: &to,
-                    root,
-                    is_believed: self.engine.lists(&root, &self.key()),
-                    facts: parts
-                        .iter()
-                        .map(|one| self.facts(&root, &one.part))
-                        .collect(),
-                    parts: &parts,
-                    places,
-                    page: Page::new(space),
-                    by: Vec::new(),
-                    outside: Tallied(BTreeMap::new()),
-                    labels: Tallied(BTreeMap::new()),
-                    done: 0,
-                };
-                answer.all(runs, lacks, rests)?;
-                Ok(answer.reply())
-            }
-        }
+        answer.all(runs, lacks, rests)?;
+        Ok(answer.reply())
     }
 
     /// Whether `kept` is a statement that names the asker. The asker is
@@ -500,8 +517,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// What of `chain` an asker has that lists `tips` of it.
-    fn known(&self, chain: &ChainId, tips: &[EntryId]) -> Known {
-        let tips = tips.iter().filter_map(|id| self.engine.kept(id));
+    fn known(&self, chain: &ChainId, tips: Option<&BTreeSet<EntryId>>) -> Known {
+        let tips = tips.into_iter().flatten();
+        let tips = tips.filter(|id| self.holds(chain, id));
+        let tips = tips.filter_map(|id| self.engine.kept(id));
         let fork = self.engine.fork_point(chain);
         let below = |number: Sequence| fork.is_none_or(|fork| number < fork);
         let mut known = Known {
@@ -527,7 +546,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Whether this node holds `id` in its place in `chain`. The answer to an
     /// ask rests on nothing it holds elsewhere. A chain is of one root, so that
     /// need not be looked at too.
-    fn holds(&self, chain: &ChainId, id: &EntryId) -> bool {
+    pub(super) fn holds(&self, chain: &ChainId, id: &EntryId) -> bool {
         self.engine.is_linked(id)
             && self
                 .engine
@@ -536,7 +555,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Whether this node speaks of `chain` under `root`.
-    fn is_served(&self, root: &Root, chain: &ChainId) -> bool {
+    pub(super) fn is_served(&self, root: &Root, chain: &ChainId) -> bool {
         self.tells(root, chain) || Some(*chain) == self.own_chain(root)
     }
 
@@ -553,25 +572,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.engine.last(&own).map(|_| own)
     }
 
+    /// Fills `page`. Answers with the reply the last chain of which it speaks for
+    /// good: the one before the chain of the last entry.
     fn give(
         &self,
-        root: &Root,
         asker: &Asker<'_>,
-        window: &Window,
-        tips: &[(ChainId, EntryId)],
+        on: &Onward,
         parts: &[Served],
         page: &mut Page,
-    ) -> Result<Reply, JournalError> {
-        let is_asked = |chain: &ChainId| {
-            Some(*chain) > window.after && window.until.is_none_or(|until| *chain <= until)
-        };
-        let mut listed: BTreeMap<ChainId, Vec<EntryId>> = BTreeMap::new();
-        for (chain, entry) in tips.iter().filter(|(chain, _)| is_asked(chain)) {
-            listed.entry(*chain).or_default().push(*entry);
-        }
+    ) -> Result<(Reply, Option<ChainId>), JournalError> {
+        let root = &on.root;
+        let listed: &Tips = &on.tips;
+        let is_asked = |chain: &ChainId| on.until.is_none_or(|until| *chain <= until);
+        let (mut before, mut passed) = (None, None);
         let mut heads = Vec::new();
         let mut more = false;
-        if window.bare {
+        if on.bare {
             // NOTE(ts): both, whatever the room. An asker that has the one
             // without the other can judge nothing, and asks the same again.
             for id in self.engine.foundings(root) {
@@ -582,33 +598,37 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         let relevant = Relevant::new(self, root, parts);
         for chain in self
-            .served_after(root, window.after)
+            .served_after(root, on.after)
             .take_while(|chain| is_asked(chain))
         {
-            let ids = listed.get(&chain).map_or(&[][..], Vec::as_slice);
+            let ids = listed.get(&chain);
             if !relevant.has(&chain, ids) {
+                before = Some(chain);
                 continue;
             }
             if !page.has_room() {
                 more = true;
                 break;
             }
-            let known: Vec<_> = ids
-                .iter()
-                .filter(|id| self.holds(&chain, id))
-                .copied()
-                .collect();
-            if known.is_empty() && !ids.is_empty() {
+            let is_unknown = |ids: &BTreeSet<_>| !ids.iter().any(|id| self.holds(&chain, id));
+            if ids.is_some_and(is_unknown) {
                 let here = self.heads(&chain);
                 page.spend(NAME_BYTES.saturating_mul(here.len()));
                 heads.extend(here);
+                before = Some(chain);
                 continue;
             }
-            let known = self.known(&chain, &known);
-            if !self.give_chain(asker, chain, &known, parts, page)? {
+            let known = self.known(&chain, ids);
+            let had = page.order.len();
+            let is_all = self.give_chain(asker, chain, &known, parts, page)?;
+            if page.order.len() > had {
+                passed = before;
+            }
+            if !is_all {
                 more = true;
                 break;
             }
+            before = Some(chain);
         }
         let walked = parts
             .iter()
@@ -622,12 +642,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
             })
             .map(|served| served.place)
             .collect();
-        Ok(Reply::Entries {
+        let reply = Reply::Entries {
             entries: std::mem::take(&mut page.entries),
             walked,
             heads,
             more,
-        })
+        };
+        Ok((reply, passed))
     }
 
     /// The last number of `chain` before a fork.

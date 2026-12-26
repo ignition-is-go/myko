@@ -81,6 +81,7 @@ use myko_entry::{
     decode_labels,
 };
 use myko_journal::{Journal, JournalError, Note, NoteEdit};
+pub use run::Onward;
 
 use self::facts::Labels;
 use super::Node;
@@ -113,6 +114,15 @@ pub enum Gap {
     /// history is held. Of the start itself it can also say that this build
     /// does not know what any entity is contained in.
     Moving(EntityRef),
+    /// The last walk from this source had no room for all that it gave, as
+    /// [`End::RoomTooSmall`] has it. What this node lacks can be in there. It
+    /// is said only beside another gap: anyone can give what nothing speaks for,
+    /// and that makes no complete answer unsure.
+    NoRoom {
+        source: PublicKey,
+        /// The [`Limits::unproved`] to walk with next.
+        needs: usize,
+    },
 }
 
 /// An answer, with what the node knows it lacks to be sure of it.
@@ -162,6 +172,11 @@ pub struct Limits {
     /// takes none. What a source says of headers takes as much again while a
     /// walk is open.
     pub unproved: usize,
+    /// About the bytes of memory that it takes to read a reply, besides those
+    /// that the reply has itself. A reply that would take more is read a piece
+    /// at a time, and each piece that brings nothing costs one of
+    /// [`Limits::idle`]. An entry that takes more by itself is read alone.
+    pub reading: usize,
 }
 
 impl Default for Limits {
@@ -169,6 +184,7 @@ impl Default for Limits {
         Self {
             idle: 1_024,
             unproved: 8 << 20,
+            reading: 8 << 20,
         }
     }
 }
@@ -213,8 +229,10 @@ pub enum End {
     /// The replies that may bring nothing, as [`Limits::idle`] has it, were used
     /// up in a source that went a little further each time. It does so when it
     /// has little room for a reply, and a receipt names a long chain that this
-    /// node may not be given. No fault of the source shows. Longer replies help,
-    /// and so does another source.
+    /// node may not be given. A reply that is read in pieces, as
+    /// [`Limits::reading`] has it, and brings nothing uses up one for each. No
+    /// fault of the source shows. Longer replies help, and so does another
+    /// source.
     IdleTooSmall {
         /// The [`Limits::idle`] to walk with next, about twice what there was.
         /// A receipt can name a number that is far ahead of all there is, so no
@@ -312,6 +330,9 @@ pub struct Walk {
     tips: BTreeMap<ChainId, BTreeSet<EntryId>>,
     /// The parts that the last ask was for.
     parts: Vec<Part>,
+    /// What names the last ask for entries, also of one that the source
+    /// answered by itself.
+    digest: [u8; 32],
     /// What the source answers next if it goes on by itself after the last
     /// reply.
     next: Option<run::Next>,
@@ -320,10 +341,13 @@ pub struct Walk {
     walked: Option<BTreeSet<Part>>,
     /// The replies so far that brought nothing.
     spent: u64,
-    /// Whether one of them got through a part of a run and of nothing else.
+    /// Whether one of them got through a part of a run and of nothing else, or
+    /// was read in pieces of which none was bad.
     is_slow: bool,
     /// What the replies so far came to.
     tally: Tally,
+    /// What they had come to when one was last counted as spent.
+    settled: Tally,
     /// The bytes that this node still keeps of the source without believing
     /// them.
     room: usize,
@@ -437,6 +461,9 @@ pub(super) struct Walks {
     left_out: BTreeMap<Root, BTreeMap<ChainId, LeftOut>>,
     /// The entries held whole, by each part they are of.
     index: BTreeMap<(Root, Part), Places>,
+    /// The sources that the last walk had too little room for, with what it
+    /// needs. It is not stored, since each walk finds it out again.
+    short: BTreeMap<Root, BTreeMap<PublicKey, usize>>,
     /// The chains with an entry held whole that is no change.
     stating: BTreeMap<Root, BTreeSet<ChainId>>,
 }
@@ -928,6 +955,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
             let (more, left) = self.gap_set(root, &Part::Evidence);
             gaps.extend(more);
             left_out.extend(left);
+        }
+        if !gaps.is_empty() {
+            let short = self.walks.short.get(root).into_iter().flatten();
+            gaps.extend(short.map(|(source, needs)| Gap::NoRoom {
+                source: *source,
+                needs: *needs,
+            }));
         }
         (gaps, left_out)
     }

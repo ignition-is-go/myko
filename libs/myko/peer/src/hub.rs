@@ -15,7 +15,7 @@ use std::{
 
 use myko_entry::{Ask, Part, PublicKey, Root, Signer, WallTime};
 use myko_journal::{Journal, JournalError, Record};
-use myko_node::{Build, Env, Fault, Hands, Identity, Node, Taken};
+use myko_node::{Build, Env, Fault, Hands, Identity, Node, Onward, Taken};
 
 use crate::{
     channel::Channel,
@@ -37,7 +37,7 @@ pub mod kind {
     /// A walk of which the asker takes what follows without asking for each.
     ///
     /// For as long as there is more, the source answers what the asker would
-    /// ask next, as [`myko_entry::Ask::digest`] names it. It counts as a walk
+    /// ask next, as [`myko_node::Onward::digest`] names it. It counts as a walk
     /// for every limit, and each reply as an ask.
     pub const RUN: &str = "myko/walk-run/1";
     /// Which roots changed at the sender. Answered when it is taken in.
@@ -177,6 +177,17 @@ pub enum Event {
         root: Root,
         fault: Fault,
     },
+    /// A walk of the root from this peer ended without all that the peer has,
+    /// since `setting` is too small for it. That is no fault of the peer. It is
+    /// walked again when the setting changes, when there is more room for what
+    /// this peer gives, and at the next refresh. Told once for each number.
+    TooSmall {
+        peer: PublicKey,
+        root: Root,
+        setting: Setting,
+        /// What to set it to next, as [`myko_node::End`] has it.
+        needs: u64,
+    },
     /// The answer to [`Hub::ask`]. `None` when the connection closed first.
     Answered {
         peer: PublicKey,
@@ -186,6 +197,15 @@ pub enum Event {
     /// The journal failed. The node does nothing more until it is opened
     /// again.
     Stopped(JournalError),
+}
+
+/// The options that a walk can end for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setting {
+    /// [`Options::walk_unproved`].
+    WalkUnproved,
+    /// [`Options::walk_idle`].
+    WalkIdle,
 }
 
 /// The journal failed, now or before.
@@ -235,6 +255,14 @@ fn answer_for(link: &Link, ask: u64, outcome: Outcome) -> (Vec<u8>, bool) {
     } else {
         (frame, true)
     }
+}
+
+/// What a reply of a run answers.
+enum What<'a> {
+    /// The ask that the run began with.
+    Asked(&'a Ask),
+    /// What this node kept of it.
+    Onward(Onward),
 }
 
 /// Answers one kind of ask, or hears one kind of message, whose answer is
@@ -374,6 +402,27 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     #[must_use]
     pub const fn options(&self) -> &Options {
         &self.options
+    }
+
+    /// Sets what a walk may cost this node from now on, as
+    /// [`Options::walk_idle`], [`Options::walk_unproved`] and
+    /// [`Options::walk_reading`] have it. A walk that ended since one of them was
+    /// too small begins again.
+    pub fn set_walk_limits(&mut self, idle: u64, unproved: usize, reading: usize) {
+        let options = Options {
+            walk_idle: idle,
+            walk_unproved: unproved,
+            walk_reading: reading,
+            ..self.options.clone()
+        };
+        self.options = options.without_zeros();
+        for link in self.links.values_mut() {
+            if let Stage::Open(open) = &mut link.stage {
+                let short = |course: &&mut link::Course| course.short.is_some();
+                let courses = open.courses.values_mut().filter(short);
+                courses.for_each(link::Course::has_room);
+            }
+        }
     }
 
     /// Has `hands` help the node, as [`Node::lend`].
@@ -1151,16 +1200,30 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if bytes.is_empty() {
             return self.close(id, Closing::Garbage);
         }
+        // NOTE(ts): a list that grows by itself can have room for twice what it
+        // holds, and no more is to come than was said.
+        let more = u64::try_from(partial.bytes.len()).unwrap_or(u64::MAX);
+        let more = usize::try_from(more.max(size).min(partial.left)).unwrap_or(usize::MAX);
+        if partial.bytes.capacity() < partial.bytes.len().saturating_add(bytes.len()) {
+            partial.bytes.reserve_exact(more);
+        }
         partial.bytes.extend(bytes);
         partial.left = left;
         if partial.start == Start::Unread {
             partial.start = Start::of(&partial.bytes);
+            // NOTE(ts): the last answer is a short one, and may come always.
+            if let Start::Answer(ask) = partial.start
+                && partial.size() > u64::try_from(OVERHEAD).unwrap_or(u64::MAX)
+                && open.is_past_enough(ask, most)
+            {
+                return self.close(id, Closing::Unasked);
+            }
         }
         if let Start::Answer(ask) = partial.start {
             if !open.pending.contains_key(&ask) {
                 return self.close(id, Closing::Unasked);
             }
-            open.is_answered(ask, now, false);
+            open.is_answered(ask, now);
         }
         if left > 0 {
             *open.partial.of_mut(channel) = Some(partial);
@@ -1172,7 +1235,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         {
             self.say_what_came(id);
         }
-        match Frame::decode(&whole) {
+        match Frame::decode_whole(whole) {
             Ok(frame @ (Frame::Ask { .. } | Frame::Answer { .. } | Frame::Tell { .. })) => {
                 self.take_frame(id, peer, frame);
             }
@@ -1183,7 +1246,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     fn take_frame(&mut self, id: LinkId, peer: &PublicKey, frame: Frame) {
         match frame {
             Frame::Hello(_) | Frame::Part { .. } => self.close(id, Closing::Garbage),
-            Frame::Terms(terms) => {
+            Frame::Terms(mut terms) => {
+                // NOTE(ts): it is looked up in for each thing that is sent.
+                terms.kinds.sort_unstable();
+                terms.kinds.dedup();
+                terms.kinds.shrink_to_fit();
                 if let Some(open) = self.opened(id)
                     && open.terms.replace(terms).is_none()
                     && let Some(link) = self.links.get_mut(&id)
@@ -1255,7 +1322,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return self.put_answer(id, (kind, place), ask, Outcome::Later(wait));
         }
         if is_run && let Ok(what) = Ask::decode(body) {
-            return self.give_run(id, peer, (ask, None), &what, space);
+            return self.give_run(id, peer, (ask, None), What::Asked(&what), space);
         }
         let given = match kind {
             kind::WALK => {
@@ -1305,14 +1372,17 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         id: LinkId,
         peer: &PublicKey,
         (ask, on): (u64, Option<Channel>),
-        what: &Ask,
+        what: What<'_>,
         space: usize,
     ) {
-        let served = self.node.serve_on(peer, what, space);
+        let (root, served) = match what {
+            What::Asked(what) => (*what.root(), self.node.serve_on(peer, what, space)),
+            What::Onward(on) => (*on.root(), self.node.serve_next(peer, on, space)),
+        };
         let Some((reply, next)) = self.or_stop(served) else {
             return;
         };
-        self.answered_walk(id, *what.root());
+        self.answered_walk(id, root);
         let now = self.now;
         if let Some(open) = self.opened(id) {
             open.served = now;
@@ -1337,22 +1407,23 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         let next = next.filter(|_| is_given);
         let what = if next.is_some() {
-            Sent::Reply
+            Sent::Reply(ask)
         } else {
             Sent::Answer(ask)
         };
         let (bytes, most) = (frame.len(), self.options.run_wait_ms);
+        let whole = link.whole_bytes();
         link.put(channel, kind::WALK, frame, what);
         if let Some(next) = next
             && let Some(open) = self.opened(id)
         {
             let run = Run {
-                ask: next,
+                on: next,
                 channel,
                 space,
             };
             open.runs.insert(ask, run);
-            open.pace.gives(ask, bytes, now, most);
+            open.pace.gives(ask, bytes, now, most, whole);
         }
     }
 
@@ -1396,15 +1467,21 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if let Err(wait) = self.meters.pass(kind::WALK, &peer, now) {
             return self.put_last(id, ask, run.channel, Outcome::Later(wait));
         }
-        self.give_run(id, &peer, (ask, Some(run.channel)), &run.ask, run.space);
+        let on = What::Onward(run.on);
+        self.give_run(id, &peer, (ask, Some(run.channel)), on, run.space);
     }
 
-    /// The peer wants no more of a run, and says no more what it took of it.
+    /// The peer wants no more of a run, and says no more what it took of it. A
+    /// reply of which some parts went is finished, and nothing goes after it.
     fn end_run(&mut self, id: LinkId, ask: u64) {
         let run = self.opened(id).and_then(|open| {
             open.pace.ends(ask);
             open.runs.remove(&ask)
         });
+        if let Some(link) = self.links.get_mut(&id) {
+            let outcome = Outcome::Over;
+            link.drop_replies(ask, &Frame::Answer { id: ask, outcome });
+        }
         if let Some(run) = run {
             self.put_last(id, ask, run.channel, Outcome::Over);
         }
@@ -1418,12 +1495,16 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     fn answered(&mut self, id: LinkId, peer: &PublicKey, ask: u64, outcome: Outcome) {
-        let now = self.now;
+        let (now, most) = (self.now, self.longest_whole(id));
         let Some(open) = self.opened(id) else {
             return;
         };
-        open.is_answered(ask, now, !matches!(outcome, Outcome::Run { .. }));
+        open.is_answered(ask, now);
         if let Outcome::Run { reply, next } = outcome {
+            if open.is_past_enough(ask, most) {
+                return self.close(id, Closing::Unasked);
+            }
+            open.count_reply(ask, reply.len());
             return self.take_run(id, peer, ask, (reply, next));
         }
         // NOTE(ts): an answer that came twice, or to nothing.
@@ -1495,7 +1576,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let pending = self.opened(id).and_then(|open| open.pending.get_mut(&ask));
         if let Some(pending) = pending {
             pending.what = Awaited::Nothing;
-            if !std::mem::replace(&mut pending.is_ending, true) {
+            if pending.since_enough.is_none() {
+                pending.since_enough = Some(0);
                 self.hand(id, &Frame::Enough(ask));
             }
         }

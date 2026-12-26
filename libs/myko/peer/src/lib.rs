@@ -19,7 +19,8 @@ pub use channel::{Channel, Each};
 pub use frame::{Binding, End, Frame, Front, Hello, News, OVERHEAD, Outcome, Proved, Terms};
 pub use held::Held;
 pub use hub::{
-    About, Closing, Event, Handler, Hub, LinkId, Origin, Out, Peer, Released, Stopped, kind,
+    About, Closing, Event, Handler, Hub, LinkId, Origin, Out, Peer, Released, Setting, Stopped,
+    kind,
 };
 pub use options::{Admit, Limit, Options, Shares};
 pub use turns::{Class, Turns};

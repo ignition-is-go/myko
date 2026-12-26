@@ -54,7 +54,7 @@ use myko_entry::{
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{
-    Draft, End, Gap, Limits, Outcome as Learned, Shown, Step, Verdict, Walk, WriteError,
+    Draft, End, Gap, Limits, Onward, Outcome as Learned, Shown, Step, Verdict, Walk, WriteError,
 };
 use myko_proof_slice::{EVERY_ROLE, Outcome, Way, Who, World, note};
 
@@ -69,6 +69,7 @@ const WHOLE: usize = 3_000;
 const HONEST: Limits = Limits {
     idle: 12,
     unproved: 1 << 20,
+    reading: 8 << 20,
 };
 
 fn no_fault(walk: &Walk, from: Who, to: Who) -> Outcome {
@@ -128,15 +129,15 @@ struct Flight {
     /// The replies on their way, the oldest first.
     replies: VecDeque<Coming>,
     /// What the source answers next if it goes on by itself.
-    next: Option<Ask>,
+    next: Option<Onward>,
 }
 
 struct Coming {
     reply: Vec<u8>,
     /// What the asker could read when it was made.
     may: Vec<Part>,
-    /// The ask that the source answers after it.
-    next: Option<Ask>,
+    /// What names the ask that the source answers after it.
+    next: Option<[u8; 32]>,
 }
 
 /// Drops, turns around and adds deliveries.
@@ -1857,6 +1858,8 @@ impl History {
         let source = self.w.mesh.node(from)?.key();
         // With none at all a walk may end without all of it, and not with a fault.
         let limits = Limits {
+            // Some rooms make a source give more than is read at once.
+            reading: if room > 1500 { 100_000 } else { HONEST.reading },
             unproved: if most < WHOLE && self.dice.chance(30) {
                 0
             } else {
@@ -1903,6 +1906,7 @@ impl History {
         let limits = Limits {
             idle: 20,
             unproved: 5_000,
+            reading: 20_000,
         };
         let node = self.w.mesh.node(to)?;
         let mut walk: Walk = node.walk_within(project, source, limits)?;
@@ -1951,13 +1955,18 @@ impl History {
         if goes_on && let Some(next) = flight.next.take() {
             self.note(format!("{from:?} goes on for {to:?}"));
             let may = self.may_read(from, to)?;
-            let ask = next;
             let source = self.w.mesh.node_mut(from)?;
-            let (reply, next) = source.serve_on(&asker, &ask, room)?;
-            self.check_reply(from, to, &ask, &Reply::decode(&reply)?, &may)
-                .map_err(|failure| format!("{failure}, going on: {ask:?}"))?;
-            flight.next.clone_from(&next);
-            flight.replies.push_back(Coming { reply, may, next });
+            let (reply, next) = source.serve_next(&asker, next, room)?;
+            if flight.replies.is_empty() {
+                self.check_going_on(&flight, &reply, &may)?;
+            }
+            let digest = next.as_ref().map(Onward::digest);
+            flight.next = next;
+            flight.replies.push_back(Coming {
+                reply,
+                may,
+                next: digest,
+            });
         } else if let Some(Coming { reply, may, next }) = flight.replies.pop_front() {
             self.note(format!("{to:?} gets a reply of {from:?}"));
             let had = full(&self.w, to)?;
@@ -1979,6 +1988,9 @@ impl History {
             };
             if own.is_some() && own == next {
                 tally.went_on = tally.went_on.saturating_add(1);
+                if let Some(Coming { reply, may, .. }) = flight.replies.front() {
+                    self.check_going_on(&flight, reply, may)?;
+                }
             } else {
                 flight.replies.clear();
                 flight.next = None;
@@ -1994,11 +2006,24 @@ impl History {
             let (reply, next) = source.serve_on(&asker, &ask, room)?;
             self.check_said(from, to, &ask, &Reply::decode(&reply)?, &may)?;
             let next = next.filter(|_| Way::set() != Way::Asks);
-            flight.next.clone_from(&next);
-            flight.replies.push_back(Coming { reply, may, next });
+            let digest = next.as_ref().map(Onward::digest);
+            flight.next = next;
+            flight.replies.push_back(Coming {
+                reply,
+                may,
+                next: digest,
+            });
         }
         self.flights.push(flight);
         Ok(())
+    }
+
+    /// Checks a reply that the source gave by itself, against what the asker
+    /// would have asked.
+    fn check_going_on(&self, flight: &Flight, reply: &[u8], may: &[Part]) -> Outcome {
+        let ask = flight.walk.asked_entries();
+        self.check_reply(flight.from, flight.to, &ask, &Reply::decode(reply)?, may)
+            .map_err(|failure| format!("{failure}, going on: {ask:?}").into())
     }
 
     fn walk_on(&mut self, walk: &mut Walk, trip: &Trip, tally: &mut Tally) -> Outcome {

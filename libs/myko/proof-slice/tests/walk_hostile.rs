@@ -367,9 +367,16 @@ impl Case {
             line,
             all: BTreeMap::new(),
         });
+        let idle = dice.pick(&[0, 3, 20, 60])?;
         let limits = Limits {
-            idle: dice.pick(&[0, 3, 20, 60])?,
+            idle,
             unproved: dice.pick(&[0, 900, 3_000, 12_000])?,
+            // One entry at a time, some, and all.
+            reading: match idle {
+                3 => 1,
+                20 => 30_000,
+                _ => 8 << 20,
+            },
         };
         Ok(Self {
             known: truth
@@ -677,7 +684,13 @@ impl Case {
             // names something else the asker looked in vain, and asks.
             let is_run = replies > 0 && way.goes_on(replies);
             let is_named = is_run && !self.dice.chance(10);
-            let same = next_ask(self.w.mesh.node(self.twin)?, &mut other, space, is_run, is_named)?;
+            let same = next_ask(
+                self.w.mesh.node(self.twin)?,
+                &mut other,
+                space,
+                is_run,
+                is_named,
+            )?;
             let before = HOLDS.get();
             let node = self.w.mesh.node(asker)?;
             let next = next_ask(node, &mut walk, space, is_run, is_named)?;
@@ -940,7 +953,7 @@ fn next_ask<J: Journal>(
     };
     let went_on = on.is_some();
     let ask = match on {
-        Some(on) => Some(on.encode()),
+        Some(_) => Some(walk.asked_entries().encode()),
         None => node.ask(walk, space)?,
     };
     Ok(Asking { ask, went_on })

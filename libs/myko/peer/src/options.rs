@@ -149,6 +149,10 @@ pub struct Options {
     /// The bytes kept of one peer and root that this node does not believe
     /// yet, as [`myko_node::Limits::unproved`].
     pub walk_unproved: usize,
+    /// About the bytes of memory that it takes to read one reply of a walk,
+    /// besides those of the reply, as [`myko_node::Limits::reading`]. It should
+    /// be several times `run_bytes`, so that what a node gives is read at once.
+    pub walk_reading: usize,
     /// How often a node walks every root again though no news came. News is
     /// not lost while a connection lives, so this is a second line.
     pub refresh_ms: u64,
@@ -175,6 +179,7 @@ pub struct Options {
 const WALK: Limits = Limits {
     idle: 1_024,
     unproved: 8 * 1024 * 1024,
+    reading: 8 * 1024 * 1024,
 };
 
 impl Default for Options {
@@ -205,6 +210,7 @@ impl Default for Options {
             answer_ms: 30_000,
             walk_idle: WALK.idle,
             walk_unproved: WALK.unproved,
+            walk_reading: WALK.reading,
             refresh_ms: 60_000,
             rights: 1000,
             seen_ms: 60_000,
@@ -238,6 +244,7 @@ impl Options {
             &mut self.guests_each,
             &mut self.rights,
             &mut self.walk_unproved,
+            &mut self.walk_reading,
         ] {
             if *size == 0 {
                 *size = usize::MAX;
@@ -288,6 +295,7 @@ impl Options {
         Limits {
             idle: self.walk_idle,
             unproved: self.walk_unproved,
+            reading: self.walk_reading,
         }
     }
 

@@ -10,7 +10,7 @@ use std::{
 };
 
 use myko_entry::{Ask, Part, Reply, Signer as _, Subject, Unverified};
-use myko_node::{End, Fault, Hands, Limits};
+use myko_node::{End, Fault, Hands, Limits, Onward};
 use myko_proof_slice::{Outcome, Who, World, note};
 
 const ROOM: usize = 2000;
@@ -33,18 +33,22 @@ fn a_source_and_an_asker_find_the_same_next_ask() -> Outcome {
     let (source, asker) = (w.mesh.key(a)?.public(), w.mesh.key(b)?.public());
     let mut walk = w.mesh.node(b)?.walk(w.project, source)?;
     let first = w.mesh.node(b)?.ask(&mut walk, ROOM)?.ok_or("no ask")?;
-    let mut ask = Ask::decode(&first)?;
+    let ask = Ask::decode(&first)?;
+    let (mut reply, mut next) = w.mesh.node_mut(a)?.serve_on(&asker, &ask, ROOM)?;
     let mut replies = 0;
     loop {
-        let (reply, next) = w.mesh.node_mut(a)?.serve_on(&asker, &ask, ROOM)?;
         w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
         let own = w.mesh.node(b)?.ask_on(&mut walk)?;
-        assert_eq!(own, next, "after {replies}");
+        assert_eq!(own, next.as_ref().map(Onward::digest), "after {replies}");
         // It is asked once.
         assert_eq!(w.mesh.node(b)?.ask_on(&mut walk)?, None);
         replies = i32::saturating_add(replies, 1);
-        let Some(next) = next else { break };
-        ask = next;
+        let Some(on) = next else { break };
+        // It is what an ask for the same would have been answered with.
+        let asked = walk.asked_entries().encode();
+        let answer = w.mesh.node_mut(a)?.serve(&asker, &asked, ROOM)?;
+        (reply, next) = w.mesh.node_mut(a)?.serve_next(&asker, on, ROOM)?;
+        assert_eq!(reply, answer, "after {replies}");
     }
     assert!(replies > 5, "{replies}");
     let listed = |w: &World, who| -> Outcome<usize> {

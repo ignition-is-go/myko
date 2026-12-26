@@ -22,6 +22,7 @@ const ROOM: usize = 16_384;
 const FEW: Limits = Limits {
     idle: 2,
     unproved: 2_000,
+    reading: 8 << 20,
 };
 
 fn at(id: &str) -> EntityRef {
@@ -2745,6 +2746,7 @@ fn a_header_is_not_placed_by_the_word_of_a_source_that_is_not_believed() -> Outc
         let limits = Limits {
             idle: 100,
             unproved,
+            reading: 8 << 20,
         };
         let node = w.mesh.node_mut(asker)?;
         let mut walk = node.walk_within(w.project, source, limits)?;

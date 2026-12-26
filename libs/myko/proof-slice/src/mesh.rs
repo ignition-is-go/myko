@@ -18,8 +18,8 @@ use myko_entry::{
 use myko_journal::{Failure, Journal, MemoryJournal, Record, Shelf};
 use myko_node::{
     Build, Clock, Disagreement, Draft, Entropy, Env, Hands, HeadReading, Identity, LevelReading,
-    Migration, Node, Outcome as Learned, Refusal, Shown, Standing, Step, Taken, Verdict, Walk,
-    WriteError, standing,
+    Migration, Node, Onward, Outcome as Learned, Refusal, Shown, Standing, Step, Taken, Verdict,
+    Walk, WriteError, standing,
 };
 
 /// What a case returns. A case that reaches a part of the model this build
@@ -192,10 +192,10 @@ impl Way {
 struct Ahead {
     /// Who gives it to whom.
     between: Option<(Who, Who)>,
-    /// Each reply with the ask that it answers.
-    replies: VecDeque<(Ask, Vec<u8>)>,
+    /// Each reply with what names the ask that it answers.
+    replies: VecDeque<([u8; 32], Vec<u8>)>,
     /// What the source answers after those.
-    next: Option<Ask>,
+    next: Option<Onward>,
 }
 
 impl<J> Default for Mesh<J> {
@@ -1423,13 +1423,13 @@ impl Mesh {
         // NOTE(ts): a run goes on only while both ends find the same next ask.
         // Else the asker asks for itself, and what was given ahead is lost.
         let mut ahead = std::mem::take(&mut self.ahead);
-        let coming = ahead.replies.front().map(|(ask, _)| ask);
+        let coming = ahead.replies.front().map(|(ask, _)| *ask);
         let is_same = on.is_some()
             && ahead.between == Some((from, to))
-            && on.as_ref() == coming.or(ahead.next.as_ref());
+            && on == coming.or(ahead.next.as_ref().map(Onward::digest));
         let own = if is_same {
             self.went_on = self.went_on.saturating_add(1);
-            on
+            Some(walk.asked_entries())
         } else {
             ahead = Ahead::default();
             let own = self.node(to)?.ask(walk, room)?;
@@ -1447,15 +1447,19 @@ impl Mesh {
         } else if let Some((_, reply)) = ahead.replies.pop_front() {
             reply
         } else {
-            let (reply, next) = source.serve_on(&asker, &ask, room)?;
+            let (reply, next) = match ahead.next.take() {
+                Some(next) => source.serve_next(&asker, next, room)?,
+                None => source.serve_on(&asker, &ask, room)?,
+            };
             ahead.next = next;
             reply
         };
         if self.way == Way::Runs {
             for _ in 0..self.replies % 4 {
                 let Some(next) = ahead.next.take() else { break };
-                let (reply, then) = self.node_mut(from)?.serve_on(&asker, &next, room)?;
-                ahead.replies.push_back((next, reply));
+                let ask = next.digest();
+                let (reply, then) = self.node_mut(from)?.serve_next(&asker, next, room)?;
+                ahead.replies.push_back((ask, reply));
                 ahead.next = then;
             }
         }

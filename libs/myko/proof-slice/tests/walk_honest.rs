@@ -362,6 +362,7 @@ impl Case {
         let mut limits = Limits {
             idle: self.dice.pick(&[0, 1, 2, 3])?,
             unproved: self.dice.pick(&[0, 600, 6_000, 1 << 20])?,
+            ..Limits::default()
         };
         let mut walks = 0;
         loop {

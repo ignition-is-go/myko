@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use myko_entry::{Ask, Part, PublicKey, Root};
-use myko_node::Walk;
+use myko_entry::{Part, PublicKey, Root};
+use myko_node::{Onward, Walk};
 
-use super::{LinkId, Origin, Out, pace::Pace};
+use super::{LinkId, Origin, Out, Setting, pace::Pace};
 use crate::{
     channel::{Channel, Each},
     frame::{Binding, End, Frame, Front, OVERHEAD, Outcome, Start, Terms},
@@ -41,14 +41,15 @@ pub(super) struct Pending {
     pub left: Option<Left>,
     /// Whether it is a run of which a reply came.
     pub is_run: bool,
-    /// Whether the peer was told that this is enough of the run.
-    pub is_ending: bool,
+    /// Once the peer was told that this is enough of the run, the bytes of the
+    /// replies that came since.
+    pub since_enough: Option<u64>,
 }
 
 /// What this node gives a peer without being asked for each.
 pub(super) struct Run {
     /// What it answers next.
-    pub ask: Ask,
+    pub on: Onward,
     pub channel: Channel,
     /// How many bytes the reply may have.
     pub space: usize,
@@ -85,6 +86,17 @@ pub(super) struct Course {
     pub started: u64,
     /// The bytes and the limit that the program was last told of.
     pub stuck: Option<(u64, u64)>,
+    /// What the last walk had too little of, if that is why it ended.
+    pub short: Option<Short>,
+}
+
+/// A walk that ended since a setting of this node was too small for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Short {
+    pub setting: Setting,
+    pub needs: u64,
+    /// The bytes that this node kept of the peer then without believing them.
+    pub kept: usize,
 }
 
 impl Course {
@@ -102,6 +114,16 @@ impl Course {
     pub(super) fn was_refused(&mut self, now: u64, said: u64, patience: Patience) {
         self.refused = self.refused.saturating_add(1);
         self.wait(now, patience.wait(self.refused, said));
+    }
+
+    /// There is room again for a walk that ended for want of it. It waits no
+    /// longer for having brought nothing, and for what the peer said it does.
+    pub(super) const fn has_room(&mut self) {
+        self.due = true;
+        self.empty = 0;
+        if self.refused == 0 {
+            self.after = 0;
+        }
     }
 
     /// Whether there is something to ask now, if the peer may be asked.
@@ -222,7 +244,7 @@ impl Open {
             at,
             left: None,
             is_run: false,
-            is_ending: false,
+            since_enough: None,
         };
         self.pending.insert(ask, pending);
         ask
@@ -231,16 +253,13 @@ impl Open {
     /// Something came of the answer to an ask. That brings the ask nearer to
     /// its end, and those that left after it, since the peer sends what is
     /// older first. One that left before gains nothing by it, or new asks
-    /// could put off the end of an old one for ever. Nor does one that this
-    /// node wants nothing of any more, unless this `is_last`: the peer could go
-    /// on with it for ever.
-    pub(super) fn is_answered(&mut self, ask: u64, now: u64, is_last: bool) {
+    /// could put off the end of an old one for ever. How much may still come of
+    /// one that is enough is limited by [`Open::is_past_enough`], and not here.
+    pub(super) fn is_answered(&mut self, ask: u64, now: u64) {
         let Some(answered) = self.pending.get_mut(&ask) else {
             return;
         };
-        if is_last || !matches!(answered.what, Awaited::Nothing) {
-            answered.at = now;
-        }
+        answered.at = now;
         let Some(before) = answered.left else {
             return;
         };
@@ -248,6 +267,27 @@ impl Open {
             if pending.left.is_none_or(|left| left.place > before.place) {
                 pending.at = now;
             }
+        }
+    }
+
+    /// Whether another reply of a run may not begin. The peer was told that this
+    /// is enough, and more came since than the `most` that it may have on its
+    /// way: the longest message that it was told this node takes.
+    ///
+    /// NOTE(ts): it is no limit on the time. A slow line may take as long as it
+    /// likes for what was on its way.
+    pub(super) fn is_past_enough(&self, ask: u64, most: usize) -> bool {
+        let pending = self.pending.get(&ask);
+        pending
+            .and_then(|pending| pending.since_enough)
+            .is_some_and(|came| came > long(most))
+    }
+
+    /// Notes that a reply of a run came.
+    pub(super) fn count_reply(&mut self, ask: u64, bytes: usize) {
+        let pending = self.pending.get_mut(&ask);
+        if let Some(came) = pending.and_then(|pending| pending.since_enough.as_mut()) {
+            *came = came.saturating_add(long(bytes));
         }
     }
 
@@ -276,13 +316,17 @@ impl Open {
     /// nothing yet goes on.
     pub(super) fn end_runs(&mut self, now: u64) -> Vec<u64> {
         let waiting = self.courses.values().filter(|course| course.is_ready(now));
-        let ending = self.pending.values().filter(|one| one.is_ending).count();
+        let ending = self
+            .pending
+            .values()
+            .filter(|one| one.since_enough.is_some())
+            .count();
         let most = waiting.count().saturating_sub(ending);
         let runs = self.pending.iter_mut();
-        runs.filter(|(_, one)| one.is_run && !one.is_ending)
+        runs.filter(|(_, one)| one.is_run && one.since_enough.is_none())
             .take(most)
             .map(|(ask, one)| {
-                one.is_ending = true;
+                one.since_enough = Some(0);
                 *ask
             })
             .collect()
@@ -315,7 +359,7 @@ pub(super) enum Sent {
     /// The last answer to an ask.
     Answer(u64),
     /// One with more behind it.
-    Reply,
+    Reply(u64),
     /// It wants no answer, and counts so many bytes towards those that wait.
     Told(usize),
 }
@@ -324,7 +368,7 @@ impl Sent {
     const fn told(self) -> usize {
         match self {
             Self::Told(bytes) => bytes,
-            Self::Ask(_) | Self::Answer(_) | Self::Reply => 0,
+            Self::Ask(_) | Self::Answer(_) | Self::Reply(_) => 0,
         }
     }
 }
@@ -468,8 +512,12 @@ impl Link {
     }
 
     pub(super) fn knows(&self, kind: &str) -> bool {
-        self.terms()
-            .is_some_and(|terms| terms.kinds.iter().any(|known| known == kind))
+        self.terms().is_some_and(|terms| {
+            terms
+                .kinds
+                .binary_search_by(|known| (**known).cmp(kind))
+                .is_ok()
+        })
     }
 
     /// The longest frame the peer takes. Before it said, none.
@@ -558,7 +606,7 @@ impl Link {
             told = what.told();
             match what {
                 Sent::Answer(_) => answered = Some((kind, true)),
-                Sent::Reply => answered = Some((kind, false)),
+                Sent::Reply(_) => answered = Some((kind, false)),
                 Sent::Ask(ask) => {
                     let place = self.asks;
                     self.asks = place.saturating_add(1);
@@ -615,7 +663,7 @@ impl Link {
                 }
             }
             if let Some(queue) = lane.queues.get_mut(kind) {
-                queue.retain(|message| !matches!(message.what, Sent::Reply));
+                queue.retain(|message| !matches!(message.what, Sent::Reply(_)));
                 if queue.is_empty() {
                     lane.queues.remove(kind);
                 }
@@ -632,6 +680,25 @@ impl Link {
             }
         }
         true
+    }
+
+    /// Drops the replies to an ask that wait and of which nothing went yet, and
+    /// has `last` come in place of the last one, if that waits too.
+    pub(super) fn drop_replies(&mut self, ask: u64, last: &Frame) {
+        for channel in Channel::ALL {
+            let lane = self.lanes.of_mut(channel);
+            for queue in lane.queues.values_mut() {
+                queue.retain(|message| {
+                    message.gone > 0 || !matches!(message.what, Sent::Reply(of) if of == ask)
+                });
+                for message in queue {
+                    if message.gone == 0 && matches!(message.what, Sent::Answer(of) if of == ask) {
+                        message.bytes = last.encode();
+                    }
+                }
+            }
+            lane.queues.retain(|_, queue| !queue.is_empty());
+        }
     }
 
     /// Whether it is being answered, or asks or is asked something.
@@ -731,13 +798,15 @@ impl Link {
         let Stage::Open(open) = &self.stage else {
             return None;
         };
-        if !open.pace.has_room(most) {
-            return None;
-        }
+        let whole = self.whole_bytes();
+        let has_room = |run: &Run| {
+            let next = run.space.saturating_add(OVERHEAD);
+            open.pace.has_room(most, next, whole)
+        };
         let mut ready = open
             .runs
             .iter()
-            .filter(|(_, run)| self.lanes.of(run.channel).waiting() < ahead)
+            .filter(|(_, run)| self.lanes.of(run.channel).waiting() < ahead && has_room(run))
             .map(|(id, _)| *id);
         let first = ready.clone().next();
         ready.find(|id| Some(*id) > open.ran).or(first)

@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    iter::Peekable,
     sync::{Mutex, PoisonError},
 };
 
@@ -50,20 +51,42 @@ impl Arrived {
     }
 }
 
+type Slot = Mutex<Option<Unverified>>;
+type Job = Option<(Slot, Option<PublicKey>, Mutex<Option<Verified>>)>;
+
+/// What it takes to read one entry, however short it is.
+const EACH: usize = size_of::<(&[u8], Slot, Job, Option<Arrived>)>();
+
+/// Takes entries off a page that take about `room` bytes of memory to read, and
+/// one at the least.
+pub(super) fn next_slice<'a>(
+    left: &mut Peekable<impl Iterator<Item = &'a [u8]>>,
+    room: usize,
+) -> Vec<&'a [u8]> {
+    // NOTE(ts): each is held as it came and as it was read.
+    let cost = |bytes: &[u8]| bytes.len().saturating_mul(2).saturating_add(EACH);
+    let mut slice: Vec<&[u8]> = left.next().into_iter().collect();
+    let mut taken = slice.first().map_or(0, |bytes| cost(bytes));
+    while let Some(bytes) = left.next_if(|bytes| taken.saturating_add(cost(bytes)) <= room) {
+        taken = taken.saturating_add(cost(bytes));
+        slice.push(bytes);
+    }
+    slice
+}
+
 impl<J: Journal, S: Signer> Node<J, S> {
-    /// Reads the entries of a page of `root`, in its order. With
+    /// Reads some entries of a page of `root`, in its order. With
     /// [`crate::Hands`] the signatures are checked too, of those that this node
     /// would check one after another: what it copies, does not hold and knows
     /// the key for. One that is not sound comes back unchecked, and is refused
     /// where it is taken in. `None` stands for what cannot be read.
-    pub(super) fn read_page(&self, root: &Root, entries: &[Vec<u8>]) -> Vec<Option<Arrived>> {
-        let read = |bytes: &Vec<u8>| Unverified::decode(bytes).ok();
+    pub(super) fn read_page(&self, root: &Root, entries: &[&[u8]]) -> Vec<Option<Arrived>> {
+        let read = |bytes: &&[u8]| Unverified::decode(bytes).ok();
         let Some(hands) = self.hands.as_ref().filter(|_| entries.len() > 1) else {
             let all = entries.iter().map(read);
             return all.map(|one| one.map(Arrived::from)).collect();
         };
-        let slots: Vec<Mutex<Option<Unverified>>> =
-            entries.iter().map(|_| Mutex::default()).collect();
+        let slots: Vec<Slot> = entries.iter().map(|_| Mutex::default()).collect();
         let put = |slot: &Mutex<_>, one| {
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = one;
         };
@@ -73,7 +96,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
         });
         let mut opened: BTreeMap<ChainId, (PublicKey, Root)> = BTreeMap::new();
-        let jobs: Vec<_> = slots
+        let jobs: Vec<Job> = slots
             .into_iter()
             .map(|slot| {
                 let one = slot.into_inner().unwrap_or_else(PoisonError::into_inner)?;

@@ -337,9 +337,16 @@ impl Case {
                 Delivery::Withheld(_) => None,
             })
             .collect();
+        let idle = dice.pick(&[0, 3, 20, 60])?;
         let limits = Limits {
-            idle: dice.pick(&[0, 3, 20, 60])?,
+            idle,
             unproved: dice.pick(&[0, 900, 3_000, 12_000])?,
+            // One entry at a time, some, and all.
+            reading: match idle {
+                3 => 1,
+                20 => 30_000,
+                _ => 8 << 20,
+            },
         };
         Ok(Self {
             w,
@@ -656,7 +663,7 @@ impl Case {
             };
             tally.went_on = tally.went_on.saturating_add(u64::from(on.is_some()));
             let ask = match on {
-                Some(on) => Some(on.encode()),
+                Some(_) => Some(walk.asked_entries().encode()),
                 None => node.ask(&mut walk, room)?,
             };
             let Some(ask) = ask else { break };
