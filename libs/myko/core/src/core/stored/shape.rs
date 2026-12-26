@@ -72,7 +72,7 @@ impl<T: Serialize + ?Sized> ProbedValue<T> for &&Probe<T> {
 const UNKNOWN: &str = "unknown ";
 
 /// Where `needle` starts in `text`, outside of quotes.
-fn outside(text: &str, needle: &str) -> Option<usize> {
+pub(super) fn outside(text: &str, needle: &str) -> Option<usize> {
     let mut is_quoted = false;
     let mut is_escaped = false;
     for (at, letter) in text.char_indices() {
@@ -132,13 +132,15 @@ fn canonical(value: &Value) -> String {
 /// some ten thousand times.
 const MADE: usize = 16;
 
+/// Whether a shape writes `name` without quotes.
+pub(super) fn is_plain(name: &str) -> bool {
+    let is_bare = |letter: char| letter.is_alphanumeric() || letter == '_' || letter == '-';
+    !name.is_empty() && name.chars().all(is_bare)
+}
+
 /// A field name or a tag as a shape writes it. A plain name stands bare.
 fn named(name: &str) -> String {
-    let plain = !name.is_empty()
-        && name
-            .chars()
-            .all(|letter| letter.is_alphanumeric() || letter == '_' || letter == '-');
-    if plain {
+    if is_plain(name) {
         name.to_owned()
     } else {
         serde_json::Value::from(name).to_string()
@@ -496,12 +498,7 @@ impl Def {
         let all_default = has_default(&self.head);
         self.lines.iter().filter_map(move |line| {
             let (name, form) = line.split_once(": ")?;
-            let plain = [", left out when ", ", never written", ", written under "]
-                .into_iter()
-                .filter_map(|flag| outside(form, flag))
-                .min()
-                .and_then(|at| form.get(..at))
-                .unwrap_or(form);
+            let plain = without_flags(form);
             let may_lack = all_default
                 || name == ".."
                 || plain.starts_with("alias of ")
@@ -511,6 +508,25 @@ impl Def {
                 || outside(plain, ", never read").is_some();
             (!may_lack).then_some(name)
         })
+    }
+}
+
+/// The form of a field and its default, without what else a line says.
+fn without_flags(form: &str) -> &str {
+    [", left out when ", ", never written", ", written under "]
+        .into_iter()
+        .filter_map(|flag| outside(form, flag))
+        .min()
+        .and_then(|at| form.get(..at))
+        .unwrap_or(form)
+}
+
+impl Def {
+    /// Whether the field that `line` describes is read as null when a row does
+    /// not have it.
+    pub(super) fn is_null_when_absent(&self, line: &str) -> bool {
+        let plain = without_flags(line);
+        plain.ends_with('?') && outside(plain, " or ").is_none() && !has_default(&self.head)
     }
 }
 
@@ -547,25 +563,43 @@ impl Shape<'_> {
     }
 
     /// Every form that `line` or a type it names has in the words of its
-    /// author.
-    pub fn words_in(&self, line: &str) -> BTreeSet<String> {
-        let one = Def {
-            head: String::new(),
-            lines: vec![line.to_owned()],
-        };
-        let reached = one.reached(self.types);
-        let inside = reached.iter().filter_map(|name| self.types.get(*name));
-        std::iter::once(&one)
-            .chain(inside)
-            .flat_map(|def| &def.lines)
-            .flat_map(|line| {
-                line.match_indices("custom \"").filter_map(|(at, _)| {
-                    let text = line.get(at.saturating_add("custom ".len())..)?;
-                    let mut words = serde_json::Deserializer::from_str(text).into_iter::<String>();
-                    words.next()?.ok()
-                })
-            })
-            .collect()
+    /// author, each with the names of the parts that lead to it.
+    pub fn words_in(&self, line: &str) -> BTreeSet<(String, String)> {
+        let mut found = BTreeSet::new();
+        self.find_words(line, "", &mut Vec::new(), &mut found);
+        found
+    }
+
+    fn find_words<'n>(
+        &'n self,
+        line: &'n str,
+        path: &str,
+        within: &mut Vec<&'n str>,
+        found: &mut BTreeSet<(String, String)>,
+    ) {
+        for piece in pieces(line) {
+            match piece {
+                Piece::Text(text) => {
+                    for (place, (at, _)) in text.match_indices("custom \"").enumerate() {
+                        let words = text.get(at.saturating_add("custom ".len())..);
+                        let words = words.map(serde_json::Deserializer::from_str);
+                        let words = words.and_then(|words| words.into_iter::<String>().next());
+                        let words = words.and_then(Result::ok);
+                        found.extend(words.map(|words| (format!("{path}#{place}"), words)));
+                    }
+                }
+                // A type inside itself says nothing new.
+                Piece::Type(name) if within.contains(&name) => {}
+                Piece::Type(name) => {
+                    within.push(name);
+                    for line in self.types.get(name).into_iter().flat_map(|def| &def.lines) {
+                        let part = Def::name_of(line).unwrap_or_default();
+                        self.find_words(line, &format!("{path}/{part}"), within, found);
+                    }
+                    within.pop();
+                }
+            }
+        }
     }
 
     /// Whether the two describe the same values. The names of the types

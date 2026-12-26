@@ -83,7 +83,6 @@ fn start(folder: &Path, id: &str) -> Start {
             .collect();
         rows.sort();
         let health = store.persister().health().trouble();
-        assert_eq!(store.status().held.len(), 0);
         let row = json!({ "id": id, "title": "t" });
         let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
         store.persister().persist(event).unwrap();
@@ -257,9 +256,10 @@ fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
 }
 
 /// A store from before the notes has rows of a form that nobody noted. They
-/// are served, and what they lose is said, once.
+/// are served, and what they lose is in the health for good, also when a write
+/// went over them and when the row is changed and not only shortened.
 #[test]
-fn a_store_without_notes_says_once_what_its_rows_lose() {
+fn a_store_without_notes_says_for_good_what_its_rows_lose() {
     let folder = common::founded_at("no-notes", 2);
     let ty = TypeName::new(PACKAGE, "Task", 2);
     for (id, more) in [("whole", None), ("strange", Some(("color", "\"red\"")))] {
@@ -267,15 +267,90 @@ fn a_store_without_notes_says_once_what_its_rows_lose() {
         let fields: Vec<_> = std::iter::once(("id", &*text)).chain(more).collect();
         common::write_row(&folder, &ty, id, &fields);
     }
-    let says = |found: &Start| {
-        let mut lines = found.lines.iter();
-        lines.any(|line| line.contains("values that this build does not read"))
+    let told = "1 of myko-node-store/Task (1 in color)";
+    for writes in ["strange", "whole", "whole"] {
+        let found = start(&folder, writes);
+        assert_eq!(found.rows, ["strange", "whole"]);
+        let health = found.health.unwrap();
+        assert!(health.contains(told), "{health}");
+        assert!(health.contains("on a copy of the folder"), "{health}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// What `folder` has beside its entries, by the name of each note of a store.
+fn notes_of(folder: &Path) -> Vec<(String, String)> {
+    let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let notes = journal.notes().unwrap().into_iter();
+    notes
+        .filter(|note| note.name.first() == Some(&OWNER_NOTE))
+        .map(|note| (text(&note.name[1..]), text(&note.value)))
+        .collect()
+}
+
+/// A later build adds what this one does not know. The node would stop at it
+/// with words that say nothing to an operator.
+#[test]
+fn a_store_that_a_later_build_changed_is_refused_in_plain_words() {
+    let folder = common::folder("later-build");
+    start(&folder, "mine");
+    let notes = notes_of(&folder);
+    let (_, opened) = notes.iter().find(|(name, _)| name == "opened").unwrap();
+    assert_eq!(
+        *opened,
+        format!("[1,\"myko-node-store {}\"]", env!("CARGO_PKG_VERSION"))
+    );
+    let mut journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let mut name = vec![OWNER_NOTE];
+    name.extend_from_slice(b"opened");
+    let strange = [
+        (name, &b"[2,\"myko-node-store 99.0.0\"]"[..]),
+        (vec![0xfe], b"of a kind that this build does not have"),
+    ];
+    let strange = strange.map(|(name, value)| {
+        let value = value.to_vec();
+        NoteEdit::Keep(Note { name, value })
+    });
+    journal.commit_noted(Vec::new(), strange.to_vec()).unwrap();
+    drop(journal);
+    let before = notes_of(&folder);
+    let Err(why) = NodeStore::open_with(&folder, StoreOptions::default()) else {
+        panic!("it opened");
     };
-    let found = start(&folder, "whole");
-    assert_eq!(found.rows, ["strange", "whole"]);
-    assert!(says(&found) && found.health.is_none(), "{:?}", found.lines);
-    let found = start(&folder, "whole");
-    assert_eq!(found.rows, ["strange", "whole"]);
-    assert!(!says(&found), "{:?}", found.lines);
+    let why = why.to_string();
+    for part in [
+        "myko-node-store 99.0.0 opened",
+        "nothing is lost",
+        "the copy of the folder",
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    assert_eq!(notes_of(&folder), before);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A raise that stopped can leave a row with some values of each major. No
+/// form describes such a row.
+#[test]
+fn a_row_with_values_of_several_majors_is_kept_when_its_form_is_another() {
+    let folder = common::founded_at("several-majors", 1);
+    let old = TypeName::new(PACKAGE, "Task", 1);
+    common::write_row(&folder, &old, "mixed", &[("id", "\"mixed\"")]);
+    let next = {
+        let (mut node, root) = common::node_of(&folder, Build::opaque().reading(PACKAGE, 2));
+        let chain = *node.journal().chains().unwrap().first().unwrap();
+        common::raise(&mut node, root, PACKAGE, 2);
+        node.journal().top(&chain).unwrap().unwrap().get() + 1
+    };
+    let new = TypeName::new(PACKAGE, "Task", 2);
+    common::write_over_row(&folder, &new, "mixed", &[("title", "\"t\"")]);
+    let first = (1, 1, "stored Task\n  id: string\n");
+    let other = "stored Task\n  id: string\n  title: string\n";
+    note_forms(&folder, &[first, (next, 2, other)]);
+    let found = start(&folder, "new");
+    assert_eq!(found.rows, Vec::<String>::new());
+    let health = found.health.unwrap();
+    assert!(health.contains("values of several majors"), "{health}");
     std::fs::remove_dir_all(&folder).unwrap();
 }

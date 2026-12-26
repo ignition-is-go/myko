@@ -15,12 +15,19 @@
 //! | --- | --- |
 //! | of the form this build has | reads them, and looks at none |
 //! | of another form | looks at each one at every start |
-//! | from before this store took notes | takes them to be of the form this build has, looks at each one once, and says which lose a value |
-//! | of another node | looks at each one at every start. It has no note of their form, so it keeps those with a value that this build does not read |
+//! | from before this store took notes | takes them to be of the form this build has, looks at each one once, serves them all, and says from then on how many it does not keep as they are |
+//! | of another node | looks at each one at every start. It has no note of their form, so it keeps those that this build would not write back as they are |
 //!
 //! The note is not an entry, because it says nothing to another node. It is
 //! in the journal, so it is stored in one commit with what waits, before any
-//! entry in the new form.
+//! entry in the new form. What the rows from before the notes lose is in the
+//! same commit, so no start can note the forms and forget it.
+//!
+//! # A store that a later build changed
+//!
+//! A note says which build opened the store last, and the [`FORMAT`] of what
+//! it keeps beside its entries. A build that knows only an earlier one refuses
+//! the store in plain words, before it reads anything else of it.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -63,10 +70,52 @@ impl Era {
 /// An [`Era`] as the note has it: its number, its major and its form.
 type Noted = (u64, u32, String);
 
+/// What the rows of one type lost, as its note has it: how many they are, the
+/// first ids, and each reason with its number of rows.
+type Lost = (usize, Vec<Arc<str>>, BTreeMap<String, u64>);
+
+/// What a store keeps beside its entries, counted up with each change that an
+/// older build does not read: a note of another kind, of this crate or of
+/// `myko-node`, or another text of one that there is.
+const FORMAT: u32 = 1;
+
+/// This build, as the note names it.
+const BUILD: &str = concat!("myko-node-store ", env!("CARGO_PKG_VERSION"));
+
+/// Refuses a store that a later build changed, before a node reads it. It
+/// changes nothing.
+///
+/// # Errors
+///
+/// Returns [`StartError::LaterBuild`] then, or an error if the journal fails.
+pub fn is_known<J: Journal>(journal: &Shared<J>) -> Result<(), StartError> {
+    match opened_by(journal)? {
+        Some((format, build)) if format > FORMAT => {
+            Err(StartError::LaterBuild { build, here: BUILD })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The format of the store and the build that opened it last.
+fn opened_by<J: Journal>(journal: &Shared<J>) -> Result<Option<(u32, String)>, StartError> {
+    let notes = journal.notes()?;
+    let note = notes.iter().find(|note| note.name == named(OPENED));
+    note.map(|note| serde_json::from_slice(&note.value))
+        .transpose()
+        .map_err(|error| {
+            StartError::Level(format!(
+                "the note of the build that opened the store last does not read: {error}"
+            ))
+        })
+}
+
 /// What this store noted of each type.
 #[derive(Clone, Default)]
 pub struct Forms {
     noted: BTreeMap<PlainType, Vec<Era>>,
+    /// What rows from before the notes lost, as it was found then.
+    lost: BTreeMap<PlainType, Lost>,
     /// The types some of whose rows can be in a form that this build does not
     /// have.
     mixed: BTreeSet<PlainType>,
@@ -76,9 +125,9 @@ pub struct Forms {
 #[derive(Default)]
 pub struct Kept {
     rows: BTreeMap<PlainType, KeptType>,
-    /// Those that are loaded without a value they have. They are from before
-    /// the store took notes.
-    lost: BTreeMap<PlainType, KeptType>,
+    /// Those from before the store took notes that are loaded with something
+    /// lost or changed. A start that finds none has them from the note.
+    lost: BTreeMap<PlainType, Lost>,
 }
 
 #[derive(Default)]
@@ -97,17 +146,24 @@ struct Suspect<'a> {
     is_new: bool,
 }
 
-const PREFIX: &str = "form/";
+const FORM: &str = "form/";
+const LOST: &str = "lost/";
+const OPENED: &str = "opened";
 
-fn name_of((package, name): &PlainType) -> Vec<u8> {
+fn named(text: &str) -> Vec<u8> {
     let mut bytes = vec![OWNER_NOTE];
-    bytes.extend_from_slice(format!("{PREFIX}{package}/{name}").as_bytes());
+    bytes.extend_from_slice(text.as_bytes());
     bytes
 }
 
-fn type_of(name: &[u8]) -> Option<PlainType> {
+/// The name of a note of `kind` for a type.
+fn named_of(kind: &str, (package, name): &PlainType) -> Vec<u8> {
+    named(&format!("{kind}{package}/{name}"))
+}
+
+fn type_of(kind: &str, name: &[u8]) -> Option<PlainType> {
     let text = std::str::from_utf8(name.strip_prefix(&[OWNER_NOTE])?).ok()?;
-    let (package, name) = text.strip_prefix(PREFIX)?.rsplit_once('/')?;
+    let (package, name) = text.strip_prefix(kind)?.rsplit_once('/')?;
     Some((package.into(), name.into()))
 }
 
@@ -123,8 +179,19 @@ impl Forms {
     /// Returns an error if the journal fails or a note does not read.
     pub fn load<J: Journal>(journal: &Shared<J>) -> Result<Self, StartError> {
         let mut all = BTreeMap::new();
+        let mut lost = BTreeMap::new();
         for note in journal.notes()? {
-            let Some(ty) = type_of(&note.name) else {
+            if let Some(ty) = type_of(LOST, &note.name) {
+                let found: Lost = serde_json::from_slice(&note.value).map_err(|error| {
+                    StartError::Level(format!(
+                        "the note of what rows of {}/{} lost does not read: {error}",
+                        ty.0, ty.1
+                    ))
+                })?;
+                lost.insert(ty, found);
+                continue;
+            }
+            let Some(ty) = type_of(FORM, &note.name) else {
                 continue;
             };
             let bad = |error: String| {
@@ -143,6 +210,7 @@ impl Forms {
         }
         Ok(Self {
             noted: all,
+            lost,
             mixed: BTreeSet::new(),
         })
     }
@@ -210,7 +278,10 @@ impl Forms {
         node: &Node<Shared<J>, S>,
         root: Root,
     ) -> Result<Kept, StartError> {
-        let mut kept = Kept::default();
+        let mut kept = Kept {
+            lost: self.lost.clone(),
+            ..Kept::default()
+        };
         let own = ChainId::of(&node.key(), &root);
         let has_others = node.journal().chains()?.iter().any(|chain| *chain != own);
         let mut levels: BTreeMap<Arc<str>, Option<u32>> = BTreeMap::new();
@@ -294,15 +365,17 @@ impl Forms {
             };
             if changed.has_others {
                 let why = format!(
-                    "another node wrote it, and this build does not read what it has in {field}"
+                    "another node wrote it, and this build does not keep what it has in {field}"
                 );
                 kept.keep(&key, id, why);
             } else {
-                let lost = kept.lost.entry(key).or_default();
-                lost.add(
-                    id,
-                    format!("the build does not read what it has in {field}"),
-                );
+                let (rows, first, why) = kept.lost.entry(key).or_default();
+                *rows = rows.saturating_add(1);
+                if first.len() < IDS_LOGGED {
+                    first.push(Arc::clone(id));
+                }
+                let count = why.entry(field).or_default();
+                *count = count.saturating_add(1);
             }
         }
         Ok(kept)
@@ -385,10 +458,29 @@ impl Forms {
                 }
             }
         }
-        let edits = noted
-            .iter()
-            .map(|ty| self.note(ty).map(NoteEdit::Keep))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut notes = Vec::new();
+        for ty in &noted {
+            let eras = self.noted.get(ty).into_iter().flatten();
+            let eras: Vec<Noted> = eras
+                .map(|era| (era.from, era.major, era.form.to_string()))
+                .collect();
+            notes.push((named_of(FORM, ty), serde_json::to_vec(&eras)));
+            // Its rows are not looked at again once this is stored.
+            if let Some(lost) = kept.lost.get(ty) {
+                notes.push((named_of(LOST, ty), serde_json::to_vec(lost)));
+            }
+        }
+        let opened = (FORMAT, BUILD.to_owned());
+        if opened_by(node.journal())?.as_ref() != Some(&opened) {
+            notes.push((named(OPENED), serde_json::to_vec(&opened)));
+        }
+        let edits = notes
+            .into_iter()
+            .map(|(name, value)| {
+                let value = value.map_err(|error| StartError::Level(error.to_string()))?;
+                Ok(NoteEdit::Keep(Note { name, value }))
+            })
+            .collect::<Result<Vec<_>, StartError>>()?;
         node.know_forms(told);
         self.mixed = self
             .noted
@@ -403,18 +495,6 @@ impl Forms {
             node.journal().note(edits)?;
         }
         Ok(())
-    }
-
-    fn note(&self, ty: &PlainType) -> Result<Note, StartError> {
-        let eras = self.noted.get(ty).into_iter().flatten();
-        let noted: Vec<Noted> = eras
-            .map(|era| (era.from, era.major, era.form.to_string()))
-            .collect();
-        Ok(Note {
-            name: name_of(ty),
-            value: serde_json::to_vec(&noted)
-                .map_err(|error| StartError::Level(error.to_string()))?,
-        })
     }
 }
 
@@ -444,13 +524,16 @@ fn misread(
     })
 }
 
-/// A field with a value in `row` that this build does not read, for a row of
-/// which nothing says the form.
+/// The first part of `row` that this build does not keep as it is stored, for
+/// a row of which nothing says the form.
 fn unread(linked: &Linked, ty: &PlainType, level: u32, row: &Map<String, Value>) -> Option<String> {
     let reads = Again::of(&ty.0, &ty.1).filter(|_| linked.major() == Some(level));
     // One that does not decode is said to be so by the load.
-    let again = reads.map(|reads| reads.row(row)).transpose().ok()?;
-    linked.form(&ty.1, level)?.unread(row, again.as_ref())
+    let again = reads.map(|reads| move || reads.row(row).ok());
+    let again = again
+        .as_ref()
+        .map(|again| again as &dyn Fn() -> Option<Map<String, Value>>);
+    linked.form(&ty.1, level)?.unread(row, again)
 }
 
 impl KeptType {
@@ -499,19 +582,43 @@ impl Kept {
         refused
     }
 
-    /// What the health says of the rows that are kept. It is also logged, with
-    /// some ids, and so are those that lose a value.
-    pub fn told(&self) -> Option<String> {
-        for ((package, name), lost) in &self.lost {
+    /// What the health says of the rows that lose something, and of those that
+    /// are kept. It is also logged, with some ids.
+    pub fn told(&self) -> impl Iterator<Item = String> {
+        self.told_lost().into_iter().chain(self.told_kept())
+    }
+
+    fn told_lost(&self) -> Option<String> {
+        let mut told = Vec::new();
+        for ((package, name), (rows, first_ids, why)) in &self.lost {
+            let why: Vec<_> = why
+                .iter()
+                .map(|(field, rows)| format!("{rows} in {field}"))
+                .collect();
+            let why = why.join(", ");
             tracing::error!(
                 r#type = %format!("{package}/{name}"),
-                rows = lost.ids.len(),
-                first_ids = ?lost.first(),
-                why = %lost.why.keys().map(String::as_str).collect::<Vec<_>>().join("; "),
-                "rows from before this store took note of the forms of its types have values that \
-                 this build does not read; they are loaded without those, and stay in the journal"
+                rows,
+                ?first_ids,
+                %why,
+                "rows from before this store took note of the forms of its types had values that \
+                 the build did not keep as they were; they are served without those"
             );
+            told.push(format!("{rows} of {package}/{name} ({why})"));
         }
+        (!told.is_empty()).then(|| {
+            format!(
+                "rows from before this store took note of the forms of its types had values that \
+                 the build of that start did not keep as they were, and they are served all the \
+                 same: {}. The journal still has what was stored. To see it, start a build that \
+                 has the types as they were on a copy of the folder. It reads each row that \
+                 nothing wrote over since",
+                told.join(", ")
+            )
+        })
+    }
+
+    fn told_kept(&self) -> Option<String> {
         let mut told = Vec::new();
         for ((package, name), kept) in &self.rows {
             let why: Vec<_> = kept
@@ -533,7 +640,8 @@ impl Kept {
         (!told.is_empty()).then(|| {
             format!(
                 "the store keeps rows that this build does not read exactly, and refuses writes \
-                 to them: {}",
+                 to them: {}. They are as they were stored. Start the build that wrote them to have \
+                 them back, or go on without them",
                 told.join(", ")
             )
         })

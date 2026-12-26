@@ -103,6 +103,7 @@ mod form;
 mod kinds;
 mod lineage;
 mod release;
+mod same;
 mod shape;
 
 pub use check::{check_crate, problems, without_file};

@@ -6,10 +6,19 @@ major 2
 
 at 2
 not released
+stored Filled
+  id: string
+  size: i64? or 5
 stored Grown
   extra: string?
   id: string
   name: string
+stored Measured
+  id: string
+  size: f64
+stored Planned
+  id: string
+  plan: @Plan
 stored Second
   was First
   id: string
@@ -20,6 +29,8 @@ stored Timed
 stored Typed
   id: string
   size: string
+type Plan
+  steps: list<string>
 
 at 1
 released before this file, sealed 41f7b777-669a-560c-bf9a-2c374160f4c6

@@ -485,7 +485,7 @@ fn each(all: Vec<Vec<Value>>) -> impl Iterator<Item = Vec<Value>> {
 }
 
 /// The JSON that `text` starts with, and what stands after it.
-fn json_at(text: &str) -> Option<(Value, &str)> {
+pub(super) fn json_at(text: &str) -> Option<(Value, &str)> {
     let mut read = serde_json::Deserializer::from_str(text).into_iter::<Value>();
     let value = read.next()?.ok()?;
     Some((value, text.get(read.byte_offset()..)?))
@@ -522,7 +522,7 @@ fn key(value: &Value) -> Option<String> {
 
 /// Values of the forms that `kinds` names. The first is an ordinary one.
 fn plain(text: &str) -> (Vec<Value>, &str) {
-    let forms: [(&str, Vec<Value>); 30] = [
+    let forms: [(&str, Vec<Value>); 32] = [
         ("date and time", vec![json!("2026-12-24T10:11:12.500")]),
         (
             "socket address",
@@ -533,6 +533,14 @@ fn plain(text: &str) -> (Vec<Value>, &str) {
             vec![json!({ "secs_since_epoch": 1, "nanos_since_epoch": 5 })],
         ),
         ("duration", vec![json!({ "secs": 1, "nanos": 5 })]),
+        (
+            "instant with its offset",
+            vec![json!("2026-12-24T10:11:12.500+02:00")],
+        ),
+        (
+            "instant in local time",
+            vec![json!("2026-12-24T10:11:12.500Z")],
+        ),
         ("instant", vec![json!("2026-12-24T10:11:12.500Z")]),
         ("nothing", vec![Value::Null]),
         ("string", vec![json!("text"), json!("")]),

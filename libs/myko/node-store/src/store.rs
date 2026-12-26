@@ -38,7 +38,7 @@ use uuid::Uuid;
 
 use crate::{
     folder::{Born, DataFolder, StartError},
-    forms::{Forms, Kept},
+    forms::{self, Forms, Kept},
     grouped::{Grouped, Reopen, Shared},
     history::{self, History, Live, Made, Opening, Provider},
     levels::{self, HeldPackages, Readers},
@@ -1110,7 +1110,7 @@ fn not_known(newer: &BTreeMap<String, u64>) -> Option<String> {
     (!rows.is_empty()).then(|| {
         format!(
             "a newer build wrote rows of types that this one does not have. They stay in the store \
-             as they are, and the server does not have them: {}",
+             as they are, and the server does not have them: {}. Start that build to have them",
             rows.join(", ")
         )
     })
@@ -1125,7 +1125,8 @@ fn not_decoded(undecodable: &BTreeMap<String, Undecodable>) -> Option<String> {
         .collect();
     (!rows.is_empty()).then(|| {
         format!(
-            "rows do not decode as their type, and the server does not have them: {}",
+            "rows do not decode as their type, and the server does not have them: {}. They are as \
+             they were stored. Start a build that reads them",
             rows.join(", ")
         )
     })
@@ -1791,6 +1792,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             // of another build is refused before.
             reads_newest(&opener.journal, &chain)?;
         }
+        forms::is_known(&opener.journal)?;
         let mut node = opener.open()?;
         let (owner, marked) = owner(&mut node, born, until)?;
         let chain = ChainId::of(&node.key(), &Root::Principal(owner));
@@ -2587,7 +2589,9 @@ fn held_back(report: &Report) -> Option<String> {
     }
     tracing::error!(%rows, "rows held back");
     Some(format!(
-        "the store holds rows back and refuses writes of their types: {}. Rows held: {rows}",
+        "the store holds rows back and refuses writes of their types: {}. Rows held: {rows}. They \
+         are as they were stored. Start a build that has what is missing here: the reader, or the \
+         newer major",
         why.join("; ")
     ))
 }

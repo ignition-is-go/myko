@@ -170,6 +170,76 @@ fn rows_of_another_form_are_kept_and_named_and_the_others_go_on() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A build reads what another one stored, and its server writes the rows back
+/// as it has them, as any change of another field does.
+#[test]
+fn a_row_that_is_served_and_written_back_is_as_it_was() {
+    let folder = folder("written-back");
+    let rows = [
+        ("Measured", json!({ "id": "long", "size": 0.1 })),
+        ("Measured", json!({ "id": "short", "size": 0.5 })),
+        (
+            "Planned",
+            json!({ "id": "any", "plan": { "steps": ["zoom", "cut", "fade"] } }),
+        ),
+        (
+            "Planned",
+            json!({ "id": "sorted", "plan": { "steps": ["cut", "fade", "zoom"] } }),
+        ),
+        // A null that is taken away is read as 5.
+        ("Filled", json!({ "id": "null", "size": null })),
+    ];
+    write(Build::Trial, &folder, &rows);
+    let mut last = Running::start(Build::Last);
+    let found = last.open(&folder);
+    for (ty, all) in found["rows"].as_object().unwrap() {
+        for row in all.as_object().unwrap().values() {
+            last.set(ty, row).unwrap();
+        }
+    }
+    last.close();
+    let served = |ty: &str| -> Vec<String> {
+        let rows = found["rows"][ty].as_object();
+        rows.into_iter()
+            .flatten()
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    let back = write(Build::Trial, &folder, &[]);
+    for (ty, row) in &rows {
+        assert_eq!(back["rows"][ty][row["id"].as_str().unwrap()], *row, "{ty}");
+    }
+    assert_eq!(health(&back), "None");
+    assert_eq!(served("Measured"), ["short"]);
+    assert_eq!(served("Planned"), ["sorted"]);
+    assert_eq!(served("Filled"), Vec::<String>::new());
+    let told = health(&found);
+    for part in [
+        "1 of fixture-forms/Measured",
+        "1 of fixture-forms/Planned",
+        "1 of fixture-forms/Filled",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Builds that write nothing leave notes that count from one entry. The last
+/// of them is that of the rows which come after it.
+#[test]
+fn a_form_in_which_nothing_was_written_says_nothing_of_the_rows_after_it() {
+    let folder = folder("nothing-written");
+    for build in [Build::Trial, Build::Last, Build::Trial] {
+        write(build, &folder, &[]);
+    }
+    let row = json!({ "id": "a", "wait": 5 });
+    write(Build::Last, &folder, &[("Timed", row.clone())]);
+    let found = write(Build::Last, &folder, &[]);
+    assert_eq!(health(&found), "None");
+    assert_eq!(found["rows"]["Timed"], json!({ "a": row }));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The rows went to a name that the release does not have.
 #[test]
 fn rows_under_a_name_that_only_a_test_build_has_are_told() {

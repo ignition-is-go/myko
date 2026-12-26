@@ -9,6 +9,9 @@
 //! | `Timed` | seconds | milliseconds | microseconds | same as `last` |
 //! | `First` | | named `Second` | same as `base` | same |
 //! | `Late` | | | | new |
+//! | `Measured` | | a double | a single | |
+//! | `Planned` | | has a list | has a set | |
+//! | `Filled` | | has `size`, 5 without a value | has `other` | |
 //!
 //! `trial` is a build that nobody released. `last` is a release that was built
 //! before its file was closed, so both say that no release has major 2.
@@ -192,5 +195,68 @@ mod late {
     #[myko_item(undoable)]
     pub struct Late {
         pub text: String,
+    }
+}
+
+#[cfg(any(feature = "trial", feature = "last"))]
+mod measured {
+    use super::*;
+
+    #[cfg(feature = "trial")]
+    type Size = f64;
+    #[cfg(feature = "last")]
+    type Size = f32;
+
+    #[myko_item(undoable)]
+    pub struct Measured {
+        pub size: Size,
+    }
+}
+
+#[cfg(any(feature = "trial", feature = "last"))]
+mod planned {
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+
+    #[cfg(feature = "trial")]
+    type Steps = Vec<String>;
+    #[cfg(feature = "last")]
+    type Steps = std::collections::BTreeSet<String>;
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, myko::Stored)]
+    pub struct Plan {
+        pub steps: Steps,
+    }
+    myko::impl_filterable_opaque!(Plan);
+
+    #[myko_item(undoable)]
+    pub struct Planned {
+        pub plan: Plan,
+    }
+}
+
+#[cfg(feature = "trial")]
+mod filled {
+    use super::*;
+
+    const fn five() -> Option<i64> {
+        Some(5)
+    }
+
+    #[myko_item(undoable)]
+    pub struct Filled {
+        #[serde(default = "five")]
+        pub size: Option<i64>,
+    }
+}
+
+#[cfg(feature = "last")]
+mod filled {
+    use super::*;
+
+    #[myko_item(undoable)]
+    pub struct Filled {
+        pub other: Option<String>,
     }
 }

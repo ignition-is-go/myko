@@ -51,6 +51,9 @@ plain! {
     "date": chrono::NaiveDate;
     "time": chrono::NaiveTime;
     "date and time": chrono::NaiveDateTime;
+    "instant": chrono::DateTime<chrono::Utc>;
+    "instant with its offset": chrono::DateTime<chrono::FixedOffset>;
+    "instant in local time": chrono::DateTime<chrono::Local>;
 }
 
 macro_rules! through {
@@ -92,12 +95,6 @@ impl<T: Stored + ?Sized> Stored for &T {
 impl<T: ?Sized> Stored for PhantomData<T> {
     fn stored(_: &mut Shapes) -> String {
         "null".to_owned()
-    }
-}
-
-impl<T: chrono::TimeZone> Stored for chrono::DateTime<T> {
-    fn stored(_: &mut Shapes) -> String {
-        "instant".to_owned()
     }
 }
 
@@ -250,6 +247,10 @@ mod tests {
         is::<chrono::NaiveTime>("time", &json!("10:11:12.500"));
         is::<chrono::NaiveDateTime>("date and time", &json!("2026-12-24T10:11:12.500"));
         is::<chrono::DateTime<chrono::Utc>>("instant", &json!("2026-12-24T10:11:12.500Z"));
+        is::<chrono::DateTime<chrono::FixedOffset>>(
+            "instant with its offset",
+            &json!("2026-12-24T10:11:12.500+02:00"),
+        );
         is::<Option<Vec<[u8; 2]>>>("list<[u8; 2]>?", &json!([[1, 2]]));
         is::<BTreeMap<u8, BTreeSet<char>>>("map<u8, set<char>>", &json!({ "1": ["a"] }));
         is::<(bool, f64, ())>("(bool, f64, null)", &json!([true, 0.5, null]));

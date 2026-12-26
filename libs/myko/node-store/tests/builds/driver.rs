@@ -91,6 +91,7 @@ fn open(folder: &str) -> Result<(Open, Value), String> {
     for ty in [
         "Plain", "Ranked", "Dropped", "Draft", "Page", "Tag", "Loose", "Early", "Mark",
         "Slip", "Badge", "Stamp", "Extra", "Same", "Typed", "Grown", "Timed", "First", "Second", "Late",
+        "Measured", "Planned", "Filled",
     ] {
         for (id, item) in registry.get(ty).into_iter().flat_map(|all| all.snapshot()) {
             rows.entry(ty.to_owned())

@@ -7,9 +7,10 @@
 //!
 //! # What is read exactly
 //!
-//! A row is read exactly when the type, having read it, writes every stored
-//! value back as it was, and adds only fields that the form of the row does
-//! not have.
+//! A row is read exactly when a store that writes it back, once the type has
+//! read it, leaves every stored value as it was, and adds only fields that the
+//! form of the row does not have. What the store would write is made as the
+//! server makes it, and [`Same`] says whether a value is as it was.
 //!
 //! A field that both forms declare alike needs no look at its value. So what
 //! is asked of each row is only the rest.
@@ -23,9 +24,10 @@ use serde_json::{Map, Value};
 
 use super::{
     file::{Entry, File, Recorded, Section, State},
+    same::Same,
     shape::{Def, Shape},
 };
-use crate::item::ItemRegistration;
+use crate::{common::to_value::ToValue as _, item::ItemRegistration};
 
 /// One stored type at one major, with every type inside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,32 +87,39 @@ impl Form {
         })
     }
 
-    /// The first field of `row` with a value that a type of this form does not
-    /// read. It is asked of a row whose own form nobody states, as of one that
-    /// another node wrote. `again` is what the type writes once it has read
-    /// the row. Without it, only the fields of the type itself are looked at,
-    /// and none when others are among them.
+    /// The first part of `row` that a type of this form does not keep as it is
+    /// stored. It is asked of a row whose own form nobody states, as of one
+    /// that another node wrote.
+    ///
+    /// `again` is what the type writes once it has read the row, and `None`
+    /// when it does not read it. Without it, only the names of the fields are
+    /// looked at, and none when those of others are among them.
     #[must_use]
-    pub fn unread(&self, row: &Row, again: Option<&Row>) -> Option<String> {
-        let parts = Parts::of(self.shape()?);
-        if !parts.has_rest {
-            let is_unknown = |name: &&String| !parts.fields.contains_key(name.as_str());
+    pub fn unread(&self, row: &Row, again: Option<&dyn Fn() -> Option<Row>>) -> Option<String> {
+        let shape = self.shape()?;
+        let Some(again) = again else {
+            let parts = Parts::of(shape);
             let mut names = row.iter().filter(|(_, value)| !value.is_null());
-            if let Some((name, _)) = names.find(|(name, _)| is_unknown(name)) {
-                return Some(name.clone());
-            }
-        }
-        // A part that the form has was left out for what it holds, or is under
-        // its other name.
-        let inside = self.section.types.values().flat_map(|def| &def.lines);
-        let known: BTreeSet<_> = inside.filter_map(|line| Def::name_of(line)).collect();
-        row.iter().find_map(|(name, value)| {
-            if let Some(again) = again?.get(name) {
-                return dropped(value, again, &known).map(|inner| format!("{name}.{inner}"));
-            }
-            let is_known = parts.fields.contains_key(name) || known.contains(name);
-            (!is_known && !value.is_null()).then(|| name.clone())
-        })
+            let unknown = names.find(|(name, _)| !parts.fields.contains_key(*name));
+            return unknown
+                .filter(|_| !parts.has_rest)
+                .map(|(name, _)| name.clone());
+        };
+        let written = again()?;
+        let differs = |is_set_free| {
+            let same = Same {
+                types: shape.types,
+                is_stated: false,
+                is_set_free,
+            };
+            same.rows(shape.def, row, &written)
+        };
+        let found = differs(false)?;
+        // Only the order of what is a set now. It was a list when the set has
+        // an order of its own, which is the same each time.
+        let is_order = differs(true).is_none();
+        let is_kept = || (0..REREAD).all(|_| again().as_ref() == Some(&written));
+        (!is_order || is_kept()).then_some(found)
     }
 
     /// Whether both describe the same rows.
@@ -129,6 +138,10 @@ impl fmt::Display for Form {
 }
 
 type Row = Map<String, Value>;
+
+/// How often a row is read again to see that a set comes in one order each
+/// time. A set of two in no order does so by chance once in 2^64 rows.
+const REREAD: usize = 64;
 
 /// The parts of a type by the names that a row has them under.
 struct Parts<'a> {
@@ -166,6 +179,20 @@ impl<'a> Parts<'a> {
         self.aliases.get(name).copied().unwrap_or(name)
     }
 
+    /// The words that an author stated in the types inside whose fields are
+    /// among these.
+    fn rest_words(&self) -> BTreeSet<(String, String)> {
+        let lines = self.shape.def.lines.iter();
+        let rest = lines.filter(|line| line.starts_with("..: "));
+        rest.flat_map(|line| self.shape.words_in(line)).collect()
+    }
+
+    /// The words at the field that `name` is read as.
+    fn words_of(&self, name: &str) -> BTreeSet<(String, String)> {
+        let line = self.fields.get(self.target(name));
+        line.map_or_else(|| self.rest_words(), |line| self.shape.words_in(line))
+    }
+
     /// Each field that `row` does not have, under any name.
     fn absent<'s>(&'s self, row: &'s Row) -> impl Iterator<Item = &'s str> {
         let names = self.fields.keys().map(String::as_str);
@@ -189,6 +216,8 @@ pub struct Between<'a> {
     /// The fields whose form was stated by hand in other words. Their values
     /// can look the same and mean something else.
     restated: BTreeSet<String>,
+    /// The words in the types inside whose fields are among these.
+    rest_words: BTreeSet<(String, String)>,
     /// Whether a type gives the same to all that a row lacks, and does the
     /// same with what it does not know.
     is_head_alike: bool,
@@ -212,15 +241,14 @@ impl<'a> Between<'a> {
                 alike.insert(name.clone());
                 continue;
             }
-            // Its words are at the field that it is read as now.
-            let two = now.fields.get(now.target(name));
-            if two.is_some_and(|two| then.shape.words_in(one) != now.shape.words_in(two)) {
+            if then.shape.words_in(one) != now.words_of(name) {
                 restated.insert(name.clone());
             }
         }
         Some(Self {
             is_head_alike: then.shape.def.head == now.shape.def.head,
             is_rest_alike: then.shape.has_rest_as(&now.shape),
+            rest_words: then.rest_words(),
             alike,
             restated,
             then,
@@ -233,8 +261,8 @@ impl<'a> Between<'a> {
     fn lacks_alike(&self, row: &Row) -> bool {
         (self.is_rest_alike || !self.then.has_rest)
             && self.then.absent(row).all(|name| {
-                !self.now.fields.contains_key(self.now.target(name))
-                    || self.is_head_alike && self.alike.contains(name)
+                let is_gone = !self.now.fields.contains_key(self.now.target(name));
+                is_gone && !self.now.has_rest || self.is_head_alike && self.alike.contains(name)
             })
     }
 
@@ -252,9 +280,35 @@ impl<'a> Between<'a> {
     }
 
     /// Whether `value` says that a field which the type does not have any more
-    /// was empty, so nothing is lost with it.
+    /// was empty, so nothing is lost with it. A store takes the null away. So it
+    /// must have been read as null without it.
     fn is_nothing(&self, name: &str, value: &Value) -> bool {
-        value.is_null() && !self.now.has_rest && !self.now.fields.contains_key(name)
+        let line = self.then.fields.get(self.then.target(name));
+        let is_null = line.map_or(!self.then.has_rest, |line| {
+            self.then.shape.def.is_null_when_absent(line)
+        });
+        value.is_null() && is_null && !self.now.has_rest && !self.now.fields.contains_key(name)
+    }
+
+    /// Whether the author stated the form of the field in other words.
+    fn is_restated(&self, name: &str) -> bool {
+        if self.then.fields.contains_key(name) {
+            self.restated.contains(name)
+        } else {
+            self.rest_words != self.now.words_of(name)
+        }
+    }
+
+    /// Whether `again` is the value of `row` under `name`.
+    fn is_same(&self, row: &Row, (name, value): (&String, &Value), again: &Value) -> bool {
+        let Shape { def, types } = self.then.shape;
+        let same = Same {
+            types,
+            is_stated: true,
+            is_set_free: true,
+        };
+        let form = same.form_in(def, row, name);
+        same.differs(form, value, again).is_none()
     }
 
     /// Whether `row` is in both forms, as far as they alone say. It is asked
@@ -282,13 +336,18 @@ impl<'a> Between<'a> {
             && row.iter().all(|(name, value)| {
                 self.is_alike(name)
                     || self.is_nothing(name, value)
-                    || !self.restated.contains(name)
+                    || !self.is_restated(name)
                         && again
                             .get(self.now.target(name))
-                            .is_some_and(|again| is_same_value(value, again))
+                            .is_some_and(|again| self.is_same(row, (name, value), again))
             })
-            // Fields of a type inside have no names here.
-            && (!self.then.has_rest || again.keys().all(|name| row.contains_key(name)))
+            // What is new must be new to the form of the row too. An old name of
+            // one of its fields is not, and those of a type inside are not
+            // known here.
+            && again.keys().all(|name| {
+                let is_new = !self.then.has_rest && !self.then.aliases.contains_key(&**name);
+                is_new || row.contains_key(name)
+            })
     }
 }
 
@@ -342,51 +401,7 @@ impl fmt::Display for Between<'_> {
     }
 }
 
-/// Whether two values are equal, whatever the order of a list: a set comes
-/// back in any.
-fn is_same_value(one: &Value, two: &Value) -> bool {
-    match (one, two) {
-        (Value::Array(one), Value::Array(two)) => {
-            let mut left: Vec<_> = two.iter().collect();
-            one.len() == two.len()
-                && one.iter().all(|one| {
-                    let found = left.iter().position(|two| is_same_value(one, two));
-                    found.map(|at| left.remove(at)).is_some()
-                })
-        }
-        (Value::Object(one), Value::Object(two)) => {
-            one.len() == two.len()
-                && one
-                    .iter()
-                    .all(|(name, one)| two.get(name).is_some_and(|two| is_same_value(one, two)))
-        }
-        _ => one == two,
-    }
-}
-
-/// The first part with a value in `stored` that `again` does not have, at any
-/// depth, and that is not among the `known`.
-fn dropped(stored: &Value, again: &Value, known: &BTreeSet<String>) -> Option<String> {
-    match (stored, again) {
-        (Value::Object(stored), Value::Object(again)) => stored.iter().find_map(|(name, value)| {
-            if let Some(again) = again.get(name) {
-                return dropped(value, again, known).map(|inner| format!("{name}.{inner}"));
-            }
-            (!value.is_null() && !known.contains(name)).then(|| name.clone())
-        }),
-        (Value::Array(stored), Value::Array(again)) => {
-            stored.iter().enumerate().find_map(|(at, one)| {
-                let is_whole = |again: &Value| dropped(one, again, known).is_none();
-                // A set comes back in any order.
-                let is_there = again.get(at).is_some_and(is_whole) || again.iter().any(is_whole);
-                (!is_there).then(|| at.to_string())
-            })
-        }
-        _ => None,
-    }
-}
-
-/// What a type of this program writes once it has read a row.
+/// What a store writes of a row once a type of this program has read it.
 #[derive(Clone, Copy)]
 pub struct Again(&'static ItemRegistration);
 
@@ -406,13 +421,27 @@ impl Again {
     ///
     /// # Errors
     ///
-    /// Returns why the type does not read it.
+    /// Returns why the type does not read it, or that it cannot write it.
     pub fn row(self, row: &Row) -> Result<Row, String> {
         let item = (self.0.parse)(Value::Object(row.clone())).map_err(|error| error.to_string())?;
-        let text = (self.0.serialize_json)(item.as_ref()).map_err(|error| error.to_string())?;
-        serde_json::from_str(text.get()).map_err(|error| error.to_string())
+        // As the server hands a row to its store. The text that a client gets
+        // can say less: `0.1` is another number as an `f32`.
+        match item.to_value() {
+            Value::Object(row) => Ok(row),
+            _ => Err("the type does not write what it read".to_owned()),
+        }
     }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic_in_result_fn,
+    reason = "tests"
+)]
+mod written_back;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
@@ -498,8 +527,15 @@ mod tests {
             json!({ "n": 1 }),
             json!({ "n": 1 })
         ));
-        // A set comes back in another order.
-        let (list, set) = (["l: [string]"], ["l: [string]?"]);
+        // Only a set says nothing with its order.
+        let (list, set) = (["l: list<string>"], ["l: set<string>"]);
+        assert!(!is_exact(
+            &list,
+            &set,
+            json!({ "l": ["b", "a"] }),
+            json!({ "l": ["a", "b"] })
+        ));
+        let (list, set) = (["l: set<string>"], ["l: list<string>"]);
         assert!(is_exact(
             &list,
             &set,
@@ -588,8 +624,13 @@ mod tests {
     fn a_value_that_no_form_explains_is_named() {
         let place = ["id: string", "place: Place?", "type Place", "  x: i64"];
         let now = form(&place);
-        let unread =
-            |stored: Value, again: Option<Value>| now.unread(&row(stored), again.map(row).as_ref());
+        let unread = |stored: Value, again: Option<Value>| {
+            let again = again.map(|again| move || Some(row(again.clone())));
+            let again = again
+                .as_ref()
+                .map(|again| again as &dyn Fn() -> Option<Row>);
+            now.unread(&row(stored), again)
+        };
         let known = json!({ "id": "a", "place": { "x": 1 } });
         assert_eq!(unread(known.clone(), Some(known.clone())), None);
         assert_eq!(
