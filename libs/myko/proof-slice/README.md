@@ -104,7 +104,7 @@ The first field of the acting evidence says what a change was written under. Eve
 | `Statement` | tag 2, the statement's entry id | A node that an acts-for, a lending or a grant to that node lets write. |
 | `Grant` | tag 3, the grant's entry id, the hash of the holder's node list | A node of a principal that holds a grant, for that principal. |
 
-This is change kind `myko/change/6`. A build reads none of the kinds before it. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all three.
+This is change kind `myko/change/7`. A build reads none of the kinds before it. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all three.
 
 ### Statements
 

@@ -1,7 +1,8 @@
 //! Which list is in force at a place, on the line of lists that a node holds.
 //!
-//! A decision counts only under the list in force at its own place. A voter
-//! reads the place from its line. A reader of entries has no line: it holds
+//! A decision counts only under the list in force at its own place. It names the
+//! list that it is made under, so what is asked here is whether that list was in
+//! force there. A voter reads the place from its line. A reader of entries has no line: it holds
 //! some of the decisions, each with the hash of the one below it and, for each
 //! root, the hash of the last one there. So it asks the change of the list that
 //! ended a list. What that change leads down to was decided before it. Nothing
@@ -16,7 +17,7 @@ use myko_entry::{DecisionId, PrincipalId, Root};
 
 use crate::node::TwoLists;
 
-/// Whether a decision counts, given the list that its votes are under.
+/// Whether a decision counts, given the list that it is made under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
     /// Its list is in force there, as far as this node holds the line.
@@ -28,16 +29,17 @@ pub enum Place {
     OffTheLine,
 }
 
-/// What entries show of one decision that a majority of its list signed.
+/// What entries show of one decision that a majority of its list signed. All of
+/// it is in the hash that names the decision. So every entry shows the same,
+/// and none that comes later changes what an earlier one showed.
 #[derive(Debug, Clone)]
 struct Made {
     pub owner: PrincipalId,
-    /// The list that the votes name.
     pub list: DecisionId,
     pub below: DecisionId,
     /// Each root that an entry shows it for, with the last decision there
-    /// before it.
-    pub roots: BTreeMap<Root, DecisionId>,
+    /// before it. More than one only when no voter that keeps the rules signed.
+    pub roots: BTreeMap<Root, BTreeSet<DecisionId>>,
 }
 
 /// One entry's word on a decision.
@@ -74,8 +76,7 @@ pub struct Lines {
     made: BTreeMap<DecisionId, Made>,
     /// The decisions under each list, by the roots that entries show them for.
     under: BTreeMap<DecisionId, BTreeMap<Root, BTreeSet<DecisionId>>>,
-    /// The decisions that a change of a list leads down to, by that list. One
-    /// that turns out to name another list is not below.
+    /// The decisions that a change of a list leads down to, by that list.
     below: BTreeSet<(DecisionId, DecisionId)>,
     /// For each list that ended, the way down through every decision, and
     /// through those of one root.
@@ -193,16 +194,7 @@ impl Lines {
         self.next.insert(list, next);
         self.unstored.push((list, next));
         self.lead_to(next, list);
-        let roots: Vec<Root> = self
-            .under
-            .get(&list)
-            .into_iter()
-            .flat_map(BTreeMap::keys)
-            .copied()
-            .collect();
-        for way in std::iter::once(None).chain(roots.into_iter().map(Some)) {
-            self.go_down(list, way);
-        }
+        self.go_down_all(list);
         self.all_under(&list, None)
     }
 
@@ -235,6 +227,7 @@ impl Lines {
             decision,
             list,
             root,
+            last_in_root,
             ..
         } = *shows;
         let was = self
@@ -247,9 +240,12 @@ impl Lines {
             below: shows.below,
             roots: BTreeMap::new(),
         });
+        let last = made.roots.entry(root).or_default();
+        let is_new = last.insert(last_in_root);
+        let is_torn = is_new && last.len() > 1;
         // NOTE(ts): one decision may change the list and more under the same
         // root. Another entry of it may have come first.
-        if made.roots.insert(root, shows.last_in_root).is_some() && !shows.changes_the_list {
+        if !is_new && !shows.changes_the_list {
             return BTreeSet::new();
         }
         self.under
@@ -265,6 +261,13 @@ impl Lines {
         if self.next.contains_key(&list) {
             if self.below.remove(&(list, decision)) {
                 moved.extend(self.lead_to(decision, list));
+            }
+            if is_torn {
+                // NOTE(ts): a way may have gone on from here by the first of
+                // the two.
+                self.ways.retain(|(of, _), _| *of != list);
+                self.go_down_all(list);
+                moved.extend(self.all_under(&list, None));
             }
             for way in [None, Some(root)] {
                 if self.go_down(list, way) {
@@ -284,8 +287,13 @@ impl Lines {
         moved
     }
 
-    /// Notes that `decision`, made under `list`, is below the change that ended
-    /// the list, and so is everything that it leads down to.
+    /// What entries show of `decision`, when it is made under `list`.
+    fn made_under(&self, list: &DecisionId, decision: &DecisionId) -> Option<&Made> {
+        self.made.get(decision).filter(|made| made.list == *list)
+    }
+
+    /// Notes that `decision` is below the change that ended `list`, and so is
+    /// everything that it leads down to.
     fn lead_to(&mut self, decision: DecisionId, list: DecisionId) -> BTreeSet<DecisionId> {
         let mut new = BTreeSet::new();
         let mut stack = vec![decision];
@@ -295,22 +303,31 @@ impl Lines {
             }
             // NOTE(ts): a decision that is not held is noted all the same. What
             // it leads to is asked again when an entry shows it.
-            let Some(made) = self.made.get(&at) else {
-                continue;
-            };
-            if made.list != list {
-                self.below.remove(&(list, at));
-                continue;
+            if let Some(made) = self.made_under(&list, &at) {
+                stack.push(made.below);
+                stack.extend(made.roots.values().flatten());
+                new.insert(at);
             }
-            new.insert(at);
-            stack.push(made.below);
-            stack.extend(made.roots.values());
         }
         new
     }
 
+    /// Goes on down every way from the end of `list`.
+    fn go_down_all(&mut self, list: DecisionId) {
+        let roots: Vec<Root> = self
+            .under
+            .get(&list)
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+            .copied()
+            .collect();
+        for way in std::iter::once(None).chain(roots.into_iter().map(Some)) {
+            self.go_down(list, way);
+        }
+    }
+
     /// Goes on down one way as far as entries show. Answers whether the node
-    /// just came to the end of it.
+    /// just came to the end of it, which is the start of the list.
     fn go_down(&mut self, list: DecisionId, way: Option<Root>) -> bool {
         let Some(next) = self.next(&list) else {
             return false;
@@ -320,26 +337,23 @@ impl Lines {
             Some(Way::At(at)) => *at,
             None => next,
         };
-        let is_whole = loop {
-            if at == list {
-                break true;
-            }
-            let Some(made) = self.made.get(&at) else {
-                // NOTE(ts): the first decision under a root names the founding
-                // as the last one there, and the founding is no decision.
-                break at != next && self.is_the_founding_of(&at, &next);
+        while let Some(made) = self.made_under(&list, &at) {
+            let down = match way {
+                None => Some(&made.below),
+                // NOTE(ts): voters sign no decision that names two.
+                Some(root) => made.roots.get(&root).and_then(|last| match last.len() {
+                    1 => last.first(),
+                    _ => None,
+                }),
             };
-            if made.list != list {
-                break true;
+            match down {
+                Some(down) => at = *down,
+                None => break,
             }
-            at = match way {
-                None => made.below,
-                Some(root) => match made.roots.get(&root) {
-                    Some(below) => *below,
-                    None => break false,
-                },
-            };
-        };
+        }
+        // NOTE(ts): the first decision under a root names the founding as the
+        // last one there.
+        let is_whole = at == list || self.is_the_founding_of(&at, &next);
         let reached = if is_whole { Way::Whole } else { Way::At(at) };
         self.ways.insert((list, way), reached);
         is_whole

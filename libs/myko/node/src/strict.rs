@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use myko_entry::{
-    Admission, Ballot, ChainHead, Chains, Decided, Decision, DecisionId, Finished, Kept, KeptVote,
+    Admission, ChainHead, Chains, Decided, Decision, DecisionId, Finished, Kept, KeptVote,
     MajorityRefused, Marked, Message, NodeId, OwnRound, Promise, Proof, Proposal, PublicKey,
     RemovalRefused, Round, Signer, Term, Vote, WallTime, is_majority,
 };
@@ -266,7 +266,6 @@ impl<S: Signer> Seat<'_, S> {
 
     fn kept_with(&self, proposal: &Proposal, now: WallTime) -> KeptVote {
         KeptVote {
-            list: proposal.term.list,
             round: proposal.term.round,
             decision: proposal.decision.clone(),
             since: self.voter.kept().map_or(now, |kept| kept.since),
@@ -296,7 +295,7 @@ impl<S: Signer> Seat<'_, S> {
         let vote = term
             .ballot(decision.id())
             .vote(self.node, self.marks.next(), self.key);
-        let proof = Proof::new(list, round, vec![vote]);
+        let proof = Proof::new(round, vec![vote]);
         let taken = own.is_none().then_some(OwnRound { list, round });
         Ok((Finished { decision, proof }, taken))
     }
@@ -325,15 +324,9 @@ impl<S: Signer> Seat<'_, S> {
 
     /// As [`Seat::forgotten_in`], of the votes that finished a decision.
     pub fn forgotten_by(&self, finished: &Finished) -> Option<Marked> {
-        let Finished { decision, proof } = finished;
-        let term = Term {
-            owner: decision.owner(),
-            list: proof.list,
-            round: proof.round,
-        };
-        let ballot = term.ballot(decision.id());
-        proof.votes().iter().find_map(|vote| {
-            self.forgets(proof.list, vote.voter, &vote.mark, |key| {
+        let ballot = finished.ballot();
+        finished.proof.votes().iter().find_map(|vote| {
+            self.forgets(ballot.list, vote.voter, &vote.mark, |key| {
                 ballot.is_voted(vote, key)
             })
         })
@@ -343,24 +336,19 @@ impl<S: Signer> Seat<'_, S> {
     /// only the hash of a mark, so the round tells: a voter stores the round
     /// before it votes in it. A voter that decides alone stores the decision.
     pub fn forgotten_behind(&self, decided: &Decided) -> Option<Marked> {
-        let proof = &decided.backing.proof;
+        let (list, proof) = (decided.backing.under, &decided.backing.proof);
         let vote = proof.votes().iter().find(|vote| vote.voter == self.node)?;
         let line = &self.voter.line;
         let decision = decided.decision();
-        let is_alone = line.list_named(&proof.list)?.voters() == 1;
-        let own = self.voter.round.filter(|own| own.list == proof.list);
+        let is_alone = line.list_named(&list)?.voters() == 1;
+        let own = self.voter.round.filter(|own| own.list == list);
         if line.place_of(&decision).is_some()
             || !is_alone && own.is_some_and(|own| own.round >= proof.round)
         {
             return None;
         }
-        let ballot = Ballot {
-            owner: decided.owner,
-            list: proof.list,
-            round: proof.round,
-            decision,
-        };
-        self.is_present(&proof.list)
+        let ballot = proof.ballot(decided.owner, list, decision);
+        self.is_present(&list)
             .then(|| ballot.is_voted(vote, &self.key.public()))?
             .then_some(vote.mark)
     }
@@ -597,11 +585,7 @@ impl Attempt {
         self.votes.insert(vote.voter, vote);
         is_majority(self.votes.len(), nodes.voters()).then(|| Finished {
             decision: proposal.decision.clone(),
-            proof: Proof::new(
-                self.term.list,
-                self.term.round,
-                self.votes.values().copied().collect(),
-            ),
+            proof: Proof::new(self.term.round, self.votes.values().copied().collect()),
         })
     }
 }

@@ -784,6 +784,7 @@ fn a_finished_decision_from_another_is_checked() -> Outcome {
     let mut higher = finished(&w, "c", &[b, c])?;
     higher.decision = myko_entry::Decision::new(
         owner,
+        founding,
         one.decision.id(),
         myko_entry::Salt([1; 32]),
         higher.decision.leaves().to_vec(),

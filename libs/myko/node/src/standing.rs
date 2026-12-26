@@ -176,7 +176,7 @@ pub struct Kept {
     /// The decision that it carries, once that was asked. It is a hash that is
     /// not cheap.
     decision: OnceCell<DecisionId>,
-    /// Set once the votes of its proof were found to hold. The proof names its
+    /// Set once the votes of its proof were found to hold. The decision names its
     /// list by hash, so that stays so.
     proven: OnceCell<()>,
 }
@@ -494,7 +494,7 @@ fn agreed(kept: &Kept, change: &Change, owner: &Owner<'_>) -> Result<(), Verdict
     let Some(strict) = change.authority.decision() else {
         return Ok(());
     };
-    let nodes = owner.list(&strict.backing.proof.list)?;
+    let nodes = owner.list(&strict.backing.under)?;
     let motion = Motion::of(change);
     let following = Following {
         owner: owner.id,
@@ -526,14 +526,14 @@ fn permit_decided(kept: &Kept, decided: &Decided, owner: &Owner<'_>) -> Result<(
             unknown.kind().to_owned(),
         )));
     }
-    let nodes = owner.list(&decided.backing.proof.list)?;
+    let nodes = owner.list(&decided.backing.under)?;
     prove(kept, &decided.backing, nodes, || {
         (decided.owner, decided.leaf.clone())
     })
 }
 
-/// Checks the votes that `kept` carries, once. `nodes` is the list that they
-/// name, and `says` the owner with what was decided.
+/// Checks the votes that `kept` carries, once. `nodes` is the list that the
+/// decision is made under, and `says` the owner with what was decided.
 fn prove(
     kept: &Kept,
     backing: &Backing,
@@ -1500,7 +1500,7 @@ fn shows_its_thing<V: View>(view: &V, kept: &Kept) -> bool {
             owner
                 .up_to_the_last_with(&founding.key)
                 .iter()
-                .any(|(list, _)| *list == backing.proof.list)
+                .any(|(list, _)| *list == backing.under)
         })
 }
 

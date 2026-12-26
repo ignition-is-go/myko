@@ -517,14 +517,15 @@ impl<J: Disk> Mesh<J> {
         owner: PrincipalId,
         leaves: Vec<Leaf>,
     ) -> Outcome<Decision> {
-        let below = self.node(at)?.newest_decision(owner)?.0;
-        Ok(Decision::new(owner, below, Salt([6; 32]), leaves)
+        let (below, list) = self.node(at)?.newest_decision(owner)?;
+        Ok(Decision::new(owner, list, below, Salt([6; 32]), leaves)
             .ok_or("each thing is changed once")?)
     }
 
     /// Votes of `voters` for `decision` in round 1, signed with their keys and
-    /// without asking the nodes. It is what voters that break their promises
-    /// sign.
+    /// without asking the nodes, as voters of `list`. It is what voters that
+    /// break their promises sign. A list that the decision is not made under
+    /// gives votes that prove nothing.
     pub fn proof(
         &self,
         proposer: Who,
@@ -546,7 +547,7 @@ impl<J: Disk> Mesh<J> {
             .iter()
             .map(|who| Ok(ballot.vote(self.node(*who)?.id(), UNSEEN, &self.key(*who)?)))
             .collect::<Outcome<Vec<_>>>()?;
-        Ok(Proof::new(list, round, cast))
+        Ok(Proof::new(round, cast))
     }
 
     /// Votes of `voters` for `draft` as `record` of its subject, signed with
@@ -566,7 +567,7 @@ impl<J: Disk> Mesh<J> {
     }
 
     /// As [`Mesh::decide`] for the owner of `root`, proposed by `first`, with
-    /// votes that are cast as if `list` were in force. `voters` may be empty.
+    /// a decision made as if `list` were in force. `voters` may be empty.
     pub fn decide_on(
         &self,
         first: Who,
@@ -598,7 +599,9 @@ impl<J: Disk> Mesh<J> {
             ready.sort_by_key(|stated| stated.voter);
             change.motion.ready.clone_from(&ready);
         }
-        let decision = self.next_decision(first, owner, vec![leaf])?;
+        let below = self.node(first)?.newest_decision(owner)?.0;
+        let decision = Decision::new(owner, list, below, Salt([6; 32]), vec![leaf])
+            .ok_or("each thing is changed once")?;
         let proof = self.proof(first, &decision, list, voters)?;
         let (leaf, backing) = decision
             .shown(&proof)

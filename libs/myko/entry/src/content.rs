@@ -20,9 +20,9 @@ use crate::{
 
 const FOUND_PRINCIPAL: &str = "myko/found-principal/2";
 const FOUND_THING: &str = "myko/found-thing/1";
-const CHANGE: &str = "myko/change/6";
+const CHANGE: &str = "myko/change/7";
 const RECEIPT: &str = "myko/receipt/3";
-const DECIDED: &str = "myko/decided/1";
+const DECIDED: &str = "myko/decided/2";
 const FINISHED: &str = "myko/finished/1";
 
 /// A random value hashed with the content, so a holder of the header cannot

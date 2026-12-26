@@ -10,18 +10,19 @@
     clippy::indexing_slicing
 )]
 
+mod by_hand;
+
 use std::collections::VecDeque;
 
+use by_hand::{carried, newcomer, signed, sync, verdict};
 use myko_entry::{
-    Act, ActsBy, Authority, Change, Content, Control, Cut, Decided, Decision, DecisionId, Delivery,
-    Entry, Finished, KeyRemoval, Leaf, Link, ListChange, ListRefused, Majors, Message, Motion,
-    NodeId, NodeList, Opened, Place, Receipt, RecordChange, RecordVersion, Roles, Root, Salt,
-    Signs, Strict, WallTime,
+    Act, ActsBy, Change, Content, Control, Cut, DecisionId, Delivery, Entry, KeyRemoval, Leaf,
+    Link, ListChange, ListRefused, Majors, Message, Motion, NodeId, NodeList, Opened, Place,
+    Receipt, RecordChange, RecordVersion, Roles, Root, Signs, WallTime,
 };
-use myko_journal::Journal as _;
 use myko_node::{
-    Awaiting, DecisionRefused, Draft, Lapse, Outcome as Learned, ProposalRefused, Refusal,
-    Removing, Shown, Step, TwoLists, Verdict, WriteError,
+    Awaiting, DecisionRefused, Lapse, Outcome as Learned, ProposalRefused, Refusal, Removing,
+    Shown, Step, TwoLists, Verdict, WriteError,
 };
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
 
@@ -29,56 +30,6 @@ const RECEIPTS: Roles = Roles {
     signs: Signs::Receipts,
     hosts_proof_page: false,
 };
-
-/// `leaves` as the decision above `below`, with votes of `by` under `list`.
-fn signed(
-    w: &World,
-    list: DecisionId,
-    below: DecisionId,
-    leaves: Vec<Leaf>,
-    by: &[Who],
-) -> Outcome<Finished> {
-    let decision = Decision::new(w.owner, below, Salt([9; 32]), leaves).ok_or("each thing once")?;
-    let first = *by.first().ok_or("nobody votes")?;
-    let proof = w.mesh.proof(first, &decision, list, by)?;
-    Ok(Finished { decision, proof })
-}
-
-/// The entries of `by` that carry `finished`.
-fn carried(w: &World, by: Who, finished: &Finished) -> Outcome<Vec<Entry>> {
-    let mut entries = Vec::new();
-    for (leaf, backing) in finished.decision.shown(&finished.proof) {
-        let root = leaf.root;
-        let content = match leaf.act {
-            Act::Change(change) => {
-                let draft = Draft {
-                    ty: change.motion.ty,
-                    subject: change.motion.subject,
-                    edit: change.motion.edit,
-                    authority: Authority::Strict(Box::new(Strict {
-                        last_in_root: leaf.last_in_root,
-                        last: change.last,
-                        version: change.version,
-                        backing,
-                    })),
-                };
-                let founding = DecisionId::founding(&w.owner);
-                let change = w.mesh.change(by, w.owner, draft)?;
-                Content::Change(Box::new(Change {
-                    by: ActsBy::Designation(founding),
-                    ..change
-                }))
-            }
-            act => Content::Decided(Box::new(Decided {
-                owner: w.owner,
-                leaf: Leaf { act, ..leaf },
-                backing,
-            })),
-        };
-        entries.push(w.mesh.forge_content(by, root, &content)?);
-    }
-    Ok(entries)
-}
 
 /// A change of one record under the project, for the place that `at` is at.
 fn sets(w: &World, at: Who, value: &[u8]) -> Outcome<Leaf> {
@@ -100,20 +51,6 @@ fn hands_over(w: &World, to: Who) -> Outcome<Leaf> {
 
 fn shown(w: &World, at: Who) -> Outcome<Shown> {
     w.mesh.shown(at, w.project, "job", "holder")
-}
-
-/// Hands `to` all that `from` holds.
-fn sync(w: &mut World, from: Who, to: Who) -> Outcome {
-    for chain in w.mesh.snapshot(from)?.chains()? {
-        w.mesh.relay(from, to, &chain, None)?;
-    }
-    w.mesh.audited(to)
-}
-
-fn newcomer(w: &mut World, name: &str) -> Outcome<Who> {
-    let who = w.mesh.start(name)?;
-    w.join(who)?;
-    Ok(who)
 }
 
 const fn waits_for(on: DecisionId) -> Verdict {
@@ -262,11 +199,6 @@ fn is_of_the_owner(w: &World, entry: &Entry) -> bool {
     )
 }
 
-fn verdict(w: &World, at: Who, entry: &Entry) -> Outcome<Verdict> {
-    let standing = w.mesh.node(at)?.standing_of(&entry.header().id());
-    Ok(standing.ok_or("it is held")?.verdict)
-}
-
 /// A node that left the list keeps what it could write under the things that
 /// were there, and founds nothing new. The removal of its key ends the rest,
 /// under every root of the owner, whether the owner knew of it or not.
@@ -336,6 +268,42 @@ fn a_node_that_left_founds_nothing() -> Outcome {
     // What the others write under the project stands.
     let own = w.mesh.write(b, project, "note", "title", b"b goes on")?;
     assert_eq!(w.mesh.deliver(c, &own)?, Verdict::Accepted);
+    Ok(())
+}
+
+/// A voter leaves the list and its key is not removed. It gives no rights then,
+/// also under a thing that was founded later, and it takes none away.
+#[test]
+#[ignore = "a key that left the list still gives and takes rights until it is removed. \
+            Whoever takes a voter off removes its key too"]
+fn a_voter_that_left_gives_and_takes_no_rights() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let (owner, project) = (w.owner, w.project);
+    let stay = [(b, EVERY_ROLE), (c, EVERY_ROLE)];
+    assert!(!w.mesh.change_list(b, owner, &stay, &[c])?.is_empty());
+    for from in [b, c] {
+        sync(&mut w, from, a)?;
+    }
+    let holder = newcomer(&mut w, "holder")?;
+    let (thing, founding) = w.mesh.found_thing(b, owner, &note())?;
+    for to in [a, c] {
+        w.mesh.deliver(to, &founding)?;
+    }
+    for root in [project, Root::Thing(thing)] {
+        let grant = w.mesh.grant(a, root, holder, "title")?;
+        assert_ne!(w.mesh.deliver(c, &grant)?, Verdict::Accepted);
+    }
+    let given = w.mesh.grant(b, project, holder, "title")?;
+    for to in [a, c, holder] {
+        w.mesh.deliver(to, &given)?;
+    }
+    let row = relaxed("title", "text", b"under the grant of b")?;
+    let row = w.mesh.write_under(holder, &given, project, &row)?;
+    for to in [a, c] {
+        assert_eq!(w.mesh.deliver(to, &row)?, Verdict::Accepted);
+    }
+    let removal = w.mesh.remove(a, project, &given, &row)?;
+    assert_ne!(w.mesh.deliver(c, &removal)?, Verdict::Accepted);
     Ok(())
 }
 

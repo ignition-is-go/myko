@@ -157,7 +157,7 @@ impl Set {
         Some(Word {
             owner,
             decision: kept.decision(owner)?,
-            list: backing.proof.list,
+            list: backing.under,
             below: backing.below,
             root: kept.root,
             last_in_root: match &kept.body {
@@ -192,45 +192,28 @@ impl Set {
         if below.contains(&shown.decision) {
             return DecisionPlace::InForce;
         }
-        let of = |decision: &DecisionId| {
-            let decision = *decision;
+        let of = |decision: DecisionId| {
             self.words
                 .iter()
-                .filter(move |word| word.decision == decision)
+                .filter(move |word| word.decision == decision && word.list == list)
+        };
+        // The one decision that `at` names below it, in all or under a root.
+        let down = |at: DecisionId, root: Option<Root>| {
+            let named: BTreeSet<DecisionId> = of(at)
+                .filter(|word| root.is_none_or(|root| word.root == root))
+                .map(|word| root.map_or(word.below, |_| word.last_in_root))
+                .collect();
+            named.first().copied().filter(|_| named.len() == 1)
         };
         let founding = DecisionId::founding(&shown.owner);
         let leaves_out = |root: Option<Root>| {
-            Self::is_whole(next, list, founding, |at| {
-                let word = of(at).find(|word| root.is_none_or(|root| word.root == root))?;
-                let down = root.map_or(word.below, |_| word.last_in_root);
-                Some((word.list, down))
-            })
+            let mut way = std::iter::successors(Some(next), |at| down(*at, root));
+            way.any(|at| at == list || at == founding)
         };
-        if leaves_out(None) || of(&shown.decision).any(|word| leaves_out(Some(word.root))) {
+        if leaves_out(None) || of(shown.decision).any(|word| leaves_out(Some(word.root))) {
             DecisionPlace::OffTheLine
         } else {
             DecisionPlace::Unknown(next)
-        }
-    }
-
-    /// Whether every decision under `list` is held on the way down from `next`
-    /// that `step` takes.
-    fn is_whole(
-        next: DecisionId,
-        list: DecisionId,
-        founding: DecisionId,
-        step: impl Fn(&DecisionId) -> Option<(DecisionId, DecisionId)>,
-    ) -> bool {
-        let mut at = next;
-        loop {
-            if at == list || at == founding {
-                return true;
-            }
-            match step(&at) {
-                None => return false,
-                Some((of, _)) if of != list => return true,
-                Some((_, down)) => at = down,
-            }
         }
     }
 

@@ -169,7 +169,10 @@ fn above(line: &Line, acts: Vec<(Root, Act)>) -> Outcome<Decision> {
             act,
         })
         .collect();
-    Ok(Decision::new(owner(), line.newest(), Salt([3; 32]), leaves).ok_or("a decision")?)
+    Ok(
+        Decision::new(owner(), line.list().0, line.newest(), Salt([3; 32]), leaves)
+            .ok_or("a decision")?,
+    )
 }
 
 fn change(line: &Line, motion: myko_entry::Motion) -> Outcome<(Root, Act)> {
@@ -241,7 +244,7 @@ fn finished(line: &Line, decision: &Decision, signers: &[u8]) -> Finished {
     let votes = signers.iter().map(|by| vote(&term, decision, *by));
     Finished {
         decision: decision.clone(),
-        proof: Proof::new(term.list, term.round, votes.collect()),
+        proof: Proof::new(term.round, votes.collect()),
     }
 }
 
@@ -410,7 +413,6 @@ fn a_round_belongs_to_one_list() -> Outcome {
     let moves = Act::List(Box::new(ListChange::new(nodes, Vec::new(), Vec::new())));
     let new = above(&a.line, vec![(Root::Principal(owner()), moves)])?;
     a.vote = Some(KeptVote {
-        list: founding(),
         round: round(9, C),
         decision: new.clone(),
         since: NOW,
@@ -860,7 +862,13 @@ fn a_change_goes_on_top_of_the_last_one() -> Outcome {
             last_in_root,
             act: Act::Change(Box::new(change)),
         };
-        let decision = Decision::new(owner(), line.newest(), Salt([4; 32]), vec![leaf]);
+        let decision = Decision::new(
+            owner(),
+            line.list().0,
+            line.newest(),
+            Salt([4; 32]),
+            vec![leaf],
+        );
         Ok(line.admits(&decision.ok_or("a decision")?, &NoEntries))
     };
     let next = RecordChange {
@@ -1038,7 +1046,13 @@ fn a_sole_voter_obeys_the_same_checks() -> Outcome {
     assert_eq!(taken, Some(own(1, D)));
     d.round = taken;
     assert_eq!(d.line.take(&done), Ok(1));
-    let stale = Decision::new(owner(), x.id(), Salt([5; 32]), x.leaves().to_vec());
+    let stale = Decision::new(
+        owner(),
+        x.under(),
+        x.id(),
+        Salt([5; 32]),
+        x.leaves().to_vec(),
+    );
     assert!(matches!(
         seat(&d, D).decide_alone(stale.ok_or("a decision")?),
         Err(ProposalRefused::Decision(_))
@@ -1094,7 +1108,6 @@ fn a_voter_knows_a_signature_that_its_journal_lost() -> Outcome {
     let signed = by_b.proof.votes().iter();
     let forged = Finished {
         proof: Proof::new(
-            founding(),
             by_b.proof.round,
             signed
                 .map(|vote| Vote {

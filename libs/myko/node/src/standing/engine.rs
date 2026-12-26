@@ -194,7 +194,7 @@ impl Facts {
             },
             _ => return,
         };
-        let list = backing.proof.list;
+        let list = backing.under;
         let had = self.placed.next(&list);
         let moved = self.placed.take(&Shows {
             decision,
@@ -455,7 +455,7 @@ impl Facts {
                 match (&decided.leaf.act, decision) {
                     (Act::List(_), Some(name)) => {
                         let owner = decided.owner;
-                        let before = decided.backing.proof.list;
+                        let before = decided.backing.under;
                         self.lists.entry(name).or_insert(id);
                         if self.placed.next(&before) == Some(name) {
                             self.turned.lists.insert(owner);

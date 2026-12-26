@@ -492,7 +492,7 @@ pub enum Message {
     },
 }
 
-const MESSAGE: &str = "myko/strict-message/6";
+const MESSAGE: &str = "myko/strict-message/7";
 
 impl Message {
     /// The owner whose sequence this is about.
@@ -858,7 +858,6 @@ impl OwnRound {
 /// for something at that place by its own clock. The time is for an operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptVote {
-    pub list: DecisionId,
     pub round: Round,
     pub decision: Decision,
     pub since: WallTime,
@@ -869,8 +868,7 @@ impl KeptVote {
     /// damaged vote would let a voter contradict itself.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/kept-vote/1");
-        writer.text(&self.list.to_string());
+        let mut writer = Writer::new("myko/kept-vote/2");
         self.round.write(&mut writer);
         self.decision.write(&mut writer);
         writer.u64(self.since.0);
@@ -881,9 +879,8 @@ impl KeptVote {
     ///
     /// Refuses bytes that do not match their hash.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(unseal(bytes)?, "myko/kept-vote/1")?;
+        let mut reader = Reader::new(unseal(bytes)?, "myko/kept-vote/2")?;
         let kept = Self {
-            list: DecisionId::parse(reader.text("the list")?)?,
             round: Round::read(&mut reader)?,
             decision: Decision::read(&mut reader)?,
             since: WallTime(reader.u64("since when")?),

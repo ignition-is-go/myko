@@ -282,7 +282,7 @@ fn a_restored_voter_is_told_by_its_own_signature() -> Outcome {
     }
     let forged = Finished {
         decision: finished.decision.clone(),
-        proof: Proof::new(finished.proof.list, finished.proof.round, votes),
+        proof: Proof::new(finished.proof.round, votes),
     };
     let lie = told(&w, forged);
     let step = w.mesh.node_mut(b)?.answer(a_id, lie)?;

@@ -368,7 +368,7 @@ fn a_receipt_goes_past_what_its_signer_can_judge_of_a_decision() -> Outcome {
     add(&w, "a decided version", draft.clone(), true)?;
     let mut later = draft.clone();
     if let Authority::Strict(decision) = &mut later.authority {
-        decision.backing.proof.list = unknown_list()?;
+        decision.backing.under = unknown_list()?;
     }
     add(&w, "a version of a later list", later, false)?;
     draft.authority = w

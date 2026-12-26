@@ -342,7 +342,7 @@ fn an_origin_and_a_finish_read_back_and_reproduce_their_vectors() -> Outcome {
     for (content, vector) in [
         (
             from(origin(Some(operation)))?,
-            "blake3:71df90b737330e46246a4dfa171537c2a0a073f2d95542d51ae3500381ae7fe8",
+            "blake3:dbccc98c9ae0cab539d1bec41b57f0b6664d7a9c21ff6dec043fdacd99583855",
         ),
         (
             Content::FinishedTransactions(finished),
@@ -703,11 +703,11 @@ fn a_change_and_a_removal_reproduce_their_vectors() -> Outcome {
     for (edit, vector) in [
         (
             fields(vec![field("field-one", seen.clone())])?,
-            "blake3:e19fef955add0ab50c19ba59c7ee2fa7b30d1020776c0eabb6c8c6a7ee0e7c13",
+            "blake3:f5252fe02c75f91d336560b20eca1626f623a3440c277b198248b8bfffe28d73",
         ),
         (
             Edit::Remove(seen),
-            "blake3:0cde5ad6b337d039d4a41df02b2579aa26d3502adb1681f3ed1d1416bbe22938",
+            "blake3:26d636e13f81c51043fade8c35ee3786bb1f745f7e155a99f413d266796d24b6",
         ),
     ] {
         let content = change(edit, Authority::Relaxed);
@@ -732,14 +732,14 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(1).text(&second.to_string());
             }),
-            "blake3:77723312dfe8dbc4451f909b815dd558dcde444329bda3396cfc6e67099e74d2",
+            "blake3:13eeeb080061add6b4d3b7eb0e33a38bc4a6bfa53d9be3a400750712cc9bbc3d",
         ),
         (
             ActsBy::Statement(statement),
             raw(|writer| {
                 writer.tag(2).text(&named);
             }),
-            "blake3:99fe86953fd3ca405860c48d4339acc9c6d3c5b145083aacaee52d972d5aa1d5",
+            "blake3:bd06ac82c75d39541d915df555688b50c4c90a0f26433f2354dfe14cb102f5d6",
         ),
         (
             ActsBy::Grant {
@@ -749,7 +749,7 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(3).text(&named).text(&second.to_string());
             }),
-            "blake3:d22851f6014e80efb52fdce96d6ef3f045a0cbb1d2d62a638784f494b156d98b",
+            "blake3:b8488df71a26e56466396bd59d12e9d49341dd47c786b73d90f71963bb7e0274",
         ),
     ] {
         let Content::Change(mut change) = change(Edit::Remove(Seen::default()), Authority::Relaxed)
@@ -1097,7 +1097,7 @@ fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
             .hash()
             .0
             .to_string(),
-        "blake3:e01e568158afac7944c5c2875c440791b3beffe6809333a0644454691bd74358"
+        "blake3:375f11783b9dcc51a596b1e16475c976ac1bd6e72c776e54b80ae857d8802772"
     );
     let root = Root::Thing(ThingId(digest("thing")));
     let id = MigrationId::of(&root, "package-one", 2);

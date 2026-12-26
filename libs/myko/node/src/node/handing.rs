@@ -135,7 +135,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         {
             return Ok(Err(self.holds_another(owner, list, finished)?));
         }
-        if decision.below() != line.newest() {
+        if decision.below() != line.newest() || decision.under() != list {
             return Ok(Ok(()));
         }
         Ok(match self.is_below_the_end(line, decision, after) {

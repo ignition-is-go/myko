@@ -657,7 +657,7 @@ impl History {
         };
         let list = DecisionId::founding(&owner);
         if let Authority::Strict(decision) = &mut draft.authority {
-            decision.backing.proof.list = list;
+            decision.backing.under = list;
         }
         let stated = dice.pick(&self.statements)?;
         let under = stated.entry.header().id();

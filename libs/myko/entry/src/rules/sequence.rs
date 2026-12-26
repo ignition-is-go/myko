@@ -46,7 +46,7 @@ fn vote(ballot: &Ballot, seed: u8) -> Vote {
 
 fn proof(ballot: &Ballot, seeds: &[u8]) -> Proof {
     let votes = seeds.iter().map(|seed| vote(ballot, *seed)).collect();
-    Proof::new(ballot.list, ballot.round, votes)
+    Proof::new(ballot.round, votes)
 }
 
 fn changes(root: Root, motion: Motion) -> Leaf {
@@ -62,7 +62,10 @@ fn changes(root: Root, motion: Motion) -> Leaf {
 }
 
 fn above(below: DecisionId, leaves: Vec<Leaf>) -> Result<Decision, Box<dyn Error>> {
-    Ok(Decision::new(owner(), below, Salt([5; 32]), leaves).ok_or("one leaf for one thing")?)
+    Ok(
+        Decision::new(owner(), first_list(), below, Salt([5; 32]), leaves)
+            .ok_or("one leaf for one thing")?,
+    )
 }
 
 fn decision(leaves: Vec<Leaf>) -> Result<Decision, Box<dyn Error>> {
@@ -95,9 +98,10 @@ pub(super) fn unproved() -> Strict {
     let mut writer = Writer::new("unproved");
     writer
         .text(&first_list().to_string())
+        .text(&first_list().to_string())
         .bytes(&[0; 32])
         .list(&[], |_, (): &()| ());
-    Proof::new(first_list(), round(1, 1), Vec::new()).write(&mut writer);
+    Proof::new(round(1, 1), Vec::new()).write(&mut writer);
     let bytes = writer.finish();
     let backing = Reader::new(&bytes, "unproved").and_then(|mut bytes| Backing::read(&mut bytes));
     Strict {
@@ -188,9 +192,8 @@ fn a_majority_votes_in_one_round() -> Outcome {
         let other = Ballot { round, ..base };
         let votes = vec![vote(&base, 1), vote(&other, 2)];
         for (ballot, bad) in [(base, 2), (other, 1)] {
-            let proof = Proof::new(ballot.list, ballot.round, votes.clone());
             assert_eq!(
-                list.verify_majority(owner(), ballot.decision, &proof),
+                list.verify_majority(&ballot, &votes),
                 Err(MajorityRefused::BadSignature(node(bad)))
             );
         }
@@ -206,13 +209,8 @@ fn only_a_voter_on_the_list_votes_once_and_with_its_own_key() -> Outcome {
         member(2, RECEIPTS_ONLY),
         member(3, VOTER),
     ])?;
-    let check = |votes| {
-        list.verify_majority(
-            owner(),
-            ballot.decision,
-            &Proof::new(ballot.list, ballot.round, votes),
-        )
-    };
+    let check =
+        |votes: Vec<Vote>| list.verify_majority(&ballot, Proof::new(ballot.round, votes).votes());
     let once = vote(&ballot, 1);
     for outsider in [2, 4] {
         assert_eq!(
@@ -248,7 +246,7 @@ fn a_majority_is_more_than_half_of_the_voters() -> Outcome {
     ])?;
     assert_eq!(few_voters.voters(), 1);
     let check = |list: &NodeList, seeds: &[u8]| {
-        list.verify_majority(owner(), ballot.decision, &proof(&ballot, seeds))
+        list.verify_majority(&ballot, proof(&ballot, seeds).votes())
     };
     assert_eq!(check(&few_voters, &[1]), Ok(()));
     let four = voters(&[1, 2, 3, 4])?;
@@ -388,10 +386,24 @@ fn the_name_of_a_decision_covers_every_field() -> Outcome {
         Decision::new(
             PrincipalId(digest("other")),
             first_list(),
+            first_list(),
             Salt([5; 32]),
             vec![leaf.clone()],
         ),
-        Decision::new(owner(), first_list(), Salt([6; 32]), vec![leaf.clone()]),
+        Decision::new(
+            owner(),
+            first_list(),
+            first_list(),
+            Salt([6; 32]),
+            vec![leaf.clone()],
+        ),
+        Decision::new(
+            owner(),
+            decision_id("other"),
+            first_list(),
+            Salt([5; 32]),
+            vec![leaf.clone()],
+        ),
         Some(above(base.id(), vec![leaf.clone()])?),
         Some(decision(Vec::new())?),
         Some(decision(vec![changes(thing("other"), x)])?),
@@ -428,7 +440,7 @@ fn the_name_of_a_decision_covers_every_field() -> Outcome {
         .collect();
     names.push(base.id());
     let all = names.len();
-    assert_eq!(all, 12);
+    assert_eq!(all, 13);
     names.sort();
     names.dedup();
     assert_eq!(names.len(), all);
@@ -464,6 +476,12 @@ fn one_change_is_proved_without_the_others() -> Outcome {
             let mut elsewhere = backing.clone();
             elsewhere.below = whole.id();
             assert_ne!(elsewhere.decision(owner(), leaf), whole.id());
+            // Under another list it is another decision, so the votes for this
+            // one say nothing of it, and other votes nothing of this one.
+            let mut under_another = backing.clone();
+            under_another.under = whole.id();
+            assert_ne!(under_another.decision(owner(), leaf), whole.id());
+            assert!(under_another.verify(owner(), leaf, &nodes).is_err());
             assert_ne!(
                 backing.decision(PrincipalId(digest("other")), leaf),
                 whole.id()
@@ -500,6 +518,7 @@ fn a_decision_changes_each_thing_once_in_order() -> Outcome {
     assert!(
         Decision::new(
             owner(),
+            first_list(),
             first_list(),
             Salt([5; 32]),
             vec![
@@ -1166,7 +1185,7 @@ fn what_a_decision_holds_is_named_once_in_order() -> Outcome {
         let message = Message::Decisions {
             owner: owner(),
             above: vec![Finished {
-                proof: Proof::new(first_list(), round(1, 1), Vec::new()),
+                proof: Proof::new(round(1, 1), Vec::new()),
                 decision: whole,
             }],
             more: false,
@@ -1354,7 +1373,7 @@ fn messages_reproduce_their_vector() -> Outcome {
     }
     assert_eq!(
         Digest::of("vector", &all).to_string(),
-        "blake3:8e9b2f6e0ad8e7fb6e866f888feed6dfb0cc59a4d6a0ddfe0f2ca89aea01a3b3"
+        "blake3:5a1fd1e4c9194924103401f43ef3e690dc25ba0e825f3a5cae22967056d179ca"
     );
     Ok(())
 }
@@ -1436,7 +1455,6 @@ fn what_a_voter_keeps_survives_or_is_refused() -> Outcome {
         round: round(1, 1),
     };
     let kept = KeptVote {
-        list: first_list(),
         round: round(1, 1),
         decision: x.clone(),
         since: WallTime(7),
@@ -1459,7 +1477,7 @@ fn what_a_voter_keeps_survives_or_is_refused() -> Outcome {
     ];
     assert_eq!(
         Digest::of("vector", &all.concat()).to_string(),
-        "blake3:149521b272ddb08893aab7e3205518765b3f949c777cf28981e51f0a06e02b8f"
+        "blake3:c2cede2da38ad67e7e87ecce09d00229e76fb5a85846dc9c31972f1f5c31a0bb"
     );
     // One kind is never read as another.
     for (at, bytes) in all.iter().enumerate() {
@@ -1531,12 +1549,12 @@ fn what_a_voter_signs_reproduces_its_vectors() -> Outcome {
         (
             "decision",
             x.id().to_string(),
-            "decision-blake3:6ed212b31233c236b2f40a7939bdfb3bd23aebe0d09d2771317c1d6c24aba519",
+            "decision-blake3:eac2302a099a4fe19b5eac3153508d2df2d41a6dc65b2d6bd58860a0583fe638",
         ),
         (
             "vote",
             vote(&term().ballot(x.id()), 1).signature.to_string(),
-            "ed25519:465e4d53b8081acb91c6762011443c22568a9dc5f75286c3af16ce3b7d37f42c809443646e61103c76191baac832c61ff8f304dd00bf70cc27ae8523e799e105",
+            "ed25519:ec9e52ea67fb0c58ca277e6bc2c77e1b18f4cc673e74a0ac3af387421e36c2ba17a841c4c296c9c81a6badce5788da74af80139f88408da189178d9b9a504105",
         ),
         (
             "promise",

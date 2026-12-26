@@ -387,7 +387,7 @@ impl Set {
                     || matches!(decided.leaf.act, Act::List(_))
                         && one.root != Root::Principal(owner);
                 let can_tell = !matches!(decided.leaf.act, Act::Unknown(_))
-                    && self.list(owner, decided.backing.proof.list).is_some();
+                    && self.list(owner, decided.backing.under).is_some();
                 if is_misplaced || can_tell {
                     Right::Never
                 } else {
@@ -441,7 +441,7 @@ impl Set {
             let can_tell = change
                 .authority
                 .decision()
-                .is_none_or(|strict| self.list(owner, strict.backing.proof.list).is_some());
+                .is_none_or(|strict| self.list(owner, strict.backing.under).is_some());
             return if can_tell {
                 Right::Never
             } else {
@@ -514,7 +514,7 @@ impl Set {
                 let shown = Shown {
                     decision: backing.decision(owner, &leaf),
                     owner,
-                    list: backing.proof.list,
+                    list: backing.under,
                     below: backing.below,
                     root: one.root,
                     before: leaf.last_in_root,
@@ -923,7 +923,7 @@ impl Set {
             && decided.owner == owner
             && decided.leaf.root == one.root
             && self
-                .list(owner, decided.backing.proof.list)
+                .list(owner, decided.backing.under)
                 .is_some_and(|nodes| decided.backing.verify(owner, &decided.leaf, nodes).is_ok())
     }
 
@@ -964,7 +964,7 @@ impl Set {
             return true;
         };
         let leaf = decision.leaf(one.root, Motion::of(change));
-        self.list(owner, decision.backing.proof.list)
+        self.list(owner, decision.backing.under)
             .is_some_and(|nodes| {
                 decision.backing.verify(owner, &leaf, nodes).is_ok()
                     && says_who_reads(change, owner, one.root, nodes)

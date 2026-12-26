@@ -1056,11 +1056,10 @@ mod tests {
                     number: 1,
                     proposer: NodeId::of_first_key(&key.public()),
                 };
-                let decision = Decision::new(owner, founding, Salt([0; 32]), vec![leaf]);
-                let shown =
-                    decision
-                        .ok_or("a decision")?
-                        .shown(&Proof::new(founding, round, Vec::new()));
+                let decision = Decision::new(owner, founding, founding, Salt([0; 32]), vec![leaf]);
+                let shown = decision
+                    .ok_or("a decision")?
+                    .shown(&Proof::new(round, Vec::new()));
                 let (_, backing) = shown.into_iter().next().ok_or("one change")?;
                 Authority::Strict(Box::new(Strict {
                     last_in_root: founding,

@@ -35,6 +35,8 @@ pub enum NotTaken {
 /// Why no voter signs a decision as the next one of its line.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DecisionRefused {
+    #[error("the decision is made under another list than the one in force for its place")]
+    OtherList,
     #[error("no node reads a change of it: {0}")]
     Unsound(Malformed),
     #[error("a change does not name the last decision under its root")]
@@ -264,6 +266,9 @@ impl Line {
     /// judged by the decision and by this line. A removal of a key is judged by
     /// the entries that it names as well, which `chains` holds or lacks.
     pub fn admits(&self, decision: &Decision, chains: &dyn Chains) -> Result<(), DecisionRefused> {
+        if decision.under() != self.list().0 {
+            return Err(DecisionRefused::OtherList);
+        }
         for leaf in decision.leaves() {
             if leaf.last_in_root != self.last_in(&leaf.root) {
                 return Err(DecisionRefused::NotTheLastOfItsRoot(leaf.root));

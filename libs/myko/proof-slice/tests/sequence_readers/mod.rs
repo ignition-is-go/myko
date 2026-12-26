@@ -60,6 +60,8 @@ pub struct Readers {
     /// Who signed each lie.
     signed: BTreeMap<EntryId, Vec<Who>>,
     pub false_ones: BTreeSet<DecisionId>,
+    /// The entries whose votes are for no decision.
+    unproved: BTreeSet<EntryId>,
     below: BTreeMap<DecisionId, DecisionId>,
     carried: BTreeMap<EntryId, Carried>,
 }
@@ -78,6 +80,12 @@ pub enum Says {
     List(Vec<Who>),
     /// The key of this node counts for nothing.
     Removal(Who),
+    /// What this decision of the owner says, at the place that it has, made
+    /// under the list of the voters.
+    Again(Decision),
+    /// Nothing new. The votes are for this decision of the owner, which is made
+    /// under another list.
+    Votes(Decision),
 }
 
 impl Reader {
@@ -100,6 +108,7 @@ impl Readers {
             lies: Vec::new(),
             signed: BTreeMap::new(),
             false_ones: BTreeSet::new(),
+            unproved: BTreeSet::new(),
             below: BTreeMap::new(),
             carried: BTreeMap::new(),
         }
@@ -117,7 +126,7 @@ impl Readers {
         let (decision, list, changes_the_list) = match content {
             Content::Decided(decided) => (
                 decided.decision(),
-                decided.backing.proof.list,
+                decided.backing.under,
                 matches!(decided.leaf.act, Act::List(_) | Act::Beside(_)),
             ),
             Content::Change(change) => {
@@ -132,7 +141,7 @@ impl Readers {
                 };
                 let leaf = strict.leaf(self.root, motion);
                 let decision = strict.backing.decision(self.owner, &leaf);
-                (decision, strict.backing.proof.list, false)
+                (decision, strict.backing.under, false)
             }
             _ => return Ok(()),
         };
@@ -152,6 +161,21 @@ impl Readers {
     pub fn lie<J: Disk>(&mut self, mesh: &Mesh<J>, lie: Lie<'_>) -> Outcome<Finished> {
         let founding = DecisionId::founding(&self.owner);
         let act = match lie.says {
+            Says::Again(decision) => {
+                let (below, seed) = (decision.below(), decision.seed());
+                let leaves = decision.leaves().to_vec();
+                let again = Decision::new(self.owner, lie.list, below, seed, leaves);
+                let again = again.ok_or("the changes of a decision")?;
+                self.false_ones.insert(again.id());
+                return self.carry(mesh, lie.list, again, lie.voters);
+            }
+            Says::Votes(decision) => {
+                let had = self.lies.len();
+                let finished = self.carry(mesh, lie.list, decision, lie.voters)?;
+                let new = self.lies.iter().skip(had);
+                self.unproved.extend(new.map(|entry| entry.header().id()));
+                return Ok(finished);
+            }
             Says::Version(motion, version) => Act::Change(Box::new(RecordChange {
                 last: founding,
                 version,
@@ -182,11 +206,23 @@ impl Readers {
         };
         let salt = Salt([u8::try_from(self.lies.len() % 251)?; 32]);
         let decision =
-            Decision::new(self.owner, lie.below, salt, vec![leaf]).ok_or("one change")?;
-        let first = *lie.voters.first().ok_or("nobody signs")?;
-        let proof = mesh.proof(first, &decision, lie.list, lie.voters)?;
-        self.follows(&decision);
+            Decision::new(self.owner, lie.list, lie.below, salt, vec![leaf]).ok_or("one change")?;
         self.false_ones.insert(decision.id());
+        self.carry(mesh, lie.list, decision, lie.voters)
+    }
+
+    /// Has `voters` sign `decision` under `list`, and an entry carry it.
+    fn carry<J: Disk>(
+        &mut self,
+        mesh: &Mesh<J>,
+        list: DecisionId,
+        decision: Decision,
+        voters: &[Who],
+    ) -> Outcome<Finished> {
+        let founding = DecisionId::founding(&self.owner);
+        let first = *voters.first().ok_or("nobody signs")?;
+        let proof = mesh.proof(first, &decision, list, voters)?;
+        self.follows(&decision);
         let finished = Finished { decision, proof };
         for (leaf, backing) in finished.decision.shown(&finished.proof) {
             let content = match leaf.act {
@@ -216,7 +252,7 @@ impl Readers {
             let entry = mesh.forge_content(self.carrier, leaf.root, &content)?;
             self.reads(&entry)?;
             let id = entry.header().id();
-            self.signed.insert(id, lie.voters.to_vec());
+            self.signed.insert(id, voters.to_vec());
             self.lies.push(entry);
         }
         Ok(finished)
@@ -294,6 +330,9 @@ impl Readers {
             };
             if standing.verdict != Verdict::Accepted {
                 continue;
+            }
+            if self.unproved.contains(id) {
+                return Err(format!("{who:?} believes votes of another list: {id}").into());
             }
             if !self.is_on_the_line(next, one.list) {
                 return Err(format!("{who:?} believes a list that it does not hold: {id}").into());

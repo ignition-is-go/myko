@@ -400,7 +400,7 @@ fn designated_node_change() -> Outcome {
         let fewer = by.iter().filter(|id| *id != left_out).copied().collect();
         assert!(!ListChange::is_accepted(&old, &change.nodes, &fewer));
     }
-    assert_eq!(proved.backing.proof.list, founding);
+    assert_eq!(proved.backing.under, founding);
     for node in [a, b, c, joiner] {
         sync(&mut w, a, node)?;
         assert_eq!(w.mesh.list_known(node, owner)?, second);

@@ -266,9 +266,9 @@ impl Loaded {
                 loaded.admission = Some(Admission::decode(&value).map_err(unreadable)?);
             } else if let Some((owner, place)) = Finished::place_of(&name).map_err(unreadable)? {
                 let finished = Finished::decode(&value).map_err(unreadable)?;
-                if finished.decision.list().is_some() {
-                    let list = finished.proof.list;
-                    loaded.next.insert(list, finished.decision.id());
+                let decision = &finished.decision;
+                if decision.list().is_some() {
+                    loaded.next.insert(decision.under(), decision.id());
                 }
                 loaded
                     .finished
@@ -301,7 +301,7 @@ impl Loaded {
         let mut deciding = Deciding::default();
         for other in self.others {
             let owner = other.decision.owner();
-            engine.know_another(owner, other.proof.list, other.decision.id());
+            engine.know_another(owner, other.decision.under(), other.decision.id());
         }
         for (owner, finished) in self.finished {
             let voter = deciding
@@ -1286,8 +1286,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
                         name: Finished::name(owner, place),
                         value: finished.encode(),
                     });
-                    if finished.decision.list().is_some() {
-                        let (list, next) = (finished.proof.list, finished.decision.id());
+                    let decision = &finished.decision;
+                    if decision.list().is_some() {
+                        let (list, next) = (decision.under(), decision.id());
                         moves.extend(self.engine.follow_list(owner, list, next));
                         self.deciding.descents.remove(&owner);
                     }
@@ -1551,14 +1552,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if !is_alone && !may_propose {
             return Ok(step);
         }
-        let below = self
-            .deciding
-            .known(&owner)
-            .map_or_else(|| DecisionId::founding(&owner), |voter| voter.line.newest());
         let seed = self.salt();
-        let decision = Decision::new(owner, below, seed, leaves).ok_or(WriteError::Unbuildable(
-            "a decision changes each thing once",
-        ))?;
+        let Some(voter) = self.deciding.known(&owner) else {
+            return Ok(step);
+        };
+        let (list, _) = voter.line.list();
+        let decision = Decision::new(owner, list, voter.line.newest(), seed, leaves).ok_or(
+            WriteError::Unbuildable("a decision changes each thing once"),
+        )?;
         let next = if is_alone {
             self.decide_alone(owner, decision)?
         } else {

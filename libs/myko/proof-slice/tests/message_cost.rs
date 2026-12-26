@@ -222,7 +222,10 @@ impl Asked<'_> {
                 })),
             })
             .collect();
-        Ok(Decision::new(self.w.owner, last, Salt([1; 32]), leaves).ok_or("other changes")?)
+        Ok(
+            Decision::new(self.w.owner, self.term.list, last, Salt([1; 32]), leaves)
+                .ok_or("other changes")?,
+        )
     }
 
     fn vote(&self, decision: &Decision, by: Who) -> Outcome<Vote> {
@@ -250,7 +253,7 @@ impl Asked<'_> {
     fn finished(&self, decision: Decision, votes: Vec<Vote>) -> Finished {
         Finished {
             decision,
-            proof: Proof::new(self.term.list, self.term.round, votes),
+            proof: Proof::new(self.term.round, votes),
         }
     }
 }
@@ -678,7 +681,7 @@ fn every_entry(size: usize) -> Outcome {
             .collect()
     };
     let founding = asked.term.list;
-    let proof = |count| Proof::new(founding, asked.term.round, votes(count));
+    let proof = |count| Proof::new(asked.term.round, votes(count));
     let short = || fields(vec![field("f".into(), 1, 0)]);
     let heads = |count: usize| (0..count).map(head).collect::<Vec<_>>();
     let (raise, majors) = level(half / 40, 16)?;
@@ -724,6 +727,7 @@ fn every_entry(size: usize) -> Outcome {
     }
     let of_the_list = Decision::new(
         w.owner,
+        founding,
         founding,
         Salt([1; 32]),
         [

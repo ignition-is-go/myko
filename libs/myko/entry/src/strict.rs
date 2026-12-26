@@ -2,8 +2,8 @@
 //!
 //! An owner has one sequence of decisions, in [`crate::decision`]. A vote signs
 //! the hash of one of them, with the list the voter votes on and the round it
-//! signs in. The hash covers every decision below, so it says the place. A
-//! voter may sign again in a higher round. One that signs two decisions for
+//! signs in. The hash covers the list and every decision below, so it says the
+//! place and who may vote on it. A voter may sign again in a higher round. One that signs two decisions for
 //! one place in one round has proved its own fault.
 
 use std::{collections::BTreeSet, fmt};
@@ -276,30 +276,18 @@ impl NodeList {
             .count()
     }
 
-    /// Checks that a majority of this list's voters signed `decision` of
-    /// `owner` in the one round that `proof` names. The caller asks whether
-    /// this is the list that it names.
+    /// Checks that a majority of this list's voters signed `ballot`. The caller
+    /// asks whether this is the list that it names.
     ///
     /// # Errors
     ///
     /// Refuses a vote from a node that is not a voter, a node that votes
     /// twice, a signature that does not match, and fewer than a majority.
-    pub fn verify_majority(
-        &self,
-        owner: PrincipalId,
-        decision: DecisionId,
-        proof: &Proof,
-    ) -> Result<(), MajorityRefused> {
-        let mut text = Ballot {
-            owner,
-            list: proof.list,
-            round: proof.round,
-            decision,
-        }
-        .text();
+    pub fn verify_majority(&self, ballot: &Ballot, votes: &[Vote]) -> Result<(), MajorityRefused> {
+        let mut text = ballot.text();
         let start = text.len();
         self.tally(
-            &proof.votes,
+            votes,
             |vote| vote.voter,
             |vote, key| {
                 text.truncate(start);
@@ -407,7 +395,7 @@ pub enum MajorityRefused {
     DoesNotRead(NodeId),
     #[error("{0} states its receipts for another place")]
     OtherPlace(NodeId),
-    #[error("the votes were cast on another list")]
+    #[error("the decision is made under another list")]
     OtherList(DecisionId),
 }
 
@@ -481,23 +469,39 @@ impl Vote {
     }
 }
 
-/// Why a decision is finished: votes of a majority of one list, in one round.
+/// Why a decision is finished: votes of a majority of its list, in one round.
+/// The decision names the list.
 ///
 /// TODO(ts): the signature of a recovery key is the other proof there is. It
 /// comes with recovery, as a second form of this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proof {
-    /// The decision that made the list the voters are on.
-    pub list: DecisionId,
     pub round: Round,
     votes: Vec<Vote>,
 }
 
 impl Proof {
     #[must_use]
-    pub fn new(list: DecisionId, round: Round, mut votes: Vec<Vote>) -> Self {
+    pub fn new(round: Round, mut votes: Vec<Vote>) -> Self {
         votes.sort_by_key(|vote| vote.voter);
-        Self { list, round, votes }
+        Self { round, votes }
+    }
+
+    /// What each of the votes signs, if they are for `decision` of `owner`, which
+    /// is made under `list`.
+    #[must_use]
+    pub const fn ballot(
+        &self,
+        owner: PrincipalId,
+        list: DecisionId,
+        decision: DecisionId,
+    ) -> Ballot {
+        Ballot {
+            owner,
+            list,
+            round: self.round,
+            decision,
+        }
     }
 
     #[must_use]
@@ -522,18 +526,16 @@ impl Proof {
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) {
-        writer.text(&self.list.to_string());
         self.round.write(writer);
         writer.list(&self.votes, |writer, vote| vote.write(writer));
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
-        let list = DecisionId::parse(reader.text("the list")?)?;
         let round = Round::read(reader)?;
         let votes = reader.list("the votes", Vote::read)?;
         // NOTE(ts): a repeated voter is ordered but not ascending, so it is
         // refused here as a second encoding of one proof.
         strictly_ascending(&votes, |vote| vote.voter, "votes are ordered by voter")?;
-        Ok(Self { list, round, votes })
+        Ok(Self { round, votes })
     }
 }

@@ -441,7 +441,7 @@ impl<J: Disk> History<J> {
     /// The votes of `finished` were handed out, or its one voter decided it.
     fn is_true(&mut self, finished: &Finished) -> Outcome<Page> {
         let page = self.page(&finished.decision)?;
-        let list = named(finished.proof.list);
+        let list = named(finished.decision.under());
         let round = self.round(&finished.proof.round)?;
         let voters = self.lists.get(&list).ok_or("an unknown list")?.len();
         for vote in finished.proof.votes() {
@@ -704,7 +704,7 @@ impl<J: Disk> History<J> {
 
     /// A voter that decides alone takes its first round with the decision.
     fn alone(&mut self, at: usize, finished: &Finished) -> Outcome {
-        let list = named(finished.proof.list);
+        let list = named(finished.decision.under());
         let voters = self.lists.get(&list).ok_or("an unknown list")?.len();
         let is_its_own = finished
             .proof
@@ -768,7 +768,7 @@ impl<J: Disk> History<J> {
         page.stated = stated.map(named);
         if let Some(kept) = vote {
             page.vote = Some(Cast {
-                list: named(kept.list),
+                list: named(kept.decision.under()),
                 round: self.round(&kept.round)?,
                 decision: self.page(&kept.decision)?,
             });
@@ -1383,6 +1383,74 @@ impl<J: Disk> History<J> {
         ended
     }
 
+    /// A majority of one list signs a true decision of another list again. The
+    /// list that it signs under ended before the place of the decision, or came
+    /// after it.
+    fn voters_sign_what_is_true_again(&mut self) -> Outcome {
+        let line = self.furthest().line.clone();
+        let founding = named(DecisionId::founding(&self.owner));
+        let mut list = founding.clone();
+        let mut under = Vec::new();
+        let mut lists = vec![founding];
+        for page in &line {
+            under.push((page.clone(), list.clone()));
+            if page.list.is_some() {
+                list.clone_from(&page.name);
+                lists.push(list.clone());
+            }
+        }
+        if lists.len() < 2 {
+            return Ok(());
+        }
+        let in_force = list;
+        let (page, of) = under[self.dice.below(under.len())].clone();
+        let list = lists[self.dice.below(lists.len())].clone();
+        // NOTE: a majority of the list in force can change it as it likes.
+        if list == of || list == in_force && page.list.is_some() {
+            return Ok(());
+        }
+        let voters = self.a_majority_of(&list)?;
+        let signers: Vec<Who> = voters.iter().map(|at| self.nodes[*at]).collect();
+        let list = self
+            .decisions
+            .get(&list)
+            .map_or_else(|| DecisionId::founding(&self.owner), Decision::id);
+        let decision = self.decisions[&page.name].clone();
+        let lie = Lie {
+            list,
+            below: decision.below(),
+            says: if self.dice.chance(33) {
+                Untrue::Votes(decision)
+            } else {
+                Untrue::Again(decision)
+            },
+            voters: &signers,
+        };
+        let is_later = under
+            .iter()
+            .position(|(one, _)| one.name == named(list))
+            .is_some_and(|start| under[start..].iter().all(|(one, _)| one.name != page.name));
+        let finished = self.readers.lie(&self.mesh, lie)?;
+        self.tally.one(if is_later {
+            "true decisions signed again under a later list"
+        } else {
+            "true decisions signed again under a list that ended"
+        });
+        self.tell_a_voter(list, voters, finished)
+    }
+
+    /// Any majority of the voters of `list`.
+    fn a_majority_of(&mut self, list: &str) -> Outcome<Vec<usize>> {
+        let on = self.lists.get(list).ok_or("a list")?.clone();
+        let mut voters: Vec<usize> = (0..NODES)
+            .filter(|at| on.contains_key(&self.rank[*at]))
+            .collect();
+        while voters.len() > on.len() / 2 + 1 {
+            voters.swap_remove(self.dice.below(voters.len()));
+        }
+        Ok(voters)
+    }
+
     /// A majority of a list that ended signs one more decision under it.
     fn voters_taken_off_sign(&mut self) -> Outcome {
         let ended = self.ended_lists();
@@ -1390,13 +1458,7 @@ impl<J: Disk> History<J> {
             return Ok(());
         }
         let (list, end) = ended[self.dice.below(ended.len())];
-        let on = self.lists.get(&named(list)).ok_or("a list")?.clone();
-        let mut voters: Vec<usize> = (0..NODES)
-            .filter(|at| on.contains_key(&self.rank[*at]))
-            .collect();
-        while voters.len() > on.len() / 2 + 1 {
-            voters.swap_remove(self.dice.below(voters.len()));
-        }
+        let voters = self.a_majority_of(&named(list))?;
         let signers: Vec<Who> = voters.iter().map(|at| self.nodes[*at]).collect();
         let mut places = vec![end, self.decisions[&named(end)].below()];
         places.push(DecisionId::founding(&self.owner));
@@ -1425,7 +1487,17 @@ impl<J: Disk> History<J> {
         };
         let finished = self.readers.lie(&self.mesh, lie)?;
         self.tally.one("decisions of voters that were taken off");
-        // One of them hands it to a voter that knows of the end.
+        self.tell_a_voter(list, voters, finished)
+    }
+
+    /// One of `voters` hands `finished`, which they signed under `list`, to a
+    /// voter that knows of the end of that list.
+    fn tell_a_voter(
+        &mut self,
+        list: DecisionId,
+        voters: Vec<usize>,
+        finished: Finished,
+    ) -> Outcome {
         let to = self.dice.below(NODES);
         let node = self.mesh.node(self.nodes[to])?;
         if voters.contains(&to) || !node.next_lists()?.contains_key(&list) {
@@ -1681,7 +1753,8 @@ impl<J: Disk> History<J> {
                 let entry = self.entries[self.dice.below(self.entries.len())].clone();
                 self.hand(at, &entry)?;
             }
-            41..45 => self.voters_taken_off_sign()?,
+            41..43 => self.voters_taken_off_sign()?,
+            43..45 => self.voters_sign_what_is_true_again()?,
             45..53 => self.a_reader_hears()?,
             53..54 => self.a_voter_hears_a_lie(at)?,
             54..56 => self.witness_acts()?,

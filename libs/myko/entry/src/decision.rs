@@ -1,9 +1,12 @@
 //! One decision of an owner's sequence, and what proves one change of it.
 //!
-//! The hash of a decision is over the hash of the one below and a tree with
-//! one leaf for each change. So whoever may read one root gets its changes,
-//! each with its path in the tree, and learns nothing of the others. No form
-//! here holds the number of a place.
+//! The hash of a decision is over the list that it is made under, the hash of
+//! the one below and a tree with one leaf for each change. So whoever may read
+//! one root gets its changes, each with its path in the tree, and learns
+//! nothing of the others. No form here holds the number of a place.
+//!
+//! A decision has one list, since the list is in its hash. Votes of another
+//! list are for another decision or for none.
 
 use std::sync::Arc;
 
@@ -15,7 +18,7 @@ use crate::{
     key_removal::KeyRemoval,
     list_change::{Beside, ListChange},
     rounds::{Motion, RecordId},
-    strict::{MajorityRefused, NodeList, Proof, RecordVersion},
+    strict::{Ballot, MajorityRefused, NodeList, Proof, RecordVersion},
 };
 
 const CHANGE: &str = "change";
@@ -203,45 +206,49 @@ fn joined(left: Digest, right: Digest) -> Digest {
     Digest::of("myko/decision-tree/1", &both)
 }
 
-/// One decision: the hash of the one below, and the changes. It may have
-/// none. Its random seed gives every leaf its own salt, so a holder of one
+/// One decision: the list that it is made under, the hash of the one below, and
+/// the changes. It may have none. Its random seed gives every leaf its own salt, so a holder of one
 /// leaf cannot confirm a guess at another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     owner: PrincipalId,
+    under: DecisionId,
     below: DecisionId,
     seed: Salt,
     leaves: Vec<Leaf>,
     id: DecisionId,
 }
 
-/// One step down the line of decisions: what a decision names below it, and
-/// the hash of its changes. With the owner that gives the decision's own name,
-/// so nobody can make one up.
+/// One step down the line of decisions: the list of a decision, what it names
+/// below it, and the hash of its changes. With the owner that gives the
+/// decision's own name, so nobody can make one up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StepDown {
+    pub(crate) under: DecisionId,
     pub below: DecisionId,
     pub(crate) tree: Digest,
 }
 
 impl StepDown {
     /// About how much one takes in a message.
-    pub const BYTES: usize = 160;
+    pub const BYTES: usize = 240;
 
     /// The decision that this is the step from.
     #[must_use]
     pub fn from(&self, owner: PrincipalId) -> DecisionId {
-        Decision::named(owner, self.below, self.tree)
+        Decision::named(owner, self.under, self.below, self.tree)
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) {
         writer
+            .text(&self.under.to_string())
             .text(&self.below.to_string())
             .text(&self.tree.to_string());
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         Ok(Self {
+            under: DecisionId::parse(reader.text("the list")?)?,
             below: DecisionId::parse(reader.text("the decision below")?)?,
             tree: Digest::parse(reader.text("the hash of the changes")?)?,
         })
@@ -249,20 +256,23 @@ impl StepDown {
 }
 
 impl Decision {
+    /// The decision right above `below`, made under the list named `under`.
     /// `None` when two leaves change the same thing.
     #[must_use]
     pub fn new(
         owner: PrincipalId,
+        under: DecisionId,
         below: DecisionId,
         seed: Salt,
         mut leaves: Vec<Leaf>,
     ) -> Option<Self> {
         leaves.sort_by_cached_key(Leaf::order);
-        Self::ordered(owner, below, seed, leaves)
+        Self::ordered(owner, under, below, seed, leaves)
     }
 
     fn ordered(
         owner: PrincipalId,
+        under: DecisionId,
         below: DecisionId,
         seed: Salt,
         leaves: Vec<Leaf>,
@@ -277,17 +287,19 @@ impl Decision {
         let tree = Self::top(Self::base(seed, &leaves));
         Some(Self {
             owner,
+            under,
             below,
             seed,
             leaves,
-            id: Self::named(owner, below, tree),
+            id: Self::named(owner, under, below, tree),
         })
     }
 
-    fn named(owner: PrincipalId, below: DecisionId, tree: Digest) -> DecisionId {
-        let mut writer = Writer::new("myko/decision/1");
+    fn named(owner: PrincipalId, under: DecisionId, below: DecisionId, tree: Digest) -> DecisionId {
+        let mut writer = Writer::new("myko/decision/2");
         writer
             .text(&owner.to_string())
+            .text(&under.to_string())
             .text(&below.to_string())
             .text(&tree.to_string());
         DecisionId(Digest::of("myko/decision-id/1", &writer.finish()))
@@ -340,6 +352,7 @@ impl Decision {
     #[must_use]
     pub fn step(&self) -> StepDown {
         StepDown {
+            under: self.under,
             below: self.below,
             tree: Self::top(Self::base(self.seed, &self.leaves)),
         }
@@ -355,9 +368,21 @@ impl Decision {
         self.owner
     }
 
+    /// The name of the list that it is made under. Only that list's voters can
+    /// finish it.
+    #[must_use]
+    pub const fn under(&self) -> DecisionId {
+        self.under
+    }
+
     #[must_use]
     pub const fn below(&self) -> DecisionId {
         self.below
+    }
+
+    #[must_use]
+    pub const fn seed(&self) -> Salt {
+        self.seed
     }
 
     #[must_use]
@@ -414,6 +439,7 @@ impl Decision {
                     })
                     .collect();
                 let backing = Backing {
+                    under: self.under,
                     below: self.below,
                     salt: Self::salt(self.seed, at),
                     path,
@@ -427,6 +453,7 @@ impl Decision {
     pub(crate) fn write(&self, writer: &mut Writer) {
         writer
             .text(&self.owner.to_string())
+            .text(&self.under.to_string())
             .text(&self.below.to_string())
             .bytes(&self.seed.0)
             .list(&self.leaves, |writer, leaf| leaf.write(writer));
@@ -434,10 +461,11 @@ impl Decision {
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         let owner = PrincipalId::parse(reader.text("the owner")?)?;
+        let under = DecisionId::parse(reader.text("the list")?)?;
         let below = DecisionId::parse(reader.text("the decision below")?)?;
         let seed = Salt::read(reader)?;
         let leaves = reader.list("the changes", Leaf::read)?;
-        Self::ordered(owner, below, seed, leaves).ok_or(Malformed::Invalid(
+        Self::ordered(owner, under, below, seed, leaves).ok_or(Malformed::Invalid(
             "a decision changes each thing once, in order",
         ))
     }
@@ -454,6 +482,8 @@ struct Turn {
 /// What proves to a reader that one change is in a finished decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backing {
+    /// The name of the list that the decision is made under.
+    pub under: DecisionId,
     pub below: DecisionId,
     salt: Salt,
     path: Vec<Turn>,
@@ -471,11 +501,11 @@ impl Backing {
                 joined(below, turn.beside)
             }
         });
-        Decision::named(owner, self.below, tree)
+        Decision::named(owner, self.under, self.below, tree)
     }
 
     /// Checks that `leaf` is in a decision of `owner` that a majority of
-    /// `nodes`, the list that the proof names, signed. Answers which one.
+    /// `nodes`, the list that it is made under, signed. Answers which one.
     ///
     /// # Errors
     ///
@@ -487,12 +517,14 @@ impl Backing {
         nodes: &NodeList,
     ) -> Result<DecisionId, MajorityRefused> {
         let decision = self.decision(owner, leaf);
-        nodes.verify_majority(owner, decision, &self.proof)?;
+        let ballot = self.proof.ballot(owner, self.under, decision);
+        nodes.verify_majority(&ballot, self.proof.votes())?;
         Ok(decision)
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) {
         writer
+            .text(&self.under.to_string())
             .text(&self.below.to_string())
             .bytes(&self.salt.0)
             .list(&self.path, |writer, turn| {
@@ -505,6 +537,7 @@ impl Backing {
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         Ok(Self {
+            under: DecisionId::parse(reader.text("the list")?)?,
             below: DecisionId::parse(reader.text("the decision below")?)?,
             salt: Salt::read(reader)?,
             path: reader.list("the path", |reader| {
@@ -522,8 +555,8 @@ impl Backing {
     }
 }
 
-/// A decision with the votes that finished it. Whoever holds the list that it
-/// names checks it alone.
+/// A decision with the votes that finished it. Whoever holds the list that it is
+/// made under checks it alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finished {
     pub decision: Decision,
@@ -535,13 +568,22 @@ impl Finished {
     ///
     /// # Errors
     ///
-    /// Refuses votes cast under another list, and what
+    /// Refuses a decision that is made under another list, and what
     /// [`NodeList::verify_majority`] refuses.
     pub fn verify(&self, list: DecisionId, nodes: &NodeList) -> Result<(), MajorityRefused> {
-        if self.proof.list != list {
-            return Err(MajorityRefused::OtherList(self.proof.list));
+        if self.decision.under != list {
+            return Err(MajorityRefused::OtherList(self.decision.under));
         }
-        nodes.verify_majority(self.decision.owner, self.decision.id, &self.proof)
+        nodes.verify_majority(&self.ballot(), self.proof.votes())
+    }
+
+    /// What each of the votes signs.
+    #[must_use]
+    pub const fn ballot(&self) -> Ballot {
+        let Decision {
+            owner, under, id, ..
+        } = self.decision;
+        self.proof.ballot(owner, under, id)
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) {
@@ -584,7 +626,7 @@ impl Finished {
     /// The bytes a journal stores, which end in their own hash.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/finished-decision/1");
+        let mut writer = Writer::new("myko/finished-decision/2");
         self.write(&mut writer);
         crate::rounds::seal(&writer.finish())
     }
@@ -593,7 +635,7 @@ impl Finished {
     ///
     /// Refuses bytes that do not match their hash.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(crate::rounds::unseal(bytes)?, "myko/finished-decision/1")?;
+        let mut reader = Reader::new(crate::rounds::unseal(bytes)?, "myko/finished-decision/2")?;
         let finished = Self::read(&mut reader)?;
         reader.finish()?;
         Ok(finished)
