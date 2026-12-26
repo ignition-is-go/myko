@@ -135,7 +135,9 @@ impl Provider {
 
     /// As when the index is made again, on a thread that ends with `until`.
     pub(crate) fn remakes_until(&self, until: flume::Receiver<()>) {
-        let thread = std::thread::spawn(move || drop(until.recv()));
+        let thread = std::thread::spawn(move || {
+            let _ends = until.recv();
+        });
         self.reads.history.lock().remaking = Some(thread);
     }
 

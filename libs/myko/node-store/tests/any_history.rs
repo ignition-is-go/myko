@@ -15,7 +15,8 @@
 //! The first test looks at each commit, so it covers a kill at any of them, and
 //! starts a server on some. In the second one the process is killed.
 //!
-//! `MYKO_NODE_STORE_ANY_HISTORIES` and `MYKO_NODE_STORE_ANY_KILLS` set how many.
+//! `MYKO_NODE_STORE_ANY_HISTORIES` and `MYKO_NODE_STORE_ANY_KILLS` set how many,
+//! and `MYKO_NODE_STORE_ANY_SEED` the first of them.
 #![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
@@ -1076,6 +1077,7 @@ fn run(first: u64, tried: &Tried) {
 #[test]
 fn whatever_commands_do_the_disk_never_holds_what_the_model_forbids() {
     let histories = count("MYKO_NODE_STORE_ANY_HISTORIES", 2_000);
+    let seed = count("MYKO_NODE_STORE_ANY_SEED", 0);
     let next = Arc::new(AtomicU64::new(0));
     let tried = Arc::new(Tried::default());
     let began = Instant::now();
@@ -1088,7 +1090,7 @@ fn whatever_commands_do_the_disk_never_holds_what_the_model_forbids() {
                     if first >= histories {
                         return;
                     }
-                    run(first, &tried);
+                    run(seed + first, &tried);
                 }
             })
         })
@@ -1312,7 +1314,8 @@ fn a_kill_at_any_time_leaves_what_the_model_allows() {
         return;
     }
     let (mut answers, mut writes, mut interrupted) = (0, 0, 0);
-    for round in 0..kills {
+    let seed = count("MYKO_NODE_STORE_ANY_SEED", 0);
+    for round in seed..seed + kills {
         if round % 10 == 0 && folder.exists() {
             std::fs::remove_dir_all(&folder).unwrap();
         }
