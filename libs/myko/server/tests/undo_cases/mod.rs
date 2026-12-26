@@ -29,6 +29,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+mod partitions;
+pub use partitions::*;
+
 mod scene {
     use myko::prelude::*;
 
@@ -1430,6 +1433,24 @@ macro_rules! for_each_undo_case {
             live_undo_metadata_waits_for_completion_and_tracks_foreign_writes
             cold_metadata_hydrates_200_transactions_and_refills_after_undo
             live_field_diffs_coalesce_writes_and_keep_deleted_entity_fields
+            a_change_of_a_row_in_a_partition_is_undone
+            one_undo_spans_partitions_and_shared_rows_as_one_whole
+            a_command_on_root_that_writes_only_partitions_can_be_undone
+            an_undo_asked_for_in_a_partition_reaches_every_row
+            a_later_edit_in_one_partition_refuses_the_whole_undo
+            an_edit_in_another_partition_blocks_nothing
+            a_row_of_a_partition_that_is_gone_is_not_called_edited
+            a_row_that_was_not_loaded_is_not_called_edited
+            a_row_that_changed_its_partition_goes_back
+            a_row_that_was_routed_elsewhere_is_undone_where_it_is
+            an_edit_that_arrives_while_the_undo_reads_is_kept
+            an_undo_that_waits_for_the_disk_keeps_no_partition_waiting
+            an_edit_right_after_an_undo_is_the_last_one
+            memory_and_log_agree_after_undos_among_edits
+            a_rule_over_the_rows_of_one_partition_is_checked_there
+            a_row_in_a_partition_keeps_what_it_belongs_to
+            a_restored_row_is_there_before_another_is_made_for_it
+            an_undo_can_close_the_partition_it_writes_in
         }
     };
 }

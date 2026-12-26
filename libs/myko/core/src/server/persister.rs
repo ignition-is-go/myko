@@ -293,6 +293,10 @@ pub struct GroupedWrite {
     pub preview: Option<Arc<crate::entities::undo::UndoPreviewInput>>,
 }
 
+/// Waits until a group that [`Persister::persist_whole`] took is durable.
+/// An error says that it is not. The backend can still store it later.
+pub type UntilStored = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
 /// Trait for persisting events to a durable store.
 pub trait Persister: Send + Sync + 'static {
     /// Persist a single event.
@@ -361,27 +365,26 @@ pub trait Persister: Send + Sync + 'static {
         Err("durable persistence acknowledgement is unsupported".into())
     }
 
-    /// Write a group of records and return once they are durable. `finished`
-    /// names the transaction and the user that the group is all of, and says
-    /// that the transaction is at its end.
+    /// Take a group of records, and return before they are durable. What it
+    /// returns waits for that. `finished` names the transaction and the user
+    /// that the group is all of, and says that the transaction is at its end.
     ///
     /// A backend that can must store all of it in one step, so that a crash
     /// leaves the whole group or none of it. This default writes one record
     /// after the other, and leaves the end to [`Self::complete_transaction`].
     ///
     /// # Errors
-    /// Returns an error when a record is refused or durable acknowledgement
-    /// fails. The backend can still store the group later.
+    /// Returns an error when a record is refused.
     fn persist_whole(
-        &self,
+        self: Arc<Self>,
         writes: Vec<GroupedWrite>,
         _finished: Option<(&str, &crate::identity::UserId)>,
-    ) -> Result<(), String> {
+    ) -> Result<UntilStored, String> {
         for write in writes {
             self.persist_record_with_preview(write.record, write.preview)
                 .map_err(|error| error.to_string())?;
         }
-        self.flush()
+        Ok(Box::new(move || self.flush()))
     }
 
     /// Write `records` together, durably, only if `guard` still holds in the

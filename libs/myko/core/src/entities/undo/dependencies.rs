@@ -5,14 +5,15 @@ use crate::{
     item::AnyItem,
     prelude::*,
     relationship::{Relation, iter_relations},
+    server::{MykoServerContext, Replacement},
 };
 use std::collections::HashMap;
 use std::{collections::HashSet, sync::Arc};
 
 pub(super) fn validate(
     ctx: &impl UndoReadContext,
-    upserts: &[Arc<dyn AnyItem>],
-    deletes: &[Arc<dyn AnyItem>],
+    server: &MykoServerContext,
+    Replacement { upserts, deletes }: &Replacement,
 ) -> Result<(), CommandError> {
     let planned: HashSet<_> = upserts
         .iter()
@@ -21,22 +22,20 @@ pub(super) fn validate(
         .collect();
     for parent in deletes {
         for registration in crate::relationship::iter_references() {
-            if let Some(store) = ctx.__server_ctx().registry.get(registration.local_type) {
-                for (id, item) in store.snapshot() {
-                    if (registration.extract_refs)(item.as_any())
-                        .iter()
-                        .any(|target| {
-                            target.entity_type.as_ref() == parent.entity_type()
-                                && target.id == parent.id()
-                        })
-                    {
-                        require_planned(ctx, &planned, registration.local_type, &id)?;
-                    }
+            for item in dependents(server, registration.local_type, parent) {
+                if (registration.extract_refs)(item.as_any())
+                    .iter()
+                    .any(|target| {
+                        target.entity_type.as_ref() == parent.entity_type()
+                            && target.id == parent.id()
+                    })
+                {
+                    require_planned(ctx, &planned, registration.local_type, &item.id())?;
                 }
             }
         }
         for registration in iter_relations() {
-            for (kind, id) in related_children(ctx, parent.as_ref(), &registration.relation) {
+            for (kind, id) in related_children(server, parent, &registration.relation) {
                 require_planned(ctx, &planned, kind, &id)?;
             }
             // Removing an owned child also rewrites its owning parent's ID array.
@@ -47,18 +46,17 @@ pub(super) fn validate(
                 ..
             } = &registration.relation
                 && *foreign_type == parent.entity_type()
-                && let Some(store) = ctx.__server_ctx().registry.get(local_type)
             {
-                for (id, owner) in store.snapshot() {
+                for owner in server.admitted_rows(local_type) {
                     if extract_ids(owner.as_any()).is_some_and(|ids| ids.contains(&parent.id())) {
-                        require_planned(ctx, &planned, local_type, &id)?;
+                        require_planned(ctx, &planned, local_type, &owner.id())?;
                     }
                 }
             }
         }
-        if let Some(graph) = ctx
-            .__server_ctx()
-            .graph_index()
+        for graph in server
+            .graphs()
+            .into_iter()
             .filter(|graph| graph.coordinates(parent.as_ref(), MEventType::DEL))
         {
             let edges = graph
@@ -73,7 +71,76 @@ pub(super) fn validate(
             }
         }
     }
-    validate_final_state(ctx, upserts, deletes)
+    validate_final_state(ctx, server, upserts, deletes)
+}
+
+/// The rows of `kind` that the deletion of `parent` can take something from.
+///
+/// A shared row that is created makes each partition create what
+/// `ensure_for` says, and no command made that. Such a row goes with its
+/// parent again, as long as it is as it was created.
+fn dependents(
+    server: &MykoServerContext,
+    kind: &str,
+    parent: &Arc<dyn AnyItem>,
+) -> Vec<Arc<dyn AnyItem>> {
+    let mut rows = server.admitted_rows(kind);
+    if server.is_partitioned(kind) {
+        rows.retain(|row| !is_ensured_for(row, parent));
+    }
+    rows
+}
+
+/// Whether `row` is what `ensure_for` creates for `parent`.
+fn is_ensured_for(row: &Arc<dyn AnyItem>, parent: &Arc<dyn AnyItem>) -> bool {
+    iter_relations().any(|registration| {
+        let Relation::EnsureFor {
+            local_type,
+            dependencies,
+            make_entity,
+            ..
+        } = &registration.relation
+        else {
+            return false;
+        };
+        if *local_type != row.entity_type() {
+            return false;
+        }
+        let ids: Option<Vec<_>> = dependencies
+            .iter()
+            .map(|dependency| (dependency.extract_fk)(row.as_any()))
+            .collect();
+        ids.is_some_and(|ids| {
+            dependencies.iter().zip(&ids).any(|(dependency, id)| {
+                dependency.foreign_type == parent.entity_type() && *id == parent.id()
+            }) && content(row) == content(&make_entity(&ids))
+        })
+    })
+}
+
+/// The fields of `row` besides the ones that differ each time it is created.
+fn content(row: &Arc<dyn AnyItem>) -> serde_json::Value {
+    let mut content = row.to_value();
+    if let Some(fields) = content.as_object_mut() {
+        fields.remove("id");
+        fields.remove("hash");
+    }
+    content
+}
+
+/// Rows in partitions that the plan sets back to what `ensure_for` creates
+/// for a parent that it deletes. They go with the parent.
+pub(super) fn drop_ensured(server: &MykoServerContext, changes: &mut Replacement) {
+    let deletes = std::mem::take(&mut changes.deletes);
+    let (dropped, upserts) = std::mem::take(&mut changes.upserts)
+        .into_iter()
+        .partition(|row| {
+            server.is_partitioned(row.entity_type())
+                && deletes.iter().any(|parent| is_ensured_for(row, parent))
+        });
+    changes.upserts = upserts;
+    changes.deletes = deletes;
+    changes.deletes.extend::<Vec<_>>(dropped);
 }
 
 fn require_planned(
@@ -93,8 +160,8 @@ fn require_planned(
 }
 
 fn related_children(
-    ctx: &impl UndoReadContext,
-    parent: &dyn AnyItem,
+    server: &MykoServerContext,
+    parent: &Arc<dyn AnyItem>,
     relation: &Relation,
 ) -> Vec<(&'static str, Arc<str>)> {
     match relation {
@@ -104,7 +171,7 @@ fn related_children(
             extract_fk,
             ..
         } if *foreign_type == parent.entity_type() => {
-            by_foreign_key(ctx, local_type, *extract_fk, &parent.id())
+            by_foreign_key(server, local_type, *extract_fk, parent)
         }
         Relation::EnsureFor {
             local_type,
@@ -114,7 +181,7 @@ fn related_children(
             .iter()
             .filter(|dependency| dependency.foreign_type == parent.entity_type())
             .flat_map(|dependency| {
-                by_foreign_key(ctx, local_type, dependency.extract_fk, &parent.id())
+                by_foreign_key(server, local_type, dependency.extract_fk, parent)
             })
             .collect(),
         Relation::OwnsMany {
@@ -125,12 +192,7 @@ fn related_children(
         } if *local_type == parent.entity_type() => extract_ids(parent.as_any())
             .unwrap_or_default()
             .into_iter()
-            .filter(|id| {
-                ctx.__server_ctx()
-                    .registry
-                    .get(foreign_type)
-                    .is_some_and(|store| store.get_value(id).is_some())
-            })
+            .filter(|id| server.has_row(foreign_type, id))
             .map(|id| (*foreign_type, id))
             .collect(),
         _ => Vec::new(),
@@ -138,26 +200,21 @@ fn related_children(
 }
 
 fn by_foreign_key(
-    ctx: &impl UndoReadContext,
+    server: &MykoServerContext,
     kind: &'static str,
     extract: crate::relationship::FkExtractor,
-    parent: &Arc<str>,
+    parent: &Arc<dyn AnyItem>,
 ) -> Vec<(&'static str, Arc<str>)> {
-    ctx.__server_ctx()
-        .registry
-        .get(kind)
-        .map_or_else(Vec::new, |store| {
-            store
-                .snapshot()
-                .into_iter()
-                .filter(|(_, item)| extract(item.as_any()).as_ref() == Some(parent))
-                .map(|(id, _)| (kind, id))
-                .collect()
-        })
+    dependents(server, kind, parent)
+        .into_iter()
+        .filter(|item| extract(item.as_any()) == Some(parent.id()))
+        .map(|item| (kind, item.id()))
+        .collect()
 }
 
 fn validate_final_state(
     ctx: &impl UndoReadContext,
+    server: &MykoServerContext,
     upserts: &[Arc<dyn AnyItem>],
     deletes: &[Arc<dyn AnyItem>],
 ) -> Result<(), CommandError> {
@@ -171,12 +228,7 @@ fn validate_final_state(
         .collect();
     let exists = |kind: &str, id: &Arc<str>| {
         desired.contains_key(&(kind, id.clone()))
-            || (!removed.contains(&(kind, id.clone()))
-                && ctx
-                    .__server_ctx()
-                    .registry
-                    .get(kind)
-                    .is_some_and(|store| store.get_value(id).is_some()))
+            || (!removed.contains(&(kind, id.clone())) && server.has_row(kind, id))
     };
     for item in upserts {
         for registration in crate::relationship::iter_references()

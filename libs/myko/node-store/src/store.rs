@@ -20,7 +20,7 @@ use myko::{
     item::{item_origin, item_origin_conflicts, registered_entity_types},
     server::{
         CheckedPersistError, DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider,
-        LogLoad, NotLoaded, PersistError, PersistHealth, Persister, RevisionGuard,
+        LogLoad, NotLoaded, PersistError, PersistHealth, Persister, RevisionGuard, UntilStored,
     },
     wire::{MEvent, MEventType},
 };
@@ -1380,12 +1380,12 @@ impl Persister for NodePersister {
     }
 
     fn persist_whole(
-        &self,
+        self: Arc<Self>,
         writes: Vec<GroupedWrite>,
         finished: Option<(&str, &UserId)>,
-    ) -> Result<(), String> {
+    ) -> Result<UntilStored, String> {
         if writes.is_empty() {
-            return self.flush();
+            return Ok(Box::new(move || self.flush()));
         }
         let (reply, answer) = flume::bounded(1);
         self.accept_whole(Whole {
@@ -1397,7 +1397,7 @@ impl Persister for NodePersister {
             reply: Some(reply),
         })
         .map_err(|error| error.to_string())?;
-        self.answer(&answer)
+        Ok(Box::new(move || self.answer(&answer)))
     }
 
     /// Queues the batch as one commit, and returns before it is on the disk,

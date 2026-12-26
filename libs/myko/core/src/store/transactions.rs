@@ -1,14 +1,14 @@
 //! Local coordination for conflict-checked history operations.
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, PoisonError, RwLock, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
-use crate::server::OperationProvenance;
+use crate::server::{HistoryEntityKey, OperationProvenance};
 
 thread_local! {
     static HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
@@ -17,8 +17,43 @@ thread_local! {
 #[derive(Default)]
 pub struct TransactionCoordinator {
     gate: RwLock<()>,
-    history_enabled: AtomicBool,
+    history_enabled: Arc<AtomicBool>,
     active: Arc<Mutex<HashMap<Arc<str>, Activity>>>,
+    watches: Arc<Watches>,
+}
+
+/// The open watches of a server.
+#[derive(Default)]
+struct Watches {
+    /// How many there are. A write reads only this when there is none.
+    open: AtomicUsize,
+    watches: Mutex<Vec<Weak<Watch>>>,
+}
+
+/// Notes what is written from the moment it was made. A caller that read the
+/// history without a lock learns from it whether that still holds.
+pub struct Watch {
+    written: Mutex<Written>,
+    all: Arc<Watches>,
+}
+
+#[derive(Default)]
+pub struct Written {
+    pub(crate) rows: HashSet<HistoryEntityKey>,
+    pub(crate) users: HashSet<crate::identity::UserId>,
+    pub(crate) transactions: HashSet<Arc<str>>,
+}
+
+impl Watch {
+    pub(crate) fn written(&self) -> std::sync::MutexGuard<'_, Written> {
+        self.written.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.all.open.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Default)]
@@ -115,6 +150,18 @@ impl AccessGate {
 }
 
 impl TransactionCoordinator {
+    /// The coordinator of one partition. It has a gate of its own, so writes
+    /// in one partition do not wait for another. A command can write in root
+    /// and in every partition, so all of them know the same commands.
+    pub(crate) fn beside(root: &Self) -> Self {
+        Self {
+            gate: RwLock::default(),
+            history_enabled: Arc::clone(&root.history_enabled),
+            active: Arc::clone(&root.active),
+            watches: Arc::clone(&root.watches),
+        }
+    }
+
     pub(crate) fn enable_history(&self) {
         self.history_enabled.store(true, Ordering::Release);
     }
@@ -158,6 +205,60 @@ impl TransactionCoordinator {
                 action()
             }
         })
+    }
+
+    /// Notes every write from now on, in root and in every partition. No
+    /// reversal is half made at that moment. Another write is noted after it
+    /// was handed to its store, so each one is either noted or with its store.
+    pub(crate) fn watch(&self) -> Arc<Watch> {
+        self.coordinate(true, || {
+            let watch = Arc::new(Watch {
+                written: Mutex::default(),
+                all: Arc::clone(&self.watches),
+            });
+            self.watches.open.fetch_add(1, Ordering::AcqRel);
+            let mut watches = self
+                .watches
+                .watches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            watches.retain(|watch| watch.strong_count() > 0);
+            watches.push(Arc::downgrade(&watch));
+            drop(watches);
+            watch
+        })
+    }
+
+    fn note(&self, record: &crate::server::EventRecord) {
+        if self.watches.open.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let watches: Vec<_> = self
+            .watches
+            .watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for watch in watches {
+            let mut written = watch.written();
+            let event = &record.event;
+            if let Some(id) = event.item.get("id").and_then(serde_json::Value::as_str) {
+                written
+                    .rows
+                    .insert(HistoryEntityKey::new(event.item_type.clone(), id));
+            }
+            let by = record.provenance.as_ref();
+            written
+                .users
+                .extend(by.and_then(|by| by.actor_user_id.clone()));
+            written.transactions.insert(event.tx.clone());
+            written
+                .transactions
+                .extend(by.map(|by| by.request_tx.clone()));
+            drop(written);
+        }
     }
 
     pub(crate) fn begin(
@@ -216,6 +317,7 @@ impl TransactionCoordinator {
         record: &crate::server::EventRecord,
         backend: Arc<dyn crate::server::Persister>,
     ) {
+        self.note(record);
         if record.provenance.is_none() {
             return;
         }

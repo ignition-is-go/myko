@@ -135,7 +135,7 @@ use std::{
 
 use dashmap::DashMap;
 use hyphae::{Cell, CellMutable, Mutable, SubscriptionGuard, Watchable, scheduler::Domain};
-use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
+use parking_lot::{Condvar, Mutex, MutexGuard, ReentrantMutex, ReentrantMutexGuard, RwLock};
 
 use super::{
     MykoServerContext, OperationProvenance, context::Origin, pending_writes as pending,
@@ -150,8 +150,10 @@ use crate::{
 };
 
 mod recovery;
+mod reversal;
 pub use recovery::PartitionRecovery;
 use recovery::Recovery;
+pub use reversal::{Replacement, ReversalPlan};
 
 type Item = Arc<dyn AnyItem>;
 type KeyOf = Arc<dyn Fn(&dyn AnyItem) -> Option<PartitionKey> + Send + Sync>;
@@ -760,8 +762,9 @@ struct Placements {
     /// Rows by the dependency keys their resolution read. An entry may
     /// outlive its row or what it reads; it only costs a re-resolve.
     dependents: DashMap<Arc<str>, HashSet<Arc<str>>, ahash::RandomState>,
-    /// A write of a row and a move of that row hold the row's stripe.
-    stripes: Vec<Mutex<()>>,
+    /// A write of a row and a move of that row hold the row's stripe. A
+    /// reversal holds all of them, and writes and moves rows meanwhile.
+    stripes: Vec<ReentrantMutex<()>>,
     hasher: ahash::RandomState,
     rows: DashMap<Arc<str>, Placement, ahash::RandomState>,
 }
@@ -772,14 +775,17 @@ impl Placements {
             resolve,
             dependencies,
             dependents: DashMap::with_hasher(ahash::RandomState::new()),
-            stripes: (0..STRIPES).map(|_| Mutex::new(())).collect(),
+            stripes: (0..STRIPES).map(|_| ReentrantMutex::new(())).collect(),
             hasher: ahash::RandomState::new(),
             rows: DashMap::with_hasher(ahash::RandomState::new()),
         }
     }
 
     /// Lock the stripes of `ids`, in one global order.
-    fn lock<'a>(&self, ids: impl IntoIterator<Item = &'a Arc<str>>) -> Vec<MutexGuard<'_, ()>> {
+    fn lock<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a Arc<str>>,
+    ) -> Vec<ReentrantMutexGuard<'_, ()>> {
         let stripes: BTreeSet<usize> = ids
             .into_iter()
             .map(|id| usize::try_from(self.hasher.hash_one(id) % STRIPES).unwrap_or(0))
@@ -787,7 +793,7 @@ impl Placements {
         stripes
             .into_iter()
             .filter_map(|stripe| self.stripes.get(stripe))
-            .map(Mutex::lock)
+            .map(ReentrantMutex::lock)
             .collect()
     }
 }
@@ -985,27 +991,49 @@ impl Partition {
         origin: Origin,
         mode: EdgeApplyMode,
     ) -> Result<(), PersistError> {
-        // Held until the write is applied: a close waits for it. A write made
-        // on this partition's own domain derives from one it admitted, and
-        // the close runs behind it.
-        let admitting = self.admitting.read_recursive();
         let entity_type = items.first().map_or("mutation", |item| item.entity_type());
-        if !*admitting && Domain::current() != self.domain {
-            drop(admitting);
-            return Err(self.closed(entity_type));
+        // A write made on this partition's own domain derives from one it
+        // admitted, and is already in order.
+        let derived = Domain::current() == self.domain;
+        // What this thread's open root batch sent here comes only once that
+        // batch closes, so this cannot wait for it.
+        let can_wait = !derived && !Domain::root().holds_open_batch();
+        let mut items = items;
+        loop {
+            if let Some(failed) = self.failed(entity_type) {
+                return Err(failed);
+            }
+            // A write that followed a shared write may still be on its way
+            // here. This one was made later, so it waits for that one to be
+            // applied.
+            self.catch_up();
+            let left = self.domain.enter(|| {
+                self.ctx
+                    .submit_local_when(items, change, origin, mode, |items| {
+                        // Held until the write is applied: a close waits for
+                        // it, and runs behind a derived write.
+                        let admitting = self.admitting.read_recursive();
+                        if !*admitting && !derived {
+                            return Err(self.closed(entity_type));
+                        }
+                        // A reversal can have been admitted since.
+                        Ok((!can_wait || !self.sends(items)).then_some(admitting))
+                    })
+            })?;
+            match left {
+                Some(left) => items = left,
+                None => return Ok(()),
+            }
         }
-        if let Some(failed) = self.failed(entity_type) {
-            return Err(failed);
-        }
-        // A write that followed a shared write may still be on its way here.
-        // This one was made later, so it waits for that one to be applied. A
-        // write made from this partition's own wave is already in order.
-        self.catch_up();
-        let result = self
-            .domain
-            .enter(|| self.ctx.submit_local(items, change, origin, mode));
-        drop(admitting);
-        result
+    }
+
+    /// Whether a write of one of `items` is admitted and not applied yet.
+    fn sends(&self, items: &[Item]) -> bool {
+        let in_transit = self.in_transit.lock();
+        !in_transit.is_empty()
+            && items
+                .iter()
+                .any(|item| in_transit.contains_key(&(item.entity_type(), item.id())))
     }
 
     /// Wait until every write sent here behind a shared write is applied,
@@ -1088,6 +1116,24 @@ impl Partition {
         mode: EdgeApplyMode,
         provenance: Option<OperationProvenance>,
     ) -> Result<(), PersistError> {
+        // Admitted and queued in one step, or a reversal could come between
+        // and be applied in another order than it is stored. The batch is
+        // root's, so what the queueing sets off runs once the gate is free.
+        Domain::root().batch(|| {
+            self.ctx
+                .registry
+                .with_mutation(|| self.admit_following(items, change, origin, mode, provenance))
+        })
+    }
+
+    fn admit_following(
+        self: &Arc<Self>,
+        items: Vec<Item>,
+        change: MEventType,
+        origin: Origin,
+        mode: EdgeApplyMode,
+        provenance: Option<OperationProvenance>,
+    ) -> Result<(), PersistError> {
         let admitting = self.admitting.read_recursive();
         let entity_type = items.first().map_or("mutation", |item| item.entity_type());
         if !*admitting {
@@ -1100,29 +1146,37 @@ impl Partition {
         let origin = self
             .ctx
             .admit(&items, change, origin, mode, |item| self.admitted(item))?;
-        {
-            let mut in_transit = self.in_transit.lock();
-            for item in &items {
-                in_transit.insert((item.entity_type(), item.id()), (Arc::clone(item), change));
-            }
-        }
+        self.send_off(&items, change);
         let partition = Arc::clone(self);
         self.follow(Box::new(move || {
             let _operation = partition.ctx.restore_operation(provenance);
             partition.apply(items.clone(), change, origin, mode);
-            let mut in_transit = partition.in_transit.lock();
-            for item in &items {
-                let key = (item.entity_type(), item.id());
-                if in_transit
-                    .get(&key)
-                    .is_some_and(|(latest, _)| Arc::ptr_eq(latest, item))
-                {
-                    in_transit.remove(&key);
-                }
-            }
+            partition.arrive(&items);
         }));
         drop(admitting);
         Ok(())
+    }
+
+    /// Note that a write of `items` is admitted and not applied yet.
+    fn send_off(&self, items: &[Item], change: MEventType) {
+        let mut in_transit = self.in_transit.lock();
+        for item in items {
+            in_transit.insert((item.entity_type(), item.id()), (Arc::clone(item), change));
+        }
+    }
+
+    /// Note that the write of `items` is applied.
+    fn arrive(&self, items: &[Item]) {
+        let mut in_transit = self.in_transit.lock();
+        for item in items {
+            let key = (item.entity_type(), item.id());
+            if in_transit
+                .get(&key)
+                .is_some_and(|(latest, _)| Arc::ptr_eq(latest, item))
+            {
+                in_transit.remove(&key);
+            }
+        }
     }
 
     /// A row's latest admitted value here: a write still in transit, or
@@ -1337,8 +1391,12 @@ pub(crate) struct Partitions {
     /// read on root made from inside one of their waves.
     alive: Mutex<Vec<Weak<Partition>>>,
     placements: HashMap<&'static str, Placements>,
-    /// Serializes opening, closing and re-routing.
-    topology: Mutex<()>,
+    /// Serializes opening, closing and re-routing. A reversal holds it, and
+    /// can open and close partitions itself.
+    topology: ReentrantMutex<()>,
+    /// What a reversal that is being applied does in each partition, until
+    /// it is queued there.
+    reversing: Mutex<BTreeMap<PartitionKey, Job>>,
     /// These partitions, for a write that lands after the call that sent it.
     this: Weak<Self>,
     /// Live client subscriptions, while the hook reads shared data.
@@ -1456,7 +1514,8 @@ impl Partitions {
             held: Mutex::new(BTreeMap::new()),
             alive: Mutex::new(Vec::new()),
             placements,
-            topology: Mutex::new(()),
+            topology: ReentrantMutex::new(()),
+            reversing: Mutex::default(),
             this: partitions.clone(),
             watches: Mutex::new(HashMap::new()),
             next_watch: AtomicU64::new(0),
@@ -2492,6 +2551,12 @@ impl Partitions {
             let admitting = partition.admitting.read_recursive();
             if !*admitting {
                 continue;
+            }
+            // A reversal's rows come first, so what the shared write derives
+            // here finds them.
+            let reversal = self.reversing.lock().remove(&partition.key);
+            if let Some(reversal) = reversal {
+                partition.follow(reversal);
             }
             let opened = opened.contains(&partition.key);
             let items = items.to_vec();

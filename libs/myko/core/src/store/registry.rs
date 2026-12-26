@@ -156,6 +156,7 @@ impl StoreRegistry {
         is_partitioned: IsPartitioned,
     ) -> Self {
         Self {
+            transactions: super::transactions::TransactionCoordinator::beside(&root.transactions),
             partition: Some(PartitionStores {
                 root,
                 domain,

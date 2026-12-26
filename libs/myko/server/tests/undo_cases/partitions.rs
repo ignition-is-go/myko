@@ -1,0 +1,1010 @@
+//! Undo of rows that live in partitions, on any store.
+//!
+//! Every room is a partition. Kinds and desks are shared. A value names its
+//! room, and a mark is where its desk is.
+use super::*;
+use myko::{
+    entities::undo::UndoLogPage,
+    prelude::{AnyItem as _, Eventable},
+    server::{
+        EventRecord, GroupedWrite, HistoryEntityKey, MutationValidatorRegistration, NotLoaded,
+        PartitionKey, PartitionSchema, PersistError, ProposedState, TransactionHistory,
+        UntilStored, UserTransaction,
+    },
+    wire::MEvent,
+};
+use std::sync::{Mutex, mpsc};
+
+mod room {
+    use myko::prelude::*;
+    #[myko_item(undoable)]
+    pub struct UndoRoom {
+        pub name: String,
+    }
+}
+pub use room::*;
+impl myko::server::PartitionKeyField for UndoRoomId {
+    fn partition_key(&self) -> Option<PartitionKey> {
+        self.0.partition_key()
+    }
+}
+
+mod kind {
+    use myko::prelude::*;
+    #[myko_item(undoable)]
+    pub struct UndoKind {
+        pub name: String,
+    }
+}
+pub use kind::*;
+
+mod desk {
+    use super::UndoRoomId;
+    use myko::prelude::*;
+    #[myko_item(undoable)]
+    pub struct UndoDesk {
+        pub room_id: UndoRoomId,
+    }
+}
+pub use desk::*;
+
+mod setting {
+    use super::{UndoKind, UndoKindId, UndoRoom, UndoRoomId};
+    use myko::prelude::*;
+    /// One for each kind in each room.
+    #[myko_item(undoable)]
+    pub struct UndoSetting {
+        #[belongs_to(UndoKind)]
+        #[ensure_for(UndoKind)]
+        pub kind_id: UndoKindId,
+        #[myko_partition_key]
+        #[belongs_to(UndoRoom)]
+        #[ensure_for(UndoRoom)]
+        pub room_id: UndoRoomId,
+        #[serde(default)]
+        pub value: Option<i64>,
+    }
+}
+pub use setting::*;
+
+mod note {
+    use super::UndoRoomId;
+    use myko::prelude::*;
+    /// No two in one room have the same title.
+    #[myko_item(undoable)]
+    pub struct UndoNote {
+        #[myko_partition_key]
+        pub room_id: UndoRoomId,
+        pub title: String,
+    }
+}
+pub use note::*;
+
+mod trace {
+    use super::{UndoKind, UndoKindId, UndoRoomId};
+    use myko::prelude::*;
+    /// What a room runs with. Nobody undoes it.
+    #[myko_item]
+    pub struct UndoTrace {
+        #[myko_partition_key]
+        pub room_id: UndoRoomId,
+        #[belongs_to(UndoKind)]
+        pub kind_id: UndoKindId,
+    }
+}
+pub use trace::*;
+
+mod mark {
+    use super::UndoDeskId;
+    use myko::prelude::*;
+    #[myko_item(undoable)]
+    pub struct UndoMark {
+        pub desk_id: UndoDeskId,
+        pub text: String,
+    }
+}
+pub use mark::*;
+
+fn titles_differ(state: &ProposedState<'_>, _: bool) -> Result<(), String> {
+    let mut titles = std::collections::HashSet::new();
+    for item in state.items(UndoNote::ENTITY_NAME_STATIC) {
+        let Some(note) = item.as_any().downcast_ref::<UndoNote>() else {
+            continue;
+        };
+        if !titles.insert(note.title.clone()) {
+            return Err(format!("two notes have the title {}", note.title));
+        }
+    }
+    Ok(())
+}
+myko::submit! {
+    MutationValidatorRegistration {
+        validate_reversal_deletes: false,
+        entity_types: &["UndoNote"],
+        validate: titles_differ,
+    }
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// Runs a hook once, when it is reached.
+#[derive(Clone, Default)]
+struct Moment(Arc<Mutex<Option<Hook>>>);
+impl Moment {
+    fn set(&self, hook: impl FnOnce() + Send + 'static) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(Box::new(hook));
+        }
+    }
+    fn reach(&self) {
+        let hook = self.0.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// The history of a store. An undo has read what it undoes at `read`.
+struct Read {
+    inner: Arc<dyn HistoryReplayProvider>,
+    read: Moment,
+}
+impl HistoryReplayProvider for Read {
+    fn history_identity(&self) -> Option<String> {
+        self.inner.history_identity()
+    }
+    fn undo_boundary_exists(&self, id: &str) -> Result<bool, String> {
+        self.inner.undo_boundary_exists(id)
+    }
+    fn transaction_exists(&self, tx: &str) -> Result<bool, String> {
+        self.inner.transaction_exists(tx)
+    }
+    fn transaction_history(&self, tx: &str) -> Result<TransactionHistory, String> {
+        self.inner.transaction_history(tx)
+    }
+    fn user_transaction_history(
+        &self,
+        user: &myko::identity::UserId,
+        tx: &str,
+        ignored: &[Arc<str>],
+    ) -> Result<TransactionHistory, String> {
+        let history = self.inner.user_transaction_history(user, tx, ignored);
+        self.read.reach();
+        history
+    }
+    fn user_transaction_page(
+        &self,
+        user: &myko::identity::UserId,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<UserTransaction>, String> {
+        self.inner.user_transaction_page(user, before, limit)
+    }
+    fn entity_event_at(&self, key: &HistoryEntityKey, row: i64) -> Result<Option<MEvent>, String> {
+        self.inner.entity_event_at(key, row)
+    }
+    fn replay_to_store(
+        &self,
+        until: &str,
+        handlers: &HandlerRegistry,
+    ) -> Result<Arc<StoreRegistry>, String> {
+        self.inner.replay_to_store(until, handlers)
+    }
+}
+
+/// A store that counts how the records of each transaction reach it. An undo
+/// waits for the disk at `wait`.
+struct Counted {
+    inner: Arc<dyn Persister>,
+    wait: Moment,
+    alone: Arc<Mutex<Vec<Arc<str>>>>,
+    whole: Arc<Mutex<Vec<Vec<Arc<str>>>>>,
+}
+impl Counted {
+    fn alone(&self, record: &EventRecord) {
+        if let Ok(mut alone) = self.alone.lock() {
+            alone.push(record.event.tx.clone());
+        }
+    }
+}
+impl Persister for Counted {
+    fn persist(&self, event: MEvent) -> Result<(), PersistError> {
+        self.inner.persist(event)
+    }
+    fn persist_record(&self, record: EventRecord) -> Result<(), PersistError> {
+        self.alone(&record);
+        self.inner.persist_record(record)
+    }
+    fn persist_record_with_preview(
+        &self,
+        record: EventRecord,
+        preview: Option<Arc<myko::entities::undo::UndoPreviewInput>>,
+    ) -> Result<(), PersistError> {
+        self.alone(&record);
+        self.inner.persist_record_with_preview(record, preview)
+    }
+    fn wants_undo_preview(&self) -> bool {
+        self.inner.wants_undo_preview()
+    }
+    fn history_identity(&self) -> Option<String> {
+        self.inner.history_identity()
+    }
+    fn supports_provenance(&self) -> bool {
+        self.inner.supports_provenance()
+    }
+    fn complete_transaction(&self, tx: &str, user: &myko::identity::UserId) -> Result<(), String> {
+        self.inner.complete_transaction(tx, user)
+    }
+    fn flush(&self) -> Result<(), String> {
+        self.inner.flush()
+    }
+    fn persist_whole(
+        self: Arc<Self>,
+        writes: Vec<GroupedWrite>,
+        finished: Option<(&str, &myko::identity::UserId)>,
+    ) -> Result<UntilStored, String> {
+        if let Ok(mut whole) = self.whole.lock() {
+            whole.push(
+                writes
+                    .iter()
+                    .map(|write| write.record.event.tx.clone())
+                    .collect(),
+            );
+        }
+        let stored = Arc::clone(&self.inner).persist_whole(writes, finished)?;
+        let wait = self.wait.clone();
+        Ok(Box::new(move || {
+            wait.reach();
+            stored()
+        }))
+    }
+}
+
+struct Rooms {
+    server: Arc<MykoServerContext>,
+    backend: Arc<dyn Persister>,
+    provider: Arc<dyn HistoryReplayProvider>,
+    read: Moment,
+    wait: Moment,
+    alone: Arc<Mutex<Vec<Arc<str>>>>,
+    whole: Arc<Mutex<Vec<Vec<Arc<str>>>>>,
+    store: Box<dyn Store>,
+}
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+fn key(room: &str) -> PartitionKey {
+    PartitionKey::new(room)
+}
+
+impl Rooms {
+    /// Two rooms, and one kind.
+    fn new() -> anyhow::Result<Self> {
+        let rooms = Self::over(crate::open_store()?);
+        for room in ["red", "blue"] {
+            rooms.server.set(&UndoRoom {
+                id: room.into(),
+                name: room.into(),
+            })?;
+        }
+        rooms.server.set(&kind("heat"))?;
+        rooms.settled()?;
+        Ok(rooms)
+    }
+
+    fn over(store: Box<dyn Store>) -> Self {
+        let (read, wait) = (Moment::default(), Moment::default());
+        let (alone, whole) = (Arc::default(), Arc::default());
+        let backend: Arc<dyn Persister> = Arc::new(Counted {
+            inner: store.persister(),
+            wait: wait.clone(),
+            alone: Arc::clone(&alone),
+            whole: Arc::clone(&whole),
+        });
+        let provider: Arc<dyn HistoryReplayProvider> = Arc::new(Read {
+            inner: store.history(),
+            read: read.clone(),
+        });
+        let server = Fixture::server(
+            store.host(),
+            Arc::new(StoreRegistry::new()),
+            backend.clone(),
+            provider.clone(),
+            None,
+        );
+        let server = server.as_ref().clone().with_partitions(
+            PartitionSchema::new()
+                .lifecycle::<UndoRoom>()
+                .route::<UndoMark>(&[UndoDesk::ENTITY_NAME_STATIC], |root, mark| {
+                    let desk = root.entity_snapshot::<UndoDesk>(&mark.desk_id)?;
+                    Some(PartitionKey::new(desk.room_id.0.clone()))
+                }),
+        );
+        Self {
+            server: Arc::new(server),
+            backend,
+            provider,
+            read,
+            wait,
+            alone,
+            whole,
+            store,
+        }
+    }
+
+    /// Stops the server and starts another on what is stored.
+    fn restart(mut self) -> anyhow::Result<Self> {
+        self.settled()?;
+        self.store.restart()?;
+        let rows = self
+            .store
+            .history()
+            .replay_to_store(&chrono::Utc::now().to_rfc3339(), &HandlerRegistry::new())
+            .map_err(anyhow::Error::msg)?;
+        let Self { store, .. } = self;
+        let rooms = Self::over(store);
+        let mut load = rooms.server.load_log();
+        for kind in rows.entity_types() {
+            for (_, row) in rows
+                .get(&kind)
+                .into_iter()
+                .flat_map(|store| store.snapshot())
+            {
+                load.push(&MEvent::set_from_value(&kind, row.to_value(), "store"));
+            }
+        }
+        load.finish()?;
+        Ok(rooms)
+    }
+
+    /// Everything written until now is where it belongs, and stored.
+    fn settled(&self) -> anyhow::Result<()> {
+        self.server.settle();
+        self.backend.flush().map_err(anyhow::Error::msg)
+    }
+
+    /// A command as a client sends it, in `room` when it names one.
+    fn command(&self, user: &str, tx: &str, room: Option<&str>) -> anyhow::Result<CommandContext> {
+        command_on(&self.server, user, tx, room)
+    }
+
+    fn edit<T: Eventable + serde::Serialize + Clone>(
+        &self,
+        user: &str,
+        tx: &str,
+        room: Option<&str>,
+        row: &T,
+    ) -> anyhow::Result<()> {
+        self.command(user, tx, room)?
+            .emit_set(row)
+            .map_err(command_error)?;
+        self.settled()
+    }
+
+    fn undo(&self, user: &str, tx: &str) -> Result<usize, String> {
+        UndoTransaction {
+            transaction_id: tx.into(),
+        }
+        .execute(
+            self.command(user, &format!("undo-{tx}-{}", uuid::Uuid::new_v4()), None)
+                .map_err(|error| error.to_string())?,
+        )
+        .map(|result| result.events_applied)
+        .map_err(|error| error.message)
+        .inspect(|_| self.server.settle())
+    }
+
+    fn undo_range(&self, user: &str, ids: &[&str]) -> Result<usize, String> {
+        UndoTransactions {
+            transaction_ids: ids.iter().map(|id| Arc::from(*id)).collect(),
+        }
+        .execute(
+            self.command(user, &format!("range-{}", uuid::Uuid::new_v4()), None)
+                .map_err(|error| error.to_string())?,
+        )
+        .map(|result| result.entities_changed)
+        .map_err(|error| error.message)
+        .inspect(|_| self.server.settle())
+    }
+
+    fn list(&self, user: &str) -> anyhow::Result<UndoLogPage> {
+        GetUndoTransactions { limit: 50 }
+            .execute(self.command(user, &format!("list-{}", uuid::Uuid::new_v4()), None)?)
+            .map_err(command_error)
+    }
+
+    fn row<T: Eventable + Clone>(&self, room: &str, id: &str) -> Option<T> {
+        let partition = self.server.partition(&key(room))?;
+        let row = partition
+            .registry
+            .get(T::ENTITY_NAME_STATIC)?
+            .get_value(&Arc::from(id))?;
+        row.as_any().downcast_ref::<T>().cloned()
+    }
+
+    fn setting(&self, room: &str) -> anyhow::Result<UndoSetting> {
+        let partition = self
+            .server
+            .partition(&key(room))
+            .ok_or_else(|| anyhow::anyhow!("{room} is not open"))?;
+        let settings: Vec<_> = partition
+            .registry
+            .get(UndoSetting::ENTITY_NAME_STATIC)
+            .into_iter()
+            .flat_map(|store| store.snapshot())
+            .filter_map(|(_, row)| row.as_any().downcast_ref::<UndoSetting>().cloned())
+            .filter(|setting| setting.kind_id.0.as_ref() == "heat")
+            .collect();
+        match settings.as_slice() {
+            [setting] => Ok(setting.clone()),
+            other => anyhow::bail!("{room} has {} settings of heat", other.len()),
+        }
+    }
+
+    fn set_value(&self, user: &str, tx: &str, room: &str, value: i64) -> anyhow::Result<()> {
+        let setting = UndoSetting {
+            value: Some(value),
+            ..self.setting(room)?
+        };
+        self.edit(user, tx, Some(room), &setting)
+    }
+
+    /// One command in both rooms and in what they share.
+    fn everywhere(&self, user: &str, tx: &str, value: i64) -> anyhow::Result<()> {
+        let ctx = self.command(user, tx, None)?;
+        ctx.emit_set(&UndoDesk {
+            id: "desk".into(),
+            room_id: "red".into(),
+        })
+        .map_err(command_error)?;
+        for room in ["red", "blue"] {
+            ctx.emit_set(&UndoSetting {
+                value: Some(value),
+                ..self.setting(room)?
+            })
+            .map_err(command_error)?;
+        }
+        drop(ctx);
+        self.settled()
+    }
+}
+
+fn command_on(
+    server: &Arc<MykoServerContext>,
+    user: &str,
+    tx: &str,
+    room: Option<&str>,
+) -> anyhow::Result<CommandContext> {
+    let context = match room {
+        Some(room) => Arc::new(
+            server
+                .partition(&key(room))
+                .ok_or_else(|| anyhow::anyhow!("{room} is not open"))?,
+        ),
+        None => server.clone(),
+    };
+    let request =
+        RequestContext::from_client(tx.into(), format!("socket:{user}").into(), server.host_id)
+            .with_auth(Some(session(user)));
+    Ok(CommandContext::new(
+        "Edit".into(),
+        Arc::new(request),
+        context,
+    ))
+}
+
+fn kind(id: &str) -> UndoKind {
+    UndoKind {
+        id: id.into(),
+        name: id.into(),
+    }
+}
+fn note(id: &str, room: &str, title: &str) -> UndoNote {
+    UndoNote {
+        id: id.into(),
+        room_id: room.into(),
+        title: title.into(),
+    }
+}
+fn mark(text: &str) -> UndoMark {
+    UndoMark {
+        id: "mark".into(),
+        desk_id: "desk".into(),
+        text: text.into(),
+    }
+}
+
+/// Runs `work` on another thread, and says whether it ends in time.
+fn ends(work: impl FnOnce() -> anyhow::Result<()> + Send + 'static) -> bool {
+    let (done, ended) = mpsc::channel();
+    std::thread::spawn(move || done.send(work().is_ok()));
+    ended.recv_timeout(LIMIT) == Ok(true)
+}
+
+/// The refusal says a later edit is in the way.
+fn is_conflict(result: &Result<usize, String>) -> bool {
+    matches!(result, Err(why) if why.contains("conflicts with later edits"))
+}
+/// The refusal says that the value cannot be read, and claims no later edit.
+fn is_unreadable(result: &Result<usize, String>) -> bool {
+    matches!(result, Err(why) if why.contains("cannot be read") && !why.contains("later edit"))
+}
+
+pub fn a_change_of_a_row_in_a_partition_is_undone() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.set_value("alice", "warmer", "red", 7)?;
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "hello"))?;
+    let listed = rooms.list("alice")?;
+    anyhow::ensure!(listed.entries.len() == 2);
+    anyhow::ensure!(
+        listed
+            .entries
+            .iter()
+            .all(|entry| entry.blocked_reason.is_none()),
+        "{:?}",
+        listed.entries
+    );
+    let undone = rooms.undo("alice", "warmer");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    anyhow::ensure!(rooms.setting("red")?.value.is_none());
+    let undone = rooms.undo("alice", "write");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    anyhow::ensure!(rooms.row::<UndoNote>("red", "n").is_none());
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.setting("red")?.value.is_none());
+    anyhow::ensure!(rooms.row::<UndoNote>("red", "n").is_none());
+    Ok(())
+}
+
+pub fn one_undo_spans_partitions_and_shared_rows_as_one_whole() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.everywhere("alice", "all", 5)?;
+    let count = |held: &Arc<Mutex<Vec<Vec<Arc<str>>>>>| held.lock().map_or(0, |held| held.len());
+    let before = count(&rooms.whole);
+    let undone = rooms.undo("alice", "all");
+    anyhow::ensure!(undone == Ok(3), "{undone:?}");
+    for room in ["red", "blue"] {
+        anyhow::ensure!(rooms.setting(room)?.value.is_none());
+    }
+    // Three rows and the receipt, in one group, and nothing besides it.
+    let whole = rooms
+        .whole
+        .lock()
+        .map_or_else(|_| Vec::new(), |whole| whole.clone());
+    anyhow::ensure!(whole.len() == before.saturating_add(1));
+    let last = whole.last().cloned().unwrap_or_default();
+    anyhow::ensure!(last.len() == 4 && last.iter().all(|tx| tx.starts_with("undo-all")));
+    let alone = rooms
+        .alone
+        .lock()
+        .map_or_else(|_| Vec::new(), |alone| alone.clone());
+    anyhow::ensure!(!alone.iter().any(|tx| tx.starts_with("undo-all")));
+    let rooms = rooms.restart()?;
+    for room in ["red", "blue"] {
+        anyhow::ensure!(rooms.setting(room)?.value.is_none());
+    }
+    anyhow::ensure!(
+        rooms
+            .server
+            .entity_snapshot::<UndoDesk>(&"desk".into())
+            .is_none()
+    );
+    Ok(())
+}
+
+pub fn a_command_on_root_that_writes_only_partitions_can_be_undone() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let red = UndoSetting {
+        value: Some(1),
+        ..rooms.setting("red")?
+    };
+    rooms.edit("alice", "from-root", None, &red)?;
+    let latest = UndoLastTransaction {}
+        .execute(rooms.command("alice", "undo-latest", None)?)
+        .map_err(command_error)?;
+    anyhow::ensure!(latest.is_some_and(|undone| undone.transaction_id.as_ref() == "from-root"));
+    rooms.settled()?;
+    anyhow::ensure!(rooms.setting("red")?.value.is_none());
+    Ok(())
+}
+
+pub fn an_undo_asked_for_in_a_partition_reaches_every_row() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.everywhere("alice", "all", 5)?;
+    let undone = UndoTransaction {
+        transaction_id: "all".into(),
+    }
+    .execute(rooms.command("alice", "undo-in-red", Some("red"))?)
+    .map_err(command_error)?;
+    anyhow::ensure!(undone.events_applied == 3);
+    rooms.settled()?;
+    anyhow::ensure!(rooms.setting("blue")?.value.is_none());
+    anyhow::ensure!(
+        rooms
+            .server
+            .entity_snapshot::<UndoDesk>(&"desk".into())
+            .is_none()
+    );
+    Ok(())
+}
+
+pub fn a_later_edit_in_one_partition_refuses_the_whole_undo() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.everywhere("alice", "all", 5)?;
+    rooms.set_value("bob", "bob", "red", 6)?;
+    let listed = rooms.list("alice")?;
+    anyhow::ensure!(listed.entries.first().is_some_and(|entry| {
+        entry
+            .blocked_reason
+            .as_ref()
+            .is_some_and(|why| why.contains("later edits"))
+    }));
+    let undone = rooms.undo("alice", "all");
+    anyhow::ensure!(is_conflict(&undone), "{undone:?}");
+    anyhow::ensure!(rooms.setting("red")?.value == Some(6));
+    anyhow::ensure!(rooms.setting("blue")?.value == Some(5));
+    anyhow::ensure!(
+        rooms
+            .server
+            .entity_snapshot::<UndoDesk>(&"desk".into())
+            .is_some()
+    );
+    Ok(())
+}
+
+pub fn an_edit_in_another_partition_blocks_nothing() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.set_value("alice", "red", "red", 5)?;
+    rooms.set_value("bob", "blue", "blue", 6)?;
+    let undone = rooms.undo("alice", "red");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    anyhow::ensure!(rooms.setting("red")?.value.is_none());
+    anyhow::ensure!(rooms.setting("blue")?.value == Some(6));
+    Ok(())
+}
+
+pub fn a_row_of_a_partition_that_is_gone_is_not_called_edited() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "hello"))?;
+    let room = UndoRoom {
+        id: "red".into(),
+        name: "red".into(),
+    };
+    rooms.server.del(&room)?;
+    rooms.settled()?;
+    let undone = rooms.undo("alice", "write");
+    anyhow::ensure!(is_unreadable(&undone), "{undone:?}");
+    let listed = rooms.list("alice")?;
+    let why = listed
+        .entries
+        .first()
+        .and_then(|entry| entry.blocked_reason.clone());
+    anyhow::ensure!(is_unreadable(&Err(why.unwrap_or_default())));
+    // Opened again, it is without the row, and no edit removed that.
+    rooms.server.set(&room)?;
+    rooms.settled()?;
+    let undone = rooms.undo("alice", "write");
+    anyhow::ensure!(
+        matches!(&undone, Err(why) if why.contains("no recorded edit") && !why.contains("later")),
+        "{undone:?}"
+    );
+    Ok(())
+}
+
+pub fn a_row_that_was_not_loaded_is_not_called_edited() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.set_value("alice", "warmer", "red", 7)?;
+    let id = rooms.setting("red")?.id.0;
+    rooms
+        .server
+        .load_log()
+        .leave("UndoSetting", &id, &NotLoaded::Unregistered);
+    let undone = rooms.undo("alice", "warmer");
+    anyhow::ensure!(is_unreadable(&undone), "{undone:?}");
+    Ok(())
+}
+
+pub fn a_row_that_changed_its_partition_goes_back() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "hello"))?;
+    rooms.edit("alice", "carry", None, &note("n", "blue", "hello"))?;
+    let undone = rooms.undo("alice", "carry");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    let is_in_red = |rooms: &Rooms| {
+        rooms.row::<UndoNote>("red", "n").is_some() && rooms.row::<UndoNote>("blue", "n").is_none()
+    };
+    anyhow::ensure!(is_in_red(&rooms));
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(is_in_red(&rooms));
+    // Both at once: it was made in one, and is in the other.
+    rooms.edit("alice", "carry-again", None, &note("n", "blue", "hello"))?;
+    let undone = rooms.undo_range("alice", &["carry-again", "write"]);
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    for room in ["red", "blue"] {
+        anyhow::ensure!(rooms.row::<UndoNote>(room, "n").is_none());
+    }
+    Ok(())
+}
+
+pub fn a_row_that_was_routed_elsewhere_is_undone_where_it_is() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let desk = |room: &str| UndoDesk {
+        id: "desk".into(),
+        room_id: room.into(),
+    };
+    rooms.server.set(&desk("red"))?;
+    rooms.edit("alice", "make", None, &mark("one"))?;
+    rooms.edit("alice", "change", None, &mark("two"))?;
+    rooms.edit("bob", "move", None, &desk("blue"))?;
+    let undone = rooms.undo("alice", "change");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    rooms.settled()?;
+    let text = rooms.row::<UndoMark>("blue", "mark").map(|mark| mark.text);
+    anyhow::ensure!(text.as_deref() == Some("one"));
+    anyhow::ensure!(rooms.row::<UndoMark>("red", "mark").is_none());
+    // No partition takes it now, and it is known all the same.
+    rooms.edit("bob", "away", None, &desk("nowhere"))?;
+    let undone = rooms.undo("alice", "make");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    rooms.edit("bob", "back", None, &desk("red"))?;
+    anyhow::ensure!(rooms.row::<UndoMark>("red", "mark").is_none());
+    Ok(())
+}
+
+pub fn an_edit_that_arrives_while_the_undo_reads_is_kept() -> anyhow::Result<()> {
+    // Also one that leaves the same value: it is somebody's edit.
+    for value in [7, 8] {
+        let rooms = Rooms::new()?;
+        rooms.set_value("alice", "warmer", "red", 7)?;
+        let setting = UndoSetting {
+            value: Some(value),
+            ..rooms.setting("red")?
+        };
+        let server = rooms.server.clone();
+        let edited = Arc::new(Mutex::new(false));
+        let outcome = edited.clone();
+        rooms.read.set(move || {
+            let edited = ends(move || {
+                command_on(&server, "bob", "bob", Some("red"))?
+                    .emit_set(&setting)
+                    .map_err(command_error)
+            });
+            if let Ok(mut outcome) = outcome.lock() {
+                *outcome = edited;
+            }
+        });
+        let undone = rooms.undo("alice", "warmer");
+        anyhow::ensure!(
+            edited.lock().is_ok_and(|edited| *edited),
+            "the edit had to wait"
+        );
+        anyhow::ensure!(is_conflict(&undone), "{undone:?}");
+        anyhow::ensure!(rooms.setting("red")?.value == Some(value));
+    }
+    Ok(())
+}
+
+pub fn an_undo_that_waits_for_the_disk_keeps_no_partition_waiting() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.everywhere("alice", "all", 5)?;
+    let server = rooms.server.clone();
+    let edited = Arc::new(Mutex::new(false));
+    let outcome = edited.clone();
+    rooms.wait.set(move || {
+        let edited = ends(move || {
+            for room in ["red", "blue"] {
+                command_on(&server, "bob", &format!("bob-{room}"), Some(room))?
+                    .emit_set(&note(room, room, "hello"))
+                    .map_err(command_error)?;
+            }
+            server.set(&kind("light"))?;
+            Ok(())
+        });
+        if let Ok(mut outcome) = outcome.lock() {
+            *outcome = edited;
+        }
+    });
+    let undone = rooms.undo("alice", "all");
+    anyhow::ensure!(undone == Ok(3), "{undone:?}");
+    anyhow::ensure!(edited.lock().is_ok_and(|edited| *edited));
+    anyhow::ensure!(rooms.row::<UndoNote>("red", "red").is_some());
+    Ok(())
+}
+
+pub fn an_edit_right_after_an_undo_is_the_last_one() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    for round in 0..40_i64 {
+        let tx = format!("alice-{round}");
+        rooms.set_value("alice", &tx, "red", round)?;
+        let setting = UndoSetting {
+            value: Some(-1),
+            ..rooms.setting("red")?
+        };
+        UndoTransaction { transaction_id: tx }
+            .execute(rooms.command("alice", &format!("undo-{round}"), None)?)
+            .map_err(command_error)?;
+        rooms
+            .command("bob", &format!("bob-{round}"), Some("red"))?
+            .emit_set(&setting)
+            .map_err(command_error)?;
+        rooms.settled()?;
+        anyhow::ensure!(rooms.setting("red")?.value == Some(-1), "round {round}");
+    }
+    Ok(())
+}
+
+pub fn memory_and_log_agree_after_undos_among_edits() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let setting = rooms.setting("red")?;
+    let server = &rooms.server;
+    let undone = std::thread::scope(|scope| {
+        let editing = scope.spawn(|| -> anyhow::Result<()> {
+            for round in -150..0_i64 {
+                command_on(server, "bob", &format!("bob-{round}"), Some("red"))?
+                    .emit_set(&UndoSetting {
+                        value: Some(round),
+                        ..setting.clone()
+                    })
+                    .map_err(command_error)?;
+            }
+            Ok(())
+        });
+        let mut undone = 0_usize;
+        for round in 0..60_i64 {
+            let tx = format!("alice-{round}");
+            let written = rooms
+                .command("alice", &tx, Some("red"))?
+                .emit_set(&UndoSetting {
+                    value: Some(round),
+                    ..setting.clone()
+                });
+            written.map_err(command_error)?;
+            match rooms.undo("alice", &tx) {
+                Ok(_) => undone = undone.saturating_add(1),
+                refused => anyhow::ensure!(is_conflict(&refused), "{refused:?}"),
+            }
+        }
+        editing
+            .join()
+            .map_err(|_| anyhow::anyhow!("an edit panicked"))??;
+        Ok(undone)
+    })?;
+    anyhow::ensure!(undone > 0);
+    rooms.settled()?;
+    let held = rooms.setting("red")?.value;
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.setting("red")?.value == held);
+    Ok(())
+}
+
+pub fn a_rule_over_the_rows_of_one_partition_is_checked_there() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "first"))?;
+    rooms.edit("alice", "rename", Some("red"), &note("n", "red", "second"))?;
+    // The same title in another room is no fault.
+    rooms.edit("bob", "blue", Some("blue"), &note("b", "blue", "first"))?;
+    let taken = note("r", "red", "first");
+    rooms.edit("bob", "red", Some("red"), &taken)?;
+    let undone = rooms.undo("alice", "rename");
+    anyhow::ensure!(
+        matches!(&undone, Err(why) if why.contains("have the title first")),
+        "{undone:?}"
+    );
+    anyhow::ensure!(
+        rooms
+            .row::<UndoNote>("red", "n")
+            .is_some_and(|n| n.title == "second")
+    );
+    rooms
+        .command("bob", "free", Some("red"))?
+        .emit_del(&taken)
+        .map_err(command_error)?;
+    rooms.settled()?;
+    let undone = rooms.undo("alice", "rename");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    anyhow::ensure!(
+        rooms
+            .row::<UndoNote>("red", "n")
+            .is_some_and(|n| n.title == "first")
+    );
+    Ok(())
+}
+
+pub fn a_row_in_a_partition_keeps_what_it_belongs_to() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    // Every room made a setting for it, and nobody touched one.
+    rooms.edit("alice", "light", None, &kind("light"))?;
+    let undone = rooms.undo("alice", "light");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    rooms.edit("alice", "light-2", None, &kind("light"))?;
+    let trace = UndoTrace {
+        id: "t".into(),
+        room_id: "blue".into(),
+        kind_id: "light".into(),
+    };
+    rooms.edit("bob", "trace", Some("blue"), &trace)?;
+    let undone = rooms.undo("alice", "light-2");
+    anyhow::ensure!(
+        matches!(&undone, Err(why) if why.contains("newer dependent UndoTrace:t")),
+        "{undone:?}"
+    );
+    rooms
+        .command("bob", "erase", Some("blue"))?
+        .emit_del(&trace)
+        .map_err(command_error)?;
+    rooms.settled()?;
+    let of_light = |rooms: &Rooms| {
+        rooms
+            .server
+            .partitioned_snapshot("UndoSetting")
+            .into_iter()
+            .filter(|(key, _)| *key == PartitionKey::new("red"))
+            .flat_map(|(_, rows)| rows)
+            .filter_map(|row| row.as_any().downcast_ref::<UndoSetting>().cloned())
+            .find(|setting| setting.kind_id.0.as_ref() == "light")
+    };
+    let light = of_light(&rooms).ok_or_else(|| anyhow::anyhow!("no setting of light"))?;
+    let set = |value| UndoSetting {
+        value,
+        ..light.clone()
+    };
+    rooms.edit("bob", "bright", Some("red"), &set(Some(3)))?;
+    let undone = rooms.undo("alice", "light-2");
+    anyhow::ensure!(
+        matches!(&undone, Err(why) if why.contains("newer dependent UndoSetting")),
+        "{undone:?}"
+    );
+    let undone = rooms.undo("bob", "bright");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    // The creation and an edit of what came with it, at once.
+    rooms.edit("alice", "dim", Some("red"), &set(Some(1)))?;
+    let undone = rooms.undo_range("alice", &["dim", "light-2"]);
+    anyhow::ensure!(undone == Ok(2), "{undone:?}");
+    rooms.settled()?;
+    anyhow::ensure!(of_light(&rooms).is_none());
+    anyhow::ensure!(
+        rooms
+            .server
+            .entity_snapshot::<UndoKind>(&"light".into())
+            .is_none()
+    );
+    Ok(())
+}
+
+pub fn a_restored_row_is_there_before_another_is_made_for_it() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.set_value("alice", "warmer", "red", 7)?;
+    let setting = rooms.setting("red")?;
+    let ctx = rooms.command("alice", "drop", None)?;
+    ctx.emit_del(&setting).map_err(command_error)?;
+    ctx.emit_del(&kind("heat")).map_err(command_error)?;
+    drop(ctx);
+    rooms.settled()?;
+    anyhow::ensure!(rooms.setting("red").is_err());
+    let undone = rooms.undo("alice", "drop");
+    anyhow::ensure!(undone == Ok(2), "{undone:?}");
+    let restored = rooms.setting("red")?;
+    anyhow::ensure!(restored.id == setting.id && restored.value == Some(7));
+    Ok(())
+}
+
+pub fn an_undo_can_close_the_partition_it_writes_in() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let ctx = rooms.command("alice", "build", None)?;
+    ctx.emit_set(&UndoRoom {
+        id: "green".into(),
+        name: "green".into(),
+    })
+    .map_err(command_error)?;
+    ctx.emit_set(&note("g", "green", "hello"))
+        .map_err(command_error)?;
+    drop(ctx);
+    rooms.settled()?;
+    let undone = rooms.undo("alice", "build");
+    anyhow::ensure!(undone == Ok(2), "{undone:?}");
+    anyhow::ensure!(rooms.server.partition(&key("green")).is_none());
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.server.partition(&key("green")).is_none());
+    anyhow::ensure!(rooms.setting("red").is_ok() && rooms.setting("blue").is_ok());
+    Ok(())
+}

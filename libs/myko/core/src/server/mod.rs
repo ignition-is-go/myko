@@ -78,9 +78,10 @@ pub use partition::{
     PartitionKeyField, PartitionKeyRegistration, PartitionRecovery, PartitionSchema,
     PartitionServices, QueryPlacement, RouteInput, SubscriptionWatch,
 };
+pub(crate) use partition::{Replacement, ReversalPlan};
 pub use persister::{
     BlackholePersister, CheckedPersistError, GroupedWrite, NullPersister, PersistError,
-    PersistHealth, Persister, PersisterRouter, RevisionGuard,
+    PersistHealth, Persister, PersisterRouter, RevisionGuard, UntilStored,
 };
 pub use protocol::{message_to_cbor, message_to_json};
 pub use relationship_manager::RelationshipManager;

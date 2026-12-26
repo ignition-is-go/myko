@@ -1,13 +1,15 @@
 //! Authenticated, conflict-checked append-only transaction reversal.
 use std::sync::Arc;
 mod dependencies;
+mod fresh;
 
 use crate::{
     command::{CommandContext, CommandError, CommandHandler},
     core::capability::{EventPublishing, RequestScoped, ServerScoped},
     item::AnyItem,
     prelude::*,
-    server::TransactionHistory,
+    server::{HistoryEntityKey, Replacement, ReversalPlan, TransactionHistory, UntilStored},
+    store::transactions::Watch,
     wire::MEventType,
 };
 
@@ -88,17 +90,21 @@ impl CommandHandler for UndoTransaction {
         if ctx.tx().is_empty() || ctx.tx().contains('\0') {
             return Err(failure(&ctx, "undo transaction ID is invalid"));
         }
-        let registry = ctx.__server_ctx().registry.clone();
-        registry.coordinate_exclusive(|| {
-            ctx.__server_ctx()
-                .flush_history_writes()
-                .map_err(|error| failure(&ctx, error))?;
-            let provider = fresh_history(&ctx)?;
-            let history = provider
-                .user_transaction_history(&user, &self.transaction_id, &[])
-                .map_err(|error| failure(&ctx, error))?;
-            reverse(ctx, &user, history)
-        })
+        let ctx = &ctx.on_root();
+        fresh::act_on(
+            ctx,
+            || not_busy(ctx, &self.transaction_id),
+            || {
+                fresh_history(ctx)?
+                    .user_transaction_history(&user, &self.transaction_id, &[])
+                    .map_err(|error| failure(ctx, error))
+            },
+            |history| fresh::Relies {
+                histories: vec![history],
+                latest_of: None,
+            },
+            |history| reverse(ctx, &user, history),
+        )
     }
 }
 
@@ -125,46 +131,84 @@ pub fn undo_latest_matching(
     if ctx.tx().is_empty() || ctx.tx().contains('\0') {
         return Err(failure(&ctx, "undo transaction ID is invalid"));
     }
-    let registry = ctx.__server_ctx().registry.clone();
-    registry.coordinate_exclusive(|| {
-        ctx.__server_ctx()
-            .flush_history_writes()
-            .map_err(|error| failure(&ctx, error))?;
-        let provider = fresh_history(&ctx)?;
-        if registry.transactions.busy_user(&user, ctx.tx()) {
-            return Err(failure(
-                &ctx,
-                "user still has active commands or pending saga work",
-            ));
-        }
-        let mut before = None;
-        loop {
-            let page = provider
-                .user_transaction_page(&user, before, 32)
-                .map_err(|error| failure(&ctx, error))?;
-            if page.is_empty() {
-                return Ok(None);
+    let ctx = &ctx.on_root();
+    let mut before_undo = || latest_matching(ctx, &user, &mut matches);
+    fresh::act_on(
+        ctx,
+        || user_not_busy(ctx, &user),
+        &mut before_undo,
+        |history| fresh::Relies {
+            histories: history.iter().collect(),
+            latest_of: Some(user.clone()),
+        },
+        |history| match history {
+            Some(history) => {
+                let (result, stored) = reverse(ctx, &user, history)?;
+                Ok((Some(result), stored))
             }
-            for candidate in page {
-                if before.is_some_and(|cursor| candidate.first_id >= cursor) {
-                    return Err(failure(&ctx, "transaction history cursor did not advance"));
-                }
-                before = Some(candidate.first_id);
-                let history = provider
-                    .user_transaction_history(&user, &candidate.transaction_id, &[])
-                    .map_err(|error| failure(&ctx, error))?;
-                // Validate ownership even for entries a domain policy would skip.
-                if history.author().map_err(|error| failure(&ctx, error))? != &user {
-                    return Err(failure(&ctx, "history returned another user's transaction"));
-                }
-                if contains_undoable_changes(&history)
-                    && matches(provider.as_ref(), &history).map_err(|error| failure(&ctx, error))?
-                {
-                    return reverse(ctx, &user, history).map(Some);
-                }
+            None => Ok((None, Box::new(|| Ok(())))),
+        },
+    )
+}
+
+fn latest_matching(
+    ctx: &CommandContext,
+    user: &crate::identity::UserId,
+    matches: &mut impl FnMut(
+        &dyn crate::server::HistoryReplayProvider,
+        &TransactionHistory,
+    ) -> Result<bool, String>,
+) -> Result<Option<TransactionHistory>, CommandError> {
+    let provider = fresh_history(ctx)?;
+    let mut before = None;
+    loop {
+        let page = provider
+            .user_transaction_page(user, before, 32)
+            .map_err(|error| failure(ctx, error))?;
+        if page.is_empty() {
+            return Ok(None);
+        }
+        for candidate in page {
+            if before.is_some_and(|cursor| candidate.first_id >= cursor) {
+                return Err(failure(ctx, "transaction history cursor did not advance"));
+            }
+            before = Some(candidate.first_id);
+            let history = provider
+                .user_transaction_history(user, &candidate.transaction_id, &[])
+                .map_err(|error| failure(ctx, error))?;
+            // Validate ownership even for entries a domain policy would skip.
+            if history.author().map_err(|error| failure(ctx, error))? != user {
+                return Err(failure(ctx, "history returned another user's transaction"));
+            }
+            if contains_undoable_changes(&history)
+                && matches(provider.as_ref(), &history).map_err(|error| failure(ctx, error))?
+            {
+                return Ok(Some(history));
             }
         }
-    })
+    }
+}
+
+fn user_not_busy(ctx: &CommandContext, user: &crate::identity::UserId) -> Result<(), CommandError> {
+    let transactions = &ctx.__server_ctx().registry.transactions;
+    if transactions.busy_user(user, ctx.tx()) {
+        return Err(failure(
+            ctx,
+            "user still has active commands or pending saga work",
+        ));
+    }
+    Ok(())
+}
+
+fn not_busy(ctx: &impl UndoReadContext, transaction_id: &str) -> Result<(), CommandError> {
+    let transactions = &ctx.__server_ctx().registry.transactions;
+    if transactions.busy(transaction_id) {
+        return Err(failure(
+            ctx,
+            "transaction still has active commands or pending saga work",
+        ));
+    }
+    Ok(())
 }
 
 fn fresh_history(
@@ -188,56 +232,94 @@ fn fresh_history(
 }
 
 fn reverse(
-    ctx: CommandContext,
+    ctx: &CommandContext,
     user: &crate::identity::UserId,
     history: TransactionHistory,
-) -> Result<UndoTransactionResult, CommandError> {
-    validate_target(&ctx, user, &history)?;
-    let (mut upserts, deletes) = prepare_changes(&ctx, &history)?;
-    dependencies::validate(&ctx, &upserts, &deletes)?;
-    crate::server::ProposedState {
-        server: Some(ctx.__server_ctx().as_ref()),
-        request: Some(ctx.req.clone()),
-        host_id: ctx.req.host_id,
-        registry: &ctx.__server_ctx().registry,
-        upserts: &upserts,
-        deletes: &deletes,
-    }
-    .validate(true)
-    .map_err(|error| failure(&ctx, error))?;
-    let count = upserts.len().saturating_add(deletes.len());
+) -> Result<(UndoTransactionResult, UntilStored), CommandError> {
+    let server = ctx.__server_ctx();
+    validate_target(ctx, user, &history)?;
+    let changes = prepare_changes_with(ctx, &history, |_, last| server.admitted_row(last), None)?;
+    let plan = checked(ctx, changes.clone(), Some(ctx.__write_authority()))?;
+    let count = changes.upserts.len().saturating_add(changes.deletes.len());
     let target = history.transaction_id;
     let result = UndoTransactionResult {
         transaction_id: target.clone(),
         undo_transaction_id: ctx.req.tx.clone(),
         events_applied: count,
     };
-    let receipt = TransactionUndo {
-        id: TransactionUndoId::from(target.clone()),
-        transaction_id: target.clone(),
-        undo_transaction_id: ctx.req.tx.clone(),
-        user_id: Arc::from(user.as_ref()),
-        events_applied: count,
-    };
-    ctx.__server_ctx()
+    let stored = write(ctx, user, plan, &[(target, count)])?;
+    Ok((result, stored))
+}
+
+/// Splits a reversal by where its rows live, and runs everything that can
+/// refuse it.
+fn checked(
+    ctx: &impl UndoReadContext,
+    changes: Replacement,
+    writer: Option<&crate::server::WriteAuthority>,
+) -> Result<ReversalPlan, CommandError> {
+    let server = ctx.__server_ctx().root();
+    dependencies::validate(ctx, &server, &changes)?;
+    let plan = server
+        .plan_reversal(changes)
+        .map_err(|error| failure(ctx, error))?;
+    server
+        .check_reversal(&plan, ctx.__request(), writer)
+        .map_err(|error| failure(ctx, error))?;
+    Ok(plan)
+}
+
+/// Writes a checked reversal and the receipt of each transaction it reverses,
+/// the newest first. All of it and its end are stored as one, so a crash
+/// cannot leave a part that nobody could undo or finish.
+fn write(
+    ctx: &CommandContext,
+    user: &crate::identity::UserId,
+    plan: ReversalPlan,
+    reversed: &[(Arc<str>, usize)],
+) -> Result<UntilStored, CommandError> {
+    let server = ctx.__server_ctx();
+    server
         .require_undo_backend(TransactionUndo::ENTITY_NAME_STATIC)
-        .map_err(|error| failure(&ctx, error))?;
-    upserts.push(Arc::new(receipt));
+        .map_err(|error| failure(ctx, error))?;
+    let Some((primary, _)) = reversed.first() else {
+        return Err(failure(ctx, "select at least one transaction"));
+    };
     if ctx.user_id()? != user {
         return Err(failure(
-            &ctx,
+            ctx,
             "authenticated user changed while planning undo",
         ));
     }
-    let undo = ctx.for_undo(target);
-    // The reversal, its receipt and its end are stored as one, so a crash
-    // cannot leave a part that nobody could undo or finish.
-    crate::server::MykoServerContext::persist_whole(
-        (undo.tx(), user),
-        || undo.emit_replace_any_batch(upserts, deletes),
-        |error| failure(&undo, error),
-    )?;
-    Ok(result)
+    let undo = ctx.clone().for_undo(primary.clone());
+    let emit = || {
+        let _operation = undo
+            .__operation_provenance()
+            .map(|provenance| server.operation_scope(provenance));
+        server.write_reversal(
+            plan,
+            |rows| undo.emit_replace_any_batch(rows.upserts, rows.deletes),
+            |error| failure(ctx, error),
+        )?;
+        for (transaction, count) in reversed {
+            let receipt = TransactionUndo {
+                id: TransactionUndoId::from(transaction.clone()),
+                transaction_id: transaction.clone(),
+                undo_transaction_id: ctx.req.tx.clone(),
+                user_id: Arc::from(user.as_ref()),
+                events_applied: *count,
+            };
+            ctx.clone()
+                .for_undo(transaction.clone())
+                .emit_set(&receipt)?;
+        }
+        Ok(())
+    };
+    let ((), stored) =
+        crate::server::MykoServerContext::persist_whole((ctx.tx(), user), emit, |error| {
+            failure(ctx, error)
+        })?;
+    Ok(stored)
 }
 
 /// Whether a transaction contains any explicitly opted-in authored state.
@@ -299,69 +381,56 @@ fn validate_target(
             "transaction is already reversed or is itself an undo",
         ));
     }
-    if ctx
-        .__server_ctx()
-        .registry
-        .transactions
-        .busy(&history.transaction_id)
-    {
-        return Err(failure(
-            ctx,
-            "transaction still has active commands or pending saga work",
-        ));
-    }
-    Ok(())
+    not_busy(ctx, &history.transaction_id)
 }
 
-type Changes = (Vec<Arc<dyn AnyItem>>, Vec<Arc<dyn AnyItem>>);
-
-fn prepare_changes(
-    ctx: &CommandContext,
-    history: &TransactionHistory,
-) -> Result<Changes, CommandError> {
-    prepare_changes_with(ctx, history, |key| {
-        ctx.__server_ctx()
-            .registry
-            .get(&key.item_type)
-            .and_then(|store| store.get_value(&key.item_id))
-    })
-}
-
+/// Plans the reversal of `history`. `current` reads the value of a row now, by
+/// the value the transaction left. `watch` notes what was written since the
+/// history was read, for a caller that keeps nobody from writing.
 fn prepare_changes_with(
     ctx: &impl UndoReadContext,
     history: &TransactionHistory,
-    current: impl Fn(&crate::server::HistoryEntityKey) -> Option<Arc<dyn AnyItem>>,
-) -> Result<Changes, CommandError> {
+    current: impl Fn(&HistoryEntityKey, &Arc<dyn AnyItem>) -> Result<Option<Arc<dyn AnyItem>>, String>,
+    watch: Option<&Watch>,
+) -> Result<Replacement, CommandError> {
     let mut upserts = Vec::<Arc<dyn AnyItem>>::new();
     let mut deletes = Vec::<Arc<dyn AnyItem>>::new();
     let mut conflicts = Vec::new();
+    let mut unreadable = Vec::new();
+    let mut unexplained = Vec::new();
     for change in &history.changes {
         ctx.__server_ctx()
             .require_undo_backend(&change.key.item_type)
             .map_err(|error| failure(ctx, error))?;
-        let current = current(&change.key);
-        let expected = (change.last.change_type == MEventType::SET)
-            .then(|| {
-                ctx.__server_ctx()
-                    .parse_item(&change.key.item_type, change.last.item.clone())
-            })
-            .flatten();
-        if change.last.change_type == MEventType::SET && expected.is_none() {
-            return Err(failure(
-                ctx,
-                format!(
-                    "cannot decode historical {}:{}",
-                    change.key.item_type, change.key.item_id
-                ),
-            ));
-        }
-        let matches = match (&current, &expected) {
-            (None, None) => true,
-            (Some(current), Some(expected)) => current.equals(expected.as_ref()),
-            _ => false,
+        let name = format!("{}:{}", change.key.item_type, change.key.item_id);
+        let last = ctx
+            .__server_ctx()
+            .parse_item(&change.key.item_type, change.last.item.clone());
+        let Some(last) = last else {
+            return Err(failure(ctx, format!("cannot decode historical {name}")));
         };
-        if change.has_conflict || !matches {
-            conflicts.push(format!("{}:{}", change.key.item_type, change.key.item_id));
+        if change.has_conflict {
+            conflicts.push(name);
+            continue;
+        }
+        let current = match current(&change.key, &last) {
+            Ok(current) => current,
+            Err(why) => {
+                unreadable.push(why);
+                continue;
+            }
+        };
+        let is_set = change.last.change_type == MEventType::SET;
+        let matches = current
+            .as_ref()
+            .map_or(!is_set, |current| is_set && current.equals(last.as_ref()));
+        if !matches {
+            // The history was read before this value was.
+            if watch.is_some_and(|watch| watch.written().rows.contains(&change.key)) {
+                conflicts.push(name);
+            } else {
+                unexplained.push(name);
+            }
             continue;
         }
         if let Some(before) = change
@@ -395,7 +464,22 @@ fn prepare_changes_with(
             format!("undo conflicts with later edits: {}", conflicts.join(", ")),
         ));
     }
-    Ok((upserts, deletes))
+    if !unreadable.is_empty() {
+        return Err(failure(
+            ctx,
+            format!("undo cannot check its rows: {}", unreadable.join(", ")),
+        ));
+    }
+    if !unexplained.is_empty() {
+        return Err(failure(
+            ctx,
+            format!(
+                "undo found a value that no recorded edit left: {}",
+                unexplained.join(", ")
+            ),
+        ));
+    }
+    Ok(Replacement { upserts, deletes })
 }
 
 /// Restrict transaction-history reads to the authenticated originating user.

@@ -710,6 +710,17 @@ impl MykoServerContext {
         Some(self.partitions()?.get(key)?.ctx().clone())
     }
 
+    /// The root context: this one, or the one this partition belongs to.
+    pub(crate) fn root(self: &Arc<Self>) -> Arc<Self> {
+        self.home
+            .as_ref()
+            .and_then(|_| self.partitions())
+            .map_or_else(
+                || Arc::clone(self),
+                |partitions| Arc::new(partitions.root().clone()),
+            )
+    }
+
     /// Run a service in each open partition: `start` builds it on that
     /// partition's context, in its domain, on its worker, and what `start`
     /// returns is held until that partition closes or the returned handle
@@ -3038,14 +3049,38 @@ impl MykoServerContext {
         origin: Origin,
         mode: EdgeApplyMode,
     ) -> Result<(), PersistError> {
+        self.submit_local_when(items, change, origin, mode, |_| Ok(Some(())))
+            .map(drop)
+    }
+
+    /// [`Self::submit_local`], if `may` agrees once no reversal can come
+    /// between. What `may` returns is held until the write is applied. Returns
+    /// the items when `may` returns `None`, and then nothing is written.
+    pub(crate) fn submit_local_when<Held>(
+        &self,
+        items: Vec<Arc<dyn AnyItem>>,
+        change: MEventType,
+        origin: Origin,
+        mode: EdgeApplyMode,
+        may: impl FnOnce(&[Arc<dyn AnyItem>]) -> Result<Option<Held>, PersistError>,
+    ) -> Result<Option<Vec<Arc<dyn AnyItem>>>, PersistError> {
         let entity_type = items.first().map(|item| item.entity_type());
         let writer = super::current_writer();
-        self.registry.transactions.coordinate_guarded(
+        let refused = self.registry.transactions.coordinate_guarded(
             super::proposed_state::requires_authority(items.iter())
                 || writer.is_some_and(|writer| writer.checks(items.iter())),
             super::affects_access(items.iter()),
-            || self.submit_mutation_mode_coordinated(items, change, origin, mode),
+            || {
+                let Some(_held) = may(&items)? else {
+                    return Ok(Some(items));
+                };
+                self.submit_mutation_mode_coordinated(items, change, origin, mode)?;
+                Ok(None)
+            },
         )?;
+        if refused.is_some() {
+            return Ok(refused);
+        }
         if self.home.is_some()
             && let (Some(entity_type), Some(partitions)) = (entity_type, self.partitions())
             && partitions.places_by(entity_type)
@@ -3054,7 +3089,40 @@ impl MykoServerContext {
             // every partition, and the hook reads root.
             crate::core::off_wave::off_wave(move || partitions.place_unplaced());
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Apply the replacement of a reversal here. It was admitted before, so
+    /// nothing is checked or stored again.
+    pub(crate) fn apply_admitted_replacement(
+        &self,
+        upserts: Vec<Arc<dyn AnyItem>>,
+        deletes: Vec<Arc<dyn AnyItem>>,
+    ) -> Result<(), PersistError> {
+        self.registry
+            .with_mutation(|| {
+                self.submit_replace_mutation_inner_coordinated(
+                    upserts,
+                    deletes,
+                    Origin::Admitted,
+                    None,
+                    EdgeApplyMode::Authoritative,
+                )
+            })
+            .map(drop)
+    }
+
+    /// Whether the graph projected here takes this replacement.
+    pub(crate) fn preflight_replacement(
+        &self,
+        upserts: &[Arc<dyn AnyItem>],
+        deletes: &[Arc<dyn AnyItem>],
+    ) -> Result<(), String> {
+        self.graph_index.as_ref().map_or(Ok(()), |graph| {
+            graph
+                .preflight_replace_batch(upserts, deletes, EdgeApplyMode::Authoritative)
+                .map_err(|error| error.to_string())
+        })
     }
 
     /// Admit a write that is applied later or elsewhere: run everything that
@@ -4156,9 +4224,10 @@ impl MykoServerContext {
         self.persisters.flush_all()
     }
 
-    /// Runs `emit`, and stores everything it writes on this thread as one
-    /// group, on the disk before this returns. The group is all of the
-    /// transaction `tx` of `user`, and says that it is at its end.
+    /// Runs `emit`, and hands everything it writes on this thread to the store
+    /// as one group. What this returns waits until that is on the disk, so a
+    /// caller can release its locks first. The group is all of the transaction
+    /// `tx` of `user`, and says that it is at its end.
     ///
     /// Each backend that can stores its group in one step, so a crash leaves
     /// all of it or none. When `emit` fails, what it wrote until then is in
@@ -4168,7 +4237,7 @@ impl MykoServerContext {
         (tx, user): (&str, &crate::identity::UserId),
         emit: impl FnOnce() -> Result<T, E>,
         failed: impl Fn(String) -> E,
-    ) -> Result<T, E> {
+    ) -> Result<(T, crate::server::UntilStored), E> {
         let group = Group::begin();
         let emitted = emit();
         let mut backends: Vec<(Arc<dyn crate::server::Persister>, Vec<_>)> = Vec::new();
@@ -4182,10 +4251,13 @@ impl MykoServerContext {
             }
         }
         drop(group);
-        let mut stored = Ok(());
+        let mut taken = Ok(());
+        let mut waits = Vec::new();
         for (backend, writes) in backends {
             let written = if backend.supports_provenance() {
-                backend.persist_whole(writes, emitted.is_ok().then_some((tx, user)))
+                backend
+                    .persist_whole(writes, emitted.is_ok().then_some((tx, user)))
+                    .map(|stored| waits.push(stored))
             } else {
                 // It promises nothing, so there is nothing to wait for.
                 writes.into_iter().try_for_each(|write| {
@@ -4194,11 +4266,18 @@ impl MykoServerContext {
                         .map_err(|error| error.to_string())
                 })
             };
-            stored = stored.and(written);
+            taken = taken.and(written);
         }
         let value = emitted?;
-        stored.map_err(failed)?;
-        Ok(value)
+        taken.map_err(failed)?;
+        let stored = move || {
+            // Each one is waited for, also after another failed.
+            waits.into_iter().fold(Ok(()), |all, stored| {
+                let stored = stored();
+                all.and(stored)
+            })
+        };
+        Ok((value, Box::new(stored)))
     }
 
     /// Hands one write to `backend`, or to the group this thread is in.
@@ -4271,7 +4350,7 @@ impl MykoServerContext {
         Ok(())
     }
 
-    fn persist_mutation(
+    pub(crate) fn persist_mutation(
         &self,
         item: &Arc<dyn AnyItem>,
         change: MEventType,

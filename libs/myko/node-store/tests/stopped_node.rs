@@ -309,7 +309,9 @@ fn a_node_that_stops_in_a_group_leaves_no_part_of_it() {
             }
         });
         // The commit has every part, whether this says so or that it failed.
-        let answer = persister.persist_whole(writes.collect(), Some(("group", &"ann".into())));
+        let answer = Arc::clone(&persister)
+            .persist_whole(writes.collect(), Some(("group", &"ann".into())))
+            .and_then(|stored| stored());
         if let Err(error) = &answer {
             assert!(error.contains("an earlier call failed"), "{error}");
             let held = common::changed_ids(&control.records());

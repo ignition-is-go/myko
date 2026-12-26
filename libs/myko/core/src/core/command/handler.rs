@@ -126,6 +126,12 @@ impl CommandContext {
         })
     }
 
+    /// This command, run on the root context.
+    pub(crate) fn on_root(mut self) -> Self {
+        self.server_ctx = self.server_ctx.root();
+        self
+    }
+
     /// This command, acting as the server rather than its caller. The row
     /// policy does not check its writes or filter its one-shot reads
     /// ([`Self::exec_query`], [`Self::exec_query_first`] and
