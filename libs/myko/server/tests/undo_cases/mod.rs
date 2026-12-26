@@ -1454,6 +1454,13 @@ macro_rules! for_each_undo_case {
             a_row_in_a_partition_keeps_what_it_belongs_to
             a_restored_row_is_there_before_another_is_made_for_it
             an_undo_can_close_the_partition_it_writes_in
+            what_a_creation_made_in_partitions_goes_with_it
+            a_creation_made_again_or_in_a_closed_partition_is_undone
+            a_creation_and_a_change_of_what_it_made_in_one_command_are_undone
+            a_later_write_of_what_a_creation_made_is_in_the_way
+            what_happens_while_an_undo_reads_where_rows_come_from_counts
+            a_row_on_its_way_to_a_partition_counts
+            an_undo_of_a_deletion_names_what_it_cannot_bring_back
         }
     };
 }

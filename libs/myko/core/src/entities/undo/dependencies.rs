@@ -1,5 +1,5 @@
 //! Prevent reversal cascades from deleting entities introduced by later work.
-use super::{UndoReadContext, failure};
+use super::{UndoReadContext, ensured::Reversed, failure};
 use crate::{
     command::CommandError,
     item::AnyItem,
@@ -14,6 +14,7 @@ pub(super) fn validate(
     ctx: &impl UndoReadContext,
     server: &MykoServerContext,
     Replacement { upserts, deletes }: &Replacement,
+    reversed: Reversed<'_>,
 ) -> Result<(), CommandError> {
     let planned: HashSet<_> = upserts
         .iter()
@@ -22,7 +23,7 @@ pub(super) fn validate(
         .collect();
     for parent in deletes {
         for registration in crate::relationship::iter_references() {
-            for item in dependents(server, registration.local_type, parent) {
+            for item in dependents(server, registration.local_type, parent, reversed) {
                 if (registration.extract_refs)(item.as_any())
                     .iter()
                     .any(|target| {
@@ -35,7 +36,7 @@ pub(super) fn validate(
             }
         }
         for registration in iter_relations() {
-            for (kind, id) in related_children(server, parent, &registration.relation) {
+            for (kind, id) in related_children(server, parent, &registration.relation, reversed) {
                 require_planned(ctx, &planned, kind, &id)?;
             }
             // Removing an owned child also rewrites its owning parent's ID array.
@@ -75,72 +76,18 @@ pub(super) fn validate(
 }
 
 /// The rows of `kind` that the deletion of `parent` can take something from.
-///
-/// A shared row that is created makes each partition create what
-/// `ensure_for` says, and no command made that. Such a row goes with its
-/// parent again, as long as it is as it was created.
+/// The ones that `ensure_for` made for it go with it.
 fn dependents(
     server: &MykoServerContext,
     kind: &str,
     parent: &Arc<dyn AnyItem>,
+    reversed: Reversed<'_>,
 ) -> Vec<Arc<dyn AnyItem>> {
     let mut rows = server.admitted_rows(kind);
     if server.is_partitioned(kind) {
-        rows.retain(|row| !is_ensured_for(row, parent));
+        rows.retain(|row| !reversed.goes_with(server, row, std::slice::from_ref(parent)));
     }
     rows
-}
-
-/// Whether `row` is what `ensure_for` creates for `parent`.
-fn is_ensured_for(row: &Arc<dyn AnyItem>, parent: &Arc<dyn AnyItem>) -> bool {
-    iter_relations().any(|registration| {
-        let Relation::EnsureFor {
-            local_type,
-            dependencies,
-            make_entity,
-            ..
-        } = &registration.relation
-        else {
-            return false;
-        };
-        if *local_type != row.entity_type() {
-            return false;
-        }
-        let ids: Option<Vec<_>> = dependencies
-            .iter()
-            .map(|dependency| (dependency.extract_fk)(row.as_any()))
-            .collect();
-        ids.is_some_and(|ids| {
-            dependencies.iter().zip(&ids).any(|(dependency, id)| {
-                dependency.foreign_type == parent.entity_type() && *id == parent.id()
-            }) && content(row) == content(&make_entity(&ids))
-        })
-    })
-}
-
-/// The fields of `row` besides the ones that differ each time it is created.
-fn content(row: &Arc<dyn AnyItem>) -> serde_json::Value {
-    let mut content = row.to_value();
-    if let Some(fields) = content.as_object_mut() {
-        fields.remove("id");
-        fields.remove("hash");
-    }
-    content
-}
-
-/// Rows in partitions that the plan sets back to what `ensure_for` creates
-/// for a parent that it deletes. They go with the parent.
-pub(super) fn drop_ensured(server: &MykoServerContext, changes: &mut Replacement) {
-    let deletes = std::mem::take(&mut changes.deletes);
-    let (dropped, upserts) = std::mem::take(&mut changes.upserts)
-        .into_iter()
-        .partition(|row| {
-            server.is_partitioned(row.entity_type())
-                && deletes.iter().any(|parent| is_ensured_for(row, parent))
-        });
-    changes.upserts = upserts;
-    changes.deletes = deletes;
-    changes.deletes.extend::<Vec<_>>(dropped);
 }
 
 fn require_planned(
@@ -163,6 +110,7 @@ fn related_children(
     server: &MykoServerContext,
     parent: &Arc<dyn AnyItem>,
     relation: &Relation,
+    reversed: Reversed<'_>,
 ) -> Vec<(&'static str, Arc<str>)> {
     match relation {
         Relation::BelongsTo {
@@ -171,7 +119,7 @@ fn related_children(
             extract_fk,
             ..
         } if *foreign_type == parent.entity_type() => {
-            by_foreign_key(server, local_type, *extract_fk, parent)
+            by_foreign_key(server, local_type, *extract_fk, parent, reversed)
         }
         Relation::EnsureFor {
             local_type,
@@ -181,7 +129,7 @@ fn related_children(
             .iter()
             .filter(|dependency| dependency.foreign_type == parent.entity_type())
             .flat_map(|dependency| {
-                by_foreign_key(server, local_type, dependency.extract_fk, parent)
+                by_foreign_key(server, local_type, dependency.extract_fk, parent, reversed)
             })
             .collect(),
         Relation::OwnsMany {
@@ -204,8 +152,9 @@ fn by_foreign_key(
     kind: &'static str,
     extract: crate::relationship::FkExtractor,
     parent: &Arc<dyn AnyItem>,
+    reversed: Reversed<'_>,
 ) -> Vec<(&'static str, Arc<str>)> {
-    dependents(server, kind, parent)
+    dependents(server, kind, parent, reversed)
         .into_iter()
         .filter(|item| extract(item.as_any()) == Some(parent.id()))
         .map(|item| (kind, item.id()))

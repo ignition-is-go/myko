@@ -55,7 +55,30 @@ pub use desk::*;
 mod setting {
     use super::{UndoKind, UndoKindId, UndoRoom, UndoRoomId};
     use myko::prelude::*;
-    /// One for each kind in each room.
+    use std::sync::Arc;
+    /// Another one each time it is made.
+    #[myko_subtype]
+    pub struct Tag {
+        pub id: Uuid,
+    }
+    impl Default for Tag {
+        fn default() -> Self {
+            Self { id: Uuid::new_v4() }
+        }
+    }
+    /// The moment at which it is made.
+    #[myko_subtype]
+    pub struct Moment {
+        pub micros: i64,
+    }
+    impl Default for Moment {
+        fn default() -> Self {
+            Self {
+                micros: chrono::Utc::now().timestamp_micros(),
+            }
+        }
+    }
+    /// One for each kind in each room. No two that are made are equal.
     #[myko_item(undoable)]
     pub struct UndoSetting {
         #[belongs_to(UndoKind)]
@@ -67,9 +90,15 @@ mod setting {
         pub room_id: UndoRoomId,
         #[serde(default)]
         pub value: Option<i64>,
+        #[serde(default)]
+        pub tag: Tag,
+        #[serde(default)]
+        pub made: Moment,
+        #[server_owned]
+        pub kept_by: Arc<str>,
     }
 }
-pub use setting::*;
+pub use setting::UndoSetting;
 
 mod note {
     use super::UndoRoomId;
@@ -159,10 +188,12 @@ impl Moment {
     }
 }
 
-/// The history of a store. An undo has read what it undoes at `read`.
+/// The history of a store. An undo has read what it undoes at `read`, and
+/// where the rows around it come from at `origin`.
 struct Read {
     inner: Arc<dyn HistoryReplayProvider>,
     read: Moment,
+    origin: Moment,
 }
 impl HistoryReplayProvider for Read {
     fn history_identity(&self) -> Option<String> {
@@ -197,6 +228,25 @@ impl HistoryReplayProvider for Read {
     }
     fn entity_event_at(&self, key: &HistoryEntityKey, row: i64) -> Result<Option<MEvent>, String> {
         self.inner.entity_event_at(key, row)
+    }
+    fn edits_since_made(
+        &self,
+        user: &myko::identity::UserId,
+        row: &myko::server::EnsuredRow,
+        among: &[Arc<str>],
+        until: i64,
+    ) -> Result<Option<Vec<Arc<str>>>, String> {
+        let edits = self.inner.edits_since_made(user, row, among, until);
+        self.origin.reach();
+        edits
+    }
+    fn gone_without_command(
+        &self,
+        item_type: &str,
+        after: i64,
+        is_closed: bool,
+    ) -> Result<Vec<myko::server::GoneRow>, String> {
+        self.inner.gone_without_command(item_type, after, is_closed)
     }
     fn replay_to_store(
         &self,
@@ -279,6 +329,7 @@ struct Rooms {
     server: Arc<MykoServerContext>,
     backend: Arc<dyn Persister>,
     read: Moment,
+    origin: Moment,
     wait: Moment,
     alone: Arc<Mutex<Vec<Arc<str>>>>,
     whole: Arc<Mutex<Vec<Vec<Arc<str>>>>>,
@@ -308,6 +359,7 @@ impl Rooms {
 
     fn over(store: Box<dyn Store>) -> Self {
         let (read, wait) = (Moment::default(), Moment::default());
+        let origin = Moment::default();
         let (alone, whole) = (Arc::default(), Arc::default());
         let backend: Arc<dyn Persister> = Arc::new(Counted {
             inner: store.persister(),
@@ -318,6 +370,7 @@ impl Rooms {
         let provider: Arc<dyn HistoryReplayProvider> = Arc::new(Read {
             inner: store.history(),
             read: read.clone(),
+            origin: origin.clone(),
         });
         let server = Fixture::server(
             store.host(),
@@ -338,6 +391,7 @@ impl Rooms {
             server: Arc::new(server),
             backend,
             read,
+            origin,
             wait,
             alone,
             whole,
@@ -367,6 +421,9 @@ impl Rooms {
             }
         }
         load.finish()?;
+        // As a server does when it starts.
+        myko::server::RelationshipManager::new().establish_relations(&rooms.server)?;
+        rooms.settled()?;
         Ok(rooms)
     }
 
@@ -918,19 +975,12 @@ pub fn an_undo_whose_id_is_taken_while_it_reads_is_refused() -> anyhow::Result<(
     Ok(())
 }
 
-pub fn an_edit_queued_behind_others_comes_after_the_undo_too() -> anyhow::Result<()> {
-    let rooms = Rooms::new()?;
-    let checked = Moment::default();
-    if let Ok(mut all) = CHECKED.lock() {
-        all.insert(rooms.server.host_id, checked.clone());
-    }
-    rooms.edit("alice", "write", Some("red"), &note("n", "red", "first"))?;
-    rooms.edit("alice", "change", Some("red"), &note("n", "red", "hers"))?;
-
-    // The room is busy, so what is written there from now on is queued.
+/// Makes a kind, and has the red room busy with it until the sender says so.
+/// What is written there from now on is queued.
+fn keep_red_busy(rooms: &Rooms) -> anyhow::Result<(mpsc::Sender<()>, impl Sized + use<>)> {
     let busy = Moment::default();
     let reached = busy.clone();
-    let _services = rooms.server.in_each_partition(move |ctx| {
+    let services = rooms.server.in_each_partition(move |ctx| {
         let reached = reached.clone();
         let is_red = ctx.partition_key() == Some(&key("red"));
         ctx.registry
@@ -949,6 +999,19 @@ pub fn an_edit_queued_behind_others_comes_after_the_undo_too() -> anyhow::Result
     });
     rooms.server.set(&kind("light"))?;
     is_stuck.recv_timeout(LIMIT)?;
+    Ok((free, services))
+}
+
+pub fn an_edit_queued_behind_others_comes_after_the_undo_too() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let checked = Moment::default();
+    if let Ok(mut all) = CHECKED.lock() {
+        all.insert(rooms.server.host_id, checked.clone());
+    }
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "first"))?;
+    rooms.edit("alice", "change", Some("red"), &note("n", "red", "hers"))?;
+
+    let (free, _services) = keep_red_busy(&rooms)?;
 
     let his = command_on(&rooms.server, "bob", "bob", Some("red"))?;
     let edit = Arc::new(Mutex::new(None));
@@ -1209,5 +1272,332 @@ pub fn an_undo_can_close_the_partition_it_writes_in() -> anyhow::Result<()> {
     let rooms = rooms.restart()?;
     anyhow::ensure!(rooms.server.partition(&key("green")).is_none());
     anyhow::ensure!(rooms.setting("red").is_ok() && rooms.setting("blue").is_ok());
+    Ok(())
+}
+
+fn trace(kind: &str) -> UndoTrace {
+    UndoTrace {
+        id: "t".into(),
+        room_id: "red".into(),
+        kind_id: kind.into(),
+    }
+}
+fn room(id: &str) -> UndoRoom {
+    UndoRoom {
+        id: id.into(),
+        name: id.into(),
+    }
+}
+fn is_dependent(result: &Result<usize, String>) -> bool {
+    matches!(result, Err(why) if why.contains("newer dependent"))
+}
+
+impl Rooms {
+    /// The settings of `kind`, by room.
+    fn settings_of(&self, kind: &str) -> BTreeMap<String, UndoSetting> {
+        self.server
+            .partitioned_snapshot(UndoSetting::ENTITY_NAME_STATIC)
+            .into_iter()
+            .flat_map(|(room, rows)| rows.into_iter().map(move |row| (room.to_string(), row)))
+            .filter_map(|(room, row)| {
+                let row = row.as_any().downcast_ref::<UndoSetting>()?.clone();
+                (row.kind_id.0.as_ref() == kind).then_some((room, row))
+            })
+            .collect()
+    }
+    fn setting_of(&self, kind: &str, room: &str) -> anyhow::Result<UndoSetting> {
+        self.settings_of(kind)
+            .remove(room)
+            .ok_or_else(|| anyhow::anyhow!("{room} has no setting of {kind}"))
+    }
+    /// Nothing is blocked, and one undo after the other takes back all of it.
+    fn undo_one_by_one(&self, user: &str) -> anyhow::Result<()> {
+        loop {
+            let entries = self.list(user)?.entries;
+            let Some(newest) = entries.first() else {
+                return Ok(());
+            };
+            for entry in &entries {
+                anyhow::ensure!(entry.blocked_reason.is_none(), "{:?}", entry.blocked_reason);
+            }
+            let undone = self.undo(user, &newest.transaction_id);
+            anyhow::ensure!(undone.is_ok(), "{}: {undone:?}", newest.transaction_id);
+        }
+    }
+    fn has_kind(&self, id: &str) -> bool {
+        self.server
+            .entity_snapshot::<UndoKind>(&id.into())
+            .is_some()
+    }
+}
+
+pub fn what_a_creation_made_in_partitions_goes_with_it() -> anyhow::Result<()> {
+    for in_one in [false, true] {
+        for restarts in [false, true] {
+            let mut rooms = Rooms::new()?;
+            rooms.edit("alice", "before", Some("red"), &note("n", "red", "first"))?;
+            rooms.edit("alice", "light", None, &kind("light"))?;
+            // One room more, which makes a setting of its own for it.
+            rooms.edit("bob", "green", None, &room("green"))?;
+            let set = UndoSetting {
+                value: Some(3),
+                ..rooms.setting_of("light", "blue")?
+            };
+            rooms.edit("alice", "bright", Some("blue"), &set)?;
+            rooms.edit("alice", "after", Some("red"), &note("n", "red", "second"))?;
+            if restarts {
+                rooms = rooms.restart()?;
+            }
+            anyhow::ensure!(rooms.settings_of("light").len() == 3);
+            if in_one {
+                let undone = rooms.undo_range("alice", &["after", "bright", "light", "before"]);
+                anyhow::ensure!(undone.is_ok(), "{undone:?}");
+            } else {
+                rooms.undo_one_by_one("alice")?;
+            }
+            rooms.settled()?;
+            let is_as_before = |rooms: &Rooms| {
+                !rooms.has_kind("light")
+                    && rooms.settings_of("light").is_empty()
+                    && rooms.settings_of("heat").len() == 3
+                    && rooms.row::<UndoNote>("red", "n").is_none()
+            };
+            anyhow::ensure!(is_as_before(&rooms));
+            anyhow::ensure!(is_as_before(&rooms.restart()?));
+        }
+    }
+    Ok(())
+}
+
+pub fn a_creation_made_again_or_in_a_closed_partition_is_undone() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    // Undone and made again, under the same ids.
+    for tx in ["light", "light-2"] {
+        rooms.edit("alice", tx, None, &kind("light"))?;
+        let undone = rooms.undo("alice", tx);
+        anyhow::ensure!(undone == Ok(1), "{undone:?}");
+        rooms.settled()?;
+        anyhow::ensure!(rooms.settings_of("light").is_empty());
+    }
+    rooms.edit("alice", "light-3", None, &kind("light"))?;
+    rooms.server.del(&room("blue"))?;
+    rooms.settled()?;
+    let blocked = |rooms: &Rooms| -> anyhow::Result<Option<String>> {
+        let entries = rooms.list("alice")?.entries;
+        let entry = entries.first().ok_or_else(|| anyhow::anyhow!("no entry"))?;
+        Ok(entry.blocked_reason.clone())
+    };
+    anyhow::ensure!(blocked(&rooms)?.is_none());
+    // Opened again, the room makes its settings again.
+    rooms.server.set(&room("blue"))?;
+    rooms.settled()?;
+    anyhow::ensure!(rooms.settings_of("light").len() == 2);
+    anyhow::ensure!(blocked(&rooms)?.is_none());
+    rooms.server.del(&room("blue"))?;
+    rooms.settled()?;
+    let undone = rooms.undo("alice", "light-3");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    rooms.server.set(&room("blue"))?;
+    rooms.settled()?;
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.settings_of("light").is_empty());
+    Ok(())
+}
+
+pub fn a_creation_and_a_change_of_what_it_made_in_one_command_are_undone() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let ctx = rooms.command("alice", "both", None)?;
+    ctx.emit_set(&kind("light")).map_err(command_error)?;
+    rooms.server.settle();
+    ctx.emit_set(&UndoSetting {
+        value: Some(3),
+        ..rooms.setting_of("light", "red")?
+    })
+    .map_err(command_error)?;
+    drop(ctx);
+    rooms.settled()?;
+    rooms.undo_one_by_one("alice")?;
+    rooms.settled()?;
+    anyhow::ensure!(!rooms.has_kind("light") && rooms.settings_of("light").is_empty());
+    Ok(())
+}
+
+pub fn a_later_write_of_what_a_creation_made_is_in_the_way() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "light", None, &kind("light"))?;
+    let made = rooms.setting_of("light", "red")?;
+    // The server's own write, and then the value as it was made. Two writes
+    // came later, whatever the row contains now.
+    rooms.server.set(&UndoSetting {
+        value: Some(3),
+        ..made.clone()
+    })?;
+    rooms.server.set(&made)?;
+    rooms.settled()?;
+    let undone = rooms.undo("alice", "light");
+    anyhow::ensure!(is_dependent(&undone), "{undone:?}");
+    let listed = rooms.list("alice")?;
+    anyhow::ensure!(
+        listed
+            .entries
+            .first()
+            .is_some_and(|entry| entry.blocked_reason.is_some())
+    );
+    let rooms = rooms.restart()?;
+    let undone = rooms.undo("alice", "light");
+    anyhow::ensure!(is_dependent(&undone), "{undone:?}");
+    anyhow::ensure!(rooms.setting_of("light", "red")? == made);
+    Ok(())
+}
+
+pub fn what_happens_while_an_undo_reads_where_rows_come_from_counts() -> anyhow::Result<()> {
+    // Somebody changes a row that the creation made.
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "light", None, &kind("light"))?;
+    let his = UndoSetting {
+        value: Some(8),
+        ..rooms.setting_of("light", "red")?
+    };
+    let server = rooms.server.clone();
+    let set = his.clone();
+    rooms.origin.set(move || {
+        // What it read is older than this, for each row that it read of.
+        ends(move || {
+            command_on(&server, "bob", "bob", Some("red"))?
+                .emit_set(&set)
+                .map_err(command_error)
+        });
+    });
+    let undone = rooms.undo("alice", "light");
+    anyhow::ensure!(is_dependent(&undone), "{undone:?}");
+    anyhow::ensure!(rooms.setting_of("light", "red")? == his);
+
+    // A room opens, and makes one more.
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "light", None, &kind("light"))?;
+    let server = rooms.server.clone();
+    rooms.origin.set(move || {
+        ends(move || {
+            server.set(&room("green"))?;
+            server.settle();
+            Ok(())
+        });
+    });
+    let undone = rooms.undo("alice", "light");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    rooms.settled()?;
+    anyhow::ensure!(rooms.settings_of("light").is_empty());
+    anyhow::ensure!(rooms.settings_of("heat").len() == 3);
+    Ok(())
+}
+
+pub fn a_row_on_its_way_to_a_partition_counts() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "cool", None, &kind("cool"))?;
+    let (free, _services) = keep_red_busy(&rooms)?;
+    // It is written and not there yet.
+    let ctx = rooms.command("bob", "trace", None)?;
+    PendingWrites::capture(|| ctx.emit_set(&trace("cool")))
+        .0
+        .map_err(command_error)?;
+    anyhow::ensure!(rooms.row::<UndoTrace>("red", "t").is_none());
+    let undone = rooms_undo_without_waiting(&rooms, "cool");
+    anyhow::ensure!(is_dependent(&undone), "{undone:?}");
+    let _ = free.send(());
+    drop(ctx);
+    rooms.settled()?;
+
+    // It is deleted and still there.
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "cool", None, &kind("cool"))?;
+    rooms.edit("bob", "trace", None, &trace("cool"))?;
+    let (free, _services) = keep_red_busy(&rooms)?;
+    let ctx = rooms.command("bob", "erase", None)?;
+    PendingWrites::capture(|| ctx.emit_del(&trace("cool")))
+        .0
+        .map_err(command_error)?;
+    anyhow::ensure!(rooms.row::<UndoTrace>("red", "t").is_some());
+    let undone = rooms_undo_without_waiting(&rooms, "cool");
+    let _ = free.send(());
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    drop(ctx);
+    rooms.settled()?;
+    anyhow::ensure!(!rooms.has_kind("cool") && rooms.settings_of("cool").is_empty());
+    Ok(())
+}
+
+fn rooms_undo_without_waiting(rooms: &Rooms, tx: &str) -> Result<usize, String> {
+    let ctx = rooms
+        .command("alice", &format!("undo-{tx}"), None)
+        .map_err(|error| error.to_string())?;
+    UndoTransaction {
+        transaction_id: tx.into(),
+    }
+    .execute(ctx)
+    .map(|result| result.events_applied)
+    .map_err(|error| error.message)
+}
+
+pub fn an_undo_of_a_deletion_names_what_it_cannot_bring_back() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "older", Some("blue"), &note("n", "blue", "hello"))?;
+    rooms.set_value("bob", "his", "red", 5)?;
+    let his = rooms.setting("red")?;
+    let undo = |rooms: &Rooms, tx: &str| -> anyhow::Result<Vec<String>> {
+        let undone = UndoTransaction {
+            transaction_id: tx.into(),
+        }
+        .execute(rooms.command("alice", &format!("undo-{tx}"), None)?)
+        .map_err(command_error)?;
+        Ok(undone.lost.iter().map(|row| row.id.to_string()).collect())
+    };
+    let delete = |rooms: &Rooms, tx: &str, row: &dyn Fn(&CommandContext) -> anyhow::Result<()>| {
+        let ctx = rooms.command("alice", tx, None)?;
+        row(&ctx)?;
+        // An undo that comes at once knows of it too.
+        drop(ctx);
+        anyhow::Ok(())
+    };
+    delete(&rooms, "drop", &|ctx| {
+        ctx.emit_del(&kind("heat")).map_err(command_error)
+    })?;
+    // His value is gone. Nobody had touched the setting of the blue room.
+    let lost = undo(&rooms, "drop")?;
+    anyhow::ensure!(lost == [his.id.to_string()], "{lost:?}");
+    rooms.settled()?;
+    anyhow::ensure!(rooms.setting("red")?.value.is_none());
+
+    // All of it is as it was made now, so nothing is lost.
+    delete(&rooms, "drop-2", &|ctx| {
+        ctx.emit_del(&kind("heat")).map_err(command_error)
+    })?;
+    let lost = undo(&rooms, "drop-2")?;
+    anyhow::ensure!(lost.is_empty(), "{lost:?}");
+    rooms.settled()?;
+
+    // A row that nothing makes again is lost, whoever wrote it.
+    rooms.edit("bob", "trace", None, &trace("heat"))?;
+    delete(&rooms, "drop-3", &|ctx| {
+        ctx.emit_del(&kind("heat")).map_err(command_error)
+    })?;
+    let ids = ["drop-3".into(), "older".into()];
+    let undone = UndoTransactions {
+        transaction_ids: ids.to_vec(),
+    }
+    .execute(rooms.command("alice", "range", None)?)
+    .map_err(command_error)?;
+    anyhow::ensure!(undone.transactions_undone == 2);
+    let lost: Vec<_> = undone.lost.iter().map(|row| &*row.id).collect();
+    anyhow::ensure!(lost == ["t"], "{lost:?}");
+    rooms.settled()?;
+
+    // A room takes its settings with it.
+    rooms.set_value("bob", "his-2", "red", 6)?;
+    let red = room("red");
+    delete(&rooms, "close", &|ctx| {
+        ctx.emit_del(&red).map_err(command_error)
+    })?;
+    let lost = undo(&rooms, "close")?;
+    anyhow::ensure!(lost == [his.id.to_string()], "{lost:?}");
     Ok(())
 }

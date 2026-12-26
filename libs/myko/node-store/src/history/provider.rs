@@ -10,9 +10,9 @@ use myko::{
     hyphae::{Cell, CellImmutable},
     identity::UserId,
     server::{
-        CommittedHistoryEvent, HandlerRegistry, HistoryEntityKey, HistoryFilter, HistoryPage,
-        HistoryReplayProvider, HistorySubscription, TransactionChange, TransactionHistory,
-        UserTransaction, history_storage_types,
+        CommittedHistoryEvent, EnsuredRow, GoneRow, HandlerRegistry, HistoryEntityKey,
+        HistoryFilter, HistoryPage, HistoryReplayProvider, HistorySubscription, RowChange, Seen,
+        SinceMade, TransactionChange, TransactionHistory, UserTransaction, history_storage_types,
     },
     store::StoreRegistry,
     wire::{MEvent, QueryWindow},
@@ -170,6 +170,96 @@ impl Reading<'_> {
 }
 
 impl Reading<'_> {
+    /// What stands between `row` as it was at entry `until` and the write that
+    /// made it, for `user` and the transactions `among`.
+    fn since_made(
+        &mut self,
+        row: &EnsuredRow,
+        user: &str,
+        among: &[Arc<str>],
+        until: u64,
+    ) -> Result<Option<Vec<Arc<str>>>, String> {
+        let (ty, id) = (&*row.key.item_type, &*row.key.item_id);
+        let mut since = SinceMade::new(among);
+        let mut until = until;
+        while let Some(place) = self.view.newest(ty, id, until)? {
+            until = place.number.saturating_sub(1);
+            let by_command = !place.user.is_empty()
+                || self
+                    .change(place.number)?
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.operation.is_some());
+            let seen = since.see(RowChange {
+                transaction: &place.transaction,
+                is_removal: place.removal,
+                is_own: !user.is_empty() && place.user == user && !place.again,
+                by_command,
+                is_cancelled: self.view.is_compensated(&place)?,
+            });
+            match seen {
+                Seen::GoOn => {}
+                Seen::InTheWay => return Ok(None),
+                Seen::Made => {
+                    let was_gone = self.was_gone(row, until)?;
+                    return Ok(was_gone.then(|| since.edits()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether there was no such row after entry `until`: it was never
+    /// written, or it or one of its parents was removed after its last write.
+    fn was_gone(&self, row: &EnsuredRow, until: u64) -> Result<bool, String> {
+        let Some(last) = self
+            .view
+            .newest(&row.key.item_type, &row.key.item_id, until)?
+        else {
+            return Ok(true);
+        };
+        let mut is_gone = last.removal;
+        for parent in &row.parents {
+            let (ty, id) = (&parent.item_type, &parent.item_id);
+            self.view.changes(ty, id, last.number, until, |place| {
+                is_gone |= place.removal;
+                Ok(!is_gone)
+            })?;
+        }
+        Ok(is_gone)
+    }
+
+    /// The rows of the type `name` that are gone since entry `after`.
+    fn gone(&mut self, name: &str, after: u64, is_closed: bool) -> Result<Vec<GoneRow>, String> {
+        let mut found = Vec::new();
+        for id in self.view.ids(name)? {
+            if let Some(place) = self.view.newest(name, &id, u64::MAX)?
+                && if place.number > after {
+                    place.removal && place.user.is_empty()
+                } else {
+                    is_closed && !place.removal
+                }
+            {
+                found.push((id, place));
+            }
+        }
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ty = self.ty(name)?;
+        let mut gone = Vec::new();
+        for (id, place) in found {
+            let record = self.event(&ty, &id, place.number)?.record;
+            if !place.removal || record.provenance.is_none() {
+                gone.push(GoneRow {
+                    last: record.event,
+                    row_id: row_id(place.number.saturating_sub(u64::from(place.removal))),
+                });
+            }
+        }
+        Ok(gone)
+    }
+
     fn page(
         &mut self,
         key: &HistoryEntityKey,
@@ -351,6 +441,32 @@ impl HistoryReplayProvider for Provider {
             let event = reading.event(&ty, &key.item_id, place.number)?;
             Ok(Some(event.record.event))
         })
+    }
+
+    fn edits_since_made(
+        &self,
+        user: &UserId,
+        row: &EnsuredRow,
+        among: &[Arc<str>],
+        until: i64,
+    ) -> Result<Option<Vec<Arc<str>>>, String> {
+        let until = u64::try_from(until).unwrap_or(0);
+        self.history.checked(|| {
+            self.history
+                .read()?
+                .since_made(row, user.as_ref(), among, until)
+        })
+    }
+
+    fn gone_without_command(
+        &self,
+        item_type: &str,
+        after: i64,
+        is_closed: bool,
+    ) -> Result<Vec<GoneRow>, String> {
+        let after = u64::try_from(after).unwrap_or(0);
+        self.history
+            .checked(|| self.history.read()?.gone(item_type, after, is_closed))
     }
 
     fn subscribe_history(

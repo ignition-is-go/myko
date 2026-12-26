@@ -92,7 +92,10 @@ mod write_authority;
 pub use proposed_state::{
     MutationReplacement, MutationRewriterRegistration, MutationValidatorRegistration, ProposedState,
 };
-pub use transaction_history::{TransactionChange, TransactionHistory, UserTransaction};
+pub use transaction_history::{
+    EnsuredRow, GoneRow, RowChange, Seen, SinceMade, TransactionChange, TransactionHistory,
+    UserTransaction,
+};
 pub(crate) use write_authority::{
     AdmittedRow, WriterScope, affects_access, authorize_rows, current_writer,
 };

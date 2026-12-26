@@ -997,6 +997,20 @@ impl View {
         Ok(())
     }
 
+    /// The rows of the type `ty`.
+    pub fn ids(&self, ty: &str) -> Result<Vec<String>, Fault> {
+        let mut ids = Vec::new();
+        for row in self.table(ROWS)?.range((ty, "")..).map_err(fault)? {
+            let (key, _) = row.map_err(fault)?;
+            let (name, id) = key.value();
+            if name != ty {
+                break;
+            }
+            ids.push(id.to_owned());
+        }
+        Ok(ids)
+    }
+
     /// Where the state of the row at entry `until` comes from.
     pub fn source(&self, package: &str, ty: &str, id: &str, until: u64) -> Result<Source, Fault> {
         let tangled = self

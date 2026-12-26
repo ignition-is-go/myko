@@ -178,7 +178,20 @@ impl Partition {
 }
 
 impl Partitions {
-    fn key_of(&self, item: &Item) -> Option<PartitionKey> {
+    /// See [`MykoServerContext::closes_with`].
+    pub(crate) fn closes_with(&self, entity_type: &str) -> Vec<&'static str> {
+        if self.schema.lifecycle != Some(entity_type) {
+            return Vec::new();
+        }
+        self.schema
+            .routes
+            .iter()
+            .filter(|(_, route)| matches!(route, Route::Keyed(_)))
+            .map(|(kind, _)| *kind)
+            .collect()
+    }
+
+    pub(crate) fn key_of(&self, item: &Item) -> Option<PartitionKey> {
         match self.schema.routes.get(item.entity_type())? {
             Route::Keyed(key_of) => key_of(item.as_ref()),
             Route::Resolved { .. } => None,

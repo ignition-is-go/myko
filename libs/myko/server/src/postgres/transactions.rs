@@ -1,7 +1,13 @@
 //! Indexed transaction selection and repeatable prior-state lookup.
-use super::{PostgresHistoryStore, connect_pg_client, qi};
-use myko::server::{EventRecord, HistoryEntityKey, TransactionChange, TransactionHistory};
+use super::{PostgresHistoryStore, connect_pg_client, qi, undo_list::compensated};
+use myko::server::{
+    EnsuredRow, EventRecord, GoneRow, HistoryEntityKey, RowChange, Seen, SinceMade,
+    TransactionChange, TransactionHistory,
+};
 use std::sync::Arc;
+
+/// Changes of one row that one query reads.
+const ROW_CHANGES: i64 = 64;
 
 pub(super) const fn boundary_filter() -> &'static str {
     "item_type = 'UndoHistoryBoundary' AND change_type = 'SET' AND event->'provenance'->>'commandId' = 'myko:undo-history-boundary' AND event->'provenance'->>'actorUserId' IS NULL AND event->'provenance'->>'requestTx' = tx"
@@ -240,6 +246,134 @@ impl PostgresHistoryStore {
             })
             .collect())
     }
+    /// # Errors
+    /// Returns an error when the changes of the row cannot be read.
+    pub fn edits_since_made(
+        &self,
+        user: &myko::identity::UserId,
+        row: &EnsuredRow,
+        among: &[Arc<str>],
+        until: i64,
+    ) -> Result<Option<Vec<Arc<str>>>, String> {
+        let mut client = connect_pg_client(&self.config, "edits_since_made")?;
+        let table = qi(&self.config.table);
+        let completions = qi(&format!("{}_transactions", self.config.table));
+        let cancelled = compensated(&table, &completions, "e.tx");
+        let query = format!(
+            "SELECT e.id, e.tx, e.change_type, e.event->'provenance' ? 'commandId',
+                e.event->'provenance'->>'actorUserId', {cancelled}
+            FROM {table} e WHERE e.item_type = $1 AND e.item_id = $2 AND e.id <= $3
+            ORDER BY e.id DESC LIMIT {ROW_CHANGES}"
+        );
+        let mut since = SinceMade::new(among);
+        let mut until = until;
+        loop {
+            let changes = client
+                .query(
+                    &query,
+                    &[
+                        &row.key.item_type.as_ref(),
+                        &row.key.item_id.as_ref(),
+                        &until,
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+            if changes.is_empty() {
+                return Ok(None);
+            }
+            for change in changes {
+                until = change.get::<_, i64>(0).saturating_sub(1);
+                let transaction: String = change.get(1);
+                let actor: Option<String> = change.get(4);
+                let seen = since.see(RowChange {
+                    transaction: &transaction,
+                    is_removal: change.get::<_, String>(2) == "DEL",
+                    is_own: actor.as_deref() == Some(user.as_ref()),
+                    by_command: change.get::<_, Option<bool>>(3).unwrap_or(false),
+                    is_cancelled: change.get(5),
+                });
+                match seen {
+                    Seen::GoOn => {}
+                    Seen::InTheWay => return Ok(None),
+                    Seen::Made => {
+                        let was_gone = Self::was_gone(&mut client, &table, row, until)?;
+                        return Ok(was_gone.then(|| since.edits()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether there was no such row after revision `until`: it was never
+    /// written, or it or one of its parents was removed after its last write.
+    fn was_gone(
+        client: &mut postgres::Client,
+        table: &str,
+        row: &EnsuredRow,
+        until: i64,
+    ) -> Result<bool, String> {
+        let parts = |part: fn(&HistoryEntityKey) -> &str| -> Vec<&str> {
+            row.parents.iter().map(part).collect()
+        };
+        client
+            .query_one(
+                &format!(
+                    "WITH last AS (SELECT id, change_type FROM {table}
+                        WHERE item_type = $1 AND item_id = $2 AND id <= $3
+                        ORDER BY id DESC LIMIT 1)
+                    SELECT NOT EXISTS (SELECT 1 FROM last WHERE change_type <> 'DEL'
+                        AND NOT EXISTS (SELECT 1 FROM unnest($4::text[], $5::text[]) p(kind, item)
+                            JOIN {table} gone ON gone.item_type = p.kind AND gone.item_id = p.item
+                            WHERE gone.change_type = 'DEL' AND gone.id > last.id AND gone.id <= $3))"
+                ),
+                &[
+                    &row.key.item_type.as_ref(),
+                    &row.key.item_id.as_ref(),
+                    &until,
+                    &parts(|parent| &parent.item_type),
+                    &parts(|parent| &parent.item_id),
+                ],
+            )
+            .map(|row| row.get(0))
+            .map_err(|error| error.to_string())
+    }
+
+    /// # Errors
+    /// Returns an error when the last changes of the rows cannot be read.
+    pub fn gone_without_command(
+        &self,
+        item_type: &str,
+        after: i64,
+        is_closed: bool,
+    ) -> Result<Vec<GoneRow>, String> {
+        let mut client = connect_pg_client(&self.config, "gone_without_command")?;
+        let table = qi(&self.config.table);
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT id, change_type, event FROM (
+                        SELECT DISTINCT ON (item_id) id, change_type, event::text AS event,
+                            COALESCE(event->'provenance' ? 'commandId', false) AS by_command
+                        FROM {table} WHERE item_type = $1 ORDER BY item_id, id DESC) last
+                    WHERE (id > $2 AND change_type = 'DEL' AND NOT by_command)
+                        OR ($3 AND id <= $2 AND change_type = 'SET')
+                    ORDER BY id"
+                ),
+                &[&item_type, &after, &is_closed],
+            )
+            .map_err(|error| error.to_string())?;
+        rows.into_iter()
+            .map(|row| {
+                let is_removal = row.get::<_, String>(1) == "DEL";
+                Ok(GoneRow {
+                    last: serde_json::from_str(&row.get::<_, String>(2))
+                        .map_err(|error| error.to_string())?,
+                    row_id: row.get::<_, i64>(0).saturating_sub(i64::from(is_removal)),
+                })
+            })
+            .collect()
+    }
+
     /// # Errors
     /// Returns an error for connection, query or historical payload failures.
     pub fn entity_event_at(

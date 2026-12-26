@@ -53,3 +53,92 @@ impl TransactionHistory {
         Ok(author)
     }
 }
+
+/// A row that is gone, and that no command removed.
+#[derive(Clone, Debug)]
+pub struct GoneRow {
+    /// The row as it was last.
+    pub last: MEvent,
+    /// The log revision at which it was that.
+    pub row_id: i64,
+}
+
+/// A row that `ensure_for` makes, with the rows that it makes it for. When one
+/// of those goes, the row goes, and the log need not say so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnsuredRow {
+    pub key: HistoryEntityKey,
+    pub parents: Vec<HistoryEntityKey>,
+}
+
+/// One change of a row, as [`SinceMade`] looks at it.
+#[derive(Clone, Copy, Debug)]
+pub struct RowChange<'a> {
+    pub transaction: &'a str,
+    pub is_removal: bool,
+    /// The user in question made it, and it is a part of its transaction.
+    pub is_own: bool,
+    /// A command made it, whoever sent the command.
+    pub by_command: bool,
+    /// Its transaction was undone, or is an undo that stands.
+    pub is_cancelled: bool,
+}
+
+/// Finds what stands between a row and the write that made it.
+///
+/// Show it the changes of the row from the newest to the oldest, until it has
+/// seen enough. The write that made the row is one that no command did. The
+/// caller then looks whether the row was gone before that write, and only then
+/// has the write made it. Changes that cancel out count for nothing, and the
+/// ones of `among` are collected. No value is looked at.
+#[derive(Debug)]
+pub struct SinceMade<'a> {
+    among: &'a [Arc<str>],
+    edits: Vec<Arc<str>>,
+}
+
+/// What [`SinceMade`] says to a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// Show it the next older one.
+    GoOn,
+    /// This one made the row, if there was no row before.
+    Made,
+    /// Something else is in the way.
+    InTheWay,
+}
+
+impl<'a> SinceMade<'a> {
+    #[must_use]
+    pub const fn new(among: &'a [Arc<str>]) -> Self {
+        Self {
+            among,
+            edits: Vec::new(),
+        }
+    }
+
+    pub fn see(&mut self, change: RowChange<'_>) -> Seen {
+        if change.is_cancelled {
+            return Seen::GoOn;
+        }
+        if change.is_own
+            && let Some(edit) = self.among.iter().find(|tx| ***tx == *change.transaction)
+        {
+            if !self.edits.contains(edit) {
+                self.edits.push(Arc::clone(edit));
+            }
+            return Seen::GoOn;
+        }
+        if change.is_removal || change.by_command {
+            Seen::InTheWay
+        } else {
+            Seen::Made
+        }
+    }
+
+    /// The transactions of `among` that changed the row since.
+    #[must_use]
+    pub fn edits(self) -> Vec<Arc<str>> {
+        self.edits
+    }
+}

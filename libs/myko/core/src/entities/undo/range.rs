@@ -1,7 +1,8 @@
 //! Checked multi-transaction reversal and inspectable, user-scoped history.
 use super::{
-    UndoReadContext, checked, contains_undoable_changes, dependencies, failure, fresh,
-    fresh_history, prepare_changes_with, user_not_busy, validate_target, write,
+    Around, UndoReadContext, checked, contains_undoable_changes,
+    ensured::{Ensured, Reversed},
+    failure, fresh, fresh_history, prepare_changes_with, user_not_busy, validate_target, write,
 };
 use crate::{
     command::{CommandContext, CommandError, CommandHandler},
@@ -60,6 +61,10 @@ pub struct UndoLogPage {
 pub struct UndoBatchResult {
     pub transactions_undone: usize,
     pub entities_changed: usize,
+    /// Rows in partitions that went with what was deleted, and whose values
+    /// this undo did not bring back.
+    #[serde(default)]
+    pub lost: Vec<crate::graph::EntityRef>,
 }
 #[myko_command(UndoLogPage)]
 pub struct GetUndoTransactions {
@@ -168,7 +173,7 @@ fn extend(
     Ok(count)
 }
 
-fn changes(server: &MykoServerContext, overlay: &Overlay) -> Replacement {
+fn changes(server: &MykoServerContext, overlay: &Overlay, reversed: Reversed<'_>) -> Replacement {
     let mut changes = Replacement::default();
     for planned in overlay.values() {
         match (&planned.after, &planned.now) {
@@ -177,7 +182,7 @@ fn changes(server: &MykoServerContext, overlay: &Overlay) -> Replacement {
             (None, None) => {}
         }
     }
-    dependencies::drop_ensured(server, &mut changes);
+    reversed.drop_ensured(server, &mut changes);
     changes
 }
 
@@ -257,17 +262,32 @@ pub fn undo_log_matching(
     let next_before = (histories.len() == limit)
         .then(|| histories.last().map(|(id, _)| *id))
         .flatten();
+    let ids: Vec<_> = histories
+        .iter()
+        .map(|(_, history)| history.transaction_id.clone())
+        .collect();
+    let ensured = Ensured::read(
+        ctx,
+        &histories
+            .iter()
+            .map(|(_, history)| history)
+            .collect::<Vec<_>>(),
+    )?;
     let mut overlay = Overlay::new();
     let mut hard_error: Option<String> = None;
     let mut entries = Vec::new();
-    for (first_id, history) in histories {
+    for (index, (first_id, history)) in histories.into_iter().enumerate() {
+        let reversed = Reversed {
+            ensured: &ensured,
+            transactions: ids.get(..=index).unwrap_or_default(),
+        };
         if hard_error.is_none()
             && let Err(error) = extend(ctx, &server, &history, &mut overlay, Some(&watch))
         {
             hard_error = Some(error.message);
         }
         let reason = hard_error.clone().or_else(|| {
-            checked(ctx, changes(&server, &overlay), None)
+            checked(ctx, changes(&server, &overlay, reversed), reversed, None)
                 .err()
                 .map(|error| error.message)
         });
@@ -305,13 +325,24 @@ pub fn undo_range_matching(
     fresh::act_on(
         ctx,
         || user_not_busy(ctx, &user),
-        || candidates(ctx, ids.len(), &mut matches),
-        |histories| fresh::Relies {
+        || {
+            let histories = candidates(ctx, ids.len(), &mut matches)?;
+            let around = Around::read(
+                ctx,
+                &histories
+                    .iter()
+                    .map(|(_, history)| history)
+                    .collect::<Vec<_>>(),
+            )?;
+            Ok((histories, around))
+        },
+        |(histories, around)| fresh::Relies {
             histories: histories.iter().map(|(_, history)| history).collect(),
+            ensured: Some(&around.ensured),
             // Another selection is refused, whatever was written since.
             latest_of: is_selection(histories).then(|| user.clone()),
         },
-        |histories| {
+        |(histories, around)| {
             if !is_selection(&histories) {
                 return Err(failure(
                     ctx,
@@ -325,12 +356,17 @@ pub fn undo_range_matching(
                 let count = extend(ctx, server, history, &mut overlay, None)?;
                 reversed.push((history.transaction_id.clone(), count));
             }
-            let changes = changes(server, &overlay);
+            let undone = Reversed {
+                ensured: &around.ensured,
+                transactions: ids,
+            };
+            let changes = changes(server, &overlay, undone);
             let result = UndoBatchResult {
                 transactions_undone: ids.len(),
                 entities_changed: changes.upserts.len().saturating_add(changes.deletes.len()),
+                lost: around.lost.after(&changes),
             };
-            let plan = checked(ctx, changes, Some(ctx.__write_authority()))?;
+            let plan = checked(ctx, changes, undone, Some(ctx.__write_authority()))?;
             Ok((result, write(ctx, &user, plan, &reversed)?))
         },
     )

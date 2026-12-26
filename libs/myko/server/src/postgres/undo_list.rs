@@ -161,7 +161,7 @@ fn change(row: &postgres::Row) -> UndoListChange {
         preview: None,
     }
 }
-fn compensated(table: &str, completions: &str, transaction: &str) -> String {
+pub(super) fn compensated(table: &str, completions: &str, transaction: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM {table} u JOIN {completions} f ON f.tx = u.tx
         WHERE u.item_type='TransactionUndo' AND u.change_type='SET'

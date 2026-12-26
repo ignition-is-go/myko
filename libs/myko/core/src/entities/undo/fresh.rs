@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use super::{TransactionUndo, UndoHistoryBoundary, failure};
+use super::{TransactionUndo, UndoHistoryBoundary, ensured::Ensured, failure};
 use crate::{
     command::{CommandContext, CommandError},
     identity::UserId,
@@ -21,13 +21,14 @@ use crate::{
 /// What a caller read and relies on.
 pub(super) struct Relies<'a> {
     pub histories: Vec<&'a TransactionHistory>,
+    pub ensured: Option<&'a Ensured>,
     /// It read which transactions of this user are the latest.
     pub latest_of: Option<UserId>,
 }
 
 impl Relies<'_> {
     /// Whether `written` can change what was read.
-    fn is_outdated(&self, written: &Written) -> bool {
+    fn is_outdated(&self, server: &MykoServerContext, written: &Written) -> bool {
         // A later change of a row stays, and the undo says so.
         let conflicts = |history: &&TransactionHistory| {
             history.changes.iter().any(|change| change.has_conflict)
@@ -54,9 +55,13 @@ impl Relies<'_> {
                         .iter()
                         .any(|change| written.rows.contains(&change.key))
             })
+            || self
+                .ensured
+                .is_some_and(|ensured| ensured.is_outdated(server, &self.histories, written))
     }
 
-    /// Each changed row as the transactions left it and as they found it.
+    /// Each changed row as the transactions left it and as they found it, and
+    /// the rows that can go with one.
     fn rows(&self, server: &MykoServerContext) -> Vec<Arc<dyn AnyItem>> {
         self.histories
             .iter()
@@ -64,6 +69,7 @@ impl Relies<'_> {
             .flat_map(|change| [Some(&change.last), change.before.as_ref()])
             .flatten()
             .filter_map(|event| server.parse_item(&event.item_type, event.item.clone()))
+            .chain(self.ensured.into_iter().flat_map(Ensured::rows).cloned())
             .collect()
     }
 }
@@ -93,7 +99,9 @@ pub(super) fn act_on<H, T>(
             may_go_on()?;
             let written = watch.written();
             // Reading looks whether another command has the id of this one.
-            if written.transactions.contains(ctx.tx()) || relies(&found).is_outdated(&written) {
+            if written.transactions.contains(ctx.tx())
+                || relies(&found).is_outdated(server, &written)
+            {
                 return Ok(None);
             }
             drop(written);
