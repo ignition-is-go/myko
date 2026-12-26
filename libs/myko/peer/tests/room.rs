@@ -1,7 +1,7 @@
 //! A walk that ends for want of room: who hears of it, what it takes back, and
 //! when it begins again. And what counts once its source is believed.
 
-#![allow(clippy::panic_in_result_fn)]
+#![allow(clippy::arithmetic_side_effects, clippy::panic_in_result_fn)]
 
 mod common;
 

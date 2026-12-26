@@ -1,7 +1,11 @@
 //! What it takes to read a reply. A source chooses what is in one, so many
 //! things that are short on the wire must not each take a lot here.
 
-#![allow(clippy::panic_in_result_fn, clippy::print_stdout)]
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::panic_in_result_fn,
+    clippy::print_stdout
+)]
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},

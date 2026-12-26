@@ -1426,7 +1426,7 @@ impl Mesh {
         let coming = ahead.replies.front().map(|(ask, _)| *ask);
         let is_same = on.is_some()
             && ahead.between == Some((from, to))
-            && on == coming.or(ahead.next.as_ref().map(Onward::digest));
+            && on == coming.or_else(|| ahead.next.as_ref().map(Onward::digest));
         let own = if is_same {
             self.went_on = self.went_on.saturating_add(1);
             Some(walk.asked_entries())

@@ -1535,6 +1535,55 @@ impl<J: Journal, S: Signer> Node<J, S> {
         })
     }
 
+    /// Keeps what a source that is believed says is outside a part. Answers
+    /// whether that was new, and whether all of it was gone through.
+    fn take_outside(
+        &mut self,
+        walk: &Walk,
+        asked: &Asked<'_>,
+        outside: Listed<'_, (u64, ListedCounts<'_>)>,
+        most: usize,
+    ) -> Result<(bool, bool), JournalError> {
+        let root = walk.root;
+        let mut is_all = true;
+        let mut changed: BTreeMap<Part, Extent> = BTreeMap::new();
+        let mut told = BTreeSet::new();
+        for (place, counts) in outside {
+            let part = usize::try_from(place)
+                .ok()
+                .and_then(|place| walk.parts.get(place))
+                .filter(|part| !matches!(part, Part::Under(_)))
+                .filter(|_| told.insert(place));
+            let Some((part, extent)) =
+                part.and_then(|part| self.walks.held.get(&root)?.get_key_value(part))
+            else {
+                continue;
+            };
+            let extent = changed
+                .entry(part.clone())
+                .or_insert_with(|| extent.clone());
+            let mut covered = Covered::new(most);
+            for item in asked.items(counts, &mut covered) {
+                match item {
+                    Item::Run(chain, from, to) => {
+                        extent
+                            .outside
+                            .add_run(chain, from, to, |end, start| self.joins(&chain, end, start));
+                    }
+                    Item::Lacks(id) => extent.outside.add_id(id),
+                    Item::Rests(_) => {}
+                }
+            }
+            is_all &= !covered.is_full;
+        }
+        changed.retain(|part, extent| {
+            self.walks.held.get(&root).and_then(|held| held.get(part)) != Some(extent)
+        });
+        let is_new = !changed.is_empty();
+        self.note_extents(root, changed)?;
+        Ok((is_new, is_all))
+    }
+
     /// Takes what a source says of the entries it was asked about. A source
     /// that is not believed only helps to ask it for more. Answers whether all
     /// of it was gone through. That is not so when it takes more than
@@ -1554,45 +1603,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let asked = Asked::new(&walk.asked, agreed);
         let reading = walk.limits.reading;
         let most = reading.checked_div(COUNT_BYTES).unwrap_or(0).max(1);
-        let mut is_all = true;
-        let mut is_new = false;
-        if believed {
-            let mut changed: BTreeMap<Part, Extent> = BTreeMap::new();
-            let mut told = BTreeSet::new();
-            for (place, counts) in outside {
-                let part = usize::try_from(place)
-                    .ok()
-                    .and_then(|place| walk.parts.get(place))
-                    .filter(|part| !matches!(part, Part::Under(_)))
-                    .filter(|_| told.insert(place));
-                let Some((part, extent)) =
-                    part.and_then(|part| self.walks.held.get(&root)?.get_key_value(part))
-                else {
-                    continue;
-                };
-                let extent = changed
-                    .entry(part.clone())
-                    .or_insert_with(|| extent.clone());
-                let mut covered = Covered::new(most);
-                for item in asked.items(counts, &mut covered) {
-                    match item {
-                        Item::Run(chain, from, to) => {
-                            extent.outside.add_run(chain, from, to, |end, start| {
-                                self.joins(&chain, end, start)
-                            });
-                        }
-                        Item::Lacks(id) => extent.outside.add_id(id),
-                        Item::Rests(_) => {}
-                    }
-                }
-                is_all &= !covered.is_full;
-            }
-            changed.retain(|part, extent| {
-                self.walks.held.get(&root).and_then(|held| held.get(part)) != Some(extent)
-            });
-            is_new = !changed.is_empty();
-            self.note_extents(root, changed)?;
-        }
+        let (mut is_new, mut is_all) = if believed {
+            self.take_outside(walk, &asked, outside, most)?
+        } else {
+            (false, true)
+        };
         let (mut new, mut new_size) = (Vec::new(), 0_usize);
         let mut covered = Covered::new(most);
         // NOTE(ts): some counts of a label at a time, as if each had a label.

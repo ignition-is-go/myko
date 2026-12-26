@@ -45,8 +45,8 @@ fn a_source_and_an_asker_find_the_same_next_ask() -> Outcome {
         replies = i32::saturating_add(replies, 1);
         let Some(on) = next else { break };
         // It is what an ask for the same would have been answered with.
-        let asked = walk.asked_entries().encode();
-        let answer = w.mesh.node_mut(a)?.serve(&asker, &asked, ROOM)?;
+        let same = walk.asked_entries().encode();
+        let answer = w.mesh.node_mut(a)?.serve(&asker, &same, ROOM)?;
         (reply, next) = w.mesh.node_mut(a)?.serve_next(&asker, on, ROOM)?;
         assert_eq!(reply, answer, "after {replies}");
     }

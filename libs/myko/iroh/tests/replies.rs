@@ -1,7 +1,11 @@
 //! What a source can make a node hold and how long it can go on, over real
 //! connections on this machine. The source is played by hand.
 
-#![allow(clippy::panic_in_result_fn, clippy::print_stdout)]
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::panic_in_result_fn,
+    clippy::print_stdout
+)]
 
 mod common;
 
@@ -186,14 +190,15 @@ impl Case {
     }
 
     async fn answer(&mut self, id: u64, kind: &str, body: &[u8]) -> Outcome {
-        let mut given = Vec::new();
-        if kind != kind::NEWS {
+        let given = if kind == kind::NEWS {
+            Vec::new()
+        } else {
             let (key, ask) = (keys(0).public(), body.to_vec());
             let source = &self.source.handle;
-            given = source
+            source
                 .with(move |node| node.serve(&key, &ask, 100_000))
-                .await??;
-        }
+                .await??
+        };
         let outcome = Given::Body(given);
         self.give(&Frame::Answer { id, outcome }).await
     }

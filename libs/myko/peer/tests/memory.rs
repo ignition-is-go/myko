@@ -1,7 +1,11 @@
 //! What a peer can make this node hold. A message is taken in parts, and what is
 //! in it is chosen by the peer.
 
-#![allow(clippy::panic_in_result_fn, clippy::print_stdout)]
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::panic_in_result_fn,
+    clippy::print_stdout
+)]
 
 mod common;
 
@@ -116,9 +120,9 @@ fn a_reply_of_empty_entries_takes_little_more_than_its_bytes() -> Outcome {
     let hub = net.hub(asker)?;
     hub.name(hand.keys.public(), About::Everything);
     hand.enter(hub);
-    let asked = asks(&hand.give(hub, &Frame::Terms(all_kinds())));
+    let open = asks(&hand.give(hub, &Frame::Terms(all_kinds())));
     let is_walk = |(_, kind, _): &&(u64, String, Vec<u8>)| kind != kind::NEWS;
-    let (id, ..) = asked.iter().find(is_walk).ok_or("no walk")?;
+    let (id, ..) = open.iter().find(is_walk).ok_or("no walk")?;
     let reply = Reply::Entries {
         entries: vec![Vec::new(); 32 * MIB / 8],
         walked: Vec::new(),
