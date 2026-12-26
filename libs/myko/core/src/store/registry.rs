@@ -45,11 +45,10 @@ pub struct StoreRegistry {
     indexes: DashMap<String, Arc<dyn std::any::Any + Send + Sync>, ahash::RandomState>,
     /// The relationship index over the stores this registry owns.
     relations: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
-    /// Read through [`Self::in_order`]: a partition registry uses root's.
-    order: [std::sync::Mutex<()>; 64],
-    /// Set on a root registry whose rows peers write too. Read through
-    /// [`Self::hold_rows`].
-    held_rows: std::sync::OnceLock<Box<[std::sync::Mutex<()>]>>,
+    /// Read through [`Self::hold_rows`]: a partition registry uses root's.
+    rows: Box<[std::sync::Mutex<()>]>,
+    /// Set on a root registry whose rows peers write too.
+    peers_write: std::sync::atomic::AtomicBool,
     /// Read through [`Self::unloaded`]: a partition registry uses root's.
     unloaded: Arc<super::unloaded::Unloaded>,
 }
@@ -64,6 +63,23 @@ struct PartitionStores {
 }
 
 pub type IsPartitioned = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+thread_local! {
+    /// Whether this thread holds rows, see [`StoreRegistry::hold_rows`].
+    static ROWS_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Rows that nobody else changes meanwhile, see [`StoreRegistry::hold_rows`].
+#[must_use = "the rows are let go when this is dropped"]
+pub struct RowsHeld<'a> {
+    _guards: Vec<std::sync::MutexGuard<'a, ()>>,
+}
+
+impl Drop for RowsHeld<'_> {
+    fn drop(&mut self) {
+        ROWS_HELD.set(false);
+    }
+}
 
 thread_local! {
     /// The first partitioned entity type a root registry was asked for on
@@ -145,8 +161,8 @@ impl StoreRegistry {
             stores: DashMap::with_hasher(ahash::RandomState::new()),
             indexes: DashMap::with_hasher(ahash::RandomState::new()),
             relations: std::sync::OnceLock::new(),
-            order: std::array::from_fn(|_| std::sync::Mutex::default()),
-            held_rows: std::sync::OnceLock::new(),
+            rows: (0..256).map(|_| std::sync::Mutex::default()).collect(),
+            peers_write: std::sync::atomic::AtomicBool::new(false),
             unloaded: Arc::default(),
         }
     }
@@ -168,6 +184,7 @@ impl StoreRegistry {
                 domain,
                 is_partitioned,
             }),
+            rows: Box::default(),
             ..Self::new()
         }
     }
@@ -278,8 +295,7 @@ impl StoreRegistry {
     }
 
     /// One row, as it is now.
-    #[must_use]
-    pub fn one_row(
+    pub(crate) fn one_row(
         &self,
         entity_type: &str,
         id: &Arc<str>,
@@ -287,108 +303,102 @@ impl StoreRegistry {
         self.get(entity_type)?.get_value(id)
     }
 
-    /// Keeps others from writing `rows` until the guards are dropped, so that
-    /// the store has the writes of a row in the order that memory has them.
-    /// Nothing that can write is called meanwhile.
+    /// Say that rows other nodes wrote are shown here too, from now on.
+    pub(crate) fn share_with_peers(&self) {
+        self.peers_write
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether peers write rows of this registry too. A partition registry
+    /// says no: only root shows rows of peers.
+    pub(crate) fn shares_with_peers(&self) -> bool {
+        self.peers_write.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Keep others from changing `rows` until the guard is dropped.
+    ///
+    /// A write reads the row it replaces, gets its place in the store and
+    /// changes memory while it holds the row. So the store has the writes of a
+    /// row in the order that memory has them, and a row of a peer finds a
+    /// local write either made and handed to its store or not begun.
+    ///
+    /// The holder calls nothing that can write and waits for no thread of a
+    /// partition: that thread may want the row. [`Self::assert_none_held`]
+    /// stands wherever the server does one of the two. It lets go before what
+    /// it wrote reaches observers.
     ///
     /// # The order of locks
     ///
-    /// A write takes them in this order and never the other way round. One that
-    /// it does not need is left out.
+    /// This is the one list of them. A write takes them in this order and
+    /// never the other way round. One that it does not need is left out.
     ///
     /// 1. The access gate.
     /// 2. The transaction gate of the registry.
     /// 3. The graph authority.
-    /// 4. The rows of [`Self::hold_rows`], by rising index.
-    /// 5. The rows of this, by rising index.
-    /// 6. What the store locks to give a write its place. It waits for no disk.
+    /// 4. The topology of the partitions, when a shared write opens or closes
+    ///    one or moves rows between them.
+    /// 5. The stripes of routed rows, by rising index.
+    /// 6. The rows of this, by rising index. Every partition uses root's.
+    /// 7. What is short and calls nothing else: the writes on their way to a
+    ///    partition, its queue, and what the store locks to give a write its
+    ///    place. None of them waits for the disk.
     ///
-    /// A peer's row takes 1 to 4. It has no place in the order of the store, so
-    /// it takes no more. A local write reads the row and gets its place while
-    /// it has 4, and changes memory before it lets go of it. So a peer's row is
-    /// there before the write reads the row, or it comes after the write.
-    pub(crate) fn in_order<'a>(
+    /// A partition has a 2 and a 3 of its own. Whether it still admits writes
+    /// is read anywhere before 6. Only a close waits for those readers, and it
+    /// holds nothing after 4.
+    ///
+    /// A peer's row takes 1, 2, 3 and 6. It has no place in the order of the
+    /// store.
+    pub(crate) fn hold_rows<'a>(
         &self,
         rows: impl Iterator<Item = &'a Arc<dyn crate::item::AnyItem>>,
-    ) -> Vec<std::sync::MutexGuard<'_, ()>> {
+    ) -> RowsHeld<'_> {
         if let Some(partition) = &self.partition {
-            return partition.root.in_order(rows);
+            return partition.root.hold_rows(rows);
         }
-        // Always in this order, so nobody waits for another who waits for it.
-        let locks: std::collections::BTreeSet<usize> = rows
-            .map(|item| {
-                let row = (item.entity_type(), item.id());
-                usize::try_from(self.stores.hasher().hash_one(row) % 64).unwrap_or(0)
-            })
+        // In this order always, so no two holders wait for each other.
+        let wanted: std::collections::BTreeSet<usize> = rows
+            .map(|item| self.lock_of(item.entity_type(), &item.id()))
             .collect();
-        let locks = locks.into_iter().filter_map(|lock| self.order.get(lock));
-        locks
+        self.hold(wanted)
+    }
+
+    /// [`Self::hold_rows`] for one row.
+    pub(crate) fn hold_row(&self, entity_type: &str, id: &Arc<str>) -> RowsHeld<'_> {
+        if let Some(partition) = &self.partition {
+            return partition.root.hold_row(entity_type, id);
+        }
+        self.hold(std::iter::once(self.lock_of(entity_type, id)))
+    }
+
+    fn lock_of(&self, entity_type: &str, id: &Arc<str>) -> usize {
+        let hash = self.stores.hasher().hash_one((entity_type, id));
+        u64::try_from(self.rows.len())
+            .ok()
+            .and_then(|count| hash.checked_rem(count))
+            .and_then(|index| usize::try_from(index).ok())
+            .unwrap_or(0)
+    }
+
+    fn hold(&self, locks: impl IntoIterator<Item = usize>) -> RowsHeld<'_> {
+        Self::assert_none_held("hold more rows");
+        let guards = locks
+            .into_iter()
+            .filter_map(|index| self.rows.get(index))
             .map(|lock| {
                 lock.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             })
-            .collect()
-    }
-
-    /// Say that rows other nodes wrote are shown here too, from now on.
-    pub(crate) fn share_with_peers(&self) {
-        self.held_rows
-            .get_or_init(|| (0..256).map(|_| std::sync::Mutex::default()).collect());
-    }
-
-    pub(crate) fn shares_with_peers(&self) -> bool {
-        self.held_rows.get().is_some()
-    }
-
-    /// Keep others from changing `rows` until the guards are dropped, so that
-    /// a peer's row finds a local write either made and handed to its store or
-    /// not begun. The caller writes nothing else meanwhile, and lets go before
-    /// what it wrote reaches observers. Without peers this holds nothing.
-    ///
-    /// [`Self::in_order`] has the order of all locks.
-    pub(crate) fn hold_rows<'a>(
-        &self,
-        rows: impl Iterator<Item = &'a Arc<dyn crate::item::AnyItem>>,
-    ) -> Vec<std::sync::MutexGuard<'_, ()>> {
-        let Some(locks) = self.held_rows.get() else {
-            return Vec::new();
-        };
-        // In this order always, so no two holders wait for each other.
-        let wanted: std::collections::BTreeSet<usize> = rows
-            .filter_map(|item| self.lock_of(locks, item.entity_type(), &item.id()))
             .collect();
-        wanted
-            .into_iter()
-            .filter_map(|index| Self::lock(locks, index))
-            .collect()
+        ROWS_HELD.set(true);
+        RowsHeld { _guards: guards }
     }
 
-    /// [`Self::hold_rows`] for one row.
-    pub(crate) fn hold_row(
-        &self,
-        entity_type: &str,
-        id: &Arc<str>,
-    ) -> Option<std::sync::MutexGuard<'_, ()>> {
-        let locks = self.held_rows.get()?;
-        Self::lock(locks, self.lock_of(locks, entity_type, id)?)
-    }
-
-    fn lock_of(
-        &self,
-        locks: &[std::sync::Mutex<()>],
-        entity_type: &str,
-        id: &Arc<str>,
-    ) -> Option<usize> {
-        let hash = self.stores.hasher().hash_one((entity_type, id));
-        usize::try_from(hash.checked_rem(u64::try_from(locks.len()).ok()?)?).ok()
-    }
-
-    fn lock(locks: &[std::sync::Mutex<()>], index: usize) -> Option<std::sync::MutexGuard<'_, ()>> {
-        let lock = locks.get(index)?;
-        Some(
-            lock.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+    /// Stops a debug build that is about to do `what` while this thread holds
+    /// rows. Another thread that wants one of them can be the one that `what`
+    /// waits for.
+    pub(crate) fn assert_none_held(what: &str) {
+        debug_assert!(!ROWS_HELD.get(), "a thread that holds rows must not {what}");
     }
 
     /// Hold the access gate and this registry's transaction gate

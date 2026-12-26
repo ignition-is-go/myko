@@ -36,8 +36,8 @@ There is nothing to call and nothing to note. You may rely on this:
 
 1. The disk always holds a beginning of the order in which all writes were made. A crash takes away the newest writes and nothing from the middle.
 2. An answer, also an error or a "not found", means that everything written before its end is on the disk. What the command saw is part of that.
-3. A command reads its own writes. Others see them at once too, and are answered while it runs.
-4. "May still be stored" comes only when the disk is late, after `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS`.
+3. A command reads its own writes. Others see them at once too, and are answered while it runs. So what a query or a live view shows can be newer than the disk, and a crash can take it away. Only the answer to a command says that something is stored.
+4. "May still be stored" comes at once when a commit failed, and when the disk is late, after `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS`. A command whose writes the store did not take, as after a close, is answered "refused". None of it is stored later.
 
 Know this:
 
@@ -49,7 +49,8 @@ Know this:
 ## Answers and the disk
 
 Every write gets its place in one order before anybody can see it. That order is
-what the disk gets. So whoever saw a change ends after it in that order, and the
+what the disk gets, also for rows in partitions, where memory can change later
+than the write is made. So whoever saw a change ends after it in that order, and the
 answer waits for its own place only. Nobody notes what a command read.
 
 A long command holds up nobody. A flush looks for a moment at which no command

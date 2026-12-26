@@ -152,6 +152,8 @@ use crate::{
 mod recovery;
 pub use recovery::PartitionRecovery;
 use recovery::Recovery;
+mod transit;
+pub(crate) use transit::{Arrival, Transit};
 
 type Item = Arc<dyn AnyItem>;
 type KeyOf = Arc<dyn Fn(&dyn AnyItem) -> Option<PartitionKey> + Send + Sync>;
@@ -859,6 +861,27 @@ impl Sequencer {
     }
 }
 
+/// Work that was queued while the stripes of its rows were held. It runs once
+/// they are released: what it delivers may write the same rows again.
+#[derive(Default)]
+struct Queued {
+    /// Jobs that wait for root, by the ticket of [`Partition::queue`].
+    sent: Vec<(Arc<Partition>, u64)>,
+    /// Jobs of a [`Sequencer`], by its ticket.
+    turns: Vec<(Arc<Partition>, u64)>,
+}
+
+impl Queued {
+    fn run(self) {
+        for (partition, ticket) in self.sent {
+            partition.dispatch(ticket);
+        }
+        for (partition, ticket) in self.turns {
+            partition.settle(ticket);
+        }
+    }
+}
+
 /// How a write is applied, carried with it across a domain boundary.
 #[derive(Clone)]
 struct Write {
@@ -870,9 +893,6 @@ struct Write {
     place: bool,
 }
 
-/// A row by its entity type and id.
-type RowKey = (&'static str, Arc<str>);
-
 /// One open partition.
 pub(crate) struct Partition {
     key: PartitionKey,
@@ -883,14 +903,16 @@ pub(crate) struct Partition {
     admitting: RwLock<bool>,
     /// Writes that follow a shared write, until root hands them over.
     waiting: Arc<Mutex<VecDeque<Job>>>,
-    /// Rows such a write admitted and this partition has not applied yet,
-    /// by type and id: the latest admitted write of each.
-    in_transit: Mutex<HashMap<RowKey, (Item, MEventType)>>,
+    /// Rows such a write admitted and this partition has not applied yet.
+    /// Its context has them too.
+    transit: Arc<Transit>,
     /// A root cell. Writing it makes root hand the waiting writes to this
     /// partition after every delivery root produced before the write.
     courier: Cell<u64, CellMutable>,
-    /// How many writes have been sent after a shared write, and how many of
-    /// them this partition is known to have applied.
+    /// How many writes waited for root in all.
+    queued: AtomicU64,
+    /// How many of them root was asked to hand over, and how many of those
+    /// this partition is known to have applied.
     sent: AtomicU64,
     applied: AtomicU64,
     sequencer: Sequencer,
@@ -926,11 +948,15 @@ impl Partition {
             Arc::clone(partitions.root.search_index()),
             Arc::clone(&is_partitioned),
         ));
+        let transit: Arc<Transit> = Arc::default();
         let ctx = partitions.root.for_partition(
             registry,
             search,
-            key.clone(),
-            domain.clone(),
+            super::context::PartitionHome {
+                key: key.clone(),
+                domain: domain.clone(),
+                transit: Arc::clone(&transit),
+            },
             is_partitioned.as_ref(),
         );
         let waiting: Arc<Mutex<VecDeque<Job>>> = Arc::default();
@@ -954,8 +980,9 @@ impl Partition {
             ctx,
             admitting: RwLock::new(true),
             waiting,
-            in_transit: Mutex::new(HashMap::new()),
+            transit,
             courier,
+            queued: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             applied: AtomicU64::new(0),
             sequencer: Sequencer::default(),
@@ -1020,6 +1047,7 @@ impl Partition {
 
     /// Wait until every write admitted here before the call is applied.
     pub(crate) fn settle_all(&self) {
+        StoreRegistry::assert_none_held("wait for a partition");
         let sent = self.sent.load(Ordering::Acquire);
         self.domain.flush();
         self.applied.fetch_max(sent, Ordering::AcqRel);
@@ -1035,6 +1063,7 @@ impl Partition {
 
     /// Run queued jobs through `ticket`: now, or, from root's wave, behind it.
     fn settle(self: &Arc<Self>, ticket: u64) {
+        StoreRegistry::assert_none_held("wait for a partition");
         match Domain::propagating() {
             Some(wave) if wave != self.domain => {
                 let partition = Arc::clone(self);
@@ -1099,42 +1128,38 @@ impl Partition {
         if let Some(failed) = self.failed(entity_type) {
             return Err(failed);
         }
-        let origin = self
-            .ctx
-            .admit(&items, change, origin, mode, |item| self.admitted(item))?;
-        {
-            let mut in_transit = self.in_transit.lock();
-            for item in &items {
-                in_transit.insert((item.entity_type(), item.id()), (Arc::clone(item), change));
-            }
-        }
-        let partition = Arc::clone(self);
-        self.follow(Box::new(move || {
-            let _operation = partition.ctx.restore_operation(provenance);
-            partition.apply(items.clone(), change, origin, mode);
-            let mut in_transit = partition.in_transit.lock();
-            for item in &items {
-                let key = (item.entity_type(), item.id());
-                if in_transit
-                    .get(&key)
-                    .is_some_and(|(latest, _)| Arc::ptr_eq(latest, item))
-                {
-                    in_transit.remove(&key);
+        // Queued while its rows are held, so that the writes of a row reach
+        // memory in the order in which they have their places in the store.
+        let mut ticket = 0;
+        self.ctx.admit(
+            &items,
+            change,
+            origin,
+            mode,
+            |item| self.admitted(item),
+            |origin| {
+                for item in &items {
+                    self.transit.sent(item, change);
                 }
-            }
-        }));
+                let partition = Arc::clone(self);
+                let items = items.clone();
+                ticket = self.queue(Box::new(move || {
+                    let _operation = partition.ctx.restore_operation(provenance);
+                    partition.apply(items, change, origin, mode);
+                }));
+            },
+        )?;
         drop(admitting);
+        self.dispatch(ticket);
         Ok(())
     }
 
     /// A row's latest admitted value here: a write still in transit, or
     /// else the stored row.
     fn admitted(&self, item: &Item) -> Option<Item> {
-        if let Some((latest, change)) = self.in_transit.lock().get(&(item.entity_type(), item.id()))
-        {
-            return (*change == MEventType::SET).then(|| Arc::clone(latest));
-        }
-        self.store(item.entity_type()).get_value(&item.id())
+        self.transit
+            .leaves(item.entity_type(), &item.id())
+            .unwrap_or_else(|| self.store(item.entity_type()).get_value(&item.id()))
     }
 
     /// Queue `job` to run on this partition's worker after every delivery
@@ -1148,15 +1173,35 @@ impl Partition {
     /// A writer capturing its [`PendingWrites`](super::PendingWrites) gets a
     /// token for the job.
     fn follow(&self, job: Job) {
+        let ticket = self.queue(job);
+        self.dispatch(ticket);
+    }
+
+    /// The first half of [`follow`](Self::follow). It calls nothing, so the
+    /// caller can hold rows. Once it has let go of them it hands the ticket to
+    /// [`dispatch`](Self::dispatch).
+    fn queue(&self, job: Job) -> u64 {
         let applied = pending::record();
         let operation = Operation::current();
         let job = Box::new(move || {
             Operation::within(operation, job);
             drop(applied);
         });
-        self.waiting.lock().push_back(job);
-        let sent = self.sent.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        hyphae::batch(|| self.courier.set(sent));
+        let mut waiting = self.waiting.lock();
+        waiting.push_back(job);
+        let ticket = self.queued.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        drop(waiting);
+        ticket
+    }
+
+    /// Have root hand over what waits up to `ticket`. What root delivers
+    /// meanwhile runs on this thread, and can write.
+    fn dispatch(&self, ticket: u64) {
+        StoreRegistry::assert_none_held("run what root delivers");
+        hyphae::batch(|| self.courier.set(ticket));
+        // After it was asked. Whoever reads the number and then waits for the
+        // partition waits for these jobs too.
+        self.sent.fetch_max(ticket, Ordering::AcqRel);
     }
 
     /// Apply an admitted write here, whether or not the partition still
@@ -1233,9 +1278,15 @@ impl Partition {
             // runs what their drops write.
             let services = std::mem::take(&mut *partition.services.lock());
             drop(services);
-            partition.domain.close();
-            // Releasing a partition's graphs is not its worker's work.
-            crate::core::off_wave::off_wave(move || drop(partition));
+            // Root can hand over the last writes together with this job. What
+            // they changed is delivered once the job is done, and a closed
+            // domain delivers nothing. So the close is a unit of its own.
+            let domain = partition.domain.clone();
+            domain.hand_off(move || {
+                partition.domain.close();
+                // Releasing a partition's graphs is not its worker's work.
+                crate::core::off_wave::off_wave(move || drop(partition));
+            });
         }));
     }
 
@@ -1845,19 +1896,25 @@ impl Partitions {
             alive.retain(|member| member.strong_count() > 0);
             alive.push(Arc::downgrade(&partition));
         }
-        self.open.insert(key, Arc::clone(&partition));
+        // The rows that waited for it are on their way before anybody can find
+        // the partition and write one of them. They are older.
         let held = self.held.lock().remove(&Some(partition.key.clone()));
+        let follows_shared =
+            SharedWrite::active() || Domain::propagating().is_some_and(|wave| wave.is_root());
         for row in held.into_iter().flatten() {
-            if let Err(error) = self.submit(
-                &self.root,
-                vec![row],
-                MEventType::SET,
-                Origin::Replay,
-                EdgeApplyMode::Authoritative,
-            ) {
+            partition.remember(&row, MEventType::SET);
+            let (rows, change) = (vec![row], MEventType::SET);
+            let (origin, mode) = (Origin::Replay, EdgeApplyMode::Authoritative);
+            let landed = if follows_shared {
+                partition.write_following(rows, change, origin, mode, None)
+            } else {
+                partition.write(rows, change, origin, mode)
+            };
+            if let Err(error) = landed {
                 tracing::error!(partition = %partition.key, %error, "a held row was refused");
             }
         }
+        self.open.insert(key, Arc::clone(&partition));
         for (id, starter) in self.services.lock().iter() {
             self.start_service(&partition, *id, Arc::clone(starter));
         }
@@ -2104,7 +2161,7 @@ impl Partitions {
             return Ok(());
         };
         let ids: Vec<Arc<str>> = items.iter().map(|item| item.id()).collect();
-        let mut queued = Vec::new();
+        let mut queued = Queued::default();
         let result = {
             let _rows = placements.lock(&ids);
             items.into_iter().zip(ids).try_for_each(|(item, id)| {
@@ -2118,11 +2175,7 @@ impl Partitions {
                 )
             })
         };
-        // Applied with the stripes released: a wave a write runs may write
-        // the same rows again.
-        for (partition, ticket) in queued {
-            partition.settle(ticket);
-        }
+        queued.run();
         result
     }
 
@@ -2136,7 +2189,7 @@ impl Partitions {
         (item, id): (Item, Arc<str>),
         write: &Write,
         follows_shared: bool,
-        queued: &mut Vec<(Arc<Partition>, u64)>,
+        queued: &mut Queued,
     ) -> Result<(), PersistError> {
         let previous = placements.rows.get(&id).map(|row| row.value().clone());
         if write.change == MEventType::SET
@@ -2183,12 +2236,14 @@ impl Partitions {
         }
         let ctx = target.as_ref().map_or(&self.root, |target| &target.ctx);
         let write = Write {
+            // The stripe keeps the writes of the row in one order.
             origin: ctx.admit(
                 std::slice::from_ref(&item),
                 write.change,
                 write.origin,
                 write.mode,
                 |_| before.clone(),
+                |_| (),
             )?,
             ..write.clone()
         };
@@ -2200,7 +2255,8 @@ impl Partitions {
             .as_ref()
             .is_some_and(|from| target.as_ref().is_none_or(|target| from.key != target.key));
         if moved && let Some(from) = &from {
-            queued.push((Arc::clone(from), from.take_in_order(entity_type, &id)));
+            let ticket = from.take_in_order(entity_type, &id);
+            queued.turns.push((Arc::clone(from), ticket));
         }
         let Some(target) = target else {
             match write.change {
@@ -2219,9 +2275,9 @@ impl Partitions {
                 .rows
                 .insert(id, Placement::Sent(target.key.clone(), pending));
             for (resend, resend_write) in resent {
-                self.send(entity_type, &target, vec![resend], resend_write);
+                self.send(entity_type, &target, vec![resend], resend_write, queued);
             }
-            self.send(entity_type, &target, vec![item], write);
+            self.send(entity_type, &target, vec![item], write, queued);
             return Ok(());
         }
         match write.change {
@@ -2237,19 +2293,27 @@ impl Partitions {
             let _operation = partition.ctx.restore_operation(write.provenance);
             partition.apply(vec![item], write.change, write.origin, write.mode);
         });
-        queued.push((target, ticket));
+        queued.turns.push((target, ticket));
         Ok(())
     }
 
-    /// Send routed rows to `to` behind root's deliveries.
-    fn send(&self, entity_type: &'static str, to: &Arc<Partition>, items: Vec<Item>, write: Write) {
+    /// Send routed rows to `to` behind root's deliveries, once `queued` runs.
+    fn send(
+        &self,
+        entity_type: &'static str,
+        to: &Arc<Partition>,
+        items: Vec<Item>,
+        write: Write,
+        queued: &mut Queued,
+    ) {
         let Some(partitions) = self.this.upgrade() else {
             return;
         };
         let via = Arc::clone(to);
-        to.follow(Box::new(move || {
+        let ticket = to.queue(Box::new(move || {
             partitions.land(entity_type, &via, items, write);
         }));
+        queued.sent.push((Arc::clone(to), ticket));
     }
 
     /// Apply routed writes that arrived at `via`, on its worker. A write is
@@ -2366,7 +2430,7 @@ impl Partitions {
                 .map(|row| row.key().clone())
                 .collect()
         });
-        let mut queued = Vec::new();
+        let mut queued = Queued::default();
         for id in ids {
             let _row = placements.lock([&id]);
             let Some(current) = placements.rows.get(&id).map(|row| row.value().clone()) else {
@@ -2385,7 +2449,8 @@ impl Partitions {
                 continue;
             }
             if let Some(from) = &from {
-                queued.push((Arc::clone(from), from.take_in_order(entity_type, &id)));
+                let ticket = from.take_in_order(entity_type, &id);
+                queued.turns.push((Arc::clone(from), ticket));
             }
             // Root's wave cannot write a partition's store; the row follows
             // it there like a write.
@@ -2397,7 +2462,7 @@ impl Partitions {
                         .rows
                         .insert(id, Placement::Sent(target.key.clone(), pending.clone()));
                     for (item, write) in pending {
-                        self.send(entity_type, &target, vec![item], write);
+                        self.send(entity_type, &target, vec![item], write, &mut queued);
                     }
                 }
                 (Some(target), _) if behind => {
@@ -2415,23 +2480,21 @@ impl Partitions {
                             vec![(Arc::clone(&row), write.clone())],
                         ),
                     );
-                    self.send(entity_type, &target, vec![row], write);
+                    self.send(entity_type, &target, vec![row], write, &mut queued);
                 }
                 (Some(target), _) => {
                     placements
                         .rows
                         .insert(id, Placement::In(target.key.clone(), Arc::clone(&row)));
                     let ticket = target.place_in_order(entity_type, row);
-                    queued.push((target, ticket));
+                    queued.turns.push((target, ticket));
                 }
                 (None, _) => {
                     placements.rows.insert(id, Placement::Held(row));
                 }
             }
         }
-        for (partition, ticket) in queued {
-            partition.settle(ticket);
-        }
+        queued.run();
     }
 
     /// Apply a persisted event log, oldest first, as startup does: every
@@ -2593,11 +2656,8 @@ mod tests {
         store::StoreRegistry,
     };
 
-    /// A queued job runs on the thread of whoever comes next. What it writes
-    /// still belongs to the operation that queued it.
-    #[test]
-    fn a_job_that_another_thread_runs_belongs_to_the_operation_that_queued_it() {
-        let root = MykoServerContext::new(
+    fn root() -> MykoServerContext {
+        MykoServerContext::new(
             uuid::Uuid::new_v4(),
             Arc::new(StoreRegistry::new()),
             Arc::new(HandlerRegistry::new()),
@@ -2610,7 +2670,35 @@ mod tests {
                 history_replay: None,
             },
         )
-        .with_partitions(PartitionSchema::new());
+        .with_partitions(PartitionSchema::new())
+    }
+
+    /// The thread of a partition can want the row, so whoever holds it does
+    /// not wait for that thread, nor run what can.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_thread_that_holds_a_row_waits_for_no_partition() {
+        let root = root();
+        let partitions = root.partitions().expect("it has partitions");
+        let partition = partitions.open(PartitionKey::new("a"));
+        let stops = |what: &dyn Fn()| {
+            let _held = partition.ctx.registry.hold_row("Row", &"a".into());
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(what)).is_err()
+        };
+        assert!(stops(&|| partition.settle_all()));
+        assert!(stops(&|| partition.settle(0)));
+        assert!(stops(&|| partition.follow(Box::new(|| ()))));
+        assert!(stops(&|| drop(root.registry.hold_row("Row", &"b".into()))));
+        // A job can be queued meanwhile.
+        assert!(!stops(&|| drop(partition.queue(Box::new(|| ())))));
+        partition.settle_all();
+    }
+
+    /// A queued job runs on the thread of whoever comes next. What it writes
+    /// still belongs to the operation that queued it.
+    #[test]
+    fn a_job_that_another_thread_runs_belongs_to_the_operation_that_queued_it() {
+        let root = root();
         let partitions = root.partitions().expect("it has partitions");
         let partition = partitions.open(PartitionKey::new("a"));
         let (ran, runs) = std::sync::mpsc::channel();

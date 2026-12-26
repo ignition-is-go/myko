@@ -935,12 +935,13 @@ fn a_long_command_makes_the_others_wait_once() {
     let options = StoreOptions { gap, ..NO_WAIT };
     let (store, control, path) = held::open("interrupted-once", options);
     let life = Life::on(store, control, path);
+    // The gap counts from here, however late the other thread starts.
+    let began = Instant::now();
     life.run("ann", "long", |ctx| {
         set(ctx, "a", 0);
         let store = Arc::clone(&life.store);
         let beside = held::spawn(move || {
             let persister = store.persister();
-            let began = Instant::now();
             for number in 0..20 {
                 let write = || persister.persist(note(&format!("n{number}"))).unwrap();
                 Operation::run(write).1.wait().unwrap();

@@ -1009,9 +1009,17 @@ impl Operations {
     fn end(&self, id: OperationId, wrote: bool, then: WhenStored) {
         let gate = &self.0;
         let mut state = gate.lock();
-        state.running.remove(&id);
+        let has_a_place = state.running.remove(&id).is_some();
         if gate.closing.load(Ordering::Acquire) {
             gate.moved.notify_all();
+        }
+        if wrote && !has_a_place {
+            // It tried, and each of its writes was refused at the call.
+            let why = state.may_queue().err();
+            drop(state);
+            let why = why.unwrap_or_else(|| CLOSED.to_owned());
+            then(Err(NotStored::Refused(why)));
+            return;
         }
         if !wrote && state.is_settled() {
             drop(state);
