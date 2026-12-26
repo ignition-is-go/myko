@@ -761,8 +761,8 @@ fn a_narrowing_drops_nothing_and_asks_for_less() -> Outcome {
     Ok(())
 }
 
-/// Anyone can sign a change for a principal of its own. That it waits for the
-/// founding of that principal is no reason to take the founding.
+/// Anyone can sign a change for a principal of its own. That is no reason to
+/// take the founding of that principal.
 #[test]
 fn a_change_that_waits_brings_no_founding_in() -> Outcome {
     let (mut w, [a, b]) = World::pair()?;
@@ -785,7 +785,7 @@ fn a_change_that_waits_brings_no_founding_in() -> Outcome {
         .forge_content(stranger, w.project, &Content::Change(Box::new(change)))?;
     assert_eq!(
         w.mesh.deliver(b, &stray)?,
-        Verdict::Pending(Awaiting::Founding(Root::Principal(id)))
+        Verdict::Refused(Refusal::NotTheStatedActor)
     );
     let founding = Delivery::Full(founding).encode();
     assert_eq!(

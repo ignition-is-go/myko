@@ -26,6 +26,7 @@ const GIVES: &str = "myko/walk/entries/1";
 const ANSWERS: &str = "myko/walk/named/1";
 const EXTENT: &str = "myko/walk/extent/1";
 const LABELS: &str = "myko/walk/labels/1";
+const TOLD: &str = "myko/walk/told/1";
 const NEWEST: &str = "myko/walk/newest/1";
 const PARTS: &str = "myko/walk/parts/1";
 const BOOKMARK: &str = "myko/walk/bookmark/3";
@@ -418,6 +419,68 @@ impl Extent {
     }
 }
 
+/// What a node was told of the first entries of a chain that it does not hold,
+/// from a source of the owner that holds `head` there.
+///
+/// A number says something of one branch alone. So what is said by number of an
+/// entry that is not held is kept with the entry that ends its branch, and
+/// explains no header that comes later. Of each part there is one number, so
+/// this does not grow with what is said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Told {
+    pub head: ChainHead,
+    /// The entries up to this one are outside the part.
+    pub outside: BTreeMap<Part, Sequence>,
+    /// The entries up to this one change no entity.
+    pub no_entity: Option<Sequence>,
+}
+
+impl Told {
+    #[must_use]
+    pub const fn of(head: ChainHead) -> Self {
+        Self {
+            head,
+            outside: BTreeMap::new(),
+            no_entity: None,
+        }
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer::new(TOLD);
+        write_heads(&mut writer, &[self.head]);
+        let outside: Vec<_> = self.outside.iter().collect();
+        writer.list(&outside, |writer, (part, upto)| {
+            part.write(writer);
+            writer.u64(upto.get());
+        });
+        writer.u64(self.no_entity.map_or(0, Sequence::get));
+        writer.finish()
+    }
+
+    /// Reads what [`Told::encode`] wrote.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let mut reader = Reader::new(bytes, TOLD)?;
+        let [head] = read_heads(&mut reader)?[..] else {
+            return Err(Malformed::Invalid("one entry ends a branch"));
+        };
+        let outside = reader.list("the parts", |reader| {
+            Ok((Part::read(reader)?, read_number(reader)?))
+        })?;
+        let no_entity = Sequence::new(reader.u64("a number")?);
+        reader.finish()?;
+        Ok(Self {
+            head,
+            outside: outside.into_iter().collect(),
+            no_entity,
+        })
+    }
+}
+
 /// What a change does to where things are: the entity it is of, and the one
 /// it places that entity in.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -773,8 +836,10 @@ pub enum Reply {
     },
     Named {
         entries: Vec<Vec<u8>>,
-        /// The last entry of each chain that the counts of numbers speak of.
-        /// They say something to an asker that has the same one there.
+        /// The last entry of each chain that the counts of numbers speak of, and
+        /// the one before the first of them. The source holds both in one line,
+        /// so an asker that has the same one there can tell of which branch the
+        /// numbers are.
         by: Vec<ChainHead>,
         /// For a part, by its place in the ask, the entries outside it.
         outside: Vec<(u64, Counts)>,
@@ -1084,6 +1149,25 @@ mod tests {
         assert_eq!(spots.outside(&chain, at(3), at(4)), Vec::new());
         spots.add_run(chain, at(8), Sequence::LAST, |_, _| false);
         assert_eq!(spots.outside(&chain, at(5), Sequence::LAST), whole(5, 6));
+    }
+
+    #[test]
+    fn what_was_told_of_a_chain_reads_back() -> Result<(), Malformed> {
+        let head = ChainHead {
+            chain: ChainId::LEAST,
+            number: at(9),
+            entry: EntryId::LEAST,
+        };
+        let none = Told::of(head);
+        let some = Told {
+            outside: BTreeMap::from([(Part::All, at(3)), (Part::Mine, at(9))]),
+            no_entity: Some(at(4)),
+            ..none.clone()
+        };
+        for told in [none, some] {
+            assert_eq!(Told::decode(&told.encode())?, told);
+        }
+        Ok(())
     }
 
     /// A bookmark reads back as it was written, and one that is further on is

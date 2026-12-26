@@ -8,12 +8,13 @@
 mod writers;
 
 use myko_entry::{
-    Ask, ChainHead, ChainId, Content, EntityRef, EntryId, Keypair, ListVersion, Part, Placing,
-    Receipt, Reply, Sequence, Signer as _, Subject, WallTime,
+    ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Keypair, Link,
+    ListVersion, NodeId, Opens, Part, Place, Placing, Receipt, Reply, Sequence, Signer as _,
+    Subject, WallTime,
 };
 use myko_journal::Journal as _;
 use myko_node::{End, Limits};
-use myko_proof_slice::{Outcome, Who, World, note};
+use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
 const ROOM: usize = 16_384;
@@ -332,7 +333,7 @@ fn what_a_slow_source_of_the_owner_said_is_not_asked_again() -> Outcome {
                 replies += 1;
             }
             match walk.end() {
-                Some(End::Slow { left }) => {
+                Some(End::Slow { left, .. }) => {
                     assert!(left < 60);
                     slow += 1;
                 }
@@ -433,5 +434,356 @@ fn two_things_said_of_a_run_explain_it_together() -> Outcome {
     assert_eq!(from.first(), Some(&1));
     assert!(from.len() > 1 && from.iter().skip(1).all(|from| *from == 3));
     assert_eq!(w.mesh.node(blank)?.gaps(&w.project, &one)?, []);
+    Ok(())
+}
+
+/// How many notes `who` keeps.
+fn count(w: &World, who: Who) -> Outcome<usize> {
+    Ok(w.mesh.node(who)?.journal().notes()?.len())
+}
+
+/// A node of the owner says something of a few numbers far apart with each
+/// reply, in one walk after another. The numbers come from a receipt, so there
+/// are always more. What is kept of them does not grow with what is said.
+#[test]
+fn what_is_kept_of_numbers_that_are_written_does_not_grow() -> Outcome {
+    for (outside_is_said, label_is_said) in [(true, false), (false, true), (true, true)] {
+        let (mut w, [a, b]) = World::pair()?;
+        let start = EntityRef {
+            ty: note().plain(),
+            id: "a".into(),
+        };
+        w.mesh.write(a, w.project, "a", "title", b"one")?;
+        w.mesh.node_mut(b)?.want(w.project, [Part::Under(start)])?;
+        w.mesh.walk(a, b, w.project)?;
+        let far = ChainHead {
+            chain: ChainId::of(&Keypair::from_seed(&[5; 32]).public(), &w.project),
+            number: Sequence::new(1 << 62).ok_or("a number")?,
+            entry: EntryId::LEAST,
+        };
+        let signer = w.mesh.node(a)?.id();
+        let receipt = Receipt::new(w.owner, ListVersion::FIRST, signer, vec![far], WallTime(1));
+        let receipt = Content::Receipt(receipt.ok_or("one head")?);
+        let receipt = w.mesh.forge_content(a, w.project, &receipt)?;
+        w.mesh.deliver(a, &receipt)?;
+        w.mesh.relay(a, b, &receipt.header().chain(), None)?;
+        let source = w.mesh.node(a)?.key();
+        let (notes, bytes) = (count(&w, b)?, noted(&w, b)?);
+        let mut said = 0;
+        for _ in 0..6 {
+            let node = w.mesh.node_mut(b)?;
+            let mut walk = node.walk_within(w.project, source, FEW)?;
+            while let Some(ask) = node.ask(&mut walk, ROOM)? {
+                let reply = match Ask::decode(&ask)? {
+                    Ask::Entries { .. } => Reply::Entries {
+                        entries: Vec::new(),
+                        walked: Vec::new(),
+                        heads: Vec::new(),
+                        more: false,
+                    },
+                    Ask::Named { .. } => {
+                        // Among them the first that was asked about.
+                        let mut counts = vec![(0, 0)];
+                        for _ in 0..50 {
+                            said += 1;
+                            counts.push((2 * said, 2 * said));
+                        }
+                        let every = (0..4).map(|part| (part, counts.clone()));
+                        Reply::Named {
+                            entries: Vec::new(),
+                            by: vec![far],
+                            outside: every.filter(|_| outside_is_said).collect(),
+                            labels: if label_is_said {
+                                vec![(None, counts)]
+                            } else {
+                                Vec::new()
+                            },
+                            done: 1,
+                        }
+                    }
+                };
+                node.take_reply(&mut walk, &reply.encode())?;
+            }
+            let more = (count(&w, b)? - notes, noted(&w, b)?.saturating_sub(bytes));
+            assert!(more.0 <= 1 && more.1 < 1_000, "{more:?}");
+        }
+        assert!(said > 1_000);
+    }
+    Ok(())
+}
+
+/// A change signed with the key of `writer` at `place`.
+fn branch(w: &World, writer: &Writer, by: Who, place: Place, value: &[u8]) -> Outcome<Entry> {
+    let mut change = w.mesh.change(by, w.owner, relaxed("a", "title", value)?)?;
+    change.writer = NodeId::of_first_key(&writer.key.public());
+    change.by = ActsBy::Statement(writer.grant);
+    let content = Content::Change(Box::new(change));
+    w.mesh.forge_with_key(&writer.key, by, place, &content)
+}
+
+/// A writer signs two branches of its chain. The node of the owner holds one,
+/// which is nothing to the asker, and names its end in a receipt. The asker is
+/// given the headers of the other one, which changes what it wants. What is said
+/// by number of the first branch explains no header of the second, in whatever
+/// order they come. Once the source holds the second branch as well, the gap is
+/// closed.
+#[test]
+fn what_is_said_by_number_is_said_of_one_branch() -> Outcome {
+    for headers_first in [false, true] {
+        // How many entries the two branches share.
+        for shared in [0, 2] {
+            let (mut w, [a, b]) = World::pair()?;
+            let liar = guest(&mut w, a, "liar")?;
+            let one = Part::subject(&note(), &Subject::Entity("a".into()));
+            w.mesh.write(a, w.project, "a", "title", b"one")?;
+            w.mesh.node_mut(b)?.want(w.project, [one.clone()])?;
+            let mut writer = Writer::new(&mut w, a, 9)?;
+            w.mesh.walk(a, b, w.project)?;
+            let grant = w.mesh.node(a)?.journal().entry(&writer.grant)?;
+            let grant = grant.ok_or("the grant")?.durable().clone().stored_bytes();
+            w.mesh.node_mut(b)?.receive(&grant)?;
+            for _ in 0..shared {
+                writer.write(&mut w, &[a], "z")?;
+            }
+            let mut place = match &writer.last {
+                None => Place::First {
+                    key: writer.key.public(),
+                    opens: Opens::Under(w.project),
+                },
+                Some(last) => Place::Next(Link::after(&head_of(last)?).ok_or("a number")?),
+            };
+            let mut other = Vec::new();
+            for value in [b"two", b"six"] {
+                let entry = branch(&w, &writer, a, place, value)?;
+                place = Place::Next(Link::after(&head_of(&entry)?).ok_or("a number")?);
+                other.push(entry);
+            }
+            for _ in 0..4 {
+                writer.write(&mut w, &[a], "z")?;
+            }
+            let receipt = w.mesh.receipt(a, w.project)?;
+            let give = |w: &mut World| -> Outcome {
+                let source = w.mesh.node(liar)?.key();
+                let node = w.mesh.node_mut(b)?;
+                let mut walk = node.walk(w.project, source)?;
+                let mut entries: Vec<_> = other
+                    .iter()
+                    .map(|entry| Delivery::Withheld(entry.header().clone()).encode())
+                    .collect();
+                while let Some(ask) = node.ask(&mut walk, ROOM)? {
+                    let reply = match Ask::decode(&ask)? {
+                        Ask::Entries { .. } => Reply::Entries {
+                            entries: std::mem::take(&mut entries),
+                            walked: Vec::new(),
+                            heads: Vec::new(),
+                            more: false,
+                        },
+                        Ask::Named { .. } => Reply::Named {
+                            entries: Vec::new(),
+                            by: Vec::new(),
+                            outside: Vec::new(),
+                            labels: Vec::new(),
+                            done: u64::MAX,
+                        },
+                    };
+                    node.take_reply(&mut walk, &reply.encode())?;
+                }
+                Ok(())
+            };
+            let hold = |w: &World| -> Outcome<usize> {
+                let journal = w.mesh.node(b)?.journal();
+                let ids: Vec<_> = other.iter().map(|entry| entry.header().id()).collect();
+                Ok(journal
+                    .records()
+                    .filter(|record| ids.contains(&record.header().id()))
+                    .count())
+            };
+            let name = format!("headers first {headers_first}, {shared} shared");
+            if headers_first {
+                give(&mut w)?;
+            }
+            w.mesh.walk(a, b, w.project)?;
+            w.mesh.relay(a, b, &receipt.header().chain(), None)?;
+            w.mesh.walk(a, b, w.project)?;
+            if !headers_first {
+                give(&mut w)?;
+            }
+            for _ in 0..2 {
+                w.mesh.walk(a, b, w.project)?;
+                let gaps = w.mesh.node(b)?.gaps(&w.project, &one)?;
+                assert!(hold(&w)? == 0 || !gaps.is_empty(), "{name}");
+                w.mesh.restart(b)?;
+            }
+            // An honest source that has it closes the gap.
+            for entry in &other {
+                w.mesh.deliver(a, entry)?;
+            }
+            for _ in 0..2 {
+                w.mesh.walk(a, b, w.project)?;
+            }
+            let gaps = w.mesh.node(b)?.gaps(&w.project, &one)?;
+            assert_eq!(gaps, [], "{name}");
+        }
+    }
+    Ok(())
+}
+
+/// An honest node of the owner with little room, a receipt that names a long
+/// chain, and few replies that may bring nothing. The end of each walk says
+/// whether the next one with the same limits comes further, and that is so.
+#[test]
+fn a_slow_end_says_whether_the_next_walk_comes_further() -> Outcome {
+    for (follows, is_guest) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut w, [a, b]) = World::pair()?;
+        let asker = if is_guest {
+            let asker = w.mesh.start("asker")?;
+            w.join(asker)?;
+            w.mesh.grant(a, w.project, asker, "a")?;
+            asker
+        } else {
+            b
+        };
+        let part = if follows {
+            Part::Under(EntityRef {
+                ty: note().plain(),
+                id: "a".into(),
+            })
+        } else {
+            Part::subject(&note(), &Subject::Entity("a".into()))
+        };
+        w.mesh.node_mut(asker)?.want(w.project, [part])?;
+        let mut writer = Writer::new(&mut w, a, 9)?;
+        w.mesh.walk(a, asker, w.project)?;
+        for _ in 0..40 {
+            writer.write(&mut w, &[a], "z")?;
+        }
+        let receipt = w.mesh.receipt(a, w.project)?;
+        w.mesh.deliver(asker, &receipt)?;
+        let source = w.mesh.node(a)?.key();
+        let few = Limits {
+            idle: 2,
+            ..Limits::default()
+        };
+        let name = format!("follows {follows}, a guest {is_guest}");
+        let mut before: Option<(u64, bool)> = None;
+        let mut walks = 0;
+        let end = loop {
+            walks += 1;
+            assert!(walks < 60, "{name}: no end");
+            let mut walk = w.mesh.node(asker)?.walk_within(w.project, source, few)?;
+            while w.mesh.step(&mut walk, a, asker, 1, |_| ())?.is_some() {}
+            let Some(End::Slow {
+                passed,
+                left,
+                is_noted,
+            }) = walk.end()
+            else {
+                break walk.end();
+            };
+            assert!(passed > 0 && passed <= few.idle + 1, "{name}: {passed}");
+            if let Some((was, true)) = before {
+                assert!(left < was, "{name}: {left} of {was}");
+            }
+            if let Some((was, false)) = before {
+                assert_eq!(left, was, "{name}");
+                break walk.end();
+            }
+            before = Some((left, is_noted));
+        };
+        // One that follows an entity by a grant is not told what each entry
+        // changes. So nothing can be noted, and a higher limit helps.
+        if follows && is_guest {
+            let Some(End::Slow {
+                left,
+                is_noted: false,
+                ..
+            }) = end
+            else {
+                return Err(format!("{name}: {end:?}").into());
+            };
+            let more = Limits {
+                idle: left + few.idle + 1,
+                ..few
+            };
+            let mut walk = w.mesh.node(asker)?.walk_within(w.project, source, more)?;
+            while w.mesh.step(&mut walk, a, asker, 1, |_| ())?.is_some() {}
+            assert_eq!(walk.end(), Some(End::Through), "{name}");
+        } else {
+            assert_eq!(end, Some(End::Through), "{name}");
+            assert_eq!(w.mesh.node(asker)?.missing(&w.project)?, [], "{name}");
+        }
+    }
+    Ok(())
+}
+
+/// A source says of a run that it is outside one of two parts. The next walk
+/// asks about the run from its start, since the other part was not told of.
+#[test]
+fn a_run_is_asked_about_from_the_part_that_was_told_least() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let [one, two] = ["a", "b"].map(|id| Part::subject(&note(), &Subject::Entity(id.into())));
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    w.mesh
+        .node_mut(b)?
+        .want(w.project, [one.clone(), two.clone()])?;
+    let mut writer = Writer::new(&mut w, a, 9)?;
+    w.mesh.walk(a, b, w.project)?;
+    for _ in 0..4 {
+        writer.write(&mut w, &[a], "z")?;
+    }
+    let receipt = w.mesh.receipt(a, w.project)?;
+    w.mesh.relay(a, b, &receipt.header().chain(), None)?;
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(b)?.walk(w.project, source)?;
+    let half = |ask: &Ask, reply: &mut Reply| {
+        if let (Ask::Named { parts, .. }, Reply::Named { outside, .. }) = (ask, reply) {
+            outside.retain(|(place, _)| {
+                let part = usize::try_from(*place).ok().and_then(|at| parts.get(at));
+                part != Some(&two)
+            });
+        }
+    };
+    while w
+        .mesh
+        .step_changed(&mut walk, a, b, ROOM, |_| (), half)?
+        .is_some()
+    {}
+    assert_eq!(w.mesh.node(b)?.gaps(&w.project, &one)?, []);
+    assert!(!w.mesh.node(b)?.gaps(&w.project, &two)?.is_empty());
+    w.mesh.walk(a, b, w.project)?;
+    assert_eq!(w.mesh.node(b)?.gaps(&w.project, &two)?, []);
+    Ok(())
+}
+
+/// A source that is no node of the owner explains no header. With the least room
+/// it gets past one that is held with each reply. That is a step each time, so
+/// few replies that may bring nothing are enough.
+#[test]
+fn to_get_past_a_header_that_is_held_is_a_step() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let other = guest(&mut w, a, "other")?;
+    let one = Part::subject(&note(), &Subject::Entity("a".into()));
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    let mut writer = Writer::new(&mut w, a, 9)?;
+    for _ in 0..30 {
+        writer.write(&mut w, &[a], "z")?;
+    }
+    w.mesh.node_mut(other)?.want(w.project, [Part::All])?;
+    w.mesh.walk(a, other, w.project)?;
+    w.mesh.node_mut(b)?.want(w.project, [one.clone()])?;
+    w.mesh.walk(other, b, w.project)?;
+    assert!(!w.mesh.node(b)?.gaps(&w.project, &one)?.is_empty());
+    let few = Limits {
+        idle: 3,
+        ..Limits::default()
+    };
+    let source = w.mesh.node(other)?.key();
+    let mut walk = w.mesh.node(b)?.walk_within(w.project, source, few)?;
+    let mut replies = 0;
+    while w.mesh.step(&mut walk, other, b, 1, |_| ())?.is_some() {
+        replies += 1;
+    }
+    assert!(replies > 30, "{replies}");
+    assert_eq!(walk.end(), Some(End::Through));
     Ok(())
 }

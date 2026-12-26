@@ -143,10 +143,15 @@ fn a_far_number_is_not_walked_to_one_by_one() -> Outcome {
         };
         node.take_reply(&mut walk, &reply.encode())?;
     }
-    // One that has little room does the same, so no fault is named. No limit is
-    // named either, since none is high enough.
-    let left = (1 << 60) - u64::from(asks) + 1;
-    assert_eq!(walk.end(), Some(End::Slow { left }));
+    // One that has little room does the same, so no fault is named. Nothing was
+    // said for the next walk, so it comes no further.
+    let passed = u64::from(asks) - 1;
+    let end = End::Slow {
+        passed,
+        left: (1 << 60) - passed,
+        is_noted: false,
+    };
+    assert_eq!(walk.end(), Some(end));
     Ok(())
 }
 
@@ -1246,7 +1251,7 @@ fn a_slow_source_is_not_at_fault() -> Outcome {
                 assert!(walks < 500, "the walks do not come to an end");
                 match walk_slowly(&mut w, [b, honest], limits, 90, cut)?.1 {
                     // This source is known to be honest, so more replies help.
-                    Some(End::Slow { left }) => {
+                    Some(End::Slow { left, .. }) => {
                         assert!(left > 0 && left <= u64::try_from(count)?);
                         limits.idle = 2 * limits.idle + 1;
                         grown += 1;
@@ -1265,12 +1270,13 @@ fn a_slow_source_is_not_at_fault() -> Outcome {
 }
 
 /// What the limits that a caller gets by default leave a slow source. Below
-/// about 200 bytes for a reply it gets through one entry with each.
+/// about 400 bytes for a reply it gets through one entry with each. Of these 200
+/// name the last entry that it speaks of, and 200 the one before the first.
 #[test]
 fn by_default_only_a_source_with_hardly_any_room_is_too_slow() -> Outcome {
     let (mut w, b, honest) = far_ahead(1_100)?;
     let disk = w.mesh.snapshot(b)?;
-    for (room, is_slow) in [(90, true), (200, true), (210, false), (16_384, false)] {
+    for (room, is_slow) in [(90, true), (390, true), (400, false), (16_384, false)] {
         w.mesh.roll_back(b, disk.clone())?;
         let limits = Limits::default();
         let (replies, end) = walk_slowly(&mut w, [b, honest], limits, room, usize::MAX)?;

@@ -379,7 +379,7 @@ impl Case {
                     tally.grown = tally.grown.max(walks);
                 }
                 // The source is known to be honest here, so more replies help.
-                Some(End::Slow { left }) => {
+                Some(End::Slow { left, .. }) => {
                     if left == 0 {
                         return Err("it was slow, and nothing was left to ask".into());
                     }

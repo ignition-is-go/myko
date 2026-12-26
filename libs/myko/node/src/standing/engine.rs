@@ -1693,6 +1693,29 @@ impl Engine {
         (stated.root != kept.root).then_some(named)
     }
 
+    /// Whether `kept`, which is judged so, is an offer that was refused by what
+    /// the founding of the lender says. That is of another root, and nothing here
+    /// names the lender but the offer. A node without that founding waits.
+    pub(crate) fn is_refused_by_lender(kept: &Kept, verdict: &Verdict) -> bool {
+        matches!(
+            verdict,
+            Verdict::Refused(Refusal::NotTheirStatement | Refusal::NotTheirNode)
+        ) && matches!(kept.statement(), Some(Statement::Lending(_)))
+    }
+
+    /// Whether the owner of the root accepted the offer `id`, which waits here.
+    /// Then this root names the lender. The signer of an acceptance is checked
+    /// before the offer is read.
+    pub(crate) fn is_taken_up(&self, id: &EntryId) -> bool {
+        let waits = Verdict::Pending(Awaiting::Statement(*id));
+        let mut waiting = self.waits.get(&Asked::Entry(*id)).into_iter().flatten();
+        waiting.any(|half| {
+            let kept = self.facts.kept.get(half).and_then(Kept::statement);
+            matches!(kept, Some(Statement::LendingAccepted(accepted)) if accepted.lending == *id)
+                && self.standing(half).is_some_and(|now| now.verdict == waits)
+        })
+    }
+
     /// The entries under `root` of which [`Engine::elsewhere`] says that.
     pub(crate) fn crossed(&self, root: &Root) -> impl Iterator<Item = &EntryId> {
         self.crossed.get(root).into_iter().flatten()
@@ -1717,12 +1740,13 @@ impl Engine {
 
     /// Whether this node takes the founding of `root` for what it holds under
     /// `of`, or under any root: the founding of a thing that `root` owns waits
-    /// for it, or an offer that was taken, or a permitted grant names the
-    /// principal it founds.
+    /// for it, or an offer that was taken up, or a permitted grant names the
+    /// principal it founds. With `is_invited` this node was told to copy
+    /// `root`, and then an offer from there is enough.
     ///
     /// Any key can sign an entry that names a principal, so nothing else that
     /// waits brings a founding in.
-    pub(crate) fn awaits_founding(&self, root: &Root, of: Option<&Root>) -> bool {
+    pub(crate) fn awaits_founding(&self, root: &Root, of: Option<&Root>, is_invited: bool) -> bool {
         let is_granted = |id| {
             let roots = self.facts.granting.get(id);
             roots.is_some_and(|roots| of.is_none_or(|of| roots.contains(of)))
@@ -1736,7 +1760,9 @@ impl Engine {
                 .filter_map(|id| self.facts.kept.get(id))
                 .filter(|kept| of.is_none_or(|of| kept.root == *of))
                 .any(|kept| {
-                    kept.founds.is_some() || matches!(kept.statement(), Some(Statement::Lending(_)))
+                    kept.founds.is_some()
+                        || matches!(kept.statement(), Some(Statement::Lending(_)))
+                            && (is_invited || self.is_taken_up(&kept.id))
                 })
     }
 

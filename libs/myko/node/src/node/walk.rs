@@ -113,7 +113,7 @@ use std::{
 
 use myko_entry::{
     Bookmark, ChainHead, ChainId, Change, Content, EntityRef, EntryId, Extent, Malformed, Part,
-    PublicKey, Root, RuleSet, Scope, Sequence, Signer, Spots, Statement, Subject, TypeName,
+    PublicKey, Root, RuleSet, Scope, Sequence, Signer, Spots, Statement, Subject, Told, TypeName,
     decode_labels,
 };
 use myko_journal::{Journal, JournalError, Note, NoteEdit};
@@ -121,7 +121,7 @@ use myko_journal::{Journal, JournalError, Note, NoteEdit};
 use self::facts::Labels;
 use super::Node;
 use crate::{
-    standing::{Body, Kept, engine::Right},
+    standing::{Body, Kept, engine::Right, votes},
     verdict::{Awaiting, Verdict},
 };
 
@@ -252,14 +252,24 @@ pub enum End {
     ///
     /// Two causes look the same from here. The source has so little room for a
     /// reply that it gets no further with one. Or it does not answer as it
-    /// should, and then no limit is high enough. So this names neither a fault
-    /// nor a limit. Ask another source, or give longer replies room. What a node
-    /// of the owner said is noted, so one more walk from it goes on from there.
+    /// should, and then no limit is high enough. So this names no fault.
     Slow {
-        /// How many of the numbers that were asked about the source did not get
+        /// How many of those numbers the source got through in such replies.
+        passed: u64,
+        /// How many of the numbers that were asked about it did not get
         /// through. Whoever wrote the receipt chose how many there are, so it
         /// may be far more than there are entries.
         left: u64,
+        /// Whether the next walk begins to ask further on than this one did, by
+        /// what a node of the owner said. Then walks with the same limits come
+        /// to the end.
+        ///
+        /// If not, the next walk with the same limits comes as far as this one.
+        /// What helps is a higher [`Limits::idle`], above `left`, or more room
+        /// for each reply. So it is with a source that is not believed, and with
+        /// a part of which nothing can be noted, as when a node follows an
+        /// entity and may not be told what each entry changes.
+        is_noted: bool,
     },
     /// The source does not answer as a node does. Another one is worth
     /// asking.
@@ -359,8 +369,12 @@ pub struct Walk {
     walked: Option<BTreeSet<Part>>,
     /// The replies so far that brought nothing.
     spent: u64,
-    /// Whether one of them got through a part of a run and of nothing else.
-    is_slow: bool,
+    /// The numbers that they got through when they got through a part of a run
+    /// and of nothing else. `None` when none did.
+    slow: Option<u64>,
+    /// Whether the next walk asks about fewer of the numbers that receipts name,
+    /// by what this one was told.
+    is_noted: bool,
     /// What the replies so far came to.
     tally: Tally,
     /// The bytes that this node still keeps of the source without believing
@@ -467,6 +481,9 @@ pub(super) struct Walks {
     given: BTreeMap<Root, BTreeSet<ChainId>>,
     /// Which entity the headers change, as nodes on the owner's list said.
     labels: BTreeMap<Root, Labels>,
+    /// What those said of the first entries of a chain that a receipt names and
+    /// this node does not hold.
+    told: BTreeMap<Root, BTreeMap<ChainId, Told>>,
     /// Where the walks go on that did not come to their end, by the source.
     bookmarks: BTreeMap<Root, BTreeMap<PublicKey, Bookmark>>,
     /// What each source gave that was not believed when it came.
@@ -556,6 +573,7 @@ const LABELS: u8 = b'l';
 const BOOKMARK: u8 = b'b';
 const CHARGED: u8 = b'c';
 const LEFT_OUT: u8 = b'o';
+const TOLD: u8 = b't';
 
 const fn keep(name: Vec<u8>, value: Vec<u8>) -> NoteEdit {
     NoteEdit::Keep(Note { name, value })
@@ -618,6 +636,11 @@ fn read_note(walks: &mut Walks, key: &[u8], value: &[u8]) -> Result<(), Malforme
             let chain = ChainId::parse(chain)?;
             let left = LeftOut::decode(chain, value).ok_or_else(unknown)?;
             walks.left_out.entry(root).or_default().insert(chain, left);
+        }
+        TOLD => {
+            let told = Told::decode(value)?;
+            let by_chain = walks.told.entry(root).or_default();
+            by_chain.insert(told.head.chain, told);
         }
         LABELS => {
             let labels = walks.labels.entry(root).or_default();
@@ -719,13 +742,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Whether `kept` waits for a statement that this node was not shown, and
     /// is itself about that statement alone, as a removal is. It can decide
     /// nothing but changes that rest on the same statement, and each of those
-    /// waits too.
+    /// waits too. So it is with an offer that nobody took up.
     fn waits_harmlessly(&self, kept: &Kept) -> bool {
+        let is_offer = matches!(kept.statement(), Some(Statement::Lending(_)));
         kept.statement().is_some()
             && self
                 .engine
                 .standing(&kept.id)
-                .is_some_and(|now| matches!(now.verdict, Verdict::Pending(Awaiting::Statement(_))))
+                .is_some_and(|now| match now.verdict {
+                    Verdict::Pending(Awaiting::Statement(_)) => true,
+                    Verdict::Pending(Awaiting::Founding(_)) => {
+                        is_offer && !self.is_wanted_offer(kept)
+                    }
+                    _ => false,
+                })
     }
 
     /// Whether this node keeps entries under `root`: it founded it, or it was
@@ -752,13 +782,31 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// offer is taken when this node was told to copy the lender's root, as
     /// when a person takes up an invitation, or when a node of the owner gave
     /// it in a walk.
+    ///
+    /// Once the lender's founding is here, one that no node of the lender signed
+    /// is an offer that nobody asked for. Else any source could learn whose root
+    /// this node copies, by naming that person as the lender.
     pub(super) fn uninvited(&self, kept: &Kept) -> Option<Root> {
         let Some(Statement::Lending(lending)) = kept.statement() else {
             return None;
         };
         let lender = Root::Principal(lending.lender);
         let is_given = self.is_given(&kept.root, &kept.chain);
-        (!is_given && kept.key != self.key() && !self.is_copied(&lender)).then_some(lender)
+        let is_theirs = || {
+            let founding = self.engine.principal(&lending.lender);
+            founding.is_none_or(|founding| votes(&founding.nodes, &kept.key))
+        };
+        let is_invited = || self.is_copied(&lender) && is_theirs();
+        (!is_given && kept.key != self.key() && !is_invited()).then_some(lender)
+    }
+
+    /// Whether the offer `kept` is worth a question about its lender: the owner
+    /// of this root took it up, or this node was told to copy the lender's root.
+    /// Else nothing but the offer names the lender, and it lets nobody act.
+    fn is_wanted_offer(&self, kept: &Kept) -> bool {
+        matches!(kept.statement(), Some(Statement::Lending(lending))
+            if self.is_copied(&Root::Principal(lending.lender))
+                || self.engine.is_taken_up(&kept.id))
     }
 
     /// The chains whose entries can change an answer: those whose signer
@@ -928,7 +976,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.engine
                 .reported(root)
                 .filter(|head| {
-                    !self.is_here(root, &head.entry) && !self.is_told_of(root, &spots, head)
+                    !self.is_here(root, &head.entry) && !self.is_told_of(root, part, head)
                 })
                 .map(|head| Gap::Behind(*head)),
         );

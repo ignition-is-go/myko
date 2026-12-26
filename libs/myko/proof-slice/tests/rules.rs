@@ -232,9 +232,23 @@ fn a_change_for_another_principal_is_not_judged_as_designation() -> Outcome {
         w.mesh.deliver(peer, &forged)?,
         Verdict::Refused(Refusal::NamesNoGrant)
     );
-    // One that names a grant waits for that principal's founding.
+    // One that names a grant is judged by what the grant says first. The founding
+    // of the principal is not asked for.
     let [_, named] = w.foundings.clone();
     let change = w.mesh.change_as(writer, other, &named, draft)?;
+    let forged = w
+        .mesh
+        .forge_content(writer, w.project, &Content::Change(Box::new(change)))?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Refused(Refusal::NotAStatement)
+    );
+    // With a grant to that principal it waits for who the principal is.
+    let grant = w.mesh.grant_type(writer, w.project, other, &note())?;
+    w.mesh.deliver(peer, &grant)?;
+    let change = w
+        .mesh
+        .change_as(writer, other, &grant, relaxed("note", "t", b"y")?)?;
     let forged = w
         .mesh
         .forge_content(writer, w.project, &Content::Change(Box::new(change)))?;

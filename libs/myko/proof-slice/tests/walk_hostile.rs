@@ -13,11 +13,14 @@
 //!
 //! The asker also holds entries of another root, and a twin of it holds the same
 //! but for those. Both are given the same replies, and the source draws some of
-//! what it gives and names from the other root. Every ask of the two is the same
+//! what it gives and names from the other root. It also names a person that the
+//! asker knows by the person's own root, in changes, grants, offers and
+//! foundings. Every ask of the two is the same
 //! to the byte, and each walk ends the same, so neither tells anything of what
 //! the asker holds there. A grant under the other root waits for a person's
-//! founding, which the source has. The one thing that is open is left out: the
-//! asker does not hold the founding of a person that this root names.
+//! founding, which the source has. The one thing that is open is left out. No
+//! entry that counts under this root names a person whose founding the asker
+//! holds by another one.
 //!
 //! After each walk others ask the two for what they hold, and draw what they ask
 //! in the same way. Every answer of the two is the same to the byte.
@@ -40,9 +43,10 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Grant,
-    Holder, Keypair, Link, ListVersion, NodeId, NodeKey, Opens, Part, Place, Placing, Receipt,
-    Removal, Removed, Reply, Root, Scope, Sequence, Signer as _, Statement, Subject, WallTime,
+    Access, ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId,
+    FoundThing, Grant, Holder, Keypair, Lending, Link, ListVersion, NodeId, NodeKey, Opens, Part,
+    Place, Placing, PrincipalId, Receipt, Removal, Removed, Reply, Root, Scope, Sequence,
+    Signer as _, Statement, Subject, WallTime,
 };
 use myko_journal::Journal as _;
 use myko_node::{End, Fault, Gap, Limits, Verdict, Walk};
@@ -191,6 +195,9 @@ struct Case {
     foreign: Vec<Entry>,
     /// The founding of a person that only the other root waits for.
     person: Entry,
+    /// A person whom this root says nothing of and the asker knows by their own
+    /// root, and their node, which may read here.
+    friend: (Who, PrincipalId),
     /// Whether the asker knew of both removals before it met the source.
     has_removals: bool,
     /// The chain of the reader, once it may write.
@@ -230,6 +237,7 @@ impl Case {
         w.mesh.node_mut(spare)?.want(root, [Part::All])?;
         let mut writer = Writer::new(&mut w, honest, 1)?;
         let hostile = guest(&mut w, honest, "hostile")?;
+        let friend = guest(&mut w, honest, "friend")?;
         let reader = guest(&mut w, honest, "reader")?;
         // Two that had the right to write and lost it.
         let (former, helper) = (w.mesh.start("former")?, w.mesh.start("helper")?);
@@ -346,9 +354,14 @@ impl Case {
             .mesh
             .found_principal(of_person, &[(of_person, EVERY_ROLE)])?;
         foreign.push(w.mesh.grant_type(honest, other, person, &note())?);
+        let (known, known_founding) = w.mesh.found_principal(friend, &[(friend, EVERY_ROLE)])?;
+        foreign.push(known_founding);
         let disk = w.mesh.snapshot(asker)?;
         let twin = w.mesh.blank_twin(asker)?;
         w.mesh.roll_back(twin, disk)?;
+        w.mesh
+            .node_mut(asker)?
+            .want(Root::Principal(known), [Part::All])?;
         w.mesh.node_mut(asker)?.want(other, [Part::All])?;
         for entry in &foreign {
             // Of some it holds the header alone.
@@ -396,6 +409,7 @@ impl Case {
         Ok(Self {
             source,
             person: person_founding,
+            friend: (friend, known),
             known: truth
                 .iter()
                 .map(|entry| entry.header().id())
@@ -427,7 +441,34 @@ impl Case {
             self.dice.pick(&self.truth)?.header().id()
         };
         let node = NodeId::of_first_key(&key.public());
-        Ok(match self.dice.below(6) {
+        let someone = if self.dice.chance(70) {
+            self.friend.1
+        } else {
+            self.w.owner
+        };
+        Ok(match self.dice.below(9) {
+            6 => Content::Statement(Box::new(Statement::Lending(Lending {
+                lender: someone,
+                node: if self.dice.chance(70) {
+                    node
+                } else {
+                    self.w.mesh.node(self.friend.0)?.id()
+                },
+                borrower: self.w.owner,
+                not_before: None,
+                not_after: None,
+            }))),
+            7 => Content::Statement(Box::new(Statement::Grant(Grant {
+                holder: Holder::Principal(someone),
+                access: Access::Write,
+                scope: Scope::Root,
+                not_before: None,
+                not_after: None,
+            }))),
+            8 => Content::FoundThing(FoundThing {
+                owner: someone,
+                ty: note(),
+            }),
             0 => {
                 let endpoint = Some(format!("{}", self.dice.below(9)).into());
                 Content::Statement(Box::new(Statement::NodeKey(NodeKey {
@@ -444,7 +485,12 @@ impl Case {
                 not_after: None,
             }))),
             2 => {
-                let removal = Removal::new(Removed::Statement(some), Vec::new());
+                let last = if self.dice.chance(50) {
+                    vec![self.head()?]
+                } else {
+                    Vec::new()
+                };
+                let removal = Removal::new(Removed::Statement(some), last);
                 let removal = removal.ok_or("a removal")?;
                 Content::Statement(Box::new(Statement::Removal(removal)))
             }
@@ -459,7 +505,10 @@ impl Case {
                 let draft = relaxed(id, "title", b"mine")?;
                 let mut change = self.w.mesh.change(self.hostile, self.w.owner, draft)?;
                 change.writer = node;
-                change.by = if self.dice.chance(80) {
+                if self.dice.chance(40) {
+                    change.made_for = someone;
+                }
+                change.by = if self.dice.chance(60) {
                     ActsBy::Statement(some)
                 } else {
                     let list = ListVersion::FIRST;
@@ -836,7 +885,9 @@ impl Case {
     /// The asker and its twin give the same answer to whoever asks.
     fn check_answers(&mut self, tally: &mut Tally) -> Outcome {
         for _ in 0..6 {
-            let who = self.dice.pick(&[self.honest, self.reader, self.hostile])?;
+            let who = self
+                .dice
+                .pick(&[self.honest, self.reader, self.hostile, self.friend.0])?;
             let key = self.w.mesh.node(who)?.key();
             let ask = self.ask()?.encode();
             let space = self.dice.pick(&[1, 900, 100_000])?;

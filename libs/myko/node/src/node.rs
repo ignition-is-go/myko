@@ -1355,7 +1355,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let root = opening.1;
         if self.engine.kept(&header.id()).is_none()
             && !self.is_copied(&root)
-            && !(header.founds() == Some(root) && self.engine.awaits_founding(&root, None))
+            && !(header.founds() == Some(root) && self.engine.awaits_founding(&root, None, false))
         {
             return Ok(Some(Verdict::NotCopied(root)));
         }

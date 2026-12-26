@@ -230,9 +230,11 @@ fn a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borr
         Verdict::Refused(Refusal::Misplaced)
     );
     let not_the_lender = forged(&w, stranger, under_borrower, lending(&w, lent)?)?;
+    // Nobody asked for an offer that no node of the lender signed. So it is not
+    // kept, and what becomes of it does not tell that the lender is known.
     assert_eq!(
         w.mesh.deliver(other, &not_the_lender)?,
-        Verdict::Refused(Refusal::NotTheirStatement)
+        Verdict::NotCopied(Root::Principal(w.owner))
     );
     let not_its_node = forged(&w, lent, under_borrower, lending(&w, stranger)?)?;
     // The lent node keeps what its key signed, so its next entry follows.

@@ -750,20 +750,24 @@ fn permit_change<V: View>(
             }
         }
         ActsBy::Grant { grant, .. } => {
+            // NOTE(ts): what this root says comes first, and then who that is.
+            // Any key can sign a change that names a person. If their founding
+            // was read before a grant here names them, what becomes of the
+            // change would tell that it is held.
+            let Statement::Grant(grant) = named(view, grant, root)? else {
+                return refused(Refusal::NotAStatement);
+            };
+            if grant.holder != Holder::Principal(change.made_for) {
+                return refused(Refusal::NotTheStatedActor);
+            }
+            covers(grant)?;
             let theirs = principal(view, &change.made_for).ok_or(Verdict::Pending(
                 Awaiting::Founding(Root::Principal(change.made_for)),
             ))?;
-            if !designated_as(&theirs.nodes, &change.writer, key) {
-                return refused(Refusal::NotDesignated);
-            }
-            match named(view, grant, root)? {
-                Statement::Grant(grant) => {
-                    if grant.holder != Holder::Principal(change.made_for) {
-                        return refused(Refusal::NotTheStatedActor);
-                    }
-                    covers(grant)
-                }
-                _ => refused(Refusal::NotAStatement),
+            if designated_as(&theirs.nodes, &change.writer, key) {
+                Ok(())
+            } else {
+                refused(Refusal::NotDesignated)
             }
         }
         ActsBy::Statement(id) => {
@@ -1027,10 +1031,10 @@ fn before_it_ends<V: View>(
     if removal_waits == Some(None) {
         return None;
     }
-    let Some(half) = view.kept(&removed) else {
+    let Some(half) = view.kept(&removed).filter(|it| it.root == removal.root) else {
         return removal_waits.flatten().or(Some(removed));
     };
-    if half.root != removal.root || !votes(owner.nodes, &half.key) {
+    if !votes(owner.nodes, &half.key) {
         return None;
     }
     let accepts = matches!(
@@ -1061,7 +1065,9 @@ fn before_it_links<V: View>(view: &V, kept: &Kept) -> Option<EntryId> {
             return Some(at.id);
         }
         let before = at.before?;
-        let Some(previous) = view.kept(&before) else {
+        // NOTE(ts): as in `link`, what is held of another root is not here.
+        let previous = view.kept(&before).filter(|it| it.root == at.root);
+        let Some(previous) = previous else {
             return Some(before);
         };
         if previous.chain != at.chain || previous.number.next() != Some(at.number) {
@@ -1344,7 +1350,10 @@ fn reach<V: View>(view: &V, head: Option<&ChainHead>, target: &Kept) -> Reach {
             Reach::Off
         };
     }
-    let Some(tip) = view.kept(&head.entry).filter(|tip| view.is_linked(&tip.id)) else {
+    // NOTE(ts): an entry of another root counts as one that is not held. Else
+    // what a removal leaves would tell that it is.
+    let tip = view.kept(&head.entry).filter(|tip| tip.root == target.root);
+    let Some(tip) = tip.filter(|tip| view.is_linked(&tip.id)) else {
         return Reach::Unknown;
     };
     // NOTE(ts): a head whose id belongs to another chain or another number

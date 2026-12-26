@@ -745,7 +745,7 @@ fn what_an_owners_node_says_of_an_entry_is_kept_for_the_next_walk() -> Outcome {
     loop {
         let mut walk = w.mesh.node(b)?.walk_within(w.project, source, few)?;
         while w.mesh.step(&mut walk, a, b, 1, |_| ())?.is_some() {}
-        let Some(End::Slow { left }) = walk.end() else {
+        let Some(End::Slow { left, .. }) = walk.end() else {
             assert_eq!(walk.end(), Some(End::Through));
             break;
         };
