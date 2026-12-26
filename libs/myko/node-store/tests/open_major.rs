@@ -386,7 +386,7 @@ fn what_an_operator_saw_is_said_again_only_when_there_is_more() {
     assert!(of("lost") && of("form") && of("seen"), "{noted:?}");
     for _ in 0..2 {
         let found = start(&folder, "new");
-        assert_eq!(found.rows.contains(&"strange".to_owned()), true);
+        assert!(found.rows.contains(&"strange".to_owned()));
         assert_eq!((found.health, found.not_known), (None, None));
     }
 

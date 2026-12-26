@@ -485,8 +485,10 @@ impl crate::command::CommandHandler for SeeInterruptedCommands {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Says that an operator has seen what the health says of the form that rows of
-/// these types were stored in, each named as there. The store keeps its notes
-/// and its rows as they are. The health says it again once there is more of it.
+/// these types were stored in.
+///
+/// Each type is named as it is there. The store keeps its notes and its rows as
+/// they are. The health says it again once there is more of it.
 #[myko_macros::myko_command(usize)]
 #[myko_scope(crate::entities::server::Server, write)]
 pub struct SeeFormNotes {

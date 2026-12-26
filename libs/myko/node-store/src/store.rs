@@ -2502,7 +2502,11 @@ impl From<String> for Fault {
 }
 
 impl<J: Journal + Send + 'static> Worker<J> {
-    #[allow(clippy::too_many_arguments, reason = "called once, by the start")]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "called once, by the start"
+    )]
     fn open(
         journal: Grouped<J>,
         key: Keypair,

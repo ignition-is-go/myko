@@ -1,6 +1,11 @@
 //! A crash left a command in parts, and the next start is of a build with a
 //! newer major.
-#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing
+)]
 
 mod builds;
 mod common;
@@ -45,7 +50,7 @@ fn cut(folder: &Path, tx: &str, major: u32, writes: &[Write<'_>]) {
             user: Some("ann".into()),
             undoes: None,
             client: None,
-            lineage: Vec::new().into(),
+            lineage: Vec::new(),
         }),
     };
     let mut entries = Vec::new();
@@ -62,7 +67,7 @@ fn cut(folder: &Path, tx: &str, major: u32, writes: &[Write<'_>]) {
             },
         );
         let draft = Draft {
-            ty: TypeName::new(package, *ty, major),
+            ty: TypeName::new(package, ty, major),
             subject: Subject::Entity((*id).into()),
             edit,
             authority: Authority::Relaxed,

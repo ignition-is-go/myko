@@ -422,9 +422,7 @@ impl Forms {
                 let is_one = has_others || !found.eras.is_empty() || found.known_from > FIRST;
                 (is_one && linked.knows(&key.1)).then_some(found)
             });
-            let Some(suspect) = suspect else {
-                continue;
-            };
+            let Some(suspect) = suspect else { continue };
             let at = TypeName {
                 major: level,
                 ..ty.clone()
@@ -465,21 +463,18 @@ impl Forms {
                     continue;
                 }
             }
-            if !changed.has_others && !suspect.is_new {
-                kept.served.not_known(&key, unknown);
-                continue;
-            }
-            let Some(field) = unread(linked, &key, level, &row) else {
-                kept.served.not_known(&key, unknown);
-                continue;
-            };
-            if changed.has_others {
+            let lost = (changed.has_others || suspect.is_new)
+                .then(|| unread(linked, &key, level, &row))
+                .flatten();
+            if let Some(field) = lost.as_ref().filter(|_| changed.has_others) {
                 let why = format!(
                     "another node wrote it, and this build does not keep what it has in {field}"
                 );
                 kept.keep(&key, id, why);
-            } else {
-                kept.served.not_known(&key, unknown);
+                continue;
+            }
+            kept.served.not_known(&key, unknown);
+            if let Some(field) = lost {
                 kept.served.lose(key, id, field);
             }
         }
