@@ -565,12 +565,12 @@ What moved out goes on costing its changes. A build that does not know what plac
 - `Through`: the source was asked for all that was lacking when the last pass over it began. `Node::missing` names what it did not give.
 - `Refused`: the source answers nothing of the root.
 - `BrokenOff`: the node went past something that it did not take and was not given again, or it was told to copy nothing more. No fault of the source shows.
-- `RoomTooSmall`: what the source gave did not fit in the room for what may change nothing here. No fault of the source shows. The end names the room to walk with next. That is at least twice what there was, so a few walks find the one that would do.
+- `RoomTooSmall`: what the source gave did not fit in the room for what may change nothing here. No fault of the source shows. The end names the room to walk with next. That is at least twice what there was, so a few walks find the one that would do. Until then `Node::gaps` has `Gap::NoRoom` beside any other gap. It is no gap by itself, since anyone can give what nothing speaks for, and that must make no complete answer unsure.
 - `Fault`: the source does not answer as a node does. It names what the source did. Another one is worth asking.
 
 **What a walk may cost.** Two lists of bad replies came before this rule. Each had a price for every line, and each time a source found a reply that no line named. The list rested on one premise, that the kinds of replies can be known. They cannot, since the source makes them. So the price now follows what the asker holds after a reply, and not what the reply was.
 
-> Each reply costs one of `Limits::idle`. It gives that one back when the asker holds something new after it, or has one of its own questions behind it. An entry that counts gives one more. What is kept and does not count takes its bytes from `Limits::unproved`.
+> Each reply costs one of `Limits::idle`. It gives that one back when the asker holds something new after it, or has one of its own questions behind it. An entry that counts gives one more. What is kept and does not count takes its bytes from `Limits::unproved`. A long reply is read in slices of what half of `Limits::reading` holds, and each slice costs as a reply does. So a source that gives a great many things that are nothing loses the walk before the next slice is read.
 
 An entry counts when its signer may write there and nothing speaks against it. So a walk takes no more replies than this sum, whatever the source sends:
 

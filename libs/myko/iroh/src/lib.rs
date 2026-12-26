@@ -291,6 +291,22 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
         self.hub(move |hub| hub.expect(peer, origin)).await
     }
 
+    /// Sets what a walk may cost this node from now on. A walk that ended since
+    /// one of these was too small, as [`myko_peer::Event::TooSmall`] says, begins again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is closed.
+    pub async fn set_walk_limits(
+        &self,
+        idle: u64,
+        unproved: usize,
+        reading: usize,
+    ) -> Result<(), Error> {
+        self.hub(move |hub| hub.set_walk_limits(idle, unproved, reading))
+            .await
+    }
+
     /// The longest that each step of the node's thread took since this was
     /// last called.
     #[must_use]

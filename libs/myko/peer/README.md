@@ -133,7 +133,8 @@ A source goes on with a walk by itself. The ask is of the kind `RUN`, and each r
 - **Rights and limits:** each reply is judged by what the peer may read then, and counts in `limits` as an ask.
 - **Places:** a run counts as one of the `asks` until its last answer.
 - **Credit:** the asker takes each reply as it takes one it asked for, so one that brings nothing costs the walk the same.
-- **The end:** when the asker would ask something else, it sends `enough` and asks for itself. It does so too when other roots wait for a place and the run has brought something. The source then ends the run with `over`.
+- **The end:** when the asker would ask something else, it sends `enough` and asks for itself. It does so too when other roots wait for a place and the run has brought something. The source finishes a reply of which some parts went, drops those that wait, and ends the run with `over`. A source has no more on its way than the `whole_bytes` of the asker. So once more than that came of a run after `enough`, the asker takes no other reply of it and closes the connection with `Closing::Unasked`. That limits what the source may send and not how long it takes, so a slow line can finish.
+- **What is kept:** a source keeps where the next reply begins and those newest entries of the asker that it still needs, and not the whole ask. So one `took` costs what the reply to it costs.
 
 A peer that does not know the kind is asked for each reply.
 
@@ -141,7 +142,8 @@ The hub leaves the messages of a walk to the node. It knows whether a reply chan
 
 | End | What follows |
 | --- | --- |
-| `Through`, `RoomTooSmall` | The next walk waits for news, a change here or the refresh. When an earlier walk began the last pass, one more follows at once, since this one speaks of what the peer held then |
+| `Through` | The next walk waits for news, a change here or the refresh. When an earlier walk began the last pass, one more follows at once, since this one speaks of what the peer held then |
+| `RoomTooSmall`, `IdleTooSmall` | `Event::TooSmall` names the peer, the root, the setting and what to set it to. It is said once for each number. The next walk waits as above. It also begins when `Hub::set_walk_limits` changes a setting, and when something that the peer gave before is believed by now, since that gives room back. A fault that the peer showed before stands. When this node lacks something of the root and there was no room, `Node::gaps` has `Gap::NoRoom` beside it |
 | `BrokenOff` | One more follows at once if this one brought something. Otherwise as above |
 | `Refused` | As above |
 | `Fault` | The peer is not asked about the root again on this connection. Its other roots go on, it is answered as before, and other peers are asked. `Event::AtFault` says so, and `Peer::faults` names the root and the fault until a later walk of it from this peer comes to its end |
@@ -216,6 +218,7 @@ All are fields of `Options`. Times are in milliseconds. 0 is no limit in every o
 | `answer_ms` | 30 s | How long an ask may come no nearer to its answer |
 | `walk_idle` | 1024 | Replies of a walk that may bring nothing believed. Then it ends with a fault |
 | `walk_unproved` | 8 MiB | What is kept of one peer and root without believing it |
+| `walk_reading` | 8 MiB | About what it takes to read a reply of a walk, besides its own bytes. A long reply is read and checked in slices, and each slice costs the walk as a reply does |
 | `refresh_ms` | 60 s | A walk without news |
 | `seen_ms` | 60 s | How often the time of a connected peer is noted |
 | `again_first_ms`, `again_most_ms` | 10 ms, 1 s | The least wait of the asker. A first wait of 0 leaves it to the peer |
