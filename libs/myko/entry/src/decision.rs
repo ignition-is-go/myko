@@ -206,9 +206,10 @@ fn joined(left: Digest, right: Digest) -> Digest {
     Digest::of("myko/decision-tree/1", &both)
 }
 
-/// One decision: the list that it is made under, the hash of the one below, and
-/// the changes. It may have none. Its random seed gives every leaf its own salt, so a holder of one
-/// leaf cannot confirm a guess at another.
+/// One decision: its list, the hash of the one below, and the changes.
+///
+/// It may have no change. Its random seed gives every leaf its own salt, so a
+/// holder of one leaf cannot confirm a guess at another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     owner: PrincipalId,

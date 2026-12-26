@@ -230,6 +230,12 @@ impl Kept {
         }
     }
 
+    /// Whether its votes were found to hold.
+    #[cfg(test)]
+    pub(crate) fn is_proven(&self) -> bool {
+        self.proven.get().is_some()
+    }
+
     pub(crate) const fn is_full(&self) -> bool {
         !matches!(self.body, Body::Withheld)
     }

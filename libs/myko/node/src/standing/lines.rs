@@ -314,14 +314,16 @@ impl Lines {
 
     /// Goes on down every way from the end of `list`.
     fn go_down_all(&mut self, list: DecisionId) {
-        let roots: Vec<Root> = self
-            .under
-            .get(&list)
-            .into_iter()
-            .flat_map(BTreeMap::keys)
-            .copied()
-            .collect();
-        for way in std::iter::once(None).chain(roots.into_iter().map(Some)) {
+        let mut ways = vec![None];
+        ways.extend(
+            self.under
+                .get(&list)
+                .into_iter()
+                .flat_map(BTreeMap::keys)
+                .copied()
+                .map(Some),
+        );
+        for way in ways {
             self.go_down(list, way);
         }
     }
@@ -338,14 +340,11 @@ impl Lines {
             None => next,
         };
         while let Some(made) = self.made_under(&list, &at) {
-            let down = match way {
-                None => Some(&made.below),
-                // NOTE(ts): voters sign no decision that names two.
-                Some(root) => made.roots.get(&root).and_then(|last| match last.len() {
-                    1 => last.first(),
-                    _ => None,
-                }),
-            };
+            // NOTE(ts): voters sign no decision that names two under one root.
+            let down = way.map_or(Some(&made.below), |root| {
+                let named = made.roots.get(&root)?;
+                named.first()
+            });
             match down {
                 Some(down) => at = *down,
                 None => break,

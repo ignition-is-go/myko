@@ -280,13 +280,11 @@ impl<J: Disk> History<J> {
             mesh.node_mut(*who)?.set_part(part);
             in_parts.push(part < 1 << 20);
         }
-        let admissions = nodes
-            .iter()
-            .map(|who| Ok(vec![mesh.node(*who)?.admission()]))
-            .collect::<Outcome<_>>()?;
+        let admissions = nodes.iter();
+        let admissions = admissions.map(|who| Ok(vec![mesh.node(*who)?.admission()]));
         let mut history = Self {
             dice,
-            admissions,
+            admissions: admissions.collect::<Outcome<_>>()?,
             owner,
             root,
             ids,
@@ -1007,7 +1005,6 @@ impl<J: Disk> History<J> {
         }
         let disk = self.backups[at].take();
         self.opens_again(at, disk)?;
-        self.mesh.advance(1);
         let admission = self.mesh.node_mut(self.nodes[at])?.renew_admission()?;
         self.admissions[at].push(admission);
         self.paper[at] = self.on_disk(at)?;
@@ -1459,7 +1456,7 @@ impl<J: Disk> History<J> {
             .get(&list)
             .map_or_else(|| DecisionId::founding(&self.owner), Decision::id);
         let decision = self.decisions[&page.name].clone();
-        let lie = Lie {
+        let untrue = Lie {
             list,
             below: decision.below(),
             says: if self.dice.chance(33) {
@@ -1469,13 +1466,13 @@ impl<J: Disk> History<J> {
             },
             voters: &signers,
         };
-        let finished = self.readers.lie(&self.mesh, lie)?;
+        let finished = self.readers.lie(&self.mesh, untrue)?;
         self.tally.one(if is_later {
             "true decisions signed again under a later list"
         } else {
             "true decisions signed again under a list that ended"
         });
-        self.tell_a_voter(list, voters, finished)
+        self.tell_a_voter(list, &voters, finished)
     }
 
     /// Any majority of the voters of `list`.
@@ -1526,17 +1523,12 @@ impl<J: Disk> History<J> {
         };
         let finished = self.readers.lie(&self.mesh, lie)?;
         self.tally.one("decisions of voters that were taken off");
-        self.tell_a_voter(list, voters, finished)
+        self.tell_a_voter(list, &voters, finished)
     }
 
     /// One of `voters` hands `finished`, which they signed under `list`, to a
     /// voter that knows of the end of that list.
-    fn tell_a_voter(
-        &mut self,
-        list: DecisionId,
-        voters: Vec<usize>,
-        finished: Finished,
-    ) -> Outcome {
+    fn tell_a_voter(&mut self, list: DecisionId, voters: &[usize], finished: Finished) -> Outcome {
         let to = self.dice.below(NODES);
         let node = self.mesh.node(self.nodes[to])?;
         if voters.contains(&to) || !node.next_lists()?.contains_key(&list) {

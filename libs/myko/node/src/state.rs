@@ -973,7 +973,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::verdict::Verdict;
+    use crate::{standing::Kept, verdict::Verdict};
 
     type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1093,6 +1093,25 @@ mod tests {
             return Err("a chained entry is durable".into());
         };
         Ok(Record::new(durable, Shelf::Accepted))
+    }
+
+    /// A node that decided alone does not check its own votes. That covers the
+    /// decision it made and no other.
+    #[test]
+    fn only_the_own_decision_goes_unchecked() -> Outcome {
+        let owner = PrincipalId::parse(&format!("principal-blake3:{}", "0".repeat(64)))?;
+        let root = Root::Principal(owner);
+        let edit = Edit::Remove(Seen::default());
+        let version = Some(RecordVersion(1));
+        let entry = record(root, "one", edit, [1; 32], 1, false, version)?;
+        let opening = entry.header().opening().ok_or("the first of its chain")?;
+        let kept = Kept::of(entry.durable(), opening);
+        kept.is_proven_by(owner, DecisionId::founding(&owner));
+        assert!(!kept.is_proven());
+        let own = kept.decision(owner).ok_or("a decision")?;
+        kept.is_proven_by(owner, own);
+        assert!(kept.is_proven());
+        Ok(())
     }
 
     /// The rule itself, over every write: of what takes part at `at`, the

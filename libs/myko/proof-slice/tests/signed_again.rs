@@ -214,6 +214,23 @@ fn voters_to_come_take_no_true_decision_away() -> Outcome {
     Ok(())
 }
 
+/// The voters of a new list vote for the very decision that made it. A node that
+/// took their word would hold a list that follows itself, and would go along it
+/// without an end.
+#[test]
+fn a_list_does_not_follow_itself() -> Outcome {
+    let (mut w, [c, a, b]) = World::trio()?;
+    let founding = DecisionId::founding(&w.owner);
+    let one = vec![version(&w, 1, founding, b"one")?];
+    let one = signed(&w, founding, founding, one, &[a, b])?;
+    let hand = vec![hands_over(&w, c, founding)?];
+    let first = signed(&w, founding, one.decision.id(), hand, &[a, b])?;
+    let list = first.decision.id();
+    let truth = [entry(&w, a, &one)?, entry(&w, a, &first)?];
+    let lie = entry(&w, b, &again(&w, Again::Voted, &first, list, &[c])?)?;
+    is_seen_through(&mut w, &truth, &lie, (b"one", list))
+}
+
 /// c, alone on the list, removes the key of b. a and b sign that removal again
 /// under the list that ended. A reader that hears them first refuses what b
 /// writes afterwards, as one does that hears the truth first.
@@ -279,10 +296,10 @@ fn a_decision_that_names_two_before_it_leads_everybody_the_same_way() -> Outcome
 /// among those `tried`.
 fn names_two(number: u8, tried: &mut BTreeSet<bool>) -> Outcome {
     let names = ["a", "b", "c", "d", "e"].map(|name| (name, EVERY_ROLE));
-    let (mut w, [a, b, c, d, e]) = World::with(names)?;
+    let (mut w, who) = World::with(names)?;
     let founding = DecisionId::founding(&w.owner);
     let sets = |job: &str, last: DecisionId| sets(&w, job, (1, founding), last, job.as_bytes());
-    let by = &[a, b, c];
+    let by = &who[..3];
     let one = sets(&format!("one {number}"), founding)?;
     let one = signed(&w, founding, founding, vec![one], by)?;
     if !tried.insert(one.decision.id() < founding) {
@@ -293,14 +310,14 @@ fn names_two(number: u8, tried: &mut BTreeSet<bool>) -> Outcome {
     let torn = vec![sets("job", one.decision.id())?, sets("two", founding)?];
     let torn = signed(&w, founding, one.decision.id(), torn, by)?;
     let ends = vec![
-        hands_over(&w, c, founding)?,
+        hands_over(&w, who[2], founding)?,
         sets("last", torn.decision.id())?,
     ];
     let ends = signed(&w, founding, torn.decision.id(), ends, by)?;
     // Each writer has a chain of its own, so any of these can be missing.
-    let mut entries = vec![entry(&w, a, &one)?, entry(&w, b, &beside)?];
-    entries.extend(carried_by(&w, &[c, d], &torn)?);
-    entries.extend(carried(&w, e, &ends)?);
+    let mut entries = vec![entry(&w, who[0], &one)?, entry(&w, who[1], &beside)?];
+    entries.extend(carried_by(&w, &who[2..4], &torn)?);
+    entries.extend(carried(&w, who[4], &ends)?);
     assert_eq!(entries.len(), 6);
     let asked: Vec<&Entry> = entries.iter().collect();
     let mut waiting = 0;

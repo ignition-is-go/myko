@@ -298,7 +298,9 @@ impl<J: Disk> Mesh<J> {
     }
 
     /// Stops a node and starts it on `disk`, as a restore from a backup does.
+    /// The clocks go on meanwhile.
     pub fn roll_back(&mut self, who: Who, disk: J) -> Outcome {
+        self.advance(1);
         let Seat { seed, build, .. } = self.seat(who)?;
         let (seed, build) = (*seed, build.clone());
         let node = self.open(seed, disk, build)?;
