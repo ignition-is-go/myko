@@ -2406,13 +2406,20 @@ impl Engine {
     /// does not hold the founding of, so it cannot tell which nodes they are
     /// for.
     pub(crate) fn unlisted(&self, root: &Root) -> Vec<EntryId> {
+        self.unlisted_ever(root)
+            .filter(|id| self.speaks_now(id))
+            .collect()
+    }
+
+    /// The same, with the grants that stand no more or not yet. What was
+    /// confirmed while such a grant stood still counts, and whoever judges it
+    /// must know whose it is.
+    pub(crate) fn unlisted_ever(&self, root: &Root) -> impl Iterator<Item = EntryId> {
         self.facts
             .naming
             .iter()
             .filter(|(id, roots)| roots.contains(root) && self.principal(id).is_none())
             .flat_map(|(id, _)| Facts::listed(self.facts.grants.get(&(*root, *id))))
-            .filter(|id| self.speaks_now(id))
-            .collect()
     }
 
     /// The logins under `root` of such a principal. This node cannot tell which

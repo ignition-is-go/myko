@@ -233,8 +233,20 @@ fn reason(
     {
         return Some("a voter that confirmed the other branch of a browser");
     }
+    // Both branches lay here, and nobody could tell that they are in the chain
+    // before the arrival closed the gap in front of them.
+    let bares_a_fork = || {
+        let waited: BTreeSet<EntryId> =
+            said_with(set, arrival).filter(|said| *said != id).collect();
+        let numbers: BTreeSet<_> = waited
+            .iter()
+            .filter_map(|id| Some(set.get(id)?.number()))
+            .collect();
+        numbers.len() < waited.len()
+    };
     if !forks {
-        return None;
+        return (chains.contains(&chain) && bares_a_fork())
+            .then_some("a fork of a chain it rests on, whose gap is closed now");
     }
     if chains.contains(&chain) {
         Some("a fork of a chain it rests on")

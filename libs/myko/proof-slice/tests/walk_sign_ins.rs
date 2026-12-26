@@ -374,6 +374,35 @@ fn a_login_comes_with_the_founding_of_its_person() -> Outcome {
     Ok(())
 }
 
+/// A grant that is over still says whose the entries are that were confirmed
+/// while it stood. So a walk asks for the founding of its holder all the same.
+#[test]
+fn a_grant_that_is_over_comes_with_the_founding_of_its_holder() -> Outcome {
+    let (mut w, [a, _, c]) = world()?;
+    let home = Root::Principal(w.owner);
+    let away = w.mesh.start("away")?;
+    let (person, founding) = w.mesh.found_principal(away, &[(away, EVERY_ROLE)])?;
+    let end = w.mesh.now();
+    let grant = Statement::Grant(Grant {
+        holder: Holder::Principal(person),
+        access: Access::Write,
+        scope: Scope::Root,
+        not_before: None,
+        not_after: Some(end),
+    });
+    w.mesh.node_mut(a)?.state(home, grant)?;
+    // The source does not know the holder yet, so the grant comes alone.
+    walk(&mut w, a, c, home)?;
+    assert!(!is_whole(&w, c, &founding.header().id())?);
+
+    w.mesh.deliver(a, &founding)?;
+    w.mesh.advance(1);
+    w.mesh.expire(c)?;
+    walk(&mut w, a, c, home)?;
+    assert!(is_whole(&w, c, &founding.header().id())?);
+    Ok(())
+}
+
 /// A receipt under the owner's root names an end that lies there too.
 #[test]
 fn an_end_beside_the_receipt_that_names_it_is_a_gap_until_it_comes() -> Outcome {

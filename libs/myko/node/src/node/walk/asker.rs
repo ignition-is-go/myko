@@ -1047,7 +1047,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .filter_map(|id| self.engine.kept(id))
             .filter(waits)
             .map(|kept| kept.id)
-            .chain(self.engine.unlisted(root))
+            .chain(self.engine.unlisted_ever(root))
             .chain(self.engine.unlisted_logins(root))
             .collect();
         waiting.into_iter().map(Item::Rests).collect()
