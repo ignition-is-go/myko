@@ -3,6 +3,7 @@
 #![allow(
     clippy::unwrap_used,
     clippy::panic,
+    clippy::panic_in_result_fn,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects
 )]
@@ -317,8 +318,7 @@ fn row(ty: &str, id: &str, said: &Said) -> Value {
         ("Same", _) => json!({ "id": id, "note": number.to_string() }),
         ("Typed", Form::One) => json!({ "id": id, "size": number }),
         ("Typed", Form::Trial) => json!({ "id": id, "size": number.to_string() }),
-        #[allow(clippy::cast_precision_loss, reason = "it is small")]
-        ("Typed", _) => json!({ "id": id, "size": number as f64 }),
+        ("Typed", _) => json!({ "id": id, "size": f64::from(i32::try_from(number).unwrap()) }),
         ("Grown", Form::One) => json!({ "id": id, "name": number.to_string() }),
         ("Grown", Form::Trial) => {
             json!({ "id": id, "name": number.to_string(), "extra": said.more })
@@ -408,7 +408,7 @@ impl Model {
 struct Dice(u64);
 
 impl Dice {
-    fn below(&mut self, end: u64) -> u64 {
+    const fn below(&mut self, end: u64) -> u64 {
         // splitmix64
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut mixed = self.0;
@@ -442,7 +442,7 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut Tally) {
         // The newest build ends most of what can happen, so it is rare.
         let mut at = [0, 0, 1, 1, 1, 2, 2, 2, 3][usize::try_from(dice.below(9)).unwrap()];
         // A store that only releases opened keeps nothing back, ever.
-        let is_released = seed % 4 == 0;
+        let is_released = seed.is_multiple_of(4);
         if is_released && at == 1 {
             at = 2;
         }
@@ -456,7 +456,8 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut Tally) {
         let kept = model.kept(build);
         assert!(!is_released || kept.is_empty(), "{kept:?}");
         let is_held = major < model.level;
-        *tally.entry("rows kept").or_default() += if is_held { 0 } else { kept.len() as u64 };
+        let rows = if is_held { 0 } else { kept.len() };
+        *tally.entry("rows kept").or_default() += u64::try_from(rows).unwrap();
         for _ in 0..dice.below(12) {
             step += 1;
             let ty = TYPES[usize::try_from(dice.below(4)).unwrap()];

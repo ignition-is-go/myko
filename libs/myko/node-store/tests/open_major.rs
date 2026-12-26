@@ -264,7 +264,7 @@ fn a_store_without_notes_says_once_what_its_rows_lose() {
     let ty = TypeName::new(PACKAGE, "Task", 2);
     for (id, more) in [("whole", None), ("strange", Some(("color", "\"red\"")))] {
         let text = format!("\"{id}\"");
-        let fields: Vec<_> = [("id", &*text)].into_iter().chain(more).collect();
+        let fields: Vec<_> = std::iter::once(("id", &*text)).chain(more).collect();
         common::write_row(&folder, &ty, id, &fields);
     }
     let says = |found: &Start| {

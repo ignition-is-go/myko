@@ -200,7 +200,7 @@ So you can do one of these:
 
 A store that only releases have opened never gets there, since a released major has one form.
 
-Four things cannot be noticed:
+This has four limits:
 
 - A value got another meaning under the same type, and nobody said it with `#[stored_as(...)]`.
 - Another node wrote a row in another form. Its rows come without a note, so a row is kept only when it has a value that this build does not have a field for.
@@ -212,8 +212,7 @@ Four things cannot be noticed:
 The store starts and serves what it can read. Its health is not good for as long as it leaves something out, and names the type, the major and the number of rows. The log has the same at the start, with some ids. Nothing is lost in any of these cases.
 
 - **"holds rows back and refuses writes"**: a crate or a type waits. The text says why. A reader is missing, or a newer build raised the store. Start a build that has the reader, or the newer build.
-- **"stored with ..., read with ..."**: a build that no release has wrote these rows, in the first form that the text gives. Start that build again to have them back, or go on without them.
-- **"another node wrote it"**: a node with another build sent a row with a value that this build has no field for. Start the same build on both.
+- **"keeps rows that this build does not read exactly"**: the text gives the reason for each type. With "stored with ..., read with ...", a build that is no release wrote them, in the first form of the two. Start that build again to have them back, or go on without them. With "another node wrote it", a node with another build sent a value that this build has no field for. Start the same build on both.
 - **"a newer build wrote rows of types that this one does not have"**: they stay as they are, and the newer build has them again. An undo that would touch one is refused here.
 - **"rows do not decode as their type"**: single rows have a value that nothing reads. The others are served. A build that reads them serves them again.
 

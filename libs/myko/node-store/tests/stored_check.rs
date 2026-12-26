@@ -8,15 +8,10 @@ use std::process::Command;
 
 use myko::{
     prelude::*,
-    stored::{StoredTypes, check_crate},
+    stored::{StoredTypes, as_is, check_crate},
 };
-use serde_json::Value;
 
-fn read(_: &str, value: Value) -> Option<Value> {
-    Some(value)
-}
-
-#[myko_item(was("elsewhere/Badge", until = 3, reads(1..=2 = read)))]
+#[myko_item(was("elsewhere/Badge", until = 3, reads(1..=2 = as_is)))]
 pub struct Label {
     pub text: String,
 }
