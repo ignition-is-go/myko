@@ -125,11 +125,21 @@ impl Unsigned {
 
     /// Signs with `signer`. The entry is not trusted for that: it becomes a
     /// [`Verified`] only through [`Unverified::verify`], as a received one
-    /// does.
+    /// does, or through [`Self::sign_own`].
     #[must_use]
     pub fn sign(self, signer: &impl Signer) -> Entry {
         let signature = signer.sign(&self.bytes);
         self.attach(signature)
+    }
+
+    /// Signs with `signer` for the program that holds that key. It made the
+    /// signature just now, so nobody checks it again.
+    #[must_use]
+    pub fn sign_own(self, signer: &impl Signer) -> Verified {
+        Verified {
+            key: signer.public(),
+            delivery: Delivery::Full(self.sign(signer)),
+        }
     }
 
     /// Attaches a signature made elsewhere over [`Self::signing_bytes`], and

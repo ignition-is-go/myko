@@ -1570,13 +1570,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
         };
         let mut salt = [0; 32];
         self.env.entropy.fill(&mut salt);
-        let entry = Unsigned::new(RuleSet::CURRENT, self.starts, place, content, Salt(salt))
-            .sign(&self.identity.key);
-        let verified = Unverified::from(Delivery::Full(entry.clone()))
-            .verify(&key)
-            .map_err(|_| WriteError::Unbuildable("the node's key did not sign its own entry"))?;
+        let verified = Unsigned::new(RuleSet::CURRENT, self.starts, place, content, Salt(salt))
+            .sign_own(&self.identity.key);
         let Placed::Durable(durable) = verified.placed() else {
             return Err(WriteError::Unbuildable("a node's own write is numbered"));
+        };
+        let Delivery::Full(entry) = durable.delivery().clone() else {
+            return Err(WriteError::Unbuildable("a node writes what it says"));
         };
         let opening = match durable.header().opening() {
             Some(opening) => opening,
@@ -1586,9 +1586,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .ok_or(WriteError::Unbuildable("a later entry of a chain not held"))?,
         };
         // NOTE(ts): a node's own entry passes the checks a received one
-        // does, and nothing is written unless it is accepted. A quarantined
-        // entry in the node's own chain would fork it on the next write.
+        // does, but for the signatures that this call made. Nothing is
+        // written unless it is accepted. A quarantined entry in the node's
+        // own chain would fork it on the next write.
         let kept = Kept::of(&durable, opening);
+        if let Some((owner, decision)) = self.deciding.decided_now {
+            kept.is_proven_by(owner, decision);
+        }
         let would = self.engine.would(&kept);
         if would.verdict == Verdict::Accepted {
             self.take(durable, kept)?;

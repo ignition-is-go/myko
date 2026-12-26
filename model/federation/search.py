@@ -230,6 +230,48 @@ def shown(m):
 
 
 # =============================================================================
+# words: what a proposer knows of the admission of another voter (sentences 12, 20)
+# =============================================================================
+def words(m):
+    """A voter says its admission, and any word may come at any time, late, twice or never. Its disk is saved and put
+    back, up to three times, and the tool writes a new admission each time. Everything on the disk goes back, the count
+    of its starts too. An admission is (number that orders it, minus which one it is). When two have one number, their
+    random parts decide, and here they decide the wrong way. The proposer keeps one admission for the voter.
+    TAKEN-BACK: it heard the present admission and holds another one. GIVEN-UP: the owner asks it for a list with the
+    present admission, and it refuses that for a word from before."""
+    # admission, starts, saved copy of both, how often it was put back, every word said, what the proposer holds, whether
+    # it heard the present one
+    first = (0, 0), 1, None, 0, frozenset(), None, False
+    seen, todo = {first: ()}, [first]
+    for s in todo:
+        adm, starts, copy, times, said, heard, told = s
+        if heard not in (None, adm):
+            if told:
+                return len(seen), "TAKEN-BACK: it heard the present admission and holds another one", seen[s]
+            if m == "word-beats-list" or heard > adm:
+                return len(seen), "GIVEN-UP: it refuses a list with the present admission", [
+                    *seen[s], "the owner asks for a list with the present admission"]
+        out = [("it says its admission", (adm, starts, copy, times, said | {adm}, heard, told)),
+               ("its disk is saved", (adm, starts, (adm, starts), times, said, heard, told))]
+        if starts < 4:
+            out.append(("it starts", (adm, starts + 1, copy, times, said, heard, told)))
+        if copy and times < 3:
+            # The time goes on when a disk goes back. The count does not.
+            order = copy[1] + 1 if m == "admission-counts-starts" else times + 1
+            out.append(("it is put back with the tool", (
+                (order, -times - 1), copy[1] + 1, copy, times + 1, said, heard, False)))
+        for word in sorted(said):
+            now = word if heard is None or m == "last-word-counts" else max(heard, word)
+            out.append((f"the proposer hears of admission {-word[1]}", (
+                adm, starts, copy, times, said, now, told or word == adm)))
+        for label, t in out:
+            if t not in seen:
+                seen[t] = seen[s] + (label,)
+                todo.append(t)
+    return len(seen), None, None
+
+
+# =============================================================================
 # record: what a finished decision must carry (a receiver that was not there)
 # =============================================================================
 # A plain decision has a header (list, round, hash) and votes. Each of A, B, C, D, E and the receipt-only signer N is

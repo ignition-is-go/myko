@@ -229,6 +229,9 @@ pub struct Deciding {
     is_admission_untold: bool,
     /// Notes that the next commit takes along.
     with_next: Vec<Note>,
+    /// What this node decides alone in the present call, with its owner. The
+    /// entries that carry it need no other look at the vote.
+    pub decided_now: Option<(PrincipalId, DecisionId)>,
 }
 
 /// What a voter kept, as its journal has it.
@@ -1576,7 +1579,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     let voter = self.deciding.voters.get_mut(&owner)?;
                     Some(voter.round.replace(own))
                 });
+                self.deciding.decided_now = Some((owner, finished.decision.id()));
                 let decided = self.decided(owner, finished);
+                self.deciding.decided_now = None;
                 if decided.is_err()
                     && let Some(before) = before
                     && let Some(voter) = self.deciding.voters.get_mut(&owner)

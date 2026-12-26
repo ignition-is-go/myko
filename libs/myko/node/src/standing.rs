@@ -176,7 +176,8 @@ pub struct Kept {
     /// The decision that it carries, once that was asked. It is a hash that is
     /// not cheap.
     decision: OnceCell<DecisionId>,
-    /// Set once the votes of its proof were found to hold. The decision names its
+    /// Set once the votes of its proof were found to hold, or when this node
+    /// just made the only one. The decision names its
     /// list by hash, so that stays so.
     proven: OnceCell<()>,
 }
@@ -219,6 +220,14 @@ impl Kept {
         }
         let decision = self.decided(owner)?.decision();
         Some(*self.decision.get_or_init(|| decision))
+    }
+
+    /// Notes that the votes of this entry hold, if it carries `decision` of
+    /// `owner`. The caller decided that alone, with its own vote, in this call.
+    pub(crate) fn is_proven_by(&self, owner: PrincipalId, decision: DecisionId) {
+        if self.decision(owner) == Some(decision) {
+            self.proven.get_or_init(|| ());
+        }
     }
 
     pub(crate) const fn is_full(&self) -> bool {

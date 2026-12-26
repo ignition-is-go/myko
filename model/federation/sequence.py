@@ -46,6 +46,7 @@ RULES = {
     "above-unfinished": (1, "a place is decided only on a finished one below"),
     "old-list-goes-on": (2, "the newest change of the list below a place says who decides it"),
     "list-names-no-admission": (2, "the list names each voter with its admission"),
+    "list-outside-the-hash": (3, "the hash of a decision covers the list that it is made under"),
     "no-hash-below": (3, "a vote names the decision below by its hash"),
     "promises-outlive-list": (4, "a round belongs to one list"),
     "any-number": (4, "a voter promises a number at most one above its own"),
@@ -135,6 +136,9 @@ RULES = {
     "adds-above-signer": (19, "a recovery key is added only below the signer's rank"),
     "restore-unnoticed": (20, "the tool that puts a disk back writes a new admission"),
     "restore-own-vote": (20, "a voter signs nothing under a list that does not name its present admission"),
+    "last-word-counts": (12, "of two admissions of one voter the newer counts, in whatever order they are heard"),
+    "word-beats-list": (12, "a list may name a newer admission than the proposer heard of"),
+    "admission-counts-starts": (20, "the time orders the admissions of a voter, and nothing that is on its disk"),
     "shown-ignored": (20, "a voter that is shown a signature of its own that its journal lacks writes a new admission"),
     "any-known-list": (21, "a decision counts under the list in force at its place, not under any list that is known"),
     "place-unknown-counts": (21, "a decision waits while the node cannot tell whether the list had ended before it"),
@@ -1390,6 +1394,8 @@ scenario("two lines, every order of keys and votes", "order", (
     call=order_check)
 scenario("one voter, put back with and without the tool", "restore", ("shown-ignored", "shown-any-admission"),
          call=search.shown)
+scenario("what a proposer hears of an admission", "restore", (
+    "last-word-counts", "word-beats-list", "admission-counts-starts"), call=search.words)
 scenario("3 voters, numbers to 9, 6 requests", "climb", ("any-number",), call=lambda m: search.climb(not m))
 scenario("finished decisions, every signer subset", "record", (
     "mix-rounds", "mix-hashes", "other-list", "count-non-voter", "half-counts", "no-new-accept", "added-missing",
@@ -1397,7 +1403,7 @@ scenario("finished decisions, every signer subset", "record", (
     call=lambda m: search.record_check(m or "intended"))
 scenario("a reader, everything in every order", "reader", (
     "any-known-list", "place-unknown-counts", "turns-by-name", "second-list-unsaid", "late-receipts-count",
-    "founds-after-leaving"), call=reader.check)
+    "founds-after-leaving", "list-outside-the-hash"), call=reader.check)
 scenario("ABC, one restart", "lease", (
     "silence-in-memory", "acks-after-silence", "silence-by-minority", "acks-by-minority", "restart-counts-as-silence",
     "holder-counts-from-arrival", "holder-clock-stops", "voter-clock-jumps"), call=lambda m: lease.check(m, "ABC"))

@@ -19,7 +19,7 @@ use myko_entry::{
     Act, Decision, DecisionId, Delivery, Entry, EntryId, Finished, Leaf, ListChange, Motion,
     NodeList, RecordChange, RecordVersion, Root,
 };
-use myko_node::{Refusal, Removing, Shown, Verdict};
+use myko_node::{Awaiting, Refusal, Removing, Shown, Verdict};
 use myko_proof_slice::{Disk as _, EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
 
 /// How voters of one list sign what another one decided.
@@ -315,6 +315,89 @@ fn a_decision_that_names_two_before_it_leads_everybody_the_same_way() -> Outcome
         let first = said.entry(part).or_insert_with(|| answer.clone());
         assert_eq!(*first, answer, "{part:b}");
     }
+    Ok(())
+}
+
+/// Shows a new reader each order of `entries`, and answers what each of them is
+/// then. It is the same in every order.
+fn in_every_order(w: &mut World, entries: &[&Entry]) -> Outcome<Vec<Verdict>> {
+    let mut orders: Vec<Vec<usize>> = vec![Vec::new()];
+    for next in 0..entries.len() {
+        orders = orders
+            .iter()
+            .flat_map(|order| {
+                (0..=order.len()).map(move |at| {
+                    let mut order = order.clone();
+                    order.insert(at, next);
+                    order
+                })
+            })
+            .collect();
+    }
+    let mut said = None;
+    for order in &orders {
+        let order: Vec<&Entry> = order.iter().map(|at| entries[*at]).collect();
+        let (verdicts, ..) = read(w, "reader", &order, entries)?;
+        assert_eq!(*said.get_or_insert_with(|| verdicts.clone()), verdicts);
+    }
+    Ok(said.ok_or("an order")?)
+}
+
+/// The change that ends the list of c names a decision of the list before as the
+/// one below it. No voter that keeps the rules signs that. It says nothing of
+/// what c decided, so that waits for everybody and is not refused.
+#[test]
+fn an_end_that_skips_the_start_of_its_list_places_nothing() -> Outcome {
+    let (mut w, [c, a, b]) = World::trio()?;
+    let founding = DecisionId::founding(&w.owner);
+    let one = vec![version(&w, 1, founding, b"one")?];
+    let one = signed(&w, founding, founding, one, &[a, b])?;
+    let hand = vec![hands_over(&w, c, founding)?];
+    let first = signed(&w, founding, one.decision.id(), hand, &[a, b])?;
+    let list = first.decision.id();
+    let two = vec![version(&w, 2, one.decision.id(), b"two")?];
+    let two = signed(&w, list, list, two, &[c])?;
+    let ends = vec![hands_over(&w, c, one.decision.id())?];
+    let ends = signed(&w, list, one.decision.id(), ends, &[c])?;
+    let entries = [
+        entry(&w, a, &one)?,
+        entry(&w, b, &first)?,
+        entry(&w, c, &two)?,
+        entry(&w, c, &ends)?,
+    ];
+    let said = in_every_order(&mut w, &entries.each_ref())?;
+    assert_eq!(said[0], Verdict::Accepted);
+    assert!(
+        matches!(said[2], Verdict::Pending(Awaiting::Decisions(_))),
+        "{said:?}"
+    );
+    Ok(())
+}
+
+/// c, alone on the list in force, signs a version at a place of the list
+/// before. It counts as long as that list is in force, since c could sign any
+/// other as well. The end of the list takes it back.
+#[test]
+fn what_voters_in_force_make_up_is_taken_back_at_the_end() -> Outcome {
+    let (mut w, [c, a, b]) = World::trio()?;
+    let founding = DecisionId::founding(&w.owner);
+    let first = vec![hands_over(&w, c, founding)?];
+    let first = signed(&w, founding, founding, first, &[a, b])?;
+    let list = first.decision.id();
+    let made_up = vec![version(&w, 1, founding, b"made up")?];
+    let made_up = signed(&w, list, founding, made_up, &[c])?;
+    let ends = signed(&w, list, list, vec![hands_over(&w, c, list)?], &[c])?;
+    let (first, made_up, ends) = (
+        entry(&w, a, &first)?,
+        entry(&w, b, &made_up)?,
+        entry(&w, c, &ends)?,
+    );
+    let said = in_every_order(&mut w, &[&first, &made_up])?;
+    assert_eq!(said, [Verdict::Accepted, Verdict::Accepted]);
+    let said = in_every_order(&mut w, &[&first, &made_up, &ends])?;
+    assert_eq!(said[0], Verdict::Accepted);
+    assert!(matches!(said[1], Verdict::Refused(_)), "{said:?}");
+    assert_eq!(said[2], Verdict::Accepted);
     Ok(())
 }
 
