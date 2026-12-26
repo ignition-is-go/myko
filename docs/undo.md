@@ -15,6 +15,14 @@ Both require an authenticated user. Planning is conflict-checked: if a later tra
 
 Applications that scope undo to a domain (for example, one editor's edits) use `undo_log_matching` to list eligible transactions and `undo_range_matching` to reverse a checked range, each with a predicate over the transaction history.
 
+## Rows that partitions make
+
+When a shared row is created, each partition creates the rows that `ensure_for` asks for. No command makes those rows, so they are no part of the transaction. They go away with the shared row when its creation is undone, as long as the history shows no other write of them. The contents of a row play no part in this, so a type can have generated ids, times and fields that the server stamps. Any later write of such a row by another user, or by the server itself, refuses the undo.
+
+The history holds no mark for these rows. A row counts as made by `ensure_for` when it has the id that `ensure_for_id` gives, and its first write found no row and came from no command.
+
+A shared row that is deleted takes rows in partitions with it, or closes a partition. An undo of the deletion does not bring those rows back. The result names them in `lost`, except the ones that `ensure_for` makes again and that nobody had changed.
+
 ## Live history
 
 The undo log is maintained in memory as a bounded live list with field-level diffs cached from committed mutations, so read-only history previews update without replaying the event store. `UndoHistoryBoundary` marks where history becomes durable after startup migrations; transactions before the boundary are not offered for undo.
