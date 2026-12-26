@@ -851,6 +851,7 @@ impl Case {
         let source = self.w.mesh.node(self.honest)?.key();
         let mut asked = Vec::new();
         for who in [self.asker, self.twin, clean] {
+            self.w.mesh.restart_turns();
             let mut asks = Vec::new();
             loop {
                 let mut walk = self.w.mesh.node(who)?.walk(root, source)?;

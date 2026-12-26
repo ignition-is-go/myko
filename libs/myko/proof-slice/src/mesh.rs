@@ -1389,6 +1389,13 @@ impl Mesh {
         self.audited(to)
     }
 
+    /// Has the next walk begin as the first one did, so that walks of two nodes
+    /// can be compared. An ask that a source came to by itself lists only what
+    /// the source was told, and one that the asker writes lists all it holds.
+    pub const fn restart_turns(&mut self) {
+        self.replies = 0;
+    }
+
     /// Asks `from` once for `to`, and hands the reply back. Answers what `to`
     /// took. `edit` changes the ask on its way.
     pub fn step(
