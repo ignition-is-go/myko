@@ -499,7 +499,8 @@ struct Pairs {
     /// The last of them, each with the version that it made.
     moved: VecDeque<(u64, Arc<str>)>,
     /// Counts the delivered changes after which a row of this type can read
-    /// differently for a row of another type that names it.
+    /// differently for a row of another type that names it: the row changed,
+    /// or it can sit elsewhere.
     turns: u64,
 }
 
@@ -595,7 +596,7 @@ impl AncestryIndex {
             return;
         }
         let mut state = self.lock();
-        if noted.turn {
+        if noted.turn || noted.all {
             state.turns = state.turns.wrapping_add(1);
         }
         if noted.all {
@@ -608,6 +609,7 @@ impl AncestryIndex {
             }
         }
         drop(state);
+        crate::store::hooks::reach(crate::store::hooks::Place::Noted);
         self.noted.set(());
     }
 
@@ -695,8 +697,11 @@ impl AncestryIndex {
         let (found, stamp) = registry.placed(self.entity_type, id);
         let mut state = self.lock();
         let moved = match (state.by_id.get(id), &found) {
-            // Another thread read later than this one.
-            (Some((_, kept)), _) if *kept > stamp => return found,
+            // Another thread read later than this one. Its pair is the one
+            // to act on: the next change is told against what is kept, so
+            // whoever acted on an older pair would never hear of the step
+            // between the two.
+            (Some((later, kept)), _) if *kept > stamp => return Some(later.clone()),
             (Some((old, _)), Some(new)) => old.content != new.content,
             (Some(_), None) => true,
             // Nobody was told where it sat.

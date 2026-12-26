@@ -26,8 +26,15 @@ use crate::{
     store::{StoreRegistry, Whole},
 };
 
-/// Identifies a set of callers whose row decisions agree everywhere, so
-/// they can share one filtered graph. Part of every graph cache key.
+/// Identifies a set of callers whose row decisions agree everywhere under
+/// one revision of the policy, so they can share one filtered graph. Part of
+/// every graph cache key.
+///
+/// The revision is part of it. Two callers that agree under one policy can
+/// differ under the next one, and a graph holds rows that were judged a
+/// while ago. So a graph serves one revision: after the policy moved its
+/// gates show nothing more, and a caller binds again, to a graph of the
+/// revision in force.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ReadPartition(u128);
 
@@ -95,9 +102,21 @@ impl ReadAccess {
         let Some(auth) = auth.filter(|_| tree.protects_anything()) else {
             return Self::unrestricted();
         };
-        let revision = auth.policy_revision();
+        // The access of one revision: the revision is the same before and
+        // after the policy was read. When the policy never rests, the value
+        // is told from a current one by `is_current`.
+        let mut revision = auth.policy_revision();
+        let mut rights = Self::rights(tree, auth, revision);
+        for _ in 0..TRIES {
+            let now = auth.policy_revision();
+            if now == revision {
+                break;
+            }
+            revision = now;
+            rights = Self::rights(tree, auth, revision);
+        }
         Self {
-            rights: Self::rights(tree, auth),
+            rights,
             from: Some(Resolved {
                 auth: auth.clone(),
                 revision,
@@ -105,7 +124,7 @@ impl ReadAccess {
         }
     }
 
-    fn rights(tree: &AccessTree, auth: &AuthSession) -> Rights {
+    fn rights(tree: &AccessTree, auth: &AuthSession, revision: u64) -> Rights {
         let Some(access) = auth.access() else {
             return Rights::Unrestricted;
         };
@@ -124,9 +143,9 @@ impl ReadAccess {
         }
         // Row rules see `who`, which the access fingerprint leaves out.
         let partition = ReadPartition(if tree.has_row_rules() {
-            myko_auth::fingerprint(&(access.fingerprint(), access.who()))
+            myko_auth::fingerprint(&(access.fingerprint(), access.who(), revision))
         } else {
-            access.fingerprint()
+            myko_auth::fingerprint(&(access.fingerprint(), revision))
         });
         Rights::Restricted { access, partition }
     }
@@ -217,8 +236,10 @@ impl ReadAccess {
 /// `source` restricted to the rows of `entity_type` the caller may read.
 ///
 /// Each row is judged where the stores have it between steps, see [`gate`].
-/// The answer is for the access in `read`. Whoever passes its rows on to a
-/// caller checks that this is still the caller's access.
+/// The answer is for the access in `read` and for the revision of the policy
+/// that gave it. Once the policy moved the answer changes no more, so every
+/// row in it was readable under that access where the stores had it. A
+/// caller that wants the rows of the policy in force asks again.
 #[must_use]
 pub fn readable(
     source: FilteredCellMap,
@@ -244,6 +265,7 @@ pub fn readable(
 
 /// The rows of one protected type, judged for one caller.
 pub(super) struct ReadableRows {
+    read: ReadAccess,
     access: Arc<Access>,
     pub(super) index: Arc<AncestryIndex>,
     registry: Arc<StoreRegistry>,
@@ -259,6 +281,7 @@ impl ReadableRows {
         registry: &Arc<StoreRegistry>,
     ) -> Option<Self> {
         Some(Self {
+            read: read.clone(),
             access: read.filtering(entity_type)?.clone(),
             index: AncestryIndex::of(registry, entity_type)?,
             registry: registry.clone(),
@@ -277,6 +300,18 @@ impl ReadableRows {
 
     /// Whether the caller may have `held`, which a map holds for `id`.
     pub(super) fn judge(&self, id: &Arc<str>, held: &Arc<dyn AnyItem>) -> Verdict {
+        let verdict = self.judge_stored(id, held);
+        // Asked after the row was read. The revision only goes up, so when
+        // it is still the one of this access, the row was read under the
+        // policy that gave the access.
+        if self.read.is_current() {
+            verdict
+        } else {
+            Verdict::Later
+        }
+    }
+
+    fn judge_stored(&self, id: &Arc<str>, held: &Arc<dyn AnyItem>) -> Verdict {
         if self.outside {
             // Judged by its own parents, since no store has the row.
             let content = self
@@ -310,10 +345,10 @@ pub(super) enum Verdict {
     /// The caller may not read the row that the stores have, or they have
     /// none.
     Hidden,
-    /// The caller may read the row that the stores have, and it is another
-    /// one than the map holds. The map brings it when its change is
-    /// delivered. Until then nothing new is shown, and what is out stays,
-    /// since the caller may read the row before and after.
+    /// Nothing can be told now, and what is out stays. Either the caller may
+    /// read the row that the stores have, and it is another one than the map
+    /// holds, which the map brings when its change is delivered. Or the
+    /// policy moved, and this access is not the caller's any more.
     Later,
 }
 
@@ -396,8 +431,11 @@ impl<J: Fn(&Arc<str>, &Arc<dyn AnyItem>) -> Verdict> Gate<J> {
             }
         }
         if every {
-            ids = state.rows.keys().cloned().collect();
-        } else if ids.len() > 1 {
+            // Beside the rows that changed, which the source can have taken
+            // away.
+            ids.extend(state.rows.keys().cloned());
+        }
+        if ids.len() > 1 {
             let mut once = HashSet::with_capacity(ids.len());
             ids.retain(|id| once.insert(id.clone()));
         }

@@ -1,6 +1,6 @@
-//! A step that takes a grant away and writes a row: by the time an open
-//! answer is told of the row, the policy without the grant is in force, so
-//! whoever sends the answer on finds that its reader has changed.
+//! A step that takes a grant away and writes a row: an answer that was
+//! opened under the grant is an answer of the policy before the step. It
+//! tells its reader nothing of the row.
 #![allow(clippy::panic_in_result_fn, clippy::too_many_lines)]
 
 use std::{
@@ -89,7 +89,7 @@ fn event(item: &dyn AnyItem, change: MEventType) -> MEvent {
 }
 
 #[test]
-fn a_row_is_told_after_the_grants_that_its_step_takes_away_are_gone() -> TestResult {
+fn a_row_is_not_told_under_the_grants_that_its_step_takes_away() -> TestResult {
     let seed = MemoryPermissionStorage::new();
     bootstrap(
         &seed,
@@ -196,6 +196,15 @@ fn a_row_is_told_after_the_grants_that_its_step_takes_away_are_gone() -> TestRes
     assert_eq!(ctx.peer_rows().show(&step, |_, _| false)?.shown, 2);
     Domain::root().flush();
     let told = told.lock().map_err(|_| "poisoned")?.clone();
-    assert_eq!(told, [false], "told under the access of before the step");
+    assert_eq!(
+        told,
+        Vec::<bool>::new(),
+        "an answer of the policy before the step tells nothing after it"
+    );
+    assert_eq!(books.snapshot().len(), 1, "and it takes nothing back");
+    // The caller binds again and gets the answer of the policy in force.
+    let alice = session("alice", &authorizer)?;
+    let again = ctx.query_map_untyped(GetAllOrderBooks {}, request(&ctx, alice));
+    assert!(again.snapshot().is_empty());
     Ok(())
 }

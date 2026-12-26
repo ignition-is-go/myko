@@ -12,10 +12,9 @@ pub enum Place {
     Stored,
     /// A whole read is about to read one row.
     ReadRow,
-    /// A gate has made its first look and still holds its state.
-    FirstLook,
-    /// A gate was woken by a delivery.
-    Woken,
+    /// An index of places has taken a delivered change down and has told no
+    /// answer of it yet.
+    Noted,
 }
 
 #[cfg(feature = "test-hooks")]

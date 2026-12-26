@@ -135,26 +135,20 @@ impl EdgeGate {
         let this = self.clone();
         let inner = &self.0;
         let rows = |entity_type: &str| ReadableRows::new(entity_type, &inner.read, &inner.registry);
-        let own = rows(inner.edge.edge_type);
-        let watched = own
-            .iter()
-            .map(|rows| (rows.index.clone(), true))
-            .chain(
-                inner
-                    .nodes
-                    .iter()
-                    .filter_map(|name| Some((rows(name)?.index.clone(), false))),
-            )
-            .map(|(index, own)| Watched { index, own })
+        // An edge is judged from the stores at every look, and not from what
+        // an index keeps. So each delivered change that can move the edge
+        // row or one of its ends has every edge judged again.
+        let watched = std::iter::once(inner.edge.edge_type)
+            .chain(inner.nodes.iter().copied())
+            .filter_map(|name| rows(name))
+            .map(|rows| Watched {
+                index: rows.index.clone(),
+                own: false,
+            })
             .collect();
         gate(&edges, &inner.registry, watched, false, move |id, edge| {
             let Inner { read, registry, .. } = this.0.as_ref();
-            // The index of the edge rows tells which of them moved only for
-            // those it was asked for.
-            if let Some(own) = &own {
-                let _ = own.index.current(registry, id);
-            }
-            match registry.whole(|whole| this.find(whole, read, id, None)) {
+            let verdict = match registry.whole(|whole| this.find(whole, read, id, None)) {
                 Some(found) if found.visible(read) => {
                     if same(&found.row, edge) {
                         Verdict::Shown
@@ -163,6 +157,12 @@ impl EdgeGate {
                     }
                 }
                 _ => Verdict::Hidden,
+            };
+            // As for a row: asked after the edge and its ends were read.
+            if read.is_current() {
+                verdict
+            } else {
+                Verdict::Later
             }
         })
     }
