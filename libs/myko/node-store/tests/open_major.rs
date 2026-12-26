@@ -18,8 +18,13 @@ use myko::{
     stored::{StoredTypes, as_is},
     wire::MEvent,
 };
-use myko_entry::TypeName;
-use myko_node::Build;
+use myko_entry::{
+    Access, Authority, Delivery, Edit, FieldEdit, FieldEdits, Grant, Holder, Keypair, NodeId,
+    Payload, Scope, Seen, Sequence, Signer as _, Statement, Subject, TypeName,
+};
+use myko_journal::{Journal as _, MemoryJournal, Note, NoteEdit};
+use myko_journal_redb::{Options, RedbJournal};
+use myko_node::{Build, Draft, Identity, Node, OWNER_NOTE};
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::MykoServer;
 use serde_json::json;
@@ -108,12 +113,7 @@ fn level(folder: &Path) -> myko_node::LevelReading {
 /// taken, and nothing is said of a release that is not there yet.
 #[test]
 fn a_release_that_is_built_before_its_major_is_closed_works_as_any_other() {
-    let folder = common::folder("open-major");
-    common::write_key(&folder);
-    {
-        let (mut node, root) = common::node_of(&folder, Build::opaque().reading(PACKAGE, 1));
-        common::raise(&mut node, root, PACKAGE, 1);
-    }
+    let folder = common::founded_at("open-major", 1);
     let ty = TypeName::new(PACKAGE, "Task", 1);
     common::write_row(&folder, &ty, "old", &[("id", "\"old\"")]);
     for rows in [vec!["old"], vec!["new", "old"]] {
@@ -130,5 +130,150 @@ fn a_release_that_is_built_before_its_major_is_closed_works_as_any_other() {
         assert!(told.is_empty(), "{told:?}");
     }
     assert_eq!(level(&folder), myko_node::LevelReading::At(2));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Puts what a store notes of the form of `Task` in its journal: from which
+/// entry on, the major, and the form.
+fn note_forms(folder: &Path, eras: &[(u64, u32, &str)]) {
+    let mut journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let mut name = vec![OWNER_NOTE];
+    name.extend_from_slice(format!("form/{PACKAGE}/Task").as_bytes());
+    let value = serde_json::to_vec(eras).unwrap();
+    let note = NoteEdit::Keep(Note { name, value });
+    journal.commit_noted(Vec::new(), vec![note]).unwrap();
+}
+
+/// Another build began to raise the package to the same major, wrote its own
+/// form of each value, and was killed before it decided the level.
+#[test]
+fn a_raise_that_another_form_began_is_written_again() {
+    let folder = common::founded_at("other-raise", 1);
+    let ty = TypeName::new(PACKAGE, "Task", 1);
+    common::write_row(&folder, &ty, "old", &[("id", "\"old\"")]);
+    let other = |_: &TypeName, _: &str, _: &[u8]| Some(b"\"of another form\"".to_vec());
+    let next = {
+        let build = Build::opaque().reading(PACKAGE, 2);
+        let build = build.upgrading(PACKAGE, 1, Arc::new(other));
+        let (mut node, root) = common::node_of(&folder, build);
+        let chain = *node.journal().chains().unwrap().first().unwrap();
+        let next = node.journal().top(&chain).unwrap().unwrap().get() + 1;
+        assert_eq!(node.migrate(root, PACKAGE, 2).unwrap().values.len(), 1);
+        next
+    };
+    let first = (1, 1, "stored Task\n  id: string\n");
+    note_forms(&folder, &[first, (next, 2, "stored Task\n  id: i64\n")]);
+    let found = start(&folder, "new");
+    assert_eq!((found.rows, found.health), (vec!["old".to_owned()], None));
+    assert_eq!(start(&folder, "new").rows, ["new", "old"]);
+    let (node, root) = common::node_of(&folder, Build::opaque().reading(PACKAGE, 2));
+    assert_eq!(node.held(&root).unwrap(), Vec::new());
+    drop(node);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+fn row_of(id: &str, more: &[(&str, &str)]) -> Edit {
+    let id = format!("\"{id}\"");
+    let edits = [("id", &*id), ("title", "\"t\"")].into_iter().chain(more.iter().copied());
+    let edits = edits.map(|(field, value)| FieldEdit {
+        field: field.into(),
+        value: Some(Payload::new(value.as_bytes().to_vec())),
+        seen: Seen::default(),
+    });
+    Edit::Fields(FieldEdits::new(edits.collect()).unwrap())
+}
+
+/// Nothing says which form the rows of another node have. One with a value
+/// that this build does not read is kept, and the others are served.
+#[test]
+fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
+    let folder = common::folder("other-node");
+    common::write_key(&folder);
+    start(&folder, "mine");
+    let key = Keypair::from_seed(&[8; 32]);
+    let (mut mine, root) = common::node_of(&folder, Build::opaque().reading(PACKAGE, 2));
+    let grant = mine
+        .state(
+            root,
+            Statement::Grant(Grant {
+                holder: Holder::Node(NodeId::of_first_key(&key.public())),
+                access: Access::Write,
+                scope: Scope::Root,
+                not_before: None,
+                not_after: None,
+            }),
+        )
+        .unwrap();
+    let build = Build::opaque().reading(PACKAGE, 2);
+    let env = common::fixed_env();
+    let mut other = Node::open(Identity::first(key), MemoryJournal::new(), build, env).unwrap();
+    other.want(root, []).unwrap();
+    let chain = *mine.journal().chains().unwrap().first().unwrap();
+    let mut at = Some(Sequence::FIRST);
+    while let Some(number) = at {
+        for record in mine.journal().at(&chain, number).unwrap() {
+            other.receive(&record.delivery().encode()).unwrap();
+            at = number.next();
+        }
+        if mine.journal().top(&chain).unwrap() == Some(number) {
+            break;
+        }
+    }
+    for (id, more) in [
+        ("whole", &[][..]),
+        ("empty", &[("color", "null")]),
+        ("strange", &[("color", "\"red\"")]),
+    ] {
+        let draft = Draft {
+            ty: TypeName::new(PACKAGE, "Task", 2),
+            subject: Subject::Entity(id.into()),
+            edit: row_of(id, more),
+            authority: Authority::Relaxed,
+        };
+        let written = other.write_under(root, grant.header().id(), draft).unwrap();
+        mine.receive(&Delivery::Full(written).encode()).unwrap();
+    }
+    assert_eq!(mine.held(&root).unwrap(), Vec::new());
+    drop(mine);
+    let store = Arc::new(NodeStore::open_with(&folder, StoreOptions::default()).unwrap());
+    let server = MykoServer::builder().with_store(store.clone()).build();
+    server.load_store().unwrap();
+    let rows = server.ctx().registry.get("Task").unwrap().snapshot();
+    let mut ids: Vec<_> = rows.into_iter().map(|(id, _)| id.to_string()).collect();
+    ids.sort();
+    assert_eq!(ids, ["empty", "mine", "whole"]);
+    let told = store.persister().health().trouble().unwrap();
+    assert!(told.contains("1 of myko-node-store/Task"), "{told}");
+    assert!(told.contains("another node wrote it"), "{told}");
+    assert!(told.contains("color"), "{told}");
+    let row = json!({ "id": "strange", "title": "mine" });
+    let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
+    assert!(store.persister().persist(event).is_err());
+    drop(server);
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A store from before the notes has rows of a form that nobody noted. They
+/// are served, and what they lose is said, once.
+#[test]
+fn a_store_without_notes_says_once_what_its_rows_lose() {
+    let folder = common::founded_at("no-notes", 2);
+    let ty = TypeName::new(PACKAGE, "Task", 2);
+    for (id, more) in [("whole", None), ("strange", Some(("color", "\"red\"")))] {
+        let text = format!("\"{id}\"");
+        let fields: Vec<_> = [("id", &*text)].into_iter().chain(more).collect();
+        common::write_row(&folder, &ty, id, &fields);
+    }
+    let says = |found: &Start| {
+        let mut lines = found.lines.iter();
+        lines.any(|line| line.contains("values that this build does not read"))
+    };
+    let found = start(&folder, "whole");
+    assert_eq!(found.rows, ["strange", "whole"]);
+    assert!(says(&found) && found.health.is_none(), "{:?}", found.lines);
+    let found = start(&folder, "whole");
+    assert_eq!(found.rows, ["strange", "whole"]);
+    assert!(!says(&found), "{:?}", found.lines);
     std::fs::remove_dir_all(&folder).unwrap();
 }

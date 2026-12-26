@@ -74,7 +74,12 @@ pub struct Forms {
 
 /// The rows that a store keeps back one by one.
 #[derive(Default)]
-pub struct Kept(BTreeMap<PlainType, KeptType>);
+pub struct Kept {
+    rows: BTreeMap<PlainType, KeptType>,
+    /// Those that are loaded without a value they have. They are from before
+    /// the store took notes.
+    lost: BTreeMap<PlainType, KeptType>,
+}
 
 #[derive(Default)]
 struct KeptType {
@@ -206,7 +211,6 @@ impl Forms {
         root: Root,
     ) -> Result<Kept, StartError> {
         let mut kept = Kept::default();
-        let mut lost: BTreeMap<PlainType, KeptType> = BTreeMap::new();
         let own = ChainId::of(&node.key(), &root);
         let has_others = node.journal().chains()?.iter().any(|chain| *chain != own);
         let mut levels: BTreeMap<Arc<str>, Option<u32>> = BTreeMap::new();
@@ -295,22 +299,12 @@ impl Forms {
                 );
                 kept.keep(&key, id, why);
             } else {
-                let lost = lost.entry(key).or_default();
+                let lost = kept.lost.entry(key).or_default();
                 lost.add(
                     id,
                     format!("the build does not read what it has in {field}"),
                 );
             }
-        }
-        for ((package, name), lost) in lost {
-            tracing::error!(
-                r#type = %format!("{package}/{name}"),
-                rows = lost.ids.len(),
-                first_ids = ?lost.ids.iter().take(IDS_LOGGED).collect::<Vec<_>>(),
-                why = %lost.why.keys().cloned().collect::<Vec<_>>().join("; "),
-                "rows from before this store took note of the forms of its types have values that \
-                 this build does not read; they are loaded without those, and stay in the journal"
-            );
         }
         Ok(kept)
     }
@@ -461,6 +455,10 @@ fn unread(linked: &Linked, ty: &PlainType, level: u32, row: &Map<String, Value>)
 }
 
 impl KeptType {
+    fn first(&self) -> Vec<&Arc<str>> {
+        self.ids.iter().take(IDS_LOGGED).collect()
+    }
+
     fn add(&mut self, id: &Arc<str>, why: String) {
         self.ids.insert(Arc::clone(id));
         let count = self.why.entry(why).or_default();
@@ -470,20 +468,20 @@ impl KeptType {
 
 impl Kept {
     fn keep(&mut self, ty: &PlainType, id: &Arc<str>, why: String) {
-        self.0.entry(ty.clone()).or_default().add(id, why);
+        self.rows.entry(ty.clone()).or_default().add(id, why);
     }
 
     pub fn has(&self, ty: &TypeName, id: &str) -> bool {
-        !self.0.is_empty()
+        !self.rows.is_empty()
             && self
-                .0
+                .rows
                 .get(&plain(ty))
                 .is_some_and(|kept| kept.ids.contains(id))
     }
 
     fn subjects(&self) -> BTreeMap<PlainType, BTreeSet<Subject>> {
         let of = |kept: &KeptType| kept.ids.iter().cloned().map(Subject::Entity).collect();
-        self.0
+        self.rows
             .iter()
             .map(|(ty, kept)| (ty.clone(), of(kept)))
             .collect()
@@ -492,7 +490,7 @@ impl Kept {
     /// The ids that take no write, by the name that a server has for the type.
     pub fn refused(&self) -> BTreeMap<String, BTreeSet<Arc<str>>> {
         let mut refused: BTreeMap<String, BTreeSet<Arc<str>>> = BTreeMap::new();
-        for ((package, name), kept) in &self.0 {
+        for ((package, name), kept) in &self.rows {
             let now = moves::now(package, name).map_or(&**name, |(_, now)| now);
             refused
                 .entry(now.to_owned())
@@ -502,10 +500,21 @@ impl Kept {
         refused
     }
 
-    /// What the health says of them. It is also logged, with some ids.
+    /// What the health says of the rows that are kept. It is also logged, with
+    /// some ids, and so are those that lose a value.
     pub fn told(&self) -> Option<String> {
+        for ((package, name), lost) in &self.lost {
+            tracing::error!(
+                r#type = %format!("{package}/{name}"),
+                rows = lost.ids.len(),
+                first_ids = ?lost.first(),
+                why = %lost.why.keys().map(String::as_str).collect::<Vec<_>>().join("; "),
+                "rows from before this store took note of the forms of its types have values that \
+                 this build does not read; they are loaded without those, and stay in the journal"
+            );
+        }
         let mut told = Vec::new();
-        for ((package, name), kept) in &self.0 {
+        for ((package, name), kept) in &self.rows {
             let why: Vec<_> = kept
                 .why
                 .iter()
@@ -515,7 +524,7 @@ impl Kept {
             tracing::error!(
                 r#type = %format!("{package}/{name}"),
                 rows = kept.ids.len(),
-                first_ids = ?kept.ids.iter().take(IDS_LOGGED).collect::<Vec<_>>(),
+                first_ids = ?kept.first(),
                 %why,
                 "keeping rows that this build does not read exactly: they stay in the journal, \
                  the server does not get them, and a write to them is refused"

@@ -10,7 +10,7 @@ use super::{
     file::{At, Entry, FIRST, File, Section, State, moved},
     fit::{misread, unnamed},
     lineage::{linked, unread},
-    release::{self, Last},
+    release::{self, Crate, Last},
     shape::{Defs, Shape, unknown_in},
 };
 
@@ -474,6 +474,21 @@ impl Version {
     }
 }
 
+/// What the release check has to know of a crate.
+fn made_of<'a>(package: &'a str, directory: &'a str, code: &'a Code) -> Crate<'a> {
+    let from = code
+        .items
+        .iter()
+        .flat_map(|item| item.was)
+        .filter_map(|was| Some(was.moved.as_ref()?.package));
+    Crate {
+        package,
+        directory,
+        types: code.stored.keys().map(String::as_str).collect(),
+        takes_from: from.collect(),
+    }
+}
+
 /// Checks the file in `directory` against the types of `package`.
 ///
 /// With `MYKO_STORED_TYPES=write` it records what changed first, and with
@@ -506,10 +521,10 @@ pub fn check_crate(package: &str, directory: &str) -> Result<(), String> {
     let made = match asked.as_str() {
         "write" if !strange.is_empty() => Err(strange),
         "" => Ok(None),
-        "write" => release::before_this(package, directory)
+        "write" => release::before_this(&made_of(package, directory, &code))
             .and_then(|last| code.record(&file, last.and_then(|last| last.file).as_ref()))
             .map(Some),
-        "release" => release::asked(package, directory)
+        "release" => release::asked(&made_of(package, directory, &code))
             .and_then(|(version, last)| code.release(&file, last.as_ref(), &version))
             .map(Some),
         _ => Err(vec![format!(

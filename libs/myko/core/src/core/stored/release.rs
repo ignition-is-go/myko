@@ -1,19 +1,40 @@
 //! What was released last, as the repository of a crate has it.
 //!
-//! A release is a tag such as `v1.2.3`. Its commit need not be on a branch.
-//! The crate is found there by its name, wherever its folder was.
+//! # Which release
+//!
+//! A release is a tag that ends in a version, such as `v1.2.3` or
+//! `notes-v1.2.3`. Two answers count: the newest release that this commit
+//! comes after, and the highest version below the one that is made. When the
+//! two are different tags that say different things of the crate, nothing here
+//! picks one: whoever makes the release does.
+//!
+//! # Where the crate is
+//!
+//! Its folder and its workspace can have been others then. `cargo metadata`
+//! says which packages the release has. When it has none of the name, each
+//! `stored-types.txt` there must be of another crate. One that is of a crate
+//! which is not here any more can be this one under its old name.
 
-use std::process::Command;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use serde_json::Value;
 
 use super::file::{File, State};
 
 /// The version that the release will have.
 pub(super) const VERSION: &str = "MYKO_STORED_TYPES_VERSION";
-/// The tag of the last release, or [`NONE`]. Without it, that is the newest
-/// `v1.2.3` below the version.
+/// The tag of the last release, or [`NONE`].
 pub(super) const LAST: &str = "MYKO_STORED_TYPES_LAST";
 /// Says that there was no release yet.
 const NONE: &str = "none";
+
+/// The file of stored types.
+const FILE: &str = "stored-types.txt";
 
 /// The release before the one that is made.
 #[derive(Debug, Clone)]
@@ -24,6 +45,16 @@ pub(super) struct Last {
     pub is_behind: bool,
     /// What it stores. `None` when the crate did not record that yet.
     pub file: Option<File>,
+}
+
+/// The crate that is checked.
+pub(super) struct Crate<'a> {
+    pub package: &'a str,
+    pub directory: &'a str,
+    /// The names its types have.
+    pub types: BTreeSet<&'a str>,
+    /// The crates that it says types came from.
+    pub takes_from: BTreeSet<&'a str>,
 }
 
 /// Whether `version` is of a build that comes before a release.
@@ -46,118 +77,154 @@ fn numbers(version: &str) -> Option<Numbers> {
 /// What stands before the version in the tag of a release, and the version.
 /// `None` for the tag of a canary, and for one of something else.
 fn release_of(tag: &str) -> Option<(&str, Numbers)> {
-    let at = tag.rfind('v').map_or(0, |at| at.saturating_add(1));
-    let (before, version) = tag.split_at_checked(at)?;
-    if is_canary(version) {
-        return None;
+    let mut before = None;
+    for (at, letter) in tag.char_indices() {
+        let is_start = letter.is_ascii_digit()
+            && before.is_none_or(|before: char| !before.is_ascii_digit() && before != '.');
+        before = Some(letter);
+        let (stands, version) = tag.split_at_checked(at)?;
+        if is_start && let Some(numbers) = numbers(version) {
+            return (!is_canary(version)).then_some((stands, numbers));
+        }
     }
-    Some((before, numbers(version)?))
+    None
+}
+
+/// `package` in the spelling that a program has for it.
+fn plain(package: &str) -> String {
+    package.replace('-', "_")
+}
+
+/// Whether tags that begin with `stands` are of releases of `package`, or of
+/// the whole repository.
+fn is_named(stands: &str, package: &str) -> bool {
+    let name = stands.strip_suffix('v').unwrap_or(stands);
+    name.is_empty() || {
+        let name = name.strip_suffix(['-', '_', '@', '/']);
+        name.is_some_and(|name| plain(name) == plain(package))
+    }
+}
+
+/// One release, by its tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Release {
+    version: Numbers,
+    tag: String,
+    stands: String,
+}
+
+/// A package that a release has.
+struct Package {
+    name: String,
+    /// From the top of the repository, with a slash at its end, or empty.
+    folder: String,
 }
 
 struct Git<'a>(&'a str);
 
 impl Git<'_> {
+    fn command(&self) -> Command {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(self.0);
+        command
+    }
+
     /// What git answers, and `None` when it says no.
     fn ask(&self, asked: &[&str]) -> Result<Option<String>, String> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(self.0)
-            .args(asked)
+        Self::answer(self.command().args(asked))
+    }
+
+    fn answer(command: &mut Command) -> Result<Option<String>, String> {
+        let out = command
             .output()
             .map_err(|error| format!("git does not run: {error}"))?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         Ok(out.status.success().then_some(text))
     }
 
-    /// The tags of releases named as `before` and a version, the newest first.
-    fn releases(&self, before: &[&str]) -> Result<Vec<(Numbers, String)>, String> {
+    fn is_ancestor(&self, older: &str, newer: &str) -> Result<bool, String> {
+        let asked = ["merge-base", "--is-ancestor", older, newer];
+        Ok(self.ask(&asked)?.is_some())
+    }
+
+    /// Whether the release is on the way to `commit`, or was made from one
+    /// that is.
+    fn is_before(&self, tag: &str, commit: &str) -> Result<bool, String> {
+        Ok(self.is_ancestor(&format!("{tag}^{{commit}}"), commit)?
+            || self.is_ancestor(&format!("{tag}^{{commit}}^"), commit)?)
+    }
+
+    /// The releases of `package` that have a tag here. `told` is a tag whose
+    /// form counts too.
+    fn releases(&self, package: &str, told: Option<&str>) -> Result<Vec<Release>, String> {
         let tags = self
             .ask(&["tag", "--list"])?
             .ok_or("this is no git repository")?;
-        let mut found: Vec<_> = tags
+        Ok(releases_in(tags.lines(), package, told))
+    }
+
+    /// The one of `releases` that comes after all others, as far as the
+    /// history orders them.
+    fn newest<'r>(&self, releases: &[&'r Release]) -> Result<Option<&'r Release>, String> {
+        let mut newest: Option<&Release> = None;
+        for release in releases {
+            let is_newer = match newest {
+                None => true,
+                Some(newest) if newest.stands == release.stands => release.version > newest.version,
+                Some(newest) => {
+                    self.is_before(&newest.tag, &release.tag)?
+                        && !self.is_before(&release.tag, &newest.tag)?
+                }
+            };
+            if is_newer {
+                newest = Some(*release);
+            }
+        }
+        Ok(newest)
+    }
+
+    /// The releases that the remote has and this clone does not. `None` when
+    /// the remote does not say.
+    fn unfetched(&self, package: &str, told: Option<&str>) -> Result<Option<Vec<Release>>, String> {
+        let mut command = self.command();
+        command
+            .args(["ls-remote", "--tags", "--refs", "origin"])
+            .env("GIT_TERMINAL_PROMPT", "0");
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            command.env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=10");
+        }
+        let Some(there) = Self::answer(&mut command)? else {
+            return Ok(None);
+        };
+        let tags = there
             .lines()
-            .filter_map(|tag| {
-                let (stands, version) = release_of(tag)?;
-                before.contains(&stands).then(|| (version, tag.to_owned()))
-            })
-            .collect();
-        found.sort();
-        found.reverse();
-        Ok(found)
+            .filter_map(|line| line.split_once("refs/tags/"))
+            .map(|(_, tag)| tag);
+        let here = self.releases(package, told)?;
+        let mut there = releases_in(tags, package, told);
+        there.retain(|release| !here.contains(release));
+        Ok(Some(there))
     }
 
-    /// Whether the release is on the way to this commit, or was made from one
-    /// that is.
-    fn is_before_this(&self, tag: &str) -> Result<bool, String> {
-        for commit in [format!("{tag}^{{commit}}"), format!("{tag}^{{commit}}^")] {
-            if self
-                .ask(&["merge-base", "--is-ancestor", &commit, "HEAD"])?
-                .is_some()
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// The folder of `package` at `tag`, from the top of the repository.
-    fn folder(&self, tag: &str, package: &str) -> Result<Option<String>, String> {
-        let here = self.ask(&["rev-parse", "--show-prefix"])?;
-        let here = here.unwrap_or_default().trim().to_owned();
-        let named = format!("^name *= *\"{package}\"");
-        let manifests = [":(top,glob)**/Cargo.toml"];
-        let found = self.ask(
-            &[
-                &["grep", "-l", "--full-name", "-E", &named, tag, "--"][..],
-                &manifests,
-            ]
-            .concat(),
-        )?;
-        let mut folders = Vec::new();
-        for manifest in found.iter().flat_map(|found| found.lines()) {
-            let text = self.ask(&["show", manifest])?.unwrap_or_default();
-            let folder = manifest
-                .split_once(':')
-                .and_then(|(_, path)| path.strip_suffix("Cargo.toml"));
-            if let Some(folder) = folder.filter(|_| is_of(&text, package)) {
-                folders.push(folder.to_owned());
-            }
-        }
-        if let Some(same) = folders.iter().position(|folder| *folder == here) {
-            return Ok(Some(folders.swap_remove(same)));
-        }
-        if folders.len() > 1 {
-            return Err(format!(
-                "{tag} has {package} in more than one folder: {}",
-                folders.join(", ")
-            ));
-        }
-        Ok(folders.pop())
-    }
-
-    /// What the release `tag` has of `package`. `None` when it does not have
-    /// the crate.
-    fn at(&self, tag: &str, package: &str) -> Result<Option<Last>, String> {
+    /// What the release `tag` has of the crate. `None` when it does not have
+    /// it.
+    fn at(&self, tag: &str, made: &Crate<'_>) -> Result<Option<Last>, String> {
         let Some((_, version)) = release_of(tag) else {
             return Err(format!(
                 "{tag} is not the tag of a release, such as v1.2.3. A canary is none"
             ));
         };
         let commit = format!("{tag}^{{commit}}");
-        if self
-            .ask(&["rev-parse", "--verify", "--quiet", &commit])?
-            .is_none()
-        {
+        let is_there = self.ask(&["rev-parse", "--verify", "--quiet", &commit])?;
+        if is_there.is_none() {
             return Err(format!("there is no tag {tag} here. Fetch the tags first"));
         }
-        let Some(folder) = self.folder(tag, package)? else {
+        let Some(folder) = self.folder(tag, made)? else {
             return Ok(None);
         };
         let version = version.map(|number| number.to_string()).join(".");
-        let text = self.ask(&["show", &format!("{tag}:{folder}stored-types.txt")])?;
-        let file = text
-            .map(|text| File::parse(&text).map_err(|why| format!("at {tag}, {why}")))
-            .transpose()?
+        let file = self
+            .file(tag, &folder)?
             .map(|mut file| {
                 // It is out, whether or not its release closed it.
                 for section in file.sections.values_mut() {
@@ -175,27 +242,239 @@ impl Git<'_> {
             file,
         }))
     }
+
+    /// The stored types that `tag` has in `folder`.
+    fn file(&self, tag: &str, folder: &str) -> Result<Option<File>, String> {
+        self.ask(&["show", &format!("{tag}:{folder}{FILE}")])?
+            .map(|text| File::parse(&text).map_err(|why| format!("at {tag}, {why}")))
+            .transpose()
+    }
+
+    /// The folder of the crate at `tag`, from the top of the repository.
+    fn folder(&self, tag: &str, made: &Crate<'_>) -> Result<Option<String>, String> {
+        let here = self.ask(&["rev-parse", "--show-prefix"])?;
+        let here = here.unwrap_or_default().trim().to_owned();
+        let tree = Tree::of(self, tag)?;
+        let (packages, broken) = tree.packages(&here, made.package);
+        let is_same = |package: &&Package| plain(&package.name) == plain(made.package);
+        let mut found: Vec<_> = packages.iter().filter(is_same).collect();
+        if let Some(same) = found.iter().find(|package| package.folder == here) {
+            return Ok(Some(same.folder.clone()));
+        }
+        if found.len() > 1 {
+            let folders: Vec<_> = found.iter().map(|package| &*package.folder).collect();
+            return Err(format!(
+                "{tag} has {} in more than one folder: {}",
+                made.package,
+                folders.join(", ")
+            ));
+        }
+        if let Some(found) = found.pop() {
+            return Ok(Some(found.folder.clone()));
+        }
+        // It is new, unless a file there can be its own.
+        let known: BTreeSet<_> = packages_here(self.0)?.iter().map(|name| plain(name)).collect();
+        for folder in &tree.files {
+            let owner = packages.iter().find(|package| package.folder == *folder);
+            let Some(owner) = owner else {
+                let why = broken.join("; ");
+                return Err(format!(
+                    "{tag} has {folder}{FILE}, and cargo does not say which crate it is of there, \
+                     so {} may be it. {why}",
+                    made.package
+                ));
+            };
+            if known.contains(&plain(&owner.name)) || made.takes_from.contains(&*owner.name) {
+                continue;
+            }
+            let there = self.file(tag, folder)?.unwrap_or_default();
+            let there = there.newest();
+            let both: Vec<_> = made
+                .types
+                .iter()
+                .filter(|name| there.contains_key(**name))
+                .copied()
+                .collect();
+            if !both.is_empty() {
+                return Err(format!(
+                    "{tag} has no crate {here}, and its crate {then} is not here any more. Both \
+                     have {types}. If {here} is {then} under another name, its rows are under the \
+                     old one. Say so on each type, as in `was(\"{then}/{one}\", ...)`",
+                    here = made.package,
+                    then = owner.name,
+                    types = both.join(", "),
+                    one = both.first().copied().unwrap_or_default(),
+                ));
+            }
+        }
+        Ok(None)
+    }
 }
 
-/// Whether `manifest` is that of `package`, and not of a program or a
-/// dependency of the name.
-fn is_of(manifest: &str, package: &str) -> bool {
-    manifest
-        .lines()
-        .skip_while(|line| line.trim() != "[package]")
-        .skip(1)
-        .take_while(|line| !line.starts_with('['))
-        .filter_map(|line| line.split_once('='))
-        .any(|(key, value)| key.trim() == "name" && value.trim().trim_matches('"') == package)
+fn releases_in<'a>(
+    tags: impl Iterator<Item = &'a str>,
+    package: &str,
+    told: Option<&str>,
+) -> Vec<Release> {
+    let told = told.and_then(release_of).map(|(stands, _)| stands);
+    tags.filter_map(|tag| {
+        let (stands, version) = release_of(tag)?;
+        (is_named(stands, package) || told == Some(stands)).then(|| Release {
+            version,
+            tag: tag.to_owned(),
+            stands: stands.to_owned(),
+        })
+    })
+    .collect()
+}
+
+/// What cargo says of the workspace that `manifest` is in: the folder and the
+/// name of each package.
+fn metadata(manifest: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let out = Command::new(cargo)
+        .args(["metadata", "--no-deps", "--offline", "--format-version=1"])
+        .arg("--manifest-path")
+        .arg(manifest)
+        .output()
+        .map_err(|error| format!("cargo does not run: {error}"))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(why);
+    }
+    let said: Value = serde_json::from_slice(&out.stdout).map_err(|error| error.to_string())?;
+    let packages = said.get("packages").and_then(Value::as_array);
+    let named = |package: &Value| {
+        let manifest = Path::new(package.get("manifest_path")?.as_str()?);
+        let name = package.get("name")?.as_str()?.to_owned();
+        Some((manifest.parent()?.to_owned(), name))
+    };
+    Ok(packages.into_iter().flatten().filter_map(named).collect())
+}
+
+/// The names of the packages in the workspace of `directory`.
+fn packages_here(directory: &str) -> Result<Vec<String>, String> {
+    let found = metadata(&Path::new(directory).join("Cargo.toml"))?;
+    Ok(found.into_iter().map(|(_, name)| name).collect())
+}
+
+/// What cargo needs of a release to say which packages it has: the manifests,
+/// and a file with nothing in it for each source file.
+struct Tree {
+    folder: PathBuf,
+    manifests: BTreeSet<String>,
+    /// The folders that have a file of stored types.
+    files: Vec<String>,
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.folder));
+    }
+}
+
+impl Tree {
+    fn of(git: &Git<'_>, tag: &str) -> Result<Self, String> {
+        let listed = ["ls-tree", "-r", "-z", "--name-only", "--full-tree", tag];
+        let listed = git
+            .ask(&listed)?
+            .ok_or_else(|| format!("git does not list {tag}"))?;
+        let folder = std::env::temp_dir().join(format!("myko-release-{}", uuid::Uuid::new_v4()));
+        let mut tree = Self {
+            folder,
+            manifests: BTreeSet::new(),
+            files: Vec::new(),
+        };
+        let failed = |error: std::io::Error| format!("{}: {error}", tree.folder.display());
+        for path in listed.split('\0') {
+            let (_, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let is_source = Path::new(name).extension().is_some_and(|kind| kind == "rs");
+            let text = if name == "Cargo.toml" {
+                git.ask(&["show", &format!("{tag}:{path}")])?
+                    .ok_or_else(|| format!("git does not give {path} at {tag}"))?
+            } else if is_source {
+                String::new()
+            } else {
+                if name == FILE {
+                    tree.files.push(parent(path).to_owned());
+                }
+                continue;
+            };
+            if name == "Cargo.toml" {
+                tree.manifests.insert(parent(path).to_owned());
+            }
+            let to = tree.folder.join(path);
+            let made = to.parent().map_or(Ok(()), std::fs::create_dir_all);
+            made.and_then(|()| std::fs::write(&to, text))
+                .map_err(failed)?;
+        }
+        Ok(tree)
+    }
+
+    /// The packages of the release, and why cargo does not read a manifest.
+    /// The workspace of the folder `here` comes first, then that of the top,
+    /// and the others only while no `package` is found.
+    fn packages(&self, here: &str, package: &str) -> (Vec<Package>, Vec<String>) {
+        let mut found: BTreeMap<String, String> = BTreeMap::new();
+        let mut broken = Vec::new();
+        let is_same = |name: &String| plain(name) == plain(package);
+        let first = [here, ""].into_iter().map(str::to_owned);
+        let all = first.chain(self.manifests.iter().cloned());
+        for (step, folder) in all.enumerate() {
+            if step == 2 && found.values().any(is_same) {
+                break;
+            }
+            if !self.manifests.contains(&folder) || found.contains_key(&folder) {
+                continue;
+            }
+            match metadata(&self.folder.join(&folder).join("Cargo.toml")) {
+                Ok(packages) => {
+                    for (path, name) in packages {
+                        if let Some(folder) = self.inside(&path) {
+                            found.insert(folder, name);
+                        }
+                    }
+                }
+                Err(why) => broken.push(why),
+            }
+        }
+        let package = |(folder, name)| Package { name, folder };
+        (found.into_iter().map(package).collect(), broken)
+    }
+
+    /// `path` from the top of the repository.
+    fn inside(&self, path: &Path) -> Option<String> {
+        let top = self.folder.canonicalize().ok()?;
+        let path = path.canonicalize().ok()?;
+        let path = path.strip_prefix(top).ok()?.to_str()?;
+        Some(if path.is_empty() {
+            String::new()
+        } else {
+            format!("{path}/")
+        })
+    }
+}
+
+/// The folder of `path` with a slash at its end, or nothing for the top.
+fn parent(path: &str) -> &str {
+    let end = path.rfind('/').map_or(0, |at| at.saturating_add(1));
+    path.get(..end).unwrap_or_default()
 }
 
 fn told(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|text| !text.is_empty())
 }
 
+/// Says something to whoever runs the check. A test that passes shows nothing
+/// of what it prints, so this does not go through `eprintln!`.
+fn say(made: &Crate<'_>, what: &str) {
+    let line = format!("stored types of {}: {what}\n", made.package);
+    drop(std::io::stderr().write_all(line.as_bytes()));
+}
+
 /// The version that is released and the release before it, which must be found
 /// or said not to be.
-pub(super) fn asked(package: &str, directory: &str) -> Result<(String, Option<Last>), Vec<String>> {
+pub(super) fn asked(made: &Crate<'_>) -> Result<(String, Option<Last>), Vec<String>> {
     let version = told(VERSION)
         .filter(|version| numbers(version).is_some())
         .ok_or_else(|| {
@@ -203,70 +482,231 @@ pub(super) fn asked(package: &str, directory: &str) -> Result<(String, Option<La
                 "a release says which version it will have, as in {VERSION}=1.2.3"
             )]
         })?;
-    let last = before(package, directory, &version, told(LAST).as_deref());
-    last.map(|last| (version, last)).map_err(|why| vec![why])
+    let found = before(made, &version, told(LAST).as_deref()).map_err(|why| vec![why])?;
+    say(made, &found.said);
+    Ok((version, found.last))
 }
 
-fn before(
-    package: &str,
-    directory: &str,
-    version: &str,
-    told: Option<&str>,
-) -> Result<Option<Last>, String> {
-    let git = Git(directory);
-    let made = numbers(version).unwrap_or_default();
-    let named = told.and_then(release_of).map(|(before, _)| before);
-    let all = git.releases(&named.map_or_else(|| vec!["", "v"], |before| vec![before]))?;
-    let newest = all.iter().find(|(version, _)| *version < made);
-    let tag = match (told, newest) {
-        (Some(NONE), Some((_, tag))) => {
-            return Err(format!(
-                "{LAST} says that there was no release, and {tag} is one. Take it out"
-            ));
+/// The release before one, and why it is that one.
+struct Found {
+    last: Option<Last>,
+    said: String,
+}
+
+/// The file and the tag of a release that can be the last one.
+struct Candidate {
+    tag: String,
+    why: &'static str,
+    last: Option<Last>,
+}
+
+impl Candidate {
+    fn file(&self) -> Option<&File> {
+        self.last.as_ref()?.file.as_ref()
+    }
+
+    /// Whether this knows all that `other` does, and more.
+    fn is_after(&self, other: Option<&File>) -> bool {
+        match (self.file(), other) {
+            (Some(here), Some(other)) => here.goes_on_from(other) && !other.goes_on_from(here),
+            (Some(_), None) => true,
+            (None, _) => false,
         }
-        (Some(NONE), None) => {
-            let is_whole = git.ask(&["rev-parse", "--is-shallow-repository"])?;
-            if is_whole.is_none_or(|is| is.trim() != "false") {
-                return Err(
-                    "this clone does not have the whole history, so nothing shows that there was \
-                     no release. Fetch it with its tags"
-                        .to_owned(),
-                );
+    }
+
+    fn says_as(&self, other: &Self) -> bool {
+        match (self.file(), other.file()) {
+            (Some(here), Some(other)) => here.goes_on_from(other) && other.goes_on_from(here),
+            (here, other) => here.is_none() && other.is_none(),
+        }
+    }
+}
+
+const ANCESTOR: &str = "the newest release that this commit comes after";
+const HIGHEST: &str = "the highest version below the one that is made";
+
+/// The tags that can be of the last release before `made`: the newest that
+/// this commit comes after, and the highest version below it.
+fn last_tags(
+    git: &Git<'_>,
+    all: &[Release],
+    made: Option<Numbers>,
+) -> Result<Vec<(String, &'static str)>, String> {
+    let is_below = |release: &&Release| made.is_none_or(|made| release.version < made);
+    let stands: BTreeSet<_> = all.iter().map(|release| &*release.stands).collect();
+    let mut highest = Vec::new();
+    let mut ancestors = Vec::new();
+    for stands in stands {
+        let of_form = all.iter().filter(|release| release.stands == stands);
+        let mut below: Vec<_> = of_form.filter(is_below).collect();
+        below.sort_by_key(|release| release.version);
+        highest.extend(below.last().copied());
+        for release in below.into_iter().rev() {
+            if git.is_before(&release.tag, "HEAD")? {
+                ancestors.push(release);
+                break;
             }
-            return Ok(None);
         }
-        (Some(tag), _) => tag,
-        (None, Some((_, tag))) => tag,
-        (None, None) => {
+    }
+    let mut found = Vec::new();
+    if let Some(ancestor) = git.newest(&ancestors)? {
+        found.push((ancestor.tag.clone(), ANCESTOR));
+    }
+    if let Some(highest) = git.newest(&highest)?
+        && found.iter().all(|(tag, _)| *tag != highest.tag)
+    {
+        found.push((highest.tag.clone(), HIGHEST));
+    }
+    Ok(found)
+}
+
+fn before(made: &Crate<'_>, version: &str, told: Option<&str>) -> Result<Found, String> {
+    let git = Git(made.directory);
+    let this = numbers(version).unwrap_or_default();
+    let all = git.releases(made.package, told.filter(|told| *told != NONE))?;
+    if told == Some(NONE) {
+        return none_before(&git, &all, this);
+    }
+    let remote = is_fetched(&git, made, &all, this, told)?;
+
+    let mut candidates = Vec::new();
+    for (tag, why) in last_tags(&git, &all, Some(this))? {
+        let last = git.at(&tag, made)?;
+        candidates.push(Candidate { tag, why, last });
+    }
+    let chosen = if let Some(told) = told {
+        let last = git.at(told, made)?;
+        let file = last.as_ref().and_then(|last| last.file.as_ref());
+        if let Some(newer) = candidates.iter().find(|one| one.is_after(file)) {
             return Err(format!(
-                "no tag of a release before {version} is here, so nothing shows which types are \
-                 released. Fetch the tags, as with `fetch-depth: 0`. Name the release with \
-                 {LAST}=v1.2.3 if its tag is another one. Before the first release, say \
-                 {LAST}={NONE}"
+                "{LAST} names {told}, and {} came after it and knows more stored types. It is {}. \
+                 Name that one, or none",
+                newer.tag, newer.why
             ));
         }
+        Candidate {
+            tag: told.to_owned(),
+            why: "named by whoever runs this",
+            last,
+        }
+    } else {
+        if let [one, two, ..] = candidates.as_slice()
+            && !one.says_as(two)
+        {
+            return Err(format!(
+                "two releases can be the last one, and they do not have the same stored types: \
+                 {} is {}, and {} is {}. Name the one that this release goes on from, as in \
+                 {LAST}={}",
+                one.tag, one.why, two.tag, two.why, two.tag
+            ));
+        }
+        if candidates.is_empty() {
+            return Err(none_found(&all, version));
+        }
+        candidates.swap_remove(0)
     };
-    let is_behind = all.iter().any(|(version, _)| *version > made);
-    let last = git.at(tag, package)?;
-    Ok(last.map(|last| Last { is_behind, ..last }))
+
+    let stands = release_of(&chosen.tag).map(|(stands, _)| stands);
+    let mut of_form = all.iter().filter(|one| Some(&*one.stands) == stands);
+    let is_behind = of_form.any(|one| one.version > this);
+    let what = match &chosen.last {
+        None => "which does not have the crate, so all its types are new",
+        Some(last) if last.file.is_none() => "which has no file for the crate yet",
+        Some(_) => "which has its file",
+    };
+    Ok(Found {
+        said: format!(
+            "compared with {}, {}, {what}{remote}",
+            chosen.tag, chosen.why
+        ),
+        last: chosen.last.map(|last| Last { is_behind, ..last }),
+    })
+}
+
+fn none_found(all: &[Release], version: &str) -> String {
+    let above = all.iter().max_by_key(|release| release.version);
+    let above = above.map_or_else(String::new, |release| {
+        format!(
+            " There is {}, which has a higher version. If the versions began again after it, name \
+             it.",
+            release.tag
+        )
+    });
+    format!(
+        "no tag of a release before {version} is here, so nothing shows which types are released. \
+         Fetch the tags, as with `fetch-depth: 0`. Name the release with {LAST}=v1.2.3 if its tag \
+         is another one.{above} Before the first release, say {LAST}={NONE}"
+    )
+}
+
+/// Whoever says that there was no release is right only when no tag shows one.
+fn none_before(git: &Git<'_>, all: &[Release], this: Numbers) -> Result<Found, String> {
+    for release in all {
+        if release.version < this || git.is_before(&release.tag, "HEAD")? && release.version != this
+        {
+            return Err(format!(
+                "{LAST} says that there was no release, and {} is one. Take it out",
+                release.tag
+            ));
+        }
+    }
+    let is_whole = git.ask(&["rev-parse", "--is-shallow-repository"])?;
+    if is_whole.is_none_or(|is| is.trim() != "false") {
+        return Err(
+            "this clone does not have the whole history, so nothing shows that there was no \
+             release. Fetch it with its tags"
+                .to_owned(),
+        );
+    }
+    Ok(Found {
+        last: None,
+        said: "compared with nothing, because this is said to be the first release".to_owned(),
+    })
+}
+
+/// Refuses when the remote has a release before this one that is newer than
+/// all that are here. Returns what to say when the remote gives no answer.
+fn is_fetched(
+    git: &Git<'_>,
+    made: &Crate<'_>,
+    all: &[Release],
+    this: Numbers,
+    told: Option<&str>,
+) -> Result<&'static str, String> {
+    let Some(there) = git.unfetched(made.package, told)? else {
+        return Ok(". The remote `origin` did not say whether it has a newer tag");
+    };
+    let is_newer = |release: &&Release| {
+        let mut here = all.iter().filter(|one| one.stands == release.stands);
+        release.version < this
+            && !here.any(|one| one.version < this && one.version > release.version)
+    };
+    match there.iter().find(is_newer) {
+        Some(release) => Err(format!(
+            "the remote has the release {}, which is not here. Fetch the tags first, as with \
+             `git fetch --tags`",
+            release.tag
+        )),
+        None => Ok(""),
+    }
 }
 
 /// The newest release that this commit came after, for whoever records a
 /// change. It answers `None` when there is none to be found, since the release
 /// looks again.
-pub(super) fn before_this(package: &str, directory: &str) -> Result<Option<Last>, Vec<String>> {
-    let git = Git(directory);
-    let found = || match told(LAST).as_deref() {
-        Some(NONE) => Ok(None),
-        Some(tag) => git.at(tag, package),
-        None => {
-            for (_, tag) in git.releases(&["", "v"]).unwrap_or_default() {
-                if git.is_before_this(&tag)? {
-                    return git.at(&tag, package);
-                }
-            }
-            Ok(None)
+pub(super) fn before_this(made: &Crate<'_>) -> Result<Option<Last>, Vec<String>> {
+    let git = Git(made.directory);
+    let found = || {
+        let told = told(LAST);
+        match told.as_deref() {
+            Some(NONE) => return Ok(None),
+            Some(tag) => return git.at(tag, made),
+            None => {}
         }
+        let all = git.releases(made.package, None).unwrap_or_default();
+        let tags = last_tags(&git, &all, None)?;
+        let ancestor = tags.iter().find(|(_, why)| *why == ANCESTOR);
+        ancestor.map_or(Ok(None), |(tag, _)| git.at(tag, made))
     };
     found().map_err(|why: String| vec![why])
 }
@@ -279,9 +719,23 @@ pub(super) fn before_this(package: &str, directory: &str) -> Result<Option<Last>
     reason = "tests"
 )]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
+
+    const NOTE: &str = "major 1\n\nat 1\nnot released\nstored Note\n  id: string\n";
+
+    /// [`NOTE`] as its release closed it, and what changed after it.
+    fn changed() -> String {
+        let mut file = File::parse(NOTE).unwrap();
+        for section in file.sections.values_mut() {
+            section.state = State::Released("in 0.9.0".to_owned());
+        }
+        let then = file.to_string();
+        let (_, then) = then.split_once("at 1\n").unwrap();
+        format!(
+            "major 2\n\nat 2\nnot released\nstored Note\n  id: string\n  text: string?\n\nat \
+             1\n{then}"
+        )
+    }
 
     /// A repository with one crate in `crates/notes`.
     struct Repository(PathBuf);
@@ -299,14 +753,14 @@ mod tests {
             made.git(&["config", "commit.gpgsign", "false"]);
             made.git(&["config", "tag.gpgsign", "false"]);
             made.write(
-                "crates/notes/Cargo.toml",
-                "[package]\nname = \"notes\"\nversion.workspace = true\n",
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n\n\
+                 [workspace.package]\nversion = \"1.0.0\"\n",
             );
+            made.package("crates/notes", "name = \"notes\"\nversion.workspace = true");
             // Another one has a program of the name.
-            made.write(
-                "crates/other/Cargo.toml",
-                "[package]\nname = \"other\"\n\n[[bin]]\nname = \"notes\"\n",
-            );
+            made.package("crates/other", "name = \"other\"\n\n[[bin]]\nname = \"notes\"");
+            made.write("crates/other/src/main.rs", "");
             made
         }
 
@@ -324,6 +778,15 @@ mod tests {
             std::fs::write(path, text).unwrap();
         }
 
+        fn package(&self, folder: &str, lines: &str) {
+            self.write(&format!("{folder}/Cargo.toml"), &format!("[package]\n{lines}\n"));
+            self.write(&format!("{folder}/src/lib.rs"), "");
+        }
+
+        fn rename(&self, from: &str, to: &str) {
+            std::fs::rename(self.0.join(from), self.0.join(to)).unwrap();
+        }
+
         fn commit(&self) {
             self.git(&["add", "--all"]);
             // Two commits of one second would otherwise be one.
@@ -331,20 +794,32 @@ mod tests {
             self.git(&["commit", "--quiet", "--allow-empty", &message]);
         }
 
+        fn release(&self, tag: &str) {
+            self.commit();
+            self.git(&["tag", tag]);
+        }
+
         /// A release on a commit that no branch has.
         fn release_aside(&self, tag: &str) {
             self.git(&["switch", "--quiet", "--detach"]);
-            self.commit();
-            self.git(&["tag", tag]);
+            self.release(tag);
             self.git(&["switch", "--quiet", "main"]);
         }
 
+        fn found(&self, version: &str, told: Option<&str>) -> Result<Found, String> {
+            before(&notes(&self.at("crates/notes")), version, told)
+        }
+
         fn before(&self, version: &str, told: Option<&str>) -> Result<Option<Last>, String> {
-            before("notes", &self.at("crates/notes"), version, told)
+            self.found(version, told).map(|found| found.last)
         }
 
         fn tag_before(&self, version: &str) -> String {
             self.before(version, None).unwrap().unwrap().tag
+        }
+
+        fn wrong(&self, version: &str, told: Option<&str>) -> String {
+            self.before(version, told).unwrap_err()
         }
     }
 
@@ -354,11 +829,24 @@ mod tests {
         }
     }
 
+    fn a_crate<'a>(package: &'a str, directory: &'a str) -> Crate<'a> {
+        Crate {
+            package,
+            directory,
+            types: BTreeSet::from(["Note"]),
+            takes_from: BTreeSet::new(),
+        }
+    }
+
+    fn notes(directory: &str) -> Crate<'_> {
+        a_crate("notes", directory)
+    }
+
     #[test]
     fn the_last_release_is_found_wherever_its_commit_is() {
         let made = Repository::new("found");
         made.commit();
-        let wrong = made.before("1.0.0", None).unwrap_err();
+        let wrong = made.wrong("1.0.0", None);
         assert!(
             wrong.contains("no tag of a release before 1.0.0"),
             "{wrong}"
@@ -378,57 +866,188 @@ mod tests {
         assert_eq!(made.tag_before("1.10.0"), "v1.9.0");
         assert!(made.before("1.9.1", None).unwrap().unwrap().is_behind);
         assert!(!made.before("1.10.1", None).unwrap().unwrap().is_behind);
-        // What was right before the first release is refused after it.
-        let wrong = made.before("2.0.0", Some("none")).unwrap_err();
-        assert!(wrong.contains("v1.10.0 is one"), "{wrong}");
+        // What was right before the first release is refused after it, also
+        // when the versions began again.
+        for version in ["2.0.0", "0.1.0"] {
+            let wrong = made.wrong(version, Some("none"));
+            assert!(wrong.contains("is one. Take it out"), "{wrong}");
+        }
+        let wrong = made.wrong("0.1.0", None);
+        assert!(wrong.contains("v1.10.0, which has a higher"), "{wrong}");
         for tag in ["v3.0.0", "v2.0.0-canary.1", "vnext"] {
             assert!(made.before("4.0.0", Some(tag)).is_err(), "{tag}");
         }
+        let said = made.found("2.0.0", None).unwrap().said;
+        assert!(said.contains("compared with v1.10.0, the newest release that"), "{said}");
+    }
 
-        // Crates that are released one by one have their name in the tag.
-        for tag in ["notes-v3.0.0", "notes-v3.1.0"] {
-            made.git(&["tag", tag]);
+    /// The tags of one crate count beside those of the whole repository, and
+    /// not those of another crate.
+    #[test]
+    fn a_newer_tag_with_the_name_of_the_crate_is_not_passed_over() {
+        let made = Repository::new("named");
+        made.write("crates/notes/stored-types.txt", NOTE);
+        made.release("v0.9.0");
+        made.write("crates/notes/stored-types.txt", &changed());
+        for (tag, version) in [
+            ("notes-v1.0.0", "1.0.1"),
+            ("notes@1.1.0", "1.1.1"),
+            ("notes/v1.2.0", "1.2.1"),
+            ("notes-1.3.0", "1.3.1"),
+        ] {
+            made.release(tag);
+            made.commit();
+            assert_eq!(made.tag_before(version), tag);
         }
-        let named = made.before("3.1.0", Some("notes-v3.0.0"));
-        let named = named.unwrap().unwrap();
-        assert_eq!((&*named.version, named.is_behind), ("3.0.0", false));
-        assert_eq!(made.tag_before("4.0.0"), "v1.10.0");
+        made.release("other-v1.3.0");
+        assert_eq!(made.tag_before("1.4.0"), "notes-1.3.0");
+
+        // An older one is not taken because somebody names it.
+        let wrong = made.wrong("1.4.0", Some("v0.9.0"));
+        assert!(wrong.contains("notes-1.3.0 came after it"), "{wrong}");
+        assert!(made.before("1.4.0", Some("notes-1.3.0")).is_ok());
+        assert!(made.before("1.4.0", Some("notes-v1.0.0")).is_ok());
+    }
+
+    /// The highest version is of a line that this commit does not come after.
+    #[test]
+    fn two_releases_that_disagree_are_both_named() {
+        let made = Repository::new("two");
+        made.write("crates/notes/stored-types.txt", NOTE);
+        made.release("v1.0.0");
+        made.git(&["switch", "--quiet", "--create", "side"]);
+        made.commit();
+        made.release("v2.0.0");
+        made.git(&["switch", "--quiet", "main"]);
+        made.commit();
+        // They say the same.
+        assert_eq!(made.tag_before("2.1.0"), "v1.0.0");
+        made.git(&["switch", "--quiet", "side"]);
+        made.write("crates/notes/stored-types.txt", &changed());
+        made.commit();
+        made.release("v2.1.0");
+        made.git(&["switch", "--quiet", "main"]);
+        let wrong = made.wrong("2.2.0", None);
+        assert!(wrong.contains("v1.0.0 is") && wrong.contains("v2.1.0 is"), "{wrong}");
+        assert!(made.wrong("2.2.0", Some("v1.0.0")).contains("v2.1.0"));
+        assert!(made.before("2.2.0", Some("v2.1.0")).is_ok());
     }
 
     #[test]
+    fn a_release_that_was_not_fetched_is_named() {
+        let made = Repository::new("remote");
+        made.release("v1.0.0");
+        let from = made.at("");
+        let into = Repository::new("local");
+        into.git(&["clone", "--quiet", &from, &into.at("clone")]);
+        let here = into.at("clone/crates/notes");
+        let found = |version: &str| before(&notes(&here), version, None);
+        assert_eq!(found("2.0.0").unwrap().last.unwrap().tag, "v1.0.0");
+        for tag in ["v1.1.0", "v2.0.0", "v1.2.0-canary.1", "other-v1.3.0"] {
+            made.release(tag);
+        }
+        let wrong = found("2.0.0").err().unwrap();
+        assert!(wrong.contains("the release v1.1.0, which is not here"), "{wrong}");
+        // A later one than the one that is made changes nothing for it.
+        assert!(found("1.0.1").is_ok());
+        // A remote that does not answer is said, and stops nothing.
+        std::fs::rename(made.0.join(".git"), made.0.join("gone")).unwrap();
+        let said = found("2.0.0").unwrap().said;
+        assert!(said.contains("did not say"), "{said}");
+        std::fs::rename(made.0.join("gone"), made.0.join(".git")).unwrap();
+    }
+
+    /// However its manifest spells the name, and wherever its folder was.
+    #[test]
     fn a_crate_is_found_by_its_name() {
         let made = Repository::new("moved");
-        let text = "major 1\n\nat 1\nnot released\nstored Note\n  id: string\n";
-        made.commit();
-        made.git(&["tag", "v1.0.0"]);
+        made.release("v1.0.0");
         assert!(made.before("1.1.0", None).unwrap().unwrap().file.is_none());
-
-        made.write("crates/notes/stored-types.txt", text);
+        made.write("crates/notes/stored-types.txt", NOTE);
+        for (step, name) in ["'notes'", "\"notes\" # the notes", "\"no\\u0074es\""]
+            .into_iter()
+            .enumerate()
+        {
+            made.package("crates/notes", &format!("name = {name}"));
+            made.release(&format!("v1.1.{step}"));
+            let file = made.before("1.2.0", None).unwrap().unwrap().file.unwrap();
+            // A release has it, though it did not close it.
+            assert!(file.open().is_none());
+            assert!(file.to_string().contains(&format!("released in 1.1.{step}")));
+        }
+        // The folder has another name since, and the name another dash.
+        made.rename("crates/notes", "crates/new");
+        made.package("crates/new", "name = \"no-tes\"");
+        made.release("v1.2.0");
+        made.package("crates/new", "name = \"no_tes\"");
+        made.rename("crates/new", "crates/newer");
         made.commit();
-        made.git(&["tag", "v1.1.0"]);
-        // The folder has another name since.
-        std::fs::rename(made.0.join("crates/notes"), made.0.join("crates/new")).unwrap();
-        made.commit();
-        let found = before("notes", &made.at("crates/new"), "1.2.0", None);
-        let file = found.unwrap().unwrap().file.unwrap();
-        // A release has it, though it did not close it.
-        assert!(file.open().is_none());
-        assert!(file.to_string().contains("released in 1.1.0"));
+        let found = before(&a_crate("no_tes", &made.at("crates/newer")), "1.3.0", None);
+        assert!(found.unwrap().last.unwrap().file.is_some());
         // A crate that is new has nothing to be compared with.
-        assert!(
-            before("newer", &made.at("crates"), "1.2.0", None)
-                .unwrap()
-                .is_none()
-        );
+        let mut new = a_crate("brand-new", "");
+        let here = made.at("crates/brand");
+        new.directory = &here;
+        new.types = BTreeSet::from(["Other"]);
+        made.package("crates/brand", "name = \"brand-new\"");
+        let found = before(&new, "1.3.0", None).unwrap();
+        assert!(found.last.is_none() && found.said.contains("all its types are new"));
+    }
 
-        // Of two that have the name, the one in the same folder is it.
-        made.write("old/Cargo.toml", "[package]\nname = \"notes\"\n");
+    /// Of two that have the name, the one in the same folder is it.
+    #[test]
+    fn a_name_that_two_crates_have_is_settled_by_the_folder() {
+        let made = Repository::new("twice");
+        made.write("crates/notes/stored-types.txt", NOTE);
+        for folder in ["old", "older"] {
+            made.package(folder, "name = \"twice\"\n\n[workspace]");
+        }
+        made.write("old/stored-types.txt", NOTE);
+        made.release("v1.2.0");
+        let of = |folder: &str| before(&a_crate("twice", &made.at(folder)), "1.3.0", None);
+        assert!(of("old").unwrap().last.unwrap().file.is_some());
+        assert!(of("older").unwrap().last.unwrap().file.is_none());
+        made.package("crates/twice", "name = \"twice\"");
+        let wrong = of("crates/twice").err().unwrap();
+        assert!(wrong.contains("more than one folder"), "{wrong}");
+    }
+
+    /// A crate with another name is not a new one with nothing to compare.
+    #[test]
+    fn a_crate_that_took_another_name_is_not_new() {
+        let made = Repository::new("renamed");
+        made.write("crates/notes/stored-types.txt", NOTE);
+        made.release("v1.0.0");
+        made.package("crates/notes", "name = \"pages\"");
         made.commit();
-        made.git(&["tag", "v1.2.0"]);
-        let of = |folder: &str| before("notes", &made.at(folder), "1.3.0", None);
-        assert!(of("old").unwrap().unwrap().file.is_none());
-        assert!(of("crates/new").unwrap().unwrap().file.is_some());
-        assert!(of("crates").unwrap_err().contains("more than one folder"));
+        let here = made.at("crates/notes");
+        let mut pages = a_crate("pages", &here);
+        let wrong = before(&pages, "1.1.0", None).err().unwrap();
+        assert!(
+            wrong.contains("its crate notes is not here any more") && wrong.contains("Both have Note"),
+            "{wrong}"
+        );
+        assert!(wrong.contains("was(\"notes/Note\""), "{wrong}");
+        // It says so of its types, or it has none of those.
+        pages.takes_from.insert("notes");
+        assert!(before(&pages, "1.1.0", None).unwrap().last.is_none());
+        pages.takes_from.clear();
+        pages.types = BTreeSet::from(["Page"]);
+        assert!(before(&pages, "1.1.0", None).unwrap().last.is_none());
+    }
+
+    #[test]
+    fn a_file_that_cargo_gives_to_no_crate_stops_the_release() {
+        let made = Repository::new("nobody");
+        // It is in the workspace by its folder, and no member of it.
+        made.package("lost", "name = \"lost\"");
+        made.write("lost/stored-types.txt", NOTE);
+        made.release("v1.0.0");
+        made.package("crates/fresh", "name = \"fresh\"");
+        let fresh = made.at("crates/fresh");
+        let wrong = before(&a_crate("fresh", &fresh), "1.1.0", None).err().unwrap();
+        assert!(wrong.contains("lost/stored-types.txt"), "{wrong}");
+        assert!(made.before("1.1.0", None).is_ok());
     }
 
     /// Whoever writes the file on a branch goes on from the release that the
@@ -439,7 +1058,7 @@ mod tests {
         made.commit();
         let here = made.at("crates/notes");
         let tag = || {
-            let last = before_this("notes", &here).unwrap();
+            let last = before_this(&notes(&here)).unwrap();
             last.map(|last| last.tag)
         };
         assert_eq!(tag(), None);
@@ -465,7 +1084,7 @@ mod tests {
         let from = format!("file://{}", made.at(""));
         let into = shallow.at("clone");
         shallow.git(&["clone", "--quiet", "--depth=1", &from, &into]);
-        let wrong = before("notes", &into, "1.0.0", Some("none")).unwrap_err();
+        let wrong = before(&notes(&into), "1.0.0", Some("none")).err().unwrap();
         assert!(wrong.contains("whole history"), "{wrong}");
     }
 
@@ -475,7 +1094,13 @@ mod tests {
         assert_eq!(numbers("1.2"), None);
         assert_eq!(release_of("v1.2.3+build-7"), Some(("v", [1, 2, 3])));
         assert_eq!(release_of("1.2.3"), Some(("", [1, 2, 3])));
+        assert_eq!(release_of("server-10.2.3"), Some(("server-", [10, 2, 3])));
+        assert_eq!(release_of("h264-v1.2.3"), Some(("h264-v", [1, 2, 3])));
         assert_eq!(release_of("v1.2.3-beta"), None);
+        assert_eq!(release_of("v1.2.3.4"), None);
         assert!(is_canary("1.0.0-rc.1") && !is_canary("1.0.0+a-b"));
+        assert!(is_named("v", "a-b") && is_named("a_b-v", "a-b") && !is_named("a-v", "a-b"));
+        // The name of a crate can end as the mark of a version does.
+        assert!(is_named("dev-", "dev") && !is_named("dev", "de"));
     }
 }
