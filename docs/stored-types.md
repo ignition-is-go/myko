@@ -216,7 +216,8 @@ The store compares what is stored with what the build would write. What it canno
 | `i64` to `f64` | kept, since `7` would become `7.0` |
 | a list to a set | kept when the set would drop a value or put the values in another order |
 | a set to a list | served. The order of a set means nothing |
-| add a field | served |
+| add a field to a stored type | served |
+| add a field to a type inside a stored one | every row that has a value of that type is kept, since the build would write the field into it. Served when the build leaves the field out while it is empty, as with `#[serde(default, skip_serializing_if = "Option::is_none")]`. Or keep the old form until it is released: the change is then a new major, and its reader brings the rows |
 | remove a field | kept when the row has a value there. Served when it has none, or has a null that the old form also reads from nothing |
 | another default | kept when the row does not have the field, since the same row now means something else |
 | rename a field with an alias | served. If you go back to the build before, it keeps the rows that were written under the new name |
@@ -230,8 +231,8 @@ The store compares what is stored with what the build would write. What it canno
 ### Limits
 
 - A value got another meaning under the same type, and nobody said it with `#[stored_as(...)]`. Nothing can see that.
-- Another node wrote a row in another form. Its rows come without a note. So a row is kept when this build would lose or change a value that is there. A default that was another one, a null that meant something, and a field with another name cannot be seen.
-- The store is older than these notes. Its rows are taken to have the form of the first build that takes notes, and all are served. What that build does not keep of them is in the health from then on, also after a restart. The limits of the point above hold here too.
+- Another node wrote a row in another form. Its rows come without a note. So a row is kept when this build would lose or change a value that is there. The health says once for the type that nothing says the form of the others. It is found out at a start, so a row that arrives later is in it from the next start on. A default that was another one, a null that meant something, and a field with another name cannot be seen.
+- The store is older than these notes. Its rows are taken to have the form of the first build that takes notes, and all are served. What that build does not keep of them is in the health from then on, also after a restart. The limits of the point above hold here too, and the health says for each type with such rows that nothing says their form. That line stays for good.
 
 ## What an operator sees
 
@@ -239,10 +240,13 @@ The store starts and serves what it can read. Its health is not good for as long
 
 - **"holds rows back and refuses writes"**: a crate or a type waits. The text says why. A reader is missing, or a newer build raised the store. Start a build that has the reader, or the newer build.
 - **"keeps rows that this build does not read exactly"**: the text gives the reason for each type. With "stored with ..., read with ...", a build that is no release wrote them, in the first form of the two. Start that build again to have them back, or go on without them. With "another node wrote it", a node with another build sent a value that this build does not keep as it is. Start the same build on both.
-- **"rows from before this store took note of the forms of its types"**: the first build that takes notes did not keep some old values as they were. The text has the type, the number of rows and the fields. The rows are served without those values, and the journal still has them. Start a build that has the types as they were on a copy of the folder to see them. This line stays for good.
+- **"rows from before this store took note of the forms of its types"**: the first build that takes notes did not keep some old values as they were. The text has the type, the number of rows and the fields. The rows are served without those values, and the journal still has them. Start a build that has the types as they were on a copy of the folder to see them. If the rows were raised to a newer major since that build, only a copy from before the raise will do, because an older build holds raised rows. This line stays for good.
+- **"nothing says in which form rows of these types were stored"**: the rows are from before the store took note of the forms, or another node wrote them. They are served. Do nothing when no default and no unit of these types changed since. If one did, see what the values meant in the build from before that change, on a copy of the folder as in the point above.
 - **"a newer build wrote rows of types that this one does not have"**: they stay as they are, and the newer build has them again. An undo that would touch one is refused here.
 - **"rows do not decode as their type"**: single rows have a value that nothing reads. The others are served. A build that reads them serves them again.
 
 **The store does not open, and the text says "opened this store last".** A later build changed what the store keeps beside its rows. The text names that build. Start it, or a later one. To go back, use the copy of the folder from before. Nothing was written. Builds from before this check do not have the text, and stop with one that does not name the cause.
+
+**While a store is raised to a new major**, the start says how many rows are ahead ("raising the package's level"), then every 10 seconds how many are done ("still raising"), and at the end "raised the package's level". 200,000 rows took about a minute in a release build, and about two when each was written 10 times (measured). There is no limit in time. When the numbers stand still over many lines, the disk hangs or is very slow. `MYKO_NODE_STORE_RAISE_LOG_SECS` sets the time between the lines, and 0 turns them off.
 
 A store that a newer build raised cannot go back to the older build. Copy the folder before the first start.

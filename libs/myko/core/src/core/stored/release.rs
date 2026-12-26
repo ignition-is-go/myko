@@ -147,8 +147,57 @@ impl Member {
             .test
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok());
-        source.is_some_and(|source| CALLS.iter().any(|call| source.contains(call)))
+        let source = source.as_deref().map(code_of).unwrap_or_default();
+        CALLS.iter().any(|call| source.contains(call))
     }
+}
+
+/// `source` without its comments and texts, where a call is none.
+fn code_of(source: &str) -> String {
+    let mut code = String::new();
+    let mut rest = source;
+    while let Some(next) = rest.chars().next() {
+        let len = if rest.starts_with("//") {
+            rest.find('\n').unwrap_or(rest.len())
+        } else if rest.starts_with("/*") {
+            comment_len(rest)
+        } else if next == '"' {
+            text_len(rest)
+        } else {
+            code.push(next);
+            next.len_utf8()
+        };
+        rest = rest.get(len..).unwrap_or_default();
+    }
+    code
+}
+
+/// How long the comment is that `source` starts with. It can hold others.
+fn comment_len(source: &str) -> usize {
+    let (mut at, mut depth) = (0_usize, 0_usize);
+    while let Some(two) = source.as_bytes().get(at..at.saturating_add(2)) {
+        let is_mark = matches!(two, b"/*" | b"*/");
+        at = at.saturating_add(if is_mark { 2 } else { 1 });
+        match two {
+            b"/*" => depth = depth.saturating_add(1),
+            b"*/" if depth == 1 => return at,
+            b"*/" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    source.len()
+}
+
+/// How long the text is that `source` starts with.
+fn text_len(source: &str) -> usize {
+    let mut is_escaped = false;
+    for (at, char) in source.char_indices().skip(1) {
+        match char {
+            '"' if !is_escaped => return at.saturating_add(1),
+            _ => is_escaped = char == '\\' && !is_escaped,
+        }
+    }
+    source.len()
 }
 
 struct Git<'a>(&'a str);
@@ -1007,7 +1056,13 @@ mod tests {
         assert_eq!(checked(last, ""), Ok(()));
 
         // Its test is gone, or checks nothing.
-        for text in [None, Some("// later")] {
+        for text in [
+            None,
+            Some("// later"),
+            Some("// myko::check_stored_types!(it);"),
+            Some("/* /* now */ myko::check_stored_types!(it); */ fn main() {}"),
+            Some("const LATER: &str = \"\\\"myko::check_stored_types!(it);\";"),
+        ] {
             std::fs::remove_file(made.0.join("crates/other/tests/stored_types.rs")).unwrap();
             if let Some(text) = text {
                 made.write("crates/other/tests/stored_types.rs", text);
@@ -1022,6 +1077,11 @@ mod tests {
             }
             is_checked("other");
         }
+        // What stands beside the call is in nobody's way.
+        let test =
+            "//! It's \"one\n/* */ const A: &str = \"/*\"; myko::check_stored_types!(it); // *";
+        made.write("crates/other/tests/stored_types.rs", test);
+        assert_eq!(checked(last, ""), Ok(()));
         // Its file is gone.
         std::fs::remove_file(made.0.join("crates/other/stored-types.txt")).unwrap();
         let wrong = checked(last, "").unwrap_err();

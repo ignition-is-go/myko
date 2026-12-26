@@ -385,11 +385,11 @@ fn a_row_that_arrives_at_an_older_major_or_under_an_older_name_is_taken_in() {
             "the other one stays in the journal"
         );
         let then = json!({ "do": "replay", "type": "Tag", "until": "2999-01-01T00:00:00Z" });
-        assert_eq!(
-            three.ask(&then).unwrap(),
-            tags,
-            "a replay takes the same one"
-        );
+        // It finds the names in another order each time.
+        for _ in 0..32 {
+            let replayed = three.ask(&then).unwrap();
+            assert_eq!(replayed, tags, "a replay takes the same one");
+        }
         three.close();
     }
     std::fs::remove_dir_all(&folder).unwrap();

@@ -550,6 +550,17 @@ mod tests {
         ));
     }
 
+    /// The build would write what is new into the value that is stored.
+    #[test]
+    fn a_field_that_is_new_inside_a_value_keeps_the_row_unless_it_is_left_out() {
+        let then = ["place: @Place", "type Place", "x: i64"];
+        let now = ["place: @Place", "type Place", "x: i64", "y: i64?"];
+        let stored = json!({ "place": { "x": 1 } });
+        let filled = json!({ "place": { "x": 1, "y": null } });
+        assert!(!is_exact(&then, &now, stored.clone(), filled));
+        assert!(is_exact(&then, &now, stored.clone(), stored));
+    }
+
     /// The text of the value is the same, and means something else.
     #[test]
     fn words_that_changed_are_never_exact() {
