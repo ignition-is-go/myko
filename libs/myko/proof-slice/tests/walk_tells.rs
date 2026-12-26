@@ -1235,6 +1235,8 @@ fn an_offer_is_asked_about_once_the_owner_accepted_it() -> Outcome {
     let owners = Root::Principal(w.owner);
     let (node, lender, founding) = person(&mut w)?;
     w.join(node)?;
+    // A grant names the lender's node, so its chain is given to whoever asks.
+    w.mesh.grant(a, owners, node, "a")?;
     let offer = w.mesh.lend(node, w.owner)?;
     for who in [a, b] {
         w.mesh.node_mut(who)?.want(owners, [Part::All])?;
@@ -1261,6 +1263,7 @@ fn an_offer_is_asked_about_once_the_owner_accepted_it() -> Outcome {
         let node = w.mesh.node(b)?;
         assert_eq!(node.missing(&owners)?, [], "{is_accepted}");
         let verdict = node.verdict_of(&offered)?;
+        assert!(verdict.is_some(), "the offer is not given");
         assert_eq!(is_asked, is_accepted);
         assert_eq!(verdict == Some(Verdict::Accepted), is_accepted);
     }
