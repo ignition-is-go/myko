@@ -263,6 +263,13 @@ impl StoreRegistry {
         self.steps().state.load(Ordering::SeqCst)
     }
 
+    /// The stamp that a read has at least once every step begun by now is
+    /// stored.
+    #[must_use]
+    pub fn begun(&self) -> u64 {
+        self.stamp() & !STORING
+    }
+
     /// The stored row `id` of `entity_type` and where it sits, with the stamp
     /// of the read.
     #[must_use]

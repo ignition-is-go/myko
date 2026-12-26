@@ -494,6 +494,10 @@ struct Pairs {
     by_id: HashMap<Arc<str>, (Placed, u64)>,
     /// What the delivered changes said to read again.
     pending: Pending,
+    /// The steps begun when the delivered changes were last taken up. A
+    /// read from before that can lack a step whose change is taken up
+    /// already, so nothing would tell that its row moved.
+    taken_up: u64,
     /// Counts the rows found somewhere else than before, or gone.
     version: u64,
     /// The last of them, each with the version that it made.
@@ -661,16 +665,24 @@ impl AncestryIndex {
     /// `registry`, the one this index was made for. Safe on any thread and at
     /// any time. What it finds moved is told by [`Self::moved_since`].
     pub fn commit(&self, registry: &StoreRegistry) {
-        if matches!(self.lock().pending, Pending::Nothing) {
-            return;
-        }
+        // Before the look at what is pending: whoever was woken by a change
+        // that another thread has taken up waits here until that thread has
+        // read the rows again. Else it would find nothing moved, and nothing
+        // would wake it a second time.
         let _one = self
             .committing
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let ids: Vec<Arc<str>> = {
             let mut state = self.lock();
-            match std::mem::take(&mut state.pending) {
+            let pending = std::mem::take(&mut state.pending);
+            if matches!(pending, Pending::Nothing) {
+                return;
+            }
+            // With the rows to read in one hold of the state: a pair that is
+            // kept after this is from a read that is not older.
+            state.taken_up = registry.begun();
+            match pending {
                 Pending::Nothing => return,
                 Pending::Rows(rows) => rows,
                 Pending::All => state.by_id.keys().cloned().collect(),
@@ -696,6 +708,13 @@ impl AncestryIndex {
         }
         let (found, stamp) = registry.placed(self.entity_type, id);
         let mut state = self.lock();
+        let (found, stamp) = if stamp < state.taken_up {
+            // The delivered changes were taken up after this read began. With
+            // the state held nobody takes up more, so this read is the last.
+            registry.placed(self.entity_type, id)
+        } else {
+            (found, stamp)
+        };
         let moved = match (state.by_id.get(id), &found) {
             // Another thread read later than this one. Its pair is the one
             // to act on: the next change is told against what is kept, so
