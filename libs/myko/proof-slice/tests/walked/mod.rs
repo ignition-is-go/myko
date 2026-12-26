@@ -91,6 +91,12 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
     let roots: Vec<Root> = history.roots.iter().copied().take(OWNED).collect();
     let sessions: Vec<EntryId> = history.sessions.iter().map(|(id, ..)| *id).collect();
     let providers = history.providers.clone();
+    let offers: BTreeSet<EntryId> = history
+        .made
+        .iter()
+        .filter(|made| made.name.contains(": lending"))
+        .map(|made| made.entry.header().id())
+        .collect();
     let mesh = &mut history.w.mesh;
     for (who, from) in [(whole, one), (some, partial)] {
         let held = mesh.snapshot(from)?;
@@ -137,6 +143,14 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
             let is_nothing = standing.is_none_or(|it| !it.in_chain);
             Ok(is_nothing && mesh.node(walker)?.standing_of(&lacks)?.is_none())
         };
+        // The other way round, the source may hold an entry that waits for one
+        // that nobody has. It is in no chain, so no walk gives it.
+        let of_the_source = mesh.node(whole)?.standing_of(id)?;
+        let waits_for = of_the_source.and_then(|standing| standing.lacks);
+        let is_nowhere = |lacks: EntryId| -> Outcome<bool> {
+            Ok(mesh.node(whole)?.standing_of(&lacks)?.is_none())
+        };
+        let is_surer = waits_for.map(is_nowhere).transpose()? == Some(true);
         let lacks = said.as_ref().and_then(|said| said.lacks);
         let is_unsure = lacks.map(is_of_a_stranger).transpose()? == Some(true);
         match said.as_ref().map(Plain::of) {
@@ -144,6 +158,11 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
             Some(Plain::Covered | Plain::ForNow) if *plain == Plain::Final && is_unsure => {
                 tally.count("walked: less sure for an entry of a stranger");
             }
+            Some(Plain::Final) if matches!(plain, Plain::Covered | Plain::ForNow) && is_surer => {
+                tally.count("walked: surer, without what waits for an entry that nobody has");
+            }
+            // Nothing names a lender before its offer is accepted.
+            None if offers.contains(id) => tally.count("walked: an offer that nobody took up"),
             // Nobody asks a source for what proves nothing.
             None if matches!(plain, Plain::Waiting) => tally.count("walked: not given"),
             _ => failures.push(format!(

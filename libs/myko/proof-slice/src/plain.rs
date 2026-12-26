@@ -1943,14 +1943,20 @@ impl<'p> Set<'p> {
         self.speaking_for(one, owner) > owner.nodes.voters() / 2 || self.is_uncontested(one)
     }
 
-    /// Whether a session made the entry, a voter named it or a later one of its
-    /// branch, and no voter named an entry of a branch beside it.
+    /// Whether the chain is a browser's, a voter named the entry or a later one of
+    /// its branch, and no voter named an entry of a branch beside it.
     fn is_uncontested(&self, one: &One) -> bool {
-        let through = matches!(&one.says, Some(Content::Through(_)));
-        if !through && made_in(one).is_none() || !self.a_voter_named(one) {
+        let through = |one: &One| matches!(&one.says, Some(Content::Through(_)));
+        let is_browsers = self
+            .permitted
+            .iter()
+            .filter_map(|id| self.all.get(id))
+            .any(|it| it.chain == one.chain && (through(it) || made_in(it).is_some()));
+        let owner = self.owner(one.root);
+        let is_voters = owner.is_some_and(|owner| self.votes(owner, one.key));
+        if !is_browsers || is_voters || !self.a_voter_named(one) {
             return false;
         }
-        let owner = self.owner(one.root);
         let line: Vec<EntryId> = self.back_from(one).iter().map(|before| before.id).collect();
         !self
             .receipts(one.root)

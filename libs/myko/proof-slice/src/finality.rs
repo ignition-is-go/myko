@@ -214,11 +214,23 @@ fn reason(
     if now.verdict == Verdict::Refused(Refusal::StaleRecordVersion) {
         return Some("a later version, beside an earlier copy of this one");
     }
+    let chain = arrival.header().chain();
+    let chains = rests_on_chains(set, entry);
+    // One voter held a branch of a browser, and the word of another that
+    // confirmed a second branch arrives. Then the majority decides.
+    if let Some(Content::Receipt(receipt)) = content(arrival)
+        && votes(set, &chain)
+        && matches!(now.verdict, Verdict::Forked(_) | Verdict::Held)
+        && set.get(entry).is_some_and(|entry| {
+            let of = entry.header().chain();
+            is_forked(set, &of) && receipt.head_in(&of).is_some()
+        })
+    {
+        return Some("a voter that confirmed the other branch of a browser");
+    }
     if !forks {
         return None;
     }
-    let chain = arrival.header().chain();
-    let chains = rests_on_chains(set, entry);
     if chains.contains(&chain) {
         Some("a fork of a chain it rests on")
     } else if chains.iter().any(|chain| is_forked(set, chain)) {
@@ -438,9 +450,10 @@ fn past_a_gap(set: &Set<'_>, stands: &BTreeMap<EntryId, Standing>) -> Vec<EntryI
 ///
 /// A settled entry is taken back only when a removal arrives, or a second
 /// entry with one number in a chain that it rests on: its own, that of a
-/// statement it needs, or that of a signer whose receipt it needs. A copy of a
-/// strict version is taken back as well, once a later version and an earlier
-/// copy are known.
+/// statement it needs, or that of a signer whose receipt it needs. The word of
+/// a second voter takes back an entry of a browser when it confirms another
+/// branch. A copy of a strict version is taken back as well, once a later
+/// version and an earlier copy are known.
 #[must_use]
 pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
     let mut set = Set::new();

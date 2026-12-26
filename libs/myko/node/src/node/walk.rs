@@ -31,7 +31,9 @@
 //! An ask is of one root. Nothing that the asker holds of another root is in
 //! it, whatever a source gave or a receipt names, but for the two that the
 //! table calls open. An answer is of that root too, with the foundings that its
-//! entries rest on.
+//! entries rest on. What proves a sign-in lies under the owner's own root. So
+//! an answer about a thing never holds it, and an asker without a right there
+//! learns from [`Gap::SignIn`] what it lacks.
 //!
 //! What an asker says, to a source that may have fewer rights than it:
 //!
@@ -59,6 +61,8 @@
 //! | `walked`, `more` | which of the parts the source has, and that there is more | needed |
 //! | an entry that is not explained | that this source does not know, or cannot read it | needed: the asker has a gap there |
 //! | what an entry rests on | the statement and the foundings of its principals, for an entry that the asker may read | needed |
+//! | what a sign-in rests on, under the owner's root | the provider, the account of the person and the rights of the session, for an entry made in it that the asker may read | needed: a receiver checks the person's own sign-in |
+//! | a removal made in a session | the same proof, to every reader of the root, with the removal in it | needed: a removal that is not proved cannot be told from a false one |
 //!
 //! To close `tips` for good an asker would have to know what its source may
 //! read. To close `by` a source would have to refuse a chain with a reason,

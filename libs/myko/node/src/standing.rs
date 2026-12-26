@@ -120,6 +120,8 @@ impl Standing {
     /// second entry with one number in its own chain, in that of a statement
     /// it rests on, or in that of a signer whose receipt dates or covers it. For
     /// a change made in a session it can be in any chain of the session's key.
+    /// Where such a key signed two entries with one number, and one voter
+    /// confirmed this one, a voter that confirms the other can take it back.
     /// The end of a session that waits here for a voter to accept its proof does
     /// not count as one that waits, since anybody could make one that no voter
     /// ever accepts.
@@ -373,6 +375,9 @@ pub trait View {
     /// The permitted statements of a session with the terms that `session`
     /// states, under its root. `session` is one of them.
     fn same_session(&self, session: &EntryId) -> Vec<EntryId>;
+
+    /// Whether a permitted entry of `chain` was made through a session.
+    fn is_browsed(&self, chain: &ChainId) -> bool;
 
     /// Whether any chain that `key` signs, under whatever root, has a fork.
     fn is_key_forked(&self, key: &PublicKey) -> bool;
@@ -1699,9 +1704,15 @@ fn counts<V: View>(view: &V, kept: &Kept) -> bool {
 /// key of a session needs less, since whoever holds it could sign a second
 /// entry with an old number long after. There one voter is enough, as long as
 /// none covers another branch.
+///
+/// This is asked of the chain and not of the entry. Else a header in it would
+/// be held back, and what follows the header would stand.
 fn covered<V: View>(view: &V, kept: &Kept) -> bool {
-    has_majority(view, kept)
-        || kept.used_session().is_some() && confirmed(view, kept) && !has_rival(view, kept)
+    let is_of_a_browser = || {
+        view.is_browsed(&kept.chain)
+            && owner(view, &kept.root).is_ok_and(|owner| !votes(owner.nodes, &kept.key))
+    };
+    has_majority(view, kept) || is_of_a_browser() && confirmed(view, kept) && !has_rival(view, kept)
 }
 
 /// Whether a voter of the owner covers an entry of the chain of `kept` that is

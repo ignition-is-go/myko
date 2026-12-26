@@ -258,7 +258,7 @@ One voter is enough, as for any statement until strict commit (unit 5). A voter 
 
 **What stays.** Each end names the last entry of each chain it leaves, and what those reach stands. Every end cuts, so two leave what both leave. An end by a voter of the owner cuts everything after the entry it names, and in a chain that it does not name it leaves finished work. An end by the session's key, by the edge or by the person leaves finished work whatever it names. Work is finished when a receipt of a voter covers it, and neither that receipt nor one before it on its own branch names the end. An edge can state the same terms again with keys of the provider that the owner withdrew before. That ends the session, and it counts as an end by the edge.
 
-A fork names nothing. After one, a write of the key below the fork of its chain stands when a receipt of one voter covers it, under every root. From the fork up, a write stands when a voter covers its branch and no voter covers another. When voters cover both branches, the majority decides, as in any chain. So a second entry that comes late takes nothing away that a voter confirmed, unless another voter confirmed the second. A voter that knows of the fork names no later head for any chain of that key, once the key has written in a session. Terms can name any key without a word of its holder, so naming alone changes nothing for a key.
+A fork names nothing. After one, a write of the key below the fork of its chain stands when a receipt of one voter covers it, under every root. From the fork up, a write stands when a voter covers its branch and no voter covers another. When voters cover both branches, the majority decides, as in any chain. So a second entry that comes late takes nothing away that a voter confirmed, unless another voter confirmed the second. This holds for a whole chain once one entry in it was made through a session, so a header in it stands with what follows it. The chain of a voter keeps the rule of the majority, also when its key signs in. A voter that knows of the fork names no later head for any chain of that key, once the key has written in a session. Terms can name any key without a word of its holder, so naming alone changes nothing for a key.
 
 **An end counts from where a voter learned of it.** An end lies under the owner's root and the writes under others. So nobody can read from a receipt which of the two its signer heard of first, and the receipt says it by name. A voter names an end in its first receipt after the end counts at that voter. It then holds the end whole, with all that the end needs, and whoever may end the session signed it. The voter goes on covering the chain. What it covers after it named the end is not finished by its word.
 
@@ -838,7 +838,9 @@ Nineteen kinds of sources that lie on purpose, and a mix of them, ended every wa
 - Under a thing, a node that may not read the owner's root is given the write and not its proof. It keeps the write, does not count it and does not refuse it. `Gap::SignIn` names the entry it lacks. That is also so for an end that a receipt names. `Gap::SignIns` says that the copy of the owner's root has gaps of its own, so an end may be missing.
 - A second entry of a session's key under a root that a node does not copy is not known to it. So it can still show an unconfirmed write that other nodes hold back (read from code).
 
-`tests/walk_sign_ins.rs` holds each of these. `tests/walked/mod.rs` gives the end of each session history to a node with an empty disk, by walks alone, and compares every answer with `src/plain.rs`.
+- A source may hold an entry that waits for one that nobody has, and a node may hold a removal that names an entry of a stranger. No walk gives either. Then the two nodes answer the same and only one of them is sure (measured in the histories).
+
+`tests/walk_sign_ins.rs` holds the first two. `tests/walked/mod.rs` gives the end of each session history to a node with an empty disk, by walks alone, and compares every answer with `src/plain.rs`.
 
 **A walk that stops.** A source keeps nothing about an asker. An asker works out each ask from what it holds. So a walk cut anywhere goes on in a new one and is given nothing twice.
 
@@ -1999,6 +2001,31 @@ Rows S524 to S565 came when a removal was made final for sessions too, only a vo
 Histories 0 to 59,999 ended with no disagreement (measured), in 35,413,610 deliveries, 353,955 restarts and 720,000 messages. 6,000 of them were on redb, where 17,443 commits failed. An earlier run of the same range had three disagreements. The one it printed was between the engine and the slow reference: of several hidden entries that could each change an answer, they named different ones. The verdicts agreed. The reference now asks a person's session keys in the same order, and `of_several_hidden_entries_every_node_names_the_same` holds it.
 
 Rows S556 to S587 came with undo for a person. All 32 rules were broken alone, with the random histories switched off, and each made a test fail (measured). The other rows with an S and the counts beside them were measured before this branch took in rounds, undo and removals that are named.
+
+Rows S588 to S607 came when walks and sign-ins were joined. All 20 rules were broken alone, with the random histories switched off, and each made a test fail (measured). The plain function was broken in two of them too, for time and for forks, and the random histories failed each time. Before that the histories never had one voter confirm an entry past a fork, so the break of the second passed 200 of them. Now a copy of a key signs beside an entry that a voter has just confirmed. The first 3,000 histories of that kind failed in 9. Three of them showed the fault that row S607 holds.
+
+| # | Crate | What was broken | What failed |
+| --- | --- | --- | --- |
+| S588 | myko-entry | Walk: the word of a voter on a proof is kept back | `a_guest_judges_a_withdrawal_that_was_made_in_a_browser` (`tests/walk_sign_ins.rs`) |
+| S589 | myko-entry | Walk: a removal made in a session is kept back | `a_guest_judges_a_withdrawal_that_was_made_in_a_browser` (`tests/walk_sign_ins.rs`) |
+| S590 | myko-node | Walk: a write comes without its sign-in | `a_guest_is_given_what_proves_the_writes_it_may_read` (`tests/walk_sign_ins.rs`) |
+| S591 | myko-node | Walk: a removal comes without what proves it | `a_guest_judges_a_withdrawal_that_was_made_in_a_browser` (`tests/walk_sign_ins.rs`) |
+| S592 | myko-node | Walk: nobody asks for what a removal in a session rests on | `a_guest_judges_a_withdrawal_that_was_made_in_a_browser` (`tests/walk_sign_ins.rs`) |
+| S593 | myko-node | Walk: nobody asks for the founding of the person of a login | `a_login_comes_with_the_founding_of_its_person` (`tests/walk_sign_ins.rs`) |
+| S594 | myko-node | Walk: a session gives its key no right | `a_guest_gives_another_what_counts_by_its_sign_in` (`tests/walk_sign_ins.rs`) |
+| S595 | myko-node | Gap: a waiting removal in a session is none | `a_withdrawal_under_a_thing_is_a_gap_without_the_owners_root` (`tests/walk_sign_ins.rs`) |
+| S596 | myko-node | Gap: what a voter named is left out in silence | `a_write_that_a_voter_named_is_kept_from_a_source_that_is_not_believed` (`tests/walk_sign_ins.rs`) |
+| S597 | myko-node | Gap: a chain that only a receipt names is not looked at | `a_write_that_a_voter_named_is_kept_from_a_source_that_is_not_believed` (`tests/walk_sign_ins.rs`) |
+| S598 | myko-node | Gap: the sign-in of a waiting write is not named | `a_write_waits_for_its_sign_in_until_the_owners_root_is_walked` (`tests/walk_sign_ins.rs`) |
+| S599 | myko-node | Gap: an end that a receipt under a thing names is not | `an_end_that_a_receipt_names_is_lacked_by_name` (`tests/walk_sign_ins.rs`) |
+| S600 | myko-node | Gap: an owner's root that was never walked is not | `a_node_that_never_walked_the_owners_root_may_lack_an_end` (`tests/walk_sign_ins.rs`) |
+| S601 | myko-node | Gap: a second statement of a session is no end | `a_sign_in_that_is_stated_again_is_a_gap_once_a_receipt_names_it` (`tests/walk_sign_ins.rs`) |
+| S602 | myko-node | Time: two receipts add up | `a_write_does_not_count_when_the_session_ended_before_the_right_began` (`tests/sessions.rs`) |
+| S603 | myko-node | Fork: one voter is not enough | `a_late_second_entry_takes_nothing_that_one_voter_confirmed` (`tests/sessions.rs`) |
+| S604 | myko-node | Fork: a voter for the other branch is not seen | `a_majority_decides_between_two_entries_that_voters_confirmed` (`tests/sessions.rs`) |
+| S605 | myko-node | Fork: nor one whose head has a lower number | `a_majority_decides_between_two_entries_that_voters_confirmed` (`tests/sessions.rs`) |
+| S606 | myko-journal-redb | A layout of a trial build is opened | `a_file_of_a_trial_build_is_refused_as_one_and_unchanged` (journal-redb `tests/refusals.rs`) |
+| S607 | myko-node | Fork: a header in the chain of a browser needs a majority | `one_voter_holds_the_headers_of_a_browsers_branch_too` (`tests/sessions.rs`) |
 
 These 34 rules were broken alone against the code after that, and each made a rule test in `tests/sessions.rs` fail (measured). Eight passed at first, and a test was added for each. The last row was found by a random history and not by a test.
 

@@ -196,6 +196,9 @@ struct Facts {
     used: BTreeMap<Root, BTreeMap<Terms, EntryId>>,
     /// The keys that signed those entries.
     session_signers: BTreeSet<PublicKey>,
+    /// The chains with a permitted entry that was made through a session, each
+    /// with the first of those that came.
+    browsed: BTreeMap<ChainId, EntryId>,
     /// The entries that carry each decided version of each strict record,
     /// the lowest number first.
     decided: BTreeMap<RecordId, BTreeMap<RecordVersion, BTreeSet<(Sequence, EntryId)>>>,
@@ -440,6 +443,9 @@ impl Facts {
             return changed;
         };
         let (root, chain, number, founds) = (kept.root, kept.chain, kept.number, kept.founds);
+        if kept.used_session().is_some() {
+            self.browsed.entry(chain).or_insert(id);
+        }
         if let Some(root) = founds {
             self.roots.insert(root, id);
             changed.push(Asked::Founding(root));
@@ -767,6 +773,10 @@ impl View for Facts {
             .get(session)
             .and_then(|terms| self.stating.get(terms));
         Self::listed(stating)
+    }
+
+    fn is_browsed(&self, chain: &ChainId) -> bool {
+        self.browsed.contains_key(chain)
     }
 
     fn is_key_forked(&self, key: &PublicKey) -> bool {
@@ -1700,6 +1710,15 @@ impl Engine {
         let untouched = self.untouched_by(id);
         self.mark_reached(id, &untouched, dirty);
         self.mark_copies(id, dirty);
+        // NOTE(ts): from the first entry in a session on, one voter is enough
+        // for every entry of the chain, those before it included.
+        if let Some(chain) = self.facts.kept.get(id).map(|kept| kept.chain)
+            && self.facts.browsed.get(&chain) == Some(id)
+        {
+            for past in self.past_fork(&chain) {
+                self.mark(past, dirty);
+            }
+        }
     }
 
     /// Marks the entries that carry the version a newly permitted one does,

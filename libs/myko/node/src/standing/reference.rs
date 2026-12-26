@@ -306,6 +306,13 @@ impl View for Set {
             .collect()
     }
 
+    fn is_browsed(&self, chain: &ChainId) -> bool {
+        self.permitted
+            .iter()
+            .filter_map(|id| self.kept.get(id))
+            .any(|kept| kept.chain == *chain && kept.used_session().is_some())
+    }
+
     fn is_key_forked(&self, key: &PublicKey) -> bool {
         self.linked()
             .any(|kept| kept.key == *key && self.has_twin(kept))

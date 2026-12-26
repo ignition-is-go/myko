@@ -4810,3 +4810,54 @@ fn a_majority_decides_between_two_entries_that_voters_confirmed() -> Outcome {
     }
     Ok(())
 }
+
+/// The word of one voter holds a whole branch of a browser, whatever a node can
+/// read of it. A header in it is not held back while what follows it stands.
+#[test]
+fn one_voter_holds_the_headers_of_a_browsers_branch_too() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let project = desk.w.project;
+    let [a, _, c] = desk.voters;
+    let one = desk.write("tab", session, None, "one")?;
+    let two = desk.write("tab", session, Some(&one), "two")?;
+    let three = desk.write("tab", session, Some(&two), "three")?;
+    let twin = desk.write("tab", session, Some(&one), "twin")?;
+    for entry in [&one, &two, &three] {
+        desk.hear(entry, &[a])?;
+    }
+    let confirms = desk.w.mesh.receipt(a, project)?;
+    for headers in [vec![&two], vec![&one, &two], vec![&one, &two, &three]] {
+        let node = desk.w.mesh.clone_machine(c)?;
+        for entry in [&twin, &one, &two, &three, &confirms] {
+            if headers.contains(&entry) {
+                desk.w.mesh.deliver_header(node, entry)?;
+            } else {
+                desk.w.mesh.deliver(node, entry)?;
+            }
+        }
+        // Nothing here can be read but the second entry, which is of the chain
+        // as well. So the node knows all the same whose chain it is.
+        for entry in [&one, &two, &three] {
+            let is_header = headers.contains(&entry);
+            let stands = if is_header {
+                Verdict::Withheld
+            } else {
+                Verdict::Accepted
+            };
+            assert_eq!(
+                desk.verdict(node, entry)?,
+                stands,
+                "{} headers",
+                headers.len()
+            );
+        }
+        for entry in headers {
+            desk.w.mesh.deliver(node, entry)?;
+            assert_eq!(desk.verdict(node, entry)?, Verdict::Accepted);
+        }
+        let verdict = desk.verdict(node, &twin)?;
+        assert!(matches!(verdict, Verdict::Forked(_)), "{verdict:?}");
+    }
+    Ok(())
+}
