@@ -26,7 +26,7 @@ fn key(row: &Item) -> HistoryEntityKey {
     HistoryEntityKey::new(row.entity_type(), row.id())
 }
 
-/// The types in partitions that `ensure_for` creates rows of.
+/// The stored types in partitions that `ensure_for` creates rows of.
 fn ensured_types(
     server: &MykoServerContext,
 ) -> impl Iterator<Item = (&'static str, &'static [EnsureForDependency])> {
@@ -35,7 +35,9 @@ fn ensured_types(
             local_type,
             dependencies,
             ..
-        } if server.is_partitioned(local_type) => Some((*local_type, *dependencies)),
+        } if server.is_partitioned(local_type) && server.persists_durably(local_type) => {
+            Some((*local_type, *dependencies))
+        }
         _ => None,
     })
 }
@@ -138,15 +140,11 @@ impl Ensured {
             .collect();
         let mut stored = Vec::new();
         for row in &rows {
-            let Some(ensured) = as_ensured(&server, row, i64::MAX) else {
-                continue;
-            };
-            // Nothing keeps it, so there is no edit of it to lose.
-            let known = (!server.is_stored(row.entity_type())).then(HashSet::new);
-            if known.is_none() && !stored.contains(&ensured) {
-                stored.push(ensured.clone());
+            if let Some(ensured) = as_ensured(&server, row, i64::MAX)
+                && !stored.contains(&ensured)
+            {
+                stored.push(ensured);
             }
-            edits.insert(ensured.key, known);
         }
         let since = history
             .edits_since_made(user, &stored, &among)

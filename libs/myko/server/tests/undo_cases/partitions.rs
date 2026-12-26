@@ -1313,6 +1313,18 @@ mod gauge {
 }
 pub use gauge::UndoGauge;
 
+mod glance {
+    use super::{UndoKind, UndoKindId};
+    use myko::prelude::*;
+    /// Who looks at a kind now. Rooms share it, and nothing stores it.
+    #[myko_item]
+    pub struct UndoGlance {
+        #[belongs_to(UndoKind)]
+        pub kind_id: UndoKindId,
+    }
+}
+pub use glance::UndoGlance;
+
 fn trace(kind: &str) -> UndoTrace {
     UndoTrace {
         id: "t".into(),
@@ -1767,7 +1779,7 @@ pub fn a_value_that_no_edit_left_is_not_undone() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn a_row_that_nothing_stores_goes_with_a_creation() -> anyhow::Result<()> {
+pub fn rows_that_nothing_stores_go_with_a_creation() -> anyhow::Result<()> {
     let rooms = Rooms::new()?;
     rooms.edit("alice", "light", None, &kind("light"))?;
     let is_light = |gauge: &UndoGauge| gauge.kind_id.0.as_ref() == "light";
@@ -1786,10 +1798,22 @@ pub fn a_row_that_nothing_stores_goes_with_a_creation() -> anyhow::Result<()> {
     for gauge in made {
         rooms.server.set(&UndoGauge { level: 3, ..gauge })?;
     }
+    rooms.server.set(&UndoGlance {
+        id: "bob".into(),
+        kind_id: "light".into(),
+    })?;
+    let is_looked_at = |rooms: &Rooms| {
+        rooms
+            .server
+            .entity_snapshot::<UndoGlance>(&"bob".into())
+            .is_some()
+    };
+    anyhow::ensure!(is_looked_at(&rooms));
     rooms.settled()?;
     rooms.undo_one_by_one("alice")?;
     rooms.settled()?;
     anyhow::ensure!(!rooms.has_kind("light") && gauges(&rooms).is_empty());
+    anyhow::ensure!(!is_looked_at(&rooms));
     Ok(())
 }
 

@@ -154,7 +154,9 @@ impl Fixture {
     ) -> Arc<MykoServerContext> {
         let mut router = PersisterRouter::default();
         router.set_default(Some(backend));
-        router.set_override("UndoGauge", Arc::new(BlackholePersister));
+        for kind in ["UndoGauge", "UndoGlance"] {
+            router.set_override(kind, Arc::new(BlackholePersister));
+        }
         Arc::new(MykoServerContext::new(
             host,
             registry,
@@ -1466,7 +1468,7 @@ macro_rules! for_each_undo_case {
             a_row_that_somebody_made_does_not_go_with_a_creation
             an_edit_that_began_before_a_creation_is_not_undone_with_it
             a_value_that_no_edit_left_is_not_undone
-            a_row_that_nothing_stores_goes_with_a_creation
+            rows_that_nothing_stores_go_with_a_creation
             an_undo_of_a_deletion_waits_for_what_goes_with_it
         }
     };
