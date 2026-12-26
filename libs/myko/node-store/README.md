@@ -16,8 +16,13 @@ A supervisor must give the process longer to stop than the store needs to
 write what waits. One that kills it sooner loses those writes. The log says
 how many are left while the store closes.
 
-A store that another build wrote, in a form this one does not read, is refused
-and left as it was. Nothing was released with an older form.
+A store whose files another build wrote in a format this one does not read is
+refused and left as it was. Nothing was released with an older format.
+
+The store notes in which form it first wrote each type at each major. A build
+that has another form of the same major gets the rows that it reads exactly. The
+others stay as they are, and the health report names them. `docs/stored-types.md`
+says when that happens and what to do.
 
 Each try to reach a disk that failed opens the journal again, and an open reads
 the whole file to check it for damage. That took 0.5 to 0.6 seconds for a file

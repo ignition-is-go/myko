@@ -750,10 +750,7 @@ impl NodeStore {
 
         // In the health for as long as the store is open: the log line of a
         // start scrolls away, and the rows stay out of sight.
-        let held_back = held_back(&report)
-            .into_iter()
-            .chain(report.kept.told())
-            .reduce(|one, two| format!("{one}. {two}"));
+        let held_back = left_out(&report);
         health.set_limited(held_back.clone());
 
         let node = report.node;
@@ -2541,6 +2538,12 @@ fn rows<J: Journal>(
         });
     }
     Ok(rows)
+}
+
+/// What the server does not get of the store, in one text. It is also logged.
+fn left_out(report: &Report) -> Option<String> {
+    let all = held_back(report).into_iter().chain(report.kept.told());
+    all.reduce(|one, two| format!("{one}. {two}"))
 }
 
 /// Logs each package this store holds and each crate that states no stored

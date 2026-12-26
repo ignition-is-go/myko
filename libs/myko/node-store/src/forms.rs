@@ -222,18 +222,17 @@ impl Forms {
             let Some(linked) = stored::linked().get(&*ty.package) else {
                 continue;
             };
-            let level = match levels.get(&ty.package) {
-                Some(level) => *level,
-                None => {
-                    let level = match node.level(&root, &ty.package) {
-                        LevelReading::At(level) => {
-                            Some(level).filter(|level| Some(*level) <= linked.major())
-                        }
-                        LevelReading::Stopped => return Err(stopped(node)),
-                        _ => None,
-                    };
-                    *levels.entry(Arc::clone(&ty.package)).or_insert(level)
-                }
+            let level = if let Some(level) = levels.get(&ty.package) {
+                *level
+            } else {
+                let level = match node.level(&root, &ty.package) {
+                    LevelReading::At(level) => {
+                        Some(level).filter(|level| Some(*level) <= linked.major())
+                    }
+                    LevelReading::Stopped => return Err(stopped(node)),
+                    _ => None,
+                };
+                *levels.entry(Arc::clone(&ty.package)).or_insert(level)
             };
             let Some(level) = level else {
                 continue;

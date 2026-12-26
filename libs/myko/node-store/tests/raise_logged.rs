@@ -58,7 +58,10 @@ fn a_raise_is_logged_before_it_is_on_the_disk() {
         let (control, folder) = (Arc::clone(&control), folder.clone());
         spawn(move || open_again(&control, &folder, StoreOptions::default()))
     };
+    // The note of the forms goes first. It raises nothing.
     control.until_holds(1);
+    control.set(|disk| disk.passes = 1);
+    control.until_holds(2);
     assert!(says("this cannot be undone"), "{:#?}", lines());
     assert!(!says("raised the package's level"), "{:#?}", lines());
     control.set(|disk| disk.hold = false);

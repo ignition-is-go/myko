@@ -508,7 +508,16 @@ fn sources(path: &std::path::Path, all: &mut Vec<String>) -> Outcome {
 /// none, and none of them speaks of what the journal holds.
 #[test]
 fn every_read_of_a_node_can_answer_with_an_error() -> Outcome {
-    const FIXED: [&str; 6] = ["failure", "close", "id", "key", "starts", "journal"];
+    // `know_forms` takes something and answers nothing.
+    const FIXED: [&str; 7] = [
+        "failure",
+        "close",
+        "id",
+        "key",
+        "starts",
+        "journal",
+        "know_forms",
+    ];
     // `Gap::Stopped`, `Shown::Stopped` and `LevelReading::Stopped`.
     const OWN_ERROR: [&str; 2] = ["Answer<", "LevelReading"];
     let node = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../node/src/node");

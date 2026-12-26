@@ -104,12 +104,12 @@ impl Form {
         // its other name.
         let inside = self.section.types.values().flat_map(|def| &def.lines);
         let known: BTreeSet<_> = inside.filter_map(|line| Def::name_of(line)).collect();
-        row.iter().find_map(|(name, value)| match again?.get(name) {
-            Some(again) => dropped(value, again, &known).map(|inner| format!("{name}.{inner}")),
-            None => {
-                let is_known = parts.fields.contains_key(name) || known.contains(name);
-                (!is_known && !value.is_null()).then(|| name.clone())
+        row.iter().find_map(|(name, value)| {
+            if let Some(again) = again?.get(name) {
+                return dropped(value, again, &known).map(|inner| format!("{name}.{inner}"));
             }
+            let is_known = parts.fields.contains_key(name) || known.contains(name);
+            (!is_known && !value.is_null()).then(|| name.clone())
         })
     }
 
@@ -368,16 +368,12 @@ fn is_same_value(one: &Value, two: &Value) -> bool {
 /// depth, and that is not among the `known`.
 fn dropped(stored: &Value, again: &Value, known: &BTreeSet<String>) -> Option<String> {
     match (stored, again) {
-        (Value::Object(stored), Value::Object(again)) => {
-            stored
-                .iter()
-                .find_map(|(name, value)| match again.get(name) {
-                    Some(again) => {
-                        dropped(value, again, known).map(|inner| format!("{name}.{inner}"))
-                    }
-                    None => (!value.is_null() && !known.contains(name)).then(|| name.clone()),
-                })
-        }
+        (Value::Object(stored), Value::Object(again)) => stored.iter().find_map(|(name, value)| {
+            if let Some(again) = again.get(name) {
+                return dropped(value, again, known).map(|inner| format!("{name}.{inner}"));
+            }
+            (!value.is_null() && !known.contains(name)).then(|| name.clone())
+        }),
         (Value::Array(stored), Value::Array(again)) => {
             stored.iter().enumerate().find_map(|(at, one)| {
                 let is_whole = |again: &Value| dropped(one, again, known).is_none();

@@ -23,6 +23,8 @@
 //! package. They share one target folder, where cargo tells a crate of one
 //! from that of another by its version. So no two have a crate at one version.
 
+#![allow(dead_code)]
+
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Write},

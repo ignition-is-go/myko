@@ -863,6 +863,37 @@ fn raising(disk: &Faulty, count: &Rc<RefCell<u64>>, gives: u8) -> Node<RedbJourn
     .unwrap_or_else(|error| panic!("{error}"))
 }
 
+/// The root of a node that has the rows `ids` at major 1.
+fn with_rows(disk: &Faulty, count: &Rc<RefCell<u64>>, ids: [&str; 3]) -> Root {
+    let mut node = node_on(7, opened(disk), count);
+    let key = Keypair::from_seed(&[7; 32]).public();
+    let founding = FoundPrincipal {
+        nodes: NodeList::new(vec![Member {
+            node: NodeId::of_first_key(&key),
+            key,
+            roles: Roles {
+                signs: Signs::Votes,
+                hosts_proof_page: false,
+            },
+        }])
+        .unwrap_or_else(|error| panic!("{error}")),
+        recovery: Vec::new(),
+        undo_window: Millis(0),
+    };
+    let (owner, _) = node
+        .found_principal(founding)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let (thing, _) = node
+        .found_thing(owner, note_named("a").ty)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let root = Root::Thing(thing);
+    for id in ids {
+        node.write(root, note_named(id))
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    root
+}
+
 /// A build began to raise the package and stopped. Another one gives the same
 /// major another form, and must leave one subject as it is. It writes the
 /// values again, whichever write to the disk fails on the way.
@@ -875,32 +906,8 @@ fn a_raise_in_another_form_goes_on_after_any_write_to_the_disk_failed() {
     for step in 0.. {
         let count = Rc::new(RefCell::new(0));
         let disk = Faulty::new();
-        let mut node = node_on(7, opened(&disk), &count);
+        let root = with_rows(&disk, &count, ["left", "moved", "other"]);
         let key = Keypair::from_seed(&[7; 32]).public();
-        let founding = FoundPrincipal {
-            nodes: NodeList::new(vec![Member {
-                node: NodeId::of_first_key(&key),
-                key,
-                roles: Roles {
-                    signs: Signs::Votes,
-                    hosts_proof_page: false,
-                },
-            }])
-            .unwrap_or_else(|error| panic!("{error}")),
-            recovery: Vec::new(),
-            undo_window: Millis(0),
-        };
-        let (owner, _) = node
-            .found_principal(founding)
-            .unwrap_or_else(|error| panic!("{error}"));
-        let (thing, _) = node
-            .found_thing(owner, note_named("a").ty)
-            .unwrap_or_else(|error| panic!("{error}"));
-        let root = Root::Thing(thing);
-        for id in ["left", "moved", "other"] {
-            node.write(root, note_named(id))
-                .unwrap_or_else(|error| panic!("{error}"));
-        }
         let top = |node: &Node<RedbJournal, Keypair>| {
             let top = node.journal().top(&ChainId::of(&key, &root));
             top.ok().flatten().unwrap_or_else(|| panic!("a chain"))
@@ -908,7 +915,6 @@ fn a_raise_in_another_form_goes_on_after_any_write_to_the_disk_failed() {
         let plain = (Arc::clone(&package), Arc::from("Note"));
         let left: BTreeMap<_, _> =
             std::iter::once((plain.clone(), BTreeSet::from([subject("left")]))).collect();
-        drop(node);
 
         let mut trial = raising(&disk, &count, 9);
         trial.know_forms(Forms {

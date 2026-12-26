@@ -684,14 +684,13 @@ fn is_fetched(
         release.version < this
             && !here.any(|one| one.version < this && one.version > release.version)
     };
-    match there.iter().find(is_newer) {
-        Some(release) => Err(format!(
+    there.iter().find(is_newer).map_or(Ok(""), |release| {
+        Err(format!(
             "the remote has the release {}, which is not here. Fetch the tags first, as with \
              `git fetch --tags`",
             release.tag
-        )),
-        None => Ok(""),
-    }
+        ))
+    })
 }
 
 /// The newest release that this commit came after, for whoever records a

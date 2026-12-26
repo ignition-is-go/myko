@@ -312,7 +312,10 @@ fn a_node_serves_on_rows_of_a_type_that_its_build_does_not_know() {
             }
             all_of(node.journal())
         };
+        // A node takes nothing of a root that it was not told to copy.
+        let (_, root) = common::node_of(&source, Reads::opaque());
         let mut node = open();
+        node.want(root, []).unwrap();
         take(&mut node, &sent);
         drop(node);
         let served = all_of(open().journal());
@@ -324,9 +327,9 @@ fn a_node_serves_on_rows_of_a_type_that_its_build_does_not_know() {
         let reads = Reads::opaque().reading(PACKAGE, major);
         let journal = MemoryJournal::new();
         let mut third = Node::open(key, journal, reads, common::fixed_env()).unwrap();
+        third.want(root, []).unwrap();
         take(&mut third, &served);
         assert_eq!(all_of(third.journal()), served);
-        let (_, root) = common::node_of(&source, Reads::opaque());
         let ty = TypeName::new(PACKAGE, "Extra", major);
         let shown = third.shown(root, &ty, &subject, "text");
         let value = b"\"two\"".to_vec();
@@ -803,6 +806,7 @@ fn home(build: Build, ty: &str) -> Option<(&'static str, u32)> {
         Build::One => 1,
         Build::Two => 2,
         Build::Three | Build::Four | Build::Mixed => 3,
+        Build::Base | Build::Trial | Build::Last | Build::Next => return None,
     };
     match ty {
         "Loose" => Some(("fixture-unread", notes.min(2))),

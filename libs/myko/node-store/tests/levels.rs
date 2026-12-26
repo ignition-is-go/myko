@@ -257,7 +257,7 @@ fn is_held(folder: &Path, readers: Readers, at: u32, rows: u64, why: &str) {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("ERROR") && line.contains("type is held")),
+            .any(|line| line.contains("ERROR") && line.contains("rows are held")),
         "{why}: {lines:#?}"
     );
     let status = store.status();
