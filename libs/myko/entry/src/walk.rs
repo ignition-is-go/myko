@@ -1162,7 +1162,7 @@ mod tests {
         let some = Told {
             outside: BTreeMap::from([(Part::All, at(3)), (Part::Mine, at(9))]),
             no_entity: Some(at(4)),
-            ..none.clone()
+            ..none
         };
         for told in [none, some] {
             assert_eq!(Told::decode(&told.encode())?, told);

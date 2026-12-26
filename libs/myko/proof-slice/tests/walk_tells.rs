@@ -1118,7 +1118,7 @@ fn a_removal_that_leaves_an_entry_of_another_root_tells_nothing_of_it() -> Outco
 #[test]
 fn a_grant_that_does_not_count_tells_no_node_that_its_person_is_known() -> Outcome {
     let (mut w, [a, b]) = World::pair()?;
-    let forger = guest(&mut w, a, "forger")?;
+    let stranger = guest(&mut w, a, "forger")?;
     let (node, person, founding) = person(&mut w)?;
     // The person's node may read by a grant to the node.
     w.join(node)?;
@@ -1134,7 +1134,7 @@ fn a_grant_that_does_not_count_tells_no_node_that_its_person_is_known() -> Outco
         not_after: None,
     });
     let content = Content::Statement(Box::new(grant));
-    let forged = w.mesh.forge_content(forger, w.project, &content)?;
+    let forged = w.mesh.forge_content(stranger, w.project, &content)?;
     w.mesh.deliver(b, &forged)?;
     let disk = w.mesh.snapshot(b)?;
     let twin = w.mesh.blank_twin(b)?;

@@ -205,7 +205,7 @@ pub(super) fn tell(told: &mut Told, parts: &[Part], outside: &BTreeMap<Part, Spo
     for part in parts {
         let before = told_upto(told, part);
         let mut spots: Vec<_> = outside.get(part).into_iter().collect();
-        spots.extend(Some(none).filter(|_| is_of_entities(part)));
+        spots.extend(is_of_entities(part).then_some(none));
         let after = further(before, &spots);
         if let Some(upto) = after.filter(|_| after > before) {
             told.outside.insert(part.clone(), upto);

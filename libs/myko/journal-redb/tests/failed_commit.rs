@@ -485,17 +485,12 @@ fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
     assert!(places.get() > 0, "no walk noted where it was");
 }
 
-/// A receipt names the end of a chain of which this node may be given nothing,
-/// and the source gets through its numbers in small steps. What it said is one
-/// note. Whichever write to the disk fails, the node opened again agrees with
-/// its journal, and the next walks end the same.
-#[test]
-fn what_is_said_by_number_is_there_or_not_after_any_write_failed() {
-    let count = Rc::new(RefCell::new(0));
-    let mut source = node_on(7, MemoryJournal::new(), &count);
-    let mut writer = node_on(9, MemoryJournal::new(), &count);
+/// A node of an owner that holds six entries of a writer and a receipt that
+/// names the last one. Node 8 may read its root.
+fn source_with_a_receipt(count: &Rc<RefCell<u64>>) -> (Node<MemoryJournal, Keypair>, Root) {
+    let mut source = node_on(7, MemoryJournal::new(), count);
+    let mut writer = node_on(9, MemoryJournal::new(), count);
     let key = Keypair::from_seed(&[7; 32]).public();
-    let asker = Keypair::from_seed(&[8; 32]).public();
     let founding = FoundPrincipal {
         nodes: NodeList::new(vec![Member {
             node: NodeId::of_first_key(&key),
@@ -551,6 +546,19 @@ fn what_is_said_by_number_is_there_or_not_after_any_write_failed() {
     source
         .sign_receipt(root)
         .unwrap_or_else(|error| panic!("{error}"));
+    (source, root)
+}
+
+/// A receipt names the end of a chain of which this node may be given nothing,
+/// and the source gets through its numbers in small steps. What it said is one
+/// note. Whichever write to the disk fails, the node opened again agrees with
+/// its journal, and the next walks end the same.
+#[test]
+fn what_is_said_by_number_is_there_or_not_after_any_write_failed() {
+    let count = Rc::new(RefCell::new(0));
+    let (mut source, root) = source_with_a_receipt(&count);
+    let key = Keypair::from_seed(&[7; 32]).public();
+    let asker = Keypair::from_seed(&[8; 32]).public();
     let part = Part::Of(Scope::Subject {
         ty: note_named("a").ty.plain(),
         subject: Subject::Entity("a".into()),

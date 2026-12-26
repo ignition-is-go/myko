@@ -148,7 +148,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .get(&root)
             .into_iter()
             .flat_map(BTreeMap::values)
-            .map(|told| self.told_for(told, held.keys()))
+            .map(|told| Self::told_for(told, held.keys()))
             .collect();
         let was: BTreeSet<_> = self
             .walks
@@ -1513,51 +1513,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // so the work follows what was asked and the length of the reply.
         let Agreed { upto, told, wrong } = agreed;
         let asked = Asked::new(&walk.asked, &upto);
-        // What is said of entries that are not held.
-        let mut apart: BTreeMap<Part, Spots> = BTreeMap::new();
         let mut no_entity = Spots::default();
-        let mut explains = false;
-        if believed {
-            let mut changed: BTreeMap<Part, Extent> = BTreeMap::new();
-            let mut seen = BTreeSet::new();
-            for (place, counts) in outside.iter().filter(|(place, _)| seen.insert(*place)) {
-                let part = usize::try_from(*place)
-                    .ok()
-                    .and_then(|place| walk.parts.get(place))
-                    .filter(|part| !matches!(part, Part::Under(_)));
-                let Some((part, extent)) =
-                    part.and_then(|part| self.walks.held.get(&root)?.get_key_value(part))
-                else {
-                    continue;
-                };
-                let extent = changed
-                    .entry(part.clone())
-                    .or_insert_with(|| extent.clone());
-                for item in asked.items(counts, &mut Covered::default()) {
-                    if let Item::Run(chain, from, to) = item
-                        && told.contains_key(&chain)
-                    {
-                        let apart = apart.entry(part.clone()).or_default();
-                        apart.add_run(chain, from, to, |_, _| false);
-                        continue;
-                    }
-                    explains |= self.explains(&root, &extent.outside, &item);
-                    match item {
-                        Item::Run(chain, from, to) => {
-                            extent.outside.add_run(chain, from, to, |end, start| {
-                                self.joins(&root, &chain, end, start)
-                            });
-                        }
-                        Item::Lacks(id) => extent.outside.add_id(id),
-                        Item::Rests(_) => {}
-                    }
-                }
-            }
-            changed.retain(|part, extent| {
-                self.walks.held.get(&root).and_then(|held| held.get(part)) != Some(extent)
-            });
-            self.note_extents(root, changed)?;
-        }
+        let (mut explains, apart) = if believed {
+            self.take_outside(walk, &asked, &told, outside)?
+        } else {
+            Default::default()
+        };
         let mut new = Vec::new();
         let mut covered = Covered::default();
         for (what, counts) in labels {
@@ -1626,6 +1587,61 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
         }
         Ok(())
+    }
+
+    /// Takes what a source that is believed says is outside each part. Answers
+    /// whether that explains a header that is held, and what it says of the
+    /// entries of `told`, which are not held.
+    fn take_outside(
+        &mut self,
+        walk: &Walk,
+        asked: &Asked<'_>,
+        told: &BTreeMap<ChainId, Told>,
+        outside: &[(u64, Counts)],
+    ) -> Result<(bool, BTreeMap<Part, Spots>), JournalError> {
+        let root = walk.root;
+        let mut apart: BTreeMap<Part, Spots> = BTreeMap::new();
+        let mut explains = false;
+        let mut changed: BTreeMap<Part, Extent> = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for (place, counts) in outside.iter().filter(|(place, _)| seen.insert(*place)) {
+            let part = usize::try_from(*place)
+                .ok()
+                .and_then(|place| walk.parts.get(place))
+                .filter(|part| !matches!(part, Part::Under(_)));
+            let Some((part, extent)) =
+                part.and_then(|part| self.walks.held.get(&root)?.get_key_value(part))
+            else {
+                continue;
+            };
+            let extent = changed
+                .entry(part.clone())
+                .or_insert_with(|| extent.clone());
+            for item in asked.items(counts, &mut Covered::default()) {
+                if let Item::Run(chain, from, to) = item
+                    && told.contains_key(&chain)
+                {
+                    let apart = apart.entry(part.clone()).or_default();
+                    apart.add_run(chain, from, to, |_, _| false);
+                    continue;
+                }
+                explains |= self.explains(&root, &extent.outside, &item);
+                match item {
+                    Item::Run(chain, from, to) => {
+                        extent.outside.add_run(chain, from, to, |end, start| {
+                            self.joins(&root, &chain, end, start)
+                        });
+                    }
+                    Item::Lacks(id) => extent.outside.add_id(id),
+                    Item::Rests(_) => {}
+                }
+            }
+        }
+        changed.retain(|part, extent| {
+            self.walks.held.get(&root).and_then(|held| held.get(part)) != Some(extent)
+        });
+        self.note_extents(root, changed)?;
+        Ok((explains, apart))
     }
 
     /// Whether `item`, which is said to be outside a part, has a header that is
@@ -1776,9 +1792,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         let notes = changed
             .iter()
-            .map(|(chain, told)| match told {
-                Some(told) => told_note(&root, told),
-                None => NoteEdit::Remove(told_key(&root, *chain)),
+            .map(|(chain, told)| {
+                told.as_ref().map_or_else(
+                    || NoteEdit::Remove(told_key(&root, *chain)),
+                    |told| told_note(&root, told),
+                )
             })
             .collect();
         self.note(notes, |node| {
@@ -1793,7 +1811,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// What `told` says of these parts, before those it was of are given up.
-    fn told_for<'a>(&self, told: &Told, parts: impl Iterator<Item = &'a Part>) -> Told {
+    fn told_for<'a>(told: &Told, parts: impl Iterator<Item = &'a Part>) -> Told {
         // NOTE(ts): what is outside all changes is no change of an entity.
         let around = [Part::All, Part::Of(Scope::Root)];
         let around = around.iter().filter_map(|part| told.outside.get(part));
