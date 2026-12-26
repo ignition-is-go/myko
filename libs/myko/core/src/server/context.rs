@@ -2066,11 +2066,9 @@ impl MykoServerContext {
         writer: &WriteAuthority,
         events: Vec<IngestEvent>,
     ) -> Result<usize, PersistError> {
-        let mut removed = events
-            .iter()
-            .filter(|(change, _)| *change == MEventType::DEL);
+        let mut each = events.iter();
         if events.len() > 1
-            && let Some((_, item)) = removed.next()
+            && let Some((_, item)) = each.find(|(change, _)| *change == MEventType::DEL)
         {
             let name = name_of(std::slice::from_ref(item), MEventType::DEL);
             return self.as_command(writer, name, || self.apply_items_immediate(writer, events));
@@ -3076,12 +3074,8 @@ impl MykoServerContext {
     /// so a value that is set again and again sets off nothing.
     fn sets_off(&self, items: &[Arc<dyn AnyItem>], change: MEventType) -> bool {
         items.iter().any(|item| {
-            let ty = item.entity_type();
-            let derives = self.derives_into(ty, change, &|_| true);
-            match change {
-                MEventType::SET => derives && self.canonical_item(item.as_ref()).is_none(),
-                MEventType::DEL => derives || self.relationship_manager.is_owned(ty),
-            }
+            self.derives_into(item.entity_type(), change, &|_| true)
+                && (change == MEventType::DEL || self.canonical_item(item.as_ref()).is_none())
         })
     }
 

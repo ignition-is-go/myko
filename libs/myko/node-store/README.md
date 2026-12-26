@@ -92,7 +92,7 @@ A change that comes from no command and can write more than one row is such a
 command too. It is called `DEL` or `SET` and the type, such as `DEL Machine`.
 These are:
 
-- The removal of a row that others belong to, that owns or is owned, or that
+- The removal of a row that others belong to, that owns others, or that
   edges end at. It does not matter whether a client publishes it as an event, a
   peer sends it, or the server or a start does it.
 - A new row whose type ensures others.

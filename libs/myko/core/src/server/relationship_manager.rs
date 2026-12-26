@@ -533,12 +533,6 @@ impl RelationshipManager {
         }
     }
 
-    /// Whether rows of another type list those of `entity_type`, so that a
-    /// removal changes them.
-    pub(crate) fn is_owned(&self, entity_type: &str) -> bool {
-        self.owns_many_by_foreign.contains_key(entity_type)
-    }
-
     /// Whether `ensure_for` creates a type for which `to` holds.
     pub(crate) fn ensures_into(&self, to: &dyn Fn(&str) -> bool) -> bool {
         self.ensure_for_by_dependency

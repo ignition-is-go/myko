@@ -453,6 +453,7 @@ fn a_removal_that_a_client_publishes_is_ended_and_undone_like_a_command() {
 #[test]
 fn a_removal_by_the_server_is_ended_like_a_command() {
     until_half(Way::Server);
+    until_half(Way::Replacement);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,6 +461,8 @@ enum Way {
     Command,
     Event,
     Server,
+    /// The server removes it in a call that can also write rows.
+    Replacement,
 }
 
 fn until_half(way: Way) {
@@ -525,6 +528,10 @@ fn half_deletes(way: Way) -> usize {
             publish(&life, "ann", vec![event]);
         }
         Way::Server => life.server.del(&nest).unwrap(),
+        Way::Replacement => {
+            let nest: Arc<dyn AnyItem> = Arc::new(nest.clone());
+            life.server.replace_batch_any([], [nest]).unwrap();
+        }
     });
     life.store.flush().unwrap();
     drop(before);
@@ -557,7 +564,7 @@ fn half_deletes(way: Way) -> usize {
         let (name, user) = match way {
             Way::Command => ("a command without a name", Some("ann")),
             Way::Event => ("DEL InNest", Some("ann")),
-            Way::Server => ("DEL InNest", None),
+            Way::Server | Way::Replacement => ("DEL InNest", None),
         };
         assert_eq!(
             (&*listed[0].command, listed[0].user_id.as_deref()),
@@ -630,6 +637,36 @@ fn events_that_a_client_sends_together_with_a_removal_are_one_command() {
         }
     }
     assert!(half > 0, "no commit went through the events");
+}
+
+/// The server makes a row, and that sets off the one that its type ensures.
+#[test]
+fn a_new_row_that_sets_off_another_is_listed_when_a_crash_cuts_it() {
+    let nest = InNest {
+        id: InNestId::from("n"),
+        name: "n".to_owned(),
+    };
+    let mut cut = false;
+    for _ in 0..400 {
+        let life = Life::open("interrupted-new");
+        let from = life.control.committed();
+        let ends = split(&life, || life.server.set(&nest).unwrap());
+        life.store.flush().unwrap();
+        for end in ends.into_iter().filter(|end| *end > from) {
+            let after = life.crash_at(end, "interrupted-new-cut");
+            for one in after.server.interrupted_commands() {
+                assert_eq!(&*one.command, "SET InNest");
+                cut = true;
+            }
+            assert_eq!(after.count("InNest"), after.count("InLabel"));
+            after.close();
+        }
+        life.close();
+        if cut {
+            break;
+        }
+    }
+    assert!(cut, "no commit went through it");
 }
 
 /// A client sets a row again and again whose type ensures another one. Each
