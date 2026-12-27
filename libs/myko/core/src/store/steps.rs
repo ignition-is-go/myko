@@ -37,7 +37,7 @@ const TRIES: usize = 4;
 
 /// The steps of one server. A partition's registry uses root's.
 #[derive(Default)]
-pub(crate) struct Steps {
+pub struct Steps {
     /// Shared by a writer while it stores, exclusive for a reader that has
     /// tried often enough.
     lock: parking_lot::RwLock<()>,
@@ -288,10 +288,10 @@ impl StoreRegistry {
     }
 
     fn policy_types(&self) -> &[&'static str] {
-        match self.root() {
-            Some(root) => root.policy_types(),
-            None => self.policy_types.get().map_or(&[], |types| types),
-        }
+        self.root().map_or_else(
+            || self.policy_types.get().map_or(&[][..], |types| types),
+            |root| root.policy_types(),
+        )
     }
 
     /// Counts the changes of what a policy is made of. It moves when a step

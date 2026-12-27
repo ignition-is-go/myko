@@ -45,7 +45,7 @@ mod on {
         Hooked(one)
     }
 
-    pub(crate) fn reach(place: Place) {
+    pub fn reach(place: Place) {
         let hook = HOOK.read().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(hook) = hook {
             hook(place);

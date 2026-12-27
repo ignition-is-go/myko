@@ -317,7 +317,8 @@ impl ReadableRows {
             let content = self
                 .registry
                 .whole(|whole| content_of(held.as_ref(), whole));
-            let allowed = row_allows_under(&self.access, EntityAction::Read, held.as_ref(), &content);
+            let allowed =
+                row_allows_under(&self.access, EntityAction::Read, held.as_ref(), &content);
             return if allowed {
                 Verdict::Shown
             } else {
@@ -414,6 +415,9 @@ impl<J: Fn(&Arc<str>, &Arc<dyn AnyItem>) -> Verdict> Gate<J> {
 
     /// Judge the rows that a delivered change named, and bring `out` to the
     /// verdicts in one change.
+    // The state is held until the batch has the change, so that two looks
+    // write `out` in the order in which they judged.
+    #[allow(clippy::significant_drop_tightening)]
     fn look(&self, out: &CellMap<Arc<str>, Arc<dyn AnyItem>>) {
         let mut state = self.lock();
         let mut ids = std::mem::take(&mut state.changed);

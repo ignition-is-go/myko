@@ -134,6 +134,28 @@ impl std::fmt::Display for WriteDenied {
 /// than a store that may still lag the writes admitted before it.
 pub type AdmittedRow<'a> = dyn Fn(&Arc<dyn AnyItem>) -> Option<Arc<dyn AnyItem>> + 'a;
 
+/// The refusal of a write that reached the rows without a writer.
+fn unnamed_writer(proposed: &ProposedState<'_>, tree: &AccessTree) -> WriteDenied {
+    let (entity_type, id) = proposed
+        .upserts
+        .iter()
+        .chain(proposed.deletes)
+        .find(|row| tree.is_protected(row.entity_type()))
+        .map_or_else(
+            || ("mutation", Arc::from("")),
+            |row| (row.entity_type(), row.id()),
+        );
+    WriteDenied {
+        denied: RowDenied {
+            entity_type,
+            id,
+            action: EntityAction::Write,
+            side: RowSide::Stored,
+        },
+        concealed: false,
+    }
+}
+
 /// Checked per protected row:
 ///
 /// - upsert of a stored row: write on its stored content, and write on the
@@ -166,26 +188,7 @@ pub fn authorize_rows(
         Some(WriteAuthority::Caller(session)) => session,
         // Every entry point names its writer; reaching here without one
         // is a pipeline bug, refused rather than trusted.
-        None => {
-            let row = proposed
-                .upserts
-                .iter()
-                .chain(proposed.deletes)
-                .find(protected)
-                .map_or_else(
-                    || ("mutation", Arc::from("")),
-                    |row| (row.entity_type(), row.id()),
-                );
-            return Err(WriteDenied {
-                denied: RowDenied {
-                    entity_type: row.0,
-                    id: row.1,
-                    action: EntityAction::Write,
-                    side: RowSide::Stored,
-                },
-                concealed: false,
-            });
-        }
+        None => return Err(unnamed_writer(proposed, tree)),
     };
     let Some(access) = session.access() else {
         return Ok(());

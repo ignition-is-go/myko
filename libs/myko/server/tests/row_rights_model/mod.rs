@@ -1,6 +1,31 @@
 //! Shapes of data for the row rights tests, and a
 //! model of who may read what that is worked out from the stored rows alone.
-#![allow(dead_code, unused_imports, warnings, clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
+#![allow(
+    dead_code,
+    unused_imports,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines,
+    clippy::cmp_owned,
+    clippy::missing_const_for_fn,
+    clippy::derive_partial_eq_without_eq,
+    clippy::needless_range_loop,
+    clippy::needless_collect,
+    clippy::redundant_clone,
+    clippy::option_if_let_else,
+    clippy::format_push_string,
+    clippy::unnested_or_patterns,
+    clippy::significant_drop_tightening,
+    clippy::or_fun_call,
+    clippy::collapsible_if,
+    clippy::redundant_closure,
+    clippy::type_complexity
+)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -329,7 +354,13 @@ impl World {
         found
     }
 
-    pub fn may_read(&self, entity_type: &'static str, id: &str, who: &str, grants: &Grants) -> bool {
+    pub fn may_read(
+        &self,
+        entity_type: &'static str,
+        id: &str,
+        who: &str,
+        grants: &Grants,
+    ) -> bool {
         let Some(row) = self.stores[entity_type].get(id) else {
             return false;
         };
@@ -397,7 +428,9 @@ pub fn parse(event: &MEvent) -> Arc<dyn AnyItem> {
             }
         };
     }
-    of!(VrOrg, VrTeam, VrDir, VrDoc, VrNote, VrPin, VrTie, VrMid, VrArc)
+    of!(
+        VrOrg, VrTeam, VrDir, VrDoc, VrNote, VrPin, VrTie, VrMid, VrArc
+    )
 }
 
 /// A live answer and the frames that it gave.
@@ -423,6 +456,20 @@ impl Tap {
     pub fn taken(&self) -> Vec<Frame> {
         std::mem::take(&mut *self.frames.lock().expect("frames"))
     }
+}
+
+/// Held by each test of a file while it runs. The tests of a file share one
+/// process and so one root domain, and they flush it. A root flush on one
+/// thread while another thread opens an answer can take a change away from
+/// the one who listens to that answer, or give it out of order (hyphae
+/// 4.1.0: a flush holds the writes made outside the drain behind those made
+/// inside it. Measured with two maps and no server, 419 of 4,000 rounds, and
+/// none without the flush). Server code makes no root flush.
+pub fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub fn number(name: &str, default: u64) -> u64 {

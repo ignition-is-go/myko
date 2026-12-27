@@ -3,7 +3,37 @@
 //! A step that takes a grant away and writes a row: by the time an open
 //! answer is told of the row, the policy without the grant is in force, so
 //! whoever sends the answer on finds that its reader has changed.
-#![allow(warnings, clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
+#![allow(
+    dead_code,
+    unused_imports,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines,
+    clippy::cmp_owned,
+    clippy::missing_const_for_fn,
+    clippy::derive_partial_eq_without_eq,
+    clippy::needless_range_loop,
+    clippy::needless_collect,
+    clippy::redundant_clone,
+    clippy::option_if_let_else,
+    clippy::format_push_string,
+    clippy::unnested_or_patterns,
+    clippy::significant_drop_tightening,
+    clippy::or_fun_call,
+    clippy::collapsible_if,
+    clippy::redundant_closure,
+    clippy::type_complexity,
+    clippy::similar_names,
+    clippy::match_wildcard_for_single_variants,
+    clippy::clone_on_copy,
+    clippy::panic_in_result_fn,
+    clippy::items_after_statements
+)]
 
 use std::{
     sync::{Arc, Mutex},
@@ -173,14 +203,19 @@ fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
     ctx.set(&book("open"))?;
     Domain::root().flush();
 
-
     let grant = ctx
         .registry
         .get(PermissionGrant::ENTITY_NAME_STATIC)
         .and_then(|grants| grants.get_value(&id.0))
         .ok_or("no grant")?;
-    let rounds: u64 = std::env::var("ROW_POLICY_ROUNDS_P").ok().and_then(|v| v.parse().ok()).unwrap_or(5000);
-    let fill: usize = std::env::var("ROW_POLICY_FILL_P").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let rounds: u64 = std::env::var("ROW_POLICY_ROUNDS_P")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5000);
+    let fill: usize = std::env::var("ROW_POLICY_FILL_P")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let stop = std::sync::atomic::AtomicBool::new(false);
     let one_shot_secret = std::sync::atomic::AtomicU64::new(0);
     let first_secret = std::sync::atomic::AtomicU64::new(0);
@@ -188,7 +223,10 @@ fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
     let first_unchecked = std::sync::atomic::AtomicU64::new(0);
     let reads = std::sync::atomic::AtomicU64::new(0);
     let serial_secret = std::sync::atomic::AtomicU64::new(0);
-    let readers_on: u64 = std::env::var("ROW_POLICY_READERS_P").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let readers_on: u64 = std::env::var("ROW_POLICY_READERS_P")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
     use std::sync::atomic::Ordering::Relaxed;
     std::thread::scope(|scope| -> TestResult {
         let reader = |kind: u8| {
@@ -209,7 +247,8 @@ fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
                         // What a connection does: bind the access, open the
                         // answer, and drop each frame whose access moved.
                         let bound = ReadAccess::of(Some(&alice)).partition();
-                        let books = ctx.query_map_untyped(GetAllOrderBooks {}, request(&ctx, alice.clone()));
+                        let books = ctx
+                            .query_map_untyped(GetAllOrderBooks {}, request(&ctx, alice.clone()));
                         let seen = Arc::new(Mutex::new(Vec::new()));
                         let to = seen.clone();
                         let who = alice.clone();
@@ -217,14 +256,26 @@ fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
                         let _guard = books.subscribe_diffs(move |diff| {
                             let same = ReadAccess::of(Some(&who)).partition() == at;
                             let texts: Vec<String> = match diff {
-                                MapDiff::Initial { entries } => entries.iter().map(|(_, row)| row.to_value().to_string()).collect(),
+                                MapDiff::Initial { entries } => entries
+                                    .iter()
+                                    .map(|(_, row)| row.to_value().to_string())
+                                    .collect(),
                                 MapDiff::Insert { value, .. } => vec![value.to_value().to_string()],
-                                MapDiff::Update { new_value, .. } => vec![new_value.to_value().to_string()],
-                                MapDiff::Batch { changes } => changes.iter().filter_map(|change| match change {
-                                    MapDiff::Insert { value, .. } => Some(value.to_value().to_string()),
-                                    MapDiff::Update { new_value, .. } => Some(new_value.to_value().to_string()),
-                                    _ => None,
-                                }).collect(),
+                                MapDiff::Update { new_value, .. } => {
+                                    vec![new_value.to_value().to_string()]
+                                }
+                                MapDiff::Batch { changes } => changes
+                                    .iter()
+                                    .filter_map(|change| match change {
+                                        MapDiff::Insert { value, .. } => {
+                                            Some(value.to_value().to_string())
+                                        }
+                                        MapDiff::Update { new_value, .. } => {
+                                            Some(new_value.to_value().to_string())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect(),
                                 _ => vec![],
                             };
                             if let Ok(mut seen) = to.lock() {
@@ -258,7 +309,13 @@ fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
             // Fillers of a type that is stored between the book and the grant.
             let mut step = vec![event(&book(&format!("SECRET{round}")), MEventType::SET)];
             for n in 0..fill {
-                step.push(event(&OrderShelf { id: format!("z{n}").into(), name: format!("{round}") }, MEventType::SET));
+                step.push(event(
+                    &OrderShelf {
+                        id: format!("z{n}").into(),
+                        name: format!("{round}"),
+                    },
+                    MEventType::SET,
+                ));
             }
             step.push(event(grant.as_ref(), MEventType::DEL));
             ctx.peer_rows().show(&step, |_, _| false)?;
@@ -270,7 +327,10 @@ fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
                     serial_secret.fetch_add(1, Relaxed);
                 }
             }
-            let step = [event(&book(&format!("open{round}")), MEventType::SET), event(grant.as_ref(), MEventType::SET)];
+            let step = [
+                event(&book(&format!("open{round}")), MEventType::SET),
+                event(grant.as_ref(), MEventType::SET),
+            ];
             ctx.peer_rows().show(&step, |_, _| false)?;
             Domain::root().flush();
         }
@@ -279,8 +339,18 @@ fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
     })?;
     println!(
         "probe P: {rounds} rounds, serial one-shot after the step gave SECRET {}, {} reads, one-shot gave SECRET {}, first answer gave SECRET {} under unchanged access and {} before the reader checked its access, later frame with SECRET under unchanged access {}",
-        serial_secret.load(Relaxed), reads.load(Relaxed), one_shot_secret.load(Relaxed), first_secret.load(Relaxed), first_unchecked.load(Relaxed), frame_secret_bound.load(Relaxed)
+        serial_secret.load(Relaxed),
+        reads.load(Relaxed),
+        one_shot_secret.load(Relaxed),
+        first_secret.load(Relaxed),
+        first_unchecked.load(Relaxed),
+        frame_secret_bound.load(Relaxed)
     );
-    assert_eq!(one_shot_secret.load(Relaxed) + first_secret.load(Relaxed) + frame_secret_bound.load(Relaxed), 0);
+    assert_eq!(
+        one_shot_secret.load(Relaxed)
+            + first_secret.load(Relaxed)
+            + frame_secret_bound.load(Relaxed),
+        0
+    );
     Ok(())
 }

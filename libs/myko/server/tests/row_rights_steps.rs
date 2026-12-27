@@ -3,13 +3,20 @@
 //!
 //! A step is what one write stores. Every test stops one thread at a named
 //! place, lets another thread read, and says what that reader may get.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::similar_names,
+    clippy::significant_drop_tightening,
+    clippy::items_after_statements
+)]
 
 mod row_rights_model;
 
 use std::{
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::ThreadId,
@@ -95,16 +102,6 @@ fn texts(rows: &[Arc<VrDoc>]) -> Vec<String> {
 
 fn upsert(id: &str, row: &impl ToValue) -> Frame {
     Frame::Upsert(id.into(), row.to_value().to_string())
-}
-
-/// Held by each test while it runs. The tests share one root domain and one
-/// set of hooks, and a root flush of one test while another opens an answer
-/// can take a change away from the one who listens to that answer (hyphae
-/// 4.1.0, a flush holds the writes made outside the drain behind those made
-/// inside it).
-fn alone() -> MutexGuard<'static, ()> {
-    static ALONE: Mutex<()> = Mutex::new(());
-    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Stops one thread at one place until it is let go.
@@ -591,7 +588,7 @@ fn a_row_under_a_type_without_rows_is_hidden_until_its_parents_come() {
     assert_eq!(tap.taken(), []);
     assert!(texts(&ctx.query_snapshot(GetAllVrDocs {}, reader.req.clone())).is_empty());
     assert_eq!(
-        ctx.query_snapshot(GetAllVrDocs {}, context(&ctx, "all", &Grants::new()).req.clone())
+        ctx.query_snapshot(GetAllVrDocs {}, context(&ctx, "all", &Grants::new()).req)
             .len(),
         0,
         "a reader without a grant has nothing"
@@ -604,7 +601,7 @@ fn a_row_under_a_type_without_rows_is_hidden_until_its_parents_come() {
     Domain::root().flush();
     assert_eq!(tap.taken(), [upsert("x", &doc("x", "d", "open"))]);
     assert_eq!(
-        texts(&ctx.query_snapshot(GetAllVrDocs {}, reader.req.clone())),
+        texts(&ctx.query_snapshot(GetAllVrDocs {}, reader.req)),
         ["open"]
     );
 }

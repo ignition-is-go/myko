@@ -1,6 +1,32 @@
 //! Orders in which a reader on another thread meets a
 //! step that is being stored.
-#![allow(dead_code, unused_imports, warnings, clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
+#![allow(
+    dead_code,
+    unused_imports,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines,
+    clippy::cmp_owned,
+    clippy::missing_const_for_fn,
+    clippy::derive_partial_eq_without_eq,
+    clippy::needless_range_loop,
+    clippy::needless_collect,
+    clippy::redundant_clone,
+    clippy::option_if_let_else,
+    clippy::format_push_string,
+    clippy::unnested_or_patterns,
+    clippy::significant_drop_tightening,
+    clippy::or_fun_call,
+    clippy::collapsible_if,
+    clippy::redundant_closure,
+    clippy::type_complexity,
+    clippy::items_after_statements
+)]
 
 mod row_rights_model;
 
@@ -20,31 +46,52 @@ use myko::{
 };
 use myko_server::MykoServer;
 use row_rights_model::{
-    dir::GetAllVrDirs,
-    doc::GetAllVrDocs,
-    note::GetAllVrNotes,
-    pin::GetAllVrPins,
-    team::GetAllVrTeams,
-    *,
+    dir::GetAllVrDirs, doc::GetAllVrDocs, note::GetAllVrNotes, pin::GetAllVrPins,
+    team::GetAllVrTeams, *,
 };
 
 fn org(id: &str) -> VrOrg {
-    VrOrg { id: id.into(), text: String::new() }
+    VrOrg {
+        id: id.into(),
+        text: String::new(),
+    }
 }
 fn team(id: &str, org: &str) -> VrTeam {
-    VrTeam { id: id.into(), org_id: org.into(), text: String::new() }
+    VrTeam {
+        id: id.into(),
+        org_id: org.into(),
+        text: String::new(),
+    }
 }
 fn dir(id: &str, team: &str) -> VrDir {
-    VrDir { id: id.into(), team_id: team.into(), parent_id: None, text: String::new() }
+    VrDir {
+        id: id.into(),
+        team_id: team.into(),
+        parent_id: None,
+        text: String::new(),
+    }
 }
 fn doc(id: &str, dir: &str, text: &str) -> VrDoc {
-    VrDoc { id: id.into(), dir_id: dir.into(), locked: false, text: text.into() }
+    VrDoc {
+        id: id.into(),
+        dir_id: dir.into(),
+        locked: false,
+        text: text.into(),
+    }
 }
 fn note(id: &str, text: &str) -> VrNote {
-    VrNote { id: id.into(), text: text.into() }
+    VrNote {
+        id: id.into(),
+        text: text.into(),
+    }
 }
 fn pin(id: &str, note: &str, dir: &str) -> VrPin {
-    VrPin { id: id.into(), dir_id: dir.into(), note_id: note.into(), text: String::new() }
+    VrPin {
+        id: id.into(),
+        dir_id: dir.into(),
+        note_id: note.into(),
+        text: String::new(),
+    }
 }
 fn grant(entity_type: &'static str, id: &str) -> Grants {
     Grants::from([(entity_type, id.to_owned())])
@@ -53,7 +100,10 @@ fn filler(count: usize, round: u64) -> Vec<MEvent> {
     (0..count)
         .map(|n| {
             event(
-                &VrMid { id: format!("m{n}").into(), text: format!("{round}") },
+                &VrMid {
+                    id: format!("m{n}").into(),
+                    text: format!("{round}"),
+                },
                 MEventType::SET,
             )
         })
@@ -64,7 +114,8 @@ fn filler(count: usize, round: u64) -> Vec<MEvent> {
 /// stored. The step writes a hidden text into a doc and, in a type that is
 /// stored later, takes the doc out of the reader's reach.
 #[test]
-fn probe_a_first_restricted_reader_in_the_middle_of_a_step() {
+fn a_first_restricted_reader_in_the_middle_of_a_step() {
+    let _alone = alone();
     let trials = number("ROW_RACE_TRIALS", 40);
     let fill = number("ROW_RACE_FILL", 60_000) as usize;
     let mut leaks = 0_u64;
@@ -122,14 +173,21 @@ fn probe_a_first_restricted_reader_in_the_middle_of_a_step() {
         });
         let (frames, still_storing) = got;
         mid += u64::from(still_storing);
-        if frames.iter().any(|frame| matches!(frame, Frame::Upsert(_, content) if content.contains("SECRET"))) {
+        if frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Upsert(_, content) if content.contains("SECRET")))
+        {
             leaks += 1;
             if leaks == 1 {
-                println!("trial {trial}: first answer {frames:?}, step still being stored after it: {still_storing}");
+                println!(
+                    "trial {trial}: first answer {frames:?}, step still being stored after it: {still_storing}"
+                );
             }
         }
     }
-    println!("probe A: {leaks} of {trials} first answers carried SECRET; {mid} were built before the step was stored whole");
+    println!(
+        "probe A: {leaks} of {trials} first answers carried SECRET; {mid} were built before the step was stored whole"
+    );
     assert_eq!(leaks, 0, "a first answer carried the hidden text");
 }
 
@@ -163,7 +221,8 @@ fn ladder() -> (MykoServer, myko::server::MykoServerContext) {
 /// A step takes a place away and, in a type stored later, moves a note that
 /// the reader may read to another place that the reader may read.
 #[test]
-fn probe_b_c_a_walk_that_meets_a_step_that_does_not_write_the_row() {
+fn a_walk_that_meets_a_step_that_does_not_write_the_row() {
+    let _alone = alone();
     let rounds = number("ROW_RACE_ROUNDS", 20_000);
     let (_server, ctx) = ladder();
     let grants = grant("VrOrg", "o1");
@@ -188,20 +247,35 @@ fn probe_b_c_a_walk_that_meets_a_step_that_does_not_write_the_row() {
                         let reader = context(&ctx, &format!("r{n}-{reads}"), &grants);
                         let read = ctx.query_snapshot(GetAllVrNotes {}, reader.req.clone());
                         if read.iter().any(|row| &*row.id.0 == "n") {
-                            *faults.entry("B one-shot read gave note n".into()).or_default() += 1;
+                            *faults
+                                .entry("B one-shot read gave note n".into())
+                                .or_default() += 1;
                         }
                         if !read.iter().any(|row| &*row.id.0 == "m") {
-                            *faults.entry("C one-shot read missed note m".into()).or_default() += 1;
+                            *faults
+                                .entry("C one-shot read missed note m".into())
+                                .or_default() += 1;
                         }
                         if n == 0 {
                             let tap = Tap::new(reader.query_map_untyped(GetAllVrNotes {}));
                             let first = tap.taken();
-                            if first.iter().any(|f| matches!(f, Frame::Upsert(id, _) if id == "n")) {
-                                *faults.entry("B first answer gave note n".into()).or_default() += 1;
+                            if first
+                                .iter()
+                                .any(|f| matches!(f, Frame::Upsert(id, _) if id == "n"))
+                            {
+                                *faults
+                                    .entry("B first answer gave note n".into())
+                                    .or_default() += 1;
                             }
                             std::thread::yield_now();
-                            if tap.taken().iter().any(|f| matches!(f, Frame::Upsert(id, _) if id == "n")) {
-                                *faults.entry("B later frame gave note n".into()).or_default() += 1;
+                            if tap
+                                .taken()
+                                .iter()
+                                .any(|f| matches!(f, Frame::Upsert(id, _) if id == "n"))
+                            {
+                                *faults
+                                    .entry("B later frame gave note n".into())
+                                    .or_default() += 1;
                             }
                         }
                         if n == 1 {
@@ -265,7 +339,8 @@ fn probe_b_c_a_walk_that_meets_a_step_that_does_not_write_the_row() {
 /// Probe D. One-shot reads other than a query, in the middle of a step that
 /// writes a hidden text and, in a type stored later, takes the right away.
 #[test]
-fn probe_d_other_one_shot_reads_in_the_middle_of_a_step() {
+fn other_one_shot_reads_in_the_middle_of_a_step() {
+    let _alone = alone();
     let rounds = number("ROW_RACE_ROUNDS_D", 60);
     let fill = number("ROW_RACE_FILL", 20_000) as usize;
     let server = MykoServer::builder().build();
@@ -276,7 +351,14 @@ fn probe_d_other_one_shot_reads_in_the_middle_of_a_step() {
     ctx.set(&dir("d", "t")).unwrap();
     ctx.set(&doc("x", "d", "open")).unwrap();
     ctx.set(&doc("y", "d", "end")).unwrap();
-    ctx.set(&VrArc { id: "e".into(), dir_id: "d".into(), from_id: "x".into(), to_id: "y".into(), text: "open".into() }).unwrap();
+    ctx.set(&VrArc {
+        id: "e".into(),
+        dir_id: "d".into(),
+        from_id: "x".into(),
+        to_id: "y".into(),
+        text: "open".into(),
+    })
+    .unwrap();
     Domain::root().flush();
     let grants = grant("VrOrg", "o");
     let warm = context(&ctx, "warm", &grants);
@@ -297,7 +379,9 @@ fn probe_d_other_one_shot_reads_in_the_middle_of_a_step() {
                             0 => {
                                 let read = ctx.query_snapshot(GetAllVrDocs {}, reader.req.clone());
                                 if read.iter().any(|row| row.text.contains("hidden")) {
-                                    *faults.entry("query_snapshot gave hidden".into()).or_default() += 1;
+                                    *faults
+                                        .entry("query_snapshot gave hidden".into())
+                                        .or_default() += 1;
                                 }
                             }
                             1 => {
@@ -309,15 +393,19 @@ fn probe_d_other_one_shot_reads_in_the_middle_of_a_step() {
                                     &[],
                                 );
                                 if exported.is_ok_and(|rows| {
-                                    rows.iter().any(|row| row.data.to_string().contains("hidden"))
+                                    rows.iter()
+                                        .any(|row| row.data.to_string().contains("hidden"))
                                 }) {
                                     *faults.entry("export gave hidden".into()).or_default() += 1;
                                 }
                             }
                             _ => {
                                 let ties = reader.edges::<VrArc>().from(&"x".into());
-                                if ties.is_ok_and(|ties| ties.iter().any(|tie| tie.text.contains("hidden"))) {
-                                    *faults.entry("graph read gave hidden".into()).or_default() += 1;
+                                if ties.is_ok_and(|ties| {
+                                    ties.iter().any(|tie| tie.text.contains("hidden"))
+                                }) {
+                                    *faults.entry("graph read gave hidden".into()).or_default() +=
+                                        1;
                                 }
                             }
                         }
@@ -327,11 +415,18 @@ fn probe_d_other_one_shot_reads_in_the_middle_of_a_step() {
             })
             .collect();
         for round in 0..rounds {
-            let mut hide = vec![
-                event(&doc("x", "d", &format!("hidden-{round}")), MEventType::SET),
-            ];
+            let mut hide = vec![event(
+                &doc("x", "d", &format!("hidden-{round}")),
+                MEventType::SET,
+            )];
             hide.push(event(
-                &VrArc { id: "e".into(), dir_id: "d".into(), from_id: "x".into(), to_id: "y".into(), text: format!("hidden-{round}") },
+                &VrArc {
+                    id: "e".into(),
+                    dir_id: "d".into(),
+                    from_id: "x".into(),
+                    to_id: "y".into(),
+                    text: format!("hidden-{round}"),
+                },
                 MEventType::SET,
             ));
             hide.extend(filler(fill, round));
@@ -339,7 +434,13 @@ fn probe_d_other_one_shot_reads_in_the_middle_of_a_step() {
             let mut open = vec![
                 event(&doc("x", "d", &format!("open-{round}")), MEventType::SET),
                 event(
-                    &VrArc { id: "e".into(), dir_id: "d".into(), from_id: "x".into(), to_id: "y".into(), text: format!("open-{round}") },
+                    &VrArc {
+                        id: "e".into(),
+                        dir_id: "d".into(),
+                        from_id: "x".into(),
+                        to_id: "y".into(),
+                        text: format!("open-{round}"),
+                    },
                     MEventType::SET,
                 ),
             ];
@@ -370,7 +471,8 @@ fn probe_d_other_one_shot_reads_in_the_middle_of_a_step() {
 /// thread an answer is opened at the same moment. Once all is delivered the
 /// answer must be what its reader may read.
 #[test]
-fn probe_e_an_answer_opened_while_a_step_is_delivered_comes_to_rest() {
+fn an_answer_opened_while_a_step_is_delivered_comes_to_rest() {
+    let _alone = alone();
     use myko::hyphae::Gettable as _;
     use row_rights_model::doc::CountAllVrDocs;
     let trials = number("ROW_RACE_TRIALS_E", 100_000);
@@ -388,8 +490,6 @@ fn probe_e_an_answer_opened_while_a_step_is_delivered_comes_to_rest() {
     Domain::root().flush();
     let go = AtomicU64::new(0);
     let wrote = AtomicU64::new(0);
-    let opened = AtomicU64::new(0);
-    let checked = AtomicU64::new(0);
     let mut stale_kept = 0_u64;
     let mut stale_missing = 0_u64;
     let mut count_wrong = 0_u64;
@@ -428,10 +528,16 @@ fn probe_e_an_answer_opened_while_a_step_is_delivered_comes_to_rest() {
             let has = tap.map.contains_key(&"x".into());
             if has && !may {
                 stale_kept += 1;
-                first.get_or_insert(format!("trial {trial}: holds x after the right was taken, frames {:?}", tap.taken()));
+                first.get_or_insert(format!(
+                    "trial {trial}: holds x after the right was taken, frames {:?}",
+                    tap.taken()
+                ));
             } else if !has && may {
                 stale_missing += 1;
-                first.get_or_insert(format!("trial {trial}: lacks x after the right was given, frames {:?}", tap.taken()));
+                first.get_or_insert(format!(
+                    "trial {trial}: lacks x after the right was given, frames {:?}",
+                    tap.taken()
+                ));
             }
             if let Some(count) = count
                 && count.get().count != usize::from(may)
@@ -450,7 +556,8 @@ fn probe_e_an_answer_opened_while_a_step_is_delivered_comes_to_rest() {
 /// Probe F. Rows whose parents are absent, in a ring, or of a team that is
 /// absent: nobody but an unrestricted reader has them, and nothing hangs.
 #[test]
-fn probe_f_rows_with_broken_parents_are_hidden() {
+fn rows_with_broken_parents_are_hidden() {
+    let _alone = alone();
     use row_rights_model::dir::GetAllVrDirs;
     let server = MykoServer::builder().build();
     let ctx = server.ctx();
@@ -484,11 +591,25 @@ fn probe_f_rows_with_broken_parents_are_hidden() {
     let docs = Tap::new(reader.query_map_untyped(GetAllVrDocs {}));
     let dirs = Tap::new(reader.query_map_untyped(GetAllVrDirs {}));
     Domain::root().flush();
-    let mut held: Vec<String> = docs.map.snapshot().into_iter().map(|(id, _)| id.to_string()).collect();
+    let mut held: Vec<String> = docs
+        .map
+        .snapshot()
+        .into_iter()
+        .map(|(id, _)| id.to_string())
+        .collect();
     held.sort();
-    let mut held_dirs: Vec<String> = dirs.map.snapshot().into_iter().map(|(id, _)| id.to_string()).collect();
+    let mut held_dirs: Vec<String> = dirs
+        .map
+        .snapshot()
+        .into_iter()
+        .map(|(id, _)| id.to_string())
+        .collect();
     held_dirs.sort();
-    let mut once: Vec<String> = ctx.query_snapshot(GetAllVrDocs {}, reader.req.clone()).iter().map(|row| row.id.to_string()).collect();
+    let mut once: Vec<String> = ctx
+        .query_snapshot(GetAllVrDocs {}, reader.req.clone())
+        .iter()
+        .map(|row| row.id.to_string())
+        .collect();
     once.sort();
     println!("probe F: docs held {held:?}, dirs held {held_dirs:?}, one-shot {once:?}");
     assert_eq!(held, ["in-granted-ring"]);
@@ -501,7 +622,12 @@ fn probe_f_rows_with_broken_parents_are_hidden() {
     // The ring is broken open into a team the reader has.
     ctx.set(&ring("r1", "r0", "t")).unwrap();
     Domain::root().flush();
-    let mut held: Vec<String> = docs.map.snapshot().into_iter().map(|(id, _)| id.to_string()).collect();
+    let mut held: Vec<String> = docs
+        .map
+        .snapshot()
+        .into_iter()
+        .map(|(id, _)| id.to_string())
+        .collect();
     held.sort();
     println!("probe F: after repair docs held {held:?}");
     assert_eq!(held, ["in-granted-ring", "in-ring", "orphan"]);

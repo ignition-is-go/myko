@@ -11,7 +11,32 @@
 //!
 //! What a reader may read is worked out in `row_rights_model::World` from the
 //! stored rows alone.
-#![allow(dead_code, unused_imports, warnings, clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
+#![allow(
+    dead_code,
+    unused_imports,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines,
+    clippy::cmp_owned,
+    clippy::missing_const_for_fn,
+    clippy::derive_partial_eq_without_eq,
+    clippy::needless_range_loop,
+    clippy::needless_collect,
+    clippy::redundant_clone,
+    clippy::option_if_let_else,
+    clippy::format_push_string,
+    clippy::unnested_or_patterns,
+    clippy::significant_drop_tightening,
+    clippy::or_fun_call,
+    clippy::collapsible_if,
+    clippy::redundant_closure,
+    clippy::type_complexity
+)]
 
 mod row_rights_model;
 
@@ -44,15 +69,6 @@ use row_rights_model::{
     *,
 };
 
-/// Held by each test of this file while it runs. The tests share one process
-/// and so one root domain, and the strict histories flush it. A root flush on
-/// one thread while another thread opens an answer can take a change away
-/// from the one who listens to that answer, or give it out of order (hyphae
-/// 4.1.0: a flush holds the writes made outside the drain behind those made
-/// inside it. Measured with two maps and no server, 419 of 4,000 rounds, and
-/// none without the flush). Server code makes no root flush.
-static ALONE: Mutex<()> = Mutex::new(());
-
 const ORGS: usize = 2;
 const TEAMS: usize = 3;
 const DIRS: usize = 4;
@@ -76,7 +92,13 @@ fn change(rng: &mut Rng, island: &str, text: &mut u64) -> MEvent {
     match which {
         0 => {
             let kind = del(rng, 8);
-            event(&VrOrg { id: id("o", rng.below(ORGS)).into(), text: content }, kind)
+            event(
+                &VrOrg {
+                    id: id("o", rng.below(ORGS)).into(),
+                    text: content,
+                },
+                kind,
+            )
         }
         1 | 2 => {
             let kind = del(rng, 6);
@@ -89,7 +111,7 @@ fn change(rng: &mut Rng, island: &str, text: &mut u64) -> MEvent {
                 kind,
             )
         }
-        3 | 4 | 5 => {
+        3..=5 => {
             let kind = del(rng, 6);
             let n = rng.below(DIRS);
             // Only under a dir of a lower number, so no circle of parents.
@@ -104,7 +126,7 @@ fn change(rng: &mut Rng, island: &str, text: &mut u64) -> MEvent {
                 kind,
             )
         }
-        6 | 7 | 8 => {
+        6..=8 => {
             let kind = del(rng, 4);
             event(
                 &VrDoc {
@@ -118,7 +140,13 @@ fn change(rng: &mut Rng, island: &str, text: &mut u64) -> MEvent {
         }
         9 => {
             let kind = del(rng, 4);
-            event(&VrNote { id: id("n", rng.below(NOTES)).into(), text: content }, kind)
+            event(
+                &VrNote {
+                    id: id("n", rng.below(NOTES)).into(),
+                    text: content,
+                },
+                kind,
+            )
         }
         10 | 11 => {
             let kind = del(rng, 3);
@@ -181,7 +209,9 @@ fn write(ctx: &MykoServerContext, way: usize, events: &[MEvent]) {
                 .iter()
                 .rev()
                 .filter(|event| event.change_type == kind)
-                .filter(|event| seen.insert((event.item_type.clone(), event.item["id"].to_string())))
+                .filter(|event| {
+                    seen.insert((event.item_type.clone(), event.item["id"].to_string()))
+                })
                 .map(parse)
                 .collect();
             let _ = match kind {
@@ -222,11 +252,21 @@ impl Kind {
         };
         match self {
             Self::All(_) => world.may_read(t, id, who, grants),
-            Self::DocsOfDir(dir) => row["dirId"] == dir.as_str() && world.may_read(t, id, who, grants),
-            Self::DocsByIds(ids) => ids.iter().any(|it| it == id) && world.may_read(t, id, who, grants),
-            Self::DirsOfTeam(team) => row["teamId"] == team.as_str() && world.may_read(t, id, who, grants),
-            Self::TiesFrom(doc) => row["fromId"] == doc.as_str() && world.may_see_edge(t, id, who, grants),
-            Self::ArcsTo(doc) => row["toId"] == doc.as_str() && world.may_see_edge(t, id, who, grants),
+            Self::DocsOfDir(dir) => {
+                row["dirId"] == dir.as_str() && world.may_read(t, id, who, grants)
+            }
+            Self::DocsByIds(ids) => {
+                ids.iter().any(|it| it == id) && world.may_read(t, id, who, grants)
+            }
+            Self::DirsOfTeam(team) => {
+                row["teamId"] == team.as_str() && world.may_read(t, id, who, grants)
+            }
+            Self::TiesFrom(doc) => {
+                row["fromId"] == doc.as_str() && world.may_see_edge(t, id, who, grants)
+            }
+            Self::ArcsTo(doc) => {
+                row["toId"] == doc.as_str() && world.may_see_edge(t, id, who, grants)
+            }
         }
     }
 
@@ -270,12 +310,20 @@ impl Kind {
                 ..VrDirQuery::default()
             })),
             Self::TiesFrom(doc) => {
-                let ties = context.edges::<VrTie>().watch_from(&doc.as_str().into()).expect("watch");
-                ties.map_values(|_, tie: &Arc<VrTie>| -> Arc<dyn AnyItem> { tie.clone() }).materialize()
+                let ties = context
+                    .edges::<VrTie>()
+                    .watch_from(&doc.as_str().into())
+                    .expect("watch");
+                ties.map_values(|_, tie: &Arc<VrTie>| -> Arc<dyn AnyItem> { tie.clone() })
+                    .materialize()
             }
             Self::ArcsTo(doc) => {
-                let arcs = context.edges::<VrArc>().watch_to(&doc.as_str().into()).expect("watch");
-                arcs.map_values(|_, arc: &Arc<VrArc>| -> Arc<dyn AnyItem> { arc.clone() }).materialize()
+                let arcs = context
+                    .edges::<VrArc>()
+                    .watch_to(&doc.as_str().into())
+                    .expect("watch");
+                arcs.map_values(|_, arc: &Arc<VrArc>| -> Arc<dyn AnyItem> { arc.clone() })
+                    .materialize()
             }
         }
     }
@@ -333,7 +381,11 @@ static DELETES: AtomicU64 = AtomicU64::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
 static EXPORTED: AtomicU64 = AtomicU64::new(0);
 
-fn strict_check(ctx: &MykoServerContext, readers: &mut [Reader], rng: &mut Rng) -> Result<(), String> {
+fn strict_check(
+    ctx: &MykoServerContext,
+    readers: &mut [Reader],
+    rng: &mut Rng,
+) -> Result<(), String> {
     let world = World::read(ctx, "");
     for reader in readers.iter_mut() {
         let (who, grants) = (reader.who.clone(), reader.grants.clone());
@@ -344,22 +396,37 @@ fn strict_check(ctx: &MykoServerContext, readers: &mut [Reader], rng: &mut Rng) 
             for frame in &frames {
                 match frame {
                     Frame::Upsert(id, content) => {
-                        let newest = world.stores[t].get(id).is_some_and(|row| row.to_string() == *content);
+                        let newest = world.stores[t]
+                            .get(id)
+                            .is_some_and(|row| row.to_string() == *content);
                         if !newest || !answer.kind.shows(&world, id, &who, &grants) {
-                            return Err(format!("{who} {:?}: got {content}, in {frames:?}", answer.kind));
+                            return Err(format!(
+                                "{who} {:?}: got {content}, in {frames:?}",
+                                answer.kind
+                            ));
                         }
                         UPSERTS.fetch_add(1, Ordering::Relaxed);
                         if !sent.insert(id.clone()) {
-                            return Err(format!("{who} {:?}: {id} twice in {frames:?}", answer.kind));
+                            return Err(format!(
+                                "{who} {:?}: {id} twice in {frames:?}",
+                                answer.kind
+                            ));
                         }
-                        if answer.held.insert(id.clone(), content.clone()).as_ref() == Some(content) {
-                            return Err(format!("{who} {:?}: {id} again with the same content", answer.kind));
+                        if answer.held.insert(id.clone(), content.clone()).as_ref() == Some(content)
+                        {
+                            return Err(format!(
+                                "{who} {:?}: {id} again with the same content",
+                                answer.kind
+                            ));
                         }
                     }
                     Frame::Delete(id) => {
                         DELETES.fetch_add(1, Ordering::Relaxed);
                         if answer.held.remove(id).is_none() {
-                            return Err(format!("{who} {:?}: delete of {id}, never sent", answer.kind));
+                            return Err(format!(
+                                "{who} {:?}: delete of {id}, never sent",
+                                answer.kind
+                            ));
                         }
                     }
                 }
@@ -385,7 +452,11 @@ fn strict_check(ctx: &MykoServerContext, readers: &mut [Reader], rng: &mut Rng) 
         if let Some(count) = &reader.count
             && count.get().count != docs.len()
         {
-            return Err(format!("{who} counts {} docs of {}", count.get().count, docs.len()));
+            return Err(format!(
+                "{who} counts {} docs of {}",
+                count.get().count,
+                docs.len()
+            ));
         }
         let read: BTreeSet<String> = ctx
             .query_snapshot(GetAllVrDocs {}, reader.context.req.clone())
@@ -420,11 +491,15 @@ fn strict_check(ctx: &MykoServerContext, readers: &mut [Reader], rng: &mut Rng) 
             .collect();
         let expected: BTreeSet<String> = world.stores["VrTie"]
             .iter()
-            .filter(|(id, row)| row["fromId"] == from.as_str() && world.may_see_edge("VrTie", id, &who, &grants))
+            .filter(|(id, row)| {
+                row["fromId"] == from.as_str() && world.may_see_edge("VrTie", id, &who, &grants)
+            })
             .map(|(id, _)| id.clone())
             .collect();
         if ties != expected {
-            return Err(format!("{who} reads ties from {from} {ties:?}, not {expected:?}"));
+            return Err(format!(
+                "{who} reads ties from {from} {ties:?}, not {expected:?}"
+            ));
         }
         // An export gives all of a tree or nothing.
         let root = format!("t{}", rng.below(TEAMS));
@@ -467,7 +542,13 @@ fn strict_history(seed: u64) -> Result<(), String> {
         let who = name(rng, next);
         let grants = random_grants(rng, &[""]);
         let context = context(ctx, &who, &grants);
-        Reader { who, grants, context, answers: Vec::new(), count: None }
+        Reader {
+            who,
+            grants,
+            context,
+            answers: Vec::new(),
+            count: None,
+        }
     };
     let mut readers: Vec<Reader> = (0..3).map(|_| reader(&mut rng, &ctx)).collect();
     for step in 0..14 {
@@ -484,15 +565,22 @@ fn strict_history(seed: u64) -> Result<(), String> {
             if rng.below(2) == 0 {
                 let kind = Kind::random(&mut rng, &[""]);
                 let tap = Tap::new(kind.open(&it.context));
-                it.answers.push(Answer { kind, tap, held: BTreeMap::new() });
+                it.answers.push(Answer {
+                    kind,
+                    tap,
+                    held: BTreeMap::new(),
+                });
             }
             if it.count.is_none() && rng.below(4) == 0 {
                 it.count = Some(it.context.report(CountAllVrDocs {}));
             }
         }
-        let events: Vec<_> = (0..=rng.below(6)).map(|_| change(&mut rng, "", &mut text)).collect();
+        let events: Vec<_> = (0..=rng.below(6))
+            .map(|_| change(&mut rng, "", &mut text))
+            .collect();
         Domain::root().flush();
-        strict_check(&ctx, &mut readers, &mut rng).map_err(|e| format!("before step {step}: {e}"))?;
+        strict_check(&ctx, &mut readers, &mut rng)
+            .map_err(|e| format!("before step {step}: {e}"))?;
         let way = rng.below(3);
         write(&ctx, way, &events);
         Domain::root().flush();
@@ -504,7 +592,7 @@ fn strict_history(seed: u64) -> Result<(), String> {
 
 #[test]
 fn strict_histories() {
-    let _alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _alone = alone();
     let histories = number("ROW_MODEL_HISTORIES", 300);
     let start = number("ROW_MODEL_SEED", 7_000_000);
     let mut faults = Vec::new();
@@ -572,9 +660,24 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
     let mut rng = Rng(seed);
     let mut texts = [0_u64, 0_u64];
     for (n, island) in islands.iter().enumerate() {
-        ctx.set(&VrOrg { id: format!("{island}so").into(), text: String::new() }).unwrap();
-        ctx.set(&VrTeam { id: format!("{island}st").into(), org_id: format!("{island}so").into(), text: String::new() }).unwrap();
-        ctx.set(&VrDir { id: format!("{island}sd").into(), team_id: format!("{island}st").into(), parent_id: None, text: String::new() }).unwrap();
+        ctx.set(&VrOrg {
+            id: format!("{island}so").into(),
+            text: String::new(),
+        })
+        .unwrap();
+        ctx.set(&VrTeam {
+            id: format!("{island}st").into(),
+            org_id: format!("{island}so").into(),
+            text: String::new(),
+        })
+        .unwrap();
+        ctx.set(&VrDir {
+            id: format!("{island}sd").into(),
+            team_id: format!("{island}st").into(),
+            parent_id: None,
+            text: String::new(),
+        })
+        .unwrap();
         write(&ctx, 1, &[steady(island, 0)]);
         for _ in 0..rng.below(30) {
             write(&ctx, 1, &[change(&mut rng, island, &mut texts[n])]);
@@ -585,14 +688,16 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
     // race, so every index of places exists and is settled.
     let _warm: Vec<Tap> = if number("ROW_MODEL_WARMUP", 0) == 1 {
         let warm = context(&ctx, "warm", &Grants::from([("VrOrg", "aso".to_owned())]));
-        let taps = ["VrOrg", "VrTeam", "VrDir", "VrDoc", "VrNote", "VrPin", "VrTie"]
-            .into_iter()
-            .map(|t| Tap::new(Kind::All(t).open(&warm)))
-            .chain([
-                Tap::new(Kind::TiesFrom("ax0".into()).open(&warm)),
-                Tap::new(Kind::ArcsTo("ax0".into()).open(&warm)),
-            ])
-            .collect();
+        let taps = [
+            "VrOrg", "VrTeam", "VrDir", "VrDoc", "VrNote", "VrPin", "VrTie",
+        ]
+        .into_iter()
+        .map(|t| Tap::new(Kind::All(t).open(&warm)))
+        .chain([
+            Tap::new(Kind::TiesFrom("ax0".into()).open(&warm)),
+            Tap::new(Kind::ArcsTo("ax0".into()).open(&warm)),
+        ])
+        .collect();
         Domain::root().flush();
         taps
     } else {
@@ -613,8 +718,9 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                 scope.spawn(move || {
                     let mut states = vec![World::read(&ctx, island)];
                     for step in 0..steps {
-                        let mut events: Vec<_> =
-                            (0..=rng.below(6)).map(|_| change(&mut rng, island, &mut text)).collect();
+                        let mut events: Vec<_> = (0..=rng.below(6))
+                            .map(|_| change(&mut rng, island, &mut text))
+                            .collect();
                         let way = rng.below(3);
                         if way != 1 && events[0].change_type == MEventType::SET {
                             events.push(steady(island, step + 1));
@@ -640,7 +746,11 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                     loop {
                         let ending = done.load(Ordering::SeqCst);
                         round += 1;
-                        let who = if rng.below(4) == 0 { KEEPER.to_owned() } else { format!("r{n}-{round}") };
+                        let who = if rng.below(4) == 0 {
+                            KEEPER.to_owned()
+                        } else {
+                            format!("r{n}-{round}")
+                        };
                         let grants = random_grants(&mut rng, &islands);
                         let reader = context(&ctx, &who, &grants);
                         for _ in 0..=rng.below(3) {
@@ -653,14 +763,20 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                             who: who.clone(),
                             grants: grants.clone(),
                             entity_type: "VrDoc",
-                            rows: docs.iter().map(|row| (row.id.0.to_string(), row.to_value().to_string())).collect(),
+                            rows: docs
+                                .iter()
+                                .map(|row| (row.id.0.to_string(), row.to_value().to_string()))
+                                .collect(),
                         });
                         let notes = ctx.query_snapshot(GetAllVrNotes {}, reader.req.clone());
                         reads.push(Read {
                             who: who.clone(),
                             grants: grants.clone(),
                             entity_type: "VrNote",
-                            rows: notes.iter().map(|row| (row.id.0.to_string(), row.to_value().to_string())).collect(),
+                            rows: notes
+                                .iter()
+                                .map(|row| (row.id.0.to_string(), row.to_value().to_string()))
+                                .collect(),
                         });
                         if ending {
                             break;
@@ -669,12 +785,18 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                         while open.len() > 4 || (!open.is_empty() && rng.below(3) == 0) {
                             let gone = rng.below(open.len());
                             let (who, grants, kind, tap) = open.swap_remove(gone);
-                            gots.push(Got { who, grants, kind, frames: tap.taken(), at_rest: false });
+                            gots.push(Got {
+                                who,
+                                grants,
+                                kind,
+                                frames: tap.taken(),
+                                at_rest: false,
+                            });
                         }
                         std::thread::yield_now();
                     }
                     // The writers have ended. No reader flushes while another
-                    // still opens an answer, for the reason given at `ALONE`
+                    // still opens an answer, for the reason given at `alone`
                     // (measured here: 17 answers wrong at rest in 28,000
                     // histories on new servers without this wait, and none
                     // with it, on the same seeds).
@@ -684,13 +806,22 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                     }
                     Domain::root().flush();
                     for (who, grants, kind, tap) in open {
-                        gots.push(Got { who, grants, kind, frames: tap.taken(), at_rest: true });
+                        gots.push(Got {
+                            who,
+                            grants,
+                            kind,
+                            frames: tap.taken(),
+                            at_rest: true,
+                        });
                     }
                     (gots, reads)
                 })
             })
             .collect();
-        let states: Vec<Vec<World>> = writers.into_iter().map(|w| w.join().expect("writer")).collect();
+        let states: Vec<Vec<World>> = writers
+            .into_iter()
+            .map(|w| w.join().expect("writer"))
+            .collect();
         done.store(true, Ordering::SeqCst);
         let mut gots = Vec::new();
         let mut reads = Vec::new();
@@ -704,11 +835,19 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
     let island_of = |id: &str| usize::from(id.starts_with('b'));
     // The first noted state in which row `id` has `content`, if the reader
     // may have it from the answer in one such state.
-    let legit = |kind: Option<&Kind>, t: &'static str, id: &str, content: &str, who: &str, grants: &Grants| {
+    let legit = |kind: Option<&Kind>,
+                 t: &'static str,
+                 id: &str,
+                 content: &str,
+                 who: &str,
+                 grants: &Grants| {
         let mut first = None;
         let mut readable = false;
         for (n, state) in states[island_of(id)].iter().enumerate() {
-            if state.stores[t].get(id).is_some_and(|row| row.to_string() == content) {
+            if state.stores[t]
+                .get(id)
+                .is_some_and(|row| row.to_string() == content)
+            {
                 first.get_or_insert(n);
                 readable |= match kind {
                     Some(kind) => kind.shows(state, id, who, grants),
@@ -735,7 +874,8 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
             bump("frames");
             match frame {
                 Frame::Upsert(id, content) => {
-                    let Some(at) = legit(Some(&got.kind), t, id, content, &got.who, &got.grants) else {
+                    let Some(at) = legit(Some(&got.kind), t, id, content, &got.who, &got.grants)
+                    else {
                         let trail: Vec<String> = states[island_of(id)]
                             .iter()
                             .enumerate()
@@ -743,7 +883,11 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                                 format!(
                                     "{n}:{}:{:?}",
                                     state.stores[t].get(id).map_or("-".to_owned(), |row| {
-                                        if row.to_string() == *content { "SAME".to_owned() } else { row["text"].to_string() }
+                                        if row.to_string() == *content {
+                                            "SAME".to_owned()
+                                        } else {
+                                            row["text"].to_string()
+                                        }
                                     }),
                                     state.securables(t, id)
                                 )
@@ -751,7 +895,10 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                             .collect();
                         fault(
                             "hidden content in a frame",
-                            format!("{} grants {:?} {:?} {content} in {:?}; states {trail:?}", got.who, got.grants, got.kind, got.frames),
+                            format!(
+                                "{} grants {:?} {:?} {content} in {:?}; states {trail:?}",
+                                got.who, got.grants, got.kind, got.frames
+                            ),
                             &mut bump,
                         );
                         held.insert(id.clone(), (content.clone(), usize::MAX));
@@ -761,11 +908,18 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                         if before == content {
                             fault(
                                 "same content twice",
-                                format!("{} {:?} {content} at_rest={} in {:?}", got.who, got.kind, got.at_rest, got.frames),
+                                format!(
+                                    "{} {:?} {content} at_rest={} in {:?}",
+                                    got.who, got.kind, got.at_rest, got.frames
+                                ),
                                 &mut bump,
                             );
                         } else if *was > at {
-                            fault("older content after newer", format!("{} {:?} {content}", got.who, got.kind), &mut bump);
+                            fault(
+                                "older content after newer",
+                                format!("{} {:?} {content}", got.who, got.kind),
+                                &mut bump,
+                            );
                         }
                     }
                     held.insert(id.clone(), (content.clone(), at));
@@ -774,7 +928,10 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                     if held.remove(id).is_none() {
                         fault(
                             "delete of a row never sent",
-                            format!("{} {:?} {id} at_rest={} in {:?}", got.who, got.kind, got.at_rest, got.frames),
+                            format!(
+                                "{} {:?} {id} at_rest={} in {:?}",
+                                got.who, got.kind, got.at_rest, got.frames
+                            ),
                             &mut bump,
                         );
                     }
@@ -792,7 +949,10 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                     }
                 }
             }
-            let held: BTreeMap<String, String> = held.into_iter().map(|(id, (content, _))| (id, content)).collect();
+            let held: BTreeMap<String, String> = held
+                .into_iter()
+                .map(|(id, (content, _))| (id, content))
+                .collect();
             if held != expected {
                 let mut trails = Vec::new();
                 for id in held.keys().chain(expected.keys()) {
@@ -805,7 +965,9 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                         .map(|(n, state)| {
                             format!(
                                 "{n}:{}:{:?}",
-                                state.stores[t].get(id).map_or("-".to_owned(), |row| row.to_string()),
+                                state.stores[t]
+                                    .get(id)
+                                    .map_or("-".to_owned(), ToString::to_string),
                                 state.securables(t, id)
                             )
                         })
@@ -827,7 +989,11 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
         bump("one-shot reads");
         for (id, content) in &read.rows {
             if legit(None, read.entity_type, id, content, &read.who, &read.grants).is_none() {
-                fault("hidden content in a one-shot read", format!("{} {content}", read.who), &mut bump);
+                fault(
+                    "hidden content in a one-shot read",
+                    format!("{} {content}", read.who),
+                    &mut bump,
+                );
             }
         }
         if read.entity_type == "VrDoc" {
@@ -835,7 +1001,11 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                 if read.grants.contains(&("VrOrg", format!("{island}so")))
                     && !read.rows.iter().any(|(id, _)| *id == format!("{island}xs"))
                 {
-                    fault("one-shot read without the steady doc", read.who.clone(), &mut bump);
+                    fault(
+                        "one-shot read without the steady doc",
+                        read.who.clone(),
+                        &mut bump,
+                    );
                 }
             }
         }
@@ -845,7 +1015,7 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
 
 #[test]
 fn concurrent_histories() {
-    let _alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _alone = alone();
     let histories = number("ROW_MODEL_HISTORIES", 300);
     let start = number("ROW_MODEL_SEED", 8_000_000);
     let mut counts = BTreeMap::new();

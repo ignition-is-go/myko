@@ -4,7 +4,7 @@
 #![allow(clippy::panic_in_result_fn, clippy::too_many_lines)]
 
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -268,35 +268,42 @@ fn a_read_before_the_delivery_of_a_step_has_the_policy_of_that_step() -> TestRes
         step,
     } = world()?;
     let alice = request(&ctx, session("alice", &authorizer)?);
-    assert_eq!(ctx.query_snapshot(GetAllOrderBooks {}, alice.clone()).len(), 1);
+    assert_eq!(
+        ctx.query_snapshot(GetAllOrderBooks {}, alice.clone()).len(),
+        1
+    );
     // Whether the writer is at the place, and whether it may go on.
     let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
     let writer = Arc::new(Mutex::new(None));
     let (at, who) = (gate.clone(), writer.clone());
     let _hooked = hooks::set(move |place| {
         let here = Some(std::thread::current().id());
-        if place != Place::Stored || *who.lock().expect("writer") != here {
+        if place != Place::Stored || *who.lock().unwrap_or_else(PoisonError::into_inner) != here {
             return;
         }
-        let mut state = at.0.lock().expect("gate");
+        let mut state = at.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.0 = true;
         at.1.notify_all();
-        let _state = at
-            .1
-            .wait_timeout_while(state, Duration::from_secs(20), |state| !state.1)
-            .expect("gate");
+        drop(
+            at.1.wait_timeout_while(state, Duration::from_secs(20), |state| !state.1)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     });
     let shown = std::thread::scope(|scope| -> TestResult<usize> {
         let step = scope.spawn(|| {
-            *writer.lock().expect("writer") = Some(std::thread::current().id());
-            ctx.peer_rows().show(&step, |_, _| false).map(|rows| rows.shown)
+            *writer.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(std::thread::current().id());
+            ctx.peer_rows()
+                .show(&step, |_, _| false)
+                .map(|rows| rows.shown)
         });
-        let state = gate.0.lock().map_err(|_| "poisoned")?;
-        let (state, late) = gate
-            .1
-            .wait_timeout_while(state, Duration::from_secs(20), |state| !state.0)
-            .map_err(|_| "poisoned")?;
-        drop(state);
+        let late = {
+            let state = gate.0.lock().map_err(|_| "poisoned")?;
+            gate.1
+                .wait_timeout_while(state, Duration::from_secs(20), |state| !state.0)
+                .map_err(|_| "poisoned")?
+                .1
+        };
         let read = ctx.query_snapshot(GetAllOrderBooks {}, alice.clone());
         gate.0.lock().map_err(|_| "poisoned")?.1 = true;
         gate.1.notify_all();

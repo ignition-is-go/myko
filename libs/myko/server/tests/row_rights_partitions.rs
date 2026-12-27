@@ -74,10 +74,10 @@ pub mod seat {
     }
 }
 use folder::RpFolder;
-use seat::RpSeat;
 use note::{GetAllRpNotes, RpNote};
 use project::RpProject;
 use room::RpRoom;
+use seat::RpSeat;
 
 const TYPES: [&str; 3] = ["RpProject", "RpFolder", "RpNote"];
 

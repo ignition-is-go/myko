@@ -160,26 +160,14 @@ fn reparenting_a_scene_changes_its_content_and_the_index() {
     project(&registry, "a");
     project(&registry, "b");
     let row = put(&registry, scene("s", "a", false));
-    assert_eq!(
-        sits(&registry, row.as_ref()),
-        under(&[&["a"]])
-    );
+    assert_eq!(sits(&registry, row.as_ref()), under(&[&["a"]]));
 
     let index = AncestryIndex::of(&registry, AncScene::ENTITY_NAME_STATIC).expect("protected");
-    assert_eq!(
-        indexed(&index, &registry, "s"),
-        Some(under(&[&["a"]]))
-    );
+    assert_eq!(indexed(&index, &registry, "s"), Some(under(&[&["a"]])));
 
     let moved = put(&registry, scene("s", "b", false));
-    assert_eq!(
-        sits(&registry, moved.as_ref()),
-        under(&[&["b"]])
-    );
-    assert_eq!(
-        indexed(&index, &registry, "s"),
-        Some(under(&[&["b"]]))
-    );
+    assert_eq!(sits(&registry, moved.as_ref()), under(&[&["b"]]));
+    assert_eq!(indexed(&index, &registry, "s"), Some(under(&[&["b"]])));
 
     // A dangling parent leaves only Root, for the function and the index.
     put(&registry, scene("s", "gone", false));
@@ -219,10 +207,7 @@ fn a_shared_source_has_one_path_per_owning_project() {
     registry.step([AncProjectSource::ENTITY_NAME_STATIC], || {
         joins.remove(&"b-src".into());
     });
-    assert_eq!(
-        indexed(&index, &registry, "src"),
-        Some(under(&[&["a"]]))
-    );
+    assert_eq!(indexed(&index, &registry, "src"), Some(under(&[&["a"]])));
 }
 
 #[test]
@@ -235,10 +220,7 @@ fn an_unprotected_type_has_no_content_and_ignores_grants() {
             name: "m".into(),
         },
     );
-    assert_eq!(
-        sits(&registry, machine.as_ref()),
-        Content::Unprotected
-    );
+    assert_eq!(sits(&registry, machine.as_ref()), Content::Unprotected);
     assert!(AncestryIndex::of(&registry, AncMachine::ENTITY_NAME_STATIC).is_none());
 
     let read = |entity_type| EntityScope {

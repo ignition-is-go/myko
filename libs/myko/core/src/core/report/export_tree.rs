@@ -295,12 +295,14 @@ fn traverse<S: std::hash::BuildHasher>(
     while let Some((entity_type, entity_id)) = queue.pop_front() {
         // For a caller with limited rights the row that is exported is the
         // one that was judged, as the stores have it between steps.
-        let entity = match &mut read {
-            Some(read) => readable_id(&entity_type, &entity_id, read, registry),
-            None => registry
-                .get(&entity_type)
-                .and_then(|store| store.get_value(&entity_id)),
-        };
+        let entity = read.as_mut().map_or_else(
+            || {
+                registry
+                    .get(&entity_type)
+                    .and_then(|store| store.get_value(&entity_id))
+            },
+            |read| readable_id(&entity_type, &entity_id, read, registry),
+        );
         let Some(entity) = entity else {
             ensure!(read.is_none(), "tree row unavailable");
             continue;

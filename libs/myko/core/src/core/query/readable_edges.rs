@@ -72,9 +72,12 @@ impl EdgeGate {
         let edge = self.0.edge;
         let row = whole.row(edge.edge_type, id)?;
         let node = |node: &EntityRef| {
-            read.filtering(&node.entity_type)
-                .is_some()
-                .then(|| whole.placed(&node.entity_type, &node.id))
+            if read.filtering(&node.entity_type).is_none() {
+                return End::Open;
+            }
+            whole
+                .placed(&node.entity_type, &node.id)
+                .map_or(End::Missing, End::Placed)
         };
         let nodes = match ends {
             Some([a, b]) => Some([node(a), node(b)]),
@@ -140,9 +143,9 @@ impl EdgeGate {
         // row or one of its ends has every edge judged again.
         let watched = std::iter::once(inner.edge.edge_type)
             .chain(inner.nodes.iter().copied())
-            .filter_map(|name| rows(name))
+            .filter_map(rows)
             .map(|rows| Watched {
-                index: rows.index.clone(),
+                index: rows.index,
                 own: false,
             })
             .collect();
@@ -173,9 +176,17 @@ struct Found {
     row: Arc<dyn AnyItem>,
     /// Where the edge row sits, when its type is protected.
     own: Option<Arc<myko_auth::Content>>,
-    /// Each end whose type is protected, `None` in it for a missing row. The
-    /// outer `None` is an edge row that names no ends.
-    nodes: Option<[Option<Option<Placed>>; 2]>,
+    /// The ends. `None` is an edge row that names no ends.
+    nodes: Option<[End; 2]>,
+}
+
+/// One end of an edge.
+enum End {
+    /// Its type is not protected.
+    Open,
+    /// Its type is protected and no row is stored.
+    Missing,
+    Placed(Placed),
 }
 
 impl Found {
@@ -185,10 +196,9 @@ impl Found {
             .is_none_or(|content| read.allows(self.row.as_ref(), content))
             && self.nodes.as_ref().is_some_and(|nodes| {
                 nodes.iter().all(|node| match node {
-                    None => true,
-                    Some(node) => node
-                        .as_ref()
-                        .is_some_and(|node| read.allows(node.row.as_ref(), &node.content)),
+                    End::Open => true,
+                    End::Missing => false,
+                    End::Placed(node) => read.allows(node.row.as_ref(), &node.content),
                 })
             })
     }
