@@ -148,16 +148,24 @@ impl Link {
         }
     }
 
-    /// Whether `row` names `target`.
-    pub(crate) fn names_it(&self, row: &dyn AnyItem, target: &EntityRef) -> bool {
-        row.entity_type() == self.kind && self.names(row.as_any()).contains(target)
+    /// Whether `row` names one of `targets`.
+    pub(crate) fn names_any(&self, row: &dyn AnyItem, targets: &HashSet<EntityRef>) -> bool {
+        row.entity_type() == self.kind
+            && self
+                .names(row.as_any())
+                .iter()
+                .any(|named| targets.contains(named))
     }
 
     /// What the index knows a named row by.
     fn key(&self, named: &EntityRef) -> Arc<str> {
+        self.key_of(&named.entity_type, &named.id)
+    }
+
+    fn key_of(&self, entity_type: &str, id: &Arc<str>) -> Arc<str> {
         match self.names {
-            Names::One(_) | Names::Many(_) => named.id.clone(),
-            Names::Any(_) => format!("{}\0{}", named.entity_type, named.id).into(),
+            Names::One(_) | Names::Many(_) => Arc::clone(id),
+            Names::Any(_) => format!("{entity_type}\0{id}").into(),
         }
     }
 
@@ -179,8 +187,8 @@ impl Link {
 pub(crate) trait Rows {
     /// Whether rows of `kind` are kept here.
     fn keeps(&self, kind: &str) -> bool;
-    /// The rows that name `target` through `link`.
-    fn naming(&self, link: &Link, target: &Arc<dyn AnyItem>) -> Vec<Arc<dyn AnyItem>>;
+    /// The rows that name one of `targets` through `link`, each once.
+    fn naming(&self, link: &Link, targets: &[Arc<dyn AnyItem>]) -> Vec<Arc<dyn AnyItem>>;
     /// The row `id` of `kind` that the deleted `owner` lists as its own, when
     /// it is there.
     fn owned(
@@ -191,6 +199,14 @@ pub(crate) trait Rows {
     ) -> Option<Arc<dyn AnyItem>>;
 }
 
+/// What `rows` are named by.
+pub(crate) fn named(rows: &[Arc<dyn AnyItem>]) -> HashSet<EntityRef> {
+    let named = rows.iter();
+    named
+        .map(|row| EntityRef::new(row.entity_type(), row.id()))
+        .collect()
+}
+
 /// The rows in the stores of one context.
 pub(crate) struct Stored<'a>(pub(crate) &'a MykoServerContext);
 
@@ -199,8 +215,7 @@ impl Rows for Stored<'_> {
         self.0.stores_here(kind)
     }
 
-    fn naming(&self, link: &Link, target: &Arc<dyn AnyItem>) -> Vec<Arc<dyn AnyItem>> {
-        let target = EntityRef::new(target.entity_type(), target.id());
+    fn naming(&self, link: &Link, targets: &[Arc<dyn AnyItem>]) -> Vec<Arc<dyn AnyItem>> {
         let store = self.0.registry.get_or_create(link.kind);
         let Some(index) = self
             .0
@@ -208,16 +223,17 @@ impl Rows for Stored<'_> {
             .owner(link.kind)
             .relation_index::<LinkIndex>()
         else {
+            let targets = named(targets);
             let mut rows = store.snapshot();
-            rows.retain(|(_, row)| link.names_it(row.as_ref(), &target));
+            rows.retain(|(_, row)| link.names_any(row.as_ref(), &targets));
             return rows.into_iter().map(|(_, row)| row).collect();
         };
         index.load(&store, link);
-        index
-            .naming(link, &link.key(&target))
+        let names = targets
             .iter()
-            .filter_map(|id| store.get_value(id))
-            .collect()
+            .map(|target| link.key_of(target.entity_type(), &target.id()));
+        let rows = index.naming(link, names);
+        rows.iter().filter_map(|id| store.get_value(id)).collect()
     }
 
     fn owned(
@@ -304,11 +320,17 @@ impl LinkIndex {
         built.insert(link.id);
     }
 
-    fn naming(&self, link: &Link, name: &str) -> BTreeSet<Arc<str>> {
-        self.rows_by_name
-            .get(&link.id)
-            .and_then(|names| names.get(name).map(|rows| rows.clone()))
-            .unwrap_or_default()
+    /// The rows that name one of `names`.
+    fn naming(&self, link: &Link, names: impl Iterator<Item = Arc<str>>) -> BTreeSet<Arc<str>> {
+        let mut found = BTreeSet::new();
+        if let Some(rows_by_name) = self.rows_by_name.get(&link.id) {
+            for name in names {
+                if let Some(rows) = rows_by_name.get(&name) {
+                    found.extend(rows.iter().cloned());
+                }
+            }
+        }
+        found
     }
 
     fn insert(&self, link: &Link, item: &Arc<dyn AnyItem>) {
@@ -881,11 +903,8 @@ impl RelationshipManager {
             .going_with(kind)
             .filter(move |link| rows.keeps(link.kind))
             .map(move |link| {
-                let mut found = BTreeMap::new();
-                for row in items.iter().flat_map(|item| rows.naming(link, item)) {
-                    found.entry(row.id()).or_insert(row);
-                }
-                found
+                let found = rows.naming(link, items).into_iter();
+                found.map(|row| (row.id(), row)).collect::<BTreeMap<_, _>>()
             });
         let owned = self
             .owns_many_by_local
@@ -910,34 +929,37 @@ impl RelationshipManager {
             .map(|taken| taken.into_values().collect())
     }
 
-    /// The rows that list `item` as owned, with the relation of each lot.
+    /// The rows that list one of `items`, which are of one type, as owned,
+    /// with the relation of each lot.
     fn owners<'a>(
         &'a self,
-        item: &'a Arc<dyn AnyItem>,
+        items: &'a [Arc<dyn AnyItem>],
         rows: &'a impl Rows,
     ) -> impl Iterator<Item = (&'a OwnsManyLookup, Vec<Arc<dyn AnyItem>>)> + 'a {
+        let kind = items.first().map_or("", |item| item.entity_type());
         self.owns_many_by_foreign
-            .get(item.entity_type())
+            .get(kind)
             .into_iter()
             .flatten()
             .filter(move |lookup| rows.keeps(lookup.local_type))
-            .map(move |lookup| (lookup, rows.naming(&lookup.link, item)))
+            .map(move |lookup| (lookup, rows.naming(&lookup.link, items)))
     }
 
-    /// The rows that name `item` and do not go with it: the ones that own it
-    /// by a list, which a deletion writes again without it, and the ones that
-    /// refer to it, which a deletion leaves alone.
+    /// The rows that name one of `items`, which are of one type, and do not
+    /// go with it: the ones that own it by a list, which a deletion writes
+    /// again without it, and the ones that refer to it, which a deletion
+    /// leaves alone.
     pub(crate) fn leaning_on(
         &self,
-        item: &Arc<dyn AnyItem>,
+        items: &[Arc<dyn AnyItem>],
         rows: &impl Rows,
     ) -> Vec<Arc<dyn AnyItem>> {
         let referring = self
             .references
             .iter()
             .filter(|link| rows.keeps(link.kind))
-            .flat_map(|link| rows.naming(link, item));
-        let owners = self.owners(item, rows).flat_map(|(_, owners)| owners);
+            .flat_map(|link| rows.naming(link, items));
+        let owners = self.owners(items, rows).flat_map(|(_, owners)| owners);
         owners.chain(referring).collect()
     }
 
@@ -1020,7 +1042,7 @@ impl RelationshipManager {
         ctx: &MykoServerContext,
     ) -> Result<(), PersistError> {
         let child_id = item.id();
-        for (lookup, owners) in self.owners(item, &Stored(ctx)) {
+        for (lookup, owners) in self.owners(std::slice::from_ref(item), &Stored(ctx)) {
             let updates: Vec<_> = owners
                 .iter()
                 .filter_map(|owner| (lookup.remove_id)(owner.as_any(), &child_id))
@@ -1871,7 +1893,7 @@ mod cascade_tests {
                     .and_then(|entry| entry.value().first().cloned())
             })
         };
-        let children = |parent: &str| manager.naming(&lookup, parent);
+        let children = |parent: &str| manager.naming(&lookup, std::iter::once(Arc::from(parent)));
         index(make_node("index-child", "old-parent"));
         let original = indexed_parent().ok_or("missing initial parent index")?;
         for change in 0..128 {

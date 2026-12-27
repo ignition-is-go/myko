@@ -21,7 +21,7 @@ use crate::{
     item::AnyItem,
     server::{
         EnsuredRow, HistoryEntityKey, Link, LiveRows, Replacement, RowLife, Rows, Stands, aside,
-        is_taken,
+        is_taken, named,
     },
     store::transactions::Written,
 };
@@ -121,11 +121,14 @@ impl Rows for Planned<'_> {
         true
     }
 
-    fn naming(&self, link: &Link, target: &Item) -> Vec<Item> {
-        let named = EntityRef::new(target.entity_type(), target.id());
+    fn naming(&self, link: &Link, targets: &[Item]) -> Vec<Item> {
+        let named = named(targets);
         let set = self.set.get(link.kind).into_iter().flatten().copied();
-        let found = self.live.naming(link, target);
-        self.left(found, set.filter(|row| link.names_it(row.as_ref(), &named)))
+        let found = self.live.naming(link, targets);
+        self.left(
+            found,
+            set.filter(|row| link.names_any(row.as_ref(), &named)),
+        )
     }
 
     fn owned(&self, owner: &Item, kind: &'static str, id: &Arc<str>) -> Option<Item> {
@@ -243,8 +246,15 @@ impl Closure {
             |key: &HistoryEntityKey| changes.get(key).is_none_or(|change| change.now.is_some());
         // A deletion does not take these along. It rewrites a list, and it
         // leaves a reference as it is.
+        let mut going: BTreeMap<_, Vec<Item>> = BTreeMap::new();
         for (_, row) in self.0.iter().filter(|(key, _)| is_there(key)) {
-            for leaning in relations.leaning_on(row, &planned) {
+            going
+                .entry(row.entity_type())
+                .or_default()
+                .push(row.clone());
+        }
+        for rows in going.values() {
+            for leaning in relations.leaning_on(rows, &planned) {
                 let key = key(&leaning);
                 if !self.0.contains_key(&key) && live.server().persists_durably(&key.item_type) {
                     return Err(newer(&key));

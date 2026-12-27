@@ -32,7 +32,7 @@ use crate::{
     graph::{EdgeRegistration, EndpointDeletePolicy, EntityRef},
     server::{
         reaches_access,
-        relationship_manager::{Link, Rows, Stored},
+        relationship_manager::{Link, Rows, Stored, named},
     },
     store::transactions::TransactionCoordinator,
 };
@@ -211,26 +211,45 @@ impl<'a> LiveRows<'a> {
         home.into_iter().collect()
     }
 
-    /// The admitted rows that name `target` through `link`. It reads the
-    /// relation index of each store and what is on its way, not every row.
-    /// A routed type has no index by what its rows name, so all of its rows
-    /// are read.
-    pub(crate) fn naming(&self, link: &Link, target: &Item) -> Vec<Item> {
+    /// The admitted rows that name one of `targets`, which are of one type,
+    /// through `link`. It reads the relation index of each store and what is
+    /// on its way, not every row. A routed type has no index by what its rows
+    /// name, so all of its rows are read.
+    pub(crate) fn naming(&self, link: &Link, targets: &[Item]) -> Vec<Item> {
         let Some(partitions) = self.partitions_of(link.kind) else {
-            return Stored(self.server).naming(link, target);
+            return Stored(self.server).naming(link, targets);
         };
-        let named = EntityRef::new(target.entity_type(), target.id());
         if let Some(placements) = partitions.placements.get(link.kind) {
             self.note_routed(partitions, link.kind);
+            let named = named(targets);
             let rows = placements.rows.iter();
             return rows
                 .filter_map(|placed| placed.value().row().cloned())
-                .filter(|row| link.names_it(row.as_ref(), &named))
+                .filter(|row| link.names_any(row.as_ref(), &named))
                 .collect();
         }
-        self.around(partitions, target)
-            .iter()
-            .flat_map(|open| open.naming(link, target, &named))
+        let is_shared = |target: &Item| !partitions.is_partitioned(target.entity_type());
+        if targets.first().is_some_and(is_shared) {
+            self.reads.borrow_mut().every = true;
+            let open = partitions.all();
+            return open
+                .iter()
+                .flat_map(|open| open.naming(link, targets))
+                .collect();
+        }
+        // Each partition is asked once, for all of its own.
+        let mut homes: BTreeMap<PartitionKey, (Arc<Partition>, Vec<Item>)> = BTreeMap::new();
+        for target in targets {
+            for open in self.around(partitions, target) {
+                let home = homes.entry(open.key.clone());
+                home.or_insert_with(|| (open, Vec::new()))
+                    .1
+                    .push(Arc::clone(target));
+            }
+        }
+        homes
+            .values()
+            .flat_map(|(open, targets)| open.naming(link, targets))
             .collect()
     }
 
@@ -416,17 +435,21 @@ impl Partition {
             .map_or_else(|| self.store(entity_type).get_value(id), Leaves::into_row)
     }
 
-    /// The rows here that name `target` through `link`, with every admitted
-    /// write.
-    fn naming(&self, link: &Link, target: &Item, named: &EntityRef) -> Vec<Item> {
+    /// The rows here that name one of `targets` through `link`, with every
+    /// admitted write.
+    fn naming(&self, link: &Link, targets: &[Item]) -> Vec<Item> {
         // Read before the store, as in `admitted_rows`.
         let on_their_way = self.transit.all_leave(link.kind);
-        let found = Stored(&self.ctx).naming(link, target);
+        let found = Stored(&self.ctx).naming(link, targets);
+        if on_their_way.is_empty() {
+            return found;
+        }
+        let named = named(targets);
         let mut rows: BTreeMap<Arc<str>, Item> =
             found.into_iter().map(|row| (row.id(), row)).collect();
         for (id, leaves) in on_their_way {
             let row = leaves.into_row();
-            match row.filter(|row| link.names_it(row.as_ref(), named)) {
+            match row.filter(|row| link.names_any(row.as_ref(), &named)) {
                 Some(row) => drop(rows.insert(id, row)),
                 None => drop(rows.remove(&id)),
             }

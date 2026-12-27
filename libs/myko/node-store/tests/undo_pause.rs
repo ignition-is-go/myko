@@ -203,4 +203,5 @@ fn the_pause_of_an_undo() {
     // What it does and does not grow with.
     measure(10, 20, 1, 100_000);
     measure(10, 2_000, 1, 0);
+    measure(10, 20_000, 1, 0);
 }
