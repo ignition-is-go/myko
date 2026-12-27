@@ -476,7 +476,8 @@ fn a_source_that_copies_something_else_from_a_slice_on_says_nothing_wrong() -> O
         Ok(count) => count.parse()?,
         Err(_) => 4_000,
     };
-    for seed in 0..count {
+    // In the last one a chain would be passed over that has an unexplained header.
+    for seed in (0..count).chain([36_300]) {
         let ends = Dice::new(seed).between(1, 30);
         let mut replies = Vec::new();
         for at in [None, Some(0), usize::try_from(ends).ok()] {
