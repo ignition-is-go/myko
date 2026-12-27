@@ -593,7 +593,7 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
     let mut order = set;
     dice.shuffle(&mut order);
     order.sort_by_key(|entry| entry.header().founds().is_none());
-    let grown = grow(&order, loan.mesh.now());
+    let grown = grow(&order, loan.mesh.now(), &[]);
     wrong.extend(grown.wrong);
     for (why, seen) in grown.changed {
         let total = tally.changed.entry(why).or_default();

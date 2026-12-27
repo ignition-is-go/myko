@@ -936,21 +936,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .collect();
         let spots: Vec<_> = facts.iter().map(|(_, facts)| facts.spots()).collect();
         let mut headers = Headers::default();
-        // NOTE(ts): also of a chain that only a receipt names here. A header of
-        // it can come outside a walk, before what says who signs it, and it is
-        // a gap until a source says what it is outside of. A receipt can name a
-        // chain of another root. What is held there is told nobody.
-        let mut told = self.told_chains(root);
-        told.extend(self.engine.reported(root).map(|head| head.chain));
-        let is_of_the_root =
-            |id: &EntryId| self.engine.kept(id).is_some_and(|kept| kept.root == *root);
-        for chain in &told {
+        for chain in &self.told_chains(root) {
             let fork = self.engine.fork_point(chain);
             for spots in &spots {
-                for (number, id) in self
-                    .unexplained(spots, chain)
-                    .filter(|(_, id)| is_of_the_root(id))
-                {
+                for (number, id) in self.unexplained(spots, chain) {
                     headers.add(*chain, fork, number, id);
                 }
             }
@@ -1047,8 +1036,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .filter_map(|id| self.engine.kept(id))
             .filter(waits)
             .map(|kept| kept.id)
-            .chain(self.engine.unlisted_ever(root))
-            .chain(self.engine.unlisted_logins(root))
+            .chain(self.engine.unfounded(root))
             .collect();
         waiting.into_iter().map(Item::Rests).collect()
     }

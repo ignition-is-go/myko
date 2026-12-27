@@ -3,11 +3,11 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    Access, ChainId, Content, Delivery, Entry, EntryId, Grant, Holder, Login, Opened, Part,
+    Access, ChainId, Content, Delivery, Entry, EntryId, Grant, Holder, Login, NodeId, Opened, Part,
     Removal, Removed, Root, Scope, SignIn, Statement, Subject, Through,
 };
 use myko_journal::Journal as _;
-use myko_node::{Awaiting, Gap, Verdict};
+use myko_node::{Awaiting, Gap, Lapse, Verdict};
 use myko_proof_slice::{EVERY_ROLE, Outcome, Session, Who, World, note, relaxed};
 
 /// Three nodes of the owner, where the third starts with nothing and is
@@ -311,6 +311,41 @@ fn a_write_that_a_voter_named_is_kept_from_a_source_that_is_not_believed() -> Ou
     Ok(())
 }
 
+/// A guest holds a write of a browser that nothing names here. Once a receipt
+/// of the owner names it, the write counts for somebody, and the guest says
+/// what it lacks to judge it.
+#[test]
+fn a_write_is_a_gap_once_a_receipt_names_it() -> Outcome {
+    let (mut w, [a, ..]) = world()?;
+    let project = w.project;
+    let guest = w.mesh.start("guest")?;
+    let all = Statement::Grant(Grant {
+        holder: Holder::Node(w.mesh.node(guest)?.id()),
+        access: Access::Read,
+        scope: Scope::Root,
+        not_before: None,
+        not_after: None,
+    });
+    w.mesh.node_mut(a)?.state(project, all)?;
+    let part = Part::Of(Scope::Root);
+    w.mesh.node_mut(guest)?.want(project, [part.clone()])?;
+    w.mesh.walk_in(a, guest, project, 3_000)?;
+    let session = w.mesh.session(a, w.owner, &[(project, note())])?;
+    let began = session.statement.header().id();
+    let write = w
+        .mesh
+        .session_write(&session, project, &relaxed("n", "title", b"n")?)?;
+    for who in [a, guest] {
+        w.mesh.deliver(who, &write)?;
+    }
+    assert_eq!(w.mesh.node(guest)?.gaps(&project, &part)?, []);
+    let receipt = w.mesh.receipt(a, project)?;
+    w.mesh.deliver(guest, &receipt)?;
+    let lacks = w.mesh.node(guest)?.gaps(&project, &part)?;
+    assert!(lacks.contains(&Gap::SignIn(began)), "{lacks:?}");
+    Ok(())
+}
+
 /// A guest that is no node of the owner gives a write of a browser and what
 /// proves its sign-in. The session lets its key write, so the write is taken
 /// and counts. It is not left out as one of a signer without a right.
@@ -400,6 +435,54 @@ fn a_grant_that_is_over_comes_with_the_founding_of_its_holder() -> Outcome {
     w.mesh.expire(c)?;
     walk(&mut w, a, c, home)?;
     assert!(is_whole(&w, c, &founding.header().id())?);
+    Ok(())
+}
+
+/// A key that signed two entries with one number ends its sign-in under every
+/// root. That is so where the sign-in reaches nothing, and nothing names the
+/// key. A walk brings those two all the same, also from a source that held
+/// them before it knew of the sign-in.
+#[test]
+fn a_fork_of_a_browsers_key_is_given_where_its_sign_in_reaches_nothing() -> Outcome {
+    for is_known_first in [true, false] {
+        // Here the pages and logins reach every node by themselves.
+        let (mut w, [a, b, c]) =
+            World::with([("a", EVERY_ROLE), ("b", EVERY_ROLE), ("c", EVERY_ROLE)])?;
+        let c = w.mesh.blank_twin(c)?;
+        let (home, project) = (Root::Principal(w.owner), w.project);
+        w.mesh.raise(b, home, &[(&*note().package, 1)])?;
+        let session = w.mesh.session(b, w.owner, &[(home, note())])?;
+        let write = w
+            .mesh
+            .session_write(&session, home, &relaxed("n", "title", b"n")?)?;
+        assert_eq!(w.mesh.deliver(b, &write)?, Verdict::Accepted);
+        if is_known_first {
+            walk(&mut w, b, a, home)?;
+        }
+        let place = w.mesh.next_place(b, &session.key, project)?;
+        let key = w.mesh.session_key(&session)?;
+        for title in [b"1", b"2"] {
+            let mut change = w.mesh.change(b, w.owner, relaxed("n", "title", title)?)?;
+            change.writer = NodeId::of_first_key(&session.key);
+            let content = Content::Change(Box::new(change));
+            let twin = w.mesh.forge_with_key(&key, b, place, &content)?;
+            w.mesh.deliver(a, &twin)?;
+        }
+        if !is_known_first {
+            walk(&mut w, b, a, home)?;
+        }
+        for root in [home, project] {
+            walk(&mut w, a, c, root)?;
+        }
+        let id = session.statement.header().id();
+        let forked = Some(Verdict::NotInForce(Lapse::KeyForked { session: id }));
+        for who in [a, c] {
+            assert_eq!(verdict(&w, who, &write)?, forked);
+        }
+        for root in [home, project] {
+            assert_eq!(gaps(&w, c, root)?, []);
+        }
+    }
     Ok(())
 }
 

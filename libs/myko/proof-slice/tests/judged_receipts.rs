@@ -1010,7 +1010,7 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
     let mut order = set;
     dice.shuffle(&mut order);
     order.sort_by_key(|entry| entry.header().founds().is_none());
-    wrong.extend(grow(&order, now).wrong);
+    wrong.extend(grow(&order, now, &[]).wrong);
     add(&mut tally.histories, 1);
     if wrong.is_empty() {
         return Ok(());

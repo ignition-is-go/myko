@@ -8,11 +8,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    ActsBy, ChainId, Content, Delivery, Durable, EntryId, Opened, Place, PublicKey, Removed, Root,
-    Statement, WallTime,
+    ActsBy, ChainId, Content, Delivery, Durable, EntryId, Opened, Place, Removed, Root, Statement,
+    WallTime,
 };
 use myko_node::{Lapse, Refusal, Standing, Verdict, standing};
-use myko_sign_in::token::unexpected_claim;
+
+use crate::{
+    plain::{Plain, plain_with},
+    provider::Provider,
+};
 
 type Set<'a> = BTreeMap<EntryId, &'a Durable>;
 
@@ -323,99 +327,6 @@ fn said_with<'a>(set: &'a Set<'_>, arrival: &Durable) -> impl Iterator<Item = En
         .map(|(last, _)| *last)
 }
 
-/// Whether a token in the entry carries a claim that is not allowed, or is no
-/// token. Whoever receives the entry keeps its header alone.
-fn says_too_much(entry: &Durable) -> bool {
-    let token = match content(entry) {
-        Some(Content::Statement(statement)) => match *statement {
-            Statement::Session(session) => Some(session.token),
-            _ => None,
-        },
-        Some(Content::Through(through)) => through.proof.map(|proof| proof.token),
-        Some(Content::Change(change)) => match change.by {
-            ActsBy::Session { proof, .. } => proof.map(|proof| proof.token),
-            _ => None,
-        },
-        _ => None,
-    };
-    token.is_some_and(|token| !matches!(unexpected_claim(&token), Ok(None)))
-}
-
-/// Whether `key` signed the entry `id`, under any root that the set knows.
-fn signs(set: &Set<'_>, key: &PublicKey, id: &EntryId) -> bool {
-    let Some(entry) = set.get(id) else {
-        return false;
-    };
-    set.values()
-        .filter_map(|one| one.header().founds())
-        .any(|root| entry.header().chain() == ChainId::of(key, &root))
-}
-
-/// Why a settled entry that is still shown may be less sure after an arrival.
-/// `opened` gives the keys of the sessions that the arrival made permitted: it
-/// states one, or it is what one that was held had waited for.
-fn doubt(
-    set: &Set<'_>,
-    arrival: &Durable,
-    stands: &Standing,
-    opened: &BTreeSet<PublicKey>,
-) -> Option<&'static str> {
-    if says_too_much(arrival) {
-        return Some("still shown, beside a header");
-    }
-    if accepted_with(set, arrival)
-        .iter()
-        .any(|entry| matches!(statement(set, entry), Some(Statement::Removal(_))))
-    {
-        return Some("still shown, beside a removal whose proof is accepted now");
-    }
-    // A voter accepted an entry that is a header here. It may be a removal.
-    if let Some(lacked) = &stands.lacks
-        && set.get(lacked).is_some_and(|lacked| {
-            matches!(lacked.delivery(), Delivery::Withheld(_)) || says_too_much(lacked)
-        })
-        && accepted_with(set, arrival).contains(lacked)
-    {
-        return Some("still shown, beside a header that a voter accepted now");
-    }
-    // A header lay here, and now its signer has a session. So it may speak for
-    // the person of that session.
-    if let Some(lacked) = &stands.lacks
-        && opened.iter().any(|key| signs(set, key, lacked))
-    {
-        return Some("still shown, beside a header of a session that holds now");
-    }
-    // Without the founding of a session's person nobody could tell that this
-    // header is by a node of theirs.
-    if let (Some(lacked), Some(Content::FoundPrincipal(founding))) =
-        (&stands.lacks, content(arrival))
-        && set
-            .get(lacked)
-            .is_some_and(|lacked| matches!(lacked.delivery(), Delivery::Withheld(_)))
-        && founding
-            .nodes
-            .members()
-            .iter()
-            .any(|member| signs(set, &member.key, lacked))
-    {
-        return Some("still shown, beside a header by a person who is known now");
-    }
-    let is_garbage = matches!(arrival.delivery(), Delivery::Full(entry) if entry.open().is_err());
-    match (arrival.delivery(), content(arrival)) {
-        (Delivery::Withheld(_), _) => Some("still shown, beside a header"),
-        (_, None) if !is_garbage => Some("still shown, beside content this build does not read"),
-        (_, Some(Content::Statement(statement))) if matches!(*statement, Statement::Removal(_)) => {
-            Some("still shown, beside a removal that lacks an entry")
-        }
-        (_, Some(Content::Through(through)))
-            if matches!(through.statement, Statement::Removal(_)) =>
-        {
-            Some("still shown, beside a removal that lacks an entry")
-        }
-        _ => None,
-    }
-}
-
 /// The arrivals in the order a node takes them. A node keeps no entry of a
 /// chain before the first entry of that chain, since it has no key to check it
 /// with. Its sender hands it over again, here right after that first entry.
@@ -478,11 +389,10 @@ fn past_a_gap(set: &Set<'_>, stands: &BTreeMap<EntryId, Standing>) -> Vec<EntryI
 /// branch. A copy of a strict version is taken back as well, once a later
 /// version and an earlier copy are known.
 #[must_use]
-pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
+pub fn grow(arrivals: &[Durable], now: WallTime, providers: &[Provider]) -> Grown {
     let mut set = Set::new();
     let mut cut: BTreeMap<EntryId, EntryId> = BTreeMap::new();
     let mut settled: BTreeSet<EntryId> = BTreeSet::new();
-    let mut sessions: BTreeSet<EntryId> = BTreeSet::new();
     let mut grown = Grown::default();
     for arrival in as_a_node_takes_them(arrivals) {
         let id = arrival.header().id();
@@ -495,16 +405,6 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
         set.insert(id, arrival);
         let all: BTreeMap<EntryId, Standing> =
             standing(set.values().copied(), now).into_iter().collect();
-        let opened: BTreeSet<PublicKey> = all
-            .iter()
-            .filter(|(_, stands)| stands.verdict == Verdict::Accepted)
-            .filter_map(|(id, _)| match statement(&set, id)? {
-                Statement::Session(session) => Some((*id, session.terms.key)),
-                _ => None,
-            })
-            .filter(|(id, _)| sessions.insert(*id))
-            .map(|(_, key)| key)
-            .collect();
         for entry in past_a_gap(&set, &all) {
             grown
                 .wrong
@@ -536,9 +436,15 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
                 settled.insert(entry);
             } else if settled.remove(&entry) {
                 let shown = stands.verdict == Verdict::Accepted;
-                let why = shown
-                    .then(|| doubt(&set, arrival, &stands, &opened))
-                    .flatten()
+                // It goes on being shown, and names what could still take it
+                // back. Whether it is right to is for the plain function to say.
+                // A list of reasons here would be a third form of the rules.
+                let is_open = || {
+                    let plainly = plain_with(set.values().copied(), now, providers);
+                    plainly.get(&entry) == Some(&Plain::of(&stands))
+                };
+                let why = (shown && is_open())
+                    .then_some("still shown, and open by the plain function too")
                     .or_else(|| reason(&set, arrival, forks, &entry, &stands));
                 if let Some(why) = why {
                     let seen = grown.changed.entry(why).or_default();

@@ -30,9 +30,9 @@ use std::{
 
 use myko_entry::{
     Access, CONTROL, ChainHead, ChainId, Change, Content, Decision, Digest, EntryId,
-    FoundPrincipal, Grant, Holder, NodeId, PrincipalId, PublicKey, RecordId, RecordVersion,
-    Removed, Right as SessionRight, Root, Sequence, Session, SignsInFor, Statement, Subject,
-    TypeName, WallTime,
+    FoundPrincipal, Grant, Holder, NodeId, PrincipalId, PublicKey, Receipt, RecordId,
+    RecordVersion, Removed, Right as SessionRight, Root, Sequence, Session, SignsInFor, Statement,
+    Subject, TypeName, WallTime,
 };
 use myko_journal::Shelf;
 
@@ -121,6 +121,12 @@ struct Facts {
     tops: BTreeMap<ChainId, ChainHead>,
     /// The chains under each root whose key is named there.
     named_chains: BTreeMap<Root, BTreeSet<ChainId>>,
+    /// The chains under each root that a judgment reads: those named there,
+    /// those of the key of a session, since a fork of any of them counts under
+    /// every root, and those that a receipt under the root names.
+    read_chains: BTreeMap<Root, BTreeSet<ChainId>>,
+    /// The chains that each key signed something in, each with its root.
+    signed: BTreeMap<PublicKey, BTreeSet<(Root, ChainId)>>,
     /// The entries in the chain of a key under a root that this node cannot
     /// read.
     hidden: BTreeMap<(Root, PublicKey), BTreeSet<(Sequence, EntryId)>>,
@@ -280,10 +286,10 @@ impl Facts {
             })
             .or_insert(head);
         if self.is_named(&kept.root, &kept.key) {
-            self.named_chains
-                .entry(kept.root)
-                .or_default()
-                .insert(kept.chain);
+            let named = self.named_chains.entry(kept.root).or_default();
+            named.insert(kept.chain);
+            let read = self.read_chains.entry(kept.root).or_default();
+            read.insert(kept.chain);
         }
         if kept.is_hidden() {
             let signer = (kept.root, kept.key);
@@ -305,6 +311,23 @@ impl Facts {
             self.unjudged.entry(kept.chain).or_default().insert(place);
         } else if let Some(unjudged) = self.unjudged.get_mut(&kept.chain) {
             unjudged.remove(&place);
+        }
+    }
+
+    /// Notes whose chain a kept entry is in, and whether a judgment reads that
+    /// chain though nothing names its signer under the root.
+    fn note_chain(&mut self, id: &EntryId) {
+        let Some(kept) = self.kept.get(id) else {
+            return;
+        };
+        let (root, chain, key) = (kept.root, kept.chain, kept.key);
+        if !self.signed.entry(key).or_default().insert((root, chain)) {
+            return;
+        }
+        let reported = self.reported.get(&root);
+        if self.keyed.contains_key(&key) || reported.is_some_and(|heads| heads.contains_key(&chain))
+        {
+            self.read_chains.entry(root).or_default().insert(chain);
         }
     }
 
@@ -412,6 +435,7 @@ impl Facts {
             let chain = ChainId::of(&key, &root);
             if self.tops.contains_key(&chain) {
                 self.named_chains.entry(root).or_default().insert(chain);
+                self.read_chains.entry(root).or_default().insert(chain);
             }
         }
     }
@@ -479,30 +503,8 @@ impl Facts {
                 }
             }
             Content::Receipt(receipt) => {
-                for head in receipt.heads() {
-                    self.reported
-                        .entry(root)
-                        .or_default()
-                        .entry(head.chain)
-                        .and_modify(|known| {
-                            if known.number < head.number {
-                                *known = *head;
-                            }
-                        })
-                        .or_insert(*head);
-                    self.receipts
-                        .entry(head.chain)
-                        .or_default()
-                        .insert((head.number, id));
-                }
-                let heads = receipt.heads().to_vec();
-                let named: Vec<Named> = Named::all_in(receipt).collect();
-                for head in heads {
-                    self.say(chain, number, head);
-                }
-                for named in named {
-                    self.namings.entry((chain, named)).or_default().insert(id);
-                }
+                let receipt = receipt.clone();
+                self.permit_receipt(id, (root, chain, number), &receipt);
             }
             Content::Statement(statement) => {
                 let statement = statement.clone();
@@ -536,6 +538,48 @@ impl Facts {
             | Content::FinishedInSession(_) => {}
         }
         changed
+    }
+
+    /// Takes in what a receipt names. `place` is where the receipt lies.
+    fn permit_receipt(
+        &mut self,
+        id: EntryId,
+        (root, chain, number): (Root, ChainId, Sequence),
+        receipt: &Receipt,
+    ) {
+        for head in receipt.heads() {
+            // NOTE(ts): a receipt can name a chain of another root. What is held
+            // there is told nobody who asks of this one.
+            let lines = self.lines.get(&head.chain).into_iter().flatten();
+            let loose = self.loose.get(&head.chain).into_iter().flatten();
+            let is_here = lines
+                .flat_map(|(_, ids)| ids)
+                .chain(loose.map(|(_, id)| id))
+                .filter_map(|id| self.kept.get(id))
+                .any(|kept| kept.root == root);
+            if is_here {
+                let read = self.read_chains.entry(root).or_default();
+                read.insert(head.chain);
+            }
+            self.reported
+                .entry(root)
+                .or_default()
+                .entry(head.chain)
+                .and_modify(|known| {
+                    if known.number < head.number {
+                        *known = *head;
+                    }
+                })
+                .or_insert(*head);
+            self.receipts
+                .entry(head.chain)
+                .or_default()
+                .insert((head.number, id));
+            self.say(chain, number, *head);
+        }
+        for named in Named::all_in(receipt) {
+            self.namings.entry((chain, named)).or_default().insert(id);
+        }
     }
 
     fn permit_statement(
@@ -641,6 +685,9 @@ impl Facts {
                 .insert(session.terms.key);
         }
         self.keyed.entry(session.terms.key).or_default().insert(id);
+        for (root, chain) in self.signed.get(&session.terms.key).into_iter().flatten() {
+            self.read_chains.entry(*root).or_default().insert(*chain);
+        }
         let terms = (root, session.terms.nonce());
         self.terms.insert(id, terms);
         self.stating.entry(terms).or_default().insert(id);
@@ -998,25 +1045,27 @@ impl Engine {
         Facts::listed(self.facts.named_chains.get(root))
     }
 
-    /// The same from the first one after `after` on.
-    pub(crate) fn chains_after(
+    /// The chains under `root` that a judgment here reads, from the first one
+    /// after `after` on. What this node lacks, what it asks a source for and
+    /// what it gives are all of these chains and no others.
+    pub(crate) fn read_after(
         &self,
         root: &Root,
         after: Option<ChainId>,
     ) -> impl Iterator<Item = ChainId> + '_ {
         let from = after.map_or(Bound::Unbounded, Bound::Excluded);
         self.facts
-            .named_chains
+            .read_chains
             .get(root)
             .into_iter()
             .flat_map(move |chains| chains.range((from, Bound::Unbounded)))
             .copied()
     }
 
-    /// Whether `chain` is one of [`Engine::chains_under`] `root`.
-    pub(crate) fn is_under(&self, root: &Root, chain: &ChainId) -> bool {
+    /// Whether `chain` is one of [`Engine::read_after`].
+    pub(crate) fn is_read(&self, root: &Root, chain: &ChainId) -> bool {
         self.facts
-            .named_chains
+            .read_chains
             .get(root)
             .is_some_and(|chains| chains.contains(chain))
     }
@@ -1467,6 +1516,7 @@ impl Engine {
             said.entry(removed).or_default().insert(id);
         }
         self.facts.kept.insert(id, kept);
+        self.facts.note_chain(&id);
         self.facts.doubt(id);
         let mut queue = self.woken(&[Asked::Entry(id)]);
         queue.push(id);
@@ -2406,35 +2456,35 @@ impl Engine {
     /// does not hold the founding of, so it cannot tell which nodes they are
     /// for.
     pub(crate) fn unlisted(&self, root: &Root) -> Vec<EntryId> {
-        self.unlisted_ever(root)
+        self.unfounded(root)
+            .filter(|id| matches!(self.statement(id), Some(Statement::Grant(_))))
             .filter(|id| self.speaks_now(id))
             .collect()
     }
 
-    /// The same, with the grants that stand no more or not yet. What was
-    /// confirmed while such a grant stood still counts, and whoever judges it
-    /// must know whose it is.
-    pub(crate) fn unlisted_ever(&self, root: &Root) -> impl Iterator<Item = EntryId> {
-        self.facts
-            .naming
-            .iter()
-            .filter(|(id, roots)| roots.contains(root) && self.principal(id).is_none())
-            .flat_map(|(id, _)| Facts::listed(self.facts.grants.get(&(*root, *id))))
-    }
-
-    /// The logins under `root` of such a principal. This node cannot tell which
-    /// nodes may end what the person signed in for. A login lets no node hold
-    /// anything, so it is not one of [`Self::unlisted`].
-    pub(crate) fn unlisted_logins(&self, root: &Root) -> impl Iterator<Item = EntryId> {
+    /// Every statement under `root` that names a principal whose founding this
+    /// node lacks. Until it comes, a judgment here takes no key of that
+    /// principal for one that is named. That is so for a grant that is over,
+    /// since what was confirmed while it stood still counts, and for a login,
+    /// which says who may end what a person signed in for.
+    pub(crate) fn unfounded(&self, root: &Root) -> impl Iterator<Item = EntryId> {
+        let lacks = |id: &PrincipalId| {
+            let naming = self.facts.naming.get(id);
+            naming.is_some_and(|roots| roots.contains(root)) && self.principal(id).is_none()
+        };
+        let grants = self.facts.naming.keys().filter_map(|id| {
+            let grants = self.facts.grants.get(&(*root, *id))?;
+            lacks(id).then_some(grants)
+        });
         let stated = match root {
             Root::Principal(owner) => self.facts.sign_ins.get(owner),
             Root::Thing(_) => None,
         };
-        let is_unlisted = |id: &EntryId| match self.statement(id) {
-            Some(Statement::Login(login)) => self.principal(&login.principal).is_none(),
-            _ => false,
-        };
-        stated.into_iter().flatten().copied().filter(is_unlisted)
+        let logins = stated.into_iter().flatten().filter(|id| {
+            matches!(self.statement(id), Some(Statement::Login(login)) if lacks(&login.principal))
+        });
+        let named: Vec<_> = grants.flatten().chain(logins).copied().collect();
+        named.into_iter()
     }
 
     /// Every node that may hold something of `root` now, whatever lets it:

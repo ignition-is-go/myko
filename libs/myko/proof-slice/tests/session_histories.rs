@@ -2704,7 +2704,12 @@ fn receivers_answer(history: &mut History, tally: &mut Tally) -> Outcome<Vec<Str
 
 /// Hands the rules the set by one entry at a time. Some come as headers first,
 /// and some as headers alone.
-fn grown(set: &[Durable], ours: &BTreeSet<EntryId>, dice: &mut Dice, now: WallTime) -> Grown {
+fn grown(
+    set: &[Durable],
+    ours: &BTreeSet<EntryId>,
+    dice: &mut Dice,
+    (now, providers): (WallTime, &[Provider]),
+) -> Grown {
     let (mut told, mut arrivals): (Vec<Durable>, Vec<Durable>) = set
         .iter()
         .cloned()
@@ -2721,7 +2726,7 @@ fn grown(set: &[Durable], ours: &BTreeSet<EntryId>, dice: &mut Dice, now: WallTi
         let alone = dice.chance(8);
         arrivals.push(if alone { one.withheld() } else { one });
     }
-    grow(&arrivals, now)
+    grow(&arrivals, now, providers)
 }
 
 fn durable(made: &Made) -> Outcome<Durable> {
@@ -2911,7 +2916,7 @@ fn run(seed: u64, size: usize, has_times: bool, tally: &mut Tally) -> Outcome {
         failures.extend(judge_proofs(&mut history, at, tally)?);
     }
     if dice.chance(50) {
-        let grown = grown(&set, &ours, &mut dice, now);
+        let grown = grown(&set, &ours, &mut dice, (now, &history.providers));
         failures.extend(grown.wrong);
         for (why, seen) in grown.changed {
             let count = tally.changed.entry(why).or_default();

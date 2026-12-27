@@ -733,15 +733,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
         (!is_given && kept.key != self.key() && !self.is_copied(&lender)).then_some(lender)
     }
 
-    /// The chains whose entries can change an answer: those whose signer
-    /// something names, and those a node of the owner gave.
+    /// The chains whose entries can change an answer: those that a judgment
+    /// here reads, and those a node of the owner gave. The gaps of an answer,
+    /// what a walk asks for and what this node gives are all of these.
     ///
     /// Anyone can sign a chain under a root. One that nothing names would
     /// make every answer unsure for good, and every ask longer.
     fn told_chains(&self, root: &Root) -> BTreeSet<ChainId> {
-        let mut chains: BTreeSet<ChainId> = self.engine.chains_under(root).into_iter().collect();
-        chains.extend(self.walks.given.get(root).into_iter().flatten());
-        chains
+        self.told_after(root, None).collect()
     }
 
     /// Whether this node holds `id` in its place in a chain under `root`. What
@@ -761,7 +760,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Whether `chain` is one of these.
     fn tells(&self, root: &Root, chain: &ChainId) -> bool {
-        self.engine.is_under(root, chain) || self.is_given(root, chain)
+        self.engine.is_read(root, chain) || self.is_given(root, chain)
     }
 
     /// Whether a node of the owner gave something of `chain` in a walk.
@@ -774,7 +773,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// ask is of few of them, so nothing here looks at all.
     fn told_after(&self, root: &Root, after: Option<ChainId>) -> impl Iterator<Item = ChainId> {
         let given = self.walks.given.get(root);
-        merged(self.engine.chains_after(root, after), past(given, after))
+        merged(self.engine.read_after(root, after), past(given, after))
     }
 
     /// Whether nothing that `kept` says can change what this node shows,
@@ -855,9 +854,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         let spots = facts.spots();
         let members = facts.entities.as_deref().unwrap_or(&NONE);
-        let mut told = self.told_chains(root);
-        told.extend(self.engine.reported(root).map(|head| head.chain));
-        for chain in &told {
+        for chain in &self.told_chains(root) {
             for (number, id) in self.unexplained(&spots, chain) {
                 if self
                     .engine

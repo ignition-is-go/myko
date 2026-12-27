@@ -1370,7 +1370,7 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     failures.extend(against_the_functions(&w, whole, &entries, tally)?);
     if dice.chance(50) {
         let arrivals = one_by_one(&w, *one, &entries, &mut dice)?;
-        let grown = grow(&arrivals, w.mesh.now());
+        let grown = grow(&arrivals, w.mesh.now(), &[]);
         failures.extend(grown.wrong);
         tally.changed(&grown.changed);
         tally.grown = tally.grown.saturating_add(1);
