@@ -922,17 +922,20 @@ fn a_kept_row_whose_type_got_another_name_takes_no_write() {
     let mut two = Running::start(Build::Two);
     two.open(&folder);
     two.close();
-    let ty = TypeName::new("fixture-notes", "Tag", 2);
-    let fields = [("label", "\"l\""), ("color", "\"red\"")];
+    let ty = TypeName::new("fixture-notes", "Draft", 2);
+    let fields = [("body", "\"b\""), ("color", "\"red\"")];
     common::others_write(&folder, &ty, &[("x", &fields)]);
     let mut three = Running::start(Build::Three);
     for _ in 0..2 {
         let found = three.open(&folder);
-        assert_eq!(found["rows"]["Tag"], Value::Null);
+        assert_eq!(found["rows"]["Page"]["x"], Value::Null);
         let health = found["health"].as_str().unwrap();
-        assert!(health.contains("1 of fixture-notes/Tag ("), "{health}");
-        let row = json!({ "id": "x", "label": "mine" });
-        assert!(three.set("Tag", &row).is_err());
+        assert!(health.contains("1 of fixture-notes/Draft ("), "{health}");
+        let row = json!({ "id": "x", "body": "mine" });
+        let why = three.set("Page", &row).unwrap_err();
+        assert!(why.contains("does not read exactly"), "{why}");
+        let other = json!({ "id": "y", "body": "mine" });
+        three.set("Page", &other).unwrap();
         three.close();
     }
     std::fs::remove_dir_all(&folder).unwrap();
