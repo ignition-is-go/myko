@@ -86,6 +86,12 @@
 //! partition into shared data or across partitions is refused when the
 //! schema is built.
 //!
+//! A write can reach a partition after a later write of the same row. It then
+//! changes nothing there, and its relationships do not run either. So when a
+//! row is removed and set again at the same moment, the rows that belong to it
+//! can stay, in memory and on the disk alike, although the removal comes first
+//! in the log. Whoever needs them gone removes them too.
+//!
 //! What an admitted write derives is part of it: it is applied in its own
 //! partition, even once that partition stopped admitting writes, and is
 //! validated and recorded when it is applied, as any derived write is. Its

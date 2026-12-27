@@ -339,6 +339,20 @@ pub struct InterruptedDelete {
 }
 
 /// Trait for persisting events to a durable store.
+///
+/// The calls that take writes must not wait. That is so for [`Self::persist`],
+/// [`Self::persist_record`], [`Self::persist_record_with_preview`] and
+/// [`Self::persist_batch`]. The server calls them while it holds the rows that
+/// are written, and everybody else who writes one of those rows waits until the
+/// call returns. So put the write in a queue and return. Do not wait for a
+/// disk, for a network or for room in the queue. A call that writes a row
+/// itself, or that waits for somebody who does, can wait forever.
+///
+/// [`Self::persist_checked`] is the exception. It asks the log whether its
+/// guard holds, so it may wait for the answer.
+///
+/// Whoever needs to know that a write is stored asks [`Self::flush`] or
+/// [`Self::operations`]. No row is held then.
 pub trait Persister: Send + Sync + 'static {
     /// Persist a single event.
     ///

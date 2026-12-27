@@ -51,6 +51,7 @@ Know this:
 6. Rows that must never be on the disk without each other belong in one call, such as `emit_set_batch`. No crash cuts that.
 7. "Done" covers what the command wrote before it returned, with what its writes set off by relations and graph edges. It does not cover a command of a saga that one of its writes set off, nor what a thread writes that it started and did not wait for. Those come later. A crash before they write anything loses them, and nothing lists that.
 8. One server has one journal. A server with two does not start.
+9. A row in a partition that is removed and set again at the same moment can keep the rows that belong to it. Memory and the disk agree on that. Whoever needs those rows gone removes them too.
 
 ## Answers and the disk
 
