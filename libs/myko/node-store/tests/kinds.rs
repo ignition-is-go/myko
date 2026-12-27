@@ -40,7 +40,7 @@ use myko::{
     server::MykoServerContext,
     store::StoreRegistry,
 };
-use myko_entry::{Subject, TypeName};
+use myko_entry::{Root, Subject, TypeName};
 use myko_journal::{Journal as _, MemoryJournal};
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node::{Build, Verdict};
@@ -49,7 +49,7 @@ use myko_permissions as _;
 use myko_server::{DurableStore as _, MykoServer};
 use plan::{Plan, PlanId};
 use source::{Tick, TickId};
-use step::Step;
+use step::{Step, StepId};
 
 mod plan {
     use myko::prelude::*;
@@ -690,13 +690,15 @@ type Rows = BTreeMap<(&'static str, String), String>;
 /// What each row that a command wrote was before it.
 type Before = Vec<((&'static str, String), Option<String>)>;
 
-const TYPES: [&str; 3] = ["Plan", "Draft", "Tick"];
+const TYPES: [&str; 4] = ["Plan", "Draft", "Tick", "Step"];
 const IDS: u64 = 3;
 
 fn item(ty: &str, id: &str, name: &str) -> Arc<dyn AnyItem> {
     match ty {
         "Plan" => Arc::new(plan(id, name)),
         "Draft" => Arc::new(draft(id, name)),
+        // A step is below the plan with its id.
+        "Step" => Arc::new(step(id, id, name)),
         _ => Arc::new(tick(id, name)),
     }
 }
@@ -708,10 +710,12 @@ fn rows(ctx: &MykoServerContext) -> Rows {
         let plan = ctx.entity_snapshot::<Plan>(&PlanId::from(id.as_str()));
         let draft = ctx.entity_snapshot::<Draft>(&DraftId::from(id.as_str()));
         let tick = ctx.entity_snapshot::<Tick>(&TickId::from(id.as_str()));
+        let step = ctx.entity_snapshot::<Step>(&StepId::from(id.as_str()));
         let names = [
             plan.map(|row| row.name.clone()),
             draft.map(|row| row.name.clone()),
             tick.map(|row| row.name.clone()),
+            step.map(|row| row.name.clone()),
         ];
         for (ty, name) in TYPES.into_iter().zip(names) {
             if let Some(name) = name {
@@ -724,7 +728,8 @@ fn rows(ctx: &MykoServerContext) -> Rows {
 
 /// Commands that write rows of all kinds, undos of the last, and restarts
 /// with and without the index, against a plain list of what each did. The
-/// rows are under the private root and under one root for each plan.
+/// rows are under the private root and under one root for each plan. A step
+/// is written only while its plan is there, so no removal takes one along.
 fn play(seed: u64) {
     let mut draws = Draws(seed);
     let (mut store, disk, path) = held::open("kinds-random", StoreOptions::default());
@@ -768,8 +773,11 @@ fn play(seed: u64) {
             _ => {
                 let mut batch = BTreeMap::new();
                 for _ in 0..=draws.below(4) {
-                    let ty = TYPES[usize::try_from(draws.below(3)).unwrap()];
+                    let ty = TYPES[usize::try_from(draws.below(4)).unwrap()];
                     let id = format!("r{}", draws.below(IDS));
+                    let plan = ("Plan", id.clone());
+                    let has_plan = model.contains_key(&plan) || batch.contains_key(&plan);
+                    let ty = if ty == "Step" && !has_plan { "Draft" } else { ty };
                     batch.insert((ty, id), format!("n{at}"));
                 }
                 let before: Vec<_> = batch
@@ -794,8 +802,18 @@ fn play(seed: u64) {
     let journal: &MemoryJournal = &disk.records();
     let ids = common::changed_ids(journal);
     let on_disk: BTreeSet<_> = ids.into_iter().filter(|id| id.starts_with('r')).collect();
-    // Each plan is under a root of its own, and every draft under the
-    // private one.
+    // Each plan is under a root of its own, every step under the root of its
+    // plan, and every draft under the private one.
+    let ordered = other::in_order(journal);
+    let root_of = |ty: &str, id: &str| other::root_of(journal, &ordered, ty, id).unwrap();
+    for (ty, id) in &stored {
+        let root = root_of(ty, id);
+        match *ty {
+            "Step" => assert_eq!(root, root_of("Plan", id), "seed {seed}"),
+            "Plan" => assert!(matches!(root, Root::Thing(_)), "seed {seed}"),
+            _ => assert!(matches!(root, Root::Principal(_)), "seed {seed}"),
+        }
+    }
     let plans = stored.iter().filter(|(ty, _)| *ty == "Plan").count();
     let written: BTreeSet<_> = stored.into_iter().map(|(_, id)| id).collect();
     assert_eq!(on_disk, written, "seed {seed}");
