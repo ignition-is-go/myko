@@ -1523,8 +1523,10 @@ impl History {
             // NOTE(ts): an accepted lending waits for the founding of its lender,
             // which can come some replies later.
             // NOTE(ts): a grant to read names a signer too, and the grant to write
-            // may not have come.
-            Some(Verdict::Pending(Awaiting::Statement(by))) if !set.contains_key(&by) => {
+            // may not have come, or as a header alone.
+            Some(Verdict::Pending(Awaiting::Statement(by)))
+                if !full(&self.w, who)?.contains(&by) =>
+            {
                 let lets_write = |statement: &Statement| match statement {
                     Statement::Grant(grant) => grant.access.allows(Access::Write),
                     _ => true,
