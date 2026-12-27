@@ -626,8 +626,15 @@ impl AncestryIndex {
     ) {
         let own = dependency == self.entity_type;
         match diff {
-            // The start of the subscription. Nothing was kept before it.
-            MapDiff::Initial { .. } => return,
+            // Every row of the store at once, as a store tells that it lost
+            // all its rows. No row is named, so every kept row can have
+            // moved. The one that starts the subscription comes before there
+            // is an index to tell.
+            MapDiff::Initial { .. } => {
+                noted.turn |= own;
+                noted.all = true;
+                return;
+            }
             MapDiff::Batch { changes } => {
                 for change in changes {
                     self.read(dependency, change, noted);

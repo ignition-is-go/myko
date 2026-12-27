@@ -25,6 +25,7 @@ use std::{
 
 use myko::{
     hyphae::{Gettable as _, scheduler::Domain},
+    item::AnyItem,
     prelude::{GraphQuerying as _, Querying as _, Reporting as _, Searching as _, ToValue},
     server::MykoServerContext,
     store::hooks::{self, Place},
@@ -33,6 +34,7 @@ use myko::{
 use myko_server::MykoServer;
 use row_rights_model::{
     doc::{CountAllVrDocs, GetAllVrDocs},
+    note::GetAllVrNotes,
     *,
 };
 
@@ -571,6 +573,56 @@ fn a_search_waits_for_a_step_that_is_half_stored() {
         assert!(search.join().unwrap().is_empty());
         writer.join().unwrap();
     });
+}
+
+/// A store that loses all its rows at once says so in one change that names
+/// no row. Every row that sat under one of them is looked at again.
+#[test]
+fn rows_under_a_store_that_loses_all_its_rows_are_taken_back() {
+    let _alone = alone();
+    let (_server, ctx) = world("t", "open");
+    let note = VrNote {
+        id: "n".into(),
+        text: "note".into(),
+    };
+    let pin = |id: &str| VrPin {
+        id: id.into(),
+        dir_id: "d".into(),
+        note_id: "n".into(),
+        text: String::new(),
+    };
+    ctx.set(&note).unwrap();
+    ctx.set(&pin("p")).unwrap();
+    ctx.set(&pin("q")).unwrap();
+    ctx.set(&doc("y", "d", "open")).unwrap();
+    Domain::root().flush();
+    let reader = reader(&ctx, "r");
+    let notes = Tap::new(reader.query_map_untyped(GetAllVrNotes {}));
+    let docs = Tap::new(reader.query_map_untyped(GetAllVrDocs {}));
+    Domain::root().flush();
+    assert_eq!(notes.taken(), [upsert("n", &note)]);
+    assert_eq!(docs.taken().len(), 2);
+
+    // Both pins go in one step, and no pin is left.
+    let pins: Vec<Arc<dyn AnyItem>> = vec![Arc::new(pin("p")), Arc::new(pin("q"))];
+    ctx.batch_del_dyn(&pins).unwrap();
+    Domain::root().flush();
+    assert_eq!(notes.taken(), [Frame::Delete("n".into())]);
+    assert!(
+        ctx.query_snapshot(GetAllVrNotes {}, reader.req.clone())
+            .is_empty()
+    );
+
+    // Both docs go the same way.
+    let all: Vec<Arc<dyn AnyItem>> = vec![
+        Arc::new(doc("x", "d", "open")),
+        Arc::new(doc("y", "d", "open")),
+    ];
+    ctx.batch_del_dyn(&all).unwrap();
+    Domain::root().flush();
+    let mut gone = docs.taken();
+    gone.sort_by_key(|frame| format!("{frame:?}"));
+    assert_eq!(gone, [Frame::Delete("x".into()), Frame::Delete("y".into())]);
 }
 
 /// A row whose parent is of a type that the server has no row of. Nobody
