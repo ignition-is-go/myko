@@ -24,7 +24,7 @@ pub use level::{
 };
 pub use node::{
     Disagreement, Draft, Identity, Node, OWNER_NOTE, Outcome, Step, Waiting, WriteError,
-    walk::{Answer, End, Fault, Gap, Learned, Limits, Onward, Taken, Walk},
+    walk::{Answer, End, Fault, Gap, Learned, Limits, Onward, Serving, Slice, Taken, Walk},
 };
 pub use standing::{Standing, reference::standing};
 pub use state::{Alternate, Changed, Forms, PlainType, Shown, Sources, shown_by};

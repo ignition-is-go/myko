@@ -177,6 +177,13 @@ impl<'a> Reader<'a> {
         Ok((kind, reader))
     }
 
+    /// Reads on after the first `gone` bytes of a value.
+    pub(crate) fn past(bytes: &'a [u8], gone: usize) -> Self {
+        Self {
+            rest: bytes.get(gone..).unwrap_or_default(),
+        }
+    }
+
     /// What was not read yet.
     pub(crate) const fn rest(&self) -> &'a [u8] {
         self.rest
