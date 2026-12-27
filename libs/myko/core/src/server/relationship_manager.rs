@@ -1502,6 +1502,13 @@ impl RelationshipManager {
         ctx: &MykoServerContext,
         items: &[Arc<dyn AnyItem>],
     ) -> Result<(), PersistError> {
+        if ctx.partition_key().is_none() {
+            return ctx.batch_set_dyn_with_origin(
+                &super::context::CASCADE,
+                items,
+                super::Origin::RelationshipFixup,
+            );
+        }
         // One by one: each is left out when its row went elsewhere meanwhile.
         items.iter().try_for_each(|item| {
             ctx.set_dyn_with_origin(

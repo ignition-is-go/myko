@@ -25,7 +25,7 @@
 //! | Rights of a writer | Not checked again. A write whose check reads such a row waits until it is shown, and the other way round. |
 //! | Rows not loaded | The row counts as here when it is shown, and as existing when it cannot be. |
 //! | `entity_set_stats` | Counts it as a change of its type. |
-//! | Partitions | A shared row opens or closes the partition it stands for, and moves the rows whose route reads it. No row is written for that. A service that an application starts in each partition starts too, and what it writes is its own. |
+//! | Partitions | A shared row opens or closes the partition it stands for, and moves the rows whose route reads it. No ensured row is made for that, and what belongs to a removed row stays until a start. But the rows that a partition opens with are checked as by a start, so those whose parent is absent are removed, and that is written. A service that an application starts in each partition starts too, and what it writes is its own. |
 //! | Policy rows of `myko-permissions` stored as entities | Change the policy, as they do from a shared log. Nothing here asks who may write them, so the node has to. |
 //! | A checked undo | Keeps such rows out while it compares and writes. It reads the history before that, and reads it again when such a row came meanwhile. |
 //!
@@ -76,8 +76,8 @@
 //!
 //! # What a reader can rely on
 //!
-//! [`PeerRows::show`] writes nothing, takes no place in the order of the store
-//! and waits for no flush. So hand it only rows that are on the disk already.
+//! [`PeerRows::show`] writes nothing of these rows, takes no place in the order
+//! of the store for them and waits for no flush. So hand it only rows that are on the disk already.
 //!
 //! Everybody sees such a row at once. When a local command reads it and writes
 //! something, everybody sees that too before it is stored, and only the answer

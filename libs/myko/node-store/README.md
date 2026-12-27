@@ -52,7 +52,7 @@ Know this:
 7. "Done" covers what the command wrote before it returned, with what its writes set off by relations and graph edges. It does not cover a command of a saga that one of its writes set off, nor what a thread writes that it started and did not wait for. Those come later. A crash before they write anything loses them, and nothing lists that.
 8. One server has one journal. A server with two does not start.
 9. A row in a partition that is removed and set again at the same moment can keep the rows that belong to it. Memory and the disk agree on that. Whoever needs those rows gone removes them too.
-10. A row of a partitioned type is in one partition at most. It is there while the partition is open, and waits in memory while it is not, also when the partition closed since the start. So partitions that were closed still take memory for their rows.
+10. A row of a partitioned type is in one partition at most. It is there while the partition is open, and waits in memory while it is not, also when the partition closed since the start. So partitions that were closed still take memory for their rows. When the row that opens a partition is deleted, the rows in it that belong to that row are deleted too, on the disk as well, and only the others wait. A row that waits and whose parent was deleted meanwhile is deleted as the partition opens, or at the next start.
 
 ## Answers and the disk
 

@@ -20,7 +20,7 @@ mod common;
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex, Once,
+        Arc, Barrier, Mutex, Once,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -30,6 +30,7 @@ use std::{
 use binder::Binder;
 use common::held;
 use home::Home;
+use mark::Mark;
 use memo::Memo;
 use myko::{
     hyphae::MapDiff,
@@ -45,6 +46,7 @@ use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::MykoServer;
 use page::Page;
 use piece::Piece;
+use remark::Remark;
 use room::Room;
 use sample::Sample;
 use sheet::Sheet;
@@ -94,6 +96,41 @@ mod memo {
         pub room: Arc<str>,
         #[belongs_to(Room)]
         pub room_id: RoomId,
+    }
+}
+
+mod remark {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    use super::memo::{Memo, MemoId};
+
+    /// Lives in a room and belongs to a memo.
+    #[myko_item]
+    pub struct Remark {
+        #[myko_partition_key]
+        pub room: Arc<str>,
+        #[belongs_to(Memo)]
+        pub memo_id: MemoId,
+    }
+}
+
+mod mark {
+    use myko::prelude::*;
+
+    use super::{
+        room::{Room, RoomId},
+        tag::{Tag, TagId},
+    };
+
+    /// As a tally, and it belongs to nothing. So a start does not miss its tag.
+    #[myko_item]
+    pub struct Mark {
+        #[ensure_for(Room)]
+        pub room_id: RoomId,
+        #[ensure_for(Tag)]
+        pub tag_id: TagId,
     }
 }
 
@@ -198,10 +235,15 @@ type Server = Arc<MykoServerContext>;
 
 const LIMIT: Duration = Duration::from_secs(60);
 
+fn rounds(or: u64) -> u64 {
+    std::env::var("MYKO_NODE_STORE_RACE_ROUNDS").map_or(or, |set| set.parse().unwrap())
+}
+
 fn schema() -> PartitionSchema {
     PartitionSchema::new()
         .lifecycle::<Room>()
         .partition_by::<Tally>(|tally| PartitionKey::new(tally.room_id.0.clone()))
+        .partition_by::<Mark>(|mark| PartitionKey::new(mark.room_id.0.clone()))
         .route::<Sample>(&[Home::ENTITY_NAME_STATIC], |root, sample| {
             let homes = root.registry.get(Home::ENTITY_NAME_STATIC)?;
             let home = homes.get_value(&sample.id())?;
@@ -283,11 +325,13 @@ fn shown(server: &Server, name: &str) -> Vec<String> {
         return vec!["closed".to_owned()];
     };
     server.settle();
-    let mut ids: Vec<String> = ["Binder", "Memo", "Page", "Piece", "Sample", "Sheet"]
-        .into_iter()
-        .flat_map(|ty| room.registry.get_or_create(ty).snapshot())
-        .map(|(id, _)| id.to_string())
-        .collect();
+    let mut ids: Vec<String> = [
+        "Binder", "Memo", "Page", "Piece", "Remark", "Sample", "Sheet",
+    ]
+    .into_iter()
+    .flat_map(|ty| room.registry.get_or_create(ty).snapshot())
+    .map(|(id, _)| id.to_string())
+    .collect();
     ids.sort();
     ids
 }
@@ -301,13 +345,19 @@ fn opened_by_a_log(server: &Server) -> (Vec<String>, Vec<String>) {
     (tallies(server), shown(server, "r"))
 }
 
-/// The tags that the room `r` has a tally for.
+/// The tags that the room `r` has a tally for. It has a mark for the same ones.
 fn tallies(server: &Server) -> Vec<String> {
+    let tallies = tags_of(server, "Tally");
+    assert_eq!(tags_of(server, "Mark"), tallies);
+    tallies
+}
+
+fn tags_of(server: &Server, ty: &'static str) -> Vec<String> {
     let room = server.partition(&PartitionKey::new("r")).unwrap();
     server.settle();
     let mut tags: Vec<String> = room
         .registry
-        .get_or_create("Tally")
+        .get_or_create(ty)
         .snapshot()
         .into_iter()
         .map(|(_, row)| row.to_value()["tagId"].as_str().unwrap().to_owned())
@@ -340,6 +390,14 @@ fn memo(id: &str) -> Memo {
         id: id.into(),
         room: "r".into(),
         room_id: "r".into(),
+    }
+}
+
+fn remark(id: &str, memo: &str) -> Remark {
+    Remark {
+        id: id.into(),
+        room: "r".into(),
+        memo_id: memo.into(),
     }
 }
 
@@ -608,13 +666,17 @@ fn what_belongs_to_a_room_goes_with_it_and_the_rest_waits() {
     let run = Run::new("room-goes");
     run.server.set(&room("r")).unwrap();
     run.server.set(&memo("memo")).unwrap();
+    run.server.set(&remark("remark", "memo")).unwrap();
     run.server.set(&page("page")).unwrap();
     run.server.del(&room("r")).unwrap();
     closes_for_good();
     // Only the rows are loaded, so nothing is checked by this start.
     let run = Run::at(run.stop());
-    run.server.set(&room("r")).unwrap();
-    run.ends_with(&["page"]);
+    assert_eq!(
+        opened_by_a_log(&run.server),
+        (vec![], vec!["page".to_owned()])
+    );
+    std::fs::remove_dir_all(run.stop()).unwrap();
 }
 
 #[test]
@@ -689,23 +751,30 @@ fn what_a_room_still_writes_as_it_closes_goes_with_it() {
     std::fs::remove_dir_all(run.stop()).unwrap();
 }
 
-/// The same, and the tags go while the room is closing. So the room is not
-/// told, and it opens again as it was.
+/// The same, and some of the tags go while the room is closing, so the room is
+/// not told. It opens again as it was, or anew when it has closed just then.
 #[test]
 fn a_room_that_opens_again_drops_what_it_wrote_for_a_parent_that_went() {
-    let run = Run::new("revived-writes");
-    let server = &run.server;
-    server.set(&room("r")).unwrap();
-    server.settle();
-    let tags = many_tags("revived");
-    closes_between_tallies(server, &tags, "revived", || {
-        for tag in &tags {
-            server.del(tag).unwrap();
-        }
+    for round in 0..rounds(40) {
+        let run = Run::new(&format!("revived-writes-{round}"));
+        let server = &run.server;
         server.set(&room("r")).unwrap();
-    });
-    assert_eq!(tallies(server), Vec::<String>::new());
-    run.ends_with(&[]);
+        server.settle();
+        let tags = many_tags("revived");
+        // More of them take longer to remove, and then the room is further.
+        let (go, stay) = tags.split_at(1 + usize::try_from(round % 20).unwrap());
+        closes_between_tallies(server, &tags, "revived", || {
+            for tag in go {
+                server.del(tag).unwrap();
+            }
+            server.set(&room("r")).unwrap();
+        });
+        let mut expected: Vec<_> = stay.iter().map(|tag| tag.id.to_string()).collect();
+        expected.sort();
+        // A mark belongs to nothing, so no start would miss its tag.
+        assert_eq!(tags_of(server, "Tally"), expected, "round {round}");
+        std::fs::remove_dir_all(run.stop()).unwrap();
+    }
 }
 
 /// The parent of a row goes after the row was checked and before anybody can
@@ -745,21 +814,25 @@ fn a_crash_in_the_removal_of_a_room_leaves_nothing_that_belongs_to_it() {
     let run = Run::on(store, path);
     let server = &run.server;
     server.set(&room("r")).unwrap();
-    server.set(&tag("t")).unwrap();
+    server.set(&tag("cut")).unwrap();
     server.set(&memo("memo")).unwrap();
     server.set(&page("page")).unwrap();
     server.settle();
     run.store.flush().unwrap();
     let begun = control.committed();
-    let (removed, unstored) = server.operate(|| server.del(&room("r")));
-    removed.unwrap();
-    unstored.wait().unwrap();
+    // The room is on the disk as removed before the rest is written.
+    let (enters, release) = stops("Tally", "cut");
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.del(&room("r")).unwrap());
+        enters.recv_timeout(LIMIT).unwrap();
+        control.until_committed(begun + 1);
+        release.send(()).unwrap();
+    });
     server.settle();
     run.store.flush().unwrap();
     let ended = control.committed();
-    assert!(ended > begun);
-    // A crash leaves whole commits. With no gap between them, one can end
-    // inside the removal.
+    let mut interrupted = 0;
+    // A crash leaves whole commits.
     for end in control.ends().into_iter().filter(|end| *end >= begun) {
         let (control, path) = held::cut(
             &control,
@@ -769,11 +842,12 @@ fn a_crash_in_the_removal_of_a_room_leaves_nothing_that_belongs_to_it() {
         );
         let store = held::open_again(&control, &path, options());
         let run = Run::on(store, path);
+        interrupted += run.server.interrupted_commands().len();
         run.started.establish_relations();
         let server = &run.server;
         if end == begun {
             assert_eq!(shown(server, "r"), ["memo", "page"]);
-            assert_eq!(tallies(server), ["t"]);
+            assert_eq!(tallies(server), ["cut"]);
         } else {
             assert_eq!(
                 opened_by_a_log(server),
@@ -783,47 +857,126 @@ fn a_crash_in_the_removal_of_a_room_leaves_nothing_that_belongs_to_it() {
         }
         std::fs::remove_dir_all(run.stop()).unwrap();
     }
+    assert_eq!(interrupted, 1, "one crash was inside the removal");
     std::fs::remove_dir_all(run.stop()).unwrap();
 }
 
 // Two writes of one shared row.
 
-/// Somebody who hears of a write of a tag writes the tag again, before the
-/// first write is derived in the rooms. So the later write is derived first.
+/// Two threads set and remove the same tag at the same moment. Their writes can
+/// be derived in another order than they were made.
 #[test]
 fn a_room_has_a_tally_for_the_tags_that_are_there_whatever_is_derived_first() {
-    for (last, expected) in [
-        (MEventType::DEL, vec!["kept"]),
-        (MEventType::SET, vec!["kept", "t"]),
-    ] {
-        let run = Run::new(&format!("derived-first-{last:?}"));
-        let server = &run.server;
-        server.set(&room("r")).unwrap();
-        server.set(&tag("kept")).unwrap();
-        if last == MEventType::SET {
-            server.set(&tag("t")).unwrap();
-        }
-        server.settle();
-        let armed = AtomicBool::new(true);
-        let writes = Arc::clone(server);
-        let tags = server.registry.get_or_create("Tag");
-        let hears = tags.subscribe_diffs(move |diff| {
-            if matches!(diff, MapDiff::Initial { .. }) || !armed.swap(false, Ordering::SeqCst) {
-                return;
-            }
-            match last {
-                MEventType::DEL => writes.del(&tag("t")).unwrap(),
-                MEventType::SET => writes.set(&tag("t")).unwrap(),
-            }
+    let run = Run::new("derived-first");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    for round in 0..rounds(400) {
+        let meet = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                meet.wait();
+                server.set(&tag("t")).unwrap();
+            });
+            meet.wait();
+            server.del(&tag("t")).unwrap();
         });
-        match last {
-            MEventType::DEL => server.set(&tag("t")).unwrap(),
-            MEventType::SET => server.del(&tag("t")).unwrap(),
-        }
-        assert_eq!(tallies(server), expected);
-        drop(hears);
-        run.ends_with(&[]);
+        let tags = server.registry.get_or_create("Tag").snapshot();
+        let expected: Vec<_> = tags.into_iter().map(|(id, _)| id.to_string()).collect();
+        assert_eq!(tallies(server), expected, "round {round}");
     }
+    run.ends_with(&[]);
+}
+
+// A row that changes its room, or its owner.
+
+/// A room opens and is about to remove a piece whose tag is gone. Just then
+/// somebody gives the piece another tag and another room.
+#[test]
+fn a_row_that_is_written_elsewhere_as_its_room_opens_is_not_removed() {
+    let run = Run::new("written-elsewhere");
+    let server = &run.server;
+    for name in ["r", "q"] {
+        server.set(&room(name)).unwrap();
+    }
+    server.set(&tag("elsewhere")).unwrap();
+    server.set(&tag("stays")).unwrap();
+    server.set(&piece("piece", "elsewhere")).unwrap();
+    server.del(&room("r")).unwrap();
+    closes_for_good();
+    server.del(&tag("elsewhere")).unwrap();
+    let (enters, release) = stops("Piece", "elsewhere");
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.set(&room("r")).unwrap());
+        enters.recv_timeout(LIMIT).unwrap();
+        let moved = Piece {
+            room: "q".into(),
+            ..piece("piece", "stays")
+        };
+        server.set(&moved).unwrap();
+        release.send(()).unwrap();
+    });
+    assert_eq!(shown(server, "r"), Vec::<String>::new());
+    assert_eq!(shown(server, "q"), ["piece"]);
+    let run = run.restart();
+    assert_eq!(shown(&run.server, "q"), ["piece"]);
+    run.ends_with(&[]);
+}
+
+/// The removal of a sheet takes it off the list of its binder in memory. The
+/// disk keeps the list, so a sheet that is made again has an owner there. A
+/// room that opens or is built again goes by the disk.
+#[test]
+fn a_sheet_that_is_made_again_keeps_its_owner() {
+    let run = Run::new("sheet-again");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    server.set(&tag("t")).unwrap();
+    server.set(&sheet("sheet")).unwrap();
+    server.set(&binder("binder", "t", &["sheet"])).unwrap();
+    server.del(&sheet("sheet")).unwrap();
+    server.set(&sheet("sheet")).unwrap();
+    crash(server);
+    rebuilt(server);
+    assert_eq!(shown(server, "r"), ["binder", "sheet"]);
+    server.del(&sheet("sheet")).unwrap();
+    server.set(&sheet("sheet")).unwrap();
+    server.del(&room("r")).unwrap();
+    closes_for_good();
+    server.set(&room("r")).unwrap();
+    run.ends_with(&["binder", "sheet"]);
+}
+
+/// A binder changes its room while a sheet on its list is removed in the first
+/// one. The list is not put back there.
+#[test]
+fn a_binder_that_moves_while_its_sheet_goes_is_in_one_room() {
+    let run = Run::new("binder-moves");
+    let server = &run.server;
+    for name in ["r", "q"] {
+        server.set(&room(name)).unwrap();
+    }
+    server.set(&tag("t")).unwrap();
+    for round in 0..rounds(400) {
+        server.set(&sheet("sheet")).unwrap();
+        let here = binder("binder", "t", &["sheet"]);
+        server.set(&here).unwrap();
+        let meet = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                meet.wait();
+                server.del(&sheet("sheet")).unwrap();
+            });
+            meet.wait();
+            let moved = Binder {
+                room: "q".into(),
+                ..here
+            };
+            server.set(&moved).unwrap();
+        });
+        assert_eq!(shown(server, "r"), Vec::<String>::new(), "round {round}");
+        assert_eq!(shown(server, "q"), ["binder"], "round {round}");
+    }
+    run.ends_with(&[]);
 }
 
 // A room that crashed.
@@ -872,7 +1025,7 @@ fn a_room_that_is_built_again_shows_what_a_start_shows() {
 /// is built instead, and the command ends.
 #[test]
 fn a_removal_that_meets_a_crashed_room_reaches_the_one_that_replaces_it() {
-    for round in 0..5 {
+    for round in 0..rounds(5) {
         let run = Run::new(&format!("crash-derives-{round}"));
         let server = &run.server;
         fill(server);

@@ -36,9 +36,27 @@
 //! taken out right after, on the thread that wrote. Only a write made from the
 //! wave of a partition or of root leaves that to another thread.
 //!
-//! A shared row that is removed while a partition is closed does not take the
-//! rows with it that belong to it and wait for that partition. They are on the
-//! disk too. A start with the partition open removes them.
+//! Rows that wait are in no store, so no removal of a shared row finds them.
+//! An opening makes up for that. It applies the check of a start to the rows
+//! that the partition starts with, before anybody can see them there: one that
+//! belongs to a row that is not there is removed, in memory and on the disk,
+//! and what belongs to it too. A routed row that waits is checked in the same
+//! way before it comes to an open partition. A partition that opens again before
+//! it has closed can still have written meanwhile, so all its rows are checked
+//! once more behind what it had left to apply. The same is done with one that is
+//! built again after a crash. While a log is read nothing is checked, since a
+//! parent can be further on in it. The start does that once it is through, also
+//! for the rows that wait.
+//!
+//! The end of a partition is not the end of its rows. But the row that opened
+//! it is a row like any other. When that is removed, the rows that belong to
+//! it by `belongs_to`, `ensure_for` or a cascading edge are removed as well,
+//! and what these own, also when their partition is closed already. What the
+//! partition still writes until it has closed goes in the same way. Rows with
+//! no such relation wait until the partition opens again. Such removals are
+//! logged and are a part of the command that set them off. They name no user
+//! and no transaction, as all that a shared write derives in a partition. No
+//! saga hears of a row that was removed while no partition showed it.
 //!
 //! # Writes
 //!
@@ -128,6 +146,11 @@
 //! admitted state (including startup-loaded rows and writes still in transit),
 //! restarts registered partition services and reopens watched client
 //! subscriptions. Recovery does not persist or emit the restored rows again.
+//!
+//! What a shared write was still to derive in the failed partition is derived
+//! in the one that replaces it. Nobody runs what else was left to do there. Its
+//! rows are known without it, so it is let go, and the commands that it was a
+//! part of end. They end too when no partition replaces the failed one.
 //!
 //! There are three automatic rebuild attempts, with exponential backoff. The
 //! budget resets after 30 seconds of healthy operation, not on every rebuild,
