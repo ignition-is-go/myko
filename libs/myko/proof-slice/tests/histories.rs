@@ -24,8 +24,18 @@
 //! changes but for a removal or a fork, or for a later version when an earlier
 //! copy of the same one is known.
 //!
+//! A history has two roots, and an entry under one names entries of the
+//! other. A removal names one as what it removes and as the last entry it
+//! leaves of a chain. A receipt names one as the head of a chain, and any
+//! entry names one as the entry before it. So each root is also compared
+//! with itself alone, which is the set without the entries of other roots.
+//! Every entry of the root stands the same there.
+//!
 //! `MYKO_HISTORIES` sets how many histories run, and `MYKO_HISTORY_THREADS`
-//! on how many threads.
+//! on how many threads. `MYKO_HISTORY_FROM` sets the number of the first. A
+//! number names a history of this form of the generator alone. With
+//! `MYKO_HISTORY_SHRINK` set, a history where the function and [`mod@plain`]
+//! disagree is also printed as the smallest part that keeps both answers.
 
 #![allow(clippy::panic_in_result_fn)]
 
@@ -138,6 +148,8 @@ struct Made {
     name: String,
     entry: Entry,
     key: PublicKey,
+    /// The root it lies under, by place.
+    root: usize,
 }
 
 struct History {
@@ -246,13 +258,53 @@ impl History {
             .or_insert_with(|| vec![Vec::new()]);
         let chosen = dice.below(branches.len());
         // Now and then a later build writes it in a form of its own, or it is
-        // garbage.
+        // garbage, or it says that it comes after an entry of the other root.
         let (edit, name): (Option<Rewrite>, _) = match dice.below(100) {
             0..=2 => (Some(renew), format!("{name}, in a later form")),
             3..=4 => (Some(garble), format!("{name}, as garbage")),
+            5..=7 => {
+                if let Some(before) = self.elsewhere(dice, root) {
+                    return self.sign_across((by, root), &before, content, &name);
+                }
+                (None, name)
+            }
             _ => (None, name),
         };
         self.sign_on(chosen, (by, root), content, name, edit)
+    }
+
+    /// A random entry that lies under the other root.
+    fn elsewhere(&self, dice: &mut Dice, root: usize) -> Option<Entry> {
+        let there: Vec<&Made> = self.made.iter().filter(|made| made.root != root).collect();
+        there
+            .get(dice.below(there.len()))
+            .map(|made| made.entry.clone())
+    }
+
+    /// Signs `content` in a chain under one root, as the entry after `before`,
+    /// which lies under the other. No branch of the chain goes on from it.
+    fn sign_across(
+        &mut self,
+        (by, root): (usize, usize),
+        before: &Entry,
+        content: &Content,
+        name: &str,
+    ) -> Outcome<Entry> {
+        let who = self.who(by)?;
+        let key = self.w.mesh.key(who)?.public();
+        let crossed = ChainHead {
+            chain: ChainId::of(&key, &self.root(root)),
+            ..head_of(before)?
+        };
+        let place = Place::Next(Link::after(&crossed).ok_or("the chain is full")?);
+        let entry = self.w.mesh.forge_at(who, place, content)?;
+        self.made.push(Made {
+            name: format!("{name}, after an entry of the other root"),
+            entry: entry.clone(),
+            key,
+            root,
+        });
+        Ok(entry)
     }
 
     /// Signs `content` at the end of one branch of a chain.
@@ -285,6 +337,7 @@ impl History {
             name,
             entry: entry.clone(),
             key,
+            root,
         });
         Ok(entry)
     }
@@ -690,12 +743,25 @@ impl History {
 
     fn remove(&mut self, dice: &mut Dice, step: usize) -> Outcome {
         // What is removed: a statement most times, an acceptance or an
-        // earlier removal sometimes.
-        let (target, root, by) = match dice.below(10) {
-            0 if !self.acceptances.is_empty() => (dice.pick(&self.acceptances)?, LENT, BORROWER),
-            1 if !self.removals.is_empty() => {
+        // earlier removal sometimes, and now and then an entry of the other
+        // root, which is no statement under this one.
+        let far = [PROJECT, LENT].map(|root| self.elsewhere(dice, root));
+        let (target, root, by) = match (dice.below(10), far) {
+            (0, _) if !self.acceptances.is_empty() => {
+                (dice.pick(&self.acceptances)?, LENT, BORROWER)
+            }
+            (1, _) if !self.removals.is_empty() => {
                 let (removal, root) = dice.pick(&self.removals)?;
                 (removal, root, dice.pick(&VOTERS)?)
+            }
+            (2, [Some(far), _]) if dice.chance(50) => (far, PROJECT, Self::stater(dice)?),
+            (2, [_, Some(far)]) => {
+                let by = if dice.chance(70) {
+                    BORROWER
+                } else {
+                    dice.pick(&VOTERS)?
+                };
+                (far, LENT, by)
             }
             _ => {
                 let stated = dice.pick(&self.statements)?;
@@ -726,6 +792,12 @@ impl History {
                 12..=19 => {
                     if let Ok(other) = dice.pick(&self.made) {
                         head.entry = other.entry.header().id();
+                    }
+                }
+                // The id of an entry of the other root.
+                20..=25 => {
+                    if let Some(other) = self.elsewhere(dice, root) {
+                        head.entry = other.header().id();
                     }
                 }
                 _ => {}
@@ -772,8 +844,14 @@ impl History {
         for writer in writers {
             if writer != by
                 && dice.chance(70)
-                && let Some(head) = self.head_in(dice, (writer, root))
+                && let Some(mut head) = self.head_in(dice, (writer, root))
             {
+                // The id of an entry of the other root, which covers nothing.
+                if dice.chance(6)
+                    && let Some(other) = self.elsewhere(dice, root)
+                {
+                    head.entry = other.header().id();
+                }
                 heads.push(head);
             }
         }
@@ -1216,6 +1294,69 @@ fn check_level(w: &World, at: Who) -> Outcome {
     }
 }
 
+/// Every entry of a history whole, with the foundings that each node was
+/// handed before it began.
+fn whole_set(w: &World, holder: Who, entries: &[Made]) -> Outcome<Vec<Durable>> {
+    let mut set: Vec<Durable> = entries.iter().map(durable).collect::<Outcome<_>>()?;
+    let generated: BTreeSet<EntryId> = entries
+        .iter()
+        .map(|made| made.entry.header().id())
+        .collect();
+    for record in w.mesh.node(holder)?.journal().records() {
+        if !generated.contains(&record.header().id()) {
+            set.push(record.durable().clone());
+        }
+    }
+    Ok(set)
+}
+
+/// Where an entry stands otherwise in `set` than beside its own root alone,
+/// or where the plain rule answers otherwise there.
+///
+/// Its own root alone is the set without the entries of other roots. A
+/// founding stays, since a root names its owner, a lender and a person by
+/// theirs. The plain forms are compared. An entry that names a statement of
+/// another root is refused where that is held and waits where it is not, and
+/// neither is shown.
+fn apart(set: &[Durable], now: WallTime) -> Vec<String> {
+    let roots: BTreeMap<ChainId, Root> = set
+        .iter()
+        .filter_map(|durable| Some((durable.header().chain(), durable.header().opening()?.1)))
+        .collect();
+    let under = |durable: &Durable, root: Root| roots.get(&durable.header().chain()) == Some(&root);
+    let together = standing(set.iter(), now);
+    let mut failures = Vec::new();
+    for root in roots.values().copied().collect::<BTreeSet<Root>>() {
+        let alone: Vec<Durable> = set
+            .iter()
+            .filter(|durable| under(durable, root) || durable.header().founds().is_some())
+            .cloned()
+            .collect();
+        let stands = standing(alone.iter(), now);
+        for id in alone
+            .iter()
+            .filter(|durable| under(durable, root))
+            .map(|durable| durable.header().id())
+        {
+            let (beside, apart) = (
+                together.get(&id).map(Plain::of),
+                stands.get(&id).map(Plain::of),
+            );
+            if beside != apart {
+                failures.push(format!(
+                    "{id}: {beside:?} beside other roots, and {apart:?} without them"
+                ));
+            }
+        }
+        for (id, (plainly, function)) in disagreed(&alone, now) {
+            failures.push(format!(
+                "{id}, without other roots: plainly {plainly:?}, and the function {function:?}"
+            ));
+        }
+    }
+    failures
+}
+
 /// Where a node that holds every entry whole answers anything but the
 /// standing function, or the function anything but its plain form.
 fn against_the_functions(
@@ -1228,19 +1369,10 @@ fn against_the_functions(
     let mut failures = Vec::new();
     // The standing function, on the whole set. No node computed it, and
     // it has no order.
-    let mut set: Vec<Durable> = entries.iter().map(durable).collect::<Outcome<_>>()?;
-    let mut generated: BTreeSet<EntryId> = BTreeSet::new();
-    for made in entries {
-        generated.insert(made.entry.header().id());
-    }
-    // The foundings every node was handed before the history began.
-    for record in w.mesh.node(first)?.journal().records() {
-        if !generated.contains(&record.header().id()) {
-            set.push(record.durable().clone());
-        }
-    }
+    let set = whole_set(w, first, entries)?;
     let expected = standing(set.iter(), w.mesh.now());
     let plainly = plain(set.iter(), w.mesh.now());
+    failures.extend(apart(&set, w.mesh.now()));
     for made in entries {
         let id = made.entry.header().id();
         // The function leaves out an entry of a chain whose first entry is
@@ -1302,6 +1434,84 @@ fn one_by_one(w: &World, node: Who, entries: &[Made], dice: &mut Dice) -> Outcom
     Ok(arrivals)
 }
 
+/// The entries of `set` that the standing function and its plain form answer
+/// differently for, each with both answers.
+fn disagreed(set: &[Durable], now: WallTime) -> BTreeMap<EntryId, (Option<Plain>, Plain)> {
+    let plainly = plain(set.iter(), now);
+    standing(set.iter(), now)
+        .iter()
+        .map(|(id, standing)| (*id, (plainly.get(id).copied(), Plain::of(standing))))
+        .filter(|(_, (plainly, function))| *plainly != Some(*function))
+        .collect()
+}
+
+/// The smallest part of `set` that keeps the two answers `pair` about `about`.
+/// An entry held as a header is held whole where that keeps them too.
+fn shrink(
+    mut set: Vec<Durable>,
+    now: WallTime,
+    about: EntryId,
+    pair: (Option<Plain>, Plain),
+    entries: &[Made],
+) -> Outcome<Vec<Durable>> {
+    let keeps = |set: &[Durable]| disagreed(set, now).get(&about) == Some(&pair);
+    loop {
+        let before = set.clone();
+        let mut at = 0;
+        while at < set.len() {
+            let mut less = set.clone();
+            less.remove(at);
+            if keeps(&less) {
+                set = less;
+            } else {
+                at = at.saturating_add(1);
+            }
+        }
+        for at in 0..set.len() {
+            let held = set.get(at).ok_or("an entry")?;
+            let id = held.header().id();
+            let made = entries.iter().find(|made| made.entry.header().id() == id);
+            if let (Delivery::Withheld(_), Some(made)) = (held.delivery(), made) {
+                let mut whole = set.clone();
+                *whole.get_mut(at).ok_or("an entry")? = durable(made)?;
+                if keeps(&whole) {
+                    set = whole;
+                }
+            }
+        }
+        if set == before {
+            return Ok(set);
+        }
+    }
+}
+
+/// Prints, for each entry of `set` that the standing function and its plain
+/// form answer differently for, the smallest part of `set` that keeps both
+/// answers.
+fn print_shrunk(label: &str, set: &[Durable], now: WallTime, entries: &[Made]) -> Outcome {
+    for (about, pair) in disagreed(set, now) {
+        println!("shrunk, {label}, clock {}, about {about}: {pair:?}", now.0);
+        for durable in shrink(set.to_vec(), now, about, pair, entries)? {
+            let header = durable.header();
+            let name = entries
+                .iter()
+                .find(|made| made.entry.header().id() == header.id())
+                .map_or("a founding", |made| made.name.as_str());
+            let form = match durable.delivery() {
+                Delivery::Full(_) => "whole",
+                Delivery::Withheld(_) => "header",
+            };
+            println!(
+                "  {form}: {name} = {} at {:?} of {}",
+                header.id(),
+                header.number().map(Sequence::get),
+                header.chain()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Runs one history. An error names what disagreed.
 fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     let mut dice = Dice(seed);
@@ -1358,7 +1568,9 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
         tally,
     )?;
     let on_disk = w.mesh.snapshot(*partial)?;
-    let expected = plain(on_disk.records().map(Record::durable), w.mesh.now());
+    let disk: Vec<Durable> = on_disk.records().map(Record::durable).cloned().collect();
+    failures.extend(apart(&disk, w.mesh.now()));
+    let expected = plain(disk.iter(), w.mesh.now());
     for (id, expected) in expected {
         let node = w.mesh.node(*partial)?.standing_of(&id)?;
         if node.as_ref().map(Plain::of) != Some(expected) {
@@ -1377,6 +1589,14 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     tally.histories = tally.histories.saturating_add(1);
     if failures.is_empty() {
         return Ok(());
+    }
+    if std::env::var_os("MYKO_HISTORY_SHRINK").is_some() {
+        for (label, set) in [
+            ("the whole set", whole_set(&w, *one, &entries)?),
+            ("the disk with headers", disk),
+        ] {
+            print_shrunk(label, &set, w.mesh.now(), &entries)?;
+        }
     }
     let listed: Vec<String> = entries
         .iter()

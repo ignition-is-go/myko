@@ -92,6 +92,8 @@ impl History {
                 // Small enough at times that most messages go in parts.
                 frame_bytes: dice.pick(&[2000, 8 << 20])?,
                 ahead_bytes: dice.pick(&[400, 3000, 262_144])?,
+                // So small at times that all else comes between two slices.
+                serve_work: dice.pick(&[1, 20, 300, 0])?,
                 ..options()
             };
             net.add(name, options)?;

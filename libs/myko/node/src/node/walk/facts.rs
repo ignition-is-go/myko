@@ -37,6 +37,11 @@ pub struct Labels {
 pub struct Label<T>(pub Option<T>);
 
 impl Labels {
+    /// The headers of which it is known what they change.
+    pub const fn known(&self) -> &Spots {
+        &self.known
+    }
+
     fn knows(&self, kept: &Kept, fork: Option<Sequence>) -> bool {
         if fork.is_none_or(|fork| kept.number < fork) {
             self.known.run_end(&kept.chain, kept.number).is_some()
@@ -124,28 +129,6 @@ impl Facts<'_> {
     pub fn spots(&self) -> Vec<&Spots> {
         let labeled = self.labels.map(|labels| &labels.known);
         self.outside.iter().copied().chain(labeled).collect()
-    }
-
-    /// Whether the header `kept` is known to be outside the part.
-    pub fn is_outside(&self, kept: &Kept, fork: Option<Sequence>) -> bool {
-        let is_noted = self.outside.iter().any(|spots| {
-            if fork.is_none_or(|fork| kept.number < fork) {
-                spots.run_end(&kept.chain, kept.number).is_some()
-            } else {
-                spots.has_id(&kept.id)
-            }
-        });
-        is_noted
-            || self
-                .labels
-                .and_then(|labels| labels.label(kept, fork))
-                .is_some_and(|label| {
-                    label.0.is_none_or(|placing| {
-                        self.entities
-                            .as_ref()
-                            .is_some_and(|entities| !entities.contains(&placing.entity))
-                    })
-                })
     }
 }
 
