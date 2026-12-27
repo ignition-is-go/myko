@@ -1166,10 +1166,21 @@ fn collect_bulk_target_actions(
     removals: &mut Vec<Arc<str>>,
 ) {
     match diff {
-        // Bulk installation hydrates the referenced IDs directly after the
-        // subscription is live. Scanning the entire store here made dense
-        // graph views pay for every unrelated entity before doing that work.
-        hyphae::MapDiff::Initial { .. } => {}
+        // The first one comes before the guard is held. Bulk installation
+        // hydrates the referenced IDs directly after the subscription is
+        // live. Scanning the entire store here made dense graph views pay for
+        // every unrelated entity before doing that work.
+        hyphae::MapDiff::Initial { .. } if state.bulk_target_guard.is_none() => {}
+        // A later one replaces all rows of the store.
+        hyphae::MapDiff::Initial { entries } => {
+            let mut gone = state.targets.keys().cloned().collect::<HashSet<_>>();
+            for (key, value) in entries.iter() {
+                if gone.remove(key) {
+                    upserts.push((key.clone(), value.clone()));
+                }
+            }
+            removals.extend(gone);
+        }
         hyphae::MapDiff::Insert { key, value }
         | hyphae::MapDiff::Update {
             key,
@@ -1267,13 +1278,15 @@ fn install_bulk_target_subscription(
             Vec::new()
         }
     };
-    let entries = target_ids
-        .into_iter()
-        .filter_map(|target_id| store.get_value(&target_id).map(|value| (target_id, value)))
-        .collect::<Vec<_>>();
-    if !entries.is_empty() {
-        output_for_hydration.insert_many(entries);
+    let mut entries = Vec::new();
+    let mut gone = Vec::new();
+    for target_id in target_ids {
+        match store.get_value(&target_id) {
+            Some(value) => entries.push((target_id, value)),
+            None => gone.push(target_id),
+        }
     }
+    apply_related_output_actions(&output_for_hydration, gone, entries);
     drop(guard);
 }
 
@@ -7045,6 +7058,17 @@ mod tests {
 
         assert!(context.del(&edges[0]).is_ok());
         assert_eq!(view.snapshot().len(), neighbors.len().saturating_sub(2));
+
+        // A store can lose all its rows in one change, which names none.
+        article_store.apply_diff_owned(hyphae::MapDiff::Initial {
+            entries: vec![(neighbors[2].id(), Arc::new(neighbors[2].clone()))],
+        });
+        let left: Vec<_> = view.snapshot().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(left, [neighbors[2].id()]);
+        article_store.apply_diff_owned(hyphae::MapDiff::Initial {
+            entries: Vec::new(),
+        });
+        assert!(view.snapshot().is_empty());
     }
 
     #[test]
