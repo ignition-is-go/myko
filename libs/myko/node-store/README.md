@@ -43,11 +43,27 @@ A type says its kind in `#[myko_item]`. `myko::item::kind` has the rules.
 | Kind | What this store does with its rows |
 |---|---|
 | `local`, and a type that says nothing | Stores them under the private root of the node. |
-| `shared(root)`, `shared(below = field)` | The same for now. No row leaves the node. The start logs them, and `Status::not_shared` counts them. |
+| `shared(root)` | Founds a root for the row with its first write, and stores the row under it. |
+| `shared(below = field)` | Stores the row under the root of the row that the field names. |
 | `transient` | Never gets one. A server hands no write of a transient type to its default store, and this store refuses one that an override brings. |
 
 The principal that a first start founds is the private root. A folder that was
 made before types had kinds keeps every row where it is.
+
+A row keeps its root for good, also once it is removed. So:
+
+- A write below a parent that the store does not have is refused when it is
+  made, with the reason. A batch can name a child before its parent.
+- A write that names a parent under another root is refused. Remove the row and
+  write a new one.
+- A row of a shared type that an earlier build stored under the private root
+  stays there, and so does what is written below it. `Status::not_shared`
+  counts these rows.
+- The store writes nothing under a root that another principal owns.
+
+A command that writes under several roots is one command. Its entries reach the
+disk in one commit, a crash shows it as one interrupted command, and one undo
+takes all of it back. No row leaves the node yet.
 
 When a type becomes transient, the rows that an earlier build stored stay in
 the journal. The server does not get them, the log and the health say how many
@@ -120,8 +136,7 @@ A removed row that this build does not read as it was is left out, with a line
 in the log that names it. The start then removes what belonged to it as it does
 for any row that is not there, and not as a part of the command. So an undo with
 a later build brings back the row alone. What belonged to it is still in the
-journal, and somebody has to look for it there. The same is so for every removed
-row while the journal has changes of another node.
+journal, and somebody has to look for it there.
 
 A change that comes from no command and can write more than one row is such a
 command too. It is called `DEL` or `SET` and the type, such as `DEL Machine`.
@@ -174,6 +189,12 @@ the way of an undo like any other change.
 A change of another user is in the way of an undo when it came after the
 transaction's first change of the row. A change of the same user is in the way
 when it came after the last one.
+
+"After" is the order in which this node stored its entries, of every root and
+of every node. The journal keeps that order with the entries, so an index that
+is made again says the same. An undo takes back what its person wrote through
+this node. What another node wrote is in nobody's history here, and is in the
+way of an undo when this node stored it later, also when the value is the same.
 
 When the right that a change was written under is withdrawn, the change is no
 part of the history. It is in the way of no undo, and no undo puts its value
