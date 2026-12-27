@@ -118,7 +118,7 @@ pub enum Origin {
 }
 
 /// What a change that comes from no command is called when it is listed.
-fn name_of(items: &[Arc<dyn AnyItem>], change: MEventType) -> Arc<str> {
+pub(super) fn name_of(items: &[Arc<dyn AnyItem>], change: MEventType) -> Arc<str> {
     let ty = items.first().map_or("nothing", |item| item.entity_type());
     match change {
         MEventType::SET => format!("SET {ty}"),
@@ -785,6 +785,16 @@ impl MykoServerContext {
         }
     }
 
+    /// Whether the row is where this context is. The row is held.
+    fn is_placed_here(&self, item: &Arc<dyn AnyItem>) -> bool {
+        self.home
+            .as_ref()
+            .zip(self.partitions())
+            .is_none_or(|(home, partitions)| {
+                partitions.is_at(&home.key, item.entity_type(), &item.id())
+            })
+    }
+
     /// Put `row` in this partition's store, or take the row of `id` out of it,
     /// without a write: nothing is stored and no relationship runs. `is_so` is
     /// asked while the row is held.
@@ -838,6 +848,40 @@ impl MykoServerContext {
     #[must_use]
     pub fn exists_unloaded(&self, entity_type: &str, id: &str) -> bool {
         self.registry.unloaded().has(entity_type, id)
+    }
+
+    /// Whether there is such a row: in memory, in any partition or waiting for
+    /// one, or not loaded.
+    pub(crate) fn is_anywhere(&self, entity_type: &str, id: &Arc<str>) -> bool {
+        self.partitions()
+            .filter(|partitions| partitions.is_partitioned(entity_type))
+            .map_or_else(
+                || {
+                    self.registry
+                        .owner(entity_type)
+                        .one_row(entity_type, id)
+                        .is_some()
+                },
+                |partitions| partitions.has_row(entity_type, id),
+            )
+            || self.exists_unloaded(entity_type, id)
+    }
+
+    /// Every loaded row of a type, in any partition and waiting for one.
+    pub(crate) fn rows_anywhere(&self, entity_type: &str) -> Vec<Arc<dyn AnyItem>> {
+        self.partitions()
+            .filter(|partitions| partitions.is_partitioned(entity_type))
+            .map_or_else(
+                || {
+                    let store = self.registry.get_or_create(entity_type);
+                    store.snapshot().into_iter().map(|(_, row)| row).collect()
+                },
+                |partitions| partitions.rows_of(entity_type),
+            )
+    }
+
+    pub(crate) const fn relations(&self) -> &Arc<super::RelationshipManager> {
+        &self.relationship_manager
     }
 
     /// How many rows exist that this server did not load, by type and by
@@ -1882,7 +1926,8 @@ impl MykoServerContext {
             && self.home.is_none()
             && let Some(partitions) = self.partitions()
         {
-            partitions.shared_write_applied(&[item], MEventType::DEL, false);
+            let is_past = matches!(origin, Origin::Replay);
+            partitions.shared_write_applied(&[item], MEventType::DEL, false, is_past);
         }
 
         tracing::trace!("Published DEL {}:{}", entity_type, id);
@@ -3167,7 +3212,7 @@ impl MykoServerContext {
     /// as a command with this `name`. A store that answers wait for then keeps
     /// it whole, or lists it after a crash. When the `writer` is a person, they
     /// can undo it. Inside a command it is a part of that one.
-    fn as_command<R>(
+    pub(crate) fn as_command<R>(
         &self,
         writer: &WriteAuthority,
         name: Arc<str>,
@@ -3297,6 +3342,40 @@ impl MykoServerContext {
             self.placed_here(item, change, true);
         }
         queue(admitted);
+        drop(held);
+        Ok(())
+    }
+
+    /// [`admit`](Self::admit) for the removal of `rows` that no store shows,
+    /// since their partition is not open. Those for which `is_so` says no once
+    /// the rows are held stay. It is a cascade, so it is validated and stored
+    /// as one.
+    pub(crate) fn admit_removal(
+        &self,
+        rows: &[Arc<dyn AnyItem>],
+        is_so: impl Fn(&Arc<dyn AnyItem>) -> bool,
+        queue: impl FnOnce(Vec<Arc<dyn AnyItem>>, Origin),
+    ) -> Result<(), PersistError> {
+        let before = |row: &Arc<dyn AnyItem>| Some(Arc::clone(row));
+        if self.rewrite_plan(&[], rows, Origin::Cascade)?.is_some() {
+            return Err(PersistError {
+                entity_type: Arc::from(rows.first().map_or("mutation", |row| row.entity_type())),
+                message: "a rewriter would change the removal of a row whose partition is not open"
+                    .into(),
+            });
+        }
+        self.validate_plan_over(&[], rows, Some(&before))?;
+        let mut handed = self.make_first(rows.iter().map(|row| (row, MEventType::DEL)));
+        let held = self.hold_rows(rows.iter());
+        let rows: Vec<_> = rows.iter().filter(|row| is_so(row)).cloned().collect();
+        handed.retain(|made| is_so(&made.item));
+        self.hand_over_first(handed, before)?;
+        for row in &rows {
+            if !self.hands_over_first(row.entity_type()) {
+                self.persist_mutation(row, MEventType::DEL, Some(row))?;
+            }
+        }
+        queue(rows, Origin::Admitted);
         drop(held);
         Ok(())
     }
@@ -3736,6 +3815,12 @@ impl MykoServerContext {
             // Memory never shows it, so nobody hears of it.
             return Ok(());
         }
+        // Made from what memory showed before the row was held. It can be in
+        // another partition by now, and is not brought back.
+        let is_fixup = matches!(origin, Origin::RelationshipFixup);
+        if is_fixup && !self.is_placed_here(&item) {
+            return Ok(());
+        }
         let old = self.canonical_item(item.as_ref());
         let mut graph_cascades = Vec::new();
         if let Some(graph) = coordinated_graph {
@@ -3779,7 +3864,10 @@ impl MykoServerContext {
             } else {
                 Ok(())
             };
+            // A fixup is not stored, so what waits for a partition stays as the
+            // store has it.
             if persist_result.is_ok()
+                && !is_fixup
                 && !matches!(origin, Origin::Admitted)
                 && arrival == Arrival::Direct
             {
@@ -4434,7 +4522,8 @@ impl MykoServerContext {
         if self.home.is_none()
             && let Some(partitions) = self.partitions()
         {
-            partitions.shared_write_applied(items, change, origin.should_cascade(change));
+            let is_past = matches!(origin, Origin::Replay);
+            partitions.shared_write_applied(items, change, origin.should_cascade(change), is_past);
         }
 
         Ok(())
@@ -4712,6 +4801,9 @@ impl MykoServerContext {
                             let _scope = ctx.restore_operation(delete.record.provenance.clone());
                             ctx.derive_relations(std::slice::from_ref(&item), MEventType::DEL)
                         });
+                    if is_shared && let Some(partitions) = self.partitions() {
+                        partitions.remove_what_waited_for(&item);
+                    }
                 });
                 done?;
             }

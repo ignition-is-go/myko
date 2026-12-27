@@ -19,9 +19,7 @@ use std::{
 
 use dashmap::DashMap;
 
-use super::{
-    Arc, AtomicU64, Item, MEventType, Mutex, Ordering, PartitionKey, Partitions, Weak,
-};
+use super::{Arc, AtomicU64, Item, MEventType, Mutex, Ordering, PartitionKey, Partitions, Weak};
 
 type RowKey = (&'static str, Arc<str>);
 
@@ -58,7 +56,9 @@ impl Whereabouts {
     }
 
     fn next_version(&self) -> u64 {
-        self.versions.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+        self.versions
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
     }
 
     fn on_shelf<R>(&self, named: &Named, change: impl FnOnce(&mut Shelf) -> R) -> R {
@@ -126,6 +126,17 @@ impl Whereabouts {
         before
     }
 
+    /// Whether `item` is the newest row of its id and names this partition.
+    pub(super) fn is_newest(&self, named: &Named, item: &Item) -> bool {
+        self.shelves.get(named).is_some_and(|shelf| {
+            shelf
+                .lock()
+                .rows
+                .get(&(item.entity_type(), item.id()))
+                .is_some_and(|newest| Arc::ptr_eq(newest, item))
+        })
+    }
+
     /// The partition that the row is in, or that it waits for. `None` when
     /// there is no such row, `Some(None)` when it names no partition.
     pub(super) fn place_of(&self, entity_type: &str, id: &str) -> Option<Named> {
@@ -150,40 +161,32 @@ impl Whereabouts {
     }
 }
 
-/// A row that has another place now, and the partition that still shows it.
-struct Moved {
-    partitions: Weak<Partitions>,
-    from: PartitionKey,
-    entity_type: &'static str,
-    id: Arc<str>,
+/// What a write leaves to do once its thread holds nothing of it any more.
+pub(super) enum Later {
+    /// The row has another place now, and `from` still shows it.
+    TakeOut {
+        from: PartitionKey,
+        entity_type: &'static str,
+        id: Arc<str>,
+    },
+    /// The routes of these rows are to be asked again.
+    AskAgain(BTreeMap<&'static str, Vec<Arc<str>>>),
 }
 
 thread_local! {
-    static MOVED: RefCell<Vec<Moved>> = const { RefCell::new(Vec::new()) };
+    static LATER: RefCell<Vec<(Weak<Partitions>, Later)>> = const { RefCell::new(Vec::new()) };
     static WRITES: ThreadCell<usize> = const { ThreadCell::new(0) };
 }
 
-/// Note that `from` has a copy to take out. The caller holds the row and maybe
-/// more, so it is taken out when the outermost [`Moves`] of this thread ends.
-pub(super) fn moved_from(
-    partitions: Weak<Partitions>,
-    from: PartitionKey,
-    entity_type: &'static str,
-    id: Arc<str>,
-) {
-    MOVED.with(|moved| {
-        moved.borrow_mut().push(Moved {
-            partitions,
-            from,
-            entity_type,
-            id,
-        });
-    });
+/// Do `what` when the outermost [`Moves`] of this thread ends. The caller holds
+/// rows, or keeps a partition from closing.
+pub(super) fn later(partitions: Weak<Partitions>, what: Later) {
+    LATER.with(|later| later.borrow_mut().push((partitions, what)));
 }
 
 /// Stands around everything that writes in a partition. When the outermost one
-/// ends, this thread holds nothing of the write any more, and the copies of the
-/// rows that moved are taken out.
+/// ends, this thread holds nothing of the write any more, and does what is
+/// [`Later`].
 pub(super) struct Moves(());
 
 impl Moves {
@@ -202,9 +205,17 @@ impl Drop for Moves {
         if !is_last {
             return;
         }
-        for moved in MOVED.with(RefCell::take) {
-            if let Some(partitions) = moved.partitions.upgrade() {
-                partitions.take_out(&moved.from, moved.entity_type, &moved.id);
+        for (partitions, what) in LATER.with(RefCell::take) {
+            let Some(partitions) = partitions.upgrade() else {
+                continue;
+            };
+            match what {
+                Later::TakeOut {
+                    from,
+                    entity_type,
+                    id,
+                } => partitions.take_out(&from, entity_type, &id),
+                Later::AskAgain(astray) => partitions.ask_again(astray),
             }
         }
     }

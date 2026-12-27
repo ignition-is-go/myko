@@ -196,7 +196,7 @@ use recovery::Recovery;
 mod transit;
 pub(crate) use transit::{Arrival, Leaves, Transit};
 mod whereabouts;
-use whereabouts::{Moves, Whereabouts};
+use whereabouts::{Later, Moves, Whereabouts};
 
 type Item = Arc<dyn AnyItem>;
 type KeyOf = Arc<dyn Fn(&dyn AnyItem) -> Option<PartitionKey> + Send + Sync>;
@@ -921,6 +921,18 @@ struct Sequence {
 }
 
 impl Sequencer {
+    /// Give out the jobs that nobody will run. Whoever waits for one of them
+    /// goes on.
+    fn give_up(&self) -> VecDeque<Job> {
+        let mut sequence = self.state.lock();
+        let unrun = std::mem::take(&mut sequence.queue);
+        let count = u64::try_from(unrun.len()).unwrap_or(u64::MAX);
+        sequence.applied = sequence.applied.wrapping_add(count);
+        self.turn.notify_all();
+        drop(sequence);
+        unrun
+    }
+
     /// Queue `job` behind every job queued before it. Returns its ticket.
     fn queue(&self, job: Job) -> u64 {
         let mut sequence = self.state.lock();
@@ -998,6 +1010,55 @@ struct Write {
     place: bool,
 }
 
+/// What a shared write derives in a partition. The partition keeps it until it
+/// is done, so that a rebuilt one does what its predecessor did not.
+struct Derivation {
+    items: Vec<Item>,
+    change: MEventType,
+    /// The write opened the partition, which needs its ensured rows first.
+    is_opening: bool,
+    /// The operation that it is a part of.
+    operation: Option<Operation>,
+}
+
+impl Derivation {
+    /// Makes the ensured rows that a partition lacks.
+    fn opening() -> Self {
+        Self {
+            items: Vec::new(),
+            change: MEventType::SET,
+            is_opening: true,
+            operation: Operation::current(),
+        }
+    }
+}
+
+thread_local! {
+    /// How many partitions this thread keeps from closing.
+    static ADMISSIONS: ThreadCell<usize> = const { ThreadCell::new(0) };
+}
+
+/// Keeps a partition from closing, and says whether it takes writes. A close
+/// holds the topology while it waits for all of these, so nobody waits for the
+/// topology while it has one. See [`Partitions::lock_topology`].
+struct Admission<'a> {
+    takes_writes: parking_lot::RwLockReadGuard<'a, bool>,
+}
+
+impl std::ops::Deref for Admission<'_> {
+    type Target = bool;
+
+    fn deref(&self) -> &bool {
+        &self.takes_writes
+    }
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        ADMISSIONS.with(|count| count.set(count.get().saturating_sub(1)));
+    }
+}
+
 /// One open partition.
 pub(crate) struct Partition {
     key: PartitionKey,
@@ -1021,6 +1082,9 @@ pub(crate) struct Partition {
     sent: AtomicU64,
     applied: AtomicU64,
     sequencer: Sequencer,
+    /// What shared writes are still to derive here, in their order.
+    derivations: Mutex<BTreeMap<u64, Derivation>>,
+    next_derivation: AtomicU64,
     /// What each service started here returned, by service, held until the
     /// service stops or this partition is dropped.
     services: Mutex<HashMap<u64, Box<dyn std::any::Any + Send>>>,
@@ -1094,6 +1158,8 @@ impl Partition {
             sent: AtomicU64::new(0),
             applied: AtomicU64::new(0),
             sequencer: Sequencer::default(),
+            derivations: Mutex::default(),
+            next_derivation: AtomicU64::new(0),
             services: Mutex::new(HashMap::new()),
             failure: std::sync::OnceLock::new(),
             turns: AtomicU64::new(0),
@@ -1111,6 +1177,44 @@ impl Partition {
             entity_type: Arc::from(entity_type),
             message: format!("partition {} is closed", self.key),
         }
+    }
+
+    /// Keep this partition from closing. The guard says whether it takes
+    /// writes.
+    fn admission(&self) -> Admission<'_> {
+        let takes_writes = self.admitting.read_recursive();
+        ADMISSIONS.with(|count| count.set(count.get().saturating_add(1)));
+        Admission { takes_writes }
+    }
+
+    /// Whether nothing runs in the domain any more.
+    fn is_over(&self) -> bool {
+        self.domain.is_closed() || self.domain.failure().is_some()
+    }
+
+    /// Drop the jobs that nobody will run, since [the domain is
+    /// over](Self::is_over). A job is a part of the operation that queued it,
+    /// and holds this partition, so a job that stays here keeps both for ever.
+    ///
+    /// Nothing is lost with a job. The rows of a write are known without it,
+    /// and a derivation is kept apart.
+    fn let_go(&self) {
+        let waiting = std::mem::take(&mut *self.waiting.lock());
+        let turns = self.sequencer.give_up();
+        if !waiting.is_empty() || !turns.is_empty() {
+            // The last part of an operation tells its stores.
+            crate::core::off_wave::off_wave(move || drop((waiting, turns)));
+        }
+    }
+
+    /// The partition is over and nothing comes after it.
+    fn end(self: Arc<Self>) {
+        self.let_go();
+        // Releasing a partition's graphs is not its worker's work.
+        crate::core::off_wave::off_wave(move || {
+            drop(self.take_derivations());
+            drop(self);
+        });
     }
 
     /// Apply a write on the calling thread, on this partition's tick.
@@ -1137,7 +1241,7 @@ impl Partition {
         // Held until the write is applied: a close waits for it. A write made
         // on this partition's own domain derives from one it admitted, and
         // the close runs behind it.
-        let admitting = self.admitting.read_recursive();
+        let admitting = self.admission();
         if !*admitting && Domain::current() != self.domain {
             drop(admitting);
             return Err(self.closed(entity_type));
@@ -1176,8 +1280,13 @@ impl Partition {
     /// and [`settle`](Self::settle) the ticket once they are released.
     fn sequence(&self, job: impl FnOnce() + Send + 'static) -> u64 {
         let operation = Operation::current();
-        self.sequencer
-            .queue(Box::new(move || Operation::within(operation, job)))
+        let ticket = self
+            .sequencer
+            .queue(Box::new(move || Operation::within(operation, job)));
+        if self.is_over() {
+            self.let_go();
+        }
+        ticket
     }
 
     /// Run queued jobs through `ticket`: now, or, from root's wave, behind it.
@@ -1239,7 +1348,7 @@ impl Partition {
         provenance: Option<OperationProvenance>,
     ) -> Result<(), PersistError> {
         let _moves = Moves::begin();
-        let admitting = self.admitting.read_recursive();
+        let admitting = self.admission();
         let entity_type = items.first().map_or("mutation", |item| item.entity_type());
         if !*admitting {
             drop(admitting);
@@ -1314,6 +1423,9 @@ impl Partition {
         waiting.push_back(job);
         let ticket = self.queued.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         drop(waiting);
+        if self.is_over() {
+            self.let_go();
+        }
         ticket
     }
 
@@ -1342,16 +1454,64 @@ impl Partition {
     /// Run, here, the relationships a shared write applied in root derives
     /// in this partition. Root admitted the write, so what it derives here
     /// is applied as part of it.
-    fn derive(&self, items: &[Item], change: MEventType, opened: bool) {
+    fn derive(&self, id: u64) {
+        let (items, change, is_opening) = {
+            let derivations = self.derivations.lock();
+            let Some(derivation) = derivations.get(&id) else {
+                return;
+            };
+            let items = derivation.items.clone();
+            (items, derivation.change, derivation.is_opening)
+        };
         let result = self.domain.enter(|| {
-            if opened {
+            if is_opening {
                 self.ctx.ensure_relations()?;
             }
-            self.ctx.derive_relations(items, change)
+            self.ctx.derive_relations(&items, change)
         });
+        // Not when it panics: then the partition is rebuilt, and does it.
+        let done = self.derivations.lock().remove(&id);
+        drop(done);
         if let Err(error) = result {
             self.fail(error);
         }
+    }
+
+    /// The first half of [`derive_later`](Self::derive_later), see
+    /// [`queue`](Self::queue).
+    fn queue_derivation(self: &Arc<Self>, derivation: Derivation) -> u64 {
+        let id = self.next_derivation.fetch_add(1, Ordering::Relaxed);
+        let operation = derivation.operation.clone();
+        self.derivations.lock().insert(id, derivation);
+        let partition = Arc::clone(self);
+        Operation::within(operation, || {
+            self.queue(Box::new(move || partition.derive(id)))
+        })
+    }
+
+    /// Derive here, behind every delivery root has produced so far.
+    fn derive_later(self: &Arc<Self>, derivation: Derivation) {
+        let ticket = self.queue_derivation(derivation);
+        self.dispatch(ticket);
+    }
+
+    /// What was not derived here, for the partition that comes after this one.
+    fn take_derivations(&self) -> Vec<Derivation> {
+        std::mem::take(&mut *self.derivations.lock())
+            .into_values()
+            .collect()
+    }
+
+    /// Nobody rebuilds this partition for now. What is still to be derived is
+    /// no longer a part of the operations that wait for it.
+    fn answer_derivations(&self) {
+        let mut answered = Vec::new();
+        self.derivations.lock().retain(|_, derivation| {
+            answered.extend(derivation.operation.take());
+            // A rebuilt partition makes its ensured rows anyway.
+            derivation.change == MEventType::DEL
+        });
+        drop(answered);
     }
 
     /// What an admitted write derives is validated, persisted and budgeted
@@ -1398,7 +1558,10 @@ impl Partition {
     ///
     /// It can open again before that. Then it goes on as it is, with what it
     /// still has to apply, and this close does nothing.
-    fn close_behind_writes(self: Arc<Self>, partitions: Weak<Partitions>) {
+    ///
+    /// `removed` is the row that opened it, when its removal closes it. What
+    /// the last writes here made that belongs to this row goes with it too.
+    fn close_behind_writes(self: Arc<Self>, partitions: Weak<Partitions>, removed: Option<Item>) {
         let turn = self.turns.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let partition = Arc::clone(&self);
         self.follow(Box::new(move || {
@@ -1413,15 +1576,21 @@ impl Partition {
             // they changed is delivered once the job is done, and a closed
             // domain delivers nothing. So the close is a unit of its own.
             let domain = partition.domain.clone();
+            let operation = Operation::current();
             domain.hand_off(move || {
-                if let Some(partitions) = partitions.upgrade()
+                let partitions = partitions.upgrade();
+                if let Some(partitions) = &partitions
                     && !partitions.has_closed(&partition, turn)
                 {
                     return;
                 }
                 partition.domain.close();
-                // Releasing a partition's graphs is not its worker's work.
-                crate::core::off_wave::off_wave(move || drop(partition));
+                partition.end();
+                if let (Some(partitions), Some(removed)) = (partitions, removed) {
+                    crate::core::off_wave::off_wave(move || {
+                        Operation::within(operation, || partitions.remove_rest_of(&removed));
+                    });
+                }
             });
         }));
     }
@@ -1570,8 +1739,14 @@ pub(crate) struct Partitions {
     /// read on root made from inside one of their waves.
     alive: Mutex<Vec<Weak<Partition>>>,
     placements: HashMap<&'static str, Placements>,
-    /// Serializes opening, closing and re-routing.
+    /// Serializes opening, closing and re-routing. Taken with
+    /// [`lock_topology`](Self::lock_topology).
     topology: Mutex<()>,
+    /// How many shared rows were removed. Counted once root has the removal and
+    /// before the open partitions are told.
+    removals: AtomicU64,
+    /// Whether a row of a partitioned type can be an orphan at all.
+    has_orphans: bool,
     /// These partitions, for a write that lands after the call that sent it.
     this: Weak<Self>,
     /// Live client subscriptions, while the hook reads shared data.
@@ -1683,6 +1858,9 @@ impl Partitions {
                 .filter(|(_, route)| matches!(route, Route::Keyed(_)))
                 .map(|(entity_type, _)| *entity_type),
         );
+        let has_orphans = root
+            .relations()
+            .can_be_orphans(&|entity_type| schema.is_partitioned(entity_type));
         let schema = Arc::new(schema);
         let declared = Arc::clone(&schema);
         root.registry
@@ -1698,6 +1876,8 @@ impl Partitions {
             alive: Mutex::new(Vec::new()),
             placements,
             topology: Mutex::new(()),
+            removals: AtomicU64::new(0),
+            has_orphans,
             this: partitions.clone(),
             watches: Mutex::new(HashMap::new()),
             next_watch: AtomicU64::new(0),
@@ -1999,22 +2179,38 @@ impl Partitions {
         held
     }
 
-    /// The rows of `entity_type` held outside every partition.
-    pub(crate) fn held_of(&self, entity_type: &str) -> Vec<Item> {
-        let mut held = self.whereabouts.waiting(|key| self.open.contains_key(key));
-        held.retain(|row| row.entity_type() == entity_type);
+    /// The rows of `entity_type` in every partition and outside them.
+    pub(crate) fn rows_of(&self, entity_type: &str) -> Vec<Item> {
         if let Some(placements) = self.placements.get(entity_type) {
-            held.extend(
-                placements
-                    .rows
-                    .iter()
-                    .filter_map(|entry| match entry.value() {
-                        Placement::Held(row) => Some(Arc::clone(row)),
-                        _ => None,
-                    }),
-            );
+            let rows = placements.rows.iter();
+            return rows.filter_map(|row| row.row().cloned()).collect();
         }
-        held
+        let mut rows = self.whereabouts.waiting(|_| false);
+        rows.retain(|row| row.entity_type() == entity_type);
+        rows
+    }
+
+    /// The routed rows that are in partition `key` or on their way there.
+    fn routed_to(&self, key: &PartitionKey) -> Vec<Item> {
+        self.placements
+            .values()
+            .flat_map(|placements| &placements.rows)
+            .filter(|placed| placed.value().key() == Some(key))
+            .filter_map(|placed| placed.value().row().cloned())
+            .collect()
+    }
+
+    /// Serialize with every opening, closing and re-routing.
+    ///
+    /// A close waits, while it has this, until nobody keeps the partition from
+    /// closing. So a thread that does must not come here, or the two wait for
+    /// each other. A debug build stops there.
+    fn lock_topology(&self) -> MutexGuard<'_, ()> {
+        debug_assert!(
+            ADMISSIONS.with(ThreadCell::get) == 0,
+            "a thread that keeps a partition from closing must not wait for the topology"
+        );
+        self.topology.lock()
     }
 
     pub(crate) fn get(&self, key: &PartitionKey) -> Option<Arc<Partition>> {
@@ -2045,7 +2241,7 @@ impl Partitions {
     }
 
     /// Whether the row is in partition `key`, or on its way there.
-    fn is_at(&self, key: &PartitionKey, entity_type: &str, id: &Arc<str>) -> bool {
+    pub(crate) fn is_at(&self, key: &PartitionKey, entity_type: &str, id: &Arc<str>) -> bool {
         self.placements.get(entity_type).map_or_else(
             || {
                 self.whereabouts
@@ -2123,7 +2319,13 @@ impl Partitions {
         if let Some(partition) = self.find(&before) {
             partition.transit.overtaken(entity_type, &id);
         }
-        whereabouts::moved_from(self.this.clone(), before, entity_type, id);
+        let from = before;
+        let take_out = Later::TakeOut {
+            from,
+            entity_type,
+            id,
+        };
+        whereabouts::later(self.this.clone(), take_out);
     }
 
     /// Take the copy of a row that has another place now out of `from`. The
@@ -2223,7 +2425,8 @@ impl Partitions {
             }
         }
         if !astray.is_empty() {
-            self.ask_again(astray);
+            let _moves = Moves::begin();
+            whereabouts::later(self.this.clone(), Later::AskAgain(astray));
         }
     }
 
@@ -2233,9 +2436,9 @@ impl Partitions {
         let this = self.this.clone();
         let route = move || {
             if let Some(partitions) = this.upgrade() {
-                let _topology = partitions.topology.lock();
+                let _topology = partitions.lock_topology();
                 for (entity_type, ids) in astray {
-                    partitions.reroute_rows(entity_type, None, Some(ids));
+                    partitions.reroute_checked(entity_type, Some(ids));
                 }
             }
         };
@@ -2250,7 +2453,7 @@ impl Partitions {
     /// Returns the row when the partition is open after all.
     fn keep(&self, named: Option<&PartitionKey>, item: Item, change: MEventType) -> Option<Item> {
         let _moves = Moves::begin();
-        let _topology = self.topology.lock();
+        let _topology = self.lock_topology();
         if named.is_some_and(|key| self.get(key).is_some()) {
             return Some(item);
         }
@@ -2295,29 +2498,47 @@ impl Partitions {
     }
 
     pub(crate) fn open(self: &Arc<Self>, key: &PartitionKey) -> Arc<Partition> {
-        let _topology = self.topology.lock();
-        self.open_held(key)
+        let _topology = self.lock_topology();
+        self.open_held(key, false)
     }
 
     /// Opens or closes the partition of a lifecycle row, as root has the row
     /// now. Two writes of the row can come here in the other order than they
     /// had in memory, and whoever comes last sees what both left.
-    fn follow_lifecycle(self: &Arc<Self>, row: &Item) {
-        let _topology = self.topology.lock();
+    ///
+    /// `takes_along` says that the row is removed with all that belongs to it.
+    /// `is_past` is that of [`shared_write_applied`](Self::shared_write_applied).
+    fn follow_lifecycle(self: &Arc<Self>, row: &Item, takes_along: bool, is_past: bool) {
+        let _topology = self.lock_topology();
         let (registry, id) = (&self.root.registry, row.id());
         let is_there = registry.one_row(row.entity_type(), &id).is_some();
         let key = PartitionKey(id);
         if is_there {
-            drop(self.open_held(&key));
+            drop(self.open_held(&key, is_past));
+        } else if takes_along {
+            self.close_held(&key, Some(row));
+            self.remove_waiting_with(row);
         } else {
-            self.close_held(&key);
+            self.close_held(&key, None);
         }
     }
 
-    /// [`Self::open`] for a caller that holds the topology.
-    fn open_held(self: &Arc<Self>, key: &PartitionKey) -> Arc<Partition> {
+    /// [`Self::open`] for a caller that holds the topology. `is_past` says that
+    /// a log is read, and whoever reads it checks the rows once it is through.
+    fn open_held(self: &Arc<Self>, key: &PartitionKey, is_past: bool) -> Arc<Partition> {
         if let Some(partition) = self.get(key) {
             return partition;
+        }
+        // Checked before anybody can see the partition, and once it is seen
+        // again for what went meanwhile.
+        let removals = self.removals.load(Ordering::Acquire);
+        let mut brought = Vec::new();
+        if !is_past && self.has_orphans {
+            brought = self.whereabouts.rows(&Some(key.clone())).0;
+            for entity_type in self.placements.keys() {
+                brought.extend(self.landing(entity_type, None, |to| to == key));
+            }
+            self.check(&brought, false);
         }
         let partition = self.open_again(key).unwrap_or_else(|| self.open_new(key));
         for (id, starter) in self.services.lock().iter() {
@@ -2326,6 +2547,7 @@ impl Partitions {
         for entity_type in self.placements.keys() {
             self.reroute(entity_type, None);
         }
+        self.check_landed(&partition, brought, removals);
         for watch in self.watches.lock().values() {
             let covers = match &watch.opened {
                 Opened::Span(_, keys) => keys.contains(&partition.key),
@@ -2397,6 +2619,232 @@ impl Partitions {
         partition
     }
 
+    /// The rows of `entity_type` that wait and whose route now names a
+    /// partition for which `takes` says yes. `only` names some rows to look at.
+    fn landing(
+        &self,
+        entity_type: &'static str,
+        only: Option<&[Arc<str>]>,
+        takes: impl Fn(&PartitionKey) -> bool,
+    ) -> Vec<Item> {
+        let Some(placements) = self.placements.get(entity_type) else {
+            return Vec::new();
+        };
+        let held = |placed: &Placement| match placed {
+            Placement::Held(row) => Some(Arc::clone(row)),
+            Placement::New | Placement::In(..) | Placement::Sent(..) => None,
+        };
+        let mut rows: Vec<Item> = match only {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| held(placements.rows.get(id)?.value()))
+                .collect(),
+            None => placements
+                .rows
+                .iter()
+                .filter_map(|placed| held(placed.value()))
+                .collect(),
+        };
+        rows.retain(|row| {
+            (placements.resolve)(&self.root, row.as_ref()).is_some_and(|to| takes(&to))
+        });
+        rows
+    }
+
+    /// Remove those of `rows` that a start would remove, and what goes with
+    /// them. No partition shows them. The caller holds the topology.
+    ///
+    /// `rebuilds` says that the partition of these rows is over and is about to
+    /// be made anew, and that the caller holds every stripe.
+    fn check(&self, rows: &[Item], rebuilds: bool) {
+        let relations = self.root.relations();
+        let orphans = relations.orphans(&self.root, rows);
+        if !orphans.is_empty() {
+            self.remove_waiting(relations.gone_with(rows, &orphans), rebuilds);
+        }
+    }
+
+    /// [`check`](Self::check) every row that waits, as a start does.
+    pub(crate) fn check_waiting(&self) {
+        let _topology = self.lock_topology();
+        let mut rows = self.whereabouts.waiting(|key| self.open.contains_key(key));
+        rows.extend(self.held());
+        self.check(&rows, false);
+    }
+
+    /// The routed rows that wait.
+    fn held(&self) -> impl Iterator<Item = Item> {
+        self.placements
+            .values()
+            .flat_map(|placements| &placements.rows)
+            .filter_map(|placed| match placed.value() {
+                Placement::Held(row) => Some(Arc::clone(row)),
+                Placement::New | Placement::In(..) | Placement::Sent(..) => None,
+            })
+    }
+
+    /// A parent of `rows` can have gone after they were checked and before
+    /// `partition` could be told. `removals` is the count from before the check.
+    fn check_landed(&self, partition: &Arc<Partition>, rows: Vec<Item>, removals: u64) {
+        if rows.is_empty() || self.removals.load(Ordering::Acquire) == removals {
+            return;
+        }
+        let target = Arc::clone(partition);
+        partition.follow(Box::new(move || {
+            let relations = target.ctx.relations();
+            let checked = target.domain.enter(|| {
+                // As they are by now.
+                let rows: Vec<Item> = rows
+                    .iter()
+                    .filter_map(|row| target.store(row.entity_type()).get_value(&row.id()))
+                    .collect();
+                relations.remove_orphans(&target.ctx, &rows)
+            });
+            if let Err(error) = checked {
+                target.fail(error);
+            }
+        }));
+    }
+
+    /// The row `opener` is removed, and with it the partition that it opened.
+    /// Remove what waits for this partition and belongs to the row, as an
+    /// ordinary removal does with what a store holds. Rows with no such
+    /// relation wait on. The caller holds the topology.
+    fn remove_waiting_with(&self, opener: &Item) {
+        let is_partitioned = |entity_type: &str| self.is_partitioned(entity_type);
+        if !self
+            .root
+            .derives_into(opener.entity_type(), MEventType::DEL, &is_partitioned)
+        {
+            return;
+        }
+        let mut rows = self.whereabouts.rows(&Some(PartitionKey(opener.id()))).0;
+        rows.extend(self.held());
+        let gone = self
+            .root
+            .relations()
+            .gone_with(&rows, std::slice::from_ref(opener));
+        self.remove_waiting(gone, false);
+    }
+
+    /// A crash interrupted the removal of `row`. It would have removed these.
+    pub(crate) fn remove_what_waited_for(&self, row: &Item) {
+        if self.schema.lifecycle == Some(row.entity_type()) {
+            let _topology = self.lock_topology();
+            self.remove_waiting_with(row);
+        }
+    }
+
+    /// The partition that `opener` opened has closed for good. What it still
+    /// wrote after the row was removed can belong to the row as well.
+    fn remove_rest_of(&self, opener: &Item) {
+        let _topology = self.lock_topology();
+        let id = opener.id();
+        if self
+            .root
+            .registry
+            .one_row(opener.entity_type(), &id)
+            .is_none()
+            && self.get(&PartitionKey(id)).is_none()
+        {
+            self.remove_waiting_with(opener);
+        }
+    }
+
+    /// Remove `gone`, rows that no partition shows, in memory and from the
+    /// store. No command made these writes, as with all that a shared write
+    /// derives in a partition.
+    fn remove_waiting(&self, gone: Vec<Item>, rebuilds: bool) {
+        let Some(first) = gone.first() else {
+            return;
+        };
+        let name = super::context::name_of(std::slice::from_ref(first), MEventType::DEL);
+        let mut keyed: BTreeMap<Option<PartitionKey>, Vec<Item>> = BTreeMap::new();
+        let mut routed = Vec::new();
+        for row in gone {
+            let entity_type = row.entity_type();
+            if let Some(placements) = self.placements.get(entity_type) {
+                routed.push((placements, row));
+            } else if let Some(named) = self.whereabouts.place_of(entity_type, &row.id()) {
+                keyed.entry(named).or_default().push(row);
+            }
+        }
+        let _scope = self.root.restore_operation(None);
+        self.root.as_command(&super::context::CASCADE, name, || {
+            for (named, rows) in keyed {
+                self.remove_keyed(&named, &rows);
+            }
+            for (placements, row) in routed {
+                Self::warn_of(self.remove_routed(placements, &row, rebuilds));
+            }
+        });
+    }
+
+    fn warn_of(removed: Result<(), PersistError>) {
+        if let Err(error) = removed {
+            tracing::error!(%error, "a row that waits for a partition could not be removed");
+        }
+    }
+
+    /// Remove rows that name a partition which is not open. One that has not
+    /// finished to close can open again as it is, so it hears of it.
+    fn remove_keyed(&self, named: &Option<PartitionKey>, rows: &[Item]) {
+        let closing = named
+            .as_ref()
+            .and_then(|key| self.closing.lock().get(key).cloned());
+        let mut ticket = None;
+        let removed = self.root.admit_removal(
+            rows,
+            |row| self.whereabouts.is_newest(named, row),
+            |rows, origin| {
+                for row in &rows {
+                    self.wrote(named, row, MEventType::DEL, false);
+                }
+                let Some(partition) = &closing else {
+                    return;
+                };
+                for row in &rows {
+                    partition.transit.sent(row, MEventType::DEL);
+                }
+                let target = Arc::clone(partition);
+                ticket = Some(partition.queue(Box::new(move || {
+                    let mode = EdgeApplyMode::Authoritative;
+                    target.apply(rows, MEventType::DEL, origin, mode);
+                })));
+            },
+        );
+        Self::warn_of(removed);
+        if let (Some(partition), Some(ticket)) = (&closing, ticket) {
+            partition.dispatch(ticket);
+        }
+        self.whereabouts.forget_empty(named);
+    }
+
+    /// Remove a routed row that waits. `rebuilds` as in [`check`](Self::check).
+    fn remove_routed(
+        &self,
+        placements: &Placements,
+        row: &Item,
+        rebuilds: bool,
+    ) -> Result<(), PersistError> {
+        let id = row.id();
+        let _stripe = (!rebuilds).then(|| placements.lock([&id]));
+        self.root.admit_removal(
+            std::slice::from_ref(row),
+            |row| {
+                placements.rows.get(&id).is_some_and(|placed| {
+                    (rebuilds || matches!(placed.value(), Placement::Held(_)))
+                        && placed.row().is_some_and(|now| Arc::ptr_eq(now, row))
+                })
+            },
+            |rows, _| {
+                if !rows.is_empty() {
+                    drop(placements.rows.remove(&id));
+                }
+            },
+        )
+    }
+
     /// Take out those of `rows`, which `partition` started with, that somebody
     /// moved elsewhere before it could be found. `version` is that of its list
     /// from when they were read.
@@ -2421,7 +2869,7 @@ impl Partitions {
     /// Start `starter` in every open partition now and in each one opened
     /// later, until the returned handle drops.
     pub(crate) fn run_in_each(self: &Arc<Self>, starter: &Starter) -> PartitionServices {
-        let _topology = self.topology.lock();
+        let _topology = self.lock_topology();
         let id = self.next_service.fetch_add(1, Ordering::Relaxed);
         self.services.lock().insert(id, Arc::clone(starter));
         for partition in self.all() {
@@ -2477,12 +2925,13 @@ impl Partitions {
     }
 
     pub(crate) fn close(&self, key: &PartitionKey) {
-        let _topology = self.topology.lock();
-        self.close_held(key);
+        let _topology = self.lock_topology();
+        self.close_held(key, None);
     }
 
-    /// [`Self::close`] for a caller that holds the topology.
-    fn close_held(&self, key: &PartitionKey) {
+    /// [`Self::close`] for a caller that holds the topology. `removed` is that
+    /// of [`Partition::close_behind_writes`].
+    fn close_held(&self, key: &PartitionKey, removed: Option<&Item>) {
         let Some(partition) = self.get(key) else {
             return;
         };
@@ -2495,7 +2944,7 @@ impl Partitions {
             self.reroute(entity_type, Some(&partition));
         }
         self.unplace_subscriptions(key);
-        partition.close_behind_writes(self.this.clone());
+        partition.close_behind_writes(self.this.clone(), removed.cloned());
     }
 
     fn no_partition(entity_type: &str, key: Option<&PartitionKey>) -> PersistError {
@@ -2707,7 +3156,10 @@ impl Partitions {
         queued.run();
         if write.change == MEventType::SET && placements.removed.load(Ordering::Acquire) != removed
         {
-            self.ask_again(BTreeMap::from([(entity_type, ids)]));
+            // The caller can keep a partition from closing, when a relation
+            // there sets a routed row.
+            let astray = BTreeMap::from([(entity_type, ids)]);
+            whereabouts::later(self.this.clone(), Later::AskAgain(astray));
         }
         result
     }
@@ -2736,9 +3188,7 @@ impl Partitions {
         // Held until the write is queued: a close that takes it exclusively
         // finds the row placed and moves it.
         let gate = target.clone();
-        let admitting = gate
-            .as_ref()
-            .map(|target| target.admitting.read_recursive());
+        let admitting = gate.as_ref().map(|target| target.admission());
         if let (Some(target), Some(admitting)) = (&target, &admitting)
             && !**admitting
         {
@@ -2943,6 +3393,23 @@ impl Partitions {
         Some(rows.into_iter().collect())
     }
 
+    /// [`reroute_rows`](Self::reroute_rows) that checks those that waited and
+    /// now come to an open partition, as an opening does.
+    fn reroute_checked(&self, entity_type: &'static str, only: Option<Vec<Arc<str>>>) {
+        let removals = self.removals.load(Ordering::Acquire);
+        let landing = self.landing(entity_type, only.as_deref(), |to| self.get(to).is_some());
+        self.check(&landing, false);
+        self.reroute_rows(entity_type, None, only);
+        for row in landing {
+            if let Some(partition) = self
+                .placement(entity_type, &row.id())
+                .and_then(|key| self.get(&key))
+            {
+                self.check_landed(&partition, vec![row], removals);
+            }
+        }
+    }
+
     /// [`reroute`](Self::reroute) only the rows `only` names, or every row
     /// when it is `None`.
     fn reroute_rows(
@@ -3079,17 +3546,29 @@ impl Partitions {
         change: MEventType,
         opened: &BTreeSet<PartitionKey>,
     ) {
-        for partition in self.all() {
-            // Held while the job is queued: a close finds it queued.
-            let admitting = partition.admitting.read_recursive();
-            if !*admitting {
-                continue;
+        for mut partition in self.all() {
+            // Held while it is queued: a close finds it queued.
+            let ticket = loop {
+                let admitting = partition.admission();
+                if *admitting {
+                    break partition.queue_derivation(Derivation {
+                        items: items.to_vec(),
+                        change,
+                        is_opening: opened.contains(&partition.key),
+                        operation: Operation::current(),
+                    });
+                }
+                drop(admitting);
+                // It closes, and an opening looks at what went meanwhile. Or it
+                // was rebuilt, and the new one is told.
+                match self.get(&partition.key) {
+                    Some(now) if !Arc::ptr_eq(&now, &partition) => partition = now,
+                    _ => break 0,
+                }
+            };
+            if ticket > 0 {
+                partition.dispatch(ticket);
             }
-            let opened = opened.contains(&partition.key);
-            let items = items.to_vec();
-            let target = Arc::clone(&partition);
-            partition.follow(Box::new(move || target.derive(&items, change, opened)));
-            drop(admitting);
         }
     }
 
@@ -3099,15 +3578,23 @@ impl Partitions {
     /// derives in every open partition once, there, behind root's wave: a
     /// partition opened by this write establishes its `ensure_for` rows
     /// first.
+    ///
+    /// `is_past` is whether a log is read. Then no row is checked that comes to
+    /// a partition: its parent can be further on in the log, and a start checks
+    /// all rows once it is through.
     pub(crate) fn shared_write_applied(
         self: &Arc<Self>,
         items: &[Item],
         change: MEventType,
         derive: bool,
+        is_past: bool,
     ) {
         let Some(entity_type) = items.first().map(|item| item.entity_type()) else {
             return;
         };
+        if derive && change == MEventType::DEL {
+            self.removals.fetch_add(1, Ordering::AcqRel);
+        }
         let mut opened = BTreeSet::new();
         if self.schema.lifecycle == Some(entity_type) {
             for item in items {
@@ -3115,7 +3602,8 @@ impl Partitions {
                 if change == MEventType::SET && self.get(&key).is_none() {
                     opened.insert(key);
                 }
-                self.follow_lifecycle(item);
+                let takes_along = derive && change == MEventType::DEL;
+                self.follow_lifecycle(item, takes_along, is_past);
             }
         }
         let partitioned = |entity_type: &str| self.is_partitioned(entity_type);
@@ -3146,8 +3634,12 @@ impl Partitions {
             if affected.as_ref().is_some_and(Vec::is_empty) {
                 continue;
             }
-            let _topology = self.topology.lock();
-            self.reroute_rows(routed, None, affected);
+            let _topology = self.lock_topology();
+            if is_past || !self.has_orphans {
+                self.reroute_rows(routed, None, affected);
+            } else {
+                self.reroute_checked(routed, affected);
+            }
         }
         if self
             .schema

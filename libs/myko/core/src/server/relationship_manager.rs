@@ -100,6 +100,8 @@ use hyphae::{Gettable, Materialize};
 use tracing::{debug, info, trace};
 
 use super::{MykoServerContext, persister::PersistError};
+
+mod orphans;
 use crate::{
     core::item::AnyItem,
     relationship::{
@@ -677,9 +679,9 @@ impl RelationshipManager {
     /// Establish relations on startup (called after durable backend catchup).
     ///
     /// This performs:
-    /// 1. `BelongsTo` orphan cleanup: Delete children pointing to non-existent parents
-    /// 2. `OwnsMany` orphan cleanup: Delete children not referenced by any parent
-    /// 3. `EnsureFor` initialization: Create missing entities for all dependency combinations
+    /// 1. Orphan cleanup: Delete children pointing to non-existent parents, and
+    ///    children of an owned type that no parent references
+    /// 2. `EnsureFor` initialization: Create missing entities for all dependency combinations
     ///
     /// # Errors
     ///
@@ -701,13 +703,10 @@ impl RelationshipManager {
             ctx.resume_interrupted_deletes()?;
         }
 
-        // 1. Orphan cleanup for BelongsTo relationships
-        self.cleanup_belongs_to_orphans(ctx)?;
+        // 1. What belongs to nobody
+        self.remove_orphans(ctx, &self.dependents_here(ctx))?;
 
-        // 2. Orphan cleanup for OwnsMany relationships
-        self.cleanup_owns_many_orphans(ctx)?;
-
-        // 3. EnsureFor initialization
+        // 2. EnsureFor initialization
         self.initialize_ensure_for(ctx)?;
 
         // Each partition establishes the relations of the rows it holds.
@@ -716,6 +715,10 @@ impl RelationshipManager {
                 if let Some(partition) = ctx.partition(&key) {
                     self.establish_relations(&partition)?;
                 }
+            }
+            // The rows that wait for a partition are in none of these stores.
+            if let Some(partitions) = ctx.partitions() {
+                partitions.check_waiting();
             }
             ctx.end_interrupted()?;
         }
@@ -1281,210 +1284,6 @@ impl RelationshipManager {
             .collect()
     }
 
-    // ─────────────────────────────────────────────────────────────────────────────
-    // Orphan cleanup
-    // ─────────────────────────────────────────────────────────────────────────────
-
-    /// Cleanup orphaned children for `BelongsTo` relationships
-    /// Boot-time **backstop** sweep for `belongs_to` orphans (children whose FK
-    /// points at a parent that no longer exists).
-    ///
-    /// Runtime orphaning is handled by the transitive DEL cascade
-    /// (`Origin::Cascade` + DEL descends — see `MykoServerContext::apply_effects`),
-    /// so deleting a parent removes its whole subtree without a restart. This
-    /// sweep remains only for the "child written with an FK to a never-existent
-    /// parent" case. We deliberately do **not** delete such orphans eagerly on
-    /// the child's SET: under out-of-order / eventually-consistent ingestion a
-    /// child can legitimately arrive before its parent, so eager deletion would
-    /// be data loss. The sweep runs at boot, once ordering has settled.
-    fn cleanup_belongs_to_orphans(&self, ctx: &MykoServerContext) -> Result<(), PersistError> {
-        trace!(
-            "RelationshipManager: cleanup_belongs_to_orphans - checking {} child types",
-            self.belongs_to_by_local.len()
-        );
-
-        for (child_type, lookups) in &self.belongs_to_by_local {
-            trace!(
-                "RelationshipManager: Checking BelongsTo orphans for child type '{}' ({} lookups)",
-                child_type,
-                lookups.len()
-            );
-
-            for lookup in lookups
-                .iter()
-                .filter(|lookup| ctx.stores_here(lookup.local_type))
-            {
-                // Get all parent IDs that exist. A child names a parent in
-                // another partition only by mistake; it is left alone rather
-                // than taken for an orphan.
-                let parents = Self::get_all_parents(ctx, lookup.foreign_type);
-                let parent_ids: HashSet<Arc<str>> = parents.iter().map(|p| p.id()).collect();
-
-                trace!(
-                    "RelationshipManager: {} -> {}: Found {} parents in store",
-                    child_type,
-                    lookup.foreign_type,
-                    parents.len()
-                );
-
-                // Get all children and find orphans using typed extractor
-                let children = Self::get_all_items(ctx, child_type);
-                trace!(
-                    "RelationshipManager: {} -> {}: Found {} children in store",
-                    child_type,
-                    lookup.foreign_type,
-                    children.len()
-                );
-
-                let mut orphan_count = 0_u64;
-                let mut valid_count = 0_u64;
-                let mut no_fk_count = 0_u64;
-
-                for child in &children {
-                    // Use the typed extractor to get the FK value
-                    if let Some(fk_value) = (lookup.extract_fk)(child.as_any()) {
-                        if parent_ids.contains(&fk_value)
-                            || ctx.exists_unloaded(lookup.foreign_type, &fk_value)
-                        {
-                            valid_count = valid_count.saturating_add(1);
-                        } else {
-                            debug!(
-                                "RelationshipManager: ORPHAN {} {} has FK '{}' but parent {} not found (have {} parent IDs)",
-                                child_type,
-                                child.id(),
-                                fk_value,
-                                lookup.foreign_type,
-                                parent_ids.len()
-                            );
-                            Self::publish_del_cascade(ctx, child_type, &child.id())?;
-                            orphan_count = orphan_count.saturating_add(1);
-                        }
-                    } else {
-                        trace!(
-                            "RelationshipManager: {} {} - extract_fk returned None",
-                            child_type,
-                            child.id()
-                        );
-                        no_fk_count = no_fk_count.saturating_add(1);
-                    }
-                }
-
-                trace!(
-                    "RelationshipManager: {} -> {}: {} orphans deleted, {} valid, {} no FK",
-                    child_type, lookup.foreign_type, orphan_count, valid_count, no_fk_count
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Cleanup orphaned children for `OwnsMany` relationships
-    fn cleanup_owns_many_orphans(&self, ctx: &MykoServerContext) -> Result<(), PersistError> {
-        trace!(
-            "RelationshipManager: cleanup_owns_many_orphans - checking {} parent types",
-            self.owns_many_by_local.len()
-        );
-
-        for (parent_type, lookups) in &self.owns_many_by_local {
-            trace!(
-                "RelationshipManager: Checking OwnsMany orphans for parent type '{}' ({} lookups)",
-                parent_type,
-                lookups.len()
-            );
-
-            for lookup in lookups
-                .iter()
-                .filter(|lookup| ctx.stores_here(lookup.foreign_type))
-            {
-                if ctx.registry.unloaded().has_any(parent_type) {
-                    info!(
-                        "RelationshipManager: {} ->> {}: some parents are not loaded, so no child is taken for an orphan",
-                        parent_type, lookup.foreign_type
-                    );
-                    continue;
-                }
-
-                // Get all child IDs referenced by parents using typed extractors
-                let mut parents = Self::get_all_items(ctx, parent_type);
-                parents.extend(Self::held_outside(ctx, parent_type));
-                let mut referenced_ids: HashSet<Arc<str>> = HashSet::new();
-
-                trace!(
-                    "RelationshipManager: {} ->> {}: Found {} parents in store",
-                    parent_type,
-                    lookup.foreign_type,
-                    parents.len()
-                );
-
-                let mut parents_with_ids = 0_u64;
-                let mut parents_no_ids = 0_u64;
-                for parent in &parents {
-                    if let Some(ids) = (lookup.extract_ids)(parent.as_any()) {
-                        if !ids.is_empty() {
-                            parents_with_ids = parents_with_ids.saturating_add(1);
-                        }
-                        referenced_ids.extend(ids);
-                    } else {
-                        parents_no_ids = parents_no_ids.saturating_add(1);
-                    }
-                }
-
-                trace!(
-                    "RelationshipManager: {} ->> {}: {} parents have child IDs, {} have no IDs, {} total referenced child IDs",
-                    parent_type,
-                    lookup.foreign_type,
-                    parents_with_ids,
-                    parents_no_ids,
-                    referenced_ids.len()
-                );
-
-                // Get all children and find orphans
-                let children = Self::get_all_items(ctx, lookup.foreign_type);
-                trace!(
-                    "RelationshipManager: {} ->> {}: Found {} children in store",
-                    parent_type,
-                    lookup.foreign_type,
-                    children.len()
-                );
-
-                let mut orphan_count = 0_u64;
-                let mut valid_count = 0_u64;
-
-                for child in children {
-                    let child_id = child.id();
-                    if referenced_ids.contains(&child_id) {
-                        valid_count = valid_count.saturating_add(1);
-                    } else {
-                        debug!(
-                            "RelationshipManager: ORPHAN {} {} not referenced by any {} (have {} referenced IDs)",
-                            lookup.foreign_type,
-                            child_id,
-                            parent_type,
-                            referenced_ids.len()
-                        );
-                        Self::publish_del_cascade(ctx, lookup.foreign_type, &child_id)?;
-                        orphan_count = orphan_count.saturating_add(1);
-                    }
-                }
-
-                if orphan_count > 0 {
-                    info!(
-                        "RelationshipManager: {} ->> {}: {} orphans deleted, {} valid",
-                        parent_type, lookup.foreign_type, orphan_count, valid_count
-                    );
-                } else {
-                    trace!(
-                        "RelationshipManager: {} ->> {}: {} orphans deleted, {} valid",
-                        parent_type, lookup.foreign_type, orphan_count, valid_count
-                    );
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     /// Initialize `EnsureFor` relationships (create missing derived entities)
     pub(crate) fn initialize_ensure_for(
         &self,
@@ -1533,28 +1332,6 @@ impl RelationshipManager {
     // ─────────────────────────────────────────────────────────────────────────────
     // Query helpers (using MykoServerContext)
     // ─────────────────────────────────────────────────────────────────────────────
-
-    /// Every loaded row of a parent type, read now: for a partitioned type, in
-    /// every partition and outside them.
-    fn get_all_parents(ctx: &MykoServerContext, entity_type: &str) -> Vec<Arc<dyn AnyItem>> {
-        let mut parents = Self::get_all_items(ctx, entity_type);
-        if ctx.partition_key().is_some() {
-            parents.extend(
-                ctx.partitioned_snapshot(entity_type)
-                    .into_iter()
-                    .flat_map(|(_, rows)| rows),
-            );
-        }
-        parents.extend(Self::held_outside(ctx, entity_type));
-        parents
-    }
-
-    /// The rows of a type that wait outside every partition.
-    fn held_outside(ctx: &MykoServerContext, entity_type: &str) -> Vec<Arc<dyn AnyItem>> {
-        ctx.partitions()
-            .map(|partitions| partitions.held_of(entity_type))
-            .unwrap_or_default()
-    }
 
     /// Get an entity by ID
     fn get_by_id(ctx: &MykoServerContext, entity_type: &str, id: &str) -> Option<Arc<dyn AnyItem>> {
@@ -1725,11 +1502,14 @@ impl RelationshipManager {
         ctx: &MykoServerContext,
         items: &[Arc<dyn AnyItem>],
     ) -> Result<(), PersistError> {
-        ctx.batch_set_dyn_with_origin(
-            &super::context::CASCADE,
-            items,
-            super::Origin::RelationshipFixup,
-        )
+        // One by one: each is left out when its row went elsewhere meanwhile.
+        items.iter().try_for_each(|item| {
+            ctx.set_dyn_with_origin(
+                &super::context::CASCADE,
+                Arc::clone(item),
+                super::Origin::RelationshipFixup,
+            )
+        })
     }
 
     /// Publish a structural DEL and continue enforcing delete cascades.

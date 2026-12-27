@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Arc, Mutex, Opened, Ordering, Partition, Partitions, Placement};
+use super::{Arc, Derivation, Mutex, Opened, Ordering, Partition, Partitions, Placement};
 
 const MAX_ATTEMPTS: u32 = 3;
 const POLL: Duration = Duration::from_millis(50);
@@ -102,7 +102,8 @@ impl Partitions {
     }
 
     /// A partition that failed while it closed applies nothing more. Its rows
-    /// are known without it.
+    /// are known without it, and an opening removes what its derivations would
+    /// have.
     fn drop_failed_closing(&self) {
         let mut closing = self.closing.lock();
         let keys: Vec<_> = closing
@@ -113,7 +114,7 @@ impl Partitions {
         let failed: Vec<_> = keys.iter().filter_map(|key| closing.remove(key)).collect();
         drop(closing);
         for partition in failed {
-            crate::core::off_wave::off_wave(move || drop(partition));
+            partition.end();
         }
     }
 
@@ -125,6 +126,11 @@ impl Partitions {
                 state.attempts = 0;
             }
             return;
+        }
+        // Nothing runs in its domain any more.
+        partition.let_go();
+        if state.attempts >= MAX_ATTEMPTS {
+            partition.answer_derivations();
         }
         // A refused derived write is not a propagation crash. Replaying a
         // validation error as success could silently hide incomplete effects.
@@ -214,16 +220,13 @@ impl Partitions {
             state.attempts
         };
         let fresh = Partition::with_recovery(self, old.key.clone(), Arc::clone(&old.recovery));
-        let (mut rows, version) = self.whereabouts.rows(&Some(old.key.clone()));
-        for placements in self.placements.values() {
-            for placement in &placements.rows {
-                if placement.value().key() == Some(&old.key)
-                    && let Some(row) = placement.row()
-                {
-                    rows.push(Arc::clone(row));
-                }
-            }
-        }
+        let named = Some(old.key.clone());
+        let mut brought = self.whereabouts.rows(&named).0;
+        brought.extend(self.routed_to(&old.key));
+        let removals = self.removals.load(Ordering::Acquire);
+        self.check(&brought, true);
+        let (mut rows, version) = self.whereabouts.rows(&named);
+        rows.extend(self.routed_to(&old.key));
         fresh.restore(self, &rows, false);
         if let Some(error) = fresh.domain.failure() {
             fresh.domain.close();
@@ -254,6 +257,17 @@ impl Partitions {
         old.recovery.state.lock().healthy_since = Instant::now();
         drop(admitting);
         drop(stripes);
+        // What was to be derived in the old one is derived here.
+        for derivation in old.take_derivations() {
+            fresh.derive_later(derivation);
+        }
+        self.check_landed(&fresh, rows, removals);
+        if self
+            .root
+            .ensures_into(&|entity_type| self.is_partitioned(entity_type))
+        {
+            fresh.derive_later(Derivation::opening());
+        }
         for (id, starter) in self.services.lock().iter() {
             self.start_service(&fresh, *id, Arc::clone(starter));
         }
@@ -268,10 +282,6 @@ impl Partitions {
             }
         }
         tracing::info!(partition = %old.key, attempt, "partition rebuilt after crash");
-        let old = Arc::clone(old);
-        crate::core::off_wave::off_wave(move || {
-            old.waiting.lock().clear();
-            old.sequencer.state.lock().queue.clear();
-        });
+        old.let_go();
     }
 }
