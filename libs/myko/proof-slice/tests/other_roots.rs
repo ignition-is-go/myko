@@ -1,10 +1,10 @@
 //! What a node holds under another root changes no answer under this one.
 //!
-//! An entry under a root can name any id: as the last entry that a removal
-//! leaves of a chain, as the entry before it, or as what it removes. When that
-//! id is of an entry under another root, a node that holds it answers as a
-//! node that does not. Otherwise how an entry stands here would tell what its
-//! holder keeps elsewhere.
+//! An entry under a root can name any id. It does so as the last entry that
+//! a removal leaves of a chain, as the entry before it, or as what it removes.
+//! When that id is of an entry under another root, a node that holds it
+//! answers as a node that does not. Otherwise how an entry stands here would
+//! tell what its holder keeps elsewhere.
 //!
 //! Each test hands two nodes the same entries of one root. One of them holds
 //! an entry of another root as well, and that is the id which is named. Both
