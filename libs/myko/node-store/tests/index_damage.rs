@@ -262,14 +262,15 @@ fn whatever_happens_to_the_index_file_a_start_gives_the_answers_of_the_journal()
         check(older, &format!("the copy {at}"));
     }
     assert!(check(&[], "an empty file"));
-    // A whole file that another version of the program wrote.
+    // A whole file that another version of the program wrote. Two of them have
+    // the form 4, and each means something else by it.
     std::fs::write(&file, &whole).unwrap();
     let database = redb::Database::create(&file).unwrap();
     let write = database.begin_write().unwrap();
     write
         .open_table(redb::TableDefinition::<&str, u64>::new("meta"))
         .unwrap()
-        .insert("form", 1)
+        .insert("form", 4)
         .unwrap()
         .unwrap();
     write.commit().unwrap();

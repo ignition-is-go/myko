@@ -19,11 +19,12 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, CONTROL, Content, Delivery, Edit, FieldEdit, FieldEdits, FoundPrincipal, Keypair,
-    Member, Millis, Motion, NodeList, Opened, Payload, RecordVersion, Roles, Root, Seen, Sequence,
-    Signs, Subject, TypeName, WallTime,
+    Access, Authority, CONTROL, ChainId, Content, Delivery, Edit, FieldEdit, FieldEdits,
+    FoundPrincipal, Grant, Holder, Keypair, Member, Millis, Motion, NodeId, NodeList, Opened,
+    Payload, RecordVersion, Roles, Root, Scope, Seen, Sequence, Signer as _, Signs, Statement,
+    Subject, TypeName, WallTime,
 };
-use myko_journal::Journal;
+use myko_journal::{Journal, MemoryJournal};
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node::{
     Build, Clock, Draft, Entropy, Env, Identity, LevelReading, Node, Outcome, Shown, WriteError,
@@ -535,6 +536,19 @@ pub fn decide_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)
     );
 }
 
+/// Takes the notes of the forms out of the journal, as in a store of a build
+/// from before them.
+pub fn without_notes(folder: &Path) {
+    let mut journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let notes = journal.notes().unwrap().into_iter();
+    let of_forms = notes.filter(|note| note.name.first() == Some(&myko_node::OWNER_NOTE));
+    let edits: Vec<_> = of_forms
+        .map(|note| myko_journal::NoteEdit::Remove(note.name))
+        .collect();
+    assert!(!edits.is_empty());
+    journal.commit_noted(Vec::new(), edits).unwrap();
+}
+
 /// How many entries of the chain of a closed store carry a decision of a row.
 pub fn decisions(folder: &Path) -> usize {
     let (node, _) = node_of(folder, Build::opaque());
@@ -604,6 +618,56 @@ fn write_draft<T>(
     .unwrap();
 }
 
+/// Another node writes these rows of `ty`, each with its id, and the closed
+/// store in `folder` has them. It is another one for each major.
+pub fn others_write(folder: &Path, ty: &TypeName, rows: &[(&str, &[(&str, &str)])]) {
+    let key = Keypair::from_seed(&[u8::try_from(ty.major).unwrap() + 7; 32]);
+    let build = || Build::opaque().reading(&ty.package, ty.major);
+    let (mut mine, root) = node_of(folder, build());
+    let grant = mine
+        .state(
+            root,
+            Statement::Grant(Grant {
+                holder: Holder::Node(NodeId::of_first_key(&key.public())),
+                access: Access::Write,
+                scope: Scope::Root,
+                not_before: None,
+                not_after: None,
+            }),
+        )
+        .unwrap();
+    let journal = MemoryJournal::new();
+    let mut other = Node::open(Identity::first(key), journal, build(), fixed_env()).unwrap();
+    other.want(root, []).unwrap();
+    let chain = ChainId::of(&mine.key(), &root);
+    let top = mine.journal().top(&chain).unwrap();
+    let mut at = Some(Sequence::FIRST);
+    while let Some(number) = at.filter(|at| Some(*at) <= top) {
+        for record in mine.journal().at(&chain, number).unwrap() {
+            other.receive(&record.delivery().encode()).unwrap();
+        }
+        at = number.next();
+    }
+    for (id, more) in rows {
+        let id_text = format!("\"{id}\"");
+        let fields = std::iter::once(("id", &*id_text)).chain(more.iter().copied());
+        let edits = fields.map(|(field, value)| FieldEdit {
+            field: field.into(),
+            value: Some(Payload::new(value.as_bytes().to_vec())),
+            seen: Seen::default(),
+        });
+        let draft = Draft {
+            ty: ty.clone(),
+            subject: Subject::Entity((*id).into()),
+            edit: Edit::Fields(FieldEdits::new(edits.collect()).unwrap()),
+            authority: Authority::Relaxed,
+        };
+        let written = other.write_under(root, grant.header().id(), draft).unwrap();
+        mine.receive(&Delivery::Full(written).encode()).unwrap();
+    }
+    assert_eq!(mine.held(&root).unwrap(), Vec::new());
+}
+
 /// A disk that holds its commits, or refuses them.
 pub mod held {
     use std::{
@@ -616,6 +680,7 @@ pub mod held {
     use myko::{prelude::*, wire::MEvent};
     use myko_entry::{ChainId, EntryId, Sequence, Starts};
     use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
+    use myko_node::OWNER_NOTE;
     use myko_node_store::{DataFolder, NodeStore, StoreOptions};
 
     use super::note::StoreNote;
@@ -978,6 +1043,11 @@ pub mod held {
             kept.commit(records.at(&chain, number).unwrap()).unwrap();
             at = number.next();
         }
+        // A store notes the forms of its types before its first row.
+        let notes = records.notes().unwrap().into_iter();
+        let notes = notes.filter(|note| note.name.first() == Some(&OWNER_NOTE));
+        let notes = notes.map(NoteEdit::Keep).collect();
+        kept.commit_noted(Vec::new(), notes).unwrap();
         let cut = Arc::new(Control::default());
         cut.put_journal(kept);
         // The key of the node is in its folder.

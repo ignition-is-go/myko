@@ -33,6 +33,7 @@ mod list;
 mod provider;
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{
@@ -47,6 +48,7 @@ use myko::{
     identity::UserId,
     item::item_origin,
     server::{EventRecord, HistoryEntityKey, OperationProvenance},
+    stored,
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
@@ -56,7 +58,7 @@ use myko_journal::{Journal, Record};
 use myko_node::{Build, Shown, shown_by};
 use serde_json::{Map, Value};
 
-use self::index::{Index, Source, View, Whose, change_of};
+use self::index::{Index, Source, View, Whose, change_of, name_of};
 use self::interrupted::Interrupted;
 pub use self::{
     index::user_of,
@@ -64,7 +66,9 @@ pub use self::{
     provider::Provider,
 };
 use crate::{
+    forms::Forms,
     grouped::{Grouped, Stored},
+    moves,
     store::LetGo,
 };
 
@@ -131,6 +135,7 @@ pub struct History {
     build: Build,
     /// The major this build defines each package at.
     packages: BTreeMap<&'static str, u32>,
+    forms: Forms,
     host: Arc<str>,
     state: Mutex<State>,
     interrupted: Interrupted,
@@ -165,6 +170,7 @@ pub struct Opening {
     pub root: Root,
     pub build: Build,
     pub packages: BTreeMap<&'static str, u32>,
+    pub forms: Forms,
     pub host: Arc<str>,
 }
 
@@ -214,6 +220,7 @@ impl History {
             root: opening.root,
             build: opening.build,
             packages: opening.packages,
+            forms: opening.forms,
             host: opening.host,
             state: Mutex::new(State {
                 head,
@@ -539,19 +546,33 @@ impl History {
 
     /// One consistent read of the history. Use it inside [`Self::checked`].
     fn read(&self) -> Result<Reading<'_>, String> {
-        Ok(Reading {
+        Ok(self.reading(self.view()?))
+    }
+
+    fn reading(&self, view: View) -> Reading<'_> {
+        Reading {
             history: self,
-            view: self.view()?,
+            view,
             changes: HashMap::new(),
-        })
+            is_cut_off: Cell::new(false),
+        }
     }
 }
+
+/// A row from under an earlier name of its type, and the name it has now.
+type Earlier = (&'static str, Map<String, Value>);
+
+/// A field, the major its value is in, and the value.
+type Written = (String, u32, Vec<u8>);
 
 /// The history as one commit left it. It keeps the entries it has read.
 struct Reading<'h> {
     history: &'h History,
     view: View,
     changes: HashMap<u64, Arc<Change>>,
+    /// Whether the journal did not give an entry. An error is then not about
+    /// what the entries say.
+    is_cut_off: Cell<bool>,
 }
 
 /// One change as the server's events have it.
@@ -562,11 +583,18 @@ struct Event {
 }
 
 impl Reading<'_> {
+    fn record(&self, number: u64) -> Result<Record, String> {
+        let record = self.history.record(number);
+        self.is_cut_off
+            .set(self.is_cut_off.get() || record.is_err());
+        record
+    }
+
     fn change(&mut self, number: u64) -> Result<Arc<Change>, String> {
         if let Some(change) = self.changes.get(&number) {
             return Ok(Arc::clone(change));
         }
-        let record = self.history.record(number)?;
+        let record = self.record(number)?;
         let change: Arc<Change> = change_of(&record)
             .ok_or_else(|| format!("entry {number} is not a change"))?
             .into();
@@ -576,8 +604,20 @@ impl Reading<'_> {
 
     /// The type `name` at the level its rows are at.
     fn ty(&self, name: &str) -> Result<TypeName, String> {
-        let origin = item_origin(name)
-            .ok_or_else(|| format!("this build does not define the type {name}"))?;
+        let origin = item_origin(name).ok_or_else(|| {
+            let now = name
+                .split_once('/')
+                .and_then(|(package, name)| moves::now(package, name));
+            now.map_or_else(
+                || format!("this build does not define the type {name}"),
+                |(package, now)| {
+                    format!(
+                        "{name} is {package}/{now} now, and a change from before that cannot be \
+                         undone"
+                    )
+                },
+            )
+        })?;
         let level = self.view.majors(origin.package)?.pop_last();
         let reads = self.history.packages.get(origin.package).copied();
         match (level, reads) {
@@ -590,9 +630,16 @@ impl Reading<'_> {
     }
 
     /// `value` of `field` as `to` has it, from the major it was written at.
-    fn value(&self, from: u32, to: &TypeName, field: &str, value: &[u8]) -> Result<Value, String> {
+    /// `None` when a major since then removed the field.
+    fn value(
+        &self,
+        from: u32,
+        to: &TypeName,
+        field: &str,
+        value: &[u8],
+    ) -> Result<Option<Value>, String> {
         let bytes = if from == to.major {
-            value.to_vec()
+            Some(value.to_vec())
         } else {
             let from = TypeName {
                 major: from,
@@ -605,29 +652,36 @@ impl Reading<'_> {
                     format!("{from} cannot be brought to major {}: {error}", to.major)
                 })?
         };
-        serde_json::from_slice(&bytes)
+        bytes
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()
             .map_err(|error| format!("field {field} of {to} is not JSON: {error}"))
     }
 
-    /// The row as it was at entry `until`. `None` when it was not there.
-    fn row(
-        &mut self,
-        ty: &TypeName,
-        id: &str,
-        until: u64,
-    ) -> Result<Option<Map<String, Value>>, String> {
-        let mut row = Map::new();
+    /// Each field that a row under `ty` had at entry `until`, with the value
+    /// and the major it is in. `ty` is at the level of its package there.
+    fn values(&mut self, ty: &TypeName, id: &str, until: u64) -> Result<Vec<Written>, String> {
+        let mut values = Vec::new();
         match self.view.source(&ty.package, &ty.name, id, until)? {
             Source::Fields(fields) => {
                 for (field, number) in fields {
-                    let value = self.field_in(ty, &field, number)?;
-                    row.insert(field, value);
+                    let change = self.change(number)?;
+                    let value = match &change.edit {
+                        Edit::Fields(edits) => edits
+                            .edits()
+                            .iter()
+                            .find(|edit| *edit.field == *field)
+                            .and_then(|edit| edit.value.as_ref()),
+                        Edit::Remove(_) => None,
+                    }
+                    .ok_or_else(|| format!("entry {number} does not set {field}"))?;
+                    values.push((field, change.ty.major, value.as_bytes().to_vec()));
                 }
             }
             Source::All(numbers) => {
                 let records = numbers
                     .into_iter()
-                    .map(|number| self.history.record(number))
+                    .map(|number| self.record(number))
                     .collect::<Result<Vec<_>, _>>()?;
                 let subject = Subject::Entity(id.into());
                 let majors = self.view.majors(&ty.package)?.into_keys().collect();
@@ -649,27 +703,146 @@ impl Reading<'_> {
                         }
                         _ => continue,
                     };
-                    let value = self.value(major, ty, &field, &value)?;
-                    row.insert(field.into(), value);
+                    values.push((field.into(), major, value));
                 }
+            }
+        }
+        Ok(values)
+    }
+
+    /// Why this build does not read exactly what a row had at entry `until`.
+    /// `None` when it does, or when the store has no note of its form.
+    fn misread(
+        &mut self,
+        ty: &TypeName,
+        id: &str,
+        until: u64,
+        values: &[Written],
+    ) -> Result<Option<String>, String> {
+        let (package, name) = (&*ty.package, &*ty.name);
+        if values.is_empty() || !self.history.forms.has_others(package, name) {
+            return Ok(None);
+        }
+        let mut writers = Vec::new();
+        self.view
+            .writers((package, name), id, until, |number, migrated| {
+                writers.push((number, migrated));
+                Ok(migrated)
+            })?;
+        let majors = self.view.majors(package)?;
+        let mut last = None;
+        for (number, migrated) in writers {
+            let major = self.change(number)?.ty.major;
+            // What a migration wrote counts once its level is decided.
+            if !migrated || majors.contains_key(&major) {
+                last = Some((number, major));
+                break;
+            }
+        }
+        let Some((number, major)) = last else {
+            return Ok(None);
+        };
+        let mut row = Map::new();
+        for (field, _, value) in values {
+            // One that is no JSON is said to be so where it is read.
+            if let Ok(value) = serde_json::from_slice(value) {
+                row.insert(field.clone(), value);
+            }
+        }
+        let forms = &self.history.forms;
+        Ok(forms.misread((package, name), (number, major), &row))
+    }
+
+    /// As [`Self::misread`], for a row under `name`. `ty` is the type of that
+    /// name here, if there is one.
+    fn is_of_another_form(
+        &mut self,
+        ty: Option<&TypeName>,
+        name: &str,
+        id: &str,
+        until: u64,
+    ) -> Result<bool, String> {
+        let earlier = name.split_once('/');
+        let ty = match (ty, earlier) {
+            (Some(ty), _) => ty.clone(),
+            (None, Some((package, plain))) if self.history.forms.has_others(package, plain) => {
+                self.earlier_type(package, plain, until)?
+            }
+            _ => return Ok(false),
+        };
+        if !self.history.forms.has_others(&ty.package, &ty.name) {
+            return Ok(false);
+        }
+        let values = self.values(&ty, id, until)?;
+        Ok(self.misread(&ty, id, until, &values)?.is_some())
+    }
+
+    /// The type `package` and `plain` at the level it had at entry `until`.
+    fn earlier_type(&self, package: &str, plain: &str, until: u64) -> Result<TypeName, String> {
+        let majors = self.view.majors(package)?;
+        let level = majors
+            .iter()
+            .filter(|(_, by)| **by <= until)
+            .map(|(major, _)| *major);
+        Ok(TypeName::new(
+            package,
+            plain,
+            level.max().unwrap_or_default(),
+        ))
+    }
+
+    /// The row as it was at entry `until`. `None` when it was not there.
+    fn row(
+        &mut self,
+        ty: &TypeName,
+        id: &str,
+        until: u64,
+    ) -> Result<Option<Map<String, Value>>, String> {
+        let values = self.values(ty, id, until)?;
+        if let Some(why) = self.misread(ty, id, until, &values)? {
+            return Err(format!(
+                "{} {id} had another form at entry {until}, which this build does not read \
+                 exactly: {why}",
+                ty.name
+            ));
+        }
+        let mut row = Map::new();
+        for (field, major, value) in values {
+            if let Some(value) = self.value(major, ty, &field, &value)? {
+                row.insert(field, value);
             }
         }
         Ok((!row.is_empty()).then_some(row))
     }
 
-    /// The value that entry `number` gives `field`, as `ty` has it.
-    fn field_in(&mut self, ty: &TypeName, field: &str, number: u64) -> Result<Value, String> {
-        let change = self.change(number)?;
-        let value = match &change.edit {
-            Edit::Fields(edits) => edits
-                .edits()
-                .iter()
-                .find(|edit| *edit.field == *field)
-                .and_then(|edit| edit.value.as_ref()),
-            Edit::Remove(_) => None,
+    /// The row that was under an earlier name of its type at entry `until`, as
+    /// the type has it now, and the name of that. `None` when no type was
+    /// `name`, or the row was not there.
+    fn earlier_row(&mut self, name: &str, id: &str, until: u64) -> Result<Option<Earlier>, String> {
+        let Some((package, plain)) = name.split_once('/') else {
+            return Ok(None);
         };
-        let value = value.ok_or_else(|| format!("entry {number} does not set {field}"))?;
-        self.value(change.ty.major, ty, field, value.as_bytes())
+        let taken =
+            stored::sources().find(|(_, source)| source.package == package && source.name == plain);
+        let Some((linked, source)) =
+            taken.and_then(|(package, source)| Some((stored::linked().get(package)?, source)))
+        else {
+            return Ok(None);
+        };
+        let ty = self.earlier_type(package, plain, until)?;
+        let mut row = Map::new();
+        let values = self.values(&ty, id, until)?;
+        if let Some(why) = self.misread(&ty, id, until, &values)? {
+            return Err(format!("{name} {id} had another form: {why}"));
+        }
+        for (field, major, value) in values {
+            if let Some(value) = linked.bring(&source, major, &field, &value)? {
+                let value = serde_json::from_slice(&value)
+                    .map_err(|error| format!("field {field} of {ty} is not JSON: {error}"))?;
+                row.insert(field, value);
+            }
+        }
+        Ok((!row.is_empty()).then_some((source.now, row)))
     }
 
     /// Entry `number`, a change of the row `ty` `id`, as an event. A removal
@@ -689,6 +862,7 @@ impl Reading<'_> {
     ) -> Result<Event, String> {
         let change = self.change(number)?;
         if change.ty.name != ty.name
+            || change.ty.package != ty.package
             || !matches!(&change.subject, Subject::Entity(held) if **held == *id)
         {
             return Err(index::fault(format!("entry {number} is not of {ty} {id}")));
@@ -760,7 +934,8 @@ impl Reading<'_> {
         let unread = self.unread()?;
         self.view.open(user, before, |first, transaction| {
             let whose = Whose { transaction, user };
-            for (_, ty, _) in self.view.parts(whose)? {
+            let mut of_other_forms = Vec::new();
+            for (number, ty, id) in self.view.parts(whose)? {
                 let package = item_origin(&ty).map(|origin| origin.package);
                 let reads = package.is_some_and(|package| {
                     unread.get(package).is_none_or(|before| first > *before)
@@ -768,9 +943,31 @@ impl Reading<'_> {
                 if !reads {
                     return Ok(true);
                 }
+                if package.is_some_and(|package| self.history.forms.has_others(package, &ty)) {
+                    of_other_forms.push((number, ty, id));
+                }
+            }
+            if !of_other_forms.is_empty() && !self.history.read()?.reads(of_other_forms)? {
+                return Ok(true);
             }
             each(first, whose)
         })
+    }
+
+    /// Whether this build reads exactly each of these rows as it was before
+    /// the change and after it. What it does not read, an undo cannot put back.
+    fn reads(&mut self, changes: Vec<(u64, String, String)>) -> Result<bool, String> {
+        for (number, name, id) in changes {
+            let ty = self.ty(&name)?;
+            for until in [number.saturating_sub(1), number] {
+                let values = self.values(&ty, &id, until)?;
+                if self.misread(&ty, &id, until, &values)?.is_some() {
+                    return Ok(false);
+                }
+            }
+            self.forget();
+        }
+        Ok(true)
     }
 
     /// Forgets the entries read so far, so a long read holds few of them.

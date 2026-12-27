@@ -1,0 +1,37 @@
+# The stored types of this crate, for each major at which one changed.
+# After a change run:  MYKO_STORED_TYPES=write cargo test --test stored_types
+# A major that was released is never edited.
+
+major 8
+
+at 8
+released before this file, sealed 1097ab1d-0190-534b-af11-0a94970caf83
+stored Client
+  address: string?
+  id: string
+  serverId: string
+  windback: string?
+stored DemoStatus
+  color: string
+  emoji: string
+  id: string
+  name: string
+stored DemoTask
+  completed: bool
+  id: string
+  statusId: string
+  title: string
+stored Server
+  address: string
+  id: string
+  port: u16
+  startedAt: string
+  version: string
+stored TransactionUndo
+  eventsApplied: u64
+  id: string
+  transactionId: string
+  undoTransactionId: string
+  userId: string
+stored UndoHistoryBoundary
+  id: string

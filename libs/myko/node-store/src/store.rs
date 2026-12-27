@@ -2,7 +2,7 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     num::NonZeroU64,
     path::PathBuf,
     rc::Rc,
@@ -40,9 +40,12 @@ use uuid::Uuid;
 
 use crate::{
     folder::{Born, DataFolder, StartError},
+    forms::{self, Forms, Kept, Mark},
     grouped::{Grouped, Reopen, Shared},
     history::{self, History, Live, Made, Opening, Provider},
-    levels::{self, Readers},
+    levels::{self, HeldPackages, Readers},
+    limits::Limits,
+    moves,
     queue::{Backlog, Batch, By, Cut, Hole, Item, Queue, Request, RowName, Write},
     rows::{Collided, Row},
 };
@@ -83,6 +86,13 @@ const RETRY_DELAY_DEFAULT: Duration = Duration::from_secs(1);
 /// faster than the disk takes them. 0 never reports either.
 pub const STALL_TIMEOUT_ENV: &str = "MYKO_NODE_STORE_STALL_TIMEOUT_SECS";
 const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(10);
+
+/// How often a start says how far it is while it raises a package's level.
+///
+/// In seconds, and 10 when unset. 0 never says it. How many rows are ahead and
+/// that they are done is said in any case.
+pub const RAISE_LOG_ENV: &str = "MYKO_NODE_STORE_RAISE_LOG_SECS";
+const RAISE_LOGGED_EVERY_DEFAULT: Duration = Duration::from_secs(10);
 
 /// How long a flush looks for a place where no command is open, in
 /// milliseconds, and 5 when unset.
@@ -131,6 +141,9 @@ pub struct StoreOptions {
     /// How long writes may wait, with none stored or behind others, before the
     /// store is not healthy. `None` sets no limit.
     pub stall_limit: Option<Duration>,
+    /// How often a raise of a package's level says how far it is. `None` never
+    /// does.
+    pub raise_logged_every: Option<Duration>,
     /// How long a flush looks for a place where no command is open. See
     /// [`GAP_ENV`].
     pub gap: Duration,
@@ -143,6 +156,7 @@ impl Default for StoreOptions {
             retry_delay: RETRY_DELAY_DEFAULT,
             flush_limit: Some(FLUSH_LIMIT_DEFAULT),
             stall_limit: Some(STALL_LIMIT_DEFAULT),
+            raise_logged_every: Some(RAISE_LOGGED_EVERY_DEFAULT),
             gap: GAP_DEFAULT,
         }
     }
@@ -150,7 +164,8 @@ impl Default for StoreOptions {
 
 impl StoreOptions {
     /// The options [`MAX_PENDING_ENV`], [`RETRY_DELAY_ENV`],
-    /// [`FLUSH_TIMEOUT_ENV`], [`STALL_TIMEOUT_ENV`] and [`GAP_ENV`] state.
+    /// [`FLUSH_TIMEOUT_ENV`], [`STALL_TIMEOUT_ENV`], [`RAISE_LOG_ENV`] and
+    /// [`GAP_ENV`] state.
     ///
     /// # Errors
     ///
@@ -184,6 +199,7 @@ impl StoreOptions {
             retry_delay,
             flush_limit: time_limit(FLUSH_TIMEOUT_ENV, FLUSH_LIMIT_DEFAULT)?,
             stall_limit: time_limit(STALL_TIMEOUT_ENV, STALL_LIMIT_DEFAULT)?,
+            raise_logged_every: time_limit(RAISE_LOG_ENV, RAISE_LOGGED_EVERY_DEFAULT)?,
         })
     }
 }
@@ -230,7 +246,8 @@ pub struct Status {
     /// type. Empty until a server has loaded the rows.
     pub undecodable: BTreeMap<String, u64>,
     /// Rows left in the journal because their package is at a major this
-    /// build cannot take them from, by type. Empty until a server has loaded
+    /// build cannot take them from, or because this build does not read them
+    /// exactly, by type. Empty until a server has loaded
     /// the rows.
     pub held: BTreeMap<String, u64>,
     /// Rows that hold a collision, by type, as the last load found them.
@@ -355,6 +372,8 @@ pub struct NodeStore {
 struct Held {
     ty: TypeName,
     id: Arc<str>,
+    /// The name of its type now, for a row under an earlier one.
+    now: Option<&'static str>,
     /// `None` when no field shows a value.
     row: Option<Result<MEvent, NotLoaded>>,
     /// Each field that collides, as the log names it.
@@ -369,6 +388,7 @@ impl Held {
                 .map(|row| row.map(|row| MEvent::set_from_value(&found.ty.name, row, source))),
             ty: found.ty,
             id: found.id,
+            now: found.now,
             collided: found.collided,
         }
     }
@@ -443,7 +463,10 @@ struct NodePersister {
     options: StoreOptions,
     gate: Arc<Gate>,
     /// Why each held package takes no write.
-    held: BTreeMap<&'static str, String>,
+    held: HeldPackages,
+    /// The rows that take none, by the name of their type.
+    kept: BTreeMap<String, BTreeSet<Arc<str>>>,
+    limits: Arc<Limits>,
 }
 
 /// What the persister and the node's thread share about the disk. Its lock is
@@ -1091,8 +1114,10 @@ struct Report {
     chain: ChainId,
     /// Whether the key file already records the chain.
     marked: bool,
-    held: BTreeMap<&'static str, String>,
+    held: HeldPackages,
+    kept: Arc<Kept>,
     rows: Vec<Found>,
+    limits: Arc<Limits>,
     history: Arc<History>,
     live: Arc<Live>,
 }
@@ -1101,6 +1126,7 @@ struct Report {
 pub struct Found {
     ty: TypeName,
     id: Arc<str>,
+    now: Option<&'static str>,
     row: Option<Result<Value, NotLoaded>>,
     collided: Vec<String>,
 }
@@ -1314,8 +1340,9 @@ impl NodeStore {
             options,
             gate,
             held: report.held,
+            kept: report.kept.refused(),
+            limits: report.limits,
         });
-        persister.say_what_is_limited();
         for command in persister.interrupted().iter().filter(|it| !it.seen) {
             let first: Vec<_> = command.rows.iter().take(IDS_LOGGED).collect();
             tracing::error!(
@@ -1329,10 +1356,10 @@ impl NodeStore {
                  stored, and nobody was told that it was done"
             );
         }
-        let again = Arc::downgrade(&persister);
+        let again = Arc::downgrade(&persister.limits);
         report.history.when_remade(move || {
-            if let Some(persister) = again.upgrade() {
-                persister.say_what_is_limited();
+            if let Some(limits) = again.upgrade() {
+                limits.say();
             }
         });
         persister.check_what_is_unreadable(&report.history);
@@ -1540,12 +1567,14 @@ impl DurableStore for NodeStore {
         };
         let mut kept: BTreeMap<String, u64> = BTreeMap::new();
         let mut unregistered: BTreeMap<String, u64> = BTreeMap::new();
+        let mut newer: BTreeMap<String, u64> = BTreeMap::new();
         let mut undecodable: BTreeMap<String, Undecodable> = BTreeMap::new();
         let mut collisions: BTreeMap<String, CollidedRows> = BTreeMap::new();
         for held in &held {
             let Held {
                 ty,
                 id,
+                now,
                 row,
                 collided,
             } = held;
@@ -1565,6 +1594,10 @@ impl DurableStore for NodeStore {
             };
             if let Err(why) = &outcome {
                 load.leave(&ty.name, id, why);
+                if let Some(now) = now {
+                    // Rows name their parent by its type's name now.
+                    load.leave(now, id, why);
+                }
             }
             match outcome {
                 // A load has a place for rows of partitioned types.
@@ -1576,6 +1609,10 @@ impl DurableStore for NodeStore {
                 Err(NotLoaded::Unregistered) => {
                     let count = unregistered.entry(ty.to_string()).or_default();
                     *count = count.saturating_add(1);
+                    let linked = myko::stored::linked().get(&*ty.package);
+                    if linked.is_some_and(|linked| !linked.knows(&ty.name)) {
+                        newer.insert(ty.to_string(), *count);
+                    }
                 }
                 Err(NotLoaded::Undecodable(error)) => {
                     let found = undecodable
@@ -1598,6 +1635,10 @@ impl DurableStore for NodeStore {
             }
         }
         log_left(&kept, &unregistered, &undecodable, &collisions);
+        let not_loaded = not_known(&newer)
+            .into_iter()
+            .chain(not_decoded(&undecodable));
+        self.persister.limits.loaded(not_loaded.collect());
         *self.left.lock().unwrap_or_else(PoisonError::into_inner) = Left {
             held: kept,
             unregistered,
@@ -1643,6 +1684,38 @@ struct Undecodable {
     error: String,
 }
 
+/// What the health says of rows of types that a newer build added to a
+/// package this one has.
+fn not_known(newer: &BTreeMap<String, u64>) -> Option<String> {
+    let rows: Vec<_> = newer
+        .iter()
+        .map(|(ty, rows)| format!("{rows} of {ty}"))
+        .collect();
+    (!rows.is_empty()).then(|| {
+        format!(
+            "a newer build wrote rows of types that this one does not have. They stay in the store \
+             as they are, and the server does not have them: {}. Start that build to have them",
+            rows.join(", ")
+        )
+    })
+}
+
+/// What the health says of rows that nobody reads and that are in no held
+/// package. Their values stay in the journal as they are.
+fn not_decoded(undecodable: &BTreeMap<String, Undecodable>) -> Option<String> {
+    let rows: Vec<_> = undecodable
+        .iter()
+        .map(|(ty, found)| format!("{} of {ty} ({})", found.count, found.error))
+        .collect();
+    (!rows.is_empty()).then(|| {
+        format!(
+            "rows do not decode as their type, and the server does not have them: {}. They are as \
+             they were stored. Start a build that reads them",
+            rows.join(", ")
+        )
+    })
+}
+
 /// Logs what the server did not get, and what collides.
 fn log_left(
     kept: &BTreeMap<String, u64>,
@@ -1654,7 +1727,7 @@ fn log_left(
         tracing::error!(
             r#type = %ty,
             rows,
-            "the type's package is held; its rows were not loaded and stay in the journal"
+            "rows are held; they were not loaded and stay in the journal"
         );
     }
     for (ty, rows) in unregistered {
@@ -1927,12 +2000,6 @@ impl NodePersister {
         Ok(())
     }
 
-    /// Puts what the store cannot do, and what a crash interrupted, in the
-    /// health. The log line of a start scrolls away, and this stays.
-    fn say_what_is_limited(&self) {
-        say_what_is_limited(&self.health, &self.held, &self.history);
-    }
-
     /// Refuses a write that no entry can say.
     fn can_be_stored(&self, record: &EventRecord) -> Result<(), PersistError> {
         let event = &record.event;
@@ -1942,8 +2009,19 @@ impl NodePersister {
         if let Some(why) = self.held.get(origin.package) {
             return Err(self.refuse(event, why.clone()));
         }
-        if event.item.get("id").and_then(Value::as_str).is_none() {
+        let Some(id) = event.item.get("id").and_then(Value::as_str) else {
             return Err(self.refuse(event, "the row has no text id".to_owned()));
+        };
+        let kept = self.kept.get(&*event.item_type);
+        if kept.is_some_and(|kept| kept.contains(id)) {
+            return Err(self.refuse(
+                event,
+                format!(
+                    "the store keeps a row {} {id} that this build does not read exactly, and \
+                     does not write over it. The health report says why",
+                    event.item_type
+                ),
+            ));
         }
         history::origin_of(record)
             .map(drop)
@@ -2057,6 +2135,14 @@ impl Persister for NodePersister {
         self.queue(|_| Request::Seen(groups))
     }
 
+    fn see_form_notes(&self, types: &[Arc<str>]) -> Result<(), String> {
+        let marks = self.limits.marks(types)?;
+        if marks.is_empty() {
+            return Ok(());
+        }
+        self.queue(|_| Request::SeenForms(marks))
+    }
+
     fn interrupted_deletes(&self) -> Result<Vec<InterruptedDelete>, String> {
         self.history.interrupted_deletes()
     }
@@ -2148,34 +2234,6 @@ fn group_named(id: &str) -> Option<Group> {
     Uuid::parse_str(id).ok().map(|id| Group(id.into_bytes()))
 }
 
-fn say_what_is_limited(
-    health: &PersistHealth,
-    held: &BTreeMap<&'static str, String>,
-    history: &Arc<History>,
-) {
-    let interrupted = match history.interrupted() {
-        Ok(commands) => {
-            let unseen = commands.iter().filter(|command| !command.seen);
-            let named: Vec<_> = unseen
-                .map(|command| format!("{} ({})", command.command, command.id))
-                .collect();
-            (!named.is_empty()).then(|| {
-                format!(
-                    "a crash interrupted {} command(s), and what they wrote until then is stored: \
-                     {}. SeeInterruptedCommands says that this was dealt with",
-                    named.len(),
-                    named.join(", ")
-                )
-            })
-        }
-        Err(error) => Some(format!(
-            "nobody can say whether a crash interrupted a command: {error}"
-        )),
-    };
-    let all: Vec<_> = limited(held).into_iter().chain(interrupted).collect();
-    health.set_limited((!all.is_empty()).then(|| all.join("; ")));
-}
-
 fn pair_of(finish: &Finish) -> (Arc<str>, Arc<str>) {
     (Arc::clone(&finish.transaction), Arc::clone(&finish.user))
 }
@@ -2194,8 +2252,7 @@ fn time_limit(name: &str, default: Duration) -> Result<Option<Duration>, StartEr
         Ok(Some(0)) => Ok(None),
         Ok(Some(seconds)) => Ok(Some(Duration::from_secs(seconds))),
         Err(()) => Err(StartError::TimeLimit(format!(
-            "{name} must be a non-negative integer number of seconds (0 disables \
-             the limit)"
+            "{name} must be a non-negative integer number of seconds (0 turns it off)"
         ))),
     }
 }
@@ -2339,13 +2396,18 @@ struct Worker<J> {
     ends: Vec<Group>,
     /// The interrupted commands that were seen, and no entry says so.
     seen: Vec<Group>,
+    /// What was seen of the forms of types, and no note says so.
+    seen_forms: Vec<Mark>,
     /// Whether the entries that wait change what is said of interrupted
     /// commands.
     relists: bool,
     /// Operations at their end whose entries wait for the disk.
     ended_with: Vec<OperationId>,
     /// Why each held package takes no write.
-    packages_held: BTreeMap<&'static str, String>,
+    packages_held: HeldPackages,
+    /// The rows it keeps back one by one.
+    kept: Arc<Kept>,
+    limits: Arc<Limits>,
     /// When to try the disk again. `None` while it works.
     retry_at: Option<Instant>,
     /// Transactions at their end that no entry says yet. One entry says it of
@@ -2440,7 +2502,11 @@ impl From<String> for Fault {
 }
 
 impl<J: Journal + Send + 'static> Worker<J> {
-    #[allow(clippy::too_many_arguments, reason = "called once, by the start")]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "called once, by the start"
+    )]
     fn open(
         journal: Grouped<J>,
         key: Keypair,
@@ -2468,16 +2534,20 @@ impl<J: Journal + Send + 'static> Worker<J> {
             // of another build is refused before.
             reads_newest(&opener.journal, &chain)?;
         }
+        forms::is_known(&opener.journal)?;
         let mut node = opener.open()?;
         let (owner, marked) = owner(&mut node, born, until)?;
         let chain = ChainId::of(&node.key(), &Root::Principal(owner));
         let (id, key) = (node.id(), node.key());
         let root = Root::Principal(owner);
         node.journal().spill_at(Some(GROUP));
-        let held = levels::settle(&mut node, root, packages)?;
+        let mut forms = Forms::load(node.journal())?;
+        let kept = forms.judge(&mut node, root)?;
+        let every = options.raise_logged_every;
+        let held = levels::settle(&mut node, root, packages, (&mut forms, &kept), every)?;
         node.journal().spill_at(None);
         let newest = head_of(&node, &chain)?;
-        let rows = rows(&node, root, &held)?;
+        let rows = rows(&node, root, &held, &kept)?;
         let source: Arc<str> = host_id_of(&id).to_string().into();
         let opening = Opening {
             folder,
@@ -2485,11 +2555,19 @@ impl<J: Journal + Send + 'static> Worker<J> {
             root,
             build,
             packages: packages.clone(),
+            forms,
             host: Arc::clone(&source),
         };
         let history = opening
             .open(node.journal(), newest)
             .map_err(StartError::History)?;
+        let left_out = left_out(&held, &kept, &rows);
+        // In the health for as long as the store is open: the log line of a
+        // start scrolls away, and the rows stay out of sight.
+        let served = kept.served.clone();
+        let limits = Limits::new(Arc::clone(&health), Arc::clone(&history), left_out, served);
+        let limits = Arc::new(limits);
+        let kept = Arc::new(kept);
         let live = Live::start(Arc::clone(&history))
             .map_err(|error| StartError::Thread(error.to_string()))?;
         let stored = Stored {
@@ -2520,9 +2598,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 begun: HashMap::new(),
                 ends: Vec::new(),
                 seen: Vec::new(),
+                seen_forms: Vec::new(),
                 relists: false,
                 ended_with: Vec::new(),
                 packages_held: held.clone(),
+                kept: Arc::clone(&kept),
+                limits: Arc::clone(&limits),
                 retry_at: None,
                 finishing: Vec::new(),
                 transactions: HashSet::new(),
@@ -2549,7 +2630,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 chain,
                 marked,
                 held,
+                kept,
                 rows,
+                limits,
                 history,
                 live,
             },
@@ -2921,9 +3004,13 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 self.seen.dedup();
                 Ok(())
             }
+            Request::SeenForms(marks) => {
+                self.seen_forms.append(marks);
+                Ok(())
+            }
             Request::Rows(reply) => {
                 let root = Root::Principal(self.owner);
-                let rows = rows(&self.node, root, &self.packages_held);
+                let rows = rows(&self.node, root, &self.packages_held, &self.kept);
                 drop(reply.send(rows.map_err(|error| error.to_string())));
                 Ok(())
             }
@@ -3039,7 +3126,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// Makes the entries that wait durable.
     fn store(&mut self) -> Result<(), Fault> {
         let started = Instant::now();
-        let flushed = self.node.journal().flush_records();
+        let notes = self.seen_forms.iter().map(Mark::note);
+        let notes = notes.collect::<Result<_, String>>()?;
+        let flushed = self.node.journal().flush_records(notes);
         self.committing = self.committing.saturating_add(started.elapsed());
         let records = flushed?;
         if !records.is_empty() {
@@ -3069,7 +3158,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
         self.taken = 0;
         if std::mem::take(&mut self.relists) {
             self.history.list_interrupted_again();
-            say_what_is_limited(&self.health, &self.packages_held, &self.history);
+            self.limits.say();
+        }
+        if !self.seen_forms.is_empty() {
+            self.limits.see(std::mem::take(&mut self.seen_forms));
         }
         let ended = std::mem::take(&mut self.ended_with);
         if !ended.is_empty() {
@@ -3206,11 +3298,12 @@ fn same_id(id: &str) -> Result<Edit, String> {
 }
 
 /// Every row `node` holds a change of under `root`, as it shows them. `held`
-/// names the packages whose rows this build cannot read.
+/// and `kept` name what this build does not give a server.
 fn rows<J: Journal>(
     node: &StoreNode<J>,
     root: Root,
-    held: &BTreeMap<&'static str, String>,
+    held: &HeldPackages,
+    kept: &Kept,
 ) -> Result<Vec<Found>, StartError> {
     let mut rows = Vec::new();
     for (plain, subject) in node.subjects(root)? {
@@ -3225,6 +3318,7 @@ fn rows<J: Journal>(
             rows.push(Found {
                 ty: plain.clone(),
                 id: Arc::clone(id),
+                now: None,
                 row: Some(Err(NotLoaded::Unregistered)),
                 collided: Vec::new(),
             });
@@ -3232,8 +3326,12 @@ fn rows<J: Journal>(
         };
         let shown = Row::of(node.fields(root, &ty, subject)?, ty.major);
         let is_here = item_origin(&ty.name).is_some_and(|here| here.package == &*ty.package);
+        let now = moves::now(&ty.package, &ty.name);
+        let is_held = kept.has(&ty, id)
+            || held.contains_key(&*ty.package)
+            || now.is_some_and(|(package, _)| held.contains_key(package));
         let row = shown.value().map(|row| {
-            if held.contains_key(&*ty.package) {
+            if is_held {
                 Err(NotLoaded::Held)
             } else if is_here {
                 row.map_err(NotLoaded::Undecodable)
@@ -3250,9 +3348,63 @@ fn rows<J: Journal>(
                 .collect(),
             ty,
             id: Arc::clone(id),
+            now: now.map(|(_, name)| name),
         });
     }
     Ok(rows)
+}
+
+/// What the server does not get of the store, in one text. It is also logged.
+fn left_out(held: &HeldPackages, kept: &Kept, rows: &[Found]) -> Option<String> {
+    let all = held_back(held, kept, rows).into_iter().chain(kept.told());
+    all.reduce(|one, two| format!("{one}. {two}"))
+}
+
+/// Logs each package this store holds and each crate that states no stored
+/// types, and returns what the health report says for as long as the store is
+/// open.
+fn held_back(held: &HeldPackages, kept: &Kept, found: &[Found]) -> Option<String> {
+    for package in myko::stored::without_file() {
+        tracing::warn!(
+            package,
+            "the package defines stored types and has no stored-types.txt, so a build of its next \
+             major cannot read these rows; see `myko::stored`"
+        );
+    }
+    let why: Vec<_> = held.values().map(String::as_str).collect();
+    if why.is_empty() {
+        return None;
+    }
+    let mut rows: BTreeMap<String, u64> = BTreeMap::new();
+    for found in found {
+        if matches!(found.row, Some(Err(NotLoaded::Held))) && !kept.has(&found.ty, &found.id) {
+            let count = rows.entry(found.ty.to_string()).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|(ty, count)| format!("{count} of {ty}"))
+        .collect();
+    let rows = if rows.is_empty() {
+        "none".to_owned()
+    } else {
+        rows.join(", ")
+    };
+    for why in &why {
+        tracing::error!(
+            %why,
+            "holding stored types: their rows stay in the journal, the server does not get them, \
+             and writes of them are refused"
+        );
+    }
+    tracing::error!(%rows, "rows held back");
+    Some(format!(
+        "the store holds rows back and refuses writes of their types: {}. Rows held: {rows}. They \
+         are as they were stored. Start a build that has what is missing here: the reader, or the \
+         newer major",
+        why.join("; ")
+    ))
 }
 
 /// A collision as the log names it: the field, and the entry and the writer
@@ -3329,18 +3481,6 @@ fn owner<J: Journal>(
             Ok((owner, false))
         }
     }
-}
-
-/// What the health says while the store holds packages back.
-fn limited(held: &BTreeMap<&'static str, String>) -> Option<String> {
-    if held.is_empty() {
-        return None;
-    }
-    let why: Vec<_> = held.values().map(String::as_str).collect();
-    Some(format!(
-        "the store holds rows back and refuses writes of their types: {}",
-        why.join("; ")
-    ))
 }
 
 /// Refuses `chain` when this build does not read its newest entry, before a
