@@ -17,8 +17,8 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    Access, ChainHead, ChainId, Content, Entry, Grant, Holder, Link, Place, PrincipalId, Removal,
-    Removed, Root, Scope, Signer as _, Statement, WallTime,
+    Access, ChainHead, ChainId, Content, Entry, Grant, Holder, Link, Opened, Place, PrincipalId,
+    Removal, Removed, Root, Scope, Signer as _, Statement, WallTime,
 };
 use myko_journal::Record;
 use myko_node::{Lapse, Standing, Verdict};
@@ -299,6 +299,40 @@ fn a_removal_of_an_entry_of_another_root_may_end_a_sign_in() -> Outcome {
     let removal = removal(&c.far, Vec::new())?;
     let removal = c.w.mesh.forge_content(voter, home, &removal)?;
     c.give(&[&removal])?;
+    c.stands(
+        &write,
+        &standing(Verdict::Accepted, true, Some(&c.far)),
+        Plain::ForNow,
+    )
+}
+
+/// A sign-in is stated once more, with the keys of the provider taken from an
+/// entry of another root. A node that holds that entry refuses the statement for
+/// good, and one that does not waits for it. A removal of the statement would
+/// end the sign-in if it held, so both say that a write in the browser lacks the
+/// entry of the other root.
+#[test]
+fn a_removal_of_a_sign_in_with_keys_of_another_root_may_end_it() -> Outcome {
+    let mut c = case()?;
+    let [edge, voter, _] = c.voters;
+    let (home, project) = (Root::Principal(c.w.owner), c.w.project);
+    let session = c.w.mesh.session(edge, c.w.owner, &[(project, note())])?;
+    let write =
+        c.w.mesh
+            .session_write(&session, project, &relaxed("x", "title", b"1")?)?;
+    c.give(&[&session.statement, &write])?;
+    let Opened::Content(Content::Statement(mut again)) = session.statement.open()? else {
+        return Err("a statement".into());
+    };
+    let Statement::Session(stated) = &mut *again else {
+        return Err("a sign-in".into());
+    };
+    stated.keys = c.far.header().id();
+    let again = Content::Statement(again);
+    let again = c.w.mesh.forge_content(edge, home, &again)?;
+    let removal = removal(&again, Vec::new())?;
+    let removal = c.w.mesh.forge_content(voter, home, &removal)?;
+    c.give(&[&again, &removal])?;
     c.stands(
         &write,
         &standing(Verdict::Accepted, true, Some(&c.far)),

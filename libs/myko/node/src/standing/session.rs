@@ -33,9 +33,9 @@ use myko_sign_in::token::{BadToken, Claims, check, unexpected_claim};
 
 use super::{
     Admission, Body, Cut, Daters, Force, Kept, NodeId, Owner, Reads, Rests, Spares, View, admit,
-    before_it_links, confirmed, counts, designated_as, in_force, in_spans, is_past_fork, link,
-    named, obstacle, owner, permit, principal, removals, uncut, votes, voting_keys,
-    vouched_waiting, waiting,
+    before_it_links, confirmed, counts, designated_as, doubt, in_force, in_spans, is_past_fork,
+    link, named, owner, permit, principal, removals, uncut, votes, voting_keys, vouched_waiting,
+    waiting,
 };
 use crate::verdict::{Awaiting, Lapse, Refusal, SessionOver, Verdict};
 
@@ -574,14 +574,18 @@ fn may_state<V: View>(view: &V, removed: Option<&Kept>, id: &EntryId) -> bool {
 /// chain. An end made in a session waits for each statement that the session
 /// or its proof names, such as the keys of a provider.
 fn before_it_is_judged<V: View>(view: &V, removal: &Kept) -> Option<EntryId> {
-    obstacle(view, removal)?;
+    doubt(view, removal)?;
     let mut at = removal;
     loop {
         if let Some(before) = before_it_links(view, at) {
             return Some(before);
         }
-        let Err(Verdict::Pending(Awaiting::Statement(on))) = permit(view, at) else {
-            return Some(at.id);
+        let on = match permit(view, at) {
+            Err(Verdict::Pending(Awaiting::Statement(on))) => on,
+            Err(Verdict::Refused(Refusal::UnderAnotherRoot { statement })) => {
+                return Some(statement);
+            }
+            _ => return Some(at.id),
         };
         let Some(statement) = view.kept(&on) else {
             return Some(on);

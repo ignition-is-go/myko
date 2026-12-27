@@ -339,6 +339,9 @@ enum Right {
     Yes,
     /// Whatever arrives.
     Never,
+    /// Never, since what it rests on names something that is held under another
+    /// root. A node without that root cannot say so, and waits.
+    Elsewhere,
     /// An entry that is lacking decides, or a rule that is not built.
     Unknown,
 }
@@ -777,11 +780,14 @@ impl<'p> Set<'p> {
         let Some(named) = self.all.get(&on).filter(|named| named.id != one.id) else {
             return Right::Unknown;
         };
-        if named.root != root || self.permitted.contains(&on) {
+        if named.root != root {
+            return Right::Elsewhere;
+        }
+        if self.permitted.contains(&on) {
             return Right::Never;
         }
         match self.right(named) {
-            Right::Never => Right::Never,
+            settled @ (Right::Never | Right::Elsewhere) => settled,
             Right::Yes | Right::Unknown => Right::Unknown,
         }
     }
@@ -1584,7 +1590,10 @@ impl<'p> Set<'p> {
                 if Self::is_hidden(end) {
                     return !self.linked.contains(&end.id);
                 }
-                let waits = !self.linked.contains(&end.id) || !self.is_judged(end);
+                // What it names under another root counts as not held.
+                let waits = !self.linked.contains(&end.id)
+                    || !self.is_judged(end)
+                    || self.right(end) == Right::Elsewhere;
                 let Some(on) = withdraws(end) else {
                     return false;
                 };

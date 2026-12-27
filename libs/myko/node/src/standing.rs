@@ -69,6 +69,7 @@
 //! | the chains of the key of a sign-in | a write here in that sign-in is permitted | whether one of them forks, whatever its root |
 //! | the ends of a sign-in | a write here in it is permitted | what the root of the owner says of it |
 //! | [`session::awaited`], what an end of a sign-in removes | the entry is of the root of the owner | whether it may state the sign-in again |
+//! | [`session::awaited`], what an end of a sign-in names | the entry is of the root where it is looked up | whether the end may count yet, by [`doubt`]. The end itself is refused where the entry is held |
 //! | an acceptance | its signer is a voter of the owner | the offer is permitted here |
 //! | a removal | what it removes is permitted here | the list of who said it |
 //! | `reach`, the head that a removal or a receipt names | the entry is of the root of the chain | whether the chain leads there |
@@ -913,6 +914,25 @@ pub fn is_judged<V: View>(view: &V, kept: &Kept) -> bool {
 /// them lacks. A statement that is refused for good settles the right whether
 /// or not those before it have their places.
 pub fn obstacle<V: View>(view: &V, kept: &Kept) -> Option<StoppedBy> {
+    stopped_by(view, kept, |refusal| !refusal.is_for_good())
+}
+
+/// As [`obstacle`], for whether `kept` leaves something else in doubt. What it
+/// names under another root counts as not held then, so it waits for that. If
+/// not, how sure this node is would tell what it holds under the other root.
+pub fn doubt<V: View>(view: &V, kept: &Kept) -> Option<StoppedBy> {
+    stopped_by(view, kept, |refusal| {
+        !refusal.is_for_good() || matches!(refusal, Refusal::UnderAnotherRoot { .. })
+    })
+}
+
+/// What keeps this node from judging the right of `kept`, where a refusal that
+/// `may_end` does not settle it.
+fn stopped_by<V: View>(
+    view: &V,
+    kept: &Kept,
+    may_end: impl Fn(&Refusal) -> bool,
+) -> Option<StoppedBy> {
     if view.is_permitted(&kept.id) {
         return None;
     }
@@ -924,7 +944,7 @@ pub fn obstacle<V: View>(view: &V, kept: &Kept) -> Option<StoppedBy> {
             Admission::Not(verdict) | Admission::Unnamed(verdict) => Some(verdict),
         };
         // A statement that is refused for good permits nothing.
-        if matches!(&verdict, Some(Verdict::Refused(refusal)) if refusal.is_for_good()) {
+        if matches!(&verdict, Some(Verdict::Refused(refusal)) if !may_end(refusal)) {
             return None;
         }
         if unlinked.is_none()
@@ -952,6 +972,9 @@ pub fn obstacle<V: View>(view: &V, kept: &Kept) -> Option<StoppedBy> {
         return Some(unlinked.unwrap_or_else(|| match verdict {
             Some(Verdict::Pending(awaiting)) => StoppedBy::Awaiting(awaiting),
             Some(Verdict::Unjudged(missing)) => StoppedBy::Unjudged(missing),
+            Some(Verdict::Refused(Refusal::UnderAnotherRoot { statement })) => {
+                StoppedBy::Awaiting(Awaiting::Statement(statement))
+            }
             Some(Verdict::Refused(refusal)) => match (&refusal, &at.body) {
                 (Refusal::NoAcceptance, Body::Read(Content::Change(change))) => {
                     rests_on(change).map_or(StoppedBy::Refused(refusal), |lending| {

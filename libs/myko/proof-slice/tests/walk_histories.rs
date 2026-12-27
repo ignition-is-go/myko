@@ -196,6 +196,8 @@ struct Tally {
     handed: u64,
     lent: u64,
     crossed: u64,
+    /// Walks that were broken off when nothing was lacking any more.
+    healed: u64,
     /// The removals that a receipt named and that were not held.
     unheld: u64,
     /// The replies that a source gave without being asked and that were taken.
@@ -254,6 +256,7 @@ impl Tally {
             (&mut self.sliced, other.sliced),
             (&mut self.through, other.through),
             (&mut self.unheld, other.unheld),
+            (&mut self.healed, other.healed),
             (&mut self.unknown, other.unknown),
             (&mut self.messages, other.messages),
             (&mut self.decided, other.decided),
@@ -2213,17 +2216,29 @@ impl History {
             // It went on behind the chain of what it was given and cannot
             // take. The next one begins at the start, so it brings all.
             tally.broken_off = tally.broken_off.saturating_add(1);
-            self.is_told_of_a_break(from, to)?;
+            let is_named = self.is_told_of_a_break(from, to)?;
+            let had = full(&self.w, to)?;
             if self.walk_once(from, to, most, room, tally)? {
                 return Err(format!("{to:?} is broken off twice by {from:?}").into());
+            }
+            // What it went past can have come from another source since. Then
+            // it lacks nothing.
+            if !is_named {
+                tally.healed = tally.healed.saturating_add(1);
+                if let Some(id) = full(&self.w, to)?.difference(&had).next() {
+                    return Err(format!(
+                        "{to:?} is broken off by {from:?}, lacks {id} and names no gap"
+                    )
+                    .into());
+                }
             }
         }
         Ok(())
     }
 
-    /// Fails unless `to` names a gap in what it wants, and its next walk from
+    /// Whether `to` names a gap in what it wants. Fails unless its next walk from
     /// `from` begins at the start.
-    fn is_told_of_a_break(&self, from: Who, to: Who) -> Outcome {
+    fn is_told_of_a_break(&self, from: Who, to: Who) -> Outcome<bool> {
         let project = self.w.project;
         let source = self.w.mesh.node(from)?.key();
         let node = self.w.mesh.node(to)?;
@@ -2231,37 +2246,50 @@ impl History {
         for part in node.wants(&project)? {
             is_named |= !node.gaps(&project, part)?.is_empty();
         }
-        if !is_named {
-            return Err(format!("{to:?} is broken off by {from:?} and names no gap").into());
-        }
         let mut next = node.walk_within(project, source, HONEST)?;
         let ask = node.ask(&mut next, usize::MAX)?.ok_or("no ask")?;
         let is_at_the_start = matches!(Ask::decode(&ask)?, Ask::Entries { after: None, .. });
         if next.is_resumed() || !is_at_the_start {
             return Err(format!("{to:?} goes on behind what {from:?} broke off at").into());
         }
-        Ok(())
+        Ok(is_named)
+    }
+
+    /// The chain of each entry that `who` holds, and whether it is whole there.
+    fn kept_at(&self, who: Who) -> Outcome<BTreeMap<EntryId, (ChainId, bool)>> {
+        let records = self.w.mesh.node(who)?.journal().records();
+        Ok(records
+            .map(|record| {
+                let is_whole = matches!(record.delivery(), Delivery::Full(_));
+                let header = record.header();
+                (header.id(), (header.chain(), is_whole))
+            })
+            .collect())
     }
 
     /// Fails when one more walk brings anything. Nothing happened since the last
     /// one ended `Through`, so that one passed over what this one brings.
     fn is_through(&mut self, from: Who, to: Who, tally: &mut Tally) -> Outcome {
-        let had = self.w.mesh.node(to)?.journal().records().count();
-        let had = (had, full(&self.w, to)?);
         let project = self.w.project;
+        let node = self.w.mesh.node(to)?;
+        let had = self.kept_at(to)?;
+        // NOTE(ts): it leaves out what a signer without a right wrote. When the
+        // right comes later in the same walk, the chain is a gap, and the next
+        // walk asks for it.
+        let gaps = node.gaps(&project, &Part::All)?;
+        let is_behind = |chain: &ChainId| {
+            let mut gaps = gaps.iter();
+            gaps.any(|gap| matches!(gap, Gap::Behind(head) if head.chain == *chain))
+        };
         self.w.mesh.walk(from, to, project)?;
-        let has = self.w.mesh.node(to)?.journal().records().count();
-        let has = (has, full(&self.w, to)?);
         tally.through = tally.through.saturating_add(1);
-        if had == has {
+        let has = self.kept_at(to)?;
+        let new = has.iter().filter(|(id, now)| had.get(id) != Some(now));
+        let more: Vec<_> = new.filter(|(_, (chain, _))| !is_behind(chain)).collect();
+        if more.is_empty() {
             return Ok(());
         }
-        let more: Vec<_> = has.1.difference(&had.1).collect();
-        Err(format!(
-            "{to:?} was through with {from:?}, which had {} entries more, and {more:?} whole",
-            has.0.saturating_sub(had.0)
-        )
-        .into())
+        Err(format!("{to:?} was through with {from:?}, which had {more:?} more: {gaps:?}").into())
     }
 
     /// Answers whether it went on where an earlier one was and was broken off.

@@ -75,9 +75,10 @@ impl Map {
         Some(self.chains.get(&one.header().chain())?.1)
     }
 
-    /// Whether the rules let `root` read `one`.
+    /// Whether the rules let `root` read `one`. An entry of a chain whose first
+    /// one is missing can be of any root, so it stays.
     fn is_read(&self, root: Root, one: &Durable) -> bool {
-        if one.header().founds().is_some() || self.under(one) == Some(root) {
+        if one.header().founds().is_some() || self.under(one).is_none_or(|under| under == root) {
             return true;
         }
         let home = match root {

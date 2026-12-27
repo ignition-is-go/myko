@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Access, ChainId, Content, Delivery, Durable, EntryId, Grant, Holder, Opened, Part, Removed,
-    Root, Scope, Signer, Statement,
+    Access, ChainId, Content, Delivery, Durable, EntryId, Grant, Holder, Opened, Part, Place,
+    Removed, Root, Scope, Signer, Statement,
 };
 use myko_journal::{Journal, MemoryJournal};
 use myko_node::{Awaiting, Gap, Node, Standing, Verdict};
@@ -136,6 +136,53 @@ fn offers(history: &History) -> (BTreeSet<EntryId>, BTreeMap<EntryId, EntryId>) 
     (offers, withdrawn)
 }
 
+/// The entries that another one says it comes after or removes, and that lie
+/// under another root than that one. Each counts as one that is not held.
+fn across(set: &[Durable]) -> BTreeSet<EntryId> {
+    let roots: BTreeMap<ChainId, Root> = set
+        .iter()
+        .filter_map(|one| one.header().opening())
+        .map(|(key, root)| (ChainId::of(&key, &root), root))
+        .collect();
+    let root_of = |one: &Durable| roots.get(&one.header().chain()).copied();
+    let under: BTreeMap<EntryId, Root> = set
+        .iter()
+        .filter_map(|one| Some((one.header().id(), root_of(one)?)))
+        .collect();
+    let mut across = BTreeSet::new();
+    for one in set {
+        let Some(root) = root_of(one) else {
+            continue;
+        };
+        let before = match &one.header().fields().place {
+            Place::Next(link) => Some(link.previous()),
+            Place::First { .. } | Place::Transient { .. } => None,
+        };
+        let named = before.into_iter().chain(removed_by(one));
+        across.extend(named.filter(|id| under.get(id).is_some_and(|other| *other != root)));
+    }
+    across
+}
+
+/// What `one` removes, when it is a removal and held whole.
+fn removed_by(one: &Durable) -> Option<EntryId> {
+    let Delivery::Full(entry) = one.delivery() else {
+        return None;
+    };
+    let statement = match entry.open() {
+        Ok(Opened::Content(Content::Statement(statement))) => *statement,
+        Ok(Opened::Content(Content::Through(through))) => through.statement,
+        _ => return None,
+    };
+    match statement {
+        Statement::Removal(removal) => {
+            let Removed::Statement(id) = removal.removes;
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
 /// The offers that an acceptance in `set` takes up. By then something names
 /// the lender, so a walker is given the offer or says that it lacks it.
 fn taken_up(set: &[Durable], plainly: &BTreeMap<EntryId, Plain>) -> BTreeSet<EntryId> {
@@ -224,6 +271,7 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
     let (set, of_the_roots) = copied(&all, &roots);
     let plainly = plain_with(&set, mesh.now(), &providers);
     let everything = plain_with(&all, mesh.now(), &providers);
+    let across = across(&all);
     let taken_up = taken_up(&set, &plainly);
     let (served, lost) = by_founding(&all, &roots);
     let as_given = plain_with(&copied(&all, &served).0, mesh.now(), &providers);
@@ -240,11 +288,12 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
             Ok(is_nothing && mesh.node(walker)?.standing_of(&lacks)?.is_none())
         };
         // The other way round, the source may hold an entry that waits for one
-        // that nobody has. It is in no chain, so no walk gives it.
+        // that nobody has, or that it names across roots, which counts as the
+        // same. It is in no chain, so no walk gives it.
         let of_the_source = mesh.node(whole)?.standing_of(id)?;
         let waits_for = of_the_source.as_ref().and_then(|standing| standing.lacks);
         let is_nowhere = |lacks: EntryId| -> Outcome<bool> {
-            Ok(mesh.node(whole)?.standing_of(&lacks)?.is_none())
+            Ok(across.contains(&lacks) || mesh.node(whole)?.standing_of(&lacks)?.is_none())
         };
         let is_surer = waits_for.map(is_nowhere).transpose()? == Some(true);
         let lacks = said.as_ref().and_then(|said| said.lacks);
@@ -266,7 +315,7 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
                 tally.count("walked: less sure for an entry of a stranger");
             }
             Some(Plain::Final) if matches!(plain, Plain::Covered | Plain::ForNow) && is_surer => {
-                tally.count("walked: surer, without what waits for an entry that nobody has");
+                tally.count("walked: surer, without what waits for an entry that is not there");
             }
             // Nothing names a lender before its offer is accepted.
             None if offers.contains(id) && !taken_up.contains(id) => {
@@ -284,7 +333,7 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
                 tally.count("walked: what lies under a root without a founding decides");
             }
             _ => failures.push(format!(
-                "walked: {id} is plainly {plain:?}, and {said:?} by walks; {gaps:?}"
+                "walked: {id} is plainly {plain:?}, and {said:?} by walks, and {of_the_source:?} at the source; {gaps:?}"
             )),
         }
         if everything.get(id) != Some(plain) {
