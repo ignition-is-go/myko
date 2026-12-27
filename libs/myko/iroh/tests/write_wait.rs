@@ -1,7 +1,8 @@
 //! How long the program's own writes wait while a peer walks everything, or asks
 //! for as much as one ask can hold. It says and asserts nothing, so it is run by
 //! hand, in release: `cargo test --release -p myko-iroh --test write_wait --
-//! --ignored --nocapture --test-threads 1`.
+//! --ignored --nocapture --test-threads 1`. With `MYKO_STORE=1` the writes are those of a
+//! thread that has a store too and steps the node.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -13,7 +14,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Outcome, Station, same, scratch, station, until};
+use common::{Outcome, Station, Store, TestHub, same, scratch, station, until, with_store};
 use iroh::EndpointAddr;
 use myko_entry::{Ask, Part, Root, Subject};
 use myko_iroh::Options;
@@ -29,16 +30,24 @@ const LONG: usize = 60 << 20;
 async fn beside(
     name: &str,
     one: &Station,
+    store: Option<&Store>,
     root: Root,
     work: impl Future<Output = Outcome<String>>,
 ) -> Outcome {
     let begun = Instant::now();
+    drop(one.handle.load());
     let mut work = Box::pin(work);
     let mut took = Vec::new();
     let said = loop {
         let write = async {
             let since = Instant::now();
-            one.write(root, "mine", b"1").await?;
+            if let Some(store) = store {
+                let draft = relaxed("mine", "title", b"1").map_err(|error| error.to_string())?;
+                let write = move |hub: &mut TestHub| hub.local(|node| node.write(root, draft));
+                store.run(write).await?.0??;
+            } else {
+                one.write(root, "mine", b"1").await?;
+            }
             let waited = since.elapsed();
             tokio::time::sleep(Duration::from_millis(1)).await;
             Outcome::Ok(waited)
@@ -58,13 +67,14 @@ async fn beside(
         }
     };
     took.sort_unstable();
+    let load = one.handle.load();
     let at = |part: usize| {
         took.get(took.len().saturating_mul(part) / 100)
             .or_else(|| took.last())
     };
     println!(
         "{name}: {} writes in {:?}, half of them within {:?}, 99 of 100 within {:?}, \
-         the longest took {:?}{said}",
+         the longest took {:?}{said}, {load:?}",
         took.len(),
         begun.elapsed(),
         at(50).ok_or("none")?,
@@ -92,7 +102,17 @@ fn long_ask(root: Root) -> Vec<u8> {
 #[ignore = "measures"]
 async fn a_write_beside_a_peer() -> Outcome {
     let folder = scratch()?;
-    let one = station(folder.path(), 0, 0, Options::default()).await?;
+    let begun = Instant::now();
+    let (one, store) = if std::env::var_os("MYKO_STORE").is_some() {
+        let (one, store) = with_store(folder.path(), 0, Options::default()).await?;
+        (one, Some(store))
+    } else {
+        (
+            station(folder.path(), 0, 0, Options::default()).await?,
+            None,
+        )
+    };
+    let store = store.as_ref();
     let (_, project) = one.found(2).await?;
     one.handle
         .with(move |node| -> Outcome {
@@ -103,11 +123,16 @@ async fn a_write_beside_a_peer() -> Outcome {
             Ok(())
         })
         .await??;
+    println!(
+        "{NOTES} notes in {:?}, {:?}",
+        begun.elapsed(),
+        one.handle.load()
+    );
     let still = async {
         tokio::time::sleep(Duration::from_secs(3)).await;
         Ok(String::new())
     };
-    beside("nobody", &one, project, still).await?;
+    beside("nobody", &one, store, project, still).await?;
     let peer = station(folder.path(), 1, 0, Options::default()).await?;
     peer.want(&[project]).await?;
     let address: EndpointAddr = one.address()?;
@@ -122,7 +147,7 @@ async fn a_write_beside_a_peer() -> Outcome {
         .await?;
         Ok(String::new())
     };
-    beside("a walk of everything", &one, project, walks).await?;
+    beside("a walk of everything", &one, store, project, walks).await?;
     until("all of it", MOST, || {
         same([&one, &peer], project, NOTES + 1)
     })
@@ -130,10 +155,9 @@ async fn a_write_beside_a_peer() -> Outcome {
     let ask = long_ask(project);
     let asks = async {
         let given = peer.handle.ask(key, kind::WALK, ask).await?;
-        let given = given.map(|given| format!("{given:?}").len());
-        Ok(format!(", answered with {given:?}"))
+        Ok(format!(", answered {}", given.is_some()))
     };
-    beside("an ask of 60 MiB", &one, project, asks).await?;
+    beside("an ask of 60 MiB", &one, store, project, asks).await?;
     peer.stop().await?;
     one.stop().await
 }

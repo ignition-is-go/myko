@@ -380,6 +380,22 @@ impl Store {
     }
 }
 
+/// Node `number` with a thread that has a store too.
+pub async fn with_store(folder: &Path, number: u8, options: Options) -> Outcome<(Station, Store)> {
+    let endpoint = endpoint(number, 0).await?;
+    let open = opening(folder, number);
+    let (handle, store) = stepped(endpoint.clone(), options, open).await?;
+    let router = Router::builder(endpoint)
+        .accept(ALPN, handle.clone())
+        .spawn();
+    let station = Station {
+        number,
+        handle,
+        router,
+    };
+    Ok((station, store))
+}
+
 /// Has such a thread run a node.
 pub async fn stepped(
     endpoint: Endpoint,

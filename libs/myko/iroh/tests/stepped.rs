@@ -5,7 +5,6 @@
 mod common;
 
 use std::{
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -14,32 +13,15 @@ use std::{
 };
 
 use common::{
-    Handle, Outcome, Station, Store, endpoint, opening, same, scratch, slow_disk, station, stepped,
-    until,
+    Handle, Outcome, Station, endpoint, opening, same, scratch, slow_disk, station, until,
+    with_store,
 };
-use iroh::protocol::Router;
-use myko_iroh::{ALPN, Error, Options, Peering};
+use myko_iroh::{Error, Options, Peering};
 use myko_journal::JournalError;
 use myko_peer::About;
 use myko_proof_slice::relaxed;
 
 const MOST: Duration = Duration::from_secs(30);
-
-/// Node `number` with a thread that has a store too.
-async fn with_store(folder: &Path, number: u8, options: Options) -> Outcome<(Station, Store)> {
-    let endpoint = endpoint(number, 0).await?;
-    let open = opening(folder, number);
-    let (handle, store) = stepped(endpoint.clone(), options, open).await?;
-    let router = Router::builder(endpoint)
-        .accept(ALPN, handle.clone())
-        .spawn();
-    let station = Station {
-        number,
-        handle,
-        router,
-    };
-    Ok((station, store))
-}
 
 async fn connect(from: &Station, to: &Station) -> Outcome {
     to.handle.name(from.key(), About::Everything).await?;
