@@ -331,3 +331,84 @@ impl RowLookup for Proposed<'_> {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::StoreRegistry;
+
+    pub mod shelf {
+        #[allow(clippy::wildcard_imports)]
+        use crate::prelude::*;
+        #[myko_item(securable)]
+        pub struct WaShelf {
+            pub name: String,
+        }
+    }
+    pub mod book {
+        use super::shelf::{WaShelf, WaShelfId};
+        #[allow(clippy::wildcard_imports)]
+        use crate::prelude::*;
+        #[myko_item]
+        pub struct WaBook {
+            #[belongs_to(WaShelf)]
+            pub shelf_id: WaShelfId,
+        }
+    }
+    use book::WaBook;
+    use shelf::WaShelf;
+
+    /// How many shelves the book of `upserts` sits on once `upserts` and
+    /// `deletes` are written over `registry`.
+    fn shelves(
+        registry: &Arc<StoreRegistry>,
+        upserts: &[Arc<dyn AnyItem>],
+        deletes: &[Arc<dyn AnyItem>],
+    ) -> Option<usize> {
+        let state = ProposedState {
+            server: None,
+            request: None,
+            registry,
+            host_id: crate::prelude::Uuid::nil(),
+            upserts,
+            deletes,
+        };
+        let book = upserts.iter().find(|row| row.entity_type() == "WaBook")?;
+        let content = registry.whole(|whole| {
+            let after = Proposed {
+                state: &state,
+                whole,
+            };
+            AccessTree::registered().content_of(book.as_ref(), &after)
+        });
+        match content {
+            Content::Under(paths) => Some(paths.len()),
+            Content::Unprotected => None,
+        }
+    }
+
+    /// A write is checked where it leaves its rows. A book sits on the shelf
+    /// that the same write creates, and on no shelf that the same write
+    /// takes away.
+    #[test]
+    fn a_row_is_checked_under_the_parents_as_its_write_leaves_them() {
+        let registry = Arc::new(StoreRegistry::new());
+        let shelf: Arc<dyn AnyItem> = Arc::new(WaShelf {
+            id: "s".into(),
+            name: "s".into(),
+        });
+        let book: Arc<dyn AnyItem> = Arc::new(WaBook {
+            id: "b".into(),
+            shelf_id: "s".into(),
+        });
+        assert_eq!(shelves(&registry, &[book.clone()], &[]), Some(0));
+        let both = [shelf.clone(), book.clone()];
+        assert_eq!(shelves(&registry, &both, &[]), Some(1));
+        let store = registry.get_or_create("WaShelf");
+        registry.step(["WaShelf"], || {
+            drop(store.insert(shelf.id(), shelf.clone()))
+        });
+        assert_eq!(shelves(&registry, &[book.clone()], &[]), Some(1));
+        assert_eq!(shelves(&registry, &[book], &[shelf]), Some(0));
+    }
+}

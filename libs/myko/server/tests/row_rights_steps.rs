@@ -262,6 +262,37 @@ fn an_edge_and_its_ends_are_read_between_the_same_steps() {
     });
 }
 
+/// A reader watches the edges of a doc. Then the policy moves and takes the
+/// rights of the reader away, and after that the edge is written. The answer
+/// is one of the policy before, so it tells nothing of the edge as it is now.
+#[test]
+fn an_edge_is_not_told_after_the_policy_moved() {
+    let _alone = alone();
+    let (_server, ctx) = world("t", "x");
+    ctx.set(&dir("open", "t")).unwrap();
+    ctx.set(&doc("y", "open", "y")).unwrap();
+    ctx.set(&arc("a", "y", "x", "one")).unwrap();
+    Domain::root().flush();
+    let grants = Grants::from([("VrOrg", "o".to_owned())]);
+    let policy = Arc::new(Moving::new(access("r", &grants)));
+    let reader = context_under(&ctx, "r", policy.clone());
+    let edges = reader.edges::<VrArc>().watch_from(&"y".into()).unwrap();
+    let text = || edges.get_value(&"a".into()).map(|edge| edge.text.clone());
+    assert_eq!(text().as_deref(), Some("one"));
+    policy.give(access("r", &Grants::new()));
+    ctx.set(&arc("a", "y", "x", "SECRET")).unwrap();
+    Domain::root().flush();
+    assert_eq!(text().as_deref(), Some("one"));
+    // Who asks again has the policy in force.
+    assert!(
+        reader
+            .edges::<VrArc>()
+            .from(&"y".into())
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// A writer stores a step each time the read looks at a row. The read still
 /// ends: after some tries it keeps the writer out for one run.
 #[test]

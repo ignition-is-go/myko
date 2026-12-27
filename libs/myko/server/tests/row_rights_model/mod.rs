@@ -219,7 +219,43 @@ impl Authorizer for Fixed {
 /// Securable rows a reader holds a read grant on: (type, id).
 pub type Grants = BTreeSet<(&'static str, String)>;
 
-pub fn context(ctx: &MykoServerContext, who: &str, grants: &Grants) -> ReportContext {
+/// An authorizer whose policy a test moves.
+pub struct Moving {
+    access: Mutex<Arc<Access>>,
+    revision: std::sync::atomic::AtomicU64,
+}
+impl Moving {
+    pub fn new(access: Arc<Access>) -> Self {
+        Self {
+            access: Mutex::new(access),
+            revision: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+    /// Give `access` from now on, under the next revision of the policy.
+    pub fn give(&self, access: Arc<Access>) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.access.lock().expect("access") = access;
+    }
+}
+impl Authorizer for Moving {
+    fn authorize(
+        &self,
+        _: &AuthenticatedIdentity,
+        _: AuthorizationRequest<'_>,
+    ) -> Result<(), AuthError> {
+        Ok(())
+    }
+    fn row_access(&self, _: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+        Some(self.access.lock().expect("access").clone())
+    }
+    fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// What `who` may read with a read grant on each row of `grants`.
+pub fn access(who: &str, grants: &Grants) -> Arc<Access> {
     let read = || {
         Capability::new(
             PROTECTED
@@ -231,7 +267,7 @@ pub fn context(ctx: &MykoServerContext, who: &str, grants: &Grants) -> ReportCon
                 .collect::<Vec<_>>(),
         )
     };
-    let access = Access::compile(
+    Access::compile(
         Who {
             principal: who.to_owned().into(),
             roles: Arc::from([RoleKey("reader".into())]),
@@ -247,7 +283,19 @@ pub fn context(ctx: &MykoServerContext, who: &str, grants: &Grants) -> ReportCon
                 read(),
             )
         }),
-    );
+    )
+}
+
+pub fn context(ctx: &MykoServerContext, who: &str, grants: &Grants) -> ReportContext {
+    context_under(ctx, who, Arc::new(Fixed(access(who, grants))))
+}
+
+/// A reader `who` whose rights `authorizer` gives.
+pub fn context_under(
+    ctx: &MykoServerContext,
+    who: &str,
+    authorizer: Arc<dyn Authorizer>,
+) -> ReportContext {
     let identity = AuthenticatedIdentity {
         user_id: None,
         principal: Principal {
@@ -262,7 +310,7 @@ pub fn context(ctx: &MykoServerContext, who: &str, grants: &Grants) -> ReportCon
         expires_at: SystemTime::now() + std::time::Duration::from_secs(3600),
     };
     let request = RequestContext::from_client(format!("tx-{who}").into(), who.into(), ctx.host_id)
-        .with_auth(Some(AuthSession::new(identity, Arc::new(Fixed(access)))));
+        .with_auth(Some(AuthSession::new(identity, authorizer)));
     ReportContext::new(Arc::new(request), Arc::new(ctx.clone()))
 }
 
