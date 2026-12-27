@@ -23,7 +23,7 @@ use common::{
 };
 use myko::{
     item::item_origin,
-    server::{EventRecord, GroupedWrite, Operation, OperationProvenance, Replaces},
+    server::{EventRecord, GroupedWrite, Operation, OperationProvenance},
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
@@ -332,7 +332,6 @@ fn a_node_that_stops_in_a_group_leaves_no_part_of_it() {
             });
             GroupedWrite {
                 record: EventRecord { event, provenance },
-                replaces: Replaces::Unknown,
                 preview: None,
             }
         });
@@ -384,7 +383,6 @@ fn a_batch_that_is_built_in_two_tries_has_each_write_once() {
             event: titled(id, if at % 2 == 0 { "one" } else { "two" }),
             provenance: None,
         },
-        replaces: Replaces::Unknown,
         preview: None,
     });
     let writes: Vec<_> = writes.collect();

@@ -187,7 +187,6 @@ impl Opened {
             };
             let writes = vec![Write {
                 record,
-                replaces: myko::server::Replaces::Unknown,
                 preview: None,
             }];
             let part_of = None;

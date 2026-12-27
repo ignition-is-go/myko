@@ -21,8 +21,8 @@ use myko::{
     server::{
         CheckedPersistError, DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider,
         InterruptedCommand, InterruptedDelete, LogLoad, NotLoaded, NotStored, Operation,
-        OperationId, PersistError, PersistHealth, Persister, Replaces, RevisionGuard,
-        StoresOperations, WhenStored,
+        OperationId, PersistError, PersistHealth, Persister, RevisionGuard, StoresOperations,
+        WhenStored,
     },
     wire::{MEvent, MEventType},
 };
@@ -44,7 +44,7 @@ use crate::{
     history::{self, History, Live, Made, Opening, Provider},
     levels::{self, Readers},
     queue::{Backlog, Batch, By, Cut, Hole, Item, Queue, Request, RowName, Write},
-    rows::{Collided, Replaced, Row},
+    rows::{Collided, Row},
 };
 
 /// How long a flush and a close wait while no write reaches the disk.
@@ -1885,14 +1885,18 @@ impl NodePersister {
             self.can_be_stored(&write.record)?;
         }
         // The one write of a live value, which a later one can replace.
-        let is_live = matches!(
-            writes.as_slice(),
-            [write] if write
-                .record
-                .provenance
-                .as_ref()
-                .is_none_or(|by| by.actor_user_id.is_none())
-        );
+        let live = match writes.as_slice() {
+            [write]
+                if write
+                    .record
+                    .provenance
+                    .as_ref()
+                    .is_none_or(|by| by.actor_user_id.is_none()) =>
+            {
+                Some(write)
+            }
+            _ => None,
+        };
         let part_of = PART_OF.get();
         let by = self.operation();
         let mut state = match self.gate.enter(by.as_ref().map(|by| by.id)) {
@@ -1907,11 +1911,12 @@ impl NodePersister {
         let count = writes.len();
         let replaced = if by.is_none()
             && part_of.is_none()
-            && is_live
+            && let Some(live) = live
             && self.gate.keeps_the_last(&state, Instant::now())
         {
-            let writes = writes.into_iter();
-            writes.fold(false, |_, live| state.queue.push_live(live.row(), live))
+            let row = live.row();
+            let batch = Batch { writes, part_of };
+            state.queue.push_live(row, Request::Write(None, batch))
         } else {
             state.queue.written(&writes);
             state
@@ -2005,19 +2010,13 @@ impl Persister for NodePersister {
         record: EventRecord,
         preview: Option<Arc<UndoPreviewInput>>,
     ) -> Result<(), PersistError> {
-        self.accept(vec![Write {
-            record,
-            replaces: Replaces::Unknown,
-            preview,
-        }])
+        self.accept(vec![Write { record, preview }])
     }
 
     fn persist_batch(&self, writes: Vec<GroupedWrite>) -> Result<(), PersistError> {
-        let writes = writes.into_iter().map(|write| Write {
-            record: write.record,
-            replaces: write.replaces,
-            preview: write.preview,
-        });
+        let writes = writes
+            .into_iter()
+            .map(|GroupedWrite { record, preview }| Write { record, preview });
         self.accept(writes.collect())
     }
 
@@ -2110,7 +2109,6 @@ impl Persister for NodePersister {
     ) -> Result<(), CheckedPersistError> {
         let writes = records.into_iter().map(|record| Write {
             record,
-            replaces: Replaces::Unknown,
             preview: None,
         });
         self.accept(writes.collect())
@@ -2614,7 +2612,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                     .item
                     .as_object()
                     .ok_or_else(|| format!("{ty} {id} is not an object"))?;
-                held.set(row, &Replaced::of(&write.replaces))
+                held.set(row)
                     .map_err(|error| format!("a field of {ty} {id} is not JSON: {error}"))?
             }
             MEventType::DEL => held.remove(),
@@ -3464,7 +3462,6 @@ mod tests {
         };
         let writes = vec![Write {
             record,
-            replaces: super::Replaces::Unknown,
             preview: None,
         }];
         let mut state = persister.gate.enter(None).unwrap();

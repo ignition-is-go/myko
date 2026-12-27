@@ -3,8 +3,8 @@
 //! A write that follows a shared one is applied later, on the partition's
 //! thread, and gets its place in the store when it is made. Until it is
 //! applied, memory shows the row as it was. So whoever writes the row next has
-//! to know of it: what the new write replaces is the write on its way, not
-//! what memory shows.
+//! to know of it: before the new write the row is what the write on its way
+//! leaves, not what memory shows.
 //!
 //! A write that is applied at once can come between. It has the later place,
 //! so what is still on its way is older. It must not change memory any more
@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 
-use super::{Arc, Item, MEventType, Mutex, Replaces};
+use super::{Arc, Item, MEventType, Mutex};
 
 /// The writes on their way to one partition by the id of their row, oldest
 /// first. Rows of different types can share an id.
@@ -41,10 +41,25 @@ pub enum Arrival {
     Late,
 }
 
+/// What a write leaves of its row.
+pub enum Leaves {
+    Row(Item),
+    Nothing,
+}
+
+impl Leaves {
+    pub(crate) fn into_row(self) -> Option<Item> {
+        match self {
+            Self::Row(row) => Some(row),
+            Self::Nothing => None,
+        }
+    }
+}
+
 impl Transit {
     /// What the newest write on its way leaves of the row. `None` when memory
     /// has the newest one.
-    pub(crate) fn leaves(&self, entity_type: &str, id: &Arc<str>) -> Option<Replaces> {
+    pub(crate) fn leaves(&self, entity_type: &str, id: &Arc<str>) -> Option<Leaves> {
         let transit = self.0.lock();
         let newest = transit
             .get(id)?
@@ -52,8 +67,8 @@ impl Transit {
             .rfind(|sent| sent.item.entity_type() == entity_type)
             .filter(|newest| !newest.is_late)?;
         let leaves = match newest.change {
-            MEventType::SET => Replaces::Row(Arc::clone(&newest.item)),
-            MEventType::DEL => Replaces::Nothing,
+            MEventType::SET => Leaves::Row(Arc::clone(&newest.item)),
+            MEventType::DEL => Leaves::Nothing,
         };
         drop(transit);
         Some(leaves)

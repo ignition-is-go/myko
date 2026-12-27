@@ -89,8 +89,7 @@ pub use partition::{
 };
 pub use persister::{
     BlackholePersister, CheckedPersistError, GroupedWrite, InterruptedCommand, InterruptedDelete,
-    NullPersister, PersistError, PersistHealth, Persister, PersisterRouter, Replaces,
-    RevisionGuard,
+    NullPersister, PersistError, PersistHealth, Persister, PersisterRouter, RevisionGuard,
 };
 pub use protocol::{message_to_cbor, message_to_json};
 pub use relationship_manager::RelationshipManager;

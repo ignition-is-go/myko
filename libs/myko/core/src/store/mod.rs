@@ -28,7 +28,6 @@ mod entity_store;
 mod registry;
 pub(crate) mod transactions;
 mod unloaded;
-mod unstored;
 pub use transactions::CommandCausation;
 
 pub use entity_store::{EntityDiffCell, EntityEntriesCell, EntityStore};

@@ -138,11 +138,8 @@ use hyphae::{Cell, CellMutable, Mutable, SubscriptionGuard, Watchable, scheduler
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use super::{
-    MykoServerContext, OperationProvenance,
-    context::Origin,
-    pending_writes as pending,
-    persister::{PersistError, Replaces},
-    stored_answer::Operation,
+    MykoServerContext, OperationProvenance, context::Origin, pending_writes as pending,
+    persister::PersistError, stored_answer::Operation,
 };
 use crate::{
     core::item::{AnyItem, Eventable},
@@ -156,7 +153,7 @@ mod recovery;
 pub use recovery::PartitionRecovery;
 use recovery::Recovery;
 mod transit;
-pub(crate) use transit::{Arrival, Transit};
+pub(crate) use transit::{Arrival, Leaves, Transit};
 
 type Item = Arc<dyn AnyItem>;
 type KeyOf = Arc<dyn Fn(&dyn AnyItem) -> Option<PartitionKey> + Send + Sync>;
@@ -1164,7 +1161,7 @@ impl Partition {
             .leaves(item.entity_type(), &item.id())
             .map_or_else(
                 || self.store(item.entity_type()).get_value(&item.id()),
-                Replaces::into_row,
+                Leaves::into_row,
             )
     }
 
