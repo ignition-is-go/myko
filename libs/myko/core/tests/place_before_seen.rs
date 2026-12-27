@@ -176,11 +176,11 @@ impl Persister for Store {
     }
 
     fn persist_batch(&self, writes: Vec<GroupedWrite>) -> Result<(), PersistError> {
-        let refuses = self.0.refuses.lock().unwrap().clone();
+        let kept = self.0.refuses.lock().unwrap().clone();
         let refused = writes
             .iter()
             .map(|write| &write.record.event)
-            .find(|event| refuses.is_some() && event.item["id"].as_str() == refuses.as_deref());
+            .find(|event| kept.is_some() && event.item["id"].as_str() == kept.as_deref());
         if let Some(event) = refused {
             return Err(PersistError {
                 entity_type: Arc::clone(&event.item_type),
@@ -425,7 +425,7 @@ fn send(root: &MykoServerContext, cursors: &[cursor::PsCursor]) {
     let shared: Arc<dyn AnyItem> = Arc::new(seat("s1", "a", 2));
     let rows = cursors
         .iter()
-        .map(|row| Arc::new(row.clone()) as Arc<dyn AnyItem>);
+        .map(|row| -> Arc<dyn AnyItem> { Arc::new(row.clone()) });
     root.set_batch_any(std::iter::once(shared).chain(rows))
         .unwrap();
 }
@@ -444,19 +444,19 @@ fn a_saga_hears_of_a_write_that_a_later_one_passed_in_memory() {
     let nothing: [Arc<dyn AnyItem>; 0] = [];
     // One row and several take different paths.
     for ids in [&["u1"][..], &["u1", "u2"]] {
-        let (tell, told) = flume::unbounded();
-        let (root, looks) = server_telling(Some(tell));
+        let (sagas, events) = flume::unbounded();
+        let (root, looks) = server_telling(Some(sagas));
         let partition = opened(&root);
         let of = |x| ids.iter().map(move |id| cursor(id, x)).collect::<Vec<_>>();
         hyphae::batch(|| {
             send(&root, &of(1));
             let later = of(2)
                 .into_iter()
-                .map(|row| Arc::new(row) as Arc<dyn AnyItem>);
+                .map(|row| -> Arc<dyn AnyItem> { Arc::new(row) });
             partition.replace_batch_any(later, nothing.clone()).unwrap();
         });
         partition.settle();
-        let mut heard: Vec<_> = told
+        let mut heard: Vec<_> = events
             .try_iter()
             .filter(|event| &*event.item_type == "PsCursor")
             .map(|event| {
