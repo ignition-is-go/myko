@@ -9,6 +9,7 @@ mod registration;
 mod request;
 mod source;
 mod traits;
+mod watchers;
 pub use source::{EntityQuerySourceRegistration, has_entity_source, registered_entity_source};
 
 // Re-export all public types

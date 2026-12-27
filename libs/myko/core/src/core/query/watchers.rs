@@ -1,0 +1,454 @@
+//! Who is told that a stored row changed.
+//!
+//! An answer names each row that it holds. A change is then brought to the
+//! answers that hold the row, and to no other. A row that an answer does not
+//! hold can only come to it from its source.
+//!
+//! What a caller may do with a row is worked out once for all its answers,
+//! see [`Reader`].
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+};
+
+use hyphae::{CellMap, MapDiff, Materialize, Signal, SubscriptionGuard, Watchable, WeakCellMap};
+use myko_auth::{Access, EntityAction};
+
+use super::{ReadAccess, ReadPartition};
+use crate::{
+    core::item::AnyItem,
+    relationship::{AncestryIndex, Moved, Placed, row_allows_under},
+    store::{EntityStore, StoreRegistry},
+};
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An answer that holds stored rows.
+pub(super) trait Answer: Send + Sync {
+    /// Look again at `rows`, as far as they are still held.
+    fn look_at(&self, rows: &[Arc<str>]);
+    /// Look again at every row.
+    fn look_at_all(&self);
+}
+
+/// Names one answer to its [`Watchers`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct AnswerId(u64);
+
+/// What an answer has to be told of the rows that it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Told {
+    /// That a row sits somewhere else. Its source brings the row itself
+    /// whenever it changes.
+    Moves,
+    /// Also that a row changed where it is.
+    Changes,
+}
+
+/// A set of answers. Most rows are in one answer or in none.
+#[derive(Default)]
+enum Answers {
+    #[default]
+    None,
+    One(AnswerId),
+    Many(BTreeSet<AnswerId>),
+}
+
+impl Answers {
+    fn add(&mut self, answer: AnswerId) {
+        match self {
+            Self::None => *self = Self::One(answer),
+            Self::One(one) => *self = Self::Many(BTreeSet::from([*one, answer])),
+            Self::Many(many) => drop(many.insert(answer)),
+        }
+    }
+
+    fn take_out(&mut self, answer: AnswerId) {
+        match self {
+            Self::None => {}
+            Self::One(one) => {
+                if *one == answer {
+                    *self = Self::None;
+                }
+            }
+            Self::Many(many) => {
+                many.remove(&answer);
+                if many.is_empty() {
+                    *self = Self::None;
+                }
+            }
+        }
+    }
+
+    const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    fn for_each(&self, mut each: impl FnMut(AnswerId)) {
+        match self {
+            Self::None => {}
+            Self::One(one) => each(*one),
+            Self::Many(many) => many.iter().copied().for_each(each),
+        }
+    }
+}
+
+/// The answers that hold one row.
+#[derive(Default)]
+struct Holders {
+    of_moves: Answers,
+    of_changes: Answers,
+}
+
+impl Holders {
+    const fn told(&mut self, what: Told) -> &mut Answers {
+        match what {
+            Told::Moves => &mut self.of_moves,
+            Told::Changes => &mut self.of_changes,
+        }
+    }
+
+    /// The answers that are told when the row changed, or when it `moved`.
+    fn for_each_told(&self, moved: bool, mut each: impl FnMut(AnswerId)) {
+        self.of_changes.for_each(&mut each);
+        if moved {
+            self.of_moves.for_each(each);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Held {
+    by_row: HashMap<Arc<str>, Holders, ahash::RandomState>,
+    answers: HashMap<AnswerId, (Told, Weak<dyn Answer>), ahash::RandomState>,
+    last: u64,
+}
+
+/// The rows of one entity type and the answers of one registry that hold
+/// them.
+pub(super) struct Watchers {
+    pub(super) index: Arc<AncestryIndex>,
+    held: Mutex<Held>,
+    /// The moves of the index that were told.
+    told: Mutex<u64>,
+    readers: Mutex<HashMap<ReadPartition, Weak<Reader>>>,
+    _guards: [SubscriptionGuard; 2],
+}
+
+impl Watchers {
+    /// `None` for an unprotected type.
+    pub(super) fn of(registry: &Arc<StoreRegistry>, entity_type: &str) -> Option<Arc<Self>> {
+        let index = AncestryIndex::of(registry, entity_type)?;
+        Some(
+            registry.index(entity_type, format!("watchers:{entity_type}"), |_| {
+                Self::build(index, registry, entity_type)
+            }),
+        )
+    }
+
+    fn build(
+        index: Arc<AncestryIndex>,
+        registry: &Arc<StoreRegistry>,
+        entity_type: &str,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|this: &Weak<Self>| {
+            let (to, stores) = (this.clone(), Arc::downgrade(registry));
+            let moves = index.noted().subscribe(move |_| {
+                if let (Some(this), Some(registry)) = (to.upgrade(), stores.upgrade()) {
+                    this.tell_moves(&registry);
+                }
+            });
+            let to = this.clone();
+            // Without the rows of now: none is held yet.
+            let changes = registry
+                .get_or_create(entity_type)
+                .diffs()
+                .materialize()
+                .subscribe(move |signal| {
+                    if let (Signal::Value(diff), Some(this)) = (signal, to.upgrade()) {
+                        this.tell_changes(diff);
+                    }
+                });
+            Self {
+                index,
+                held: Mutex::default(),
+                told: Mutex::default(),
+                readers: Mutex::default(),
+                _guards: [moves, changes],
+            }
+        })
+    }
+
+    /// Bring what the delivered changes moved to the answers that hold it.
+    fn tell_moves(&self, registry: &StoreRegistry) {
+        let moved = {
+            let mut told = lock(&self.told);
+            self.index.commit(registry);
+            self.index.moved_since(&mut told)
+        };
+        match moved {
+            Moved::None => {}
+            Moved::Rows(rows) => self.tell(&rows, true),
+            Moved::Any => self.tell_all(true),
+        }
+    }
+
+    fn tell_changes(&self, diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>) {
+        let mut rows = Vec::new();
+        if changed_rows(diff, &mut rows) {
+            self.tell(&rows, false);
+        } else {
+            self.tell_all(false);
+        }
+    }
+
+    /// Have the answers that hold one of `rows` look at it. No lock is held
+    /// while they look.
+    fn tell(&self, rows: &[Arc<str>], moved: bool) {
+        if let [row] = rows {
+            let told: Vec<_> = {
+                let held = lock(&self.held);
+                let Some(holders) = held.by_row.get(row) else {
+                    return;
+                };
+                let mut told = Vec::new();
+                holders.for_each_told(moved, |answer| {
+                    told.extend(held.answers.get(&answer).and_then(|(_, to)| to.upgrade()));
+                });
+                told
+            };
+            for answer in told {
+                answer.look_at(rows);
+            }
+            return;
+        }
+        let mut of = HashMap::<AnswerId, Vec<Arc<str>>, ahash::RandomState>::default();
+        let told: Vec<_> = {
+            let held = lock(&self.held);
+            for row in rows {
+                let Some(holders) = held.by_row.get(row) else {
+                    continue;
+                };
+                holders.for_each_told(moved, |answer| {
+                    of.entry(answer).or_default().push(row.clone());
+                });
+            }
+            of.into_iter()
+                .filter_map(|(answer, rows)| Some((held.answers.get(&answer)?.1.upgrade()?, rows)))
+                .collect()
+        };
+        for (answer, rows) in told {
+            answer.look_at(&rows);
+        }
+    }
+
+    /// Have every answer look at every row that it holds.
+    fn tell_all(&self, moved: bool) {
+        let told: Vec<_> = lock(&self.held)
+            .answers
+            .values()
+            .filter(|(told, _)| moved || *told == Told::Changes)
+            .filter_map(|(_, answer)| answer.upgrade())
+            .collect();
+        for answer in told {
+            answer.look_at_all();
+        }
+    }
+
+    /// A new answer, which holds no row yet.
+    pub(super) fn join(&self, told: Told, answer: Weak<dyn Answer>) -> AnswerId {
+        let mut held = lock(&self.held);
+        held.last = held.last.wrapping_add(1);
+        let id = AnswerId(held.last);
+        held.answers.insert(id, (told, answer));
+        id
+    }
+
+    /// `answer` holds `rows` from now on. Called before it reads them from
+    /// the stores: a change that is stored after that read then finds it here.
+    pub(super) fn hold<'a>(
+        &self,
+        answer: AnswerId,
+        told: Told,
+        rows: impl IntoIterator<Item = &'a Arc<str>>,
+    ) {
+        let mut held = lock(&self.held);
+        for row in rows {
+            held.by_row
+                .entry(row.clone())
+                .or_default()
+                .told(told)
+                .add(answer);
+        }
+    }
+
+    /// `answer` holds `rows` no more.
+    pub(super) fn let_go<'a>(
+        &self,
+        answer: AnswerId,
+        told: Told,
+        rows: impl IntoIterator<Item = &'a Arc<str>>,
+    ) {
+        let mut held = lock(&self.held);
+        for row in rows {
+            if let Some(holders) = held.by_row.get_mut(row) {
+                holders.told(told).take_out(answer);
+                if holders.of_moves.is_none() && holders.of_changes.is_none() {
+                    held.by_row.remove(row);
+                }
+            }
+        }
+    }
+
+    /// `answer` is gone, and held `rows`.
+    pub(super) fn leave<'a>(
+        &self,
+        answer: AnswerId,
+        told: Told,
+        rows: impl IntoIterator<Item = &'a Arc<str>>,
+    ) {
+        self.let_go(answer, told, rows);
+        let gone = lock(&self.held).answers.remove(&answer);
+        drop(gone);
+    }
+
+    /// What all answers for the caller of `access` share. `None` when `read`
+    /// does not limit it.
+    pub(super) fn reader(
+        self: &Arc<Self>,
+        read: &ReadAccess,
+        access: &Arc<Access>,
+    ) -> Option<Arc<Reader>> {
+        let partition = read.partition()?;
+        let mut readers = lock(&self.readers);
+        if let Some(reader) = readers.get(&partition).and_then(Weak::upgrade) {
+            return Some(reader);
+        }
+        let reader = Arc::new(Reader {
+            watchers: self.clone(),
+            partition,
+            access: access.clone(),
+            verdicts: Mutex::default(),
+            store: Mutex::default(),
+        });
+        readers.insert(partition, Arc::downgrade(&reader));
+        drop(readers);
+        Some(reader)
+    }
+}
+
+/// The rows that `diff` names. `false` when it can be about every row.
+fn changed_rows(diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>, rows: &mut Vec<Arc<str>>) -> bool {
+    match diff {
+        MapDiff::Initial { .. } => false,
+        MapDiff::Insert { key, .. } | MapDiff::Update { key, .. } | MapDiff::Remove { key, .. } => {
+            rows.push(key.clone());
+            true
+        }
+        MapDiff::Batch { changes } => changes.iter().all(|change| changed_rows(change, rows)),
+    }
+}
+
+/// One caller under one revision of the policy, for one entity type. All
+/// answers that are for this caller share it, and it goes with the last.
+pub(super) struct Reader {
+    pub(super) watchers: Arc<Watchers>,
+    partition: ReadPartition,
+    access: Arc<Access>,
+    verdicts: Mutex<Verdicts>,
+    /// The rows that the caller may read, while a build uses them.
+    store: Mutex<Option<WeakCellMap<Arc<str>, Arc<dyn AnyItem>>>>,
+}
+
+/// What was decided since the stores last changed.
+#[derive(Default)]
+struct Verdicts {
+    /// The steps that the stores had, see [`StoreRegistry::stamp`]. No
+    /// verdict from before them is kept.
+    stamp: u64,
+    /// Each with the very row and place that it is about, and good for no
+    /// other.
+    by_id: HashMap<Arc<str>, (Placed, bool), ahash::RandomState>,
+}
+
+impl Reader {
+    /// Row `id` as the stores of `registry` have it between steps, and
+    /// whether the caller may read it there.
+    pub(super) fn stored(
+        &self,
+        registry: &StoreRegistry,
+        id: &Arc<str>,
+    ) -> Option<(Placed, bool)> {
+        let (placed, stamp) = self.watchers.index.current_at(registry, id);
+        let placed = placed?;
+        let kept = lock(&self.verdicts)
+            .by_id
+            .get(id)
+            .filter(|(about, _)| about.is(&placed))
+            .map(|(_, allowed)| *allowed);
+        if let Some(allowed) = kept {
+            return Some((placed, allowed));
+        }
+        // A row rule is code of the application. No lock is held for it.
+        let allowed = row_allows_under(
+            &self.access,
+            EntityAction::Read,
+            placed.row.as_ref(),
+            &placed.content,
+        );
+        let mut verdicts = lock(&self.verdicts);
+        let old = (verdicts.stamp < stamp).then(|| std::mem::take(&mut *verdicts));
+        if old.is_some() {
+            verdicts.stamp = stamp;
+        }
+        if verdicts.stamp == stamp {
+            verdicts
+                .by_id
+                .insert(id.clone(), (placed.clone(), allowed));
+        }
+        drop(verdicts);
+        // It can hold the last of a row.
+        drop(old);
+        Some((placed, allowed))
+    }
+
+    pub(super) fn access(&self) -> &Access {
+        &self.access
+    }
+
+    /// The rows that the caller may read. One map for all builds that use it
+    /// at a time, made by `make`.
+    pub(super) fn store(&self, make: impl FnOnce() -> EntityStore) -> EntityStore {
+        let kept = |store: &Option<WeakCellMap<_, _>>| store.as_ref().and_then(WeakCellMap::upgrade);
+        let found = kept(&lock(&self.store));
+        if let Some(store) = found {
+            return store;
+        }
+        // Without the lock, since it judges every row.
+        let made: EntityStore = make();
+        let mut store = lock(&self.store);
+        if let Some(earlier) = kept(&store) {
+            drop(store);
+            return earlier;
+        }
+        *store = Some(CellMap::downgrade(&made));
+        drop(store);
+        made
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let mut readers = lock(&self.watchers.readers);
+        // Another one can be in its place already.
+        if readers
+            .get(&self.partition)
+            .is_some_and(|reader| std::ptr::eq(reader.as_ptr(), self))
+        {
+            readers.remove(&self.partition);
+        }
+    }
+}

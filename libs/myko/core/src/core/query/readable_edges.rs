@@ -9,12 +9,12 @@ use std::sync::Arc;
 
 use super::{
     FilteredCellMap, ReadAccess,
-    readable::{ReadableRows, Verdict, Watched, gate},
+    readable::{Follows, Verdict, gate},
 };
 use crate::{
     core::item::AnyItem,
     graph::{EdgeRegistration, EntityRef, requirement_names},
-    relationship::{AccessTree, Placed, content_of, same},
+    relationship::{AccessTree, AncestryIndex, Placed, content_of, same},
     store::{StoreRegistry, Whole},
 };
 /// Which edges of one type a restricted caller sees.
@@ -137,20 +137,15 @@ impl EdgeGate {
     pub fn watch(&self, edges: FilteredCellMap) -> FilteredCellMap {
         let this = self.clone();
         let inner = &self.0;
-        let rows = |entity_type: &str| ReadableRows::new(entity_type, &inner.read, &inner.registry);
         // An edge is judged from the stores at every look, and not from what
         // an index keeps. So each delivered change that can move the edge
         // row or one of its ends has every edge judged again.
-        let watched = std::iter::once(inner.edge.edge_type)
+        let indexes = std::iter::once(inner.edge.edge_type)
             .chain(inner.nodes.iter().copied())
-            .filter_map(rows)
-            .map(|rows| Watched {
-                index: rows.index,
-                own: false,
-                store: None,
-            })
+            .filter(|entity_type| inner.read.filtering(entity_type).is_some())
+            .filter_map(|entity_type| AncestryIndex::of(&inner.registry, entity_type))
             .collect();
-        gate(&edges, &inner.registry, watched, false, move |id, edge| {
+        gate(&edges, Follows::Turns(indexes), move |id, edge| {
             let Inner { read, registry, .. } = this.0.as_ref();
             let verdict = match registry.whole(|whole| this.find(whole, read, id, None)) {
                 Some(found) if found.visible(read) => {
