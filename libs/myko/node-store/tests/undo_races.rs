@@ -283,12 +283,22 @@ fn set<T: Eventable + serde::Serialize + Clone>(context: &CommandContext, row: &
 /// Sets `row` in one call with a shared one, so that it follows that one to its
 /// room and is on its way for a while.
 fn set_behind<T: Eventable + 'static>(server: &Server, n: usize, tx: &str, row: T) -> Answer {
+    set_behind_as("bob", server, n, tx, row)
+}
+
+fn set_behind_as<T: Eventable + 'static>(
+    who: &str,
+    server: &Server,
+    n: usize,
+    tx: &str,
+    row: T,
+) -> Answer {
     let beside = RaceOwner {
         id: format!("beside{n}").into(),
         room_id: None,
     };
     let rows: [Arc<dyn myko::item::AnyItem>; 2] = [Arc::new(beside), Arc::new(row)];
-    user::command(server, "bob", tx)
+    user::command(server, who, tx)
         .emit_set_any_batch(rows)
         .map_err(|error| error.message)
 }
@@ -671,6 +681,65 @@ fn a_row_that_moves_to_another_room() {
         refuses: true,
     }
     .run();
+}
+
+/// The undo takes the row out of the room that Bob writes it in.
+#[test]
+fn a_row_that_the_undo_moves_back() {
+    Race {
+        name: "moves-back",
+        first: |world, n| {
+            world.server.set(&named(n, "red", "old")).unwrap();
+            let alice = within(&world.server, "blue", "alice", &format!("a{n}")).unwrap();
+            set(&alice, &named(n, "blue", "new")).unwrap();
+        },
+        meanwhile: |server, n, tx| {
+            set(
+                &within(server, "blue", "bob", tx)?,
+                &named(n, "blue", "bob"),
+            )
+        },
+        kind: RaceFolder::ENTITY_NAME_STATIC,
+        after: |world, n| lacks_bobs(world, n, "blue"),
+        refuses: true,
+    }
+    .run();
+}
+
+/// Alice takes a move back while it is on its way to the other room. The undo
+/// finds the row there, whether or not that room shows it yet.
+#[test]
+fn a_move_that_is_on_its_way_is_taken_back() {
+    let tries = std::env::var("UNDO_RACE_TRIES").map_or(150, |tries| tries.parse().unwrap());
+    let world = World::new("own-move");
+    let mut wrong = Vec::new();
+    for n in 0..tries {
+        world.server.set(&named(n, "red", "old")).unwrap();
+        world.server.settle();
+        let transaction_id = format!("a{n}");
+        let moved = named(n, "blue", "new");
+        set_behind_as("alice", &world.server, n, &transaction_id, moved).unwrap();
+        let undo = user::command(&world.server, "alice", &format!("u{n}"));
+        let undone = UndoTransaction { transaction_id }.execute(undo).unwrap();
+        assert_eq!(undone.events_applied, 2);
+        world.server.settle();
+        let id = format!("f{n}");
+        let [red, blue] = ["red", "blue"].map(|room| {
+            let found = row::<RaceFolder>(&world.server, room, &id);
+            found.map(|found| found.name)
+        });
+        if red.as_deref() != Some("old") || blue.is_some() {
+            wrong.push((n, red, blue));
+        }
+    }
+    println!("own-move: {tries} tries, {} wrong", wrong.len());
+    assert!(
+        wrong.is_empty(),
+        "{} wrong: {:?}",
+        wrong.len(),
+        wrong.first()
+    );
+    world.close();
 }
 
 #[test]

@@ -58,6 +58,8 @@ Everybody who writes there waits for that moment. It lasts as long as the check 
 
 An undo that needs every partition waits for a write that is under way in each of them, and shared writes wait behind it.
 
+A write that follows a shared one can be stored before its partition shows it. The undo counts it as written. In the same way, what an undo does in a partition can be on its way there when somebody writes the row again. The later write stays, in memory and on the disk.
+
 A write that waited comes after the undo. When the undo removed what the row belongs to, the row is removed as after an ordinary deletion of its owner. Its writer had an answer that it was written, and it was, to something that was gone.
 
 An undo that brings a shared row back does not hold the partitions. Each of them makes again what `ensure_for` asks for, after the undo. It looks whether the row is there and makes it in one step, so a row that somebody writes at that time stays. For a type with a resolved route the two are not one step.
