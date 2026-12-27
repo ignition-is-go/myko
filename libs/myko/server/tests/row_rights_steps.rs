@@ -878,7 +878,8 @@ fn every_way_to_store_a_row_that_decides_is_a_step() {
     let mut gone = event(&doc("y", "d", "y"), MEventType::DEL);
     gone.item = serde_json::json!({ "id": "y" });
     assert_eq!(steps(&|| ctx.apply_logged(&gone)), one, "a logged end");
-    assert!(ctx.registry.one_row("VrDoc", &"y".into()).is_none());
+    let docs = ctx.registry.get_or_create("VrDoc");
+    assert!(docs.get_value(&"y".into()).is_none());
 
     let mid = VrMid {
         id: "mid".into(),
