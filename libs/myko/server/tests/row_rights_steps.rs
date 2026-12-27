@@ -9,7 +9,7 @@ mod row_rights_model;
 
 use std::{
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::ThreadId,
@@ -97,6 +97,16 @@ fn upsert(id: &str, row: &impl ToValue) -> Frame {
     Frame::Upsert(id.into(), row.to_value().to_string())
 }
 
+/// Held by each test while it runs. The tests share one root domain and one
+/// set of hooks, and a root flush of one test while another opens an answer
+/// can take a change away from the one who listens to that answer (hyphae
+/// 4.1.0, a flush holds the writes made outside the drain behind those made
+/// inside it).
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Stops one thread at one place until it is let go.
 #[derive(Default)]
 struct Stop {
@@ -161,6 +171,7 @@ impl Stop {
 /// read that begins now gets the doc as it is after the whole step.
 #[test]
 fn a_read_waits_for_a_step_that_is_half_stored() {
+    let _alone = alone();
     let (_server, ctx) = world("t", "open");
     let reader = reader(&ctx, "r");
     let (_hooked, stop) = Stop::at(Place::StoredType, 1);
@@ -197,6 +208,7 @@ fn a_read_waits_for_a_step_that_is_half_stored() {
 /// must not pair the older doc with it.
 #[test]
 fn a_walk_that_a_step_crosses_is_made_again() {
+    let _alone = alone();
     let (_server, ctx) = world("t2", "SECRET");
     let reader = reader(&ctx, "r");
     // The second row that the walk reads is the dir, after the doc.
@@ -220,6 +232,7 @@ fn a_walk_that_a_step_crosses_is_made_again() {
 /// As the walk of a row, for an edge and its ends.
 #[test]
 fn an_edge_and_its_ends_are_read_between_the_same_steps() {
+    let _alone = alone();
     let (_server, ctx) = world("t2", "x");
     ctx.set(&dir("open", "t")).unwrap();
     ctx.set(&doc("y", "open", "y")).unwrap();
@@ -252,6 +265,7 @@ fn an_edge_and_its_ends_are_read_between_the_same_steps() {
 /// ends: after some tries it keeps the writer out for one run.
 #[test]
 fn a_read_ends_under_a_writer_that_never_stops() {
+    let _alone = alone();
     let (_server, ctx) = world("t", "open");
     let reader = reader(&ctx, "r");
     /// Steps asked for and steps stored.
@@ -340,6 +354,7 @@ fn a_read_ends_under_a_writer_that_never_stops() {
 /// kept, and what is kept is older than the step.
 #[test]
 fn an_answer_opened_after_a_step_is_stored_is_judged_by_that_step() {
+    let _alone = alone();
     let (_server, ctx) = world("t", "open");
     let warm = Tap::new(reader(&ctx, "warm").query_map_untyped(GetAllVrDocs {}));
     Domain::root().flush();
@@ -367,6 +382,7 @@ fn an_answer_opened_after_a_step_is_stored_is_judged_by_that_step() {
 /// taken its change down and has told no answer yet.
 #[test]
 fn an_answer_opened_while_a_step_is_delivered_comes_to_rest() {
+    let _alone = alone();
     for gives in [false, true] {
         let (from, to) = if gives { ("o2", "o") } else { ("o", "o2") };
         let (_server, ctx) = world("t", "open");
@@ -400,6 +416,7 @@ fn an_answer_opened_while_a_step_is_delivered_comes_to_rest() {
 /// the new row and no delete before it.
 #[test]
 fn a_row_that_stays_readable_is_never_taken_back() {
+    let _alone = alone();
     let (_server, ctx) = world("t", "a");
     let tap = Tap::new(reader(&ctx, "r").query_map_untyped(GetAllVrDocs {}));
     Domain::root().flush();
@@ -428,6 +445,7 @@ fn a_row_that_stays_readable_is_never_taken_back() {
 /// until the doc of the step is delivered.
 #[test]
 fn a_right_that_comes_with_a_change_never_shows_the_row_from_before() {
+    let _alone = alone();
     let (_server, ctx) = world("t2", "SECRET");
     let tap = Tap::new(reader(&ctx, "r").query_map_untyped(GetAllVrDocs {}));
     Domain::root().flush();
@@ -457,6 +475,7 @@ fn a_right_that_comes_with_a_change_never_shows_the_row_from_before() {
 /// any other, and the answer comes to rest on what the reader may read.
 #[test]
 fn a_subscriber_can_write_in_its_own_delivery() {
+    let _alone = alone();
     let (_server, ctx) = world("t", "open");
     let reader = reader(&ctx, "r");
     let answer = reader.query_map_untyped(GetAllVrDocs {});
@@ -500,6 +519,7 @@ fn a_subscriber_can_write_in_its_own_delivery() {
 /// them tells nothing of the doc.
 #[test]
 fn a_search_tells_no_words_from_before_the_right() {
+    let _alone = alone();
     let (_server, ctx) = world("t2", "SECRET words");
     let reader = reader(&ctx, "r");
     let found = |words: &str| reader.search("VrDoc", words, 10);
@@ -532,6 +552,7 @@ fn a_search_tells_no_words_from_before_the_right() {
 /// doc is not the caller's to find.
 #[test]
 fn a_search_waits_for_a_step_that_is_half_stored() {
+    let _alone = alone();
     let (_server, ctx) = world("t", "open words");
     let reader = reader(&ctx, "r");
     assert_eq!(reader.search("VrDoc", "open", 10), ["x".into()]);
@@ -559,6 +580,7 @@ fn a_search_waits_for_a_step_that_is_half_stored() {
 /// but an unrestricted reader has it, and it comes once its parents do.
 #[test]
 fn a_row_under_a_type_without_rows_is_hidden_until_its_parents_come() {
+    let _alone = alone();
     let server = MykoServer::builder().build();
     let ctx = server.ctx();
     ctx.set(&doc("x", "d", "open")).unwrap();

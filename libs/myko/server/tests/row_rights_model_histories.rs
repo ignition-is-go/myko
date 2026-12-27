@@ -44,6 +44,15 @@ use row_rights_model::{
     *,
 };
 
+/// Held by each test of this file while it runs. The tests share one process
+/// and so one root domain, and the strict histories flush it. A root flush on
+/// one thread while another thread opens an answer can take a change away
+/// from the one who listens to that answer, or give it out of order (hyphae
+/// 4.1.0: a flush holds the writes made outside the drain behind those made
+/// inside it. Measured with two maps and no server, 419 of 4,000 rounds, and
+/// none without the flush). Server code makes no root flush.
+static ALONE: Mutex<()> = Mutex::new(());
+
 const ORGS: usize = 2;
 const TEAMS: usize = 3;
 const DIRS: usize = 4;
@@ -495,6 +504,7 @@ fn strict_history(seed: u64) -> Result<(), String> {
 
 #[test]
 fn strict_histories() {
+    let _alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let histories = number("ROW_MODEL_HISTORIES", 300);
     let start = number("ROW_MODEL_SEED", 7_000_000);
     let mut faults = Vec::new();
@@ -663,13 +673,11 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                         }
                         std::thread::yield_now();
                     }
-                    // The writers have ended. What is still open comes to rest
-                    // once nobody opens an answer any more. A change that is
-                    // stored while an answer is being opened on its store is
-                    // delivered when that answer is open, on the thread that
-                    // opened it. Frames taken before that lack the change
-                    // (measured: 17 answers in 28,000 histories on new
-                    // servers, and none with this wait, on the same seeds).
+                    // The writers have ended. No reader flushes while another
+                    // still opens an answer, for the reason given at `ALONE`
+                    // (measured here: 17 answers wrong at rest in 28,000
+                    // histories on new servers without this wait, and none
+                    // with it, on the same seeds).
                     ended.fetch_add(1, Ordering::SeqCst);
                     while ended.load(Ordering::SeqCst) < READERS {
                         std::thread::yield_now();
@@ -751,7 +759,11 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                     };
                     if let Some((before, was)) = held.get(id) {
                         if before == content {
-                            fault("same content twice", format!("{} {:?} {content}", got.who, got.kind), &mut bump);
+                            fault(
+                                "same content twice",
+                                format!("{} {:?} {content} at_rest={} in {:?}", got.who, got.kind, got.at_rest, got.frames),
+                                &mut bump,
+                            );
                         } else if *was > at {
                             fault("older content after newer", format!("{} {:?} {content}", got.who, got.kind), &mut bump);
                         }
@@ -760,7 +772,11 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
                 }
                 Frame::Delete(id) => {
                     if held.remove(id).is_none() {
-                        fault("delete of a row never sent", format!("{} {:?} {id}", got.who, got.kind), &mut bump);
+                        fault(
+                            "delete of a row never sent",
+                            format!("{} {:?} {id} at_rest={} in {:?}", got.who, got.kind, got.at_rest, got.frames),
+                            &mut bump,
+                        );
                     }
                 }
             }
@@ -829,6 +845,7 @@ fn concurrent_history(seed: u64, counts: &mut BTreeMap<String, u64>) -> Result<(
 
 #[test]
 fn concurrent_histories() {
+    let _alone = ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let histories = number("ROW_MODEL_HISTORIES", 300);
     let start = number("ROW_MODEL_SEED", 8_000_000);
     let mut counts = BTreeMap::new();
