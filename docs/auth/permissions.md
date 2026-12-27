@@ -445,6 +445,31 @@ read every row of a type shares the unfiltered one.
 `ctx.registry()` on a request context is deprecated. The registry holds every
 row, so reads through it bypass row filtering.
 
+#### When rights change
+
+One write stores one step: one row, or the rows of a batch. A read that
+decides who may read a row sees whole steps only, rows stored and policy
+taken. So a reader never receives content of a row that it may not read after
+the step that changed the row, and once the writes stop it holds exactly the
+rows that it may read.
+
+- A live answer serves one revision of the policy. When the policy changes,
+  the answer stops telling its reader anything. The WebSocket connection then
+  opens the answer again under the policy in force and sends what differs
+  from what the client holds. Code that holds a live answer of its own has to
+  open it again when `ReadAccess::of(auth).partition()` differs from the
+  partition it opened the answer with.
+- A one-shot read does not miss a row that was readable before and after the
+  read. The first frame of a live answer can miss a row that changes twice
+  while the answer opens. The next frame has it.
+- A row that links two rows is readable by its own place. It can name the id
+  of a row that its reader may not read. The id is all that the reader gets.
+- In a partition, a right that is gained through a shared row can arrive in
+  two steps, the shared row first. The reader can then get the content from
+  before the second step, which it may read, and then the newer content.
+- `Authorizer::row_access` is called while a read keeps writers out for one
+  run. It must not wait for a write, nor take a lock that is held around one.
+
 ### Writes
 
 The write gate checks every write at commit, under the server's access gate:
