@@ -15,23 +15,59 @@ Both require an authenticated user. Planning is conflict-checked: if a later tra
 
 Applications that scope undo to a domain (for example, one editor's edits) use `undo_log_matching` to list eligible transactions and `undo_range_matching` to reverse a checked range, each with a predicate over the transaction history.
 
-## Rows that partitions make
+## The rule
 
-When a shared row is created, each partition creates the rows that `ensure_for` asks for. No command makes those rows, so they are no part of the transaction. They go away with the shared row when its creation is undone, as long as the history shows no other write of them. The contents of a row play no part in this, so a type can have generated ids, times and fields that the server stamps. Any later write of such a row by another user, or by the server itself, refuses the undo.
+An undo puts the rows that its transactions wrote back as they were. Where that removes a row, everything goes with it that an ordinary deletion of the row takes:
 
-The history holds no mark for these rows. A row counts as made by `ensure_for` when it has the id that `ensure_for_id` gives, and its first write found no row and came from no command.
+- the rows that name it by `belongs_to`, and the rows that it lists by `owns_many`,
+- the rows that `ensure_for` made for it,
+- the edges at it whose type says that they go with that end,
+- every row of the partition that it opened, of a keyed type or a routed one,
+- and what goes with each of those, until nothing is added.
 
-Rows of a type that no store keeps hold no edit. They never stand in the way of an undo.
+The undo and the deletion find these rows with the same code, so the two cannot differ. The undo reads them from the rows as it would leave them. A row that the same range brings back counts as there, and one that it removes counts as gone.
 
-A partition closes when the creation of the shared row that opened it is undone, and all of its rows go with it. A row there that a person's command wrote refuses the undo, as any newer dependent does, also when the server wrote it again later. A command counts as a person's when it names a user or a connection. A row that only the server wrote goes.
+An undo is allowed when both of these hold:
+
+1. Every row that goes is the work that it undoes, or a row that only the server wrote. A row that a person wrote and that the undo does not reverse refuses it.
+2. Every row that stays still has what it stands on: the row that it belongs to, the rows that it was ensured for, both ends of an edge, the rows that it refers to, and an open partition where it lives.
+
+A command counts as a person's when it names a user or a connection. Who wrote a row is read from the history, not from the row. So a type can have generated ids, times and fields that the server stamps.
+
+An undo never forces. A refusal changes nothing and names one row.
+
+## What is refused, and why
+
+| The undo answers | When | Why |
+| --- | --- | --- |
+| `conflicts with later edits` | A row that it would set back or remove was written since by another transaction. | The later value would be lost. |
+| `undo would change a newer dependent Type:id` | A row that a person wrote would go with it: under a parent, at the end of an edge, in a partition that would close, or under a row that `ensure_for` made. | It is not the caller's work. |
+| `undo would change a newer dependent Type:id` | A row that stays lists a row that goes in `owns_many`, or refers to it. | A deletion writes the list again and leaves a reference hanging. An undo does neither to the row of another. |
+| `undo has a missing dependency Type:id` | A row that it brings back belongs to a row, was ensured for one, or is an edge at one, and that row is not there at the end. | An ordinary command could not have left it, and a start would remove it or stop. |
+| `undo has a missing reference Type:id` | A row that it brings back refers to a row that is not there at the end. | The same. |
+| `Type:id cannot be restored: partition P is not open` | A row that it brings back lives in a partition that is closed. | Nothing could show or store it. |
+
+All of this holds for a single undo and for a range alike. A range is judged by where all of it ends, so it can remove a row together with the edge at it, and it cannot bring an edge back to a row that it removes.
+
+## What goes without a refusal
+
+A row that only the server wrote holds nobody's work. It goes with the undo. The result names it in `lost`, unless it is a row that `ensure_for` made and that nothing wrote since. A row counts as made by `ensure_for` when it has the id that `ensure_for_id` gives, and its first write found no row and came from no command.
+
+Rows of a type that no store keeps hold no edit. They never stand in the way of an undo, and are not named.
+
+A row that the history does not know is taken as a person's, and refuses.
 
 A shared row that is deleted takes rows in partitions with it, or closes a partition. An undo of the deletion does not bring those rows back. The result names them in `lost`, except the ones that `ensure_for` makes again and that nobody had changed.
 
-Three limits are known:
+## Lists of owned rows
 
-- When a shared row is created again under the id of one whose creation was undone, a row that a restart brings back can lose a later write of the server without a refusal.
+When a row goes that another lists by `owns_many`, the server writes the list again without it. That write is stored as a part of the command that removed the row, so a start reads the list as it was left. An undo of that command sets the list back with the row. When somebody wrote the list since, the undo is refused as a conflict.
+
+## Known limits
+
+- An undo that sets back a shared row can change where a routed row of another person lives, when the route of that row reads the shared one. The row is then kept outside every partition and shown nowhere, as after an ordinary edit of the shared row. It is not removed, and it shows again when a partition takes it. The undo does not see this, because a route may read anything.
 - A range that undoes both the deletion and the creation of a shared row names nothing in `lost` for it, because the row is gone at the end.
-- When the creating command also wrote the row that `ensure_for` makes, and the shared row was deleted and that deletion undone, the undo of the creation is refused.
+- The rows of a closed partition stay in the journal. When the row that opened it is made again under the same id, a restart brings them back. Undo neither causes nor mends that.
 
 ## Rows of other nodes
 
@@ -40,6 +76,8 @@ Three limits are known:
 The history of a node's journal reads one chain. While the journal holds entries of another node, it answers nothing, and every undo is refused.
 
 ## What an undo costs
+
+An undo that removes rows finds what goes with them by the indexes of the relationships and of the edges, so it reads the rows that go and not the rows of their types. Two things are read in full: a routed type, whose rows can be anywhere, and a type that is asked about for the first time, whose index is built then. It asks the history once for the rows that go, and once more when its second look finds a row that the first did not.
 
 An undo of deletions asks the history once for each type that lost rows, from the oldest deletion on. On a node's journal that reads the removals since then. The undo of a deletion that closed a partition also looks at every row of the types that partitions hold.
 
@@ -51,7 +89,8 @@ It holds shared data, so no shared row is written and no partition opens or clos
 
 - An undo of a change in a partition holds that partition.
 - An undo that puts back a row of a partition also keeps rows from arriving in the other ones. A write of a row that is there already goes on. When the undo opens a partition, the rows that waited for it still arrive.
-- An undo that removes a row on which rows of partitions can depend holds every open partition. A row can depend on another through `belongs_to`, `ensure_for`, `owns_many`, a registered reference or an edge.
+- An undo that removes a shared row on which rows of partitions can depend holds every open partition. A row can depend on another through `belongs_to`, `ensure_for`, `owns_many`, a registered reference or an edge.
+- An undo that removes a row of a partition looks for what goes with it in that partition and in shared data, as a deletion does, and holds no other partition for it.
 - For a routed type it holds the rows of that type, wherever they are.
 
 Everybody who writes there waits for that moment. It lasts as long as the check over the rows in memory and the change in memory. The undo has read the history before it, and waits for the disk after it. A rule of the application that is checked for an undo runs in this moment too, so it must be short and must not wait for another write.
