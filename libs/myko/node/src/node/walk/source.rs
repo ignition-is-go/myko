@@ -404,6 +404,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Goes on with an answer to `asker`, until about `work` things were looked
     /// at. Anything may be done with the node before it goes on again.
     ///
+    /// The last slice puts the bytes of the reply together in one go, however
+    /// long that is. Only a reply that speaks of each of very many parts is long.
+    ///
     /// # Errors
     ///
     /// As [`Node::serve`].

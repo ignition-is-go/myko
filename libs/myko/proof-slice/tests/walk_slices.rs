@@ -10,7 +10,7 @@ use myko_entry::{
     Signer as _, Subject, Unverified,
 };
 use myko_node::{Serving, Slice};
-use myko_proof_slice::{Outcome, Who, World, note};
+use myko_proof_slice::{Outcome, Who, World, note, relaxed};
 
 const SPACE: usize = 1 << 24;
 /// How many of a thing an ask names, or a reply gives.
@@ -252,6 +252,282 @@ fn a_right_that_ends_between_two_slices_is_heeded_by_the_next() -> Outcome {
         }
         assert_eq!(had_both, 1);
     }
+    Ok(())
+}
+
+/// The source loses its own right after each slice in turn. Then it passes on no
+/// more of what others wrote, though the reply held that already.
+#[test]
+fn a_right_of_the_source_that_ends_between_two_slices_is_heeded_too() -> Outcome {
+    for ends in 1..500 {
+        let mut case = reader()?;
+        let (root, a, source) = (case.w.project, case.a, case.reader);
+        case.w.mesh.walk(a, source, root)?;
+        let parts = MINE.map(one).to_vec();
+        let ask = Ask::Entries {
+            root,
+            bare: false,
+            after: None,
+            until: None,
+            tips: Vec::new(),
+            parts,
+        };
+        let mut left = 2;
+        let (reply, slices) = in_slices(&mut case.w, (source, a), ask.encode(), 1, |w, slices| {
+            for (at, grant) in case.grants.iter().enumerate() {
+                if slices == ends + at * 3 {
+                    let removal = w.mesh.remove(a, root, grant, grant)?;
+                    w.mesh.deliver(source, &removal)?;
+                    left -= 1;
+                }
+            }
+            Ok(())
+        })?;
+        let given = gives(&reply, &case.writes)?.unwrap_or_default();
+        let expected = [left == 2, left >= 1];
+        assert_eq!(given, expected, "after {ends} of {slices}");
+        if left == 2 {
+            assert!(ends > 5, "{ends}");
+            return Ok(());
+        }
+    }
+    Err("the answer takes too many slices".into())
+}
+
+/// Many parts, and one more that is of all that an entity contains. To find what
+/// an entry is contained in is done once and kept, however few of the parts one
+/// slice gets through.
+#[test]
+fn a_part_of_what_an_entity_contains_makes_no_answer_long() -> Outcome {
+    for depth in [1, 5, 300] {
+        let (mut w, [a, b]) = World::pair()?;
+        w.mesh.unaudited = true;
+        let root = w.project;
+        let mut path = String::from("d");
+        for _ in 0..depth {
+            w.mesh.write(a, root, &path, "title", b"x")?;
+            path.push_str("/e");
+        }
+        for at in 0..100 {
+            w.mesh
+                .write(a, root, &format!("{path}{at}"), "title", b"x")?;
+        }
+        let entity = |id: &str| EntityRef {
+            ty: note().plain(),
+            id: id.into(),
+        };
+        let mut given = Vec::new();
+        for under in ["zz", "d"] {
+            let mut slices = Vec::new();
+            for extra in [None, Some(Part::Under(entity(under)))] {
+                let mut parts: Vec<_> = (0..MANY).map(|at| one(&format!("other {at}"))).collect();
+                parts.extend(extra);
+                let ask = Ask::Entries {
+                    root,
+                    bare: false,
+                    after: None,
+                    until: None,
+                    tips: Vec::new(),
+                    parts,
+                };
+                let (reply, count) = in_slices(&mut w, (a, b), ask.encode(), 200, |_, _| Ok(()))?;
+                slices.push(count);
+                given.push(gives_whole(&reply)?);
+            }
+            println!("depth {depth}, under {under}: {slices:?} slices");
+            let [without, with] = slices.as_slice() else {
+                return Err("two".into());
+            };
+            // Each container is looked up once.
+            assert!(
+                *with <= without + without / 4 + depth / 20,
+                "depth {depth}: {slices:?}"
+            );
+        }
+        // All that is under the first one is given, and else nothing of them.
+        let [none, outside, again, all] = given.as_slice() else {
+            return Err("four".into());
+        };
+        assert_eq!((none, again), (outside, outside));
+        assert_eq!(*all, none + 100 + depth, "depth {depth}");
+    }
+    Ok(())
+}
+
+/// How many entries a reply gives whole.
+fn gives_whole(reply: &Reply) -> Outcome<usize> {
+    let Reply::Entries { entries, .. } = reply else {
+        return Err("another reply".into());
+    };
+    let mut count = 0_usize;
+    for bytes in entries {
+        if Unverified::decode(bytes)?.is_full() {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+/// Long names are looked at for what they are. A part with one takes as much of a
+/// slice as its bytes do.
+#[test]
+fn a_part_with_a_long_name_costs_what_it_is_long() -> Outcome {
+    let (mut w, a, b) = world(1)?;
+    let mut all = Vec::new();
+    for len in [10, 20 << 10] {
+        let name = "x".repeat(len);
+        let parts = (0..200).map(|at| one(&format!("{at}{name}"))).collect();
+        let ask = Ask::Entries {
+            root: w.project,
+            bare: false,
+            after: None,
+            until: None,
+            tips: Vec::new(),
+            parts,
+        };
+        let (_, slices) = in_slices(&mut w, (a, b), ask.encode(), 100, |_, _| Ok(()))?;
+        all.push(slices);
+    }
+    println!("{all:?} slices");
+    // They are gone through three times, and each has twenty things in it.
+    let [short, long] = all.as_slice() else {
+        return Err("two".into());
+    };
+    assert!(*short < 20 && *long > 3 * 200 * 20 / 100, "{all:?}");
+    Ok(())
+}
+
+/// The program says again what is to be copied, after every slice. As long as that
+/// is the same the answer goes on.
+#[test]
+fn a_program_that_wants_the_same_again_holds_up_no_answer() -> Outcome {
+    let (mut w, a, b) = world(20)?;
+    let root = w.project;
+    let chain = ChainId::of(&w.mesh.key(a)?.public(), &root);
+    w.mesh.node_mut(a)?.want(root, [one("note 1"), Part::All])?;
+    for (name, _, ask) in long_asks(root, chain)? {
+        let ask = ask.encode();
+        let (quiet, alone) = in_slices(&mut w, (a, b), ask.clone(), 50, |_, _| Ok(()))?;
+        let (reply, slices) = in_slices(&mut w, (a, b), ask, 50, |w, _| {
+            w.mesh.node_mut(a)?.want(root, [one("note 1"), Part::All])?;
+            Ok(())
+        })?;
+        assert_eq!((says(&reply), slices), (says(&quiet), alone), "{name}");
+    }
+    Ok(())
+}
+
+/// What is looked at again counts once in what a reply takes. So one that began
+/// again for what the source is to copy says as much as any other.
+#[test]
+fn an_answer_that_begins_again_says_no_less() -> Outcome {
+    let (mut w, [writer, source]) = World::pair()?;
+    w.mesh.unaudited = true;
+    let root = w.project;
+    w.mesh.node_mut(source)?.want(root, [Part::All])?;
+    // Each second one is outside of all the parts, and begins a run of each.
+    for at in 0..60 {
+        let entity = format!("note {}", at % 2 * 100);
+        w.mesh.write(writer, root, &entity, "title", b"one")?;
+    }
+    w.mesh.walk(writer, source, root)?;
+    let parts: Vec<_> = (0..90).map(|at| one(&format!("note {at}"))).collect();
+    let chain = ChainId::of(&w.mesh.key(writer)?.public(), &root);
+    let ask = Ask::Named {
+        root,
+        parts,
+        places: false,
+        runs: vec![(chain, vec![(Sequence::FIRST, Sequence::LAST)])],
+        lacks: Vec::new(),
+        rests: Vec::new(),
+    }
+    .encode();
+    let asker = w.mesh.key(writer)?.public();
+    let mut all = Vec::new();
+    for from in (0..400).step_by(3) {
+        let (mut serving, mut slices) = (Serving::new(ask.clone(), 12_000), 0);
+        let reply = loop {
+            let node = w.mesh.node_mut(source)?;
+            match node.serve_some(&asker, serving, 20)? {
+                Slice::Done(reply, _) => break Reply::decode(&reply)?,
+                Slice::More(more) => serving = more,
+            }
+            slices += 1;
+            // The first time it is left alone.
+            if from > 0 && (from..from + 3).contains(&slices) {
+                let other = one(&format!("other {from} {slices}"));
+                node.want(root, [Part::All, other])?;
+            }
+        };
+        let Reply::Named { done, .. } = reply else {
+            return Err("another reply".into());
+        };
+        all.push(done);
+        if from > slices {
+            break;
+        }
+    }
+    println!("{all:?}");
+    assert!((10..40).contains(&all.len()), "{}", all.len());
+    let alone = all.first().copied().ok_or("one")?;
+    assert!((3..55).contains(&alone), "{alone}");
+    assert!(all.iter().all(|done| *done == alone), "{all:?}");
+    Ok(())
+}
+
+/// A reply is full once the last chain that fits is given, and says nothing of
+/// the ones after that. Each of those would be a head more.
+#[test]
+fn a_full_reply_names_no_more_heads() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    w.mesh.unaudited = true;
+    let root = w.project;
+    let mut chains = Vec::new();
+    for at in 0..12 {
+        let writer = w.mesh.start(&format!("writer {at}"))?;
+        w.join(writer)?;
+        let entity = format!("note {at}");
+        let grant = w.mesh.grant(a, root, writer, &entity)?;
+        let draft = relaxed(&entity, "title", &[7; 5_000])?;
+        let entry = w.mesh.write_under(writer, &grant, root, &draft)?;
+        w.mesh.deliver(a, &entry)?;
+        chains.push(entry.header().chain());
+    }
+    // The first one after its own has one entry, which is longer than the reply
+    // may be. Of the others the asker lists only what nobody has.
+    let own = ChainId::of(&w.mesh.key(a)?.public(), &root);
+    chains.push(own);
+    chains.sort_unstable();
+    let first = usize::from(chains.first() == Some(&own));
+    let after = first.checked_sub(1).and_then(|at| chains.get(at)).copied();
+    let mut tips = Vec::new();
+    for (at, chain) in chains.iter().enumerate().skip(first + 1) {
+        tips.push((*chain, unknown(at)?));
+    }
+    let ask = Ask::Entries {
+        root,
+        bare: false,
+        after,
+        until: None,
+        tips,
+        parts: vec![Part::All],
+    };
+    let asker = w.mesh.key(b)?.public();
+    let mut given = Vec::new();
+    for space in [1_000, SPACE] {
+        let reply = w.mesh.node_mut(a)?.serve(&asker, &ask.encode(), space)?;
+        let Reply::Entries {
+            entries,
+            heads,
+            more,
+            ..
+        } = Reply::decode(&reply)?
+        else {
+            return Err("another reply".into());
+        };
+        given.push((entries.len(), heads.len(), more));
+    }
+    assert_eq!(given, [(1, 0, true), (1, chains.len() - 1 - first, false)]);
     Ok(())
 }
 

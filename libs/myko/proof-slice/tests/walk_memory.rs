@@ -16,7 +16,7 @@ use std::{
 use myko_entry::{
     Ask, ChainHead, EntityRef, EntryId, Part, Placing, PublicKey, Reply, Sequence, Subject,
 };
-use myko_node::{End, Fault, Limits, Walk};
+use myko_node::{End, Fault, Limits, Serving, Slice, Walk};
 use myko_proof_slice::{Outcome, Who, World, note};
 
 /// The bytes of a reply.
@@ -244,6 +244,52 @@ fn at(w: &mut World, (a, b): (Who, Who), by: PublicKey, is_named: bool) -> Outco
         let reply = w.mesh.node_mut(a)?.serve(&key, &ask, 100_000)?;
         w.mesh.node_mut(b)?.take_reply(&mut walk, &reply)?;
     }
+}
+
+/// Of what an asker listed of a chain a source keeps the last entry, to go on by
+/// itself. The others would be as many as it holds, and an asker may list all.
+#[test]
+fn what_a_source_keeps_of_a_list_is_short() -> Outcome {
+    let (mut w, a, b, _) = behind()?;
+    let asker = w.mesh.node(b)?.key();
+    let mut listed = Vec::new();
+    for at in 0..1_000 {
+        let entry = w
+            .mesh
+            .write(a, w.project, &format!("more {at}"), "title", b"one")?;
+        listed.push((entry.header().chain(), entry.header().id()));
+    }
+    // So the reply has more behind it.
+    for at in 0..100 {
+        w.mesh
+            .write(a, w.project, &format!("last {at}"), "title", b"one")?;
+    }
+    let mut kept = Vec::new();
+    for tips in [listed.split_off(999), listed] {
+        let ask = Ask::Entries {
+            root: w.project,
+            bare: false,
+            after: None,
+            until: None,
+            tips,
+            parts: vec![Part::All],
+        };
+        let node = w.mesh.node_mut(a)?;
+        let (slice, _, left) = most_of(|| {
+            let serving = Serving::new(ask.encode(), 5_000);
+            node.serve_some(&asker, serving, usize::MAX)
+        });
+        let Slice::Done(reply, Some(_)) = slice? else {
+            return Err("it does not go on".into());
+        };
+        kept.push(left.saturating_sub(reply.capacity()));
+    }
+    println!("{kept:?} bytes");
+    let [one, many] = kept.as_slice() else {
+        return Err("two".into());
+    };
+    assert!(*many < one + 1_000, "{kept:?}");
+    Ok(())
 }
 
 #[test]

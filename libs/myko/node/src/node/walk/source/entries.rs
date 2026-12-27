@@ -12,7 +12,7 @@ use myko_journal::{Journal, JournalError};
 use super::{
     super::run::Onward,
     NAME_BYTES, Page, Rights, Slice, Work,
-    parts::{Asked, Pass, Survey, Wanted, Weigh},
+    parts::{Asked, Find, Survey, Wanted, Weigh},
 };
 use crate::node::Node;
 
@@ -52,7 +52,7 @@ enum Phase {
     Chains,
     Weigh(Weigh),
     Gather,
-    Find(Pass),
+    Find(Find),
     Give,
 }
 
@@ -197,14 +197,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
                         reply.phase = if is_sure {
                             Phase::Give
                         } else {
-                            Phase::Find(Pass::new(reply.on.parts.clone()))
+                            Phase::Find(Find::new(reply.on.parts.clone()))
                         };
                     }
                 }
-                Phase::Find(pass) => {
+                Phase::Find(find) => {
                     let wanted = reply.wanted.iter_mut().map(|(_, wanted)| wanted);
                     let (root, body) = (&reply.on.root, &*reply.on.body);
-                    if self.find_asked(root, body, &reply.asked, pass, wanted, work) {
+                    if self.find_asked(root, body, &reply.asked, find, wanted, work) {
                         reply.phase = Phase::Give;
                     }
                 }

@@ -14,9 +14,9 @@ use myko_journal::Journal;
 
 use super::{
     super::{change_of, facts::Labels, is_of, may_read},
-    Rights, Work,
+    COPIED, Rights, Work,
 };
-use crate::{node::Node, standing::Kept};
+use crate::{node::Node, standing::Kept, tree::Tree};
 
 /// How many parts are read before they are looked at together.
 const TOGETHER: usize = 1024;
@@ -87,8 +87,16 @@ impl Pass {
     /// The next ones, as many as there is work for. Empty at the end.
     fn some(&mut self, body: &[u8], work: &mut Work) -> Vec<(u64, What)> {
         let most = work.left().clamp(1, TOGETHER);
-        let some: Vec<_> = std::iter::from_fn(|| self.next(body)).take(most).collect();
-        work.spend(some.len());
+        let from = self.at.offset();
+        let mut some = Vec::new();
+        let mut copied = 0;
+        while some.len().max(copied) < most
+            && let Some(one) = self.next(body)
+        {
+            some.push(one);
+            copied = self.at.offset().saturating_sub(from) / COPIED;
+        }
+        work.spend(some.len().max(copied));
         some
     }
 }
@@ -180,6 +188,121 @@ pub(super) struct Wanted {
     pub(super) is_asked: bool,
 }
 
+/// Which of some entries are of a part that is asked for. See
+/// [`Node::find_asked`].
+#[derive(Debug)]
+pub(super) struct Find {
+    pass: Pass,
+    above: Above,
+}
+
+impl Find {
+    pub(super) fn new(parts: AskCursor) -> Self {
+        Self {
+            pass: Pass::new(parts),
+            above: Above::default(),
+        }
+    }
+}
+
+/// What the entities of some entries are contained in, at any depth, each of
+/// those once.
+///
+/// It is as it was when it was looked up, and is kept until the pass is over.
+/// What moves meanwhile moves after these entries were looked at, as it could
+/// after the reply. If a slice looked it up anew, a deep one would leave no room
+/// for the parts.
+#[derive(Debug, Default)]
+struct Above {
+    places: BTreeMap<EntityRef, usize>,
+    nodes: Vec<Inside>,
+    /// How many of the entries were looked up.
+    next: usize,
+    /// The entity whose container is looked up next.
+    climb: Option<usize>,
+}
+
+/// What is in one entity.
+#[derive(Debug)]
+struct Inside {
+    entity: EntityRef,
+    /// The places of the entities in it, and of the entries that change it.
+    entities: Vec<usize>,
+    entries: Vec<usize>,
+}
+
+impl Above {
+    fn place(&mut self, entity: &EntityRef) -> (usize, bool) {
+        if let Some(place) = self.places.get(entity) {
+            return (*place, false);
+        }
+        let place = self.nodes.len();
+        self.places.insert(entity.clone(), place);
+        self.nodes.push(Inside {
+            entity: entity.clone(),
+            entities: Vec::new(),
+            entries: Vec::new(),
+        });
+        (place, true)
+    }
+
+    /// Goes on to look up what the entries are in. `entity` says which entity
+    /// the one at a place changes, and is `None` past the last. Answers whether
+    /// that is known of all.
+    fn look_up(
+        &mut self,
+        (root, tree): (&Root, &Tree),
+        entity: impl Fn(usize) -> Option<Option<EntityRef>>,
+        work: &mut Work,
+    ) -> bool {
+        loop {
+            let Some(at) = self.climb else {
+                let Some(entity) = entity(self.next) else {
+                    return true;
+                };
+                if work.is_over() {
+                    return false;
+                }
+                work.spend(1);
+                if let Some(entity) = entity {
+                    let (place, is_new) = self.place(&entity);
+                    self.climb = is_new.then_some(place);
+                    if let Some(node) = self.nodes.get_mut(place) {
+                        node.entries.push(self.next);
+                    }
+                }
+                self.next = self.next.saturating_add(1);
+                continue;
+            };
+            if work.is_over() {
+                return false;
+            }
+            work.spend(1);
+            self.climb = None;
+            let node = self.nodes.get(at);
+            if let Some(container) = node.and_then(|node| tree.container(*root, &node.entity)) {
+                let (place, is_new) = self.place(container);
+                self.climb = is_new.then_some(place);
+                if let Some(node) = self.nodes.get_mut(place) {
+                    node.entities.push(at);
+                }
+            }
+        }
+    }
+
+    /// Takes out the entries of what is in `start`.
+    fn take(&mut self, start: &EntityRef, work: &mut Work) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut open: Vec<_> = self.places.get(start).copied().into_iter().collect();
+        while let Some(node) = open.pop().and_then(|place| self.nodes.get_mut(place)) {
+            work.spend(1);
+            found.append(&mut node.entries);
+            open.append(&mut node.entities);
+        }
+        found
+    }
+}
+
 /// Something that nobody said a word about, with the place of a part.
 pub(super) struct Hidden<'a> {
     pub(super) kept: &'a Kept,
@@ -244,7 +367,7 @@ struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
-    fn add(&mut self, at: usize, kept: &'a Kept, inside: &[&'a EntityRef]) {
+    fn add(&mut self, at: usize, kept: &'a Kept) {
         let Some(change) = change_of(kept) else {
             return;
         };
@@ -252,11 +375,7 @@ impl<'a> Names<'a> {
             Subject::Entity(id) => id,
             Subject::Edge { from, .. } => &from.id,
         };
-        let names = [&**id, &*change.ty.name];
-        for name in names
-            .into_iter()
-            .chain(inside.iter().map(|entity| &*entity.id))
-        {
+        for name in [&**id, &*change.ty.name] {
             let these = self.by.entry(name).or_default();
             if these.last() != Some(&at) {
                 these.push(at);
@@ -281,14 +400,13 @@ impl<'a> Names<'a> {
     }
 }
 
-/// Whether `kept`, a change of something that is in each of `inside`, is of what
-/// came by.
-fn is_in(kept: &Kept, inside: &[&EntityRef], what: &What) -> bool {
+/// Whether `kept` is of what came by. What is in the start of a
+/// [`Part::Under`] is left out.
+fn is_in(kept: &Kept, what: &What) -> bool {
     static NONE: BTreeSet<EntityRef> = BTreeSet::new();
     match what {
-        What::Part(Part::Under(start)) => is_change_of(kept, start) || inside.contains(&start),
+        What::Part(Part::Under(entity)) | What::Entity(entity) => is_change_of(kept, entity),
         What::Part(part) => is_of(kept, part, &NONE),
-        What::Entity(entity) => is_change_of(kept, entity),
         What::These(_) | What::End => false,
     }
 }
@@ -441,67 +559,86 @@ impl<J: Journal, S: Signer> Node<J, S> {
         })
     }
 
-    /// Goes on to find which of `wanted` are of a part that is asked for.
-    /// Answers whether that is known.
+    /// Goes on to find which of `wanted` are of a part that is asked for. They
+    /// are the same ones for all of a pass. Answers whether that is known.
     pub(super) fn find_asked<'w>(
         &self,
         root: &Root,
         body: &[u8],
         asked: &Asked,
-        pass: &mut Pass,
+        find: &mut Find,
         wanted: impl Iterator<Item = &'w mut Wanted>,
         work: &mut Work,
     ) -> bool {
+        let wanted: Vec<_> = wanted.collect();
+        if asked.under {
+            let entity = |at: usize| {
+                let one = wanted.get(at)?;
+                let kept = self.engine.kept(&one.id).filter(|_| !one.is_asked);
+                Some(
+                    kept.and_then(change_of)
+                        .and_then(myko_entry::Change::entity),
+                )
+            };
+            if !find.above.look_up((root, &self.tree), entity, work) || work.is_over() {
+                return false;
+            }
+        }
         let mut left: Vec<_> = wanted
-            .filter(|wanted| !wanted.is_asked)
-            .filter_map(|wanted| Some((self.engine.kept(&wanted.id)?, wanted)))
-            .filter(|(kept, _)| kept.is_full())
-            .map(|(kept, wanted)| {
-                let entity = change_of(kept).filter(|_| asked.under);
-                let entity = entity.and_then(myko_entry::Change::entity);
-                let inside = entity.map_or_else(Vec::new, |entity| self.tree.around(*root, entity));
-                work.spend(inside.len());
-                (kept, wanted, inside)
-            })
+            .into_iter()
+            .enumerate()
+            .filter(|(_, wanted)| !wanted.is_asked)
+            .filter_map(|(at, wanted)| Some((at, self.engine.kept(&wanted.id)?, wanted)))
+            .filter(|(_, kept, _)| kept.is_full())
             .collect();
         work.spend(left.len() / FEW);
         loop {
             if left.is_empty() {
                 return true;
             }
-            let some = pass.some(body, work);
+            let some = find.pass.some(body, work);
             if some.is_empty() {
                 return true;
             }
             let parts = some.iter().filter(|(place, _)| asked.has(*place));
+            let mut inside = BTreeSet::new();
+            for (_, what) in parts.clone() {
+                if let What::Part(Part::Under(start)) = what {
+                    inside.extend(find.above.take(start, work));
+                }
+            }
+            for (at, _, wanted) in &mut left {
+                wanted.is_asked |= inside.contains(at);
+            }
             if some.len().min(left.len()) <= FEW {
                 work.spend(some.len().saturating_mul(left.len()) / COMPARED);
                 for (_, what) in parts {
-                    for (kept, wanted, inside) in &mut left {
-                        wanted.is_asked = wanted.is_asked || is_in(kept, inside, what);
+                    for (_, kept, wanted) in &mut left {
+                        wanted.is_asked = wanted.is_asked || is_in(kept, what);
                     }
                 }
             } else {
                 work.spend(left.len());
                 let mut names = Names::default();
-                for (at, (kept, _, inside)) in left.iter().enumerate() {
-                    names.add(at, kept, inside);
+                for (at, (_, kept, _)) in left.iter().enumerate() {
+                    names.add(at, kept);
                     names.always.push(at);
                 }
                 let mut found = Vec::new();
                 for (_, what) in parts {
-                    found.extend(names.of(what).iter().copied().filter(|at| {
-                        left.get(*at)
-                            .is_some_and(|(kept, _, inside)| is_in(kept, inside, what))
-                    }));
+                    found.extend(
+                        names.of(what).iter().copied().filter(|at| {
+                            left.get(*at).is_some_and(|(_, kept, _)| is_in(kept, what))
+                        }),
+                    );
                 }
                 for at in found {
-                    if let Some((_, wanted, _)) = left.get_mut(at) {
+                    if let Some((_, _, wanted)) = left.get_mut(at) {
                         wanted.is_asked = true;
                     }
                 }
             }
-            left.retain(|(_, wanted, _)| !wanted.is_asked);
+            left.retain(|(_, _, wanted)| !wanted.is_asked);
             if work.is_over() {
                 return left.is_empty();
             }
@@ -760,7 +897,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                         let entity = entity_of(part);
                         for (at, entry) in hidden.iter().enumerate() {
                             let is_so = if entry.was_full {
-                                !is_in(entry.kept, &[], what)
+                                !is_in(entry.kept, what)
                             } else {
                                 is_noted(entry, &around)
                                     || entity.as_ref().is_some_and(|entity| {

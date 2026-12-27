@@ -15,7 +15,7 @@ use myko_journal::{Journal, JournalError};
 use super::{
     super::{facts::Label, may_read},
     NAME_BYTES, Page, RUN_BYTES, Rights, Slice, Tallied, Work, is_unread,
-    parts::{Asked, Hidden, Outside, Pass, Survey, Wanted},
+    parts::{Asked, Find, Hidden, Outside, Survey, Wanted},
 };
 use crate::{node::Node, standing::Kept};
 
@@ -85,7 +85,7 @@ enum Step {
 enum Phase {
     Survey(Survey),
     Gather,
-    Find(Pass),
+    Find(Find),
     Outside(Outside),
     /// The same has to begin again. What it found is dropped, for the parts
     /// after this one.
@@ -235,17 +235,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 }
                 Phase::Gather => {
                     if self.name_next(&mut reply, work) {
-                        reply.phase = Phase::Find(Pass::new(reply.parts.clone()));
+                        reply.phase = Phase::Find(Find::new(reply.parts.clone()));
                     }
                 }
-                Phase::Find(pass) => {
+                Phase::Find(find) => {
                     let wanted = reply.steps.iter_mut().filter_map(|(_, step)| match step {
                         Step::Look { wanted, .. } => wanted.as_mut(),
                         Step::Rest(wanted) => Some(wanted),
                         Step::Head(_) | Step::Skip(_) => None,
                     });
                     let (root, body) = (&reply.root, &*reply.body);
-                    if self.find_asked(root, body, &reply.asked, pass, wanted, work) {
+                    if self.find_asked(root, body, &reply.asked, find, wanted, work) {
                         self.decide_said(asker, &mut reply, work);
                         reply.phase = if reply.is_believed {
                             Phase::Outside(self.sorting(&reply.parts))
