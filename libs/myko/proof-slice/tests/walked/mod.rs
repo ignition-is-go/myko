@@ -41,6 +41,13 @@ fn walk(mesh: &mut Mesh, (from, to): (Who, Who), root: Root, space: usize, most:
     Ok(())
 }
 
+/// One walk of one of `roots`, which may be cut.
+fn walk_a_part(mesh: &mut Mesh, dice: &mut Dice, way: (Who, Who), roots: &[Root]) -> Outcome {
+    let (root, space) = (dice.pick(roots)?, dice.pick(&ROOMS)?);
+    let most = dice.pick(&[1, 3, 10, usize::MAX])?;
+    walk(mesh, way, root, space, most)
+}
+
 /// Walks `roots` from `from` until a round brings nothing.
 fn walk_all(mesh: &mut Mesh, (from, to): (Who, Who), roots: &[Root]) -> Outcome {
     for _ in 0..12 {
@@ -78,6 +85,31 @@ fn copied(set: &[Durable], roots: &[Root]) -> (Vec<Durable>, BTreeSet<EntryId>) 
         .cloned()
         .collect();
     (copied, of_the_roots)
+}
+
+/// The roots of which `set` holds the founding, and the others. Nobody knows the
+/// owner of a root whose founding reached no node, so no source gives what lies
+/// there. A fork of a key under it stays unseen.
+fn by_founding(set: &[Durable], roots: &[Root]) -> (Vec<Root>, Vec<Root>) {
+    let founded: BTreeSet<Root> = set.iter().filter_map(|one| one.header().founds()).collect();
+    roots.iter().partition(|root| founded.contains(root))
+}
+
+fn gaps_of(mesh: &Mesh, who: Who, roots: &[Root]) -> Outcome<BTreeMap<Root, Vec<Gap>>> {
+    let gaps_in = |root: &Root| Ok((*root, mesh.node(who)?.gaps(root, &Part::All)?));
+    roots.iter().map(gaps_in).collect()
+}
+
+/// The roots that no source gives and that the walker does not name as a gap.
+fn unwalked(lost: &[Root], gaps: &BTreeMap<Root, Vec<Gap>>) -> Vec<String> {
+    let is_named = |root: &Root| {
+        let gaps = gaps.get(root);
+        gaps.is_some_and(|gaps| gaps.contains(&Gap::NeverWalked))
+    };
+    let silent = lost.iter().filter(|root| !is_named(root));
+    silent
+        .map(|root| format!("walked: {root} has no founding, and {gaps:?}"))
+        .collect()
 }
 
 /// The offers to lend, and what takes each back, by its own signer in the same
@@ -152,9 +184,7 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
     let mut failures = Vec::new();
     for _ in 0..dice.below(8) {
         let from = dice.pick(&[whole, some])?;
-        let (root, space) = (dice.pick(&roots)?, dice.pick(&ROOMS)?);
-        let most = dice.pick(&[1, 3, 10, usize::MAX])?;
-        walk(mesh, (from, walker), root, space, most)?;
+        walk_a_part(mesh, dice, (from, walker), &roots)?;
         if dice.chance(20) {
             mesh.restart(walker)?;
         }
@@ -172,10 +202,10 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
     let (set, of_the_roots) = copied(&all, &roots);
     let plainly = plain_with(&set, mesh.now(), &providers);
     let everything = plain_with(&all, mesh.now(), &providers);
-    let mut gaps: BTreeMap<Root, Vec<Gap>> = BTreeMap::new();
-    for root in &roots {
-        gaps.insert(*root, mesh.node(walker)?.gaps(root, &Part::All)?);
-    }
+    let (served, lost) = by_founding(&all, &roots);
+    let as_given = plain_with(&copied(&all, &served).0, mesh.now(), &providers);
+    let gaps = gaps_of(mesh, walker, &roots)?;
+    failures.extend(unwalked(&lost, &gaps));
     for (id, plain) in plainly.iter().filter(|(id, _)| of_the_roots.contains(id)) {
         let said = mesh.node(walker)?.standing_of(id)?;
         // A removal that waits can name an entry of a stranger. No source gives
@@ -225,6 +255,9 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
             }
             // Nobody asks a source for what proves nothing.
             None if matches!(plain, Plain::Waiting) => tally.count("walked: not given"),
+            Some(said) if as_given.get(id) == Some(&said) => {
+                tally.count("walked: what lies under a root without a founding decides");
+            }
             _ => failures.push(format!(
                 "walked: {id} is plainly {plain:?}, and {said:?} by walks; {gaps:?}"
             )),
@@ -281,6 +314,7 @@ fn asked_by_a_guest(
     let mut failures = Vec::new();
     let node = mesh.node(guest)?;
     let gaps = node.gaps(&project, &Part::All)?;
+    let left_out = node.list(project, &Part::All)?.left_out;
     for id in wrote {
         let Some(said) = node.standing_of(&id)? else {
             continue;
@@ -289,7 +323,17 @@ fn asked_by_a_guest(
         match said.verdict {
             Verdict::Pending(Awaiting::Statement(on)) => {
                 tally.count("walked: a guest waits for the proof of a sign-in");
-                if !gaps.contains(&Gap::SignIn(on)) {
+                // By all that it holds the signer has no right there, and only
+                // the sign-in could say otherwise. That is no gap, and the
+                // answer names the chain.
+                let chain = record_chain(node, &id)?;
+                let stands = matches!(
+                    everything.get(&id),
+                    Some(Plain::Final | Plain::Covered | Plain::ForNow)
+                );
+                if left_out.contains(&chain) && !stands {
+                    tally.count("walked: a guest leaves out a signer without a right");
+                } else if !gaps.contains(&Gap::SignIn(on)) {
                     failures.push(format!(
                         "a guest does not say that {id} lacks {on}: {gaps:?}"
                     ));
@@ -309,6 +353,11 @@ fn asked_by_a_guest(
         }
     }
     Ok(failures)
+}
+
+fn record_chain<J: Journal, S: Signer>(node: &Node<J, S>, id: &EntryId) -> Outcome<ChainId> {
+    let record = node.journal().entry(id)?.ok_or("the write of a guest")?;
+    Ok(record.durable().header().chain())
 }
 
 fn is_whole<J: Journal, S: Signer>(node: &Node<J, S>, id: &EntryId) -> Outcome<bool> {

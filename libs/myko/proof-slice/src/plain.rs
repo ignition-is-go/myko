@@ -268,7 +268,8 @@ pub fn next_receipt_with<'a>(
 
 /// Whether the provider of a token in the entry says more in it than a
 /// sign-in needs. A node keeps the header alone of such an entry.
-fn says_too_much(content: &Content, providers: &[Provider]) -> bool {
+#[must_use]
+pub fn says_too_much(content: &Content, providers: &[Provider]) -> bool {
     let stated = states(content).and_then(|statement| match statement {
         Statement::Session(session) => Some(&session.token),
         _ => None,

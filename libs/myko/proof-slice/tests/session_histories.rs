@@ -60,7 +60,7 @@ use myko_proof_slice::{
     head_of, note,
     plain::{
         Plain, accepted_on_withdrawn, kept_by_one_voter, next_receipt_with, plain_with,
-        session_holds, voter_accepts,
+        says_too_much, session_holds, voter_accepts,
     },
     plain_undo::{PlainUndo, State},
     provider::{Provider, Said},
@@ -2851,15 +2851,26 @@ fn lose_one(history: &mut History, dice: &mut Dice) {
 /// node refuses such an offer from everybody but a node of the owner in a walk,
 /// and what follows it in its chain waits. Before that the rules judge the set
 /// with them, since a walk can bring them.
+///
+/// Who the voters are the founding of the lender says. When that reached nobody,
+/// every offer is refused. Of an offer with a token that says too much a node
+/// keeps the header, as of any such entry. So that one stays.
 fn refuse_offers(history: &mut History, tally: &mut Tally) -> Outcome<Vec<String>> {
-    let lenders = history.key(DEVICE)?.public();
+    let lender = Root::Principal(history.person);
+    let voter = history.key(DEVICE)?.public();
+    let mut arrived = history.made.iter().map(|made| made.entry.header());
+    let is_founded = arrived.any(|header| header.founds() == Some(lender));
     let is_refused = |made: &Made| {
-        let statement = match made.entry.open() {
-            Ok(Opened::Content(Content::Statement(statement))) => *statement,
-            Ok(Opened::Content(Content::Through(through))) => through.statement,
-            _ => return false,
+        let Ok(Opened::Content(content)) = made.entry.open() else {
+            return false;
         };
-        matches!(statement, Statement::Lending(_)) && made.key != lenders
+        let is_offer = match &content {
+            Content::Statement(statement) => matches!(**statement, Statement::Lending(_)),
+            Content::Through(through) => matches!(through.statement, Statement::Lending(_)),
+            _ => false,
+        };
+        let is_theirs = is_founded && made.key == voter;
+        is_offer && !is_theirs && !says_too_much(&content, &history.providers)
     };
     let mut refused = Vec::new();
     let mut kept = Vec::new();
@@ -2887,7 +2898,6 @@ fn refuse_offers(history: &mut History, tally: &mut Tally) -> Outcome<Vec<String
             ));
         }
     }
-    let lender = Root::Principal(history.person);
     for made in &refused {
         let said = history.w.mesh.deliver(at, &made.entry)?;
         // The first entry of its chain may be on its way.
@@ -2895,7 +2905,11 @@ fn refuse_offers(history: &mut History, tally: &mut Tally) -> Outcome<Vec<String
         if said != Verdict::NotCopied(lender) && !is_early {
             failures.push(format!("{}: a node answers {said:?}", made.name));
         }
-        tally.count("an offer that no voter of the lender signed");
+        tally.count(if is_founded {
+            "an offer that no voter of the lender signed"
+        } else {
+            "an offer of a lender whose founding is not here"
+        });
     }
     history.made = kept;
     Ok(failures)
@@ -3030,10 +3044,22 @@ fn setting(name: &str, default: u64) -> u64 {
 /// 210783 a voter forks its chain, and a finish rests on a page it stated. In
 /// 300312 a node lacks the head that a receipt names. In
 /// 402465 the part that is here is above the level and another is missing.
+///
+/// In 57000518 an offer to lend has a token that says too much. In 57000519,
+/// 57001553 and 57012046 the founding of the lender reached nobody. In 57006228
+/// a key forks under a thing whose founding reached nobody. In 57025800 a guest
+/// holds a write by a signer whose right is gone, which names a sign-in that it
+/// may not read.
 #[test]
 fn histories_that_disagreed_before_agree() {
     for seed in [203_397, 210_783, 300_312, 402_465] {
         let (_, failures) = span_of_histories(seed, seed + 1, false);
+        assert_eq!(failures, Vec::<String>::new());
+    }
+    for seed in [
+        57_000_518, 57_000_519, 57_001_553, 57_012_046, 57_006_228, 57_025_800,
+    ] {
+        let (_, failures) = span_of_histories(seed, seed + 1, true);
         assert_eq!(failures, Vec::<String>::new());
     }
 }
