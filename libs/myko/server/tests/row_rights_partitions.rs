@@ -512,10 +512,12 @@ fn a_reader_holds_no_hidden_row_of_a_partition_that_opens_again() {
             std::thread::sleep(pause);
         }
         let hide: [&(dyn Fn() + Sync); 2] = [&|| ctx.set(&folder(0, 1)).expect("hide"), &|| {
-            ctx.del(&folder(2, 0)).expect("remove")
+            ctx.del(&folder(2, 0)).expect("remove");
         }];
         let (after, reader) = if round % 2 == 0 {
-            hide.iter().for_each(|hide| hide());
+            for hide in hide {
+                hide();
+            }
             open()
         } else {
             std::thread::scope(|scope| {
