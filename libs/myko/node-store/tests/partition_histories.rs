@@ -25,7 +25,10 @@ mod common;
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Barrier},
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -53,7 +56,7 @@ mod room {
     use myko::prelude::*;
 
     /// Shared. Setting one opens the partition named by its id.
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct Room {}
 }
 
@@ -110,7 +113,14 @@ const ROOMS: [&str; 4] = ["r", "q", "s", "t"];
 const NOWHERE: &str = "nowhere";
 const NOTHING: [Arc<dyn AnyItem>; 0] = [];
 /// The ways to write.
-const KINDS: u64 = 18;
+const KINDS: usize = 18;
+/// How often each of them changed something. A way that is always refused
+/// tests nothing.
+static DONE: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+
+fn did(kind: u64) {
+    DONE[usize::try_from(kind).unwrap()].fetch_add(1, Ordering::Relaxed);
+}
 
 fn number(name: &str, or: u64) -> u64 {
     std::env::var(name).map_or(or, |set| set.parse().unwrap())
@@ -232,8 +242,8 @@ struct Writer<'a> {
     name: String,
     draws: &'a Draws,
     model: Model,
-    /// The last command that a user can undo, and the rows before it.
-    last: Option<(String, Known)>,
+    /// The last command of a user, which it can undo.
+    last: Option<String>,
     /// Rooms as this thread found them, which others may have closed and
     /// opened since.
     found: Vec<Server>,
@@ -267,8 +277,16 @@ impl Writer<'_> {
             id: sample_id.as_str().into(),
             n,
         };
+        let kind = if self.last.is_some() && self.draws.below(4) == 0 {
+            17
+        } else {
+            self.draws.below(KINDS as u64)
+        };
         let done = |done: Result<(), PersistError>| match done {
-            Ok(()) => true,
+            Ok(()) => {
+                did(kind);
+                true
+            }
             Err(error) => {
                 assert!(
                     error.message.contains("not open") || error.message.contains("is closed"),
@@ -277,17 +295,12 @@ impl Writer<'_> {
                 false
             }
         };
-        let kind = self.draws.below(KINDS);
-        if !matches!(kind, 0 | 1 | 15..) {
-            self.last = None;
-        }
         match kind {
             // Rooms.
             0 => {
-                // Only a write that is refused leaves a room as it was.
-                server.set(&room(&to.0)).unwrap();
+                done(server.set(&room(&to.0)));
             }
-            1 => server.del(&room(&to.0)).unwrap(),
+            1 => drop(done(server.del(&room(&to.0)))),
             // A page, at once, behind a shared row, or without waiting for the
             // room. It moves when it was in another room.
             2 | 3 => {
@@ -370,6 +383,7 @@ impl Writer<'_> {
                         known.samples.insert(sample_id.clone(), n);
                     });
                 }
+                did(kind);
                 self.model.both(|known| {
                     known.homes.insert(sample_id.clone(), place.to_owned());
                 });
@@ -411,46 +425,32 @@ impl Writer<'_> {
                         .both(|known| drop(known.samples.remove(&sample_id)));
                 }
             }
-            // A command of a user, and its undo.
+            // A user opens or closes a room, and undoes that. The undo can be
+            // refused, since the rooms belong to all threads.
             15 | 16 => {
                 let tx = format!("{}-{}", self.name, self.step);
-                let is_stored = self.model.memory == self.model.disk;
-                let before = self.model.memory.clone();
                 let ctx = command(server, "ann", &tx);
-                let known = before.pages.get(&id).cloned();
-                let (done, unstored) = server.operate(|| {
-                    if kind == 16
-                        && let Some(known) = &known
-                    {
-                        ctx.emit_del(&page(&id, known))
+                let (written, unstored) = server.operate(|| {
+                    if kind == 15 {
+                        ctx.emit_set(&room(&to.0))
                     } else {
-                        ctx.emit_set(&row)
+                        ctx.emit_del(&room(&to.0))
                     }
                 });
+                written.unwrap();
                 unstored.wait().unwrap();
-                self.last = None;
-                if done.is_ok() {
-                    self.model.both(|model| {
-                        if kind == 16 && known.is_some() {
-                            model.pages.remove(&id);
-                        } else {
-                            model.pages.insert(id.clone(), to.clone());
-                        }
-                    });
-                    self.last = is_stored.then_some((tx, before));
-                }
+                did(kind);
+                self.last = Some(tx);
             }
             _ => {
-                if let Some((transaction, before)) = self.last.take() {
-                    let undo = UndoTransaction {
-                        transaction_id: transaction,
-                    };
+                if let Some(transaction_id) = self.last.take() {
+                    let undo = UndoTransaction { transaction_id };
                     let tx = format!("{}-undo-{}", self.name, self.step);
-                    let (done, unstored) =
-                        server.operate(|| undo.execute(command(server, "ann", &tx)));
+                    let undoes = command(server, "ann", &tx);
+                    let (undone, unstored) = server.operate(|| undo.execute(undoes));
                     unstored.wait().unwrap();
-                    if done.is_ok() {
-                        self.model.both(|known| known.clone_from(&before));
+                    if undone.is_ok() {
+                        did(kind);
                     }
                 }
             }
@@ -592,5 +592,13 @@ fn rooms_that_open_and_close_show_every_row_that_names_them() {
         held::spawn(move || history(&format!("{seed}"), seed, threads))
             .recv_timeout(LIMIT)
             .unwrap_or_else(|error| panic!("the history of {seed}, {threads} threads: {error}"));
+    }
+    let done: Vec<u64> = DONE
+        .iter()
+        .map(|done| done.load(Ordering::Relaxed))
+        .collect();
+    println!("done, by kind: {done:?}");
+    if rounds >= 40 {
+        assert!(done.iter().all(|done| *done > 0), "{done:?}");
     }
 }

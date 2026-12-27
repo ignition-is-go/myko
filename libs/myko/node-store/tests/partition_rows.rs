@@ -61,7 +61,7 @@ mod room {
     use myko::prelude::*;
 
     /// Shared. Setting one opens the partition named by its id.
-    #[myko_item]
+    #[myko_item(undoable)]
     pub struct Room {}
 }
 
@@ -567,6 +567,8 @@ fn an_undo_of_the_end_of_a_room_brings_its_rows_back() {
         let (closed, unstored) = run.server.operate(|| ctx.emit_del(&room("r")));
         closed.unwrap();
         unstored.wait().unwrap();
+        // The transaction ends with its last context.
+        drop(ctx);
         std::thread::sleep(Duration::from_millis(pause));
         assert_eq!(shown(&run.server), Rows::new());
         let undo = UndoTransaction {
