@@ -2291,9 +2291,9 @@ mod tests {
         session.rebind(&"tx-1".into(), SubscriptionEpoch::default().next(), 1);
         session.subscribe_query("tx-1".into(), "query-1".into(), rows.lock(), None);
         let mut all = frames(&mock);
-        let (sequence, mut upserts, deletes) = all.pop().expect("a frame");
+        assert_eq!(all.len(), 3);
+        let (sequence, mut upserts, deletes) = all.pop().unwrap_or_default();
         upserts.sort();
-        assert_eq!(all.len(), 2);
         assert_eq!(
             (sequence, upserts, deletes),
             (0, vec!["a".to_owned(), "b".to_owned()], Vec::new())
