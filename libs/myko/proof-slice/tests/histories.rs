@@ -1302,6 +1302,61 @@ fn one_by_one(w: &World, node: Who, entries: &[Made], dice: &mut Dice) -> Outcom
     Ok(arrivals)
 }
 
+/// The entries of `set` that the standing function and its plain form answer
+/// differently for, each with both answers.
+fn disagreed(set: &[Durable], now: WallTime) -> BTreeMap<EntryId, (Option<Plain>, Plain)> {
+    let plainly = plain(set.iter(), now);
+    standing(set.iter(), now)
+        .iter()
+        .map(|(id, standing)| (*id, (plainly.get(id).copied(), Plain::of(standing))))
+        .filter(|(_, (plainly, function))| *plainly != Some(*function))
+        .collect()
+}
+
+/// The smallest part of `set` that keeps the two answers `pair` about `about`.
+/// An entry held as a header is held whole where that keeps them too.
+fn shrink(
+    mut set: Vec<Durable>,
+    now: WallTime,
+    about: EntryId,
+    pair: (Option<Plain>, Plain),
+    entries: &[Made],
+) -> Outcome<Vec<Durable>> {
+    let keeps = |set: &[Durable]| disagreed(set, now).get(&about) == Some(&pair);
+    loop {
+        let before = set.clone();
+        let mut at = 0;
+        while at < set.len() {
+            let mut less = set.clone();
+            less.remove(at);
+            if keeps(&less) {
+                set = less;
+            } else {
+                at = at.saturating_add(1);
+            }
+        }
+        for at in 0..set.len() {
+            let id = set.get(at).ok_or("an entry")?.header().id();
+            let is_header = matches!(
+                set.get(at).ok_or("an entry")?.delivery(),
+                Delivery::Withheld(_)
+            );
+            if let Some(made) = entries.iter().find(|made| made.entry.header().id() == id)
+                && is_header
+            {
+                let mut whole = set.clone();
+                *whole.get_mut(at).ok_or("an entry")? = durable(made)?;
+                if keeps(&whole) {
+                    set = whole;
+                }
+            }
+        }
+        if set == before {
+            return Ok(set);
+        }
+    }
+}
+
 /// Runs one history. An error names what disagreed.
 fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     let mut dice = Dice(seed);
@@ -1377,6 +1432,50 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     tally.histories = tally.histories.saturating_add(1);
     if failures.is_empty() {
         return Ok(());
+    }
+    if std::env::var_os("MYKO_HISTORY_SHRINK").is_some() {
+        let mut whole_set: Vec<Durable> = entries.iter().map(durable).collect::<Outcome<_>>()?;
+        for record in w.mesh.node(*one)?.journal().records() {
+            if entries
+                .iter()
+                .all(|made| made.entry.header().id() != record.header().id())
+            {
+                whole_set.push(record.durable().clone());
+            }
+        }
+        let disk: Vec<Durable> = on_disk
+            .records()
+            .map(|record| record.durable().clone())
+            .collect();
+        for (label, set) in [
+            ("the whole set", whole_set),
+            ("the disk with headers", disk),
+        ] {
+            for (about, pair) in disagreed(&set, w.mesh.now()) {
+                let small = shrink(set.clone(), w.mesh.now(), about, pair, &entries)?;
+                println!(
+                    "shrunk, {label}, now {:?}, about {about}: {pair:?}",
+                    w.mesh.now()
+                );
+                for durable in &small {
+                    let id = durable.header().id();
+                    let name = entries
+                        .iter()
+                        .find(|made| made.entry.header().id() == id)
+                        .map_or("a founding", |made| made.name.as_str());
+                    let form = if matches!(durable.delivery(), Delivery::Full(_)) {
+                        "whole"
+                    } else {
+                        "header"
+                    };
+                    println!(
+                        "  {form}: {name} = {id} at {:?} of {}",
+                        durable.header().number().map(Sequence::get),
+                        durable.header().chain()
+                    );
+                }
+            }
+        }
     }
     let listed: Vec<String> = entries
         .iter()
