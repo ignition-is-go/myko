@@ -463,6 +463,25 @@ fn a_kept_row_that_was_deleted_stays_hidden() {
     assert_eq!(held(&reader.query_map_untyped(BrKept {})), fewer);
 }
 
+/// The policy takes the rights away, and then a kept row is stored where they
+/// reached. The answer from before the policy moved does not tell it.
+#[test]
+fn a_kept_row_is_not_told_under_a_policy_that_has_moved() {
+    let _alone = alone();
+    let (_server, ctx, _) = world();
+    let grants = Grants::from([("VrOrg", "o".to_owned())]);
+    let policy = Arc::new(Moving::new(access("r", &grants)));
+    let reader = context_under(&ctx, "r", policy.clone());
+    let answer = Tap::new(reader.query_map_untyped(BrKept {}));
+    ctx.set(&doc("m1", "theirs", "m1")).unwrap();
+    Domain::root().flush();
+    drop(answer.taken());
+    policy.give(access("r", &Grants::new()));
+    ctx.set(&doc("m1", "mine", "m1")).unwrap();
+    Domain::root().flush();
+    assert_eq!(answer.taken(), []);
+}
+
 /// A kept row that is deleted goes, though its reader could read it to the
 /// end. It is back once the stores have the row again within reach.
 #[test]
@@ -631,7 +650,8 @@ fn cards() -> Rows {
 myko::inventory::submit! {
     myko::query::EntityQuerySourceRegistration {
         entity_type: "BrCard",
-        build: |_, _| Some(cards()),
+        // What a source asks for says nothing about the build that asks it.
+        build: |ctx, _| ctx.report(BrEveryDoc {}).ok().map(|_| cards()),
     }
 }
 
