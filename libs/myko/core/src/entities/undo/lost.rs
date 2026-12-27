@@ -3,49 +3,70 @@
 //! A shared row that is deleted takes rows in partitions with it, or closes a
 //! partition with all of its rows. None of that belongs to a transaction, so
 //! an undo of the deletion does not restore it. It says which rows are not
-//! back.
+//! back. What went is found by the links and edges that a deletion follows,
+//! from each row that went to the rows that went with that one.
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
-use super::{UndoReadContext, dependencies::links, ensured::as_ensured, failure, fresh};
+use super::{
+    UndoReadContext,
+    closure::{Item, key},
+    failure, fresh,
+};
 use crate::{
     command::CommandError,
-    graph::EntityRef,
+    graph::{EdgeRegistration, EndpointDeletePolicy, EntityRef},
     hyphae::scheduler::Domain,
-    item::AnyItem,
     prelude::*,
-    relationship::{FkExtractor, iter_relations},
-    server::{HistoryEntityKey, MykoServerContext, Replacement, TransactionHistory},
+    server::{
+        EnsuredRow, HistoryEntityKey, Link, MykoServerContext, Replacement, Stands,
+        TransactionHistory,
+    },
 };
 
-/// Rows in partitions that went with a deleted row, by that row.
+/// Rows that went with a deleted row, by that row.
 #[derive(Default)]
-pub(super) struct Lost(HashMap<HistoryEntityKey, Vec<EntityRef>>);
+pub(super) struct Went(HashMap<HistoryEntityKey, Vec<EntityRef>>);
 
 /// How a row says that it goes with another.
 #[derive(Clone, Copy)]
-enum GoesWith {
-    Refers(FkExtractor),
+enum GoesWith<'a> {
+    Names(&'a Link),
+    EdgeAt(&'static EdgeRegistration),
     /// It lives in the partition that the other opens.
     LivesIn,
 }
 
-impl GoesWith {
-    fn parent(self, server: &MykoServerContext, row: &Arc<dyn AnyItem>) -> Option<Arc<str>> {
+impl GoesWith<'_> {
+    /// The rows of the type `parent` that `row` goes with.
+    fn parents(self, server: &MykoServerContext, row: &Item, parent: &Arc<str>) -> Vec<EntityRef> {
         match self {
-            Self::Refers(extract) => extract(row.as_any()),
-            Self::LivesIn => server.keyed_to(row).map(|key| key.as_str().into()),
+            Self::Names(link) => link.names(row.as_any()),
+            Self::EdgeAt(edge) => (edge.extract)(row.as_ref())
+                .map(|ends| {
+                    let ends = [(ends.a, edge.a_delete), (ends.b, edge.b_delete)];
+                    let taking = ends
+                        .into_iter()
+                        .filter(|(_, policy)| *policy == EndpointDeletePolicy::CascadeEdge);
+                    taking.map(|(end, _)| end.entity).collect()
+                })
+                .unwrap_or_default(),
+            Self::LivesIn => server
+                .keyed_to(row)
+                .map(|key| EntityRef::new(parent.clone(), key.as_str()))
+                .into_iter()
+                .collect(),
         }
     }
 }
 
 /// What a type in partitions loses with the deleted rows.
 #[derive(Default)]
-struct Taken {
+struct Taken<'a> {
     /// The types of the deleted rows, and how a row goes with one.
-    by: Vec<(Arc<str>, GoesWith)>,
+    by: Vec<(Arc<str>, GoesWith<'a>)>,
     /// The log revision of the oldest deletion.
     oldest: i64,
     /// The log revision of the newest deletion that closed a partition.
@@ -53,29 +74,35 @@ struct Taken {
 }
 
 /// The types in partitions whose rows go with a row of `parent`.
-fn taken_along(server: &MykoServerContext, parent: &str) -> Vec<(&'static str, GoesWith)> {
+fn taken_along<'a>(
+    server: &'a MykoServerContext,
+    parent: &'a str,
+) -> Vec<(&'static str, GoesWith<'a>)> {
     let mut taken: Vec<_> = server
-        .closes_with(parent)
+        .dropped_with(parent)
         .into_iter()
         .map(|kind| (kind, GoesWith::LivesIn))
         .collect();
     // All of those rows are looked at already.
     if taken.is_empty() {
-        taken = iter_relations()
-            .flat_map(|registration| links(&registration.relation))
-            .filter(|link| link.parent == parent)
-            .map(|link| (link.kind, GoesWith::Refers(link.extract)))
-            .collect();
+        let links = server.relations().going_with(parent);
+        taken.extend(links.map(|link| (link.kind, GoesWith::Names(link))));
+        let edges = inventory::iter::<EdgeRegistration>.into_iter();
+        taken.extend(
+            edges
+                .filter(|edge| edge.goes_with(parent))
+                .map(|edge| (edge.edge_type, GoesWith::EdgeAt(edge))),
+        );
     }
     taken.retain(|(kind, _)| server.is_partitioned(kind) && server.persists_durably(kind));
     taken
 }
 
 /// The types that lose rows with `deleted`, each once.
-fn taken_by(
-    server: &MykoServerContext,
-    deleted: &HashMap<HistoryEntityKey, Vec<i64>>,
-) -> BTreeMap<&'static str, Taken> {
+fn taken_by<'a>(
+    server: &'a MykoServerContext,
+    deleted: &'a HashMap<HistoryEntityKey, Vec<i64>>,
+) -> BTreeMap<&'static str, Taken<'a>> {
     // The first and the last deletion of each type.
     let mut parents: BTreeMap<&Arc<str>, (i64, i64)> = BTreeMap::new();
     for (key, revision) in deleted
@@ -90,7 +117,7 @@ fn taken_by(
             })
             .or_insert((*revision, *revision));
     }
-    let mut all: BTreeMap<&'static str, Taken> = BTreeMap::new();
+    let mut all: BTreeMap<&'static str, Taken<'a>> = BTreeMap::new();
     for (parent, (first, last)) in parents {
         for (kind, goes_with) in taken_along(server, parent) {
             let taken = all.entry(kind).or_insert_with(|| Taken {
@@ -107,11 +134,12 @@ fn taken_by(
     all
 }
 
-impl Lost {
+impl Went {
     /// Reads what went with the rows that `histories` deleted. It waits until
     /// the partitions have done what those deletions made them do.
     ///
-    /// It asks the history once for each type and not for each deleted row.
+    /// It asks the history once for each type and not for each deleted row,
+    /// and again for what went with the rows that it found.
     pub(super) fn read(
         ctx: &impl UndoReadContext,
         histories: &[&TransactionHistory],
@@ -127,73 +155,102 @@ impl Lost {
                     .push(change.last_id);
             }
         }
-        let taken = taken_by(&server, &deleted);
-        let mut lost = Self::default();
-        if taken.is_empty() {
-            return Ok(lost);
-        }
-        if Domain::propagating().is_none() {
-            server.settle();
-            fresh::settle(ctx)?;
-        }
-        let history = ctx
-            .__server_ctx()
-            .history_replay()
-            .ok_or_else(|| failure(ctx, "durable transaction history is unavailable"))?;
+        // For which of the rows that the histories deleted each row went.
+        let mut went_for: HashMap<HistoryEntityKey, HashSet<HistoryEntityKey>> = deleted
+            .keys()
+            .map(|key| (key.clone(), HashSet::from([key.clone()])))
+            .collect();
+        let mut went = Self::default();
         let mut ensured = Vec::new();
-        let mut parents_of = Vec::new();
-        for (kind, taken) in taken {
-            let rows = history
-                .gone_without_command(kind, taken.oldest, taken.closed_at)
-                .map_err(|error| failure(ctx, error))?;
-            for found in rows {
-                let (row_id, was_removed) = (found.row_id, found.was_removed());
-                let Some(row) = server.parse_item(kind, found.last.item.clone()) else {
-                    continue;
-                };
-                let parents: HashSet<_> = taken
-                    .by
-                    .iter()
-                    .filter(|(_, goes_with)| was_removed || matches!(goes_with, GoesWith::LivesIn))
-                    .filter_map(|(parent, goes_with)| {
-                        let id = goes_with.parent(&server, &row)?;
-                        let key = HistoryEntityKey::new(parent.clone(), id);
-                        deleted
-                            .get(&key)?
-                            .iter()
-                            .any(|deletion| found.is_gone_since(*deletion))
-                            .then_some(key)
-                    })
-                    .collect();
-                if parents.is_empty() {
-                    continue;
+        let mut history = None;
+        while !deleted.is_empty() {
+            let taken = taken_by(&server, &deleted);
+            if taken.is_empty() {
+                break;
+            }
+            let history = match &history {
+                Some(history) => history,
+                None => {
+                    if Domain::propagating().is_none() {
+                        server.settle();
+                        fresh::settle(ctx)?;
+                    }
+                    let provider = ctx.__server_ctx().history_replay().cloned();
+                    history.insert(provider.ok_or_else(|| {
+                        failure(ctx, "durable transaction history is unavailable")
+                    })?)
                 }
-                if let Some(row) = as_ensured(&server, &row, row_id) {
-                    ensured.push(row);
-                    parents_of.push(parents);
-                } else {
-                    lost.add(parents, &EntityRef::new(kind, row.id()));
+            };
+            let mut found_now = HashMap::new();
+            for (kind, taken) in taken {
+                let rows = history
+                    .gone_without_command(kind, taken.oldest, taken.closed_at)
+                    .map_err(|error| failure(ctx, error))?;
+                for found in rows {
+                    let was_removed = found.was_removed();
+                    let Some(row) = server.parse_item(kind, found.last.item.clone()) else {
+                        continue;
+                    };
+                    let key = key(&row);
+                    let lives_in =
+                        |goes_with: &GoesWith<'_>| matches!(goes_with, GoesWith::LivesIn);
+                    let parents = taken
+                        .by
+                        .iter()
+                        .filter(|(_, goes_with)| was_removed || lives_in(goes_with))
+                        .flat_map(|(parent, goes_with)| goes_with.parents(&server, &row, parent))
+                        .map(|parent| HistoryEntityKey::new(parent.entity_type, parent.id))
+                        .filter(|parent| {
+                            let deletions = deleted.get(parent).into_iter().flatten();
+                            deletions.into_iter().any(|at| found.is_gone_since(*at))
+                        });
+                    let of: HashSet<_> = parents
+                        .filter_map(|parent| went_for.get(&parent))
+                        .flatten()
+                        .cloned()
+                        .collect();
+                    if of.is_empty() || went_for.contains_key(&key) {
+                        continue;
+                    }
+                    if was_removed {
+                        found_now.insert(key.clone(), vec![found.row_id]);
+                    }
+                    let parents = server.relations().ensured_for(row.as_ref());
+                    match parents {
+                        Some(parents) => ensured.push(EnsuredRow {
+                            key: key.clone(),
+                            parents: parents
+                                .into_iter()
+                                .map(|parent| HistoryEntityKey::new(parent.entity_type, parent.id))
+                                .collect(),
+                            until: found.row_id,
+                        }),
+                        None => went.add(&of, &key),
+                    }
+                    went_for.insert(key, of);
                 }
             }
+            deleted = found_now;
         }
-        if ensured.is_empty() {
-            return Ok(lost);
-        }
+        let Some(history) = history.filter(|_| !ensured.is_empty()) else {
+            return Ok(went);
+        };
         // One that nobody changed is made again, and is as good.
-        let since = history
-            .edits_since_made(ctx.undo_actor()?, &ensured, &[])
+        let lives = history
+            .lives(&ensured, &[])
             .map_err(|error| failure(ctx, error))?;
-        for ((row, parents), since) in ensured.into_iter().zip(parents_of).zip(since) {
-            if since.is_none() {
-                lost.add(parents, &EntityRef::new(row.key.item_type, row.key.item_id));
+        for (row, life) in ensured.into_iter().zip(lives) {
+            if life.without(&[]) != (Stands::Server { as_made: true }) {
+                went.add(went_for.get(&row.key).unwrap_or(&HashSet::new()), &row.key);
             }
         }
-        Ok(lost)
+        Ok(went)
     }
 
-    fn add(&mut self, parents: HashSet<HistoryEntityKey>, row: &EntityRef) {
-        for parent in parents {
-            self.0.entry(parent).or_default().push(row.clone());
+    fn add(&mut self, of: &HashSet<HistoryEntityKey>, row: &HistoryEntityKey) {
+        let row = EntityRef::new(row.item_type.clone(), row.item_id.clone());
+        for parent in of {
+            self.0.entry(parent.clone()).or_default().push(row.clone());
         }
     }
 
@@ -206,8 +263,7 @@ impl Lost {
             .collect();
         let mut lost = Vec::new();
         for item in &changes.upserts {
-            let key = HistoryEntityKey::new(item.entity_type(), item.id());
-            for row in self.0.get(&key).into_iter().flatten() {
+            for row in self.0.get(&key(item)).into_iter().flatten() {
                 if named.insert(row.clone()) {
                     lost.push(row.clone());
                 }

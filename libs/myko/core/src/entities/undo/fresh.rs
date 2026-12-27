@@ -53,7 +53,7 @@ pub(super) struct Relies<'a> {
 
 impl Relies<'_> {
     /// Whether `written` can change what was read.
-    fn is_outdated(&self, live: &LiveRows<'_>, written: &Written) -> bool {
+    fn is_outdated(&self, written: &Written) -> bool {
         // A later change of a row stays, and the undo says so.
         let conflicts = |history: &&TransactionHistory| {
             history.changes.iter().any(|change| change.has_conflict)
@@ -82,13 +82,14 @@ impl Relies<'_> {
             })
             || self
                 .around
-                .is_some_and(|around| around.is_outdated(live, &self.histories, written))
+                .is_some_and(|around| around.is_outdated(&self.histories, written))
     }
 }
 
 /// What an undo does with the history that it read.
 pub(super) struct Steps<P, C, W> {
-    /// Says what to write, from the rows as they are.
+    /// Says what to write, from the rows as they are. `None` when these are
+    /// rows that the history was not read for.
     pub plan: P,
     /// Runs what else can refuse the plan. It can call the application.
     pub check: C,
@@ -107,7 +108,7 @@ pub(super) fn act_on<H, P, T>(
     mut read: impl FnMut() -> Result<H, CommandError>,
     relies: impl Fn(&H) -> Relies<'_>,
     steps: Steps<
-        impl Fn(&H, &LiveRows<'_>) -> Result<P, CommandError>,
+        impl Fn(&H, &LiveRows<'_>) -> Result<Option<P>, CommandError>,
         impl Fn(&P, &LiveRows<'_>) -> Result<(), CommandError>,
         impl FnOnce(P) -> Result<T, CommandError>,
     >,
@@ -125,14 +126,14 @@ pub(super) fn act_on<H, P, T>(
         let watch = server.registry.transactions.watch();
         settle(ctx)?;
         let found = aside(&mut read)?;
-        let is_outdated = |live: &LiveRows<'_>| {
+        let is_outdated = || {
             let written = watch.written();
             // Reading looks whether another command has the id of this one.
-            written.transactions.contains(ctx.tx()) || relies(&found).is_outdated(live, &written)
+            written.transactions.contains(ctx.tx()) || relies(&found).is_outdated(&written)
         };
         let mut held = {
             let live = LiveRows::of(server);
-            if is_outdated(&live) {
+            if is_outdated() {
                 continue;
             }
             // What it says can be wrong already. It is asked again.
@@ -143,15 +144,19 @@ pub(super) fn act_on<H, P, T>(
             let done = server.hold(&held, || {
                 may_go_on()?;
                 let live = LiveRows::of(server);
-                if is_outdated(&live) {
+                if is_outdated() {
                     return Ok(Look::Outdated);
                 }
-                let planned = plan(&found, &live)
-                    .and_then(|planned| check(&planned, &live).map(|()| planned));
+                let planned = plan(&found, &live).and_then(|planned| {
+                    let checked = planned.as_ref().map(|planned| check(planned, &live));
+                    checked.transpose().map(|_| planned)
+                });
                 if !held.covers(&live.reads()) {
                     return Ok(Look::Reads(live.reads().clone()));
                 }
-                let planned = planned?;
+                let Some(planned) = planned? else {
+                    return Ok(Look::Outdated);
+                };
                 write
                     .take()
                     .map_or(Ok(Look::Outdated), |write| write(planned).map(Look::Ready))

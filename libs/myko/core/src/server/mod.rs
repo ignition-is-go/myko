@@ -82,7 +82,7 @@ pub use history_replay::{
     CommittedHistoryEvent, EntityHistory, EntityHistoryAliasRegistration, HistoryEntityKey,
     HistoryEvent, HistoryPage, HistoryReplayProvider, history_storage_types,
 };
-pub(crate) use partition::{LiveRows, Reads, Replacement, ReversalPlan};
+pub(crate) use partition::{LiveRows, Reads, Replacement, ReversalPlan, is_taken};
 pub use partition::{
     MergedAcrossPartitions, MergedViewRegistration, PartitionError, PartitionKey,
     PartitionKeyField, PartitionKeyRegistration, PartitionRecovery, PartitionSchema,
@@ -94,6 +94,7 @@ pub use persister::{
 };
 pub use protocol::{message_to_cbor, message_to_json};
 pub use relationship_manager::RelationshipManager;
+pub(crate) use relationship_manager::{Link, Rows};
 
 mod proposed_state;
 mod transaction_history;
@@ -102,8 +103,8 @@ pub use proposed_state::{
     MutationReplacement, MutationRewriterRegistration, MutationValidatorRegistration, ProposedState,
 };
 pub use transaction_history::{
-    EnsuredRow, GoneRow, OnlyServer, RowChange, RowWrite, Seen, SinceMade, TransactionChange,
-    TransactionHistory, UserTransaction,
+    EnsuredRow, GoneRow, Life, RowChange, RowLife, Stands, TransactionChange, TransactionHistory,
+    UserTransaction,
 };
 pub(crate) use write_authority::{
     AdmittedRow, WriterScope, affects_access, authorize_rows, current_writer, reaches_access,

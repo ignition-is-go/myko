@@ -4812,11 +4812,14 @@ impl MykoServerContext {
         }
     }
 
-    /// The types whose rows close with a row of `entity_type`, when that is
-    /// the type whose rows open partitions.
-    pub(crate) fn closes_with(&self, entity_type: &str) -> Vec<&'static str> {
+    pub(crate) fn relations(&self) -> &RelationshipManager {
+        &self.relationship_manager
+    }
+
+    /// See [`Partitions::dropped_with`](super::partition::Partitions).
+    pub(crate) fn dropped_with(&self, entity_type: &str) -> Vec<&'static str> {
         self.partitions()
-            .map_or_else(Vec::new, |partitions| partitions.closes_with(entity_type))
+            .map_or_else(Vec::new, |partitions| partitions.dropped_with(entity_type))
     }
 
     /// The partition that `item` is kept in by its own fields.

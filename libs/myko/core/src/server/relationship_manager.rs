@@ -91,33 +91,133 @@
 //! ```
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex, PoisonError},
 };
 
 use dashmap::DashMap;
-use hyphae::{Gettable, Materialize};
 use tracing::{debug, info, trace};
 
 use super::{MykoServerContext, persister::PersistError};
 use crate::{
     core::item::AnyItem,
+    graph::EntityRef,
     relationship::{
-        ArrayExtractor, ArrayRemover, EnsureForDependency, EntityFactory, FkExtractor, Relation,
-        iter_relations,
+        ArrayExtractor, ArrayRemover, EnsureForDependency, EntityFactory, FkExtractor,
+        ReferenceExtractor, Relation, ensure_for_id, iter_references, iter_relations,
     },
     wire::MEventType,
 };
 
 type EnsureForReservation = (&'static str, Vec<Arc<str>>);
 
-/// Lookup info for `BelongsTo` cascades
+/// How a row names others.
+#[derive(Clone, Copy)]
+enum Names {
+    /// One row of the link's target type: `belongs_to`, and each dependency
+    /// of `ensure_for`.
+    One(FkExtractor),
+    /// The rows that it owns.
+    Many(ArrayExtractor),
+    /// Rows of any type that it refers to and does not own.
+    Any(ReferenceExtractor),
+}
+
+/// What the rows of `kind` name of the rows of `target`, through one field.
 #[derive(Clone)]
-struct BelongsToLookup {
+pub(crate) struct Link {
     id: u64,
-    local_type: &'static str,
-    foreign_type: &'static str,
-    extract_fk: FkExtractor,
+    pub(crate) kind: &'static str,
+    /// Empty when the rows name their targets with a type.
+    pub(crate) target: &'static str,
+    names: Names,
+}
+
+impl Link {
+    /// What `row` names.
+    pub(crate) fn names(&self, row: &dyn std::any::Any) -> Vec<EntityRef> {
+        let of_target = |id| EntityRef::new(self.target, id);
+        match self.names {
+            Names::One(extract) => extract(row).map(of_target).into_iter().collect(),
+            Names::Many(extract) => extract(row)
+                .unwrap_or_default()
+                .into_iter()
+                .map(of_target)
+                .collect(),
+            Names::Any(extract) => extract(row),
+        }
+    }
+
+    /// Whether `row` names `target`.
+    pub(crate) fn names_it(&self, row: &dyn AnyItem, target: &EntityRef) -> bool {
+        row.entity_type() == self.kind && self.names(row.as_any()).contains(target)
+    }
+
+    /// What the index knows a named row by.
+    fn key(&self, named: &EntityRef) -> Arc<str> {
+        match self.names {
+            Names::One(_) | Names::Many(_) => named.id.clone(),
+            Names::Any(_) => format!("{}\0{}", named.entity_type, named.id).into(),
+        }
+    }
+
+    fn keys(&self, row: &dyn std::any::Any) -> Vec<Arc<str>> {
+        match self.names {
+            Names::One(extract) => extract(row).into_iter().collect(),
+            Names::Many(extract) => extract(row).unwrap_or_default(),
+            Names::Any(_) => self
+                .names(row)
+                .iter()
+                .map(|named| self.key(named))
+                .collect(),
+        }
+    }
+}
+
+/// Where to look for the rows that go with a deleted one. A deletion looks in
+/// the stores of its context, and an undo in the rows as it would leave them.
+pub(crate) trait Rows {
+    /// Whether rows of `kind` are kept here.
+    fn keeps(&self, kind: &str) -> bool;
+    /// The rows that name `target` through `link`.
+    fn naming(&self, link: &Link, target: &Arc<dyn AnyItem>) -> Vec<Arc<dyn AnyItem>>;
+    /// The row of `kind` that a deleted row lists as its own, when it is
+    /// there.
+    fn owned(&self, kind: &'static str, id: &Arc<str>) -> Option<Arc<dyn AnyItem>>;
+}
+
+/// The rows in the stores of one context.
+pub(crate) struct Stored<'a>(pub(crate) &'a MykoServerContext);
+
+impl Rows for Stored<'_> {
+    fn keeps(&self, kind: &str) -> bool {
+        self.0.stores_here(kind)
+    }
+
+    fn naming(&self, link: &Link, target: &Arc<dyn AnyItem>) -> Vec<Arc<dyn AnyItem>> {
+        let target = EntityRef::new(target.entity_type(), target.id());
+        let store = self.0.registry.get_or_create(link.kind);
+        let Some(index) = self
+            .0
+            .registry
+            .owner(link.kind)
+            .relation_index::<LinkIndex>()
+        else {
+            let mut rows = store.snapshot();
+            rows.retain(|(_, row)| link.names_it(row.as_ref(), &target));
+            return rows.into_iter().map(|(_, row)| row).collect();
+        };
+        index.load(&store, link);
+        index
+            .naming(link, &link.key(&target))
+            .iter()
+            .filter_map(|id| store.get_value(id))
+            .collect()
+    }
+
+    fn owned(&self, kind: &'static str, id: &Arc<str>) -> Option<Arc<dyn AnyItem>> {
+        self.0.registry.get_or_create(kind).get_value(id)
+    }
 }
 
 /// Lookup info for `OwnsMany` cascades
@@ -127,6 +227,8 @@ struct OwnsManyLookup {
     foreign_type: &'static str,
     extract_ids: ArrayExtractor,
     remove_id: ArrayRemover,
+    /// The owner names what it owns.
+    link: Link,
 }
 
 /// Lookup info for `EnsureFor` cascades
@@ -134,134 +236,145 @@ struct OwnsManyLookup {
 struct EnsureForLookup {
     local_type: &'static str,
     dependencies: Vec<EnsureForDependency>,
+    /// How a derived row names each of `dependencies`.
+    links: Vec<Link>,
     make_entity: EntityFactory,
 }
 
-/// Reverse `belongs_to` indexes over one registry's stores, per lookup.
+/// Which rows of one registry's stores name which, for each link.
 #[derive(Default)]
-struct BelongsToIndex {
-    /// `lookup_id` -> `parent_id` -> `child_ids`
-    children_by_parent: DashMap<u64, DashMap<Arc<str>, BTreeSet<Arc<str>>>>,
-    /// `lookup_id` -> `child_id` -> `parent_id`. A lookup is here once its
-    /// index is built, or somebody builds it.
-    parent_by_child: DashMap<u64, DashMap<Arc<str>, Arc<str>>>,
-    /// The lookups whose index is built. Held while one is.
+struct LinkIndex {
+    /// link -> what is named -> the rows that name it
+    rows_by_name: DashMap<u64, DashMap<Arc<str>, BTreeSet<Arc<str>>>>,
+    /// link -> row -> what it names. A link is here once its index is built,
+    /// or somebody builds it.
+    names_by_row: DashMap<u64, DashMap<Arc<str>, Vec<Arc<str>>>>,
+    /// The links whose index is built. Held while one is.
     built: Mutex<HashSet<u64>>,
 }
 
-impl BelongsToIndex {
-    /// Whether a write must keep the index of `lookup` current.
-    fn is_kept(&self, lookup: &BelongsToLookup) -> bool {
-        self.parent_by_child.contains_key(&lookup.id)
+impl LinkIndex {
+    /// Whether a write must keep the index of `link` current.
+    fn is_kept(&self, link: &Link) -> bool {
+        self.names_by_row.contains_key(&link.id)
     }
 
-    /// Build the index of `lookup` from `store` unless it is built. Rows
-    /// that reached the store without a cascade (hydration, replay, a moved
-    /// row) are in it either way.
+    /// Build the index of `link` from `store` unless it is built. Rows that
+    /// reached the store without a cascade (hydration, replay, a moved row)
+    /// are in it either way.
     ///
     /// Others write meanwhile. They keep the index current from before the
     /// store is read, and what they put there is newer than what is read.
-    fn load(&self, store: &crate::store::EntityStore, lookup: &BelongsToLookup) {
+    fn load(&self, store: &crate::store::EntityStore, link: &Link) {
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
-        if built.contains(&lookup.id) {
+        if built.contains(&link.id) {
             return;
         }
-        drop(self.children_by_parent.entry(lookup.id).or_default());
-        drop(self.parent_by_child.entry(lookup.id).or_default());
+        drop(self.rows_by_name.entry(link.id).or_default());
+        drop(self.names_by_row.entry(link.id).or_default());
         for (_, item) in store.snapshot() {
-            let Some(parent_id) = (lookup.extract_fk)(item.as_any()) else {
-                continue;
-            };
-            let child_id = item.id();
-            let (Some(parent_by_child), Some(children_by_parent)) = (
-                self.parent_by_child.get(&lookup.id),
-                self.children_by_parent.get(&lookup.id),
+            let names = link.keys(item.as_any());
+            let (Some(names_by_row), Some(rows_by_name)) = (
+                self.names_by_row.get(&link.id),
+                self.rows_by_name.get(&link.id),
             ) else {
                 continue;
             };
-            if let dashmap::Entry::Vacant(vacant) = parent_by_child.entry(child_id.clone()) {
-                // Held until the child is in both, so nobody moves it between.
-                let _child = vacant.insert(parent_id.clone());
-                children_by_parent
-                    .entry(parent_id)
-                    .or_default()
-                    .insert(child_id);
+            if names.is_empty() {
+                continue;
+            }
+            if let dashmap::Entry::Vacant(vacant) = names_by_row.entry(item.id()) {
+                // Held until the row is in both, so nobody moves it between.
+                let _row = vacant.insert(names.clone());
+                for name in names {
+                    rows_by_name.entry(name).or_default().insert(item.id());
+                }
             }
         }
-        built.insert(lookup.id);
+        built.insert(link.id);
     }
 
-    fn children_of(&self, lookup: &BelongsToLookup, parent_id: &str) -> BTreeSet<Arc<str>> {
-        self.children_by_parent
-            .get(&lookup.id)
-            .and_then(|parents| parents.get(parent_id).map(|children| children.clone()))
+    fn naming(&self, link: &Link, name: &str) -> BTreeSet<Arc<str>> {
+        self.rows_by_name
+            .get(&link.id)
+            .and_then(|names| names.get(name).map(|rows| rows.clone()))
             .unwrap_or_default()
     }
 
-    fn insert(&self, lookup: &BelongsToLookup, item: &Arc<dyn AnyItem>) {
-        let child_id = item.id();
-        let parent_id = (lookup.extract_fk)(item.as_any());
+    fn insert(&self, link: &Link, item: &Arc<dyn AnyItem>) {
+        let row = item.id();
+        let names = link.keys(item.as_any());
         // Payload-only SETs do not change relationship membership. Retain both
-        // indexes rather than removing and rebuilding the same parent link.
-        if let Some(parent_id) = &parent_id
-            && self.parent_by_child.get(&lookup.id).is_some_and(|parents| {
-                parents
-                    .get(&child_id)
-                    .is_some_and(|previous| previous.value() == parent_id)
+        // indexes rather than removing and rebuilding the same links.
+        if !names.is_empty()
+            && self.names_by_row.get(&link.id).is_some_and(|rows| {
+                rows.get(&row)
+                    .is_some_and(|before| *before.value() == names)
             })
         {
             return;
         }
-        self.remove(lookup, &child_id);
-        let Some(parent_id) = parent_id else {
+        self.remove(link, &row);
+        if names.is_empty() {
             return;
-        };
-        self.parent_by_child
-            .entry(lookup.id)
+        }
+        self.names_by_row
+            .entry(link.id)
             .or_default()
-            .insert(child_id.clone(), parent_id.clone());
-        self.children_by_parent
-            .entry(lookup.id)
-            .or_default()
-            .entry(parent_id)
-            .or_default()
-            .insert(child_id);
+            .insert(row.clone(), names.clone());
+        let rows_by_name = self.rows_by_name.entry(link.id).or_default().downgrade();
+        for name in names {
+            rows_by_name.entry(name).or_default().insert(row.clone());
+        }
     }
 
-    fn remove(&self, lookup: &BelongsToLookup, child_id: &Arc<str>) {
-        let Some(parent_map) = self.parent_by_child.get(&lookup.id) else {
+    fn remove(&self, link: &Link, row: &Arc<str>) {
+        let Some(names_by_row) = self.names_by_row.get(&link.id) else {
             return;
         };
-        let Some((_, parent_id)) = parent_map.remove(child_id) else {
+        let Some((_, names)) = names_by_row.remove(row) else {
             return;
         };
-        let Some(children_by_parent) = self.children_by_parent.get(&lookup.id) else {
+        let Some(rows_by_name) = self.rows_by_name.get(&link.id) else {
             return;
         };
-        let emptied =
-            children_by_parent
-                .get_mut(parent_id.as_ref())
-                .is_some_and(|mut child_ids| {
-                    child_ids.remove(child_id);
-                    child_ids.is_empty()
-                });
-        if emptied {
-            children_by_parent.remove(parent_id.as_ref());
+        for name in names {
+            let emptied = rows_by_name.get_mut(&name).is_some_and(|mut rows| {
+                rows.remove(row);
+                rows.is_empty()
+            });
+            if emptied {
+                rows_by_name.remove_if(&name, |_, rows| rows.is_empty());
+            }
         }
     }
 }
 
 #[derive(Default)]
 struct RelationshipTables {
-    belongs_to_by_foreign: HashMap<&'static str, Vec<BelongsToLookup>>,
-    belongs_to_by_local: HashMap<&'static str, Vec<BelongsToLookup>>,
+    belongs_to_by_foreign: HashMap<&'static str, Vec<Link>>,
+    belongs_to_by_local: HashMap<&'static str, Vec<Link>>,
     owns_many_by_local: HashMap<&'static str, Vec<OwnsManyLookup>>,
     owns_many_by_foreign: HashMap<&'static str, Vec<OwnsManyLookup>>,
     ensure_for_by_dependency: HashMap<&'static str, Vec<EnsureForLookup>>,
-    next_belongs_to_id: u64,
+    /// Every link from the rows of a type.
+    links: HashMap<&'static str, Vec<Link>>,
+    count: u64,
 }
 
 impl RelationshipTables {
+    fn link(&mut self, kind: &'static str, target: &'static str, names: Names) -> Link {
+        self.count = self.count.saturating_add(1);
+        let link = Link {
+            id: self.count,
+            kind,
+            target,
+            names,
+        };
+        self.links.entry(kind).or_default().push(link.clone());
+        link
+    }
+
     fn register(&mut self, relation: &Relation) {
         match relation {
             Relation::BelongsTo {
@@ -342,21 +455,15 @@ impl RelationshipTables {
         extract_fk: FkExtractor,
     ) {
         trace!("RelationshipManager: Registered BelongsTo {local_type} -> {foreign_type}");
-        self.next_belongs_to_id = self.next_belongs_to_id.saturating_add(1);
-        let lookup = BelongsToLookup {
-            id: self.next_belongs_to_id,
-            local_type,
-            foreign_type,
-            extract_fk,
-        };
+        let link = self.link(local_type, foreign_type, Names::One(extract_fk));
         self.belongs_to_by_foreign
             .entry(foreign_type)
             .or_default()
-            .push(lookup.clone());
+            .push(link.clone());
         self.belongs_to_by_local
             .entry(local_type)
             .or_default()
-            .push(lookup);
+            .push(link);
     }
 
     fn register_owns_many(
@@ -372,6 +479,7 @@ impl RelationshipTables {
             foreign_type,
             extract_ids,
             remove_id,
+            link: self.link(local_type, foreign_type, Names::Many(extract_ids)),
         };
         self.owns_many_by_local
             .entry(local_type)
@@ -397,20 +505,23 @@ impl RelationshipTables {
                 .map(|dep| dep.foreign_type)
                 .collect::<Vec<_>>()
         );
-        let dependencies = dependencies.to_vec();
+        let lookup = EnsureForLookup {
+            local_type,
+            dependencies: dependencies.to_vec(),
+            links: dependencies
+                .iter()
+                .map(|dep| self.link(local_type, dep.foreign_type, Names::One(dep.extract_fk)))
+                .collect(),
+            make_entity,
+        };
         let mut indexed_types = HashSet::new();
-        for dependency in &dependencies {
-            if !indexed_types.insert(dependency.foreign_type) {
-                continue;
+        for dependency in dependencies {
+            if indexed_types.insert(dependency.foreign_type) {
+                self.ensure_for_by_dependency
+                    .entry(dependency.foreign_type)
+                    .or_default()
+                    .push(lookup.clone());
             }
-            self.ensure_for_by_dependency
-                .entry(dependency.foreign_type)
-                .or_default()
-                .push(EnsureForLookup {
-                    local_type,
-                    dependencies: dependencies.clone(),
-                    make_entity,
-                });
         }
     }
 }
@@ -427,11 +538,11 @@ impl RelationshipTables {
 pub struct RelationshipManager {
     /// `BelongsTo` relations indexed by `foreign_type` (the parent type)
     /// When a parent is deleted, look up children to cascade delete
-    belongs_to_by_foreign: HashMap<&'static str, Vec<BelongsToLookup>>,
+    belongs_to_by_foreign: HashMap<&'static str, Vec<Link>>,
 
     /// `BelongsTo` relations indexed by `local_type` (the child type)
     /// Used for orphan cleanup on startup
-    belongs_to_by_local: HashMap<&'static str, Vec<BelongsToLookup>>,
+    belongs_to_by_local: HashMap<&'static str, Vec<Link>>,
 
     /// `OwnsMany` relations indexed by `local_type` (the parent type)
     /// When a parent is deleted, delete all owned children
@@ -445,6 +556,13 @@ pub struct RelationshipManager {
     /// When a dependency entity is created, ensure derived entities exist
     ensure_for_by_dependency: HashMap<&'static str, Vec<EnsureForLookup>>,
 
+    /// How a row refers to rows that it does not own. A deletion does not
+    /// follow these. An undo does not break them.
+    references: Vec<Link>,
+
+    /// Every link from the rows of a type.
+    links: HashMap<&'static str, Vec<Link>>,
+
     /// Combination reservations make ensure-for check-and-create atomic without
     /// holding a lock across recursive cascade publication.
     ensure_for_in_flight: Mutex<HashSet<EnsureForReservation>>,
@@ -457,6 +575,14 @@ impl RelationshipManager {
         let mut tables = RelationshipTables::default();
         for registration in iter_relations() {
             tables.register(&registration.relation);
+        }
+        let mut references = Vec::new();
+        for registration in iter_references() {
+            references.push(tables.link(
+                registration.local_type,
+                "",
+                Names::Any(registration.extract_refs),
+            ));
         }
         if let Some(cycle) = tables.ensure_for_cycle() {
             // A recursive creation cycle cannot reach a fixed point because
@@ -484,6 +610,8 @@ impl RelationshipManager {
             owns_many_by_local: tables.owns_many_by_local,
             owns_many_by_foreign: tables.owns_many_by_foreign,
             ensure_for_by_dependency: tables.ensure_for_by_dependency,
+            references,
+            links: tables.links,
             ensure_for_in_flight: Mutex::new(HashSet::new()),
         }
     }
@@ -524,7 +652,7 @@ impl RelationshipManager {
                     || self
                         .belongs_to_by_foreign
                         .get(entity_type)
-                        .is_some_and(|lookups| lookups.iter().any(|lookup| to(lookup.local_type)))
+                        .is_some_and(|links| links.iter().any(|link| to(link.kind)))
                     || self
                         .owns_many_by_local
                         .get(entity_type)
@@ -615,12 +743,6 @@ impl RelationshipManager {
 
     /// Forward a DEL event for relationship processing.
     ///
-    /// Handles:
-    /// - `BelongsTo` cascade deletes (parent deleted → delete children)
-    /// - `OwnsMany` parent deletes (parent deleted → delete owned children)
-    /// - `OwnsMany` child deletes (child deleted → update parent arrays)
-    /// - `EnsureFor` cascade deletes (dependency deleted → delete derived entities)
-    ///
     /// # Errors
     ///
     /// Returns an error when the requested operation cannot be completed.
@@ -629,23 +751,13 @@ impl RelationshipManager {
         item: Arc<dyn AnyItem>,
         ctx: &MykoServerContext,
     ) -> Result<(), PersistError> {
-        // Handle BelongsTo cascades (parent deleted → delete children)
-        self.handle_belongs_to_cascade(&item, ctx)?;
-
-        // Handle OwnsMany parent deleted → delete owned children
-        self.handle_owns_many_parent_delete(&item, ctx)?;
-
-        // Handle OwnsMany child deleted → update parent arrays
-        self.handle_owns_many_child_delete(&item, ctx)?;
-
-        // Handle EnsureFor dependency deleted → delete derived entities
-        self.handle_ensure_for_delete(&item, ctx)?;
-
-        drop(item);
-        Ok(())
+        self.forward_del_batch(std::slice::from_ref(&item), ctx)
     }
 
     /// Forward a batch of DEL events for relationship processing.
+    ///
+    /// It deletes what [`taken_with`](Self::taken_with) says goes with the
+    /// items, and takes each item out of the list of a row that owns it.
     ///
     /// Items should all be the same entity type. This keeps cascade deletes grouped
     /// so downstream stores and views can process one wider delete wave instead of
@@ -659,18 +771,17 @@ impl RelationshipManager {
         items: &[Arc<dyn AnyItem>],
         ctx: &MykoServerContext,
     ) -> Result<(), PersistError> {
-        if items.is_empty() {
-            return Ok(());
+        for taken in self.taken_with(items, &Stored(ctx)) {
+            trace!(
+                "RelationshipManager: Cascade delete batch count={} ({} deleted)",
+                taken.len(),
+                items.len()
+            );
+            Self::publish_del_cascade_batch(ctx, &taken)?;
         }
-
-        self.handle_belongs_to_cascade_batch(items, ctx)?;
-        self.handle_owns_many_parent_delete_batch(items, ctx)?;
-        self.handle_ensure_for_delete_batch(items, ctx)?;
-
         for item in items {
             self.handle_owns_many_child_delete(item, ctx)?;
         }
-
         Ok(())
     }
 
@@ -725,124 +836,141 @@ impl RelationshipManager {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Cascade handlers
+    // What goes with a deleted row, and what stays and names it
     // ─────────────────────────────────────────────────────────────────────────────
 
-    /// Handle `BelongsTo` cascades: when a parent is deleted, delete all children
-    fn handle_belongs_to_cascade(
+    /// How a row says that it goes with a row of `kind`: it belongs to it, or
+    /// `ensure_for` made it for it.
+    pub(crate) fn going_with<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Link> + 'a {
+        let belonging = self.belongs_to_by_foreign.get(kind).into_iter().flatten();
+        // A relation can have several fields of the same type. A row goes
+        // when the deleted one is named by any of them.
+        let ensured = self
+            .ensure_for_by_dependency
+            .get(kind)
+            .into_iter()
+            .flatten();
+        let ensured = ensured.flat_map(|lookup| &lookup.links);
+        belonging.chain(ensured.filter(move |link| link.target == kind))
+    }
+
+    /// The rows that go with `items`, rows of one type, when they are deleted:
+    /// what belongs to them, what `ensure_for` made for them and what they
+    /// own, one lot for each link. `rows` says where to look.
+    ///
+    /// A lot is found when it is asked for. So a deletion removes each one
+    /// before the next is looked for, and an undo, which only asks what would
+    /// go, reads all of them from the same rows.
+    pub(crate) fn taken_with<'a>(
+        &'a self,
+        items: &'a [Arc<dyn AnyItem>],
+        rows: &'a impl Rows,
+    ) -> impl Iterator<Item = Vec<Arc<dyn AnyItem>>> + 'a {
+        let kind = items.first().map_or("", |item| item.entity_type());
+        let naming = self
+            .going_with(kind)
+            .filter(move |link| rows.keeps(link.kind))
+            .map(move |link| {
+                let mut found = BTreeMap::new();
+                for row in items.iter().flat_map(|item| rows.naming(link, item)) {
+                    found.entry(row.id()).or_insert(row);
+                }
+                found
+            });
+        let owned = self
+            .owns_many_by_local
+            .get(kind)
+            .into_iter()
+            .flatten()
+            .filter(move |lookup| rows.keeps(lookup.foreign_type))
+            .map(move |lookup| {
+                let mut found = BTreeMap::new();
+                for owner in items {
+                    for id in (lookup.extract_ids)(owner.as_any()).unwrap_or_default() {
+                        if let Some(row) = rows.owned(lookup.foreign_type, &id) {
+                            found.entry(id).or_insert(row);
+                        }
+                    }
+                }
+                found
+            });
+        naming
+            .chain(owned)
+            .filter(|taken| !taken.is_empty())
+            .map(|taken| taken.into_values().collect())
+    }
+
+    /// The rows that list `item` as owned, with the relation of each lot.
+    fn owners<'a>(
+        &'a self,
+        item: &'a Arc<dyn AnyItem>,
+        rows: &'a impl Rows,
+    ) -> impl Iterator<Item = (&'a OwnsManyLookup, Vec<Arc<dyn AnyItem>>)> + 'a {
+        self.owns_many_by_foreign
+            .get(item.entity_type())
+            .into_iter()
+            .flatten()
+            .filter(move |lookup| rows.keeps(lookup.local_type))
+            .map(move |lookup| (lookup, rows.naming(&lookup.link, item)))
+    }
+
+    /// The rows that name `item` and do not go with it: the ones that own it
+    /// by a list, which a deletion writes again without it, and the ones that
+    /// refer to it, which a deletion leaves alone.
+    pub(crate) fn leaning_on(
         &self,
         item: &Arc<dyn AnyItem>,
-        ctx: &MykoServerContext,
-    ) -> Result<(), PersistError> {
-        let item_type = item.entity_type();
-        let Some(lookups) = self.belongs_to_by_foreign.get(item_type) else {
-            return Ok(());
-        };
-
-        let parent_id = item.id();
-
-        for lookup in lookups
-            .iter()
-            .filter(|lookup| ctx.stores_here(lookup.local_type))
-        {
-            // Find children whose FK matches the deleted parent ID using extractor
-            let children = Self::find_children_by_fk(ctx, lookup, &parent_id);
-            if children.is_empty() {
-                continue;
-            }
-
-            trace!(
-                "RelationshipManager: Cascade delete batch {} count={} (parent {} deleted)",
-                lookup.local_type,
-                children.len(),
-                parent_id
-            );
-            Self::publish_del_cascade_batch(ctx, &children)?;
-        }
-
-        Ok(())
-    }
-
-    fn handle_belongs_to_cascade_batch(
-        &self,
-        items: &[Arc<dyn AnyItem>],
-        ctx: &MykoServerContext,
-    ) -> Result<(), PersistError> {
-        let Some(first) = items.first() else {
-            return Ok(());
-        };
-        let item_type = first.entity_type();
-        let Some(lookups) = self.belongs_to_by_foreign.get(item_type) else {
-            return Ok(());
-        };
-
-        let parent_ids: Vec<Arc<str>> = items.iter().map(|item| item.id()).collect();
-
-        for lookup in lookups
-            .iter()
-            .filter(|lookup| ctx.stores_here(lookup.local_type))
-        {
-            let mut children_by_id: HashMap<Arc<str>, Arc<dyn AnyItem>> = HashMap::new();
-            for parent_id in &parent_ids {
-                for child in Self::find_children_by_fk(ctx, lookup, parent_id) {
-                    children_by_id.entry(child.id()).or_insert(child);
-                }
-            }
-
-            if children_by_id.is_empty() {
-                continue;
-            }
-
-            let children: Vec<_> = children_by_id.into_values().collect();
-            trace!(
-                "RelationshipManager: Cascade delete batch {} count={} ({} parents deleted)",
-                lookup.local_type,
-                children.len(),
-                parent_ids.len()
-            );
-            Self::publish_del_cascade_batch(ctx, &children)?;
-        }
-
-        Ok(())
-    }
-
-    /// Find children whose FK matches a given parent ID
-    fn find_children_by_fk(
-        ctx: &MykoServerContext,
-        lookup: &BelongsToLookup,
-        parent_id: &str,
+        rows: &impl Rows,
     ) -> Vec<Arc<dyn AnyItem>> {
-        let store = ctx.registry.get_or_create(lookup.local_type);
-        if let Some(index) = Self::belongs_to_index(ctx, lookup) {
-            index.load(&store, lookup);
-            return index
-                .children_of(lookup, parent_id)
-                .iter()
-                .filter_map(|child_id| store.get_value(child_id))
-                .collect();
-        }
-        store
-            .entries()
-            .materialize()
-            .get()
-            .into_iter()
-            .filter(|(_, item)| {
-                (lookup.extract_fk)(item.as_any()).is_some_and(|fk| fk.as_ref() == parent_id)
+        let referring = self
+            .references
+            .iter()
+            .filter(|link| rows.keeps(link.kind))
+            .flat_map(|link| rows.naming(link, item));
+        let owners = self.owners(item, rows).flat_map(|(_, owners)| owners);
+        owners.chain(referring).collect()
+    }
+
+    /// The rows that `row` names, each with whether it only refers to it:
+    /// what it belongs to, what it is ensured for, what it owns and what it
+    /// refers to.
+    pub(crate) fn stands_on(&self, row: &dyn AnyItem) -> Vec<(EntityRef, bool)> {
+        self.links(row.entity_type())
+            .flat_map(|link| {
+                let only_refers = matches!(link.names, Names::Any(_));
+                let named = link.names(row.as_any()).into_iter();
+                named.map(move |named| (named, only_refers))
             })
-            .map(|(_, item)| item)
             .collect()
     }
 
-    /// The reverse index of `lookup`, kept by the registry that owns the
-    /// child type's store: one per partition for a partitioned child.
-    fn belongs_to_index(
-        ctx: &MykoServerContext,
-        lookup: &BelongsToLookup,
-    ) -> Option<Arc<BelongsToIndex>> {
-        ctx.registry.owner(lookup.local_type).relation_index()
+    /// What `ensure_for` made `row` for, when it has the id that it gives.
+    pub(crate) fn ensured_for(&self, row: &dyn AnyItem) -> Option<Vec<EntityRef>> {
+        let lookups = self.ensure_for_by_dependency.values().flatten();
+        lookups
+            .filter(|lookup| lookup.local_type == row.entity_type())
+            .find_map(|lookup| {
+                let ids: Vec<_> = lookup
+                    .dependencies
+                    .iter()
+                    .map(|dependency| (dependency.extract_fk)(row.as_any()))
+                    .collect::<Option<_>>()?;
+                (ensure_for_id(row.entity_type(), &ids) == row.id()).then(|| {
+                    let kinds = lookup.dependencies.iter().map(|dep| dep.foreign_type);
+                    kinds
+                        .zip(ids)
+                        .map(|(kind, id)| EntityRef::new(kind, id))
+                        .collect()
+                })
+            })
     }
 
-    /// Keep the reverse indexes current for rows that reached `ctx`'s stores,
+    /// Every link from the rows of `kind`.
+    fn links(&self, kind: &str) -> impl Iterator<Item = &Link> {
+        self.links.get(kind).into_iter().flatten()
+    }
+
+    /// Keep the indexes current for rows that reached `ctx`'s stores,
     /// whatever their origin. An index not built yet is built from the store
     /// when it is first read, so it is left alone here.
     pub(crate) fn track(
@@ -854,122 +982,25 @@ impl RelationshipManager {
         let Some(first) = items.first() else {
             return;
         };
-        let Some(lookups) = self.belongs_to_by_local.get(first.entity_type()) else {
-            return;
-        };
-        for lookup in lookups {
-            let Some(index) = Self::belongs_to_index(ctx, lookup) else {
-                continue;
+        let registry = ctx.registry.owner(first.entity_type());
+        let mut index = None;
+        for link in self.links(first.entity_type()) {
+            let Some(index) = index
+                .get_or_insert_with(|| registry.relation_index::<LinkIndex>())
+                .as_ref()
+            else {
+                return;
             };
-            if !index.is_kept(lookup) {
+            if !index.is_kept(link) {
                 continue;
             }
             for item in items {
                 match change {
-                    MEventType::SET => index.insert(lookup, item),
-                    MEventType::DEL => index.remove(lookup, &item.id()),
+                    MEventType::SET => index.insert(link, item),
+                    MEventType::DEL => index.remove(link, &item.id()),
                 }
             }
         }
-    }
-
-    /// Handle `OwnsMany` parent delete: delete all owned children
-    fn handle_owns_many_parent_delete(
-        &self,
-        item: &Arc<dyn AnyItem>,
-        ctx: &MykoServerContext,
-    ) -> Result<(), PersistError> {
-        let item_type = item.entity_type();
-        let Some(lookups) = self.owns_many_by_local.get(item_type) else {
-            return Ok(());
-        };
-
-        for lookup in lookups
-            .iter()
-            .filter(|lookup| ctx.stores_here(lookup.foreign_type))
-        {
-            // Extract child IDs using the typed extractor
-            let Some(child_ids) = (lookup.extract_ids)(item.as_any()) else {
-                continue;
-            };
-
-            if child_ids.is_empty() {
-                continue;
-            }
-
-            let mut children = Vec::new();
-            for child_id in &child_ids {
-                if Self::get_by_id(ctx, lookup.foreign_type, child_id).is_some()
-                    && let Some(child) = Self::get_by_id(ctx, lookup.foreign_type, child_id)
-                {
-                    children.push(child);
-                }
-            }
-
-            if children.is_empty() {
-                continue;
-            }
-
-            trace!(
-                "RelationshipManager: Cascade delete owned batch {} count={}",
-                lookup.foreign_type,
-                children.len()
-            );
-            Self::publish_del_cascade_batch(ctx, &children)?;
-        }
-
-        Ok(())
-    }
-
-    fn handle_owns_many_parent_delete_batch(
-        &self,
-        items: &[Arc<dyn AnyItem>],
-        ctx: &MykoServerContext,
-    ) -> Result<(), PersistError> {
-        let Some(first) = items.first() else {
-            return Ok(());
-        };
-        let item_type = first.entity_type();
-        let Some(lookups) = self.owns_many_by_local.get(item_type) else {
-            return Ok(());
-        };
-
-        for lookup in lookups
-            .iter()
-            .filter(|lookup| ctx.stores_here(lookup.foreign_type))
-        {
-            let mut child_ids = BTreeSet::new();
-            for item in items {
-                if let Some(ids) = (lookup.extract_ids)(item.as_any()) {
-                    child_ids.extend(ids);
-                }
-            }
-
-            if child_ids.is_empty() {
-                continue;
-            }
-
-            let mut children = Vec::new();
-            for child_id in &child_ids {
-                if let Some(child) = Self::get_by_id(ctx, lookup.foreign_type, child_id) {
-                    children.push(child);
-                }
-            }
-
-            if children.is_empty() {
-                continue;
-            }
-
-            trace!(
-                "RelationshipManager: Cascade delete owned batch {} count={} ({} parents deleted)",
-                lookup.foreign_type,
-                children.len(),
-                items.len()
-            );
-            Self::publish_del_cascade_batch(ctx, &children)?;
-        }
-
-        Ok(())
     }
 
     /// Handle `OwnsMany` child delete: remove child ID from parent arrays
@@ -978,60 +1009,23 @@ impl RelationshipManager {
         item: &Arc<dyn AnyItem>,
         ctx: &MykoServerContext,
     ) -> Result<(), PersistError> {
-        let item_type = item.entity_type();
-        let Some(lookups) = self.owns_many_by_foreign.get(item_type) else {
-            return Ok(());
-        };
-
         let child_id = item.id();
-
-        for lookup in lookups
-            .iter()
-            .filter(|lookup| ctx.stores_here(lookup.local_type))
-        {
-            // Find parents that contain this child ID using extract_ids
-            let parents = Self::find_parents_containing(ctx, lookup, &child_id);
-            let mut updates = Vec::new();
-
-            for parent_item in parents {
-                // Use the remove_id extractor to get updated parent as Value
-                if let Some(updated_parent) = (lookup.remove_id)(parent_item.as_any(), &child_id) {
-                    trace!(
-                        "RelationshipManager: Updating {} {} to remove child {}",
-                        lookup.local_type,
-                        parent_item.id(),
-                        child_id
-                    );
-                    updates.push(updated_parent);
-                }
-            }
-
+        for (lookup, owners) in self.owners(item, &Stored(ctx)) {
+            let updates: Vec<_> = owners
+                .iter()
+                .filter_map(|owner| (lookup.remove_id)(owner.as_any(), &child_id))
+                .collect();
             if !updates.is_empty() {
+                trace!(
+                    "RelationshipManager: Updating {} {} to remove child {}",
+                    updates.len(),
+                    lookup.local_type,
+                    child_id
+                );
                 Self::publish_relationship_fixup_batch(ctx, &updates)?;
             }
         }
-
         Ok(())
-    }
-
-    /// Find parents whose owned array contains a given child ID
-    fn find_parents_containing(
-        ctx: &MykoServerContext,
-        lookup: &OwnsManyLookup,
-        child_id: &str,
-    ) -> Vec<Arc<dyn AnyItem>> {
-        let store = ctx.registry.get_or_create(lookup.local_type);
-        store
-            .entries()
-            .materialize()
-            .get()
-            .into_iter()
-            .filter(|(_, item)| {
-                (lookup.extract_ids)(item.as_any())
-                    .is_some_and(|ids| ids.iter().any(|id| id.as_ref() == child_id))
-            })
-            .map(|(_, item)| item)
-            .collect()
     }
 
     /// Handle `EnsureFor` once after a write to a dependency type has settled.
@@ -1184,101 +1178,6 @@ impl RelationshipManager {
         result
     }
 
-    /// Handle `EnsureFor`: when a dependency entity is deleted, delete the
-    /// entities that were auto-created for it — symmetric with
-    /// `handle_ensure_for`'s create-if-missing on the SET side. Without
-    /// this, `#[ensure_for(X)]`-created entities are orphaned forever once
-    /// `X` is deleted (they're never revisited by any other cascade path).
-    fn handle_ensure_for_delete(
-        &self,
-        item: &Arc<dyn AnyItem>,
-        ctx: &MykoServerContext,
-    ) -> Result<(), PersistError> {
-        self.handle_ensure_for_delete_batch(std::slice::from_ref(item), ctx)
-    }
-
-    fn handle_ensure_for_delete_batch(
-        &self,
-        items: &[Arc<dyn AnyItem>],
-        ctx: &MykoServerContext,
-    ) -> Result<(), PersistError> {
-        let Some(first) = items.first() else {
-            return Ok(());
-        };
-        let item_type = first.entity_type();
-        let Some(lookups) = self.ensure_for_by_dependency.get(item_type) else {
-            return Ok(());
-        };
-
-        let dep_ids: HashSet<Arc<str>> = items.iter().map(|item| item.id()).collect();
-
-        for lookup in lookups
-            .iter()
-            .filter(|lookup| ctx.stores_here(lookup.local_type))
-        {
-            // A lookup can contain several fields targeting the same entity
-            // type. Every matching extractor participates: deleting a dependency
-            // must remove a Cartesian product when that ID appears on any axis.
-            let dependencies: Vec<_> = lookup
-                .dependencies
-                .iter()
-                .filter(|dep| dep.foreign_type == item_type)
-                .collect();
-            if dependencies.is_empty() {
-                continue;
-            }
-
-            let orphaned = Self::find_ensure_for_children_by_dependencies(
-                ctx,
-                lookup,
-                &dependencies,
-                &dep_ids,
-            );
-            if orphaned.is_empty() {
-                continue;
-            }
-
-            trace!(
-                "RelationshipManager: EnsureFor cascade delete {} count={} ({} {} dependencies deleted)",
-                lookup.local_type,
-                orphaned.len(),
-                dep_ids.len(),
-                item_type
-            );
-            Self::publish_del_cascade_batch(ctx, &orphaned)?;
-        }
-
-        Ok(())
-    }
-
-    /// Scan `lookup.local_type`'s store for ensure_for-derived entities
-    /// whose `dep`-extracted FK is one of `dep_ids`. Unlike `belongs_to`,
-    /// there is no lazily-built reverse index for `ensure_for` — the
-    /// created entity's id is a random UUID (`make_entity` in
-    /// `handle_ensure_for`), not derivable from the dependency id, so a
-    /// full-store scan is the only option here (same as `belongs_to`'s own
-    /// fallback path when its index isn't loaded yet).
-    fn find_ensure_for_children_by_dependencies(
-        ctx: &MykoServerContext,
-        lookup: &EnsureForLookup,
-        dependencies: &[&EnsureForDependency],
-        dep_ids: &HashSet<Arc<str>>,
-    ) -> Vec<Arc<dyn AnyItem>> {
-        let store = ctx.registry.get_or_create(lookup.local_type);
-        store
-            .entries()
-            .materialize()
-            .get()
-            .into_iter()
-            .filter(|(_, item)| {
-                dependencies.iter().any(|dep| {
-                    (dep.extract_fk)(item.as_any()).is_some_and(|fk| dep_ids.contains(&fk))
-                })
-            })
-            .map(|(_, item)| item)
-            .collect()
-    }
-
     // ─────────────────────────────────────────────────────────────────────────────
     // Orphan cleanup
     // ─────────────────────────────────────────────────────────────────────────────
@@ -1308,20 +1207,17 @@ impl RelationshipManager {
                 lookups.len()
             );
 
-            for lookup in lookups
-                .iter()
-                .filter(|lookup| ctx.stores_here(lookup.local_type))
-            {
+            for lookup in lookups.iter().filter(|lookup| ctx.stores_here(lookup.kind)) {
                 // Get all parent IDs that exist. A child names a parent in
                 // another partition only by mistake; it is left alone rather
                 // than taken for an orphan.
-                let parents = Self::get_all_parents(ctx, lookup.foreign_type);
+                let parents = Self::get_all_parents(ctx, lookup.target);
                 let parent_ids: HashSet<Arc<str>> = parents.iter().map(|p| p.id()).collect();
 
                 trace!(
                     "RelationshipManager: {} -> {}: Found {} parents in store",
                     child_type,
-                    lookup.foreign_type,
+                    lookup.target,
                     parents.len()
                 );
 
@@ -1330,7 +1226,7 @@ impl RelationshipManager {
                 trace!(
                     "RelationshipManager: {} -> {}: Found {} children in store",
                     child_type,
-                    lookup.foreign_type,
+                    lookup.target,
                     children.len()
                 );
 
@@ -1340,9 +1236,9 @@ impl RelationshipManager {
 
                 for child in &children {
                     // Use the typed extractor to get the FK value
-                    if let Some(fk_value) = (lookup.extract_fk)(child.as_any()) {
+                    if let Some(fk_value) = lookup.keys(child.as_any()).pop() {
                         if parent_ids.contains(&fk_value)
-                            || ctx.exists_unloaded(lookup.foreign_type, &fk_value)
+                            || ctx.exists_unloaded(lookup.target, &fk_value)
                         {
                             valid_count = valid_count.saturating_add(1);
                         } else {
@@ -1351,7 +1247,7 @@ impl RelationshipManager {
                                 child_type,
                                 child.id(),
                                 fk_value,
-                                lookup.foreign_type,
+                                lookup.target,
                                 parent_ids.len()
                             );
                             Self::publish_del_cascade(ctx, child_type, &child.id())?;
@@ -1369,7 +1265,7 @@ impl RelationshipManager {
 
                 trace!(
                     "RelationshipManager: {} -> {}: {} orphans deleted, {} valid, {} no FK",
-                    child_type, lookup.foreign_type, orphan_count, valid_count, no_fk_count
+                    child_type, lookup.target, orphan_count, valid_count, no_fk_count
                 );
             }
         }
@@ -1552,12 +1448,6 @@ impl RelationshipManager {
         ctx.partitions()
             .map(|partitions| partitions.held_of(entity_type))
             .unwrap_or_default()
-    }
-
-    /// Get an entity by ID
-    fn get_by_id(ctx: &MykoServerContext, entity_type: &str, id: &str) -> Option<Arc<dyn AnyItem>> {
-        let store = ctx.registry.get_or_create(entity_type);
-        store.get_value(&id.into())
     }
 
     /// Get all entities of a type
@@ -1790,6 +1680,7 @@ mod tests {
             .push(EnsureForLookup {
                 local_type: "CycleB",
                 dependencies: Vec::new(),
+                links: Vec::new(),
                 make_entity: unused_entity_factory,
             });
         tables
@@ -1799,6 +1690,7 @@ mod tests {
             .push(EnsureForLookup {
                 local_type: "CycleA",
                 dependencies: Vec::new(),
+                links: Vec::new(),
                 make_entity: unused_entity_factory,
             });
 
@@ -1951,12 +1843,12 @@ mod cascade_tests {
             let node = item.downcast_ref::<CascadeNode>()?;
             (!node.parent_id.0.is_empty()).then(|| node.parent_id.0.clone())
         }
-        let manager = super::BelongsToIndex::default();
-        let lookup = super::BelongsToLookup {
+        let manager = super::LinkIndex::default();
+        let lookup = super::Link {
             id: u64::MAX,
-            local_type: "CascadeNode",
-            foreign_type: "CascadeNode",
-            extract_fk: parent,
+            kind: "CascadeNode",
+            target: "CascadeNode",
+            names: super::Names::One(parent),
         };
         let child: Arc<str> = "index-child".into();
         let index = |node: CascadeNode| {
@@ -1964,18 +1856,12 @@ mod cascade_tests {
             manager.insert(&lookup, &item);
         };
         let indexed_parent = || {
-            manager
-                .parent_by_child
-                .get(&lookup.id)
-                .and_then(|parents| parents.get(&child).map(|entry| entry.value().clone()))
+            manager.names_by_row.get(&lookup.id).and_then(|rows| {
+                rows.get(&child)
+                    .and_then(|entry| entry.value().first().cloned())
+            })
         };
-        let children = |parent: &str| {
-            manager
-                .children_by_parent
-                .get(&lookup.id)
-                .and_then(|parents| parents.get(parent).map(|entry| entry.value().clone()))
-                .unwrap_or_default()
-        };
+        let children = |parent: &str| manager.naming(&lookup, parent);
         index(make_node("index-child", "old-parent"));
         let original = indexed_parent().ok_or("missing initial parent index")?;
         for change in 0..128 {

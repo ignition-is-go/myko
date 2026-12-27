@@ -356,26 +356,16 @@ pub trait HistoryReplayProvider: Send + Sync {
         Err("historical entity lookup is unsupported".into())
     }
 
-    /// For each of `rows`, which of `among`, transactions of `user`, changed it
-    /// since a write that no command did made it out of nothing. `None` when
-    /// another write changed it since, or a command made it.
-    /// [`super::SinceMade`] is the rule.
+    /// For each of `rows`, who wrote it since it last began to exist. `among`
+    /// are the transactions that the caller can take away. [`super::Life`] is
+    /// the rule.
     /// # Errors
     /// Returns an error when lookup is unsupported or history is unreadable.
-    fn edits_since_made(
+    fn lives(
         &self,
-        _user: &crate::identity::UserId,
         _rows: &[super::EnsuredRow],
         _among: &[Arc<str>],
-    ) -> Result<Vec<Option<Vec<Arc<str>>>>, String> {
-        Err("the origin of a row is unsupported".into())
-    }
-
-    /// For each of `rows`, whether a person's command wrote it since it was
-    /// made and still counts. [`super::OnlyServer`] is the rule.
-    /// # Errors
-    /// Returns an error when lookup is unsupported or history is unreadable.
-    fn written_by_person(&self, _rows: &[super::EnsuredRow]) -> Result<Vec<bool>, String> {
+    ) -> Result<Vec<super::RowLife>, String> {
         Err("who wrote a row is unsupported".into())
     }
 

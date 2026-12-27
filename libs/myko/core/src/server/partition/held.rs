@@ -23,14 +23,17 @@
 
 use std::{
     cell::{Ref, RefCell},
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
-use super::{Item, MykoServerContext, Partition, PartitionKey, Partitions, Route};
+use super::{Item, Leaves, MykoServerContext, Partition, PartitionKey, Partitions, Route};
 use crate::{
     graph::{EdgeRegistration, EndpointDeletePolicy, EntityRef},
-    server::reaches_access,
+    server::{
+        reaches_access,
+        relationship_manager::{Link, Rows, Stored},
+    },
     store::transactions::TransactionCoordinator,
 };
 
@@ -144,7 +147,7 @@ impl<'a> LiveRows<'a> {
     }
 
     /// The latest admitted value of the row that `last` was a value of, where
-    /// it lives now.
+    /// it lives now by what `last` says.
     ///
     /// # Errors
     /// Says why it cannot be read. The row is then not known to be absent.
@@ -177,142 +180,234 @@ impl<'a> LiveRows<'a> {
             .ok_or_else(|| format!("{kind}:{id} cannot be read: partition {key} is not open"))
     }
 
-    /// Every admitted row of `kind`. Of a partitioned type these are the rows
-    /// in every open partition, and the routed ones that wait for one.
-    pub(crate) fn all(&self, kind: &str) -> Vec<Item> {
+    /// The row, with every admitted write, wherever it lives.
+    pub(crate) fn find(&self, kind: &str, id: &Arc<str>) -> Option<Item> {
         let Some(partitions) = self.partitions_of(kind) else {
-            return self
-                .server
-                .registry
-                .get(kind)
-                .map_or_else(Vec::new, |store| {
-                    store.snapshot().into_iter().map(|(_, row)| row).collect()
-                });
+            let store = self.server.registry.get(kind)?;
+            return store.get_value(id);
         };
         if let Some(placements) = partitions.placements.get(kind) {
             self.note_routed(partitions, kind);
-            return placements
-                .rows
-                .iter()
+            let placed = placements.rows.get(id)?;
+            return placed.value().row().cloned();
+        }
+        // One that was read already is as good as any other that has it.
+        let known: Vec<_> = self.reads.borrow().keys.iter().cloned().collect();
+        let known = known.iter().filter_map(|key| partitions.get(key));
+        if let Some(row) = known.into_iter().find_map(|open| open.row(kind, id)) {
+            return Some(row);
+        }
+        let found = partitions
+            .all()
+            .into_iter()
+            .find_map(|open| Some((open.row(kind, id)?, open.key.clone())));
+        let mut reads = self.reads.borrow_mut();
+        match found {
+            Some((row, key)) => {
+                reads.keys.insert(key);
+                Some(row)
+            }
+            // That it is nowhere holds only while nobody writes anywhere.
+            None => {
+                reads.every = true;
+                None
+            }
+        }
+    }
+
+    /// The open partitions whose rows can name `target`: its own when it lives
+    /// in one, and every one when it is shared.
+    fn around(&self, partitions: &Partitions, target: &Item) -> Vec<Arc<Partition>> {
+        if !partitions.is_partitioned(target.entity_type()) {
+            self.reads.borrow_mut().every = true;
+            return partitions.all();
+        }
+        let home = match partitions.key_of(target) {
+            Some(key) => self.partition(partitions, &key),
+            None => self.home(partitions, target),
+        };
+        home.into_iter().collect()
+    }
+
+    /// The admitted rows that name `target` through `link`. It reads the
+    /// relation index of each store and what is on its way, not every row.
+    /// A routed type has no index by what its rows name, so all of its rows
+    /// are read.
+    pub(crate) fn naming(&self, link: &Link, target: &Item) -> Vec<Item> {
+        let Some(partitions) = self.partitions_of(link.kind) else {
+            return Stored(self.server).naming(link, target);
+        };
+        let named = EntityRef::new(target.entity_type(), target.id());
+        if let Some(placements) = partitions.placements.get(link.kind) {
+            self.note_routed(partitions, link.kind);
+            let rows = placements.rows.iter();
+            return rows
                 .filter_map(|placed| placed.value().row().cloned())
+                .filter(|row| link.names_it(row.as_ref(), &named))
                 .collect();
         }
-        self.reads.borrow_mut().every = true;
-        partitions
-            .all()
+        self.around(partitions, target)
             .iter()
-            .flat_map(|partition| partition.admitted_rows(kind))
+            .flat_map(|open| open.naming(link, target, &named))
             .collect()
     }
 
-    /// Whether the row exists, wherever it lives and whether or not this
-    /// server loaded it.
-    pub(crate) fn has(&self, kind: &str, id: &Arc<str>) -> bool {
-        if self.server.exists_unloaded(kind, id) {
-            return true;
-        }
-        let Some(partitions) = self.partitions_of(kind) else {
-            return self
-                .server
-                .registry
-                .get(kind)
-                .is_some_and(|store| store.get_value(id).is_some());
-        };
-        if let Some(placements) = partitions.placements.get(kind) {
-            self.note_routed(partitions, kind);
-            return placements
-                .rows
-                .get(id)
-                .is_some_and(|placed| placed.value().row().is_some());
-        }
-        // One that was read already is as good as any other that has it.
-        let has = |partition: &Partition| partition.has(kind, id);
-        let is_known = self
-            .reads
-            .borrow()
-            .keys
-            .iter()
-            .filter_map(|key| partitions.get(key))
-            .any(|partition| has(&partition));
-        if is_known {
-            return true;
-        }
-        let found = partitions.all().into_iter().find(|other| has(other));
-        let mut reads = self.reads.borrow_mut();
-        match &found {
-            Some(partition) => {
-                reads.keys.insert(partition.key.clone());
-            }
-            None => reads.every = true,
-        }
-        found.is_some()
-    }
-
-    /// The admitted rows that close with the row `id` of `kind`, when that
-    /// stands for an open partition.
-    pub(crate) fn closed_with(&self, kind: &str, id: &Arc<str>) -> Vec<Item> {
+    /// The rows whose place is the partition that `owner` stands for: the
+    /// rows of every type that is kept there, and the routed ones that are in
+    /// it or on their way to it.
+    pub(crate) fn living_in(&self, owner: &Item) -> Vec<Item> {
         let Some(partitions) = self.partitions.as_deref() else {
             return Vec::new();
         };
-        let Some(partition) = partitions
-            .opened_by(kind, id)
-            .and_then(|key| self.partition(partitions, &key))
-        else {
+        let Some(key) = partitions.opened_by(owner.entity_type(), &owner.id()) else {
             return Vec::new();
         };
-        partitions
-            .closes_with(kind)
-            .into_iter()
-            .flat_map(|kind| partition.admitted_rows(kind))
-            .collect()
+        let open = self.partition(partitions, &key);
+        let mut rows = Vec::new();
+        for kind in partitions.schema.routes.keys() {
+            if let Some(placements) = partitions.placements.get(kind) {
+                self.note_routed(partitions, kind);
+                let placed = placements.rows.iter();
+                rows.extend(
+                    placed
+                        .filter(|placed| placed.value().key() == Some(&key))
+                        .filter_map(|placed| placed.value().row().cloned()),
+                );
+            } else if let Some(open) = &open {
+                rows.extend(open.admitted_rows(kind));
+            }
+        }
+        rows
     }
 
-    /// The edges that a deletion of `parents` takes with it.
+    /// Whether the place of `row`, by what it says, is the partition that
+    /// `owner` stands for.
+    pub(crate) fn is_in(&self, owner: &Item, row: &Item) -> bool {
+        let Some(partitions) = self.partitions_of(row.entity_type()) else {
+            return false;
+        };
+        let Some(key) = partitions.opened_by(owner.entity_type(), &owner.id()) else {
+            return false;
+        };
+        if partitions.placements.contains_key(row.entity_type()) {
+            self.note_routed(partitions, row.entity_type());
+            return partitions.home_of(row.as_ref()) == Some(key);
+        }
+        partitions.key_of(row) == Some(key)
+    }
+
+    /// The row whose partition `row` is kept in by its own fields.
+    pub(crate) fn room_of(&self, row: &Item) -> Option<EntityRef> {
+        let partitions = self.partitions.as_deref()?;
+        let key = partitions.key_of(row)?;
+        Some(EntityRef::new(partitions.schema.lifecycle?, key.as_str()))
+    }
+
+    /// The edges that a deletion of `end` takes with it.
     ///
     /// # Errors
     /// Returns the refusal of an edge that keeps its end.
-    pub(crate) fn edges_at(&self, parents: &[Item]) -> Result<Vec<Item>, String> {
-        let mut edges = Vec::new();
-        let ends: HashSet<_> = parents
-            .iter()
-            .map(|parent| EntityRef::new(parent.entity_type(), parent.id()))
-            .collect();
-        if let Some(graph) = self.server.graph_index() {
-            for end in &ends {
-                let plan = graph
-                    .endpoint_delete_plan(end)
-                    .map_err(|error| error.to_string())?;
-                edges.extend(plan.cascade_edges);
-            }
-        }
-        if self.partitions.is_none() {
+    pub(crate) fn edges_at(&self, end: &Item) -> Result<Vec<Item>, String> {
+        let at = EntityRef::new(end.entity_type(), end.id());
+        let mut edges = cascading(self.server, &at)?;
+        let Some(partitions) = self.partitions.as_deref() else {
             return Ok(edges);
-        }
-        // The graph of a partition lacks the rows on their way there.
-        let kinds: BTreeSet<_> = parents.iter().map(|parent| parent.entity_type()).collect();
-        for registration in inventory::iter::<EdgeRegistration> {
-            if self.partitions_of(registration.edge_type).is_none()
-                || !kinds.iter().any(|kind| registration.goes_with(kind))
+        };
+        let kinds: Vec<_> = inventory::iter::<EdgeRegistration>
+            .into_iter()
+            .filter(|edge| partitions.is_partitioned(edge.edge_type))
+            .filter(|edge| edge.goes_with(end.entity_type()))
+            .collect();
+        let (routed, kept): (Vec<_>, Vec<_>) = kinds
+            .into_iter()
+            .partition(|edge| partitions.placements.contains_key(edge.edge_type));
+        for edge in routed {
+            self.note_routed(partitions, edge.edge_type);
+            let placements = partitions.placements.get(edge.edge_type);
+            for placed in placements
+                .iter()
+                .flat_map(|placements| placements.rows.iter())
             {
-                continue;
-            }
-            for row in self.all(registration.edge_type) {
-                let at = (registration.extract)(row.as_ref()).map_err(|error| error.to_string())?;
-                let is_taken = [
-                    (&at.a, registration.a_delete),
-                    (&at.b, registration.b_delete),
-                ]
-                .into_iter()
-                .any(|(end, policy)| {
-                    policy != EndpointDeletePolicy::RetainDangling && ends.contains(&end.entity)
-                });
-                if is_taken {
-                    edges.push(row);
+                if let Some(row) = placed.value().row()
+                    && is_taken(edge, row, &at)?
+                {
+                    edges.push(Arc::clone(row));
                 }
             }
         }
+        if kept.is_empty() {
+            return Ok(edges);
+        }
+        for open in self.around(partitions, end) {
+            // The graph of a partition lacks the rows on their way there. They
+            // are read before it, as in `admitted_rows`.
+            let on_their_way: Vec<_> = kept
+                .iter()
+                .map(|edge| (*edge, open.transit.all_leave(edge.edge_type)))
+                .collect();
+            let mut found: BTreeMap<_, _> = cascading(&open.ctx, &at)?
+                .into_iter()
+                .map(|row| ((row.entity_type(), row.id()), row))
+                .collect();
+            for (edge, leave) in on_their_way {
+                for (id, leaves) in leave {
+                    let place = (edge.edge_type, id);
+                    match leaves.into_row() {
+                        Some(row) if is_taken(edge, &row, &at)? => drop(found.insert(place, row)),
+                        _ => drop(found.remove(&place)),
+                    }
+                }
+            }
+            edges.extend(found.into_values());
+        }
         Ok(edges)
     }
+}
+
+/// The edges in the graph of `server` that go with `end`.
+fn cascading(server: &MykoServerContext, end: &EntityRef) -> Result<Vec<Item>, String> {
+    let Some(graph) = server.graph_index() else {
+        return Ok(Vec::new());
+    };
+    let plan = graph.endpoint_delete_plan(end);
+    plan.map(|plan| plan.cascade_edges)
+        .map_err(|error| error.to_string())
+}
+
+/// Whether `edge` goes with `end`, by what its type says of an end that is
+/// deleted.
+///
+/// # Errors
+/// Returns the refusal of an edge that keeps its end.
+pub(crate) fn is_taken(
+    registration: &EdgeRegistration,
+    edge: &Item,
+    end: &EntityRef,
+) -> Result<bool, String> {
+    let at = (registration.extract)(edge.as_ref()).map_err(|error| error.to_string())?;
+    let mut is_taken = false;
+    for (named, policy) in [
+        (&at.a, registration.a_delete),
+        (&at.b, registration.b_delete),
+    ] {
+        if named.entity != *end {
+            continue;
+        }
+        match policy {
+            EndpointDeletePolicy::RetainDangling => {}
+            EndpointDeletePolicy::CascadeEdge => is_taken = true,
+            EndpointDeletePolicy::RestrictEndpointDelete => {
+                return Err(format!(
+                    "cannot delete {}:{}; {} edge {} is incident",
+                    end.entity_type,
+                    end.id,
+                    edge.entity_type(),
+                    edge.id()
+                ));
+            }
+        }
+    }
+    Ok(is_taken)
 }
 
 impl Partition {
@@ -332,17 +427,37 @@ impl Partition {
         rows.into_values().collect()
     }
 
-    fn has(&self, entity_type: &str, id: &Arc<str>) -> bool {
-        self.transit.leaves(entity_type, id).map_or_else(
-            || self.store(entity_type).get_value(id).is_some(),
-            |leaves| leaves.into_row().is_some(),
-        )
+    /// The row with every admitted write.
+    pub(super) fn row(&self, entity_type: &str, id: &Arc<str>) -> Option<Item> {
+        self.transit
+            .leaves(entity_type, id)
+            .map_or_else(|| self.store(entity_type).get_value(id), Leaves::into_row)
+    }
+
+    /// The rows here that name `target` through `link`, with every admitted
+    /// write.
+    fn naming(&self, link: &Link, target: &Item, named: &EntityRef) -> Vec<Item> {
+        // Read before the store, as in `admitted_rows`.
+        let on_their_way = self.transit.all_leave(link.kind);
+        let found = Stored(&self.ctx).naming(link, target);
+        let mut rows: BTreeMap<Arc<str>, Item> =
+            found.into_iter().map(|row| (row.id(), row)).collect();
+        for (id, leaves) in on_their_way {
+            let row = leaves.into_row();
+            match row.filter(|row| link.names_it(row.as_ref(), named)) {
+                Some(row) => drop(rows.insert(id, row)),
+                None => drop(rows.remove(&id)),
+            }
+        }
+        rows.into_values().collect()
     }
 }
 
 impl Partitions {
-    /// See [`MykoServerContext::closes_with`].
-    pub(crate) fn closes_with(&self, entity_type: &str) -> Vec<&'static str> {
+    /// The types whose rows a partition drops when it closes, when a row of
+    /// `entity_type` stands for it. A routed row waits outside and is back
+    /// when its partition opens again.
+    pub(crate) fn dropped_with(&self, entity_type: &str) -> Vec<&'static str> {
         if self.schema.lifecycle != Some(entity_type) {
             return Vec::new();
         }

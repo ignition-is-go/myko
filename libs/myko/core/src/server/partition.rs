@@ -158,6 +158,7 @@ use crate::{
 mod held;
 mod recovery;
 mod reversal;
+pub(crate) use held::is_taken;
 pub use held::{LiveRows, Reads};
 pub use recovery::PartitionRecovery;
 use recovery::Recovery;
@@ -1191,12 +1192,7 @@ impl Partition {
     /// A row's latest admitted value here: a write still in transit, or
     /// else the stored row.
     fn admitted(&self, item: &Item) -> Option<Item> {
-        self.transit
-            .leaves(item.entity_type(), &item.id())
-            .map_or_else(
-                || self.store(item.entity_type()).get_value(&item.id()),
-                Leaves::into_row,
-            )
+        self.row(item.entity_type(), &item.id())
     }
 
     /// Queue `job` to run on this partition's worker after every delivery

@@ -1,9 +1,7 @@
 //! Authenticated, conflict-checked append-only transaction reversal.
 use std::sync::Arc;
-mod dependencies;
-mod ensured;
+mod closure;
 mod fresh;
-mod keyed;
 mod lost;
 
 use crate::{
@@ -23,6 +21,7 @@ pub use preview::*;
 mod list;
 pub use list::*;
 mod range;
+use range::changes_of;
 pub use range::*;
 
 /// An immutable log receipt. Removing its live row does not remove the receipt
@@ -120,10 +119,10 @@ impl CommandHandler for UndoTransaction {
                 },
                 fresh::Steps {
                     plan: |(history, around): &(_, _), live: &LiveRows<'_>| {
-                        planned(ctx, &user, history, around, live)
+                        reversal(ctx, &[history], around, live)
                     },
-                    check: |planned: &Planned, live: &LiveRows<'_>| planned.check(ctx, live),
-                    write: |planned: Planned| planned.write(ctx, &user),
+                    check: |reversal: &Reversal, live: &LiveRows<'_>| reversal.check(ctx, live),
+                    write: |reversal: Reversal| reversal.write_one(ctx, &user),
                 },
             )
         })
@@ -180,18 +179,20 @@ pub fn undo_latest_matching(
             },
             fresh::Steps {
                 plan: |found: &Option<(_, _)>, live: &LiveRows<'_>| {
+                    let Some((history, around)) = found else {
+                        return Ok(Some(None));
+                    };
+                    Ok(reversal(ctx, &[history], around, live)?.map(Some))
+                },
+                check: |found: &Option<Reversal>, live: &LiveRows<'_>| {
                     found
                         .as_ref()
-                        .map(|(history, around)| planned(ctx, &user, history, around, live))
+                        .map_or(Ok(()), |reversal| reversal.check(ctx, live))
+                },
+                write: |found: Option<Reversal>| {
+                    found
+                        .map(|reversal| reversal.write_one(ctx, &user))
                         .transpose()
-                },
-                check: |found: &Option<Planned>, live: &LiveRows<'_>| {
-                    found
-                        .as_ref()
-                        .map_or(Ok(()), |planned| planned.check(ctx, live))
-                },
-                write: |found: Option<Planned>| {
-                    found.map(|planned| planned.write(ctx, &user)).transpose()
                 },
             },
         )
@@ -279,99 +280,124 @@ fn fresh_history(
     Ok(provider)
 }
 
-/// What the history says of rows that no transaction to reverse has written.
+/// What the journal says of rows that no transaction to reverse has written.
 struct Around {
-    ensured: ensured::Ensured,
-    keyed: keyed::Keyed,
-    lost: lost::Lost,
+    /// Who wrote the rows that go with the reversal.
+    lives: closure::Lives,
+    /// What went with the rows that it brings back.
+    went: lost::Went,
+}
+
+fn ids(histories: &[&TransactionHistory]) -> Vec<Arc<str>> {
+    let ids = histories.iter().map(|history| &history.transaction_id);
+    ids.cloned().collect()
 }
 
 impl Around {
+    /// Reads it for a reversal of `histories`, the newest first, from the
+    /// rows as they are with nothing held. The undo looks at them again when
+    /// it holds them, and reads this again when other rows go with it then.
     fn read(
         ctx: &impl UndoReadContext,
         histories: &[&TransactionHistory],
     ) -> Result<Self, CommandError> {
-        let lost = lost::Lost::read(ctx, histories)?;
-        Ok(Self {
-            ensured: ensured::Ensured::read(ctx, histories)?,
-            keyed: keyed::Keyed::read(ctx, histories)?,
-            lost,
-        })
+        let went = lost::Went::read(ctx, histories)?;
+        let mut lives = closure::Lives::default();
+        let server = ctx.__server_ctx().root();
+        let live = LiveRows::of(&server);
+        // A reversal that cannot be planned says so when it is.
+        if let Ok((changes, _)) = changes_of(ctx, &live, histories)
+            && let Ok(closure) = closure::Closure::of(&live, &changes)
+        {
+            lives.read(ctx, closure.asked(&live, &changes), &ids(histories))?;
+        }
+        Ok(Self { lives, went })
     }
 
-    /// Whether `written`, or a row that is there only now, can change what was
-    /// read.
-    fn is_outdated(
-        &self,
-        live: &LiveRows<'_>,
-        histories: &[&TransactionHistory],
-        written: &Written,
-    ) -> bool {
-        self.ensured.is_outdated(live, histories, written)
-            || self.keyed.is_outdated(live, histories, written)
+    /// Whether `written` can change what was read.
+    fn is_outdated(&self, histories: &[&TransactionHistory], written: &Written) -> bool {
+        self.lives.is_outdated(written, &ids(histories))
     }
 }
 
-/// The reversal of one transaction.
-struct Planned {
+/// A reversal of some transactions, the newest first, that the rule allows.
+struct Reversal {
     plan: ReversalPlan,
-    result: UndoTransactionResult,
+    /// Each transaction, and how many rows its reversal changes.
+    receipts: Vec<(Arc<str>, usize)>,
+    /// How many rows it writes.
+    rows: usize,
+    lost: Vec<crate::graph::EntityRef>,
 }
 
-fn planned(
-    ctx: &CommandContext,
-    user: &crate::identity::UserId,
-    history: &TransactionHistory,
+/// Plans the reversal of `histories`, the newest first, from the rows as they
+/// are. `None` when a row goes with it that the journal was not asked about.
+fn reversal(
+    ctx: &impl UndoReadContext,
+    histories: &[&TransactionHistory],
     around: &Around,
     live: &LiveRows<'_>,
-) -> Result<Planned, CommandError> {
-    validate_target(ctx, user, history)?;
-    let mut changes = prepare_changes_with(ctx, history, |_, last| live.row(last), None)?;
-    let reversed = ensured::Reversed {
-        ensured: &around.ensured,
-        keyed: &around.keyed,
-        transactions: std::slice::from_ref(&history.transaction_id),
-    };
-    reversed.drop_ensured(live, &mut changes);
-    let result = UndoTransactionResult {
-        transaction_id: history.transaction_id.clone(),
-        undo_transaction_id: ctx.req.tx.clone(),
-        events_applied: changes.upserts.len().saturating_add(changes.deletes.len()),
-        lost: around.lost.after(&changes),
-    };
-    let plan = placed(ctx, changes, reversed, live)?;
-    Ok(Planned { plan, result })
+) -> Result<Option<Reversal>, CommandError> {
+    let (changes, receipts) = changes_of(ctx, live, histories)?;
+    let closure = closure::Closure::of(live, &changes).map_err(|error| failure(ctx, error))?;
+    if !around.lives.has_all(&closure.asked(live, &changes)) {
+        return Ok(None);
+    }
+    let undone = ids(histories);
+    let rows = placed(ctx, live, &changes, &closure, &around.lives, &undone)?;
+    let mut lost = closure.lost(live, &changes, &around.lives, &undone);
+    lost.extend(around.went.after(&rows));
+    let count = rows.upserts.len().saturating_add(rows.deletes.len());
+    let plan = live
+        .server()
+        .plan_reversal(live, rows)
+        .map_err(|error| failure(ctx, error))?;
+    Ok(Some(Reversal {
+        plan,
+        receipts,
+        rows: count,
+        lost,
+    }))
 }
 
-impl Planned {
+impl Reversal {
     fn check(&self, ctx: &CommandContext, live: &LiveRows<'_>) -> Result<(), CommandError> {
         check(ctx, &self.plan, live, Some(ctx.__write_authority()))
     }
 
-    fn write(
+    /// Writes the reversal of one transaction.
+    fn write_one(
         self,
         ctx: &CommandContext,
         user: &crate::identity::UserId,
     ) -> Result<UndoTransactionResult, CommandError> {
-        let Self { plan, result } = self;
-        let receipt = (result.transaction_id.clone(), result.events_applied);
-        write(ctx, user, plan, &[receipt])?;
-        Ok(result)
+        let Some((transaction_id, _)) = self.receipts.first().cloned() else {
+            return Err(failure(ctx, "select at least one transaction"));
+        };
+        write(ctx, user, self.plan, &[(transaction_id.clone(), self.rows)])?;
+        Ok(UndoTransactionResult {
+            transaction_id,
+            undo_transaction_id: ctx.req.tx.clone(),
+            events_applied: self.rows,
+            lost: self.lost,
+        })
     }
 }
 
-/// Refuses a reversal that would take what is not in it, and splits it by
-/// where its rows live.
+/// Refuses a reversal that would take what is not its own, and says what it
+/// writes.
 fn placed(
     ctx: &impl UndoReadContext,
-    changes: Replacement,
-    reversed: ensured::Reversed<'_>,
     live: &LiveRows<'_>,
-) -> Result<ReversalPlan, CommandError> {
-    dependencies::validate(ctx, live, &changes, reversed)?;
-    live.server()
-        .plan_reversal(live, changes)
-        .map_err(|error| failure(ctx, error))
+    changes: &closure::Changes,
+    closure: &closure::Closure,
+    lives: &closure::Lives,
+    undone: &[Arc<str>],
+) -> Result<Replacement, CommandError> {
+    closure
+        .allow(live, changes, lives, undone)
+        .map_err(|error| failure(ctx, error))?;
+    Ok(closure.changes(changes))
 }
 
 /// Runs what the application and the schema say of a reversal.

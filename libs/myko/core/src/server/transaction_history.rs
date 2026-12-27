@@ -97,128 +97,139 @@ pub struct EnsuredRow {
     pub until: i64,
 }
 
-/// One change of a row, as [`SinceMade`] looks at it.
+/// One change of a row, as [`Life`] looks at it.
 #[derive(Clone, Copy, Debug)]
 pub struct RowChange<'a> {
-    /// The transaction that it is a part of, when the user in question made it.
-    pub own: Option<&'a str>,
+    pub revision: i64,
+    /// The transaction that it is a part of. `None` for what came after the
+    /// end of its transaction, which no undo of that takes away.
+    pub transaction: Option<&'a str>,
     pub is_removal: bool,
+    /// Its command names a user or a connection.
+    pub by_person: bool,
     /// A command made it, whoever sent the command.
     pub by_command: bool,
     /// Its transaction was undone, or is an undo that stands.
     pub is_cancelled: bool,
 }
 
-/// Finds what stands between a row and the write that made it.
+/// One write that stands in the life of a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Wrote {
+    /// A transaction that an undo can take away, and whether it removed the
+    /// row.
+    Undoable(Arc<str>, bool),
+    Person,
+    Server {
+        by_command: bool,
+    },
+}
+
+/// Reads who wrote a row since it last began to exist.
 ///
-/// Show it the changes of the row from the newest to the oldest, until it has
-/// seen enough. The write that made the row is one that no command did. The
-/// caller then looks whether the row was gone before that write, and only then
-/// has the write made it. Changes that cancel out count for nothing, and the
-/// ones of `among` are collected. No value is looked at.
+/// Show it the changes of the row from the newest to the oldest, until it says
+/// that it has seen enough. The row began after its last removal, and after
+/// the last removal of a row that it goes with, which the log does not record
+/// for the row itself. Changes that cancel out count for nothing. No value is
+/// looked at.
 #[derive(Debug)]
-pub struct SinceMade<'a> {
+pub struct Life<'a> {
     among: &'a [Arc<str>],
-    edits: Vec<Arc<str>>,
-}
-
-/// What [`SinceMade`] says to a change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Seen {
-    /// Show it the next older one.
-    GoOn,
-    /// This one made the row, if there was no row before.
-    Made,
-    /// Something else is in the way.
-    InTheWay,
-}
-
-impl<'a> SinceMade<'a> {
-    #[must_use]
-    pub const fn new(among: &'a [Arc<str>]) -> Self {
-        Self {
-            among,
-            edits: Vec::new(),
-        }
-    }
-
-    pub fn see(&mut self, change: RowChange<'_>) -> Seen {
-        if change.is_cancelled {
-            return Seen::GoOn;
-        }
-        if let Some(own) = change.own
-            && let Some(edit) = self.among.iter().find(|tx| ***tx == *own)
-        {
-            if !self.edits.contains(edit) {
-                self.edits.push(Arc::clone(edit));
-            }
-            return Seen::GoOn;
-        }
-        if change.is_removal || change.by_command {
-            Seen::InTheWay
-        } else {
-            Seen::Made
-        }
-    }
-
-    /// The transactions of `among` that changed the row since.
-    #[must_use]
-    pub fn edits(self) -> Vec<Arc<str>> {
-        self.edits
-    }
-}
-
-/// One change of a row, as [`OnlyServer`] looks at it.
-#[derive(Clone, Copy, Debug)]
-pub struct RowWrite {
-    pub revision: i64,
-    pub is_removal: bool,
-    /// Its command names a user or a connection.
-    pub by_person: bool,
-    /// As in [`RowChange`].
-    pub is_cancelled: bool,
-}
-
-/// Finds whether only the server wrote a row since it was made.
-///
-/// Show it the changes of the row from the newest to the oldest, until it has
-/// seen enough. A row that a person wrote and that
-/// the server wrote again later still holds what the person wrote. Changes
-/// that cancel out count for nothing.
-#[derive(Debug)]
-pub struct OnlyServer {
     /// The revisions at which something that the row goes with was removed.
     removals: Vec<i64>,
     newer: Option<i64>,
+    writes: Vec<Wrote>,
 }
 
-impl OnlyServer {
+impl<'a> Life<'a> {
+    /// `among` are the transactions that an undo can take away.
     #[must_use]
-    pub const fn new(removals: Vec<i64>) -> Self {
+    pub const fn new(among: &'a [Arc<str>], removals: Vec<i64>) -> Self {
         Self {
+            among,
             removals,
             newer: None,
+            writes: Vec::new(),
         }
     }
 
-    /// [`Seen::Made`] when only the server wrote it, and [`Seen::InTheWay`]
-    /// when a person did. A row with no more changes is the server's.
-    pub fn see(&mut self, write: RowWrite) -> Seen {
-        if write.is_cancelled {
-            return Seen::GoOn;
+    /// Whether to show it the next older change.
+    pub fn see(&mut self, change: RowChange<'_>) -> bool {
+        if change.is_cancelled {
+            return true;
         }
         let went_between = self.newer.is_some_and(|newer| {
+            let between = change.revision..newer;
             self.removals
                 .iter()
-                .any(|removal| (write.revision..newer).contains(removal))
+                .any(|removal| between.contains(removal))
         });
-        self.newer = Some(write.revision);
-        if write.is_removal || went_between {
-            Seen::Made
-        } else if write.by_person {
-            Seen::InTheWay
-        } else {
-            Seen::GoOn
+        self.newer = Some(change.revision);
+        if went_between {
+            return false;
+        }
+        let undoable = change
+            .transaction
+            .and_then(|tx| self.among.iter().find(|among| ***among == *tx));
+        let (wrote, goes_on) = match undoable {
+            Some(tx) => (Wrote::Undoable(Arc::clone(tx), change.is_removal), true),
+            None if change.is_removal => return false,
+            None if change.by_person => (Wrote::Person, false),
+            None => {
+                let by_command = change.by_command;
+                (Wrote::Server { by_command }, true)
+            }
+        };
+        self.writes.push(wrote);
+        goes_on
+    }
+
+    #[must_use]
+    pub fn into_row(self) -> RowLife {
+        RowLife(self.writes)
+    }
+}
+
+/// Who wrote a row since it last began to exist, the newest first, up to the
+/// first write that no undo of the transactions asked about takes away.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowLife(Vec<Wrote>);
+
+/// Whose a row is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stands {
+    /// A person wrote it, or the log does not know the row.
+    Person,
+    /// Only the server wrote it. `as_made` when one write that no command
+    /// did made it, and nothing wrote it since.
+    Server { as_made: bool },
+    /// Nobody wrote it.
+    Nothing,
+}
+
+impl RowLife {
+    /// Whose the row is once the transactions `undone` are taken away.
+    #[must_use]
+    pub fn without(&self, undone: &[Arc<str>]) -> Stands {
+        let (mut writes, mut made_by_command) = (0_usize, false);
+        for wrote in &self.0 {
+            match wrote {
+                Wrote::Undoable(tx, _) if undone.contains(tx) => {}
+                // Its own removal stands. The row began after it.
+                Wrote::Undoable(_, true) => break,
+                Wrote::Undoable(_, false) | Wrote::Person => return Stands::Person,
+                Wrote::Server { by_command } => {
+                    writes = writes.saturating_add(1);
+                    made_by_command = *by_command;
+                }
+            }
+        }
+        match writes {
+            0 if self.0.is_empty() => Stands::Person,
+            0 => Stands::Nothing,
+            writes => Stands::Server {
+                as_made: writes == 1 && !made_by_command,
+            },
         }
     }
 }
@@ -248,41 +259,92 @@ mod tests {
         assert!(!gone(MEventType::SET, 6).is_gone_since(5));
     }
 
-    #[test]
-    fn a_row_is_the_servers_until_a_person_wrote_it() {
-        // The changes of a row, the newest first. Its parent went at 5.
-        let is_in_the_way = |changes: &[RowWrite]| {
-            let mut only_server = OnlyServer::new(vec![5]);
-            changes
-                .iter()
-                .map(|change| only_server.see(*change))
-                .find(|seen| *seen != Seen::GoOn)
-                == Some(Seen::InTheWay)
-        };
-        let server = |revision| RowWrite {
+    fn server(revision: i64) -> RowChange<'static> {
+        RowChange {
             revision,
+            transaction: None,
             is_removal: false,
             by_person: false,
+            by_command: false,
             is_cancelled: false,
-        };
-        let person = |revision| RowWrite {
+        }
+    }
+
+    fn person(revision: i64) -> RowChange<'static> {
+        RowChange {
             by_person: true,
+            by_command: true,
             ..server(revision)
+        }
+    }
+
+    /// Whose a row with these changes is, the newest first, when its parent
+    /// went at 5 and `undone` of the transactions `a` and `b` are taken away.
+    fn stands(changes: &[RowChange<'_>], undone: &[&str]) -> Stands {
+        let among: Vec<Arc<str>> = vec!["a".into(), "b".into()];
+        let mut life = Life::new(&among, vec![5]);
+        for change in changes {
+            if !life.see(*change) {
+                break;
+            }
+        }
+        let undone: Vec<Arc<str>> = undone.iter().map(|tx| Arc::from(*tx)).collect();
+        life.into_row().without(&undone)
+    }
+
+    #[test]
+    fn a_row_is_the_servers_until_a_person_wrote_it() {
+        let made = Stands::Server { as_made: true };
+        let rewritten = Stands::Server { as_made: false };
+        assert_eq!(stands(&[server(8)], &[]), made);
+        assert_eq!(stands(&[server(9), server(8)], &[]), rewritten);
+        assert_eq!(stands(&[server(9), person(8)], &[]), Stands::Person);
+        // A command without a person made it.
+        let command = RowChange {
+            by_command: true,
+            ..server(8)
         };
-        assert!(!is_in_the_way(&[server(9), server(8)]));
-        assert!(is_in_the_way(&[server(9), person(8)]));
+        assert_eq!(stands(&[command], &[]), rewritten);
         // That write was undone.
-        let undone = RowWrite {
+        let undone = RowChange {
             is_cancelled: true,
-            ..person(8)
+            ..person(9)
         };
-        assert!(!is_in_the_way(&[server(9), undone]));
+        assert_eq!(stands(&[undone, server(8)], &[]), made);
         // What a person wrote was removed, by the log or with its parent.
-        let removed = RowWrite {
+        let removed = RowChange {
             is_removal: true,
             ..server(8)
         };
-        assert!(!is_in_the_way(&[server(9), removed, person(7)]));
-        assert!(!is_in_the_way(&[server(9), person(4)]));
+        assert_eq!(stands(&[server(9), removed, person(7)], &[]), made);
+        assert_eq!(stands(&[server(9), person(4)], &[]), made);
+        // The log does not know it.
+        assert_eq!(stands(&[], &[]), Stands::Person);
+    }
+
+    #[test]
+    fn a_write_counts_until_its_transaction_is_taken_away() {
+        let own = |revision, transaction| RowChange {
+            transaction: Some(transaction),
+            ..person(revision)
+        };
+        let changes = [own(9, "b"), own(8, "a"), server(7)];
+        let made = Stands::Server { as_made: true };
+        assert_eq!(stands(&changes, &["a", "b"]), made);
+        assert_eq!(stands(&changes, &["b"]), Stands::Person);
+        assert_eq!(stands(&changes, &[]), Stands::Person);
+        // Somebody else wrote it before.
+        let theirs = [own(9, "a"), person(8), server(7)];
+        assert_eq!(stands(&theirs, &["a"]), Stands::Person);
+        // A removal of one's own ends the row unless it is taken away.
+        let removal = RowChange {
+            is_removal: true,
+            ..own(8, "a")
+        };
+        let again = [server(9), removal, person(7)];
+        assert_eq!(stands(&again, &["b"]), made);
+        assert_eq!(stands(&again, &["a"]), Stands::Person);
+        // Only their own writes.
+        assert_eq!(stands(&[own(9, "a")], &["a"]), Stands::Nothing);
     }
 }

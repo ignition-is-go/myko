@@ -1,0 +1,377 @@
+//! What goes with a reversal, and whether it may.
+//!
+//! One rule. An undo is allowed when everything that goes with it is the work
+//! that it undoes or was written by the server alone, and when the rows that
+//! it leaves still have what they stand on.
+//!
+//! What goes is found as a deletion finds it: by what the relationships say
+//! goes with a deleted row, by the edges at a deleted end and by the partition
+//! that a deleted row closes. It is read from the rows as the reversal leaves
+//! them, and asked again of every row found, until nothing is added. The
+//! journal then says who wrote each row that goes.
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
+
+use super::{UndoReadContext, failure};
+use crate::{
+    command::CommandError,
+    graph::{EdgeRegistration, EntityRef},
+    item::AnyItem,
+    server::{
+        EnsuredRow, HistoryEntityKey, Link, LiveRows, Replacement, RowLife, Rows, Stands, aside,
+        is_taken,
+    },
+    store::transactions::Written,
+};
+
+pub(super) type Item = Arc<dyn AnyItem>;
+
+pub(super) fn key(row: &Item) -> HistoryEntityKey {
+    HistoryEntityKey::new(row.entity_type(), row.id())
+}
+
+fn key_of(named: &EntityRef) -> HistoryEntityKey {
+    HistoryEntityKey::new(named.entity_type.clone(), named.id.clone())
+}
+
+/// What a reversal does with one row.
+pub(super) struct Change {
+    /// The row before the reversal.
+    pub now: Option<Item>,
+    pub after: Option<Item>,
+}
+
+/// What a reversal does, by row.
+pub(super) type Changes = HashMap<HistoryEntityKey, Change>;
+
+/// The rows as the reversal leaves them, before anything goes with what it
+/// removes.
+struct Planned<'a> {
+    live: &'a LiveRows<'a>,
+    changes: &'a Changes,
+    /// The rows that it sets, by type.
+    set: HashMap<&'static str, Vec<&'a Item>>,
+    /// The edges among them, with what their type says.
+    edges: Vec<(&'static EdgeRegistration, &'a Item)>,
+}
+
+impl<'a> Planned<'a> {
+    fn new(live: &'a LiveRows<'a>, changes: &'a Changes) -> Self {
+        let mut set: HashMap<_, Vec<_>> = HashMap::new();
+        for row in changes.values().filter_map(|change| change.after.as_ref()) {
+            set.entry(row.entity_type()).or_default().push(row);
+        }
+        let edges = inventory::iter::<EdgeRegistration>
+            .into_iter()
+            .flat_map(|edge| {
+                let rows = set.get(edge.edge_type).into_iter().flatten();
+                rows.map(move |row| (edge, *row))
+            })
+            .collect();
+        Self {
+            live,
+            changes,
+            set,
+            edges,
+        }
+    }
+
+    /// `found` of the rows as they are, as the reversal leaves them: a row
+    /// that it writes counts by what it sets, and that is in `set`.
+    fn left(&self, mut found: Vec<Item>, set: impl Iterator<Item = &'a Item>) -> Vec<Item> {
+        found.retain(|row| !self.changes.contains_key(&key(row)));
+        found.extend(set.cloned());
+        found
+    }
+
+    fn edges_at(&self, end: &Item) -> Result<Vec<Item>, String> {
+        let at = EntityRef::new(end.entity_type(), end.id());
+        let mut set = Vec::new();
+        for (edge, row) in &self.edges {
+            if is_taken(edge, row, &at)? {
+                set.push(*row);
+            }
+        }
+        Ok(self.left(self.live.edges_at(end)?, set.into_iter()))
+    }
+
+    fn living_in(&self, owner: &Item) -> Vec<Item> {
+        let set = self.set.values().flatten().copied();
+        let found = self.live.living_in(owner);
+        self.left(found, set.filter(|row| self.live.is_in(owner, row)))
+    }
+
+    /// Whether the row is there.
+    fn has(&self, named: &EntityRef) -> bool {
+        match self.changes.get(&key_of(named)) {
+            Some(change) => change.after.is_some(),
+            None => {
+                self.live
+                    .server()
+                    .exists_unloaded(&named.entity_type, &named.id)
+                    || self.live.find(&named.entity_type, &named.id).is_some()
+            }
+        }
+    }
+}
+
+impl Rows for Planned<'_> {
+    fn keeps(&self, _kind: &str) -> bool {
+        true
+    }
+
+    fn naming(&self, link: &Link, target: &Item) -> Vec<Item> {
+        let named = EntityRef::new(target.entity_type(), target.id());
+        let set = self.set.get(link.kind).into_iter().flatten().copied();
+        let found = self.live.naming(link, target);
+        self.left(found, set.filter(|row| link.names_it(row.as_ref(), &named)))
+    }
+
+    fn owned(&self, kind: &'static str, id: &Arc<str>) -> Option<Item> {
+        match self.changes.get(&HistoryEntityKey::new(kind, id.clone())) {
+            Some(change) => change.after.clone(),
+            None => self.live.find(kind, id),
+        }
+    }
+}
+
+/// Every row that goes with a reversal, as it is when it goes.
+pub(super) struct Closure(HashMap<HistoryEntityKey, Item>);
+
+impl Closure {
+    /// # Errors
+    /// Returns the refusal of an edge that keeps its end.
+    pub(super) fn of(live: &LiveRows<'_>, changes: &Changes) -> Result<Self, String> {
+        let planned = Planned::new(live, changes);
+        let relations = live.server().relations();
+        let mut rows = HashMap::new();
+        let mut found: Vec<Item> = changes
+            .values()
+            .filter(|change| change.after.is_none())
+            .filter_map(|change| change.now.clone())
+            .collect();
+        while !found.is_empty() {
+            let mut by_kind: BTreeMap<_, Vec<Item>> = BTreeMap::new();
+            for row in std::mem::take(&mut found) {
+                let key = key(&row);
+                if rows.contains_key(&key) {
+                    continue;
+                }
+                // A row that the reversal sets goes as it is now, and takes
+                // what either value says is its own.
+                let values = changes.get(&key).map_or_else(
+                    || vec![Arc::clone(&row)],
+                    |change| {
+                        let values = [&change.now, &change.after];
+                        values.into_iter().flatten().cloned().collect()
+                    },
+                );
+                by_kind
+                    .entry(row.entity_type())
+                    .or_default()
+                    .extend(values.iter().cloned());
+                rows.insert(key, values.into_iter().next().unwrap_or(row));
+            }
+            for items in by_kind.values() {
+                found.extend(relations.taken_with(items, &planned).flatten());
+                for item in items {
+                    found.extend(planned.edges_at(item)?);
+                    found.extend(planned.living_in(item));
+                }
+            }
+        }
+        Ok(Self(rows))
+    }
+
+    /// The rows that go and that the reversal did not make, for the journal
+    /// to say who wrote them. A row that nothing stores holds no edit.
+    pub(super) fn asked(&self, live: &LiveRows<'_>, changes: &Changes) -> Vec<EnsuredRow> {
+        let server = live.server();
+        let is_made_by_it = |key: &HistoryEntityKey| {
+            changes
+                .get(key)
+                .is_some_and(|change| change.after.is_none())
+        };
+        let mut asked: Vec<_> = self
+            .0
+            .iter()
+            .filter(|(key, row)| !is_made_by_it(key) && server.persists_durably(row.entity_type()))
+            .map(|(key, row)| {
+                let ensured_for = server.relations().ensured_for(row.as_ref());
+                let parents = ensured_for.into_iter().flatten().chain(live.room_of(row));
+                EnsuredRow {
+                    key: key.clone(),
+                    parents: parents.map(|parent| key_of(&parent)).collect(),
+                    until: i64::MAX,
+                }
+            })
+            .collect();
+        asked.sort_by(|a, b| {
+            (&a.key.item_type, &a.key.item_id).cmp(&(&b.key.item_type, &b.key.item_id))
+        });
+        asked
+    }
+
+    /// Refuses a reversal that takes what a person wrote, or that leaves a
+    /// row without what it stands on. `undone` are the transactions that it
+    /// reverses.
+    ///
+    /// # Errors
+    /// Returns the refusal, with the row.
+    pub(super) fn allow(
+        &self,
+        live: &LiveRows<'_>,
+        changes: &Changes,
+        lives: &Lives,
+        undone: &[Arc<str>],
+    ) -> Result<(), String> {
+        let newer = |key: &HistoryEntityKey| {
+            format!(
+                "undo would change a newer dependent {}:{}",
+                key.item_type, key.item_id
+            )
+        };
+        for row in self.asked(live, changes) {
+            if lives.stands(&row.key, undone) == Stands::Person {
+                return Err(newer(&row.key));
+            }
+        }
+        let planned = Planned::new(live, changes);
+        let relations = live.server().relations();
+        let is_there =
+            |key: &HistoryEntityKey| changes.get(key).is_none_or(|change| change.now.is_some());
+        // A deletion does not take these along. It rewrites a list, and it
+        // leaves a reference as it is.
+        for (_, row) in self.0.iter().filter(|(key, _)| is_there(key)) {
+            for leaning in relations.leaning_on(row, &planned) {
+                let key = key(&leaning);
+                if !self.0.contains_key(&key) && live.server().persists_durably(&key.item_type) {
+                    return Err(newer(&key));
+                }
+            }
+        }
+        let stays = |named: &EntityRef| !self.0.contains_key(&key_of(named)) && planned.has(named);
+        let set = changes.iter().filter_map(|(key, change)| {
+            let row = change.after.as_ref()?;
+            (!self.0.contains_key(key)).then_some(row)
+        });
+        for row in set {
+            let mut stands_on = relations.stands_on(row.as_ref());
+            for (edge, _) in planned
+                .edges
+                .iter()
+                .filter(|(_, edge)| Arc::ptr_eq(edge, row))
+            {
+                let ends = (edge.extract)(row.as_ref()).map_err(|error| error.to_string())?;
+                stands_on.extend([(ends.a.entity, false), (ends.b.entity, false)]);
+            }
+            if let Some((missing, only_refers)) = stands_on.iter().find(|(named, _)| !stays(named))
+            {
+                let what = if *only_refers {
+                    "reference"
+                } else {
+                    "dependency"
+                };
+                return Err(format!(
+                    "undo has a missing {what} {}:{}",
+                    missing.entity_type, missing.id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// What the reversal writes: the rows that it sets and that stay, and the
+    /// rows that it removes. A row that it would set and that goes is removed
+    /// when it is there, because a deletion reads the row as it is and could
+    /// leave it.
+    pub(super) fn changes(&self, changes: &Changes) -> Replacement {
+        let mut replacement = Replacement::default();
+        for (key, change) in changes {
+            match (&change.after, &change.now) {
+                (Some(after), _) if !self.0.contains_key(key) => {
+                    replacement.upserts.push(Arc::clone(after));
+                }
+                (_, Some(now)) => replacement.deletes.push(Arc::clone(now)),
+                _ => {}
+            }
+        }
+        replacement
+    }
+
+    /// The rows that go and that the reversal does not name, without the
+    /// ones that are as `ensure_for` made them.
+    pub(super) fn lost(
+        &self,
+        live: &LiveRows<'_>,
+        changes: &Changes,
+        lives: &Lives,
+        undone: &[Arc<str>],
+    ) -> Vec<EntityRef> {
+        let relations = live.server().relations();
+        let asked = self.asked(live, changes);
+        let unnamed = asked.iter().filter(|row| !changes.contains_key(&row.key));
+        unnamed
+            .filter(|row| {
+                let as_made = lives.stands(&row.key, undone) == Stands::Server { as_made: true };
+                let ensured = self
+                    .0
+                    .get(&row.key)
+                    .map(|row| relations.ensured_for(row.as_ref()));
+                !(as_made && ensured.flatten().is_some())
+            })
+            .map(|row| EntityRef::new(row.key.item_type.clone(), row.key.item_id.clone()))
+            .collect()
+    }
+}
+
+/// Who wrote the rows that go with a reversal, as the journal has it.
+#[derive(Default)]
+pub(super) struct Lives(HashMap<HistoryEntityKey, RowLife>);
+
+impl Lives {
+    /// Asks the journal for the ones of `rows` that it was not asked for.
+    /// `among` are the transactions that a reversal can take away.
+    pub(super) fn read(
+        &mut self,
+        ctx: &impl UndoReadContext,
+        mut rows: Vec<EnsuredRow>,
+        among: &[Arc<str>],
+    ) -> Result<(), CommandError> {
+        rows.retain(|row| !self.0.contains_key(&row.key));
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let history = ctx
+            .__server_ctx()
+            .history_replay()
+            .ok_or_else(|| failure(ctx, "durable transaction history is unavailable"))?;
+        let lives = aside(|| history.lives(&rows, among)).map_err(|error| failure(ctx, error))?;
+        self.0
+            .extend(rows.into_iter().map(|row| row.key).zip(lives));
+        Ok(())
+    }
+
+    /// Whether the journal was asked for each of `rows`.
+    pub(super) fn has_all(&self, rows: &[EnsuredRow]) -> bool {
+        rows.iter().all(|row| self.0.contains_key(&row.key))
+    }
+
+    /// Whose the row is without the transactions `undone`. A row that the
+    /// journal was not asked for is not known to be the server's.
+    fn stands(&self, key: &HistoryEntityKey, undone: &[Arc<str>]) -> Stands {
+        self.0
+            .get(key)
+            .map_or(Stands::Person, |life| life.without(undone))
+    }
+
+    /// Whether `written` can change what was read. A row that a person wrote
+    /// stays that, whatever is written.
+    pub(super) fn is_outdated(&self, written: &Written, among: &[Arc<str>]) -> bool {
+        self.0
+            .iter()
+            .any(|(key, life)| life.without(among) != Stands::Person && written.rows.contains(key))
+    }
+}

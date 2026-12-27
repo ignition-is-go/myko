@@ -1,8 +1,8 @@
 //! Indexed transaction selection and repeatable prior-state lookup.
 use super::{PostgresHistoryStore, connect_pg_client, qi, undo_list::compensated};
 use myko::server::{
-    EnsuredRow, EventRecord, GoneRow, HistoryEntityKey, OnlyServer, RowChange, RowWrite, Seen,
-    SinceMade, TransactionChange, TransactionHistory,
+    EnsuredRow, EventRecord, GoneRow, HistoryEntityKey, Life, RowChange, RowLife,
+    TransactionChange, TransactionHistory,
 };
 use std::sync::Arc;
 
@@ -249,169 +249,67 @@ impl PostgresHistoryStore {
     }
     /// # Errors
     /// Returns an error when the changes of a row cannot be read.
-    pub fn edits_since_made(
-        &self,
-        user: &myko::identity::UserId,
-        rows: &[EnsuredRow],
-        among: &[Arc<str>],
-    ) -> Result<Vec<Option<Vec<Arc<str>>>>, String> {
-        let mut client = connect_pg_client(&self.config, "edits_since_made")?;
+    pub fn lives(&self, rows: &[EnsuredRow], among: &[Arc<str>]) -> Result<Vec<RowLife>, String> {
+        let mut client = connect_pg_client(&self.config, "lives")?;
         let table = qi(&self.config.table);
-        let changes = self.prepare_changes(&mut client)?;
-        rows.iter()
-            .map(|row| {
-                let mut since = SinceMade::new(among);
-                let made =
-                    Self::changes(&mut client, &changes, user.as_ref(), row, |change, _| {
-                        since.see(change)
-                    })?;
-                match made {
-                    (Seen::Made, revision) => {
-                        let until = revision.saturating_sub(1);
-                        let was_gone = Self::was_gone(&mut client, &table, row, until)?;
-                        Ok(was_gone.then(|| since.edits()))
-                    }
-                    _ => Ok(None),
-                }
-            })
-            .collect()
-    }
-
-    /// # Errors
-    /// Returns an error when the changes of a row cannot be read.
-    pub fn written_by_person(&self, rows: &[EnsuredRow]) -> Result<Vec<bool>, String> {
-        let mut client = connect_pg_client(&self.config, "written_by_person")?;
-        let changes = self.prepare_changes(&mut client)?;
+        let completions = qi(&format!("{}_transactions", self.config.table));
+        let cancelled = compensated(&table, &completions, "e.tx");
+        let changes = client
+            .prepare(&format!(
+                "SELECT e.id, e.tx, e.change_type, e.event->'provenance' ? 'commandId',
+                    e.event->'provenance'->>'actorUserId' IS NOT NULL
+                        OR e.event->'provenance'->>'unverifiedClientId' IS NOT NULL,
+                    {cancelled}
+                FROM {table} e WHERE e.item_type = $1 AND e.item_id = $2 AND e.id <= $3
+                ORDER BY e.id DESC LIMIT {ROW_CHANGES}"
+            ))
+            .map_err(|error| error.to_string())?;
         let removals = client
             .prepare(&format!(
-                "SELECT id FROM {} WHERE item_type = $1 AND item_id = $2 AND change_type = 'DEL'",
-                qi(&self.config.table)
+                "SELECT id FROM {table} WHERE item_type = $1 AND item_id = $2
+                    AND change_type = 'DEL' AND id <= $3"
             ))
             .map_err(|error| error.to_string())?;
         rows.iter()
             .map(|row| {
                 let mut removed = Vec::new();
                 for parent in &row.parents {
+                    let (kind, id) = (parent.item_type.as_ref(), parent.item_id.as_ref());
                     let found = client
-                        .query(
-                            &removals,
-                            &[&parent.item_type.as_ref(), &parent.item_id.as_ref()],
-                        )
+                        .query(&removals, &[&kind, &id, &row.until])
                         .map_err(|error| error.to_string())?;
                     removed.extend(found.iter().map(|row| row.get::<_, i64>(0)));
                 }
-                let mut only_server = OnlyServer::new(removed);
-                let (seen, _) = Self::changes(&mut client, &changes, "", row, |_, write| {
-                    only_server.see(write)
-                })?;
-                Ok(seen == Seen::InTheWay)
+                let mut life = Life::new(among, removed);
+                let (kind, id) = (row.key.item_type.as_ref(), row.key.item_id.as_ref());
+                let mut until = row.until;
+                'pages: loop {
+                    let page = client
+                        .query(&changes, &[&kind, &id, &until])
+                        .map_err(|error| error.to_string())?;
+                    if page.is_empty() {
+                        break;
+                    }
+                    for change in page {
+                        let revision: i64 = change.get(0);
+                        until = revision.saturating_sub(1);
+                        let transaction: String = change.get(1);
+                        let goes_on = life.see(RowChange {
+                            revision,
+                            transaction: Some(&transaction),
+                            is_removal: change.get::<_, String>(2) == "DEL",
+                            by_person: change.get::<_, Option<bool>>(4).unwrap_or(false),
+                            by_command: change.get::<_, Option<bool>>(3).unwrap_or(false),
+                            is_cancelled: change.get(5),
+                        });
+                        if !goes_on {
+                            break 'pages;
+                        }
+                    }
+                }
+                Ok(life.into_row())
             })
             .collect()
-    }
-
-    /// The query of [`Self::changes`].
-    fn prepare_changes(
-        &self,
-        client: &mut postgres::Client,
-    ) -> Result<postgres::Statement, String> {
-        let table = qi(&self.config.table);
-        let completions = qi(&format!("{}_transactions", self.config.table));
-        let cancelled = compensated(&table, &completions, "e.tx");
-        client
-            .prepare(&format!(
-                "SELECT e.id, e.tx, e.change_type, e.event->'provenance' ? 'commandId',
-                    e.event->'provenance'->>'actorUserId', {cancelled},
-                    e.event->'provenance'->>'unverifiedClientId' IS NOT NULL
-                FROM {table} e WHERE e.item_type = $1 AND e.item_id = $2 AND e.id <= $3
-                ORDER BY e.id DESC LIMIT {ROW_CHANGES}"
-            ))
-            .map_err(|error| error.to_string())
-    }
-
-    /// Shows `see` the changes of `row`, the newest first, until it has seen
-    /// enough. Returns what it said last, and of which.
-    fn changes(
-        client: &mut postgres::Client,
-        query: &postgres::Statement,
-        user: &str,
-        row: &EnsuredRow,
-        mut see: impl FnMut(RowChange<'_>, RowWrite) -> Seen,
-    ) -> Result<(Seen, i64), String> {
-        let mut until = row.until;
-        loop {
-            let changes = client
-                .query(
-                    query,
-                    &[
-                        &row.key.item_type.as_ref(),
-                        &row.key.item_id.as_ref(),
-                        &until,
-                    ],
-                )
-                .map_err(|error| error.to_string())?;
-            if changes.is_empty() {
-                return Ok((Seen::GoOn, until));
-            }
-            for change in changes {
-                let revision: i64 = change.get(0);
-                until = revision.saturating_sub(1);
-                let transaction: String = change.get(1);
-                let actor: Option<String> = change.get(4);
-                let is_removal = change.get::<_, String>(2) == "DEL";
-                let is_cancelled = change.get(5);
-                let seen = see(
-                    RowChange {
-                        own: (actor.as_deref() == Some(user)).then_some(&*transaction),
-                        is_removal,
-                        by_command: change.get::<_, Option<bool>>(3).unwrap_or(false),
-                        is_cancelled,
-                    },
-                    RowWrite {
-                        revision,
-                        is_removal,
-                        by_person: actor.is_some() || change.get::<_, bool>(6),
-                        is_cancelled,
-                    },
-                );
-                if seen != Seen::GoOn {
-                    return Ok((seen, revision));
-                }
-            }
-        }
-    }
-
-    /// Whether there was no such row after revision `until`: it was never
-    /// written, or it or one of its parents was removed after its last write.
-    fn was_gone(
-        client: &mut postgres::Client,
-        table: &str,
-        row: &EnsuredRow,
-        until: i64,
-    ) -> Result<bool, String> {
-        let parts = |part: fn(&HistoryEntityKey) -> &str| -> Vec<&str> {
-            row.parents.iter().map(part).collect()
-        };
-        client
-            .query_one(
-                &format!(
-                    "WITH last AS (SELECT id, change_type FROM {table}
-                        WHERE item_type = $1 AND item_id = $2 AND id <= $3
-                        ORDER BY id DESC LIMIT 1)
-                    SELECT NOT EXISTS (SELECT 1 FROM last WHERE change_type <> 'DEL'
-                        AND NOT EXISTS (SELECT 1 FROM unnest($4::text[], $5::text[]) p(kind, item)
-                            JOIN {table} gone ON gone.item_type = p.kind AND gone.item_id = p.item
-                            WHERE gone.change_type = 'DEL' AND gone.id > last.id AND gone.id <= $3))"
-                ),
-                &[
-                    &row.key.item_type.as_ref(),
-                    &row.key.item_id.as_ref(),
-                    &until,
-                    &parts(|parent| &parent.item_type),
-                    &parts(|parent| &parent.item_id),
-                ],
-            )
-            .map(|row| row.get(0))
-            .map_err(|error| error.to_string())
     }
 
     /// # Errors

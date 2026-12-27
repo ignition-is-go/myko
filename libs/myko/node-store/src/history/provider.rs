@@ -12,9 +12,8 @@ use myko::{
     item::ItemParseFn,
     server::{
         CommittedHistoryEvent, EnsuredRow, GoneRow, HandlerRegistry, HistoryEntityKey,
-        HistoryFilter, HistoryPage, HistoryReplayProvider, HistorySubscription, OnlyServer,
-        RowChange, RowWrite, Seen, SinceMade, TransactionChange, TransactionHistory,
-        UserTransaction, history_storage_types,
+        HistoryFilter, HistoryPage, HistoryReplayProvider, HistorySubscription, Life, RowChange,
+        RowLife, TransactionChange, TransactionHistory, UserTransaction, history_storage_types,
     },
     store::StoreRegistry,
     wire::{MEvent, QueryWindow},
@@ -284,66 +283,9 @@ impl Reading<'_> {
 }
 
 impl Reading<'_> {
-    /// What stands between `row` and the write that made it, for `user` and
-    /// the transactions `among`.
-    fn since_made(
-        &mut self,
-        row: &EnsuredRow,
-        user: &str,
-        among: &[Arc<str>],
-    ) -> Result<Option<Vec<Arc<str>>>, String> {
-        let (ty, id) = (&*row.key.item_type, &*row.key.item_id);
-        let mut since = SinceMade::new(among);
-        let mut until = u64::try_from(row.until).unwrap_or(0);
-        while let Some(place) = self.view.newest(ty, id, until)? {
-            until = place.number.saturating_sub(1);
-            let by_command = !place.user.is_empty()
-                || self
-                    .change(place.number)?
-                    .origin
-                    .as_ref()
-                    .is_some_and(|origin| origin.operation.is_some());
-            let seen = since.see(RowChange {
-                own: (!user.is_empty() && place.user == user && !place.again)
-                    .then_some(&*place.transaction),
-                is_removal: place.removal,
-                by_command,
-                is_cancelled: self.view.is_compensated(&place)?,
-            });
-            match seen {
-                Seen::GoOn => {}
-                Seen::InTheWay => return Ok(None),
-                Seen::Made => {
-                    let was_gone = self.was_gone(row, until)?;
-                    return Ok(was_gone.then(|| since.edits()));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// Whether there was no such row after entry `until`: it was never
-    /// written, or it or one of its parents was removed after its last write.
-    fn was_gone(&self, row: &EnsuredRow, until: u64) -> Result<bool, String> {
-        let Some(last) = self
-            .view
-            .newest(&row.key.item_type, &row.key.item_id, until)?
-        else {
-            return Ok(true);
-        };
-        let mut is_gone = last.removal;
-        for parent in &row.parents {
-            let (ty, id) = (&parent.item_type, &parent.item_id);
-            self.view.changes(ty, id, last.number, until, |place| {
-                is_gone |= place.removal;
-                Ok(!is_gone)
-            })?;
-        }
-        Ok(is_gone)
-    }
-
-    /// Whether a person wrote `row` since it was made.
-    fn is_by_person(&self, row: &EnsuredRow) -> Result<bool, String> {
+    /// Who wrote `row` since it last began to exist, where an undo can take
+    /// the transactions `among` away.
+    fn life(&mut self, row: &EnsuredRow, among: &[Arc<str>]) -> Result<RowLife, String> {
         let until = u64::try_from(row.until).unwrap_or(0);
         let mut removals = Vec::new();
         for parent in &row.parents {
@@ -355,19 +297,30 @@ impl Reading<'_> {
                 Ok(true)
             })?;
         }
-        let mut only_server = OnlyServer::new(removals);
-        let mut seen = Seen::GoOn;
-        let (ty, id) = (&row.key.item_type, &row.key.item_id);
-        self.view.changes(ty, id, 0, until, |place| {
-            seen = only_server.see(RowWrite {
+        let mut life = Life::new(among, removals);
+        let (ty, id) = (&*row.key.item_type, &*row.key.item_id);
+        let mut until = until;
+        while let Some(place) = self.view.newest(ty, id, until)? {
+            until = place.number.saturating_sub(1);
+            let by_command = !place.user.is_empty()
+                || self
+                    .change(place.number)?
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.operation.is_some());
+            let goes_on = life.see(RowChange {
                 revision: row_id(place.number),
+                transaction: (!place.again).then_some(&*place.transaction),
                 is_removal: place.removal,
                 by_person: place.is_by_person(),
+                by_command,
                 is_cancelled: self.view.is_compensated(&place)?,
             });
-            Ok(seen == Seen::GoOn)
-        })?;
-        Ok(seen == Seen::InTheWay)
+            if !goes_on {
+                break;
+            }
+        }
+        Ok(life.into_row())
     }
 
     /// The rows of the type `name` that were removed since entry `after`, and
@@ -640,18 +593,11 @@ impl HistoryReplayProvider for Provider {
         })
     }
 
-    fn edits_since_made(
-        &self,
-        user: &UserId,
-        rows: &[EnsuredRow],
-        among: &[Arc<str>],
-    ) -> Result<Vec<Option<Vec<Arc<str>>>>, String> {
-        let (user, rows, among) = (user.clone(), rows.to_vec(), among.to_vec());
+    fn lives(&self, rows: &[EnsuredRow], among: &[Arc<str>]) -> Result<Vec<RowLife>, String> {
+        let (rows, among) = (rows.to_vec(), among.to_vec());
         self.reads.read(move |history| {
             let mut reading = history.read()?;
-            rows.iter()
-                .map(|row| reading.since_made(row, user.as_ref(), &among))
-                .collect()
+            rows.iter().map(|row| reading.life(row, &among)).collect()
         })
     }
 
@@ -667,14 +613,6 @@ impl HistoryReplayProvider for Provider {
             history
                 .read()?
                 .gone(&item_type, number(after), closed_at.map(number))
-        })
-    }
-
-    fn written_by_person(&self, rows: &[EnsuredRow]) -> Result<Vec<bool>, String> {
-        let rows = rows.to_vec();
-        self.reads.read(move |history| {
-            let reading = history.read()?;
-            rows.iter().map(|row| reading.is_by_person(row)).collect()
         })
     }
 

@@ -4,7 +4,8 @@
 //! room, and a mark is where its desk is.
 use super::*;
 use myko::{
-    entities::undo::UndoLogPage,
+    entities::undo::{UndoLogPage, UndoTransactionResult},
+    graph::EntityRef,
     hyphae::scheduler::Domain,
     prelude::Eventable,
     server::{
@@ -254,16 +255,16 @@ impl HistoryReplayProvider for Watched {
     fn entity_event_at(&self, key: &HistoryEntityKey, row: i64) -> Result<Option<MEvent>, String> {
         self.inner.entity_event_at(key, row)
     }
-    fn edits_since_made(
+    fn lives(
         &self,
-        user: &myko::identity::UserId,
         rows: &[EnsuredRow],
         among: &[Arc<str>],
-    ) -> Result<Vec<Option<Vec<Arc<str>>>>, String> {
+    ) -> Result<Vec<myko::server::RowLife>, String> {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        let edits = self.inner.edits_since_made(user, rows, among);
+        let lives = self.inner.lives(rows, among);
         self.origin.reach();
-        edits
+        self.writers.reach();
+        lives
     }
     fn gone_without_command(
         &self,
@@ -273,12 +274,6 @@ impl HistoryReplayProvider for Watched {
     ) -> Result<Vec<myko::server::GoneRow>, String> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.inner.gone_without_command(item_type, after, closed_at)
-    }
-    fn written_by_person(&self, rows: &[EnsuredRow]) -> Result<Vec<bool>, String> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
-        let by_person = self.inner.written_by_person(rows);
-        self.writers.reach();
-        by_person
     }
     fn replay_to_store(
         &self,
@@ -574,6 +569,17 @@ impl Rooms {
         .map(|result| result.events_applied)
         .map_err(|error| error.message)
         .inspect(|_| self.server.settle())
+    }
+
+    /// [`undo`](Self::undo), with all that it answers.
+    fn undone(&self, user: &str, tx: &str) -> anyhow::Result<UndoTransactionResult> {
+        let ctx = self.command(user, &format!("undo-{tx}-{}", uuid::Uuid::new_v4()), None)?;
+        let undo = UndoTransaction {
+            transaction_id: tx.into(),
+        };
+        let undone = undo.execute(ctx).map_err(command_error)?;
+        self.server.settle();
+        Ok(undone)
     }
 
     fn undo_range(&self, user: &str, ids: &[&str]) -> Result<usize, String> {
@@ -1615,7 +1621,7 @@ pub fn a_creation_and_a_change_of_what_it_made_in_one_command_are_undone() -> an
     Ok(())
 }
 
-pub fn a_later_write_of_what_a_creation_made_is_in_the_way() -> anyhow::Result<()> {
+pub fn what_only_the_server_wrote_later_goes_and_is_named() -> anyhow::Result<()> {
     let rooms = Rooms::new()?;
     rooms.edit("alice", "light", None, &kind("light"))?;
     let made = rooms.setting_of("light", "red")?;
@@ -1627,19 +1633,21 @@ pub fn a_later_write_of_what_a_creation_made_is_in_the_way() -> anyhow::Result<(
     })?;
     rooms.server.set(&made)?;
     rooms.settled()?;
-    let undone = rooms.undo("alice", "light");
-    anyhow::ensure!(is_dependent(&undone), "{undone:?}");
     let listed = rooms.list("alice")?;
-    anyhow::ensure!(
-        listed
-            .entries
-            .first()
-            .is_some_and(|entry| entry.blocked_reason.is_some())
-    );
+    let first = listed.entries.first();
+    anyhow::ensure!(first.is_some_and(|entry| entry.blocked_reason.is_none()));
+    // No person wrote it, so it goes. It is not as it was made, so the undo
+    // says that it went.
+    let undone = rooms.undone("alice", "light")?;
+    let lost = [EntityRef::new(
+        UndoSetting::ENTITY_NAME_STATIC,
+        made.id.0.clone(),
+    )];
+    anyhow::ensure!(undone.lost == lost, "{:?}", undone.lost);
+    rooms.settled()?;
+    anyhow::ensure!(rooms.settings_of("light").is_empty());
     let rooms = rooms.restart()?;
-    let undone = rooms.undo("alice", "light");
-    anyhow::ensure!(is_dependent(&undone), "{undone:?}");
-    anyhow::ensure!(rooms.setting_of("light", "red")? == made);
+    anyhow::ensure!(rooms.settings_of("light").is_empty());
     Ok(())
 }
 
@@ -1838,21 +1846,12 @@ pub fn a_row_that_somebody_made_does_not_go_with_a_creation() -> anyhow::Result<
             kind_id: "light".into(),
             ..rooms.setting("red")?
         };
-        let change = |rooms: &Rooms| {
-            // The server writes the one of its own, so only the id tells.
-            if comes_first {
-                rooms.edit("bob", "his", Some("red"), &his)
-            } else {
-                rooms.server.set(&his)?;
-                rooms.settled()
-            }
-        };
         if comes_first {
-            change(&rooms)?;
+            rooms.edit("bob", "his", Some("red"), &his)?;
         }
         rooms.edit("alice", "light", None, &kind("light"))?;
         if !comes_first {
-            change(&rooms)?;
+            rooms.edit("bob", "his", Some("red"), &his)?;
         }
         let undone = rooms.undo("alice", "light");
         anyhow::ensure!(is_dependent(&undone), "{undone:?}");
@@ -2328,7 +2327,7 @@ pub fn a_removal_of_what_a_creation_made_is_a_later_change() -> anyhow::Result<(
     rooms.server.del(&kind("light"))?;
     rooms.settled()?;
     rooms.edit("alice", "hers", Some("red"), &made)?;
-    let origin = |among: &[&str]| -> anyhow::Result<Vec<Option<Vec<Arc<str>>>>> {
+    let stands = |among: &[&str]| -> anyhow::Result<Vec<myko::server::Stands>> {
         let parents = [
             (UndoKind::ENTITY_NAME_STATIC, "light"),
             (UndoRoom::ENTITY_NAME_STATIC, "red"),
@@ -2342,15 +2341,15 @@ pub fn a_removal_of_what_a_creation_made_is_a_later_change() -> anyhow::Result<(
             until: i64::MAX,
         };
         let among: Vec<Arc<str>> = among.iter().map(|tx| Arc::from(*tx)).collect();
-        rooms
-            .store
-            .history()
-            .edits_since_made(&"profile:alice".into(), &[row], &among)
-            .map_err(anyhow::Error::msg)
+        let lives = rooms.store.history().lives(&[row], &among);
+        let lives = lives.map_err(anyhow::Error::msg)?;
+        Ok(lives.iter().map(|life| life.without(&among)).collect())
     };
     // Without her write the row was gone, so no write of the server made it.
-    let found = origin(&["hers"])?;
-    anyhow::ensure!(found == [None], "{found:?}");
+    let found = stands(&["hers"])?;
+    anyhow::ensure!(found == [myko::server::Stands::Nothing], "{found:?}");
+    let found = stands(&[])?;
+    anyhow::ensure!(found == [myko::server::Stands::Person], "{found:?}");
 
     // One that somebody removed after the creation is not there to go.
     let rooms = Rooms::new()?;
