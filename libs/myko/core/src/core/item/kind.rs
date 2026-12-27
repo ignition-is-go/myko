@@ -144,16 +144,26 @@
 //! A type that says its kind does not compile otherwise, and the parent or the
 //! child it names must be in scope for that:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0080
 //! # pub use myko::*;
 //! mod plan {
 //!     use myko::prelude::*;
 //!
 //!     #[myko_item(shared(root))]
 //!     pub struct Plan {}
+//! }
+//! mod folder {
+//!     use myko::prelude::*;
 //!
 //!     #[myko_item(local)]
 //!     pub struct Folder {}
+//! }
+//! mod step {
+//!     use super::{
+//!         folder::{Folder, FolderId},
+//!         plan::{Plan, PlanId},
+//!     };
+//!     use myko::prelude::*;
 //!
 //!     /// Removed with its folder, which a node that copies the plan lacks.
 //!     #[myko_item(shared(below = plan_id))]
@@ -167,13 +177,17 @@
 //! # fn main() {}
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0080
 //! # pub use myko::*;
-//! mod plan {
+//! mod cursor {
 //!     use myko::prelude::*;
 //!
 //!     #[myko_item(transient)]
 //!     pub struct Cursor {}
+//! }
+//! mod mark {
+//!     use super::cursor::{Cursor, CursorId};
+//!     use myko::prelude::*;
 //!
 //!     /// Stored, and removed with a row that no store has.
 //!     #[myko_item(local)]

@@ -667,10 +667,14 @@ fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
 
     let store = held::open_again(&disk, &path, NO_WAIT);
     let (server, ctx) = serve(&store);
+    // A transaction of its own, which the other node writes over.
+    run(&ctx, "te", |run| run.emit_set(&draft("e", "mine")).unwrap());
     let mut cut = None;
     run(&ctx, "t1", |run| {
-        run.emit_set(&draft("d", "two")).unwrap();
-        run.emit_set(&plan("p", "two")).unwrap();
+        // Both are stored before the store says that the command began, so
+        // it says under each root which entries are of the command.
+        run.emit_set_any_batch([item("Draft", "d", "two"), item("Plan", "p", "two")])
+            .unwrap();
         store.flush().unwrap();
         // An entry of the other node comes in between two parts of it.
         let records = disk.records();
@@ -678,7 +682,9 @@ fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
         let ordered = other::in_order(&records);
         let root = other::root_of(&records, &ordered, "Draft", "e").unwrap();
         let seen = other::current(&ordered, "Draft", "e", "name");
-        let fields = [("name", "\"theirs\"", seen)];
+        // The value that the row has, so that only the place of the entry
+        // in the order says that it came later.
+        let fields = [("name", "\"mine\"", seen)];
         let entry = second.write(root, &type_here("Draft"), "e", &fields);
         let verdicts = store.receive(vec![entry]).unwrap();
         assert!(matches!(verdicts[..], [Verdict::Accepted]), "{verdicts:?}");
@@ -701,7 +707,7 @@ fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
         ]
     };
     let some = |names: [&str; 3]| names.map(|name| Some(name.to_owned()));
-    assert_eq!(names(&ctx), some(["two", "two", "theirs"]));
+    assert_eq!(names(&ctx), some(["two", "two", "mine"]));
     assert!(!has::<Step>(&ctx.registry, "s"));
     let listed = ctx.interrupted_commands();
     let [one] = listed.as_slice() else {
@@ -719,7 +725,17 @@ fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
             .map(|undone| undone.events_applied)
     };
     assert_eq!(undo(&ctx, "u1").unwrap(), 2);
-    assert_eq!(names(&ctx), some(["one", "one", "theirs"]));
+    assert_eq!(names(&ctx), some(["one", "one", "mine"]));
+    // What the other node wrote later on the row is a later edit.
+    let undo_own = |ctx: &Arc<MykoServerContext>, by: &str| {
+        let undo = UndoTransaction {
+            transaction_id: "te".into(),
+        };
+        undo.execute(command(ctx, "ann", by))
+    };
+    let refused = undo_own(&ctx, "u4").unwrap_err();
+    assert!(refused.message.contains("conflicts"), "{refused:?}");
+    assert_eq!(names(&ctx), some(["one", "one", "mine"]));
     drop((ctx, server));
     store.close().unwrap();
     drop(store);
@@ -728,8 +744,10 @@ fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
     std::fs::remove_file(path.join("history.redb")).unwrap();
     let store = held::open_again(&disk, &path, NO_WAIT);
     let (server, ctx) = serve(&store);
-    assert_eq!(names(&ctx), some(["one", "one", "theirs"]));
+    assert_eq!(names(&ctx), some(["one", "one", "mine"]));
     assert!(undo(&ctx, "u2").is_err());
+    let refused = undo_own(&ctx, "u5").unwrap_err();
+    assert!(refused.message.contains("conflicts"), "{refused:?}");
     // What the other node wrote is nobody's transaction, and no undo of the
     // first command takes it back either.
     let undo_first = UndoTransaction {
@@ -737,7 +755,7 @@ fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
     };
     let refused = undo_first.execute(command(&ctx, "ann", "u3")).unwrap_err();
     assert!(refused.message.contains("conflicts"), "{refused:?}");
-    assert_eq!(names(&ctx), some(["one", "one", "theirs"]));
+    assert_eq!(names(&ctx), some(["one", "one", "mine"]));
     drop((ctx, server));
     held::close(store, &path);
 }
