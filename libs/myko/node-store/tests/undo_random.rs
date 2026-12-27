@@ -114,10 +114,10 @@ impl Made {
     fn new(ty: &str, id: &str, name: String, x: Option<i64>) -> Self {
         if ty == SharedRow::ENTITY_NAME_STATIC {
             let id = id.into();
-            Self::Shared(SharedRow { id, name, x })
+            Self::Shared(SharedRow { name, x, id })
         } else {
             let id = id.into();
-            Self::Plain(UndoRow { id, name, x })
+            Self::Plain(UndoRow { name, x, id })
         }
     }
 

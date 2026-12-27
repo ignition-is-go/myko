@@ -522,6 +522,20 @@ impl Forms {
         Ok(())
     }
 
+    /// Names every note in `noted` once after the notes were translated, so
+    /// each is stored again in the commit that says the format.
+    fn all_once_translated(&mut self, noted: &mut BTreeSet<PlainType>) {
+        if !std::mem::take(&mut self.is_translated) {
+            return;
+        }
+        noted.extend(self.noted.keys().cloned());
+        tracing::info!(
+            types = self.noted.len(),
+            "the store now keeps the order in which it stored its entries, and its notes \
+             of forms count from a place in that order; an earlier build no longer opens it"
+        );
+    }
+
     /// Notes the form in which this build writes each type, before it writes
     /// one, and tells the node which values are in another. `next` is the
     /// position of the next entry.
@@ -603,15 +617,7 @@ impl Forms {
                 }
             }
         }
-        if std::mem::take(&mut self.is_translated) {
-            // Every note is stored again, in the commit that says the format.
-            noted.extend(self.noted.keys().cloned());
-            tracing::info!(
-                types = self.noted.len(),
-                "the store now keeps the order in which it stored its entries, and its notes \
-                 of forms count from a place in that order; an earlier build no longer opens it"
-            );
-        }
+        self.all_once_translated(&mut noted);
         let mut edits = Vec::new();
         for ty in &noted {
             let eras = self.noted.get(ty).into_iter().flatten();

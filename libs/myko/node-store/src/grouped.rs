@@ -196,10 +196,10 @@ impl<J: Journal> Grouped<J> {
     /// that wait have theirs before it.
     pub(crate) fn next_position(&self) -> Result<Position, JournalError> {
         let waiting = self.waiting.borrow();
-        let mut inner = lock(&self.inner);
-        let journal = inner.as_mut().ok_or_else(closed)?;
-        journal.stage(&waiting.batch)?;
-        journal.next()
+        self.written(|journal| {
+            journal.stage(&waiting.batch)?;
+            journal.next()
+        })
     }
 
     /// The position of the entry that came first to a place, on the disk or
@@ -211,17 +211,27 @@ impl<J: Journal> Grouped<J> {
     ) -> Result<Option<Position>, JournalError> {
         let waiting = self.waiting.borrow();
         let found = waiting.index.at(chain, number)?;
-        let mut inner = lock(&self.inner);
-        let journal = inner.as_mut().ok_or_else(closed)?;
-        if found.is_empty() {
-            return journal.position_at(chain, number);
-        }
         let batch = &waiting.batch;
-        let places = journal.stage(batch)?;
-        let mut placed = batch.iter().zip(places);
-        Ok(placed
-            .find(|(record, _)| record.header().chain() == *chain && record.number() == number)
-            .map(|(_, position)| position))
+        self.written(|journal| {
+            if found.is_empty() {
+                return journal.position_at(chain, number);
+            }
+            let positions = journal.stage(batch)?;
+            let mut waits = batch.iter().zip(positions);
+            Ok(waits
+                .find(|(record, _)| record.header().chain() == *chain && record.number() == number)
+                .map(|(_, position)| position))
+        })
+    }
+
+    /// Runs `call` on the handle that writes.
+    fn written<T>(
+        &self,
+        call: impl FnOnce(&mut Ordered<J>) -> Result<T, JournalError>,
+    ) -> Result<T, JournalError> {
+        lock(&self.inner)
+            .as_mut()
+            .map_or_else(|| Err(closed()), call)
     }
 
     fn read<T>(

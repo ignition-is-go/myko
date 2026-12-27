@@ -404,18 +404,17 @@ pub const fn same_root(one: Option<&'static str>, other: Option<&'static str>) -
     let (Some(one), Some(other)) = (one, other) else {
         return false;
     };
-    let (one, other) = (one.as_bytes(), other.as_bytes());
-    if one.len() != other.len() {
-        return false;
-    }
-    let mut at = 0;
-    while at < one.len() {
-        if one[at] != other[at] {
-            return false;
+    let (mut one, mut other) = (one.as_bytes(), other.as_bytes());
+    loop {
+        match (one, other) {
+            ([], []) => return true,
+            ([first, rest @ ..], [second, others @ ..]) if *first == *second => {
+                one = rest;
+                other = others;
+            }
+            _ => return false,
         }
-        at += 1;
     }
-    true
 }
 
 /// The kind of `entity_type`. One that says nothing is [`TypeKind::Local`],

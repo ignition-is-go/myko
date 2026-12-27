@@ -627,11 +627,20 @@ fn name_of_plan(ctx: &MykoServerContext, id: &str) -> Option<String> {
     row.map(|row| row.name.clone())
 }
 
+/// Runs `work` as one command of the transaction `tx`, and waits until what
+/// it wrote is stored.
+fn run(ctx: &Arc<MykoServerContext>, tx: &str, work: impl FnOnce(&CommandContext)) {
+    let run = command(ctx, "ann", tx);
+    let ((), unstored) = ctx.operate(|| work(&run));
+    unstored.wait().unwrap();
+}
+
 /// A command wrote under the private root and under a thing, and a crash cut
 /// it. It is one interrupted command with its rows of both roots, and one
 /// undo takes all of it back. An entry of another node that came between its
 /// parts is not of it, and stays. An index that is made again says the same.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
     const NO_WAIT: StoreOptions = StoreOptions {
         max_pending: None,
@@ -650,11 +659,6 @@ fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
         let ctx = Arc::new(server.ctx());
         (server, ctx)
     };
-    fn run(ctx: &Arc<MykoServerContext>, tx: &str, work: impl FnOnce(&CommandContext)) {
-        let run = command(ctx, "ann", tx);
-        let ((), unstored) = ctx.operate(|| work(&run));
-        unstored.wait().unwrap();
-    }
     let (store, disk, path) = held::open("kinds-cut", NO_WAIT);
     let (server, ctx) = serve(&store);
     run(&ctx, "t0", |run| {

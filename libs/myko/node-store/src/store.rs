@@ -1592,6 +1592,19 @@ impl Drop for NodeStore {
     }
 }
 
+impl NodeStore {
+    /// The rows to hand over. What was written since the store opened is not
+    /// in `held`, which is what it held then.
+    fn held_now(&self, held: Vec<Held>) -> Result<Vec<Held>, String> {
+        if self.persister.gate.lock().accepted == 0 {
+            return Ok(held);
+        }
+        let source = self.host_id.to_string();
+        let rows = self.persister.rows()?.into_iter();
+        Ok(rows.map(|found| Held::of(found, &source)).collect())
+    }
+}
+
 impl DurableStore for NodeStore {
     fn persister(&self) -> Arc<dyn Persister> {
         let persister: Arc<dyn Persister> = self.persister.clone();
@@ -1609,14 +1622,7 @@ impl DurableStore for NodeStore {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .ok_or("the store's rows were already handed over")?;
-        // What was written since the store opened is not in what it held then.
-        let held = if self.persister.gate.lock().accepted > 0 {
-            let source = self.host_id.to_string();
-            let rows = self.persister.rows()?.into_iter();
-            rows.map(|found| Held::of(found, &source)).collect()
-        } else {
-            held
-        };
+        let held = self.held_now(held)?;
         let mut kept: BTreeMap<String, u64> = BTreeMap::new();
         let mut unregistered: BTreeMap<String, u64> = BTreeMap::new();
         let mut newer: BTreeMap<String, u64> = BTreeMap::new();
@@ -2874,10 +2880,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 levels::open_root(&mut self.node, root, &self.packages, &self.packages_held);
             self.count(waiting);
             if let Err(error) = opened {
-                return Err(match self.node.failure() {
-                    Some(failure) => Fault::Journal(failure.to_string()),
-                    None => Fault::Refused(format!("the levels of a new root: {error}")),
-                });
+                return Err(self.node.failure().map_or_else(
+                    || Fault::Refused(format!("the levels of a new root: {error}")),
+                    |failure| Fault::Journal(failure.to_string()),
+                ));
             }
         }
         Ok(root)
