@@ -36,6 +36,25 @@ Memory grows with every write, not only with rows. Each rewrite of one field
 of a small row added about 4.8 KB of resident memory (measured over 90,000
 rewrites).
 
+## Which rows are stored, and which will be shared
+
+A type says its kind in `#[myko_item]`. `myko::item::kind` has the rules.
+
+| Kind | What this store does with its rows |
+|---|---|
+| `local`, and a type that says nothing | Stores them under the private root of the node. |
+| `shared(root)`, `shared(below = field)` | The same for now. No row leaves the node. The start logs them, and `Status::not_shared` counts them. |
+| `transient` | Never gets one. A server hands no write of a transient type to its default store, and this store refuses one that an override brings. |
+
+The principal that a first start founds is the private root. A folder that was
+made before types had kinds keeps every row where it is.
+
+When a type becomes transient, the rows that an earlier build stored stay in
+the journal. The server does not get them, the log and the health say how many
+there are, and the health is not bad for it. Make the type local again to have
+them. A row of another type that belongs to a transient row is removed at the
+next start, because its parent is gone then.
+
 ## For the author of a command
 
 There is nothing to call and nothing to note. You may rely on this:

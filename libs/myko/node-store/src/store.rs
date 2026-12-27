@@ -1666,9 +1666,10 @@ impl DurableStore for NodeStore {
         log_kinds(&transient, &not_shared);
         let not_loaded = not_known(&newer)
             .into_iter()
-            .chain(now_transient(&transient))
             .chain(not_decoded(&undecodable));
-        self.persister.limits.loaded(not_loaded.collect());
+        self.persister
+            .limits
+            .loaded(not_loaded.collect(), now_transient(&transient));
         *self.left.lock().unwrap_or_else(PoisonError::into_inner) = Left {
             held: kept,
             unregistered,

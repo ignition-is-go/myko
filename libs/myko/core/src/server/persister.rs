@@ -126,8 +126,9 @@ impl PersistHealth {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = why;
     }
 
-    /// Sets what nobody can tell of the rows the store has. It may be that
-    /// nothing is wrong, so the health is not bad for it.
+    /// Sets what nobody can tell of the rows the store has, and what it left
+    /// on purpose. It may be that nothing is wrong, so the health is not bad
+    /// for it.
     pub fn set_not_known(&self, what: Option<String>) {
         *self
             .not_known

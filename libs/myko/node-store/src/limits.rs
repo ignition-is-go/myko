@@ -27,6 +27,8 @@ struct Said {
     served: Served,
     /// What the last load found.
     not_loaded: Vec<String>,
+    /// Rows the last load left on purpose. Nothing is wrong with them.
+    left: Option<String>,
 }
 
 impl Limits {
@@ -41,6 +43,7 @@ impl Limits {
             held_back,
             served,
             not_loaded: Vec::new(),
+            left: None,
         };
         let limits = Self {
             health,
@@ -55,9 +58,13 @@ impl Limits {
         self.said.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Notes what a load found.
-    pub fn loaded(&self, not_loaded: Vec<String>) {
-        self.said().not_loaded = not_loaded;
+    /// Notes what a load found: rows it could not load, and rows it `left`
+    /// on purpose.
+    pub fn loaded(&self, not_loaded: Vec<String>, left: Option<String>) {
+        let mut said = self.said();
+        said.not_loaded = not_loaded;
+        said.left = left;
+        drop(said);
         self.say();
     }
 
@@ -91,7 +98,14 @@ impl Limits {
             .collect();
         self.health
             .set_limited((!all.is_empty()).then(|| all.join(". ")));
-        self.health.set_not_known(said.served.told_unknown());
+        let no_fault: Vec<_> = said
+            .served
+            .told_unknown()
+            .into_iter()
+            .chain(said.left.iter().cloned())
+            .collect();
+        self.health
+            .set_not_known((!no_fault.is_empty()).then(|| no_fault.join(". ")));
         drop(said);
     }
 
