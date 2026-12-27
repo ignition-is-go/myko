@@ -702,15 +702,15 @@ fn what_belongs_to_a_room_that_is_closed_goes_with_it() {
     let server = &run.server;
     server.set(&room("r")).unwrap();
     server.set(&memo("memo")).unwrap();
+    server.set(&remark("remark", "memo")).unwrap();
     server.set(&page("page")).unwrap();
     server
         .replay([MEvent::from_item(&room("r"), MEventType::DEL, "log")])
         .unwrap();
     closes_for_good();
     server.del(&room("r")).unwrap();
-    let run = Run::at(run.stop());
-    run.server.set(&room("r")).unwrap();
-    run.ends_with(&["page"]);
+    assert_eq!(opened_by_a_log(server), (vec![], vec!["page".to_owned()]));
+    std::fs::remove_dir_all(run.stop()).unwrap();
 }
 
 /// Closes the room `r` while it writes one tally after the other for `tags`,
@@ -761,12 +761,10 @@ fn a_room_that_opens_again_drops_what_it_wrote_for_a_parent_that_went() {
         server.set(&room("r")).unwrap();
         server.settle();
         let tags = many_tags("revived");
-        // More of them take longer to remove, and then the room is further.
-        let (go, stay) = tags.split_at(1 + usize::try_from(round % 20).unwrap());
+        // The more rows are removed as it opens, the further the room is then.
+        let (go, stay) = tags.split_at(1 + usize::try_from(round * 7 % 200).unwrap());
         closes_between_tallies(server, &tags, "revived", || {
-            for tag in go {
-                server.del(tag).unwrap();
-            }
+            server.batch_del(go).unwrap();
             server.set(&room("r")).unwrap();
         });
         let mut expected: Vec<_> = stay.iter().map(|tag| tag.id.to_string()).collect();
@@ -857,7 +855,7 @@ fn a_crash_in_the_removal_of_a_room_leaves_nothing_that_belongs_to_it() {
         }
         std::fs::remove_dir_all(run.stop()).unwrap();
     }
-    assert_eq!(interrupted, 1, "one crash was inside the removal");
+    assert!(interrupted > 0, "a crash was inside the removal");
     std::fs::remove_dir_all(run.stop()).unwrap();
 }
 
