@@ -280,6 +280,19 @@ fn set<T: Eventable + serde::Serialize + Clone>(context: &CommandContext, row: &
     context.emit_set(row).map_err(|error| error.message)
 }
 
+/// Sets `row` in one call with a shared one, so that it follows that one to its
+/// room and is on its way for a while.
+fn set_behind<T: Eventable + 'static>(server: &Server, n: usize, tx: &str, row: T) -> Answer {
+    let beside = RaceOwner {
+        id: format!("beside{n}").into(),
+        room_id: None,
+    };
+    let rows: [Arc<dyn myko::item::AnyItem>; 2] = [Arc::new(beside), Arc::new(row)];
+    user::command(server, "bob", tx)
+        .emit_set_any_batch(rows)
+        .map_err(|error| error.message)
+}
+
 fn within(server: &Server, room: &str, user: &str, tx: &str) -> Result<CommandContext, String> {
     let room = server.partition(&PartitionKey::new(room));
     let room = Arc::new(room.ok_or("the room is not open")?);
@@ -617,6 +630,18 @@ fn renamed(world: &World, n: usize) {
     set(&alice, &named(n, "red", "new")).unwrap();
 }
 
+/// What is wrong when Bob's value is not in the room or not in the log.
+fn lacks_bobs(world: &World, n: usize, room: &str) -> Option<String> {
+    let id = format!("f{n}");
+    let shown = row::<RaceFolder>(&world.server, room, &id).map(|found| found.name);
+    let kept = world.stored(RaceFolder::ENTITY_NAME_STATIC, &id);
+    let is_kept = kept
+        .as_ref()
+        .is_some_and(|kept| kept["name"] == "bob" && kept["roomId"] == room);
+    (shown.as_deref() != Some("bob") || !is_kept)
+        .then(|| format!("{room} shows {shown:?} and the log has {kept:?}"))
+}
+
 #[test]
 fn a_row_that_both_change() {
     Race {
@@ -624,10 +649,7 @@ fn a_row_that_both_change() {
         first: renamed,
         meanwhile: |server, n, tx| set(&within(server, "red", "bob", tx)?, &named(n, "red", "bob")),
         kind: RaceFolder::ENTITY_NAME_STATIC,
-        after: |world, n| {
-            let found = row::<RaceFolder>(&world.server, "red", &format!("f{n}"));
-            (found.is_none_or(|found| found.name != "bob")).then(|| "Bob's value is gone".into())
-        },
+        after: |world, n| lacks_bobs(world, n, "red"),
         refuses: true,
     }
     .run();
@@ -645,10 +667,46 @@ fn a_row_that_moves_to_another_room() {
             )
         },
         kind: RaceFolder::ENTITY_NAME_STATIC,
-        after: |world, n| {
-            let found = row::<RaceFolder>(&world.server, "blue", &format!("f{n}"));
-            (found.is_none_or(|found| found.name != "bob")).then(|| "Bob's row is gone".into())
-        },
+        after: |world, n| lacks_bobs(world, n, "blue"),
+        refuses: true,
+    }
+    .run();
+}
+
+#[test]
+fn a_row_that_both_change_behind_a_shared_one() {
+    Race {
+        name: "same-row-behind",
+        first: renamed,
+        meanwhile: |server, n, tx| set_behind(server, n, tx, named(n, "red", "bob")),
+        kind: RaceFolder::ENTITY_NAME_STATIC,
+        after: |world, n| lacks_bobs(world, n, "red"),
+        refuses: true,
+    }
+    .run();
+}
+
+#[test]
+fn a_row_that_moves_to_another_room_behind_a_shared_one() {
+    Race {
+        name: "moves-behind",
+        first: renamed,
+        meanwhile: |server, n, tx| set_behind(server, n, tx, named(n, "blue", "bob")),
+        kind: RaceFolder::ENTITY_NAME_STATIC,
+        after: |world, n| lacks_bobs(world, n, "blue"),
+        refuses: true,
+    }
+    .run();
+}
+
+#[test]
+fn a_row_that_belongs_to_a_shared_one_behind_another() {
+    Race {
+        name: "belongs-to-behind",
+        first: new_owner,
+        meanwhile: |server, n, tx| set_behind(server, n, tx, slot(n, "red")),
+        kind: RaceSlot::ENTITY_NAME_STATIC,
+        after: nothing,
         refuses: true,
     }
     .run();
