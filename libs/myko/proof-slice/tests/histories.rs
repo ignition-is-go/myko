@@ -138,6 +138,8 @@ struct Made {
     name: String,
     entry: Entry,
     key: PublicKey,
+    /// The root it lies under, by place.
+    root: usize,
 }
 
 struct History {
@@ -246,13 +248,53 @@ impl History {
             .or_insert_with(|| vec![Vec::new()]);
         let chosen = dice.below(branches.len());
         // Now and then a later build writes it in a form of its own, or it is
-        // garbage.
+        // garbage, or it says that it comes after an entry of the other root.
         let (edit, name): (Option<Rewrite>, _) = match dice.below(100) {
             0..=2 => (Some(renew), format!("{name}, in a later form")),
             3..=4 => (Some(garble), format!("{name}, as garbage")),
+            5..=7 => {
+                if let Some(before) = self.elsewhere(dice, root) {
+                    return self.sign_across((by, root), &before, content, name);
+                }
+                (None, name)
+            }
             _ => (None, name),
         };
         self.sign_on(chosen, (by, root), content, name, edit)
+    }
+
+    /// A random entry that lies under the other root.
+    fn elsewhere(&self, dice: &mut Dice, root: usize) -> Option<Entry> {
+        let there: Vec<&Made> = self.made.iter().filter(|made| made.root != root).collect();
+        there
+            .get(dice.below(there.len()))
+            .map(|made| made.entry.clone())
+    }
+
+    /// Signs `content` in a chain under one root, as the entry after `before`,
+    /// which lies under the other. No branch of the chain goes on from it.
+    fn sign_across(
+        &mut self,
+        (by, root): (usize, usize),
+        before: &Entry,
+        content: &Content,
+        name: String,
+    ) -> Outcome<Entry> {
+        let who = self.who(by)?;
+        let key = self.w.mesh.key(who)?.public();
+        let crossed = ChainHead {
+            chain: ChainId::of(&key, &self.root(root)),
+            ..head_of(before)?
+        };
+        let place = Place::Next(Link::after(&crossed).ok_or("the chain is full")?);
+        let entry = self.w.mesh.forge_at(who, place, content)?;
+        self.made.push(Made {
+            name: format!("{name}, after an entry of the other root"),
+            entry: entry.clone(),
+            key,
+            root,
+        });
+        Ok(entry)
     }
 
     /// Signs `content` at the end of one branch of a chain.
@@ -285,6 +327,7 @@ impl History {
             name,
             entry: entry.clone(),
             key,
+            root,
         });
         Ok(entry)
     }
@@ -690,12 +733,25 @@ impl History {
 
     fn remove(&mut self, dice: &mut Dice, step: usize) -> Outcome {
         // What is removed: a statement most times, an acceptance or an
-        // earlier removal sometimes.
-        let (target, root, by) = match dice.below(10) {
-            0 if !self.acceptances.is_empty() => (dice.pick(&self.acceptances)?, LENT, BORROWER),
-            1 if !self.removals.is_empty() => {
+        // earlier removal sometimes, and now and then an entry of the other
+        // root, which is no statement under this one.
+        let far = [PROJECT, LENT].map(|root| self.elsewhere(dice, root));
+        let (target, root, by) = match (dice.below(10), far) {
+            (0, _) if !self.acceptances.is_empty() => {
+                (dice.pick(&self.acceptances)?, LENT, BORROWER)
+            }
+            (1, _) if !self.removals.is_empty() => {
                 let (removal, root) = dice.pick(&self.removals)?;
                 (removal, root, dice.pick(&VOTERS)?)
+            }
+            (2, [Some(far), _]) if dice.chance(50) => (far, PROJECT, Self::stater(dice)?),
+            (2, [_, Some(far)]) => {
+                let by = if dice.chance(70) {
+                    BORROWER
+                } else {
+                    dice.pick(&VOTERS)?
+                };
+                (far, LENT, by)
             }
             _ => {
                 let stated = dice.pick(&self.statements)?;
@@ -726,6 +782,12 @@ impl History {
                 12..=19 => {
                     if let Ok(other) = dice.pick(&self.made) {
                         head.entry = other.entry.header().id();
+                    }
+                }
+                // The id of an entry of the other root.
+                20..=25 => {
+                    if let Some(other) = self.elsewhere(dice, root) {
+                        head.entry = other.header().id();
                     }
                 }
                 _ => {}
