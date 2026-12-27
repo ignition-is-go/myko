@@ -404,6 +404,84 @@ fn an_ask_of_a_peer_that_is_gone_is_dropped() -> Outcome {
     Ok(())
 }
 
+/// Enough is said of a run. An ask for one answer has that one, whatever a peer
+/// says of it meanwhile.
+#[test]
+fn enough_ends_no_ask_for_one_answer() -> Outcome {
+    let (mut net, _, hand, ask) = source(few())?;
+    begin(&mut net, &hand, &asking(1, kind::WALK, &ask))?;
+    let given = answers(&hand.give(net.hub(0)?, &Frame::Enough(1)));
+    assert_eq!(given, []);
+    let (_, given) = finish(&mut net)?;
+    let [(1, given)] = given.as_slice() else {
+        return Err(format!("{given:?}").into());
+    };
+    assert!(matches!(reply_of(given)?, Reply::Entries { .. }));
+    Ok(())
+}
+
+/// A peer may read less than it might when its ask came, and still something. It
+/// is told at once to ask again, and nothing is worked on for it any more.
+#[test]
+fn an_ask_of_a_peer_that_may_read_less_now_is_dropped() -> Outcome {
+    let one = |at: usize| Scope::Subject {
+        ty: note(),
+        subject: Subject::Entity(format!("note {at}").into()),
+    };
+    for kind in [kind::WALK, kind::RUN] {
+        let (mut net, project, _, ask) = source(few())?;
+        let (hand, grant) = reader(&mut net, project, one(3))?;
+        let hub = net.hub(0)?;
+        let other = Statement::Grant(Grant {
+            holder: Holder::Node(NodeId::of_first_key(&hand.keys.public())),
+            scope: one(4),
+            access: Access::Read,
+            not_before: None,
+            not_after: None,
+        });
+        hub.local(|node| node.state(project, other))??;
+        drop(hub.release(1));
+        assert_eq!(answers(&hand.give(hub, &asking(1, kind, &ask))), []);
+        for _ in 0..3 {
+            hub.go_on_with(hand.link, 1);
+            assert_eq!(answers(&hub.release(1)), []);
+        }
+        assert!(hub.goes_on(hand.link));
+        let removed = Removed::Statement(grant.header().id());
+        let removal = Removal::new(removed, Vec::new()).ok_or("a removal")?;
+        hub.local(|node| node.state(project, Statement::Removal(removal)))??;
+        let released = hub.release(1);
+        assert_eq!(closed(&released), []);
+        assert_eq!(answers(&released), [(1, Given::Later(0))], "{kind}");
+        assert!(!hub.goes_on(hand.link), "{kind}");
+    }
+    Ok(())
+}
+
+/// The limit on walks counts asks and replies, and not the turns that one takes.
+#[test]
+fn a_long_ask_counts_once() -> Outcome {
+    let two = Limit {
+        count: 2,
+        every_ms: 60_000,
+    };
+    let limited = Options {
+        limits: [(kind::WALK.to_owned(), two)].into(),
+        ..few()
+    };
+    let (mut net, _, hand, ask) = source(limited)?;
+    for id in 1..=3 {
+        let first = hand.give(net.hub(0)?, &asking(id, kind::WALK, &ask));
+        let mut given = answers(&first);
+        given.extend(finish(&mut net)?.1);
+        let [(_, given)] = given.as_slice() else {
+            return Err(format!("{given:?}").into());
+        };
+        assert_eq!(matches!(given, Given::Later(1..)), id == 3, "{given:?}");
+    }
+    Ok(())
+}
+
 /// What is written between two turns is in the answer, and both wait for one
 /// flush. That fails, so neither leaves, and what is still worked on is dropped.
 #[test]

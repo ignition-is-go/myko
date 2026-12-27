@@ -143,6 +143,9 @@ pub struct Options {
     /// copied is one too. All else gets its turn before the ask goes on, so this
     /// says for how long an ask keeps the node from anything else, however long
     /// it is. A thousand take half a millisecond to a whole one.
+    ///
+    /// The bytes of a reply are put together in one go when it is done. One to an
+    /// ask that names a million parts is 32 MB and takes a tenth of a second.
     pub serve_work: usize,
     /// How long an ask may come no nearer to its answer. Then the peer is cut
     /// off, whatever else comes of it. It comes nearer with each byte of its
