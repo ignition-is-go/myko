@@ -421,8 +421,9 @@ impl Writer<'_> {
                         })
                 };
                 if removed {
-                    self.model
-                        .both(|known| drop(known.samples.remove(&sample_id)));
+                    self.model.both(|known| {
+                        known.samples.remove(&sample_id);
+                    });
                 }
             }
             // A user opens or closes a room, and undoes that. The undo can be
