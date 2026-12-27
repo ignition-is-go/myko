@@ -356,3 +356,65 @@ pub fn the_list_of_an_owner_without_a_row_that_went_is_stored() -> anyhow::Resul
     anyhow::ensure!(pieces(&rooms) == Some(vec!["q".into(), "r".into()]));
     Ok(())
 }
+
+/// Runs `hook` when the notes of the server of `rooms` are next checked. An
+/// undo holds what it read at that moment.
+fn when_checked(rooms: &Rooms, hook: impl FnOnce() + Send + 'static) {
+    let checked = Moment::default();
+    checked.set(hook);
+    if let Ok(mut all) = CHECKED.lock() {
+        all.insert(rooms.server.host_id, checked);
+    }
+}
+
+type Began = Arc<Mutex<Option<std::thread::JoinHandle<anyhow::Result<()>>>>>;
+
+/// Ends what `began` holds, and says how it ended.
+fn ended(began: &Began) -> anyhow::Result<()> {
+    let began = began.lock().ok().and_then(|mut began| began.take());
+    let began = began.ok_or_else(|| anyhow::anyhow!("it never began"))?;
+    began.join().map_err(|_| anyhow::anyhow!("it panicked"))?
+}
+
+/// A set that goes takes the pieces that it lists from its own room, and an
+/// undo looks for them where a deletion does. That it finds none there says
+/// nothing of the other rooms, so none of them waits for the undo: a row in
+/// another room is written while the undo holds what it read.
+pub fn an_undo_looks_for_what_a_row_owns_where_a_deletion_does() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "first"))?;
+    rooms.edit("bob", "his", Some("blue"), &item("i", "blue", "his"))?;
+    let hers = rooms.command("alice", "hers", Some("red"))?;
+    hers.emit_set(&note("n", "red", "hers"))
+        .map_err(command_error)?;
+    hers.emit_set(&set_of(&["x"])).map_err(command_error)?;
+    drop(hers);
+    rooms.settled()?;
+    let his = rooms.command("bob", "his-2", Some("blue"))?;
+    let (began, waited) = (Began::default(), Arc::new(AtomicBool::new(true)));
+    let (begins, waits) = (began.clone(), waited.clone());
+    when_checked(&rooms, move || {
+        let write = move || {
+            his.emit_set(&item("i", "blue", "his still"))
+                .map_err(command_error)
+        };
+        let write = std::thread::spawn(write);
+        let since = std::time::Instant::now();
+        while !write.is_finished() && since.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        waits.store(!write.is_finished(), Ordering::SeqCst);
+        if let Ok(mut begins) = begins.lock() {
+            *begins = Some(write);
+        }
+    });
+    let undone = rooms.lost("alice", "hers");
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    ended(&began)?;
+    rooms.settled()?;
+    anyhow::ensure!(!waited.load(Ordering::SeqCst), "the other room waited");
+    anyhow::ensure!(rooms.row::<UndoSet>("red", "set").is_none());
+    let left = rooms.row::<UndoItem>("blue", "i").map(|item| item.name);
+    anyhow::ensure!(left.as_deref() == Some("his still"), "{left:?}");
+    Ok(())
+}

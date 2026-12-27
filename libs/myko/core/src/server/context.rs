@@ -7427,4 +7427,39 @@ mod tests {
         assert_eq!(record.event, event);
         assert_eq!(record.provenance, Some(provenance));
     }
+
+    /// A write looks whether its row is new in its partition, and holds the
+    /// row only then. Somebody else can remove the row in between. The write
+    /// is then one that brings a row to a partition, and an undo that looks
+    /// for the row elsewhere has to keep it out. So it looks once more when it
+    /// holds the row.
+    #[test]
+    fn a_write_whose_row_went_before_it_held_the_row_is_an_arrival() {
+        use crate::server::{
+            PartitionKey,
+            partition::testing::{roomed, rooms},
+        };
+        let root = rooms();
+        let a = root.partition(&PartitionKey::new("a")).expect("it is open");
+        // As with a store that takes a write first: a write holds its rows.
+        a.registry.share_with_peers();
+        let row = roomed("x", "a");
+        let store = a.registry.get_or_create(row.entity_type());
+        store.insert_many(vec![(row.id(), Arc::clone(&row))]);
+        let update = std::slice::from_ref(&row);
+        assert!(a.hold_replacement(update, &[])._arrival.is_none());
+
+        let (holds, is_held) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let held = a.registry.hold_rows(std::iter::once(&row));
+                assert!(holds.send(()).is_ok());
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                store.remove(&row.id());
+                drop(held);
+            });
+            assert!(is_held.recv().is_ok());
+            assert!(a.hold_replacement(update, &[])._arrival.is_some());
+        });
+    }
 }

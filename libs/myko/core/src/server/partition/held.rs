@@ -40,7 +40,7 @@ use crate::{
 /// What was read in partitions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reads {
-    /// All rows of a type, or that a row is in no partition.
+    /// Rows in every partition.
     every: bool,
     /// Rows in these partitions.
     keys: BTreeSet<PartitionKey>,
@@ -180,8 +180,10 @@ impl<'a> LiveRows<'a> {
             .ok_or_else(|| format!("{kind}:{id} cannot be read: partition {key} is not open"))
     }
 
-    /// The row, with every admitted write, wherever it lives.
-    pub(crate) fn find(&self, kind: &str, id: &Arc<str>) -> Option<Item> {
+    /// The row `id` of `kind` that `near` can name, with every admitted write:
+    /// a shared row, or a row of the partition that `near` lives in. A
+    /// deletion looks no further, and neither does a start.
+    pub(crate) fn beside(&self, near: &Item, kind: &str, id: &Arc<str>) -> Option<Item> {
         let Some(partitions) = self.partitions_of(kind) else {
             let store = self.server.registry.get(kind)?;
             return store.get_value(id);
@@ -191,28 +193,8 @@ impl<'a> LiveRows<'a> {
             let placed = placements.rows.get(id)?;
             return placed.value().row().cloned();
         }
-        // One that was read already is as good as any other that has it.
-        let known: Vec<_> = self.reads.borrow().keys.iter().cloned().collect();
-        let known = known.iter().filter_map(|key| partitions.get(key));
-        if let Some(row) = known.into_iter().find_map(|open| open.row(kind, id)) {
-            return Some(row);
-        }
-        let found = partitions
-            .all()
-            .into_iter()
-            .find_map(|open| Some((open.row(kind, id)?, open.key.clone())));
-        let mut reads = self.reads.borrow_mut();
-        match found {
-            Some((row, key)) => {
-                reads.keys.insert(key);
-                Some(row)
-            }
-            // That it is nowhere holds only while nobody writes anywhere.
-            None => {
-                reads.every = true;
-                None
-            }
-        }
+        let around = self.around(partitions, near);
+        around.iter().find_map(|open| open.row(kind, id))
     }
 
     /// The open partitions whose rows can name `target`: its own when it lives
@@ -557,7 +539,33 @@ impl MykoServerContext {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used)]
+
     use super::{PartitionKey, Reads};
+    use crate::server::partition::testing::rooms;
+
+    /// A partition that opens or closes changes which rows there are to hold.
+    /// Whoever does that can wait for a gate that the caller holds, so the
+    /// caller lets go, waits and says that it did nothing.
+    #[test]
+    fn nothing_runs_while_a_partition_opens_or_closes() {
+        let root = rooms();
+        let partitions = root.partitions().expect("it has partitions");
+        let (locks, is_locked) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _topology = partitions.topology.lock();
+                assert!(locks.send(()).is_ok());
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            });
+            assert!(is_locked.recv().is_ok());
+            let ran = root.hold(&Reads::default(), || ());
+            assert!(ran.is_none(), "it ran while a partition was changing");
+            // It came back once that was over.
+            assert!(partitions.topology.try_lock().is_some());
+        });
+        assert!(root.hold(&Reads::default(), || ()).is_some());
+    }
 
     #[test]
     fn what_is_held_covers_what_was_read_and_no_more() {

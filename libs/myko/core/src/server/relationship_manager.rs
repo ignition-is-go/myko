@@ -181,9 +181,14 @@ pub(crate) trait Rows {
     fn keeps(&self, kind: &str) -> bool;
     /// The rows that name `target` through `link`.
     fn naming(&self, link: &Link, target: &Arc<dyn AnyItem>) -> Vec<Arc<dyn AnyItem>>;
-    /// The row of `kind` that a deleted row lists as its own, when it is
-    /// there.
-    fn owned(&self, kind: &'static str, id: &Arc<str>) -> Option<Arc<dyn AnyItem>>;
+    /// The row `id` of `kind` that the deleted `owner` lists as its own, when
+    /// it is there.
+    fn owned(
+        &self,
+        owner: &Arc<dyn AnyItem>,
+        kind: &'static str,
+        id: &Arc<str>,
+    ) -> Option<Arc<dyn AnyItem>>;
 }
 
 /// The rows in the stores of one context.
@@ -215,7 +220,12 @@ impl Rows for Stored<'_> {
             .collect()
     }
 
-    fn owned(&self, kind: &'static str, id: &Arc<str>) -> Option<Arc<dyn AnyItem>> {
+    fn owned(
+        &self,
+        _owner: &Arc<dyn AnyItem>,
+        kind: &'static str,
+        id: &Arc<str>,
+    ) -> Option<Arc<dyn AnyItem>> {
         self.0.registry.get_or_create(kind).get_value(id)
     }
 }
@@ -887,7 +897,7 @@ impl RelationshipManager {
                 let mut found = BTreeMap::new();
                 for owner in items {
                     for id in (lookup.extract_ids)(owner.as_any()).unwrap_or_default() {
-                        if let Some(row) = rows.owned(lookup.foreign_type, &id) {
+                        if let Some(row) = rows.owned(owner, lookup.foreign_type, &id) {
                             found.entry(id).or_insert(row);
                         }
                     }

@@ -1615,6 +1615,7 @@ macro_rules! for_each_undo_case {
             a_routed_row_of_another_keeps_its_room_open
             what_another_put_under_an_ensured_row_stays
             the_list_of_an_owner_without_a_row_that_went_is_stored
+            an_undo_looks_for_what_a_row_owns_where_a_deletion_does
         }
     };
 }

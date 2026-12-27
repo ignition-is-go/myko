@@ -170,3 +170,72 @@ pub(super) fn act_on<H, P, T>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use std::{cell::Cell, sync::Arc, time::Duration};
+
+    use super::*;
+    use crate::{
+        request::RequestContext,
+        server::{
+            PartitionKey,
+            partition::testing::{roomed, rooms},
+        },
+    };
+
+    /// The second look can read rows that the first did not, when somebody
+    /// wrote in between. It then holds those too and looks once more. Here the
+    /// plan reads the partition `b` only from its second look on, and at the
+    /// write a writer of `b` has to wait.
+    #[test]
+    fn it_writes_only_while_it_holds_all_that_its_last_look_read() {
+        let server = Arc::new(rooms());
+        let request = RequestContext::internal("undo".into(), server.host_id, "test");
+        let ctx = CommandContext::new("Undo".into(), Arc::new(request), server.clone());
+        let in_b = roomed("x", "b");
+        let b = server
+            .partition(&PartitionKey::new("b"))
+            .expect("it is open");
+        let looks = Cell::new(0_u32);
+        let (waited, writer) = act_on(
+            &ctx,
+            || Ok(()),
+            || Ok(()),
+            |()| Relies {
+                histories: Vec::new(),
+                around: None,
+                latest_of: None,
+            },
+            Steps {
+                plan: |(): &(), live: &LiveRows<'_>| {
+                    looks.set(looks.get().saturating_add(1));
+                    if looks.get() > 1 {
+                        drop(live.row(&in_b));
+                    }
+                    Ok(Some(()))
+                },
+                check: |(): &(), _: &LiveRows<'_>| Ok(()),
+                write: |()| {
+                    let gate = Arc::clone(&b.registry);
+                    let writer = std::thread::spawn(move || {
+                        gate.transactions.coordinate_guarded(false, true, || ());
+                    });
+                    // Long enough for a writer that does not wait.
+                    std::thread::sleep(Duration::from_millis(50));
+                    Ok((!writer.is_finished(), writer))
+                },
+            },
+        )
+        .expect("nothing refuses it");
+        assert!(writer.join().is_ok());
+        assert!(waited, "it wrote without holding what its last look read");
+        assert_eq!(
+            looks.get(),
+            3,
+            "one look with nothing held, and two that hold"
+        );
+    }
+}

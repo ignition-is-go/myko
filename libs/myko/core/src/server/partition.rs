@@ -2740,6 +2740,64 @@ impl Partitions {
     }
 }
 
+/// Rows that name their partition, for the tests of this crate.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::Arc;
+
+    use super::{MykoServerContext, PartitionKey, PartitionSchema};
+    use crate::{
+        item::AnyItem,
+        server::{HandlerRegistry, MykoServerRuntime, RelationshipManager},
+        store::StoreRegistry,
+    };
+
+    mod roomed {
+        use std::sync::Arc;
+
+        use crate::prelude::*;
+
+        #[myko_item]
+        pub struct Roomed {
+            pub room: Arc<str>,
+        }
+    }
+    pub(crate) use roomed::Roomed;
+
+    pub(crate) fn roomed(id: &str, room: &str) -> Arc<dyn AnyItem> {
+        Arc::new(Roomed {
+            id: id.into(),
+            room: room.into(),
+        })
+    }
+
+    /// A server with the partitions `a` and `b`, which keep the roomed rows.
+    pub(crate) fn rooms() -> MykoServerContext {
+        let schema = PartitionSchema::new()
+            .partition_by::<Roomed>(|row| PartitionKey::new(row.room.clone()));
+        let root = MykoServerContext::new(
+            uuid::Uuid::new_v4(),
+            Arc::new(StoreRegistry::new()),
+            Arc::new(HandlerRegistry::new()),
+            Arc::new(RelationshipManager::new()),
+            Arc::default(),
+            Arc::new(crate::search::SearchIndex::new()),
+            MykoServerRuntime {
+                peer_clients: Arc::new(dashmap::DashMap::new()),
+                event_sink: None,
+                history_replay: None,
+            },
+        )
+        .with_partitions(schema);
+        if let Some(partitions) = root.partitions() {
+            for key in ["a", "b"] {
+                partitions.open(PartitionKey::new(key));
+            }
+        }
+        root
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]

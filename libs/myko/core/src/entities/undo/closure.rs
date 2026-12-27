@@ -103,15 +103,14 @@ impl<'a> Planned<'a> {
         self.left(found, set.filter(|row| self.live.is_in(owner, row)))
     }
 
-    /// Whether the row is there.
-    fn has(&self, named: &EntityRef) -> bool {
+    /// Whether the row that `row` names is there for it.
+    fn has(&self, row: &Item, named: &EntityRef) -> bool {
         match self.changes.get(&key_of(named)) {
             Some(change) => change.after.is_some(),
             None => {
-                self.live
-                    .server()
-                    .exists_unloaded(&named.entity_type, &named.id)
-                    || self.live.find(&named.entity_type, &named.id).is_some()
+                let (kind, id) = (&named.entity_type, &named.id);
+                self.live.server().exists_unloaded(kind, id)
+                    || self.live.beside(row, kind, id).is_some()
             }
         }
     }
@@ -129,10 +128,10 @@ impl Rows for Planned<'_> {
         self.left(found, set.filter(|row| link.names_it(row.as_ref(), &named)))
     }
 
-    fn owned(&self, kind: &'static str, id: &Arc<str>) -> Option<Item> {
+    fn owned(&self, owner: &Item, kind: &'static str, id: &Arc<str>) -> Option<Item> {
         match self.changes.get(&HistoryEntityKey::new(kind, id.clone())) {
             Some(change) => change.after.clone(),
-            None => self.live.find(kind, id),
+            None => self.live.beside(owner, kind, id),
         }
     }
 }
@@ -252,7 +251,9 @@ impl Closure {
                 }
             }
         }
-        let stays = |named: &EntityRef| !self.0.contains_key(&key_of(named)) && planned.has(named);
+        let stays = |row: &Item, named: &EntityRef| {
+            !self.0.contains_key(&key_of(named)) && planned.has(row, named)
+        };
         let set = changes.iter().filter_map(|(key, change)| {
             let row = change.after.as_ref()?;
             (!self.0.contains_key(key)).then_some(row)
@@ -267,7 +268,8 @@ impl Closure {
                 let ends = (edge.extract)(row.as_ref()).map_err(|error| error.to_string())?;
                 stands_on.extend([(ends.a.entity, false), (ends.b.entity, false)]);
             }
-            if let Some((missing, only_refers)) = stands_on.iter().find(|(named, _)| !stays(named))
+            if let Some((missing, only_refers)) =
+                stands_on.iter().find(|(named, _)| !stays(row, named))
             {
                 let what = if *only_refers {
                     "reference"
