@@ -1604,6 +1604,7 @@ macro_rules! for_each_undo_case {
             what_an_undo_wrote_before_a_refusal_is_in_memory_too
             a_row_that_an_undo_took_out_of_a_room_stays_out_after_a_crash
             an_undo_in_a_room_that_failed_is_refused
+            an_undo_opens_a_room_that_rows_wait_for
             a_history_that_begins_while_an_undo_reads_counts
             a_transaction_that_left_nothing_is_undone_once
             an_undo_leaves_what_another_node_wrote

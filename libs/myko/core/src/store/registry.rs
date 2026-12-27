@@ -71,6 +71,23 @@ thread_local! {
     static ROWS_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// The address of the registry whose arrivals this thread keeps, or 0.
+    static KEEPS_ARRIVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// See [`StoreRegistry::keep_arrivals`].
+#[must_use = "rows arrive again when this is dropped"]
+pub struct ArrivalsKept<'a> {
+    _guard: parking_lot::RwLockWriteGuard<'a, ()>,
+}
+
+impl Drop for ArrivalsKept<'_> {
+    fn drop(&mut self) {
+        KEEPS_ARRIVALS.set(0);
+    }
+}
+
 /// Rows that nobody else changes meanwhile, see [`StoreRegistry::hold_rows`].
 #[must_use = "the rows are let go when this is dropped"]
 pub struct RowsHeld<'a> {
@@ -355,8 +372,8 @@ impl StoreRegistry {
     /// An undo takes 1 and the 2 of root alone, tries 4, and then takes the 2
     /// of each partition that it reads, by key, 5 and 6, see
     /// `partition/held.rs`. It holds them until it has written. Its writes take
-    /// 3 and 7 after that. Nobody else can hold a 3 then and wait for the
-    /// undo, since whoever has a 3 has the 2 before it.
+    /// 3 and 7 after that, and no second 6. Nobody else can hold a 3 then and
+    /// wait for the undo, since whoever has a 3 has the 2 before it.
     ///
     /// A peer's row takes 1, 2, 3 and 7. It has no place in the order of the
     /// store.
@@ -407,23 +424,27 @@ impl StoreRegistry {
 
     /// Taken by a write that puts a row into a partition which lacks it, until
     /// the store has the write and memory shows it. A row that moves from one
-    /// partition to another comes this way.
-    pub(crate) fn arrival(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+    /// partition to another comes this way. The thread that keeps the arrivals
+    /// needs none: an undo can open a partition, and rows land there.
+    pub(crate) fn arrival(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+        if let Some(partition) = &self.partition {
+            return partition.root.arrival();
+        }
         Self::assert_none_held("wait for an undo");
-        self.partition.as_ref().map_or_else(
-            || self.arrivals.read_recursive(),
-            |partition| partition.root.arrival(),
-        )
+        let is_kept_here = KEEPS_ARRIVALS.get() == std::ptr::from_ref(self).addr();
+        (!is_kept_here).then(|| self.arrivals.read_recursive())
     }
 
     /// Keeps every row from arriving in a partition. An undo that puts a row
     /// back has to know that no other partition gets it meanwhile, and holds
     /// this and not every partition.
-    pub(crate) fn keep_arrivals(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
-        self.partition.as_ref().map_or_else(
-            || self.arrivals.write(),
-            |partition| partition.root.keep_arrivals(),
-        )
+    pub(crate) fn keep_arrivals(&self) -> ArrivalsKept<'_> {
+        if let Some(partition) = &self.partition {
+            return partition.root.keep_arrivals();
+        }
+        let guard = self.arrivals.write();
+        KEEPS_ARRIVALS.set(std::ptr::from_ref(self).addr());
+        ArrivalsKept { _guard: guard }
     }
 
     /// Stops a debug build that is about to do `what` while this thread holds

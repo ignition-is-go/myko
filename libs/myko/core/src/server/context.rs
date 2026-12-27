@@ -4997,7 +4997,7 @@ impl MykoServerContext {
         let arrival = self.registry.arrival();
         Held {
             _rows: rows(),
-            _arrival: Some(arrival),
+            _arrival: arrival,
         }
     }
 

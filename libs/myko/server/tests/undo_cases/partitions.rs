@@ -2563,3 +2563,44 @@ pub fn a_transaction_that_left_nothing_is_undone_once() -> anyhow::Result<()> {
     anyhow::ensure!(undone.is_err(), "{undone:?}");
     Ok(())
 }
+
+/// The rows of a room that is not open wait for it, and land in the moment in
+/// which an undo opens it. It puts a note back elsewhere, so it lets no row
+/// arrive but those.
+pub fn an_undo_opens_a_room_that_rows_wait_for() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("bob", "write", Some("red"), &note("n", "red", "hello"))?;
+    rooms.set_value("bob", "warmer", "red", 7)?;
+    rooms.edit("alice", "other", Some("blue"), &note("k", "blue", "kept"))?;
+    let ctx = rooms.command("alice", "close", None)?;
+    ctx.emit_del(&note("k", "blue", "kept"))
+        .map_err(command_error)?;
+    ctx.emit_del(&room("red")).map_err(command_error)?;
+    drop(ctx);
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.server.partition(&key("red")).is_none());
+    let (server, undone) = (rooms.server.clone(), Arc::<Mutex<usize>>::default());
+    let tell = Arc::clone(&undone);
+    let is_over = ends(move || {
+        let transaction_id = "close".into();
+        let result = UndoTransaction { transaction_id }
+            .execute(command_on(&server, "alice", "undo-close", None)?)
+            .map_err(command_error)?;
+        if let Ok(mut undone) = tell.lock() {
+            *undone = result.events_applied;
+        }
+        Ok(())
+    });
+    anyhow::ensure!(is_over, "the undo did not end");
+    anyhow::ensure!(undone.lock().is_ok_and(|undone| *undone > 0));
+    rooms.settled()?;
+    let is_back = |rooms: &Rooms| {
+        let title = rooms.row::<UndoNote>("red", "n").map(|note| note.title);
+        title.as_deref() == Some("hello")
+            && rooms.row::<UndoNote>("blue", "k").is_some()
+            && rooms.setting("red").is_ok_and(|row| row.value == Some(7))
+    };
+    anyhow::ensure!(is_back(&rooms));
+    anyhow::ensure!(is_back(&rooms.restart()?));
+    Ok(())
+}

@@ -50,7 +50,7 @@ An undo checks rows as they are and then writes. What the check read stays as it
 It holds shared data, so no shared row is written and no partition opens or closes meanwhile. Of the partitions it holds the ones whose rows the check read:
 
 - An undo of a change in a partition holds that partition.
-- An undo that puts back a row of a partition also keeps rows from arriving in the other ones. A write of a row that is there already goes on.
+- An undo that puts back a row of a partition also keeps rows from arriving in the other ones. A write of a row that is there already goes on. When the undo opens a partition, the rows that waited for it still arrive.
 - An undo that removes a row on which rows of partitions can depend holds every open partition. A row can depend on another through `belongs_to`, `ensure_for`, `owns_many`, a registered reference or an edge.
 - For a routed type it holds the rows of that type, wherever they are.
 
