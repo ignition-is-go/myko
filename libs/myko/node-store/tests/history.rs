@@ -578,8 +578,10 @@ fn a_feed_gives_what_was_and_what_comes_and_ends_with_the_store() {
 
 // ---- another node's chain ----
 
+/// The journal keeps the order of all its entries, so the history and an undo
+/// go on when it holds the chain of another node.
 #[test]
-fn a_journal_with_the_chain_of_another_node_refuses_undo_and_serves_its_rows() {
+fn a_journal_with_the_chain_of_another_node_answers_and_undoes() {
     let folder = common::folder("undo-two-chains");
     let (store, server) = serve(NodeStore::open(&folder).unwrap());
     let context = command(&server, "ann", "made");
@@ -613,24 +615,22 @@ fn a_journal_with_the_chain_of_another_node_refuses_undo_and_serves_its_rows() {
     }
     let (store, server) = serve(NodeStore::open(&folder).unwrap());
     assert_eq!(read(&server, "a"), Some(note("a", "one", 1)));
-    let refuses = || {
+    let answers = || {
         let history = store.history().unwrap();
-        for refused in [
-            history.transaction_history("made").unwrap_err(),
-            undo(&server, "ann", "made", "u").unwrap_err(),
-        ] {
-            assert!(refused.contains("chain(s) of other nodes"), "{refused}");
-        }
+        let made = history.transaction_history("made").unwrap();
+        assert_eq!(made.records.len(), 1);
     };
-    refuses();
+    answers();
     // A write does not change what the journal holds of the other node.
     for step in 0..3 {
         command(&server, "ann", &format!("later-{step}"))
             .emit_set(&note("b", "later", step))
             .unwrap();
         store.flush().unwrap();
-        refuses();
+        answers();
     }
+    undo(&server, "ann", "made", "u").unwrap();
+    assert_eq!(read(&server, "a"), None);
     assert_eq!(read(&server, "b"), Some(note("b", "later", 2)));
     drop(server);
     store.close().unwrap();

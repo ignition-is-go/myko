@@ -827,8 +827,12 @@ impl<J: Journal> Journal for Ordered<J> {
         })
     }
 
+    /// The notes that the holder stored. Those of the order are this
+    /// journal's own, and are not among them.
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
-        self.inner.notes()
+        let mut notes = self.inner.notes()?;
+        notes.retain(|note| !is_order_note(&note.name));
+        Ok(notes)
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -962,6 +966,11 @@ mod tests {
             .commit(vec![one[0].0.clone(), one[1].0.clone()])
             .unwrap();
         assert_eq!(order(&journal).len(), 2);
+    }
+
+    #[test]
+    fn a_journal_that_keeps_the_order_keeps_the_journal_contract() -> Result<(), String> {
+        crate::conformance(|| Ordered::new(MemoryJournal::new()), |journal| journal)
     }
 
     #[test]

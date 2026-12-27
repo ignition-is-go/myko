@@ -461,8 +461,11 @@ fn notes_of(folder: &Path) -> Vec<(String, String)> {
     let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let notes = journal.notes().unwrap().into_iter();
+    // The order of the entries is the journal's own, and is noted with the
+    // entries and not with the forms.
     notes
         .filter(|note| note.name.first() == Some(&OWNER_NOTE))
+        .filter(|note| !myko_journal::is_order_note(&note.name))
         .map(|note| (text(&note.name[1..]), text(&note.value)))
         .collect()
 }
@@ -477,13 +480,13 @@ fn a_store_that_a_later_build_changed_is_refused_in_plain_words() {
     let (_, opened) = notes.iter().find(|(name, _)| name == "opened").unwrap();
     assert_eq!(
         *opened,
-        format!("[1,\"myko-node-store {}\"]", env!("CARGO_PKG_VERSION"))
+        format!("[2,\"myko-node-store {}\"]", env!("CARGO_PKG_VERSION"))
     );
     let mut journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
     let mut name = vec![OWNER_NOTE];
     name.extend_from_slice(b"opened");
     let strange = [
-        (name, &b"[2,\"myko-node-store 99.0.0\"]"[..]),
+        (name, &b"[3,\"myko-node-store 99.0.0\"]"[..]),
         (vec![0xfe], b"of a kind that this build does not have"),
     ];
     let strange = strange.map(|(name, value)| {

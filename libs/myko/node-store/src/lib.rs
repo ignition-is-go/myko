@@ -108,6 +108,26 @@
 //! An answer says nothing of a command of a saga that a write set off, nor of a
 //! thread that a command left behind. They write later.
 //!
+//! # Roots
+//!
+//! A row of a type that says nothing of its kind, or that it is local, sits
+//! under the private root of the node, which the first start founds. A row of
+//! a type that says it is shared (see `myko::item::kind`) sits under the root
+//! that it belongs to: a row of a root type under a root of its own, which
+//! the store founds with the row, and a row below it under the same one.
+//!
+//! A row keeps its root for good. A write below a parent that the store does
+//! not have is refused with a reason before it has a place, and so is one
+//! that would move a row to a parent under another root.
+//!
+//! A journal from before this has rows of shared types under the private
+//! root. They stay there with every row that is written below them. The start
+//! logs them, and [`Status::not_shared`] counts them.
+//!
+//! One commit holds what a command wrote under every root, so a crash leaves
+//! all of it or none. Its transaction is one, whatever roots its rows are
+//! under.
+//!
 //! # Undo, history and replay
 //!
 //! The entry of a write says which transaction it belongs to, and which
@@ -120,7 +140,13 @@
 //! out of the chain. A transaction is undone once. A later change of somebody
 //! else's to a row of it is a conflict.
 //!
-//! `history.redb` in the folder is an index over the chain, made from the
+//! The journal keeps the order in which the node stored its entries: its own
+//! under every root, and those of other nodes. History, undo, replay and the
+//! list of interrupted commands go by that order. A change that another node
+//! wrote is nobody's transaction here. It is in the way of an undo as a later
+//! change of somebody else is, and no undo takes it back.
+//!
+//! `history.redb` in the folder is an index over that order, made from the
 //! journal alone. The values stay in the journal and are read when asked for.
 //! It holds only what is on the disk, and is made again when it is missing or
 //! damaged.
@@ -180,13 +206,9 @@
 //!
 //! - No saga cursor is kept.
 //! - Nothing is sent to another node, and no grant is written or checked.
-//! - Every row sits under one owner, founded at the first start. It is the
-//!   private root of the node. A row of a type that says it is shared (see
-//!   `myko::item::kind`) sits there too, so it is not shared yet. The start
-//!   logs these rows, and [`Status::not_shared`] counts them.
-//! - Undo, history and replay refuse on a journal that holds the chain of
-//!   another node. [`reversal`] has the rules for several chains, and no
-//!   server uses them yet.
+//! - A server that has loaded its rows does not see what another node wrote
+//!   before its next start. [`NodeStore::receive`] takes such entries.
+//! - The store writes nothing under a root that another principal owns.
 
 #![forbid(unsafe_code)]
 

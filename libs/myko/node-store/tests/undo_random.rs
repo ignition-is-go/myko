@@ -1,6 +1,12 @@
 //! Random histories of commands, undos, faults, kills and restarts, against a
 //! plain list of what happened.
 //!
+//! The rows are under three roots: the private one, and one for each of the
+//! two rows of a shared type. A second node writes under each of them, and
+//! its entries come in between the writes of the store. What it writes is
+//! nobody's transaction, and is in the way of an undo as a change of anybody
+//! else is.
+//!
 //! The rows, the undo list, every transaction and every row's history have to
 //! be what the list says, before a restart and after it. A kill leaves the
 //! journal with what its commits stored, and the index file with what it held
@@ -27,7 +33,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use common::held::{self, Control};
+use common::{
+    held::{self, Control},
+    other::{self, Other},
+};
 use item::UndoRow;
 use myko::{
     command::{CommandContext, CommandHandler as _},
@@ -43,12 +52,14 @@ use myko_auth::{
     AuthError, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Authorizer, Principal,
     PrincipalKind,
 };
-use myko_entry::{Content, Delivery, Opened, Sequence, Subject};
+use myko_entry::{Content, Delivery, Opened, Subject, TypeName};
 use myko_journal::Journal as _;
+use myko_node::{Build, Verdict};
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::MykoServer;
 use plain::PlainRow;
 use serde_json::Value;
+use shared::SharedRow;
 
 mod item {
     use myko::prelude::*;
@@ -69,7 +80,81 @@ mod plain {
     }
 }
 
+/// A row that is under a root of its own.
+mod shared {
+    use myko::prelude::*;
+
+    #[myko_item(shared(root), undoable)]
+    pub struct SharedRow {
+        pub name: String,
+        pub x: Option<i64>,
+    }
+}
+
 const USERS: [&str; 3] = ["ann", "ben", "cid"];
+
+/// The type of the row with this id that can be undone. Two of the ids are
+/// of the shared type.
+fn kind(id: &str) -> &'static str {
+    if matches!(id, "r4" | "r5") {
+        SharedRow::ENTITY_NAME_STATIC
+    } else {
+        UndoRow::ENTITY_NAME_STATIC
+    }
+}
+
+/// A row of `ty` as its type has it, and as JSON.
+enum Made {
+    Plain(UndoRow),
+    Shared(SharedRow),
+}
+
+impl Made {
+    fn new(ty: &str, id: &str, name: String, x: Option<i64>) -> Self {
+        if ty == SharedRow::ENTITY_NAME_STATIC {
+            let id = id.into();
+            Self::Shared(SharedRow { id, name, x })
+        } else {
+            let id = id.into();
+            Self::Plain(UndoRow { id, name, x })
+        }
+    }
+
+    fn of(ty: &str, held: Value) -> Self {
+        if ty == SharedRow::ENTITY_NAME_STATIC {
+            Self::Shared(serde_json::from_value(held).unwrap())
+        } else {
+            Self::Plain(serde_json::from_value(held).unwrap())
+        }
+    }
+
+    fn value(&self) -> Value {
+        match self {
+            Self::Plain(row) => value(row),
+            Self::Shared(row) => value(row),
+        }
+    }
+
+    fn set(&self, ctx: &CommandContext) {
+        match self {
+            Self::Plain(row) => ctx.emit_set(row).unwrap(),
+            Self::Shared(row) => ctx.emit_set(row).unwrap(),
+        }
+    }
+
+    fn del(&self, ctx: &CommandContext) {
+        match self {
+            Self::Plain(row) => ctx.emit_del(row).unwrap(),
+            Self::Shared(row) => ctx.emit_del(row).unwrap(),
+        }
+    }
+}
+
+/// What the nodes that open the journal of the store read.
+fn build() -> Build {
+    let here = myko::item::item_origin(UndoRow::ENTITY_NAME_STATIC).unwrap();
+    Build::opaque().reading(here.package, here.major)
+}
 const ROWS: u64 = 6;
 /// The longest the list may take to show what is on the disk.
 const LIMIT: Duration = Duration::from_secs(30);
@@ -352,6 +437,9 @@ struct Life {
     undos: u64,
     refused: u64,
     kills: u64,
+    /// The second node, and how many of its entries the store took.
+    other: Other,
+    others: u64,
 }
 
 const fn options() -> StoreOptions {
@@ -401,12 +489,23 @@ impl Life {
             undos: 0,
             refused: 0,
             kills: 0,
+            other: Other::new(build()),
+            others: 0,
         };
         life.open();
         life
     }
 
     fn open(&mut self) {
+        // Between two runs the node of the store lets the second node write
+        // under each root that it has by now.
+        let records = self.control.swap_journal();
+        let records = if records.chains().unwrap().is_empty() {
+            records
+        } else {
+            self.other.meet(&self.folder, records, build())
+        };
+        self.control.put_journal(records);
         let store = held::open_again(&self.control, &self.folder, options());
         let server = MykoServer::builder().with_store(store.clone()).build();
         server.load_store().unwrap();
@@ -465,20 +564,17 @@ impl Life {
                 running.ctx.emit_set(&row).unwrap();
                 ((PlainRow::ENTITY_NAME_STATIC, id), Some(value(&row)))
             } else {
-                let key = (UndoRow::ENTITY_NAME_STATIC, id.clone());
+                let key = (kind(&id), id.clone());
                 let held = self.diary.now(&key);
                 if let Some(held) = held.filter(|_| self.draws.one_in(4)) {
-                    let row: UndoRow = serde_json::from_value(held).unwrap();
-                    running.ctx.emit_del(&row).unwrap();
+                    Made::of(key.0, held).del(&running.ctx);
                     (key, None)
                 } else {
-                    let row = UndoRow {
-                        id: id.as_str().into(),
-                        name: format!("n{}", self.draws.below(3)),
-                        x: Some(self.draws.below(3).cast_signed()).filter(|x| *x != 0),
-                    };
-                    running.ctx.emit_set(&row).unwrap();
-                    (key, Some(value(&row)))
+                    let name = format!("n{}", self.draws.below(3));
+                    let x = Some(self.draws.below(3).cast_signed()).filter(|x| *x != 0);
+                    let row = Made::new(key.0, &id, name, x);
+                    row.set(&running.ctx);
+                    (key, Some(row.value()))
                 }
             };
             self.busy.get_mut(&running.tx).unwrap().wrote = true;
@@ -494,20 +590,68 @@ impl Life {
 
     /// A write by no command. It has no user, and nobody can undo it.
     fn unattended(&mut self) {
-        let row = UndoRow {
-            id: format!("r{}", self.draws.below(ROWS)).as_str().into(),
-            name: format!("n{}", self.draws.below(3)),
-            x: None,
-        };
-        let key = (UndoRow::ENTITY_NAME_STATIC, row.id.to_string());
-        self.ctx().set(&row).unwrap();
+        let id = format!("r{}", self.draws.below(ROWS));
+        let key = (kind(&id), id.clone());
+        let row = Made::new(key.0, &id, format!("n{}", self.draws.below(3)), None);
+        match &row {
+            Made::Plain(row) => self.ctx().set(row).unwrap(),
+            Made::Shared(row) => self.ctx().set(row).unwrap(),
+        }
         self.diary.write(Written {
             key,
-            after: Some(value(&row)),
+            after: Some(row.value()),
             tx: None,
             user: None,
             undo: false,
         });
+    }
+
+    /// The second node gives a row another name, and the store takes the
+    /// entry. It is a change of nobody here, as one by no command is.
+    ///
+    /// The server has loaded its rows and does not see the change, so the
+    /// store starts again after it.
+    fn foreign(&mut self) {
+        while !self.running.is_empty() {
+            self.end(0);
+        }
+        self.flush();
+        let id = format!("r{}", self.draws.below(ROWS));
+        let key = (kind(&id), id.clone());
+        let Some(mut after) = self.diary.now(&key) else {
+            return;
+        };
+        let records = self.control.records();
+        let ordered = other::in_order(&records);
+        // A root that is younger than the last start has no grant yet.
+        let root = other::root_of(&records, &ordered, key.0, &id).unwrap();
+        if !self.other.writes(&root) {
+            return;
+        }
+        self.other.hear(&records);
+        let seen = other::current(&ordered, key.0, &id, "name");
+        assert!(seen.is_some(), "{key:?} has a name");
+        self.names += 1;
+        let name = format!("f{}", self.names);
+        let here = myko::item::item_origin(key.0).unwrap();
+        let ty = TypeName::new(here.package, key.0, here.major);
+        let quoted = format!("\"{name}\"");
+        let entry = self.other.write(root, &ty, &id, &[("name", &quoted, seen)]);
+        let verdicts = self.store().receive(vec![entry]).unwrap();
+        assert!(matches!(verdicts[..], [Verdict::Accepted]), "{verdicts:?}");
+        after["name"] = Value::String(name);
+        self.diary.write(Written {
+            key,
+            after: Some(after),
+            tx: None,
+            user: None,
+            undo: false,
+        });
+        self.others += 1;
+        self.flush();
+        self.let_go(true);
+        self.stored = self.diary.log.len();
+        self.open();
     }
 
     fn end(&mut self, index: usize) {
@@ -792,18 +936,12 @@ impl Life {
 
     /// Takes out of the diary what never reached the disk.
     fn forget(&mut self) {
+        // In the order in which the store has them, whatever chain they
+        // are in.
         let journal = self.control.records();
-        let [chain] = journal.chains().unwrap()[..] else {
-            panic!("one chain");
-        };
         let mut changes: Vec<(String, String, String)> = Vec::new();
         let mut ends: BTreeMap<(String, String), usize> = BTreeMap::new();
-        let mut at = Some(Sequence::FIRST);
-        while let Some(number) = at {
-            let records = journal.at(&chain, number).unwrap();
-            let Some(record) = records.first() else {
-                break;
-            };
+        for (at, record) in other::in_order(&journal).iter().enumerate() {
             let Delivery::Full(entry) = record.delivery() else {
                 panic!("a whole entry");
             };
@@ -832,15 +970,13 @@ impl Life {
                         let was = ends.insert((tx.clone(), user.clone()), changes.len());
                         assert!(
                             was.is_none(),
-                            "{tx} {user} {was:?} {} at {}",
+                            "{tx} {user} {was:?} {} at {at}",
                             changes.len(),
-                            number.get()
                         );
                     }
                 }
                 _ => {}
             }
-            at = number.next();
         }
         assert!(changes.len() >= self.stored, "a flushed write is gone");
         assert!(changes.len() <= self.diary.log.len());
@@ -876,7 +1012,8 @@ impl Life {
             assert_eq!(live(&ctx, key).as_ref(), Some(row), "{key:?}");
         }
         for id in 0..ROWS {
-            let key = (UndoRow::ENTITY_NAME_STATIC, format!("r{id}"));
+            let id = format!("r{id}");
+            let key = (kind(&id), id);
             assert_eq!(live(&ctx, &key), rows.get(&key).cloned());
         }
         for user in USERS {
@@ -1035,7 +1172,12 @@ impl Life {
             .history()
             .replay_to_store(at, &HandlerRegistry::new())
             .unwrap();
-        for ty in [UndoRow::ENTITY_NAME_STATIC, PlainRow::ENTITY_NAME_STATIC] {
+        let types = [
+            UndoRow::ENTITY_NAME_STATIC,
+            PlainRow::ENTITY_NAME_STATIC,
+            SharedRow::ENTITY_NAME_STATIC,
+        ];
+        for ty in types {
             let found: BTreeMap<Key, Value> = (0..ROWS)
                 .filter_map(|id| {
                     let id = format!("r{id}");
@@ -1055,7 +1197,8 @@ impl Life {
     fn play(&mut self) {
         let mut past = None;
         for _ in 0..20 + self.draws.below(30) {
-            match self.draws.below(44) {
+            match self.draws.below(47) {
+                44..=46 => self.foreign(),
                 0 => self.fault(),
                 1 => self.restart(),
                 2 => self.kill(),
@@ -1102,7 +1245,7 @@ fn random_histories_are_what_a_plain_list_says() {
     };
     let count = number("MYKO_NODE_STORE_UNDO_HISTORIES", 60);
     let first = number("MYKO_NODE_STORE_UNDO_SEED", 1);
-    let (mut undos, mut refused, mut kills) = (0, 0, 0);
+    let (mut undos, mut refused, mut kills, mut others) = (0, 0, 0, 0);
     for seed in first..first + count {
         let mut life = Life::new(seed);
         let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| life.play()));
@@ -1113,7 +1256,11 @@ fn random_histories_are_what_a_plain_list_says() {
         undos += life.undos;
         refused += life.refused;
         kills += life.kills;
+        others += life.others;
     }
-    println!("{count} histories: {undos} undone, {refused} refused, {kills} kills");
-    assert!(count < 60 || (undos > 0 && refused > 0 && kills > 0));
+    println!(
+        "{count} histories: {undos} undone, {refused} refused, {kills} kills, {others} entries \
+         of another node"
+    );
+    assert!(count < 60 || (undos > 0 && refused > 0 && kills > 0 && others > 0));
 }

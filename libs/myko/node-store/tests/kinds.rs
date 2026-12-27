@@ -17,16 +17,21 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 
 use beat::{Beat, BeatId};
 use board::Board;
-use common::{held, user::command};
+use common::{
+    held,
+    other::{self, Other},
+    user::command,
+};
 // Linked for its types.
 use draft::{Draft, DraftId};
 use myko::{
-    command::CommandHandler as _,
-    entities::undo::UndoLastTransaction,
+    command::{CommandContext, CommandHandler as _},
+    entities::undo::{UndoLastTransaction, UndoTransaction},
     item::{
         Eventable, TypeKind, item_origin, stated_type_kind, validate_kinds_stated,
         validate_type_kinds,
@@ -35,9 +40,10 @@ use myko::{
     server::MykoServerContext,
     store::StoreRegistry,
 };
-use myko_entry::TypeName;
+use myko_entry::{Subject, TypeName};
 use myko_journal::{Journal as _, MemoryJournal};
 use myko_journal_redb::{Options, RedbJournal};
+use myko_node::{Build, Verdict};
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_permissions as _;
 use myko_server::{DurableStore as _, MykoServer};
@@ -308,26 +314,217 @@ fn rows_of_a_type_that_became_transient_stay_and_are_counted_and_told() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// This store has one root. A type that says it is shared must not look as if
-/// its rows were.
+/// The root of each row in the journal of a closed store, by type and id.
+/// The private root is 0, and each thing has a number of its own.
+fn roots(folder: &Path) -> BTreeMap<(String, String), usize> {
+    let build = Build::opaque().reading(env!("CARGO_PKG_NAME"), type_here("Plan").major);
+    let (node, private) = common::node_of(folder, build);
+    let mut things = vec![private];
+    for chain in node.journal().chains().unwrap() {
+        let root = node.root_of(&chain).unwrap().unwrap();
+        if !things.contains(&root) {
+            things.push(root);
+        }
+    }
+    let mut found = BTreeMap::new();
+    for (number, root) in things.iter().enumerate() {
+        for (ty, subject) in node.subjects(*root).unwrap() {
+            if let Subject::Entity(id) = subject
+                && &*ty.package != myko_entry::CONTROL
+            {
+                let was = found.insert((ty.name.to_string(), id.to_string()), number);
+                assert_eq!(was, None, "{} {id} is under two roots", ty.name);
+            }
+        }
+    }
+    found
+}
+
+fn root_of(roots: &BTreeMap<(String, String), usize>, ty: &str, id: &str) -> usize {
+    *roots
+        .get(&(ty.to_owned(), id.to_owned()))
+        .unwrap_or_else(|| panic!("no {ty} {id} in {roots:?}"))
+}
+
+/// A row of a root type is under a root of its own, a row below it under the
+/// same one, and a local row under the private root. A later start finds each
+/// where it is.
 #[test]
-fn rows_of_shared_types_are_under_the_private_root_and_the_start_says_so() {
-    let folder = common::folder("kinds-not-shared");
+fn a_shared_row_is_under_the_root_that_it_belongs_to() {
+    let folder = common::folder("kinds-roots");
     let (store, server, _) = start(&folder);
     let ctx = server.ctx();
     ctx.set(&plan("p", "plan")).unwrap();
+    ctx.set(&plan("q", "plan")).unwrap();
     ctx.set(&step("s", "p", "step")).unwrap();
+    ctx.set(&step("t", "q", "step")).unwrap();
     ctx.set(&draft("d", "draft")).unwrap();
-    let owner = store.owner();
     drop(ctx);
     close(store, server);
+    assert_eq!(chains(&folder), 3);
+    let found = roots(&folder);
+    let (p, q) = (root_of(&found, "Plan", "p"), root_of(&found, "Plan", "q"));
+    assert!(p != 0 && q != 0 && p != q, "{found:?}");
+    assert_eq!(root_of(&found, "Step", "s"), p);
+    assert_eq!(root_of(&found, "Step", "t"), q);
+    assert_eq!(root_of(&found, "Draft", "d"), 0);
+
+    let (store, server, _) = start(&folder);
+    let ctx = server.ctx();
+    assert!(has::<Plan>(&ctx.registry, "p") && has::<Plan>(&ctx.registry, "q"));
+    assert!(has::<Step>(&ctx.registry, "s") && has::<Step>(&ctx.registry, "t"));
+    assert!(has::<Draft>(&ctx.registry, "d"));
+    assert!(store.status().not_shared.is_empty());
+    // What is written now goes where the rows from before are.
+    ctx.set(&step("u", "q", "step")).unwrap();
+    ctx.set(&plan("p", "again")).unwrap();
+    ctx.set(&step("s", "p", "again")).unwrap();
+    drop(ctx);
+    close(store, server);
+    assert_eq!(chains(&folder), 3);
+    let found = roots(&folder);
+    assert_eq!(root_of(&found, "Step", "u"), q);
+    assert_eq!(root_of(&found, "Plan", "p"), p);
+    assert_eq!(root_of(&found, "Step", "s"), p);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A parent that is named after its child in one batch is found.
+#[test]
+fn a_batch_can_name_a_child_before_its_parent() {
+    let folder = common::folder("kinds-batch");
+    let (store, server, _) = start(&folder);
+    let ctx = Arc::new(server.ctx());
+    let run = command(&ctx, "ann", "tx");
+    let items: Vec<Arc<dyn AnyItem>> = vec![
+        Arc::new(step("s", "p", "step")),
+        Arc::new(draft("d", "draft")),
+        Arc::new(plan("p", "plan")),
+    ];
+    run.emit_set_any_batch(items).unwrap();
+    drop((run, ctx));
+    close(store, server);
+    let found = roots(&folder);
+    let p = root_of(&found, "Plan", "p");
+    assert!(p != 0);
+    assert_eq!(root_of(&found, "Step", "s"), p);
+    assert_eq!(root_of(&found, "Draft", "d"), 0);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The write is refused with a reason before it has a place, so nothing waits
+/// behind it and the store goes on.
+#[test]
+fn a_write_below_a_parent_that_the_store_does_not_have_is_refused() {
+    let folder = common::folder("kinds-no-parent");
+    let (store, server, _) = start(&folder);
+    let ctx = server.ctx();
+    ctx.set(&plan("p", "plan")).unwrap();
+    store.flush().unwrap();
+    let before = store.status().entries;
+    let persist = |row: &Step| {
+        let event = myko::wire::MEvent::from_item(row, myko::wire::MEventType::SET, "h");
+        store.persister().persist(event)
+    };
+    let refused = persist(&step("s", "nobody", "step")).unwrap_err();
+    assert!(
+        refused.message.contains("the store has no such row"),
+        "{refused}"
+    );
+    assert_eq!(store.status().pending, 0);
+    // A whole batch is refused when one of its writes has no root.
+    let run = command(&Arc::new(server.ctx()), "ann", "tx");
+    let items: Vec<Arc<dyn AnyItem>> = vec![
+        Arc::new(draft("d", "draft")),
+        Arc::new(step("t", "nobody", "step")),
+    ];
+    assert!(run.emit_set_any_batch(items).is_err());
+    drop(run);
+    store.flush().unwrap();
+    assert_eq!(store.status().entries, before);
+    assert_eq!(store.status().failure, None);
+    // The store takes what has a root.
+    persist(&step("s", "p", "step")).unwrap();
+    store.flush().unwrap();
+    assert!(store.status().entries > before);
+    drop(ctx);
+    close(store, server);
+    let found = roots(&folder);
+    assert_eq!(root_of(&found, "Step", "s"), root_of(&found, "Plan", "p"));
+    assert!(!found.contains_key(&("Step".to_owned(), "t".to_owned())));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A row keeps its root: also after a restart, and also once it is removed.
+#[test]
+fn a_change_to_a_parent_under_another_root_is_refused() {
+    let folder = common::folder("kinds-keeps-root");
+    let (store, server, _) = start(&folder);
+    let ctx = server.ctx();
+    ctx.set(&plan("p", "plan")).unwrap();
+    ctx.set(&plan("q", "plan")).unwrap();
+    ctx.set(&step("s", "p", "step")).unwrap();
+    let persist = |store: &NodeStore, row: &Step, change| {
+        let event = myko::wire::MEvent::from_item(row, change, "h");
+        store.persister().persist(event)
+    };
+    let set = myko::wire::MEventType::SET;
+    let refused = persist(&store, &step("s", "q", "moved"), set).unwrap_err();
+    assert!(refused.message.contains("keeps its root"), "{refused}");
+    drop(ctx);
+    close(store, server);
+
+    let (store, server, _) = start(&folder);
+    let refused = persist(&store, &step("s", "q", "moved"), set).unwrap_err();
+    assert!(refused.message.contains("keeps its root"), "{refused}");
+    persist(&store, &step("s", "p", "step"), myko::wire::MEventType::DEL).unwrap();
+    let refused = persist(&store, &step("s", "q", "moved"), set).unwrap_err();
+    assert!(refused.message.contains("keeps its root"), "{refused}");
+    // Under the root it has, it can be made again.
+    persist(&store, &step("s", "p", "back"), set).unwrap();
+    persist(&store, &step("n", "q", "new"), set).unwrap();
+    close(store, server);
+    let found = roots(&folder);
+    assert_eq!(root_of(&found, "Step", "s"), root_of(&found, "Plan", "p"));
+    assert_eq!(root_of(&found, "Step", "n"), root_of(&found, "Plan", "q"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A journal from before the roots has rows of shared types under the
+/// private root. They stay there with what is written below them, and the
+/// start says so. A new row of a root type gets a root of its own.
+#[test]
+fn rows_of_shared_types_from_before_stay_under_the_private_root_and_are_counted() {
+    let folder = common::folder("kinds-not-shared");
+    let (store, server, _) = start(&folder);
+    let owner = store.owner();
+    server.ctx().set(&draft("d", "draft")).unwrap();
+    close(store, server);
+    // As a build wrote them that had one root.
+    common::write_row(&folder, &type_here("Plan"), "p", &[("id", "\"p\""), ("name", "\"plan\"")]);
     assert_eq!(chains(&folder), 1);
 
     let (store, server, _) = start(&folder);
     assert_eq!(store.owner(), owner);
     let ctx = server.ctx();
-    assert!(has::<Plan>(&ctx.registry, "p") && has::<Step>(&ctx.registry, "s"));
-    assert!(has::<Draft>(&ctx.registry, "d"));
+    assert!(has::<Plan>(&ctx.registry, "p") && has::<Draft>(&ctx.registry, "d"));
+    let counted: Vec<_> = store.status().not_shared.into_iter().collect();
+    assert_eq!(counted, [(type_here("Plan").to_string(), 1)]);
+    ctx.set(&step("s", "p", "step")).unwrap();
+    ctx.set(&plan("p", "again")).unwrap();
+    ctx.set(&plan("q", "new")).unwrap();
+    ctx.set(&step("t", "q", "step")).unwrap();
+    drop(ctx);
+    close(store, server);
+    assert_eq!(chains(&folder), 2);
+    let found = roots(&folder);
+    assert_eq!(root_of(&found, "Plan", "p"), 0);
+    assert_eq!(root_of(&found, "Step", "s"), 0);
+    let q = root_of(&found, "Plan", "q");
+    assert!(q != 0);
+    assert_eq!(root_of(&found, "Step", "t"), q);
+
+    let (store, server, _) = start(&folder);
     let counted: Vec<_> = store.status().not_shared.into_iter().collect();
     assert_eq!(
         counted,
@@ -336,9 +533,143 @@ fn rows_of_shared_types_are_under_the_private_root_and_the_start_says_so() {
             (type_here("Step").to_string(), 1)
         ]
     );
-    drop(ctx);
     close(store, server);
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// What the nodes that open the journal of the store read.
+fn build() -> Build {
+    Build::opaque().reading(env!("CARGO_PKG_NAME"), type_here("Plan").major)
+}
+
+fn name_of_draft(ctx: &MykoServerContext, id: &str) -> Option<String> {
+    let row = ctx.entity_snapshot::<Draft>(&DraftId::from(id));
+    row.map(|row| row.name.clone())
+}
+
+fn name_of_plan(ctx: &MykoServerContext, id: &str) -> Option<String> {
+    let row = ctx.entity_snapshot::<Plan>(&PlanId::from(id));
+    row.map(|row| row.name.clone())
+}
+
+/// A command wrote under the private root and under a thing, and a crash cut
+/// it. It is one interrupted command with its rows of both roots, and one
+/// undo takes all of it back. An entry of another node that came between its
+/// parts is not of it, and stays. An index that is made again says the same.
+#[test]
+fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
+    const NO_WAIT: StoreOptions = StoreOptions {
+        max_pending: None,
+        retry_delay: Duration::from_millis(5),
+        flush_limit: Some(Duration::from_secs(60)),
+        stall_limit: None,
+        raise_logged_every: None,
+        gap: Duration::ZERO,
+    };
+    let serve = |store: &Arc<NodeStore>| {
+        let server = MykoServer::builder().with_store(store.clone()).build();
+        server.load_store().unwrap();
+        // A start says that the transaction of an interrupted command is at
+        // its end, so that it can be undone.
+        server.establish_relations();
+        let ctx = Arc::new(server.ctx());
+        (server, ctx)
+    };
+    fn run(ctx: &Arc<MykoServerContext>, tx: &str, work: impl FnOnce(&CommandContext)) {
+        let run = command(ctx, "ann", tx);
+        let ((), unstored) = ctx.operate(|| work(&run));
+        unstored.wait().unwrap();
+    }
+    let (store, disk, path) = held::open("kinds-cut", NO_WAIT);
+    let (server, ctx) = serve(&store);
+    run(&ctx, "t0", |run| {
+        run.emit_set(&plan("p", "one")).unwrap();
+        run.emit_set(&draft("d", "one")).unwrap();
+        run.emit_set(&draft("e", "one")).unwrap();
+    });
+    drop((ctx, server));
+    store.close().unwrap();
+    drop(store);
+    // From here on the second node may write under both roots.
+    let mut second = Other::new(build());
+    let records = second.meet(&path, disk.swap_journal(), build());
+    disk.put_journal(records);
+
+    let store = held::open_again(&disk, &path, NO_WAIT);
+    let (server, ctx) = serve(&store);
+    let mut cut = None;
+    run(&ctx, "t1", |run| {
+        run.emit_set(&draft("d", "two")).unwrap();
+        run.emit_set(&plan("p", "two")).unwrap();
+        store.flush().unwrap();
+        // An entry of the other node comes in between two parts of it.
+        let records = disk.records();
+        second.hear(&records);
+        let ordered = other::in_order(&records);
+        let root = other::root_of(&records, &ordered, "Draft", "e").unwrap();
+        let seen = other::current(&ordered, "Draft", "e", "name");
+        let fields = [("name", "\"theirs\"", seen)];
+        let entry = second.write(root, &type_here("Draft"), "e", &fields);
+        let verdicts = store.receive(vec![entry]).unwrap();
+        assert!(matches!(verdicts[..], [Verdict::Accepted]), "{verdicts:?}");
+        store.flush().unwrap();
+        let end = other::in_order(&disk.records()).len();
+        cut = Some(held::cut(&disk, &path, end, "kinds-cut-after"));
+        run.emit_set(&step("s", "p", "never")).unwrap();
+    });
+    drop((ctx, server));
+    held::close(store, &path);
+
+    let (disk, path) = cut.unwrap();
+    let store = held::open_again(&disk, &path, NO_WAIT);
+    let (server, ctx) = serve(&store);
+    let names = |ctx: &MykoServerContext| {
+        [
+            name_of_draft(ctx, "d"),
+            name_of_plan(ctx, "p"),
+            name_of_draft(ctx, "e"),
+        ]
+    };
+    let some = |names: [&str; 3]| names.map(|name| Some(name.to_owned()));
+    assert_eq!(names(&ctx), some(["two", "two", "theirs"]));
+    assert!(!has::<Step>(&ctx.registry, "s"));
+    let listed = ctx.interrupted_commands();
+    let [one] = listed.as_slice() else {
+        panic!("{listed:?}");
+    };
+    assert_eq!(&*one.transaction_id, "t1");
+    let mut rows: Vec<_> = one.rows.iter().map(|row| &*row.id).collect();
+    rows.sort_unstable();
+    assert_eq!(rows, ["d", "p"]);
+    let undo = |ctx: &Arc<MykoServerContext>, tx: &str| {
+        let undo = UndoTransaction {
+            transaction_id: "t1".into(),
+        };
+        undo.execute(command(ctx, "ann", tx))
+            .map(|undone| undone.events_applied)
+    };
+    assert_eq!(undo(&ctx, "u1").unwrap(), 2);
+    assert_eq!(names(&ctx), some(["one", "one", "theirs"]));
+    drop((ctx, server));
+    store.close().unwrap();
+    drop(store);
+
+    // The index is made again from the journal, and gives the same.
+    std::fs::remove_file(path.join("history.redb")).unwrap();
+    let store = held::open_again(&disk, &path, NO_WAIT);
+    let (server, ctx) = serve(&store);
+    assert_eq!(names(&ctx), some(["one", "one", "theirs"]));
+    assert!(undo(&ctx, "u2").is_err());
+    // What the other node wrote is nobody's transaction, and no undo of the
+    // first command takes it back either.
+    let undo_first = UndoTransaction {
+        transaction_id: "t0".into(),
+    };
+    let refused = undo_first.execute(command(&ctx, "ann", "u3")).unwrap_err();
+    assert!(refused.message.contains("conflicts"), "{refused:?}");
+    assert_eq!(names(&ctx), some(["one", "one", "theirs"]));
+    drop((ctx, server));
+    held::close(store, &path);
 }
 
 struct Draws(u64);
@@ -391,8 +722,9 @@ fn rows(ctx: &MykoServerContext) -> Rows {
     found
 }
 
-/// Commands that write rows of all kinds, undos of the last, and restarts,
-/// against a plain list of what each did.
+/// Commands that write rows of all kinds, undos of the last, and restarts
+/// with and without the index, against a plain list of what each did. The
+/// rows are under the private root and under one root for each plan.
 fn play(seed: u64) {
     let mut draws = Draws(seed);
     let (mut store, disk, path) = held::open("kinds-random", StoreOptions::default());
@@ -412,6 +744,10 @@ fn play(seed: u64) {
                 drop(ctx);
                 store.close().unwrap();
                 drop(store);
+                if draws.below(2) == 0 {
+                    // The index is made again from the journal.
+                    std::fs::remove_file(path.join("history.redb")).unwrap();
+                }
                 store = held::open_again(&disk, &path, StoreOptions::default());
                 ctx = serve(&store);
                 model.retain(|(ty, _), _| *ty != "Tick");
@@ -458,9 +794,12 @@ fn play(seed: u64) {
     let journal: &MemoryJournal = &disk.records();
     let ids = common::changed_ids(journal);
     let on_disk: BTreeSet<_> = ids.into_iter().filter(|id| id.starts_with('r')).collect();
+    // Each plan is under a root of its own, and every draft under the
+    // private one.
+    let plans = stored.iter().filter(|(ty, _)| *ty == "Plan").count();
     let written: BTreeSet<_> = stored.into_iter().map(|(_, id)| id).collect();
     assert_eq!(on_disk, written, "seed {seed}");
-    assert_eq!(journal.chains().unwrap().len(), 1, "seed {seed}");
+    assert_eq!(journal.chains().unwrap().len(), 1 + plans, "seed {seed}");
     drop(ctx);
     held::close(store, &path);
 }

@@ -109,7 +109,9 @@ fn a_note_is_stored_at_once_with_every_entry_that_waits() {
     journal
         .commit_noted(Vec::new(), vec![note.clone().into()])
         .unwrap();
-    assert_eq!(seen.borrow().commits, [(1, 1)]);
+    // The entry, with the note and the note of where the entry is in the
+    // order of the journal.
+    assert_eq!(seen.borrow().commits, [(1, 2)]);
     assert_eq!(journal.notes(), Ok(vec![note]));
     assert_eq!(journal.waiting(), 0);
     std::fs::remove_dir_all(&folder).unwrap();

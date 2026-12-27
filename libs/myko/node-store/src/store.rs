@@ -258,9 +258,11 @@ pub struct Status {
     /// Rows left in the journal because their type is transient now, by type.
     /// An earlier build stored them. Empty until a server has loaded the rows.
     pub transient: BTreeMap<String, u64>,
-    /// Rows of types that say they are shared, by type. This store keeps them
-    /// under the private root of the node, so no row of them is shared. Empty
-    /// until a server has loaded the rows.
+    /// Rows of types that say they are shared and that are under the private
+    /// root of the node all the same, by type. A build from before the shared
+    /// roots wrote them, or they were written below such a row. They stay
+    /// there, so no other node gets them. Empty until a server has loaded the
+    /// rows.
     pub not_shared: BTreeMap<String, u64>,
     /// Rows that hold a collision, by type, as the last load found them.
     /// Empty until a server has loaded the rows.
@@ -390,6 +392,8 @@ struct Held {
     row: Option<Result<MEvent, NotLoaded>>,
     /// Each field that collides, as the log names it.
     collided: Vec<String>,
+    /// Whether the row is under the private root.
+    is_private: bool,
 }
 
 impl Held {
@@ -402,6 +406,7 @@ impl Held {
             id: found.id,
             now: found.now,
             collided: found.collided,
+            is_private: found.is_private,
         }
     }
 }
@@ -1147,6 +1152,7 @@ pub struct Found {
     now: Option<&'static str>,
     row: Option<Result<Value, NotLoaded>>,
     collided: Vec<String>,
+    is_private: bool,
 }
 
 impl NodeStore {
@@ -1617,6 +1623,7 @@ impl DurableStore for NodeStore {
                 now,
                 row,
                 collided,
+                is_private,
             } = held;
             if !collided.is_empty() {
                 let found = collisions.entry(ty.to_string()).or_default();
@@ -1629,7 +1636,8 @@ impl DurableStore for NodeStore {
                 continue;
             };
             let outcome = hand_over(load, ty, id, *now, row);
-            if outcome.is_ok() && matches!(type_kind(&ty.name), TypeKind::Shared(_)) {
+            let is_shared = matches!(type_kind(&ty.name), TypeKind::Shared(_));
+            if outcome.is_ok() && is_shared && *is_private {
                 one_more(&mut not_shared, ty);
             }
             match outcome {
@@ -1821,7 +1829,8 @@ fn log_kinds(transient: &BTreeMap<String, u64>, not_shared: &BTreeMap<String, u6
             r#type = %ty,
             rows,
             "the type says that it is shared; these rows are under the private root of this \
-             node and are not shared"
+             node, as a build from before the shared roots wrote them or their parents. They \
+             stay there with every row that is written below them, and no other node gets them"
         );
     }
 }
@@ -3702,14 +3711,13 @@ fn roots_of<J: Journal>(node: &StoreNode<J>, private: Root) -> Result<Vec<Root>,
 /// under a thing, and every row of a shared type under the private root.
 ///
 /// A row of a shared type is under the private root when a build from before
-/// the roots wrote it. It stays there, and a start says how many there are.
+/// the roots wrote it. It stays there, and [`Status::not_shared`] counts it.
 fn places_of<J: Journal>(
     node: &StoreNode<J>,
     roots: &[Root],
     own: &[Root],
 ) -> Result<Places, StartError> {
     let mut places = Places::default();
-    let mut before: BTreeMap<Arc<str>, u64> = BTreeMap::new();
     for root in roots {
         let under = match root {
             Root::Thing(thing) => {
@@ -3724,27 +3732,12 @@ fn places_of<J: Journal>(
             let Subject::Entity(id) = subject else {
                 continue;
             };
-            if &*ty.package == CONTROL {
-                continue;
+            let is_noted = &*ty.package != CONTROL
+                && (under != Under::Private || matches!(type_kind(&ty.name), TypeKind::Shared(_)));
+            if is_noted {
+                places.found(&ty.name, id, under);
             }
-            if under == Under::Private {
-                if !matches!(type_kind(&ty.name), TypeKind::Shared(_)) {
-                    continue;
-                }
-                let count = before.entry(Arc::clone(&ty.name)).or_default();
-                *count = count.saturating_add(1);
-            }
-            places.found(&ty.name, id, under);
         }
-    }
-    if !before.is_empty() {
-        tracing::warn!(
-            rows = before.values().sum::<u64>(),
-            types = ?before,
-            "rows of shared types are under the private root of this store, as a build from \
-             before the shared roots wrote them. They stay there, and so does every row that \
-             is written below one of them. No other node gets them"
-        );
     }
     Ok(places)
 }
@@ -3790,6 +3783,7 @@ fn rows_under<J: Journal>(
                 now: None,
                 row: Some(Err(NotLoaded::Unregistered)),
                 collided: Vec::new(),
+                is_private: matches!(root, Root::Principal(_)),
             });
             continue;
         };
@@ -3818,6 +3812,7 @@ fn rows_under<J: Journal>(
             ty,
             id: Arc::clone(id),
             now: now.map(|(_, name)| name),
+            is_private: matches!(root, Root::Principal(_)),
         });
     }
     Ok(())

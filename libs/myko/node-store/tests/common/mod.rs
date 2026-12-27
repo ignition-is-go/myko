@@ -32,6 +32,7 @@ use myko_node::{
 
 pub mod caller;
 pub mod faults;
+pub mod other;
 pub mod user;
 
 pub mod note {
@@ -475,9 +476,8 @@ pub fn assert_all_stand(folder: &Path) {
     assert_eq!(node.journal().forks().unwrap(), Vec::new());
 }
 
-/// The node of a closed store, as another build of the same application opens
-/// it, and the root its rows sit under.
-pub fn node_of(folder: &Path, build: Build) -> (Node<RedbJournal, Keypair>, Root) {
+/// The key of the node whose data folder is `folder`.
+pub fn key_of(folder: &Path) -> Keypair {
     let text = std::fs::read_to_string(folder.join("node.key")).unwrap();
     let digits = text.lines().next().unwrap();
     let mut seed = [0_u8; 32];
@@ -485,15 +485,24 @@ pub fn node_of(folder: &Path, build: Build) -> (Node<RedbJournal, Keypair>, Root
         let pair = digits.get(index * 2..index * 2 + 2).unwrap();
         *byte = u8::from_str_radix(pair, 16).unwrap();
     }
+    Keypair::from_seed(&seed)
+}
+
+/// The node of a closed store, as another build of the same application opens
+/// it, and the root its rows sit under.
+pub fn node_of(folder: &Path, build: Build) -> (Node<RedbJournal, Keypair>, Root) {
     let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
-    let key = Keypair::from_seed(&seed);
+    let key = key_of(folder);
     let node = Node::open(Identity::first(key), journal, build, fixed_env()).unwrap();
     let chains = node.journal().chains().unwrap();
     let root = chains
         .iter()
         .find_map(|chain| {
             let first = node.journal().at(chain, Sequence::FIRST).unwrap();
-            first.first()?.header().founds()
+            // A thing is a root too, and the rows that are not shared are
+            // under the principal.
+            let founds = first.first()?.header().founds();
+            founds.filter(|root| matches!(root, Root::Principal(_)))
         })
         .unwrap();
     (node, root)
@@ -679,7 +688,7 @@ pub mod held {
 
     use myko::{prelude::*, wire::MEvent};
     use myko_entry::{ChainId, EntryId, Sequence, Starts};
-    use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
+    use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Ordered, Record};
     use myko_node::OWNER_NOTE;
     use myko_node_store::{DataFolder, NodeStore, StoreOptions};
 
@@ -1027,8 +1036,9 @@ pub mod held {
         Arc::new(store)
     }
 
-    /// The first `end` records of `control`, as a kill at that commit leaves
-    /// them, with the folder that belongs to them.
+    /// The first `end` records of `control` in the order in which they were
+    /// stored, as a kill at that commit leaves them, with the folder that
+    /// belongs to them.
     pub fn cut(
         control: &Control,
         path: &std::path::Path,
@@ -1036,22 +1046,20 @@ pub mod held {
         name: &str,
     ) -> (Arc<Control>, PathBuf) {
         let records = control.records();
-        let chain = records.chains().unwrap()[0];
-        let mut kept = MemoryJournal::default();
-        let mut at = Some(Sequence::FIRST);
-        while let Some(number) = at.filter(|at| usize::try_from(at.get()).unwrap() <= end) {
-            kept.commit(records.at(&chain, number).unwrap()).unwrap();
-            at = number.next();
+        // The order is written with the entries, so what is cut takes its
+        // part of the order along. A journal that keeps the order writes the
+        // same notes again for the entries that stay.
+        let mut kept = Ordered::new(MemoryJournal::default());
+        for record in super::other::in_order(&records).into_iter().take(end) {
+            kept.commit(vec![record]).unwrap();
         }
-        // A store notes the forms of its types before its first row. The
-        // order is written with the entries, so what is cut takes its part of
-        // the order along. Without those notes the order is that of the one
-        // chain, which is what the store had.
+        // A store notes the forms of its types before its first row.
         let notes = records.notes().unwrap().into_iter();
         let notes = notes.filter(|note| note.name.first() == Some(&OWNER_NOTE));
         let notes = notes.filter(|note| !myko_journal::is_order_note(&note.name));
         let notes = notes.map(NoteEdit::Keep).collect();
         kept.commit_noted(Vec::new(), notes).unwrap();
+        let kept = kept.into_inner();
         let cut = Arc::new(Control::default());
         cut.put_journal(kept);
         // The key of the node is in its folder.

@@ -142,12 +142,15 @@ fn a_raise_says_what_is_ahead_how_far_it_is_and_that_it_is_done() {
             let (control, folder) = (Arc::clone(&control), folder.clone());
             spawn(move || open_again(&control, &folder, options))
         };
-        // The note of the forms goes first. It raises nothing.
+        // The order of the entries from before goes first, and then the note
+        // of the forms. Neither raises anything.
         control.until_holds(1);
+        control.set(|disk| disk.passes = 1);
+        control.until_holds(2);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(said("raising the package's level"), Vec::<String>::new());
         control.set(|disk| disk.passes = 1);
-        control.until_holds(2);
+        control.until_holds(3);
         let ahead = said("this cannot be undone");
         assert_eq!(ahead.len(), 1, "{ahead:#?}");
         assert!(
