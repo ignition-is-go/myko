@@ -11,10 +11,15 @@
 //! holds more. It writes only after a look in which it read nothing that it
 //! did not hold.
 //!
-//! Lock order: root's gates, the topology, the partitions' gates by key, the
-//! stripes of routed rows, the arrivals, and then the third and later ones of
-//! `StoreRegistry::in_order`. Nobody who holds a partition waits for a lock of
-//! root that comes before it.
+//! What is on its way to a partition counts as written, see `transit.rs`. It
+//! changes memory with the gate of its partition, and with the arrivals when
+//! the row is new there. So whoever holds these finds a row either on its way
+//! or in memory.
+//!
+//! The order of the locks is in the one list of them, at
+//! [`StoreRegistry::hold_rows`](crate::store::StoreRegistry::hold_rows).
+//! Nobody who holds a partition waits for a lock of root that an undo takes
+//! before the partitions.
 
 use std::{
     cell::{Ref, RefCell},
@@ -27,7 +32,6 @@ use crate::{
     graph::{EdgeRegistration, EndpointDeletePolicy, EntityRef},
     server::reaches_access,
     store::transactions::TransactionCoordinator,
-    wire::MEventType,
 };
 
 /// What was read in partitions.
@@ -316,31 +320,23 @@ impl Partition {
     fn admitted_rows(&self, entity_type: &str) -> Vec<Item> {
         // Read before the store: a write that is applied in between is then
         // counted from here, and not missed.
-        let in_transit: Vec<_> = self
-            .in_transit
-            .lock()
-            .iter()
-            .filter(|((kind, _), _)| *kind == entity_type)
-            .map(|((_, id), latest)| (Arc::clone(id), latest.clone()))
-            .collect();
+        let on_their_way = self.transit.all_leave(entity_type);
         let mut rows: BTreeMap<Arc<str>, Item> =
             self.store(entity_type).snapshot().into_iter().collect();
-        for (id, (item, change)) in in_transit {
-            match change {
-                MEventType::SET => drop(rows.insert(id, item)),
-                MEventType::DEL => drop(rows.remove(&id)),
+        for (id, leaves) in on_their_way {
+            match leaves.into_row() {
+                Some(row) => drop(rows.insert(id, row)),
+                None => drop(rows.remove(&id)),
             }
         }
         rows.into_values().collect()
     }
 
     fn has(&self, entity_type: &str, id: &Arc<str>) -> bool {
-        let in_transit = self
-            .in_transit
-            .lock()
-            .get(&(entity_type, Arc::clone(id)))
-            .map(|(_, change)| *change == MEventType::SET);
-        in_transit.unwrap_or_else(|| self.store(entity_type).get_value(id).is_some())
+        self.transit.leaves(entity_type, id).map_or_else(
+            || self.store(entity_type).get_value(id).is_some(),
+            |leaves| leaves.into_row().is_some(),
+        )
     }
 }
 
@@ -394,12 +390,11 @@ impl MykoServerContext {
             .partition_key()
             .and_then(|key| self.partitions()?.get(key));
         home.is_some_and(|home| {
-            home.in_transit
-                .lock()
-                .iter()
-                .any(|((held, _), (row, change))| {
-                    *held == kind && *change == MEventType::SET && it(row)
-                })
+            home.transit
+                .all_leave(kind)
+                .into_iter()
+                .filter_map(|(_, leaves)| leaves.into_row())
+                .any(|row| it(&row))
         })
     }
 

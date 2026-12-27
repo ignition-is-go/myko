@@ -8,7 +8,7 @@
 //! writes, and in which order, is in `held.rs`.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -103,38 +103,35 @@ impl ReversalPlan {
 }
 
 impl Part {
-    /// The job that applies it, once its rows are in the log.
+    /// The job that applies it, once its rows are in the log. They are on
+    /// their way from here on. The rows are held.
     fn into_job(self) -> super::Job {
         let Self {
             partition,
             rows,
             leaving,
         } = self;
-        partition.send_off(&rows.deletes, MEventType::DEL);
-        partition.send_off(&leaving, MEventType::DEL);
-        for (item, change) in rows.changes() {
-            partition.remember(item, change);
-        }
         for item in &leaving {
+            partition.transit.sent(item, MEventType::DEL);
             partition.remember(item, MEventType::DEL);
         }
-        partition.send_off(&rows.upserts, MEventType::SET);
+        for (item, change) in rows.changes() {
+            partition.transit.sent(item, change);
+            partition.remember(item, change);
+        }
         let provenance = partition.ctx.current_provenance();
         Box::new(move || {
             let _operation = partition.ctx.restore_operation(provenance);
             for item in &leaving {
-                drop(partition.take(item.entity_type(), &item.id()));
+                partition.take_sent(item);
             }
             let applied = partition.domain.enter(|| {
                 partition
                     .ctx
-                    .apply_admitted_replacement(rows.upserts.clone(), rows.deletes.clone())
+                    .apply_admitted_replacement(rows.upserts, rows.deletes)
             });
             if let Err(error) = applied {
                 partition.fail(error);
-            }
-            for items in [&rows.deletes, &leaving, &rows.upserts] {
-                partition.arrive(items);
             }
         })
     }
@@ -226,37 +223,47 @@ impl Partitions {
     /// as one where the store can. What has a place waits in `reversing` until
     /// it is queued, also after a failure.
     fn admit_parts(&self, keyed: BTreeMap<PartitionKey, Part>) -> Result<(), PersistError> {
-        let befores: Vec<_> = keyed
+        let rows: Vec<(Item, MEventType)> = keyed
             .values()
-            .flat_map(|part| part.rows.changes().map(move |change| (part, change)))
-            .map(|(part, (item, change))| (item, change, part.partition.admitted(item)))
+            .flat_map(|part| part.rows.changes())
+            .map(|(item, change)| (Arc::clone(item), change))
             .collect();
-        let rows = befores
-            .iter()
-            .map(|(item, change, before)| (*item, *change, before.as_ref()))
+        let rows: Vec<_> = rows.iter().map(|(item, change)| (item, *change)).collect();
+        let leaving: Vec<_> = keyed
+            .values()
+            .flat_map(|part| part.leaving.clone())
             .collect();
-        let (taken, result) = self.root.hand_over(rows);
-        let taken: HashSet<_> = taken
-            .iter()
-            .map(|(item, ..)| (item.entity_type(), item.id()))
+        // No row is in two parts, so this says where each is written.
+        let homes: HashMap<_, _> = keyed
+            .values()
+            .flat_map(|part| part.rows.changes().map(move |(item, _)| (part, item)))
+            .map(|(part, item)| ((item.entity_type(), item.id()), Arc::clone(&part.partition)))
             .collect();
-        drop(befores);
-        let mut jobs = self.reversing.lock();
-        for (key, mut part) in keyed {
-            for items in [
-                &mut part.rows.upserts,
-                &mut part.rows.deletes,
-                // One that has no place where it goes stays where it is.
-                &mut part.leaving,
-            ] {
-                items.retain(|item| taken.contains(&(item.entity_type(), item.id())));
+        let before = |item: &Item| {
+            let home = homes.get(&(item.entity_type(), item.id()))?;
+            home.admitted(item)
+        };
+        let leaving: Vec<_> = leaving.iter().collect();
+        self.root.hand_over(&rows, &leaving, before, |taken| {
+            let taken: HashSet<_> = taken
+                .into_iter()
+                .map(|item| (item.entity_type(), item.id()))
+                .collect();
+            let mut jobs = self.reversing.lock();
+            for (key, mut part) in keyed {
+                for items in [
+                    &mut part.rows.upserts,
+                    &mut part.rows.deletes,
+                    // One that has no place where it goes stays where it is.
+                    &mut part.leaving,
+                ] {
+                    items.retain(|item| taken.contains(&(item.entity_type(), item.id())));
+                }
+                if !part.rows.is_empty() || !part.leaving.is_empty() {
+                    jobs.insert(key, part.into_job());
+                }
             }
-            if !part.rows.is_empty() || !part.leaving.is_empty() {
-                jobs.insert(key, part.into_job());
-            }
-        }
-        drop(jobs);
-        result
+        })
     }
 
     /// Queue what the reversal still has to do in partitions. One that the
