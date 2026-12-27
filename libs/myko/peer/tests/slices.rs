@@ -13,8 +13,8 @@ use common::{
     options,
 };
 use myko_entry::{
-    Access, Ask, EntryId, Grant, Holder, NodeId, Part, Removal, Removed, Reply, Root, Scope,
-    Signer as _, Statement, Subject, Unverified,
+    Access, Ask, Delivery, Entry, EntryId, Grant, Holder, NodeId, Part, Removal, Removed, Reply,
+    Root, Scope, Signer as _, Statement, Subject, Unverified,
 };
 use myko_journal::JournalError;
 use myko_peer::{
@@ -215,26 +215,33 @@ fn ten_small_peers_do_not_wait_for_a_greedy_one() -> Outcome {
     Ok(())
 }
 
+/// A peer with a grant and no other right, and that grant.
+fn reader(net: &mut Net, project: Root, scope: Scope) -> Outcome<(Hand, Entry)> {
+    let mut hand = Hand::new("reader");
+    hand.link = LinkId(LINK.0 + 1);
+    hand.binding = [8; 32];
+    let grant = Statement::Grant(Grant {
+        holder: Holder::Node(NodeId::of_first_key(&hand.keys.public())),
+        scope,
+        access: Access::Read,
+        not_before: None,
+        not_after: None,
+    });
+    let hub = net.hub(0)?;
+    hub.name(hand.keys.public(), About::Everything);
+    let grant = hub.local(|node| node.state(project, grant))??;
+    hand.come(hub);
+    Ok((hand, grant))
+}
+
 /// The right of a peer ends while its ask is worked on. Nothing of what was
 /// found goes to it.
 #[test]
 fn a_right_that_ends_meanwhile_is_heeded() -> Outcome {
     for turns in [0, 1, 5, 20, 40] {
         let (mut net, project, _, ask) = source(few())?;
-        let mut hand = Hand::new("reader");
-        hand.link = LinkId(LINK.0 + 1);
-        hand.binding = [8; 32];
-        let grant = Statement::Grant(Grant {
-            holder: Holder::Node(NodeId::of_first_key(&hand.keys.public())),
-            scope: Scope::Root,
-            access: Access::Read,
-            not_before: None,
-            not_after: None,
-        });
+        let (mut hand, grant) = reader(&mut net, project, Scope::Root)?;
         let hub = net.hub(0)?;
-        hub.name(hand.keys.public(), About::Everything);
-        let grant = hub.local(|node| node.state(project, grant))??;
-        hand.come(hub);
         let mut given = answers(&hand.give(hub, &asking(1, kind::RUN, &ask)));
         for _ in 0..turns {
             hub.go_on_with(hand.link, 1);
@@ -297,6 +304,57 @@ fn a_write_between_two_turns_is_told() -> Outcome {
                 break;
             }
             hub.go_on_with(LINK, 1);
+        }
+        assert!(is_told, "after {turns}");
+    }
+    Ok(())
+}
+
+/// A node holds a header that may hide a change of what a peer reads, and gets
+/// the entry while it works on an answer to that peer. It is of something else, so
+/// the peer is not given it. But the node lacks nothing now, and says so, since
+/// the answer may come from before that.
+#[test]
+fn what_a_node_becomes_sure_of_between_two_turns_is_told() -> Outcome {
+    for turns in [1, 5, 20, 40] {
+        let (mut net, project) = alone(few())?;
+        net.name(0, 1, About::Everything)?;
+        net.name(1, 0, About::Everything)?;
+        let link = net.dial(1, 0)?;
+        net.settle()?;
+        net.cut(link)?;
+        let draft = relaxed("other", "title", b"one")?;
+        let entry = net.local(1, |node| node.write(project, draft))??;
+        let header = Delivery::Withheld(entry.header().clone()).encode();
+        net.local(0, |node| node.receive(&header))??;
+        let one = Scope::Subject {
+            ty: note(),
+            subject: Subject::Entity("note 3".into()),
+        };
+        let from = net.key(0)?;
+        let ask = long(&walk_of(&net, 1, project, from)?)?;
+        let (mut hand, _) = reader(&mut net, project, one)?;
+        let hub = net.hub(0)?;
+        let mut waiting = asks(&hand.give(hub, &asking(1, kind::WALK, &ask)));
+        waiting.extend((0..100).map(|id| (id, String::new(), Vec::new())));
+        for _ in 0..turns {
+            hub.go_on_with(hand.link, 1);
+            assert_eq!(answers(&hub.release(1)), []);
+        }
+        for (id, _, _) in waiting {
+            let outcome = Given::Body(Reply::Nothing.encode());
+            hand.give(hub, &Frame::Answer { id, outcome });
+        }
+        let whole = Delivery::Full(entry).encode();
+        hub.local(|node| node.receive(&whole))??;
+        let mut is_told = false;
+        loop {
+            let released = hub.release(1);
+            is_told |= asks(&released).iter().any(|(_, of, _)| of == kind::NEWS);
+            if !hub.goes_on(hand.link) {
+                break;
+            }
+            hub.go_on_with(hand.link, 1);
         }
         assert!(is_told, "after {turns}");
     }

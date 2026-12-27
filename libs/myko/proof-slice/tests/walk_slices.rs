@@ -3,8 +3,11 @@
 
 #![allow(clippy::panic_in_result_fn, clippy::print_stdout)]
 
+use std::collections::BTreeSet;
+
 use myko_entry::{
-    Ask, ChainId, Entry, EntryId, Keypair, Part, Reply, Sequence, Signer as _, Subject, Unverified,
+    Ask, ChainId, EntityRef, Entry, EntryId, Keypair, Part, Reply, Root, Scope, Sequence,
+    Signer as _, Subject, Unverified,
 };
 use myko_node::{Serving, Slice};
 use myko_proof_slice::{Outcome, Who, World, note};
@@ -58,14 +61,8 @@ fn in_slices(
     }
 }
 
-/// Each thing is looked at so many times at the least, and no slice looks at
-/// more than it may. So there are that many slices at the least, whatever is
-/// long in the ask or in the reply.
-#[test]
-fn a_slice_looks_at_no_more_than_it_may() -> Outcome {
-    let (mut w, a, b) = world(MANY)?;
-    let root = w.project;
-    let chain = ChainId::of(&w.mesh.key(a)?.public(), &root);
+/// Asks that are long in one thing each, with how often that is looked at.
+fn long_asks(root: Root, chain: ChainId) -> Outcome<[(&'static str, usize, Ask); 8]> {
     let entries = |tips, parts| Ask::Entries {
         root,
         bare: false,
@@ -99,33 +96,54 @@ fn a_slice_looks_at_no_more_than_it_may() -> Outcome {
     let runs = vec![(chain, vec![(Sequence::FIRST, Sequence::FIRST); MANY])];
     let every = vec![(chain, vec![(Sequence::FIRST, Sequence::LAST)])];
     let all = || vec![Part::All];
-    // The parts are read, sorted out, and held against what is found.
-    for (name, times, ask) in [
-        ("tips", 1, entries(tips, all())),
+    // The parts are read, sorted out, and held against what is found. An entry
+    // is found and then given.
+    Ok([
+        ("tips", 3, entries(tips, all())),
         ("given", 2, entries(Vec::new(), all())),
-        ("parts", 3, entries(Vec::new(), parts.clone())),
+        ("parts", 4, entries(Vec::new(), parts.clone())),
         (
             "parts of named",
-            3,
+            4,
             named(parts, every.clone(), Vec::new(), Vec::new()),
         ),
-        ("runs", 2, named(all(), runs, Vec::new(), Vec::new())),
-        ("named", 2, named(all(), every, Vec::new(), Vec::new())),
+        ("runs", 9, named(all(), runs, Vec::new(), Vec::new())),
+        ("named", 3, named(all(), every, Vec::new(), Vec::new())),
         (
             "lacks",
-            2,
+            4,
             named(all(), Vec::new(), ids.clone(), Vec::new()),
         ),
-        ("rests", 2, named(all(), Vec::new(), Vec::new(), ids)),
-    ] {
-        for work in [10, 100] {
-            let (_, slices) = in_slices(&mut w, (a, b), ask.encode(), work, |_, _| Ok(()))?;
-            println!("{name}: {slices} slices of {work}");
-            let least = MANY.saturating_mul(times) / work;
-            assert!(
-                slices >= least,
-                "{name}: {slices} slices of {work}, not {least}"
-            );
+        ("rests", 4, named(all(), Vec::new(), Vec::new(), ids)),
+    ])
+}
+
+/// Each thing is looked at so many times at the least, and no slice looks at
+/// more than it may. So there are that many slices at the least, whatever is
+/// long in the ask or in the reply.
+#[test]
+fn a_slice_looks_at_no_more_than_it_may() -> Outcome {
+    // NOTE(ts): with many notes too, the parts are gone through so often that
+    // one time less would not be seen.
+    for (notes, is_of_parts) in [(MANY, false), (1, true)] {
+        let (mut w, a, b) = world(notes)?;
+        // It has nothing on its chain that an asker is told of whatever it asks.
+        let entry = w.mesh.write(b, w.project, "note", "title", b"one")?;
+        w.mesh.deliver(a, &entry)?;
+        let chain = ChainId::of(&w.mesh.key(a)?.public(), &w.project);
+        for (name, times, ask) in long_asks(w.project, chain)? {
+            if name.starts_with("parts") != is_of_parts {
+                continue;
+            }
+            for work in [10, 100] {
+                let (_, slices) = in_slices(&mut w, (a, b), ask.encode(), work, |_, _| Ok(()))?;
+                println!("{name}: {slices} slices of {work}");
+                let least = MANY.saturating_mul(times) / work;
+                assert!(
+                    slices >= least,
+                    "{name}: {slices} slices of {work}, not {least}"
+                );
+            }
         }
     }
     Ok(())
@@ -287,4 +305,281 @@ fn a_journal_that_fails_between_two_slices_ends_the_answer() -> Outcome {
     });
     assert!(failed.is_err());
     Ok(())
+}
+
+/// What a source holds of a project, and what is asked of it, by `dice`.
+struct Partial {
+    w: World,
+    /// It copies some parts of what the two others write.
+    source: Who,
+    asker: Who,
+    asks: [Vec<u8>; 2],
+    /// What it is to copy from then on.
+    later: Vec<Part>,
+}
+
+const NOTES: u64 = 5;
+
+struct Dice(u64);
+
+impl Dice {
+    const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (mixed ^ (mixed >> 31)).checked_rem(bound).unwrap_or(0)
+    }
+
+    fn between(&mut self, least: u64, most: u64) -> u64 {
+        let more = self.below(most.saturating_sub(least).saturating_add(1));
+        least.saturating_add(more)
+    }
+}
+
+fn partial(dice: &mut Dice) -> Outcome<Partial> {
+    let these = |dice: &mut Dice, most: u64| {
+        let count = dice.between(1, most);
+        let some = (0..count).map(|_| EntityRef {
+            ty: note(),
+            id: format!("note {}", dice.below(NOTES)).into(),
+        });
+        Part::These(some.collect())
+    };
+    let parts = |dice: &mut Dice, most: u64| -> Vec<Part> {
+        let count = dice.between(1, 3);
+        (0..count)
+            .map(|_| match dice.below(5) {
+                0 | 1 => one(&format!("note {}", dice.below(NOTES))),
+                2 if most < NOTES => Part::Of(Scope::Type(note())),
+                _ => these(dice, most),
+            })
+            .collect()
+    };
+    let (mut w, [asker, other, source]) = World::trio()?;
+    w.mesh.unaudited = true;
+    let root = w.project;
+    w.mesh.node_mut(source)?.want(root, parts(dice, 3))?;
+    for at in 0..8 {
+        let by = if dice.below(2) == 0 { asker } else { other };
+        let entity = format!("note {}", dice.below(NOTES));
+        w.mesh.write(by, root, &entity, "title", &[at])?;
+        if dice.below(4) == 0 {
+            w.mesh.walk(by, source, root)?;
+        }
+    }
+    if dice.below(3) == 0 {
+        w.mesh.node_mut(source)?.want(root, parts(dice, 3))?;
+    }
+    let named = parts(dice, 5);
+    let every = vec![(Sequence::FIRST, Sequence::LAST)];
+    let mut runs = Vec::new();
+    for by in [asker, other] {
+        runs.push((ChainId::of(&w.mesh.key(by)?.public(), &root), every.clone()));
+    }
+    runs.sort_unstable();
+    let newer = Ask::Entries {
+        root,
+        bare: false,
+        after: None,
+        until: None,
+        tips: Vec::new(),
+        parts: named.clone(),
+    };
+    let named = Ask::Named {
+        root,
+        parts: named,
+        places: true,
+        runs,
+        lacks: Vec::new(),
+        rests: Vec::new(),
+    };
+    Ok(Partial {
+        w,
+        source,
+        asker,
+        asks: [newer.encode(), named.encode()],
+        later: if dice.below(4) == 0 {
+            Vec::new()
+        } else {
+            parts(dice, 3)
+        },
+    })
+}
+
+/// Each thing that a reply says, by itself.
+fn says(reply: &Reply) -> BTreeSet<String> {
+    let mut says = BTreeSet::new();
+    match reply {
+        Reply::Nothing => {}
+        Reply::Entries {
+            entries,
+            walked,
+            heads,
+            ..
+        } => {
+            says.extend(entries.iter().map(|entry| format!("entry {entry:?}")));
+            says.extend(walked.iter().map(|place| format!("walked {place}")));
+            says.extend(heads.iter().map(|head| format!("head {head:?}")));
+        }
+        Reply::Named {
+            entries,
+            outside,
+            labels,
+            ..
+        } => {
+            says.extend(entries.iter().map(|entry| format!("entry {entry:?}")));
+            for (what, counts) in outside
+                .iter()
+                .map(|(place, counts)| (format!("outside {place}"), counts))
+                .chain(
+                    labels
+                        .iter()
+                        .map(|(label, counts)| (format!("label {label:?}"), counts)),
+                )
+            {
+                for (from, to) in counts {
+                    says.extend((*from..=*to).map(|count| format!("{what} {count}")));
+                }
+            }
+        }
+    }
+    says
+}
+
+/// The source is told to copy something else after one of the slices. So what it
+/// noted of its parts is of others then. What it says is what it would say at
+/// once, before that or after it. Each thing that both of these say is in it, and
+/// nothing that neither of them says.
+#[test]
+fn a_source_that_copies_something_else_from_a_slice_on_says_nothing_wrong() -> Outcome {
+    let mut changed = 0;
+    for seed in 0..4_000 {
+        let ends = Dice::new(seed).between(1, 16);
+        let mut replies = Vec::new();
+        for at in [None, Some(0), usize::try_from(ends).ok()] {
+            let mut case = partial(&mut Dice::new(seed))?;
+            let kind = usize::try_from(seed % 2)?;
+            let ask = case.asks.get(kind).ok_or("no such ask")?.clone();
+            let (root, source) = (case.w.project, case.source);
+            let mut later = Some(case.later);
+            if at == Some(0) {
+                case.w
+                    .mesh
+                    .node_mut(source)?
+                    .want(root, later.take().unwrap_or_default())?;
+            }
+            let work = if at.is_some_and(|at| at > 0) {
+                1
+            } else {
+                usize::MAX
+            };
+            let (reply, _) =
+                in_slices(&mut case.w, (source, case.asker), ask, work, |w, slices| {
+                    if Some(slices) == at {
+                        changed += 1;
+                        w.mesh
+                            .node_mut(source)?
+                            .want(root, later.take().unwrap_or_default())?;
+                    }
+                    Ok(())
+                })?;
+            replies.push(says(&reply));
+        }
+        let [before, after, sliced] = &replies[..] else {
+            return Err("three replies".into());
+        };
+        let missing: Vec<_> = before
+            .intersection(after)
+            .filter(|said| !sliced.contains(*said))
+            .collect();
+        let wrong: Vec<_> = sliced
+            .iter()
+            .filter(|said| !before.contains(*said) && !after.contains(*said))
+            .collect();
+        assert!(
+            missing.is_empty() && wrong.is_empty(),
+            "seed {seed}, after {ends}: not {missing:?}, but {wrong:?}"
+        );
+    }
+    println!("{changed} changes in the middle");
+    assert!(changed > 500, "{changed}");
+    Ok(())
+}
+
+/// A chain is forked after one of the slices. Numbers past the fork are of either
+/// branch then, so an answer by number ends there. Of each before that it
+/// gives the entry or says that it is outside.
+#[test]
+fn a_chain_that_is_forked_between_two_slices_is_spoken_of_to_the_fork() -> Outcome {
+    let mut cut = 0;
+    for after in 1..200_u8 {
+        let (mut w, [writer, source]) = World::pair()?;
+        w.mesh.unaudited = true;
+        let root = w.project;
+        w.mesh.node_mut(source)?.want(root, [Part::All])?;
+        // The first one is the founding.
+        let mut right = vec![(0, false)];
+        let mut twin = writer;
+        for at in 0..20 {
+            if at == 8 {
+                twin = w.mesh.clone_machine(writer)?;
+            }
+            let entity = format!("note {}", at % 3);
+            let entry = w.mesh.write(writer, root, &entity, "title", b"one")?;
+            let number = entry.header().number().ok_or("a number")?.get();
+            right.push((number.saturating_sub(1), at % 3 == 1));
+        }
+        w.mesh.walk(writer, source, root)?;
+        let other = w.mesh.write(twin, root, "note 1", "title", &[after])?;
+        let chain = ChainId::of(&w.mesh.key(writer)?.public(), &root);
+        let ask = Ask::Named {
+            root,
+            parts: vec![one("note 1")],
+            places: true,
+            runs: vec![(chain, vec![(Sequence::FIRST, Sequence::LAST)])],
+            lacks: Vec::new(),
+            rests: Vec::new(),
+        };
+        let mut is_forked = false;
+        let ask = ask.encode();
+        let (reply, _) = in_slices(&mut w, (source, writer), ask, 1, |w, slices| {
+            if slices == usize::from(after) {
+                w.mesh.deliver(source, &other)?;
+                is_forked = true;
+            }
+            Ok(())
+        })?;
+        let Reply::Named {
+            entries, outside, ..
+        } = reply
+        else {
+            return Err(format!("after {after}: {reply:?}").into());
+        };
+        let mut said = Vec::new();
+        for bytes in &entries {
+            let number = Unverified::decode(bytes)?
+                .header()
+                .number()
+                .ok_or("a number")?
+                .get();
+            said.push((number.saturating_sub(1), true));
+        }
+        for (from, to) in outside.iter().flat_map(|(_, counts)| counts) {
+            said.extend((*from..=*to).map(|count| (count, false)));
+        }
+        said.sort_unstable();
+        assert!(right.starts_with(&said), "after {after}: {said:?}");
+        if !is_forked {
+            assert_eq!(said, right);
+            assert!(cut > 10, "{cut}");
+            return Ok(());
+        }
+        cut += 1;
+    }
+    Err("the answer takes too many slices".into())
 }
