@@ -65,10 +65,23 @@ impl<'a> Row<'a> {
             .filter_map(|(name, shown)| Some((*name, self.displayed(shown)?)))
     }
 
+    /// Each field that displays a value, the value, and the major it is in.
+    pub fn values(&self) -> impl Iterator<Item = (&'a str, &[u8], u32)> {
+        self.live()
+            .map(|(name, Displayed { value, major })| (name, value, major))
+    }
+
+    /// Whether no field displays a value, as after a removal.
+    pub fn is_empty(&self) -> bool {
+        self.live().next().is_none()
+    }
+
     /// The row as a JSON object, or the field that is not JSON. `None` when
     /// no field displays a value, as after a removal.
     pub fn value(&self) -> Option<Result<Value, String>> {
-        self.live().next()?;
+        if self.is_empty() {
+            return None;
+        }
         let object: Result<Map<String, Value>, String> = self
             .live()
             .map(|(name, Displayed { value, major })| {
@@ -153,7 +166,9 @@ impl<'a> Row<'a> {
 
     /// The removal of this row, or `None` when it displays no value.
     pub fn remove(&self) -> Option<Edit> {
-        self.live().next()?;
+        if self.is_empty() {
+            return None;
+        }
         Some(Edit::Remove(Seen::default()))
     }
 }

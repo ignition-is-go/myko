@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{
     History, Reading,
-    index::{Unended, Whose},
+    index::{Unended, Whose, name_of},
 };
 
 /// Which commands count as interrupted, and what was read of them.
@@ -48,7 +48,9 @@ impl History {
         if let Some(listed) = listed.as_ref() {
             return Ok(Arc::clone(listed));
         }
-        let found: Arc<[_]> = self.checked(|| self.read()?.interrupted())?.into();
+        // They are all in the node's own chain, whatever other chains there are.
+        let found = self.checked(|| self.reading(self.view_of_own_chain()?).interrupted())?;
+        let found: Arc<[_]> = found.into();
         *listed = Some(Arc::clone(&found));
         drop(listed);
         Ok(found)
@@ -61,7 +63,18 @@ impl History {
 
     /// The rows that interrupted commands removed, of those that no operator
     /// has seen.
+    ///
+    /// One that this build does not read as it was is left out. The start then
+    /// removes what belongs to it as it does for any row that is not there, and
+    /// not as a part of the command.
     pub(crate) fn interrupted_deletes(self: &Arc<Self>) -> Result<Vec<InterruptedDelete>, String> {
+        if let Some(foreign) = &self.lock().foreign {
+            tracing::warn!(
+                %foreign,
+                "what an interrupted command removed is not looked up"
+            );
+            return Ok(Vec::new());
+        }
         self.checked(|| {
             let mut reading = self.read()?;
             let mut deletes = Vec::new();
@@ -73,11 +86,23 @@ impl History {
                     let change = reading.change(number)?;
                     if let (Edit::Remove(_), Subject::Entity(id)) = (&change.edit, &change.subject)
                     {
-                        let ty = reading.ty(&change.ty.name)?;
-                        deletes.push(InterruptedDelete {
-                            id: id_of(&command),
-                            record: reading.event(&ty, id, number)?.record,
-                        });
+                        let name = name_of(&change.ty);
+                        let ty = reading.ty(&name);
+                        match ty.and_then(|ty| reading.event(&ty, id, number)) {
+                            Ok(event) => deletes.push(InterruptedDelete {
+                                id: id_of(&command),
+                                record: event.record,
+                            }),
+                            Err(error) if reading.is_cut_off.get() => return Err(error),
+                            Err(error) => tracing::warn!(
+                                command = %command.name,
+                                r#type = %name,
+                                %id,
+                                %error,
+                                "this build does not read a row that an interrupted command \
+                                 removed as it was"
+                            ),
+                        }
                     }
                 }
             }
@@ -94,7 +119,7 @@ impl Reading<'_> {
             for number in self.view.entries_of(command.command)? {
                 let change = self.change(number)?;
                 if let Subject::Entity(id) = &change.subject {
-                    rows.insert((Arc::clone(&change.ty.name), Arc::clone(id)));
+                    rows.insert((Arc::from(name_of(&change.ty)), Arc::clone(id)));
                 }
                 self.forget();
             }

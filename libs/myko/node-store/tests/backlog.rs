@@ -40,6 +40,7 @@ const fn options(gap: Duration) -> StoreOptions {
         retry_delay: Duration::from_millis(5),
         flush_limit: Some(LIMIT),
         stall_limit: None,
+        raise_logged_every: None,
         gap,
     }
 }

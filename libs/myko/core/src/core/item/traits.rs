@@ -201,11 +201,21 @@ pub struct ItemOriginRegistration {
 }
 inventory::collect!(ItemOriginRegistration);
 
-/// The package that defines an entity type, and that package's major version.
+/// The package that defines an entity type, and the major its rows are written
+/// at. That is the one its `stored-types.txt` names, and the package's own
+/// where it has none. See [`crate::stored`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ItemOrigin {
     pub package: &'static str,
     pub major: u32,
+}
+
+/// The major that the rows of `registration`'s package are written at.
+fn stored_major(registration: &ItemOriginRegistration) -> Option<u32> {
+    crate::stored::linked()
+        .get(registration.package)
+        .and_then(crate::stored::Linked::major)
+        .or_else(|| registration.major.parse().ok())
 }
 
 /// Every distinct registration of each entity type name.
@@ -235,7 +245,7 @@ fn item_origins() -> &'static AMap<&'static str, Vec<&'static ItemOriginRegistra
 #[must_use]
 pub fn item_origin(entity_type: &str) -> Option<ItemOrigin> {
     match item_origins().get(entity_type)?.as_slice() {
-        [registration] => registration.major.parse().ok().map(|major| ItemOrigin {
+        [registration] => stored_major(registration).map(|major| ItemOrigin {
             package: registration.package,
             major,
         }),
@@ -243,20 +253,25 @@ pub fn item_origin(entity_type: &str) -> Option<ItemOrigin> {
     }
 }
 
-/// Every package that defines an entity type here, with each major version of
-/// it that is linked. A major that Cargo did not state as a number is left
-/// out.
+/// Every package that defines an entity type here, with the major its rows are
+/// written at. A package whose crate version is linked twice has both. A major
+/// that nothing states as a number is left out.
 #[must_use]
 pub fn item_packages() -> BTreeMap<&'static str, BTreeSet<u32>> {
     let mut packages: BTreeMap<&'static str, BTreeSet<u32>> = BTreeMap::new();
+    let mut versions: BTreeMap<&'static str, BTreeSet<&'static str>> = BTreeMap::new();
     for registration in inventory::iter::<ItemOriginRegistration> {
-        if let Ok(major) = registration.major.parse() {
-            packages
-                .entry(registration.package)
-                .or_default()
-                .insert(major);
+        let linked = versions.entry(registration.package).or_default();
+        linked.insert(registration.major);
+        let majors = packages.entry(registration.package).or_default();
+        if linked.len() > 1 {
+            // The crate is linked twice, which a store refuses.
+            majors.extend(linked.iter().filter_map(|major| major.parse::<u32>().ok()));
+        } else if let Some(major) = stored_major(registration) {
+            majors.insert(major);
         }
     }
+    packages.retain(|_, majors| !majors.is_empty());
     packages
 }
 

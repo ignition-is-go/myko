@@ -44,20 +44,30 @@
 //!
 //! # Levels
 //!
-//! The store records one major version for each package that defines a type,
-//! its level, and writes the package's rows at it. A first start records the
-//! majors of the program that starts.
+//! The store records one major for each package that defines a type, its
+//! level, and writes the package's rows at it. The major comes from the
+//! package's `stored-types.txt`, which [`myko::stored`] describes. It is the
+//! last one at which a stored type changed. So a build of another release that
+//! changed none has the same level, and the two read each other's rows. A
+//! package without that file has the major of its version, and its next major
+//! hides its rows. The store logs that at WARN.
 //!
-//! - A program with a greater major, and a [`Readers`] that reads every row
-//!   of the majors before it, rewrites those rows at the start and raises the
-//!   level. See [`NodeStore::open_reading`]. This cannot be undone: a level
-//!   never goes down.
-//! - A program with a greater major that lacks a reader, or whose reader
-//!   refuses a value, and a program with a lower major, hold the package. Its
-//!   rows stay in the journal, the server does not get them, and a write of
-//!   its types is refused. [`Status::held`] counts them, and the health
-//!   report is unhealthy and says why for as long as the store is open. Other
-//!   packages go on.
+//! - A program with a greater major whose readers take every row of the majors
+//!   before it rewrites those rows at the start and raises the level. A type
+//!   that did not change needs no reader. This cannot be undone: a level never
+//!   goes down.
+//! - A program that lacks a reader, or whose reader refuses a value, one with
+//!   a lower major, and one whose types are not as its file has them, hold the
+//!   package. Its rows stay in the journal, the server does not get them, and
+//!   a write of its types is refused with the reason. The log and the health
+//!   report say why and how many rows of which type and major, for as long as
+//!   the store is open, and [`Status::held`] counts them. Other packages go
+//!   on. The first program that can take the rows shows them again.
+//!   A raise has no limit in time. It logs how many rows are ahead, and then
+//!   every [`RAISE_LOG_ENV`] how many are done. When the numbers stand still,
+//!   the disk hangs.
+//! - Rows of a type that has another name or another package now are written
+//!   under the new one at the start.
 //!
 //! # A folder that is refused
 //!
@@ -120,6 +130,9 @@
 //! [`Readers`] of the program that runs. A program without the reader does not
 //! offer the transaction, and refuses to undo it.
 //!
+//! A replay leaves out rows that this program does not read exactly, and rows
+//! of types that the server does not have. It logs how many of which type.
+//!
 //! # Closing
 //!
 //! [`NodeStore::close`] lets the commands that run write until their end. One
@@ -135,6 +148,11 @@
 //! longer than the disk's slowest commit. A server logs that at ERROR, and `MykoServer::run` returns the error.
 //! A second signal to a server that closes its store is logged and changes
 //! nothing.
+//!
+//! A start that is stopped has nothing to close. What it notes of the forms of
+//! its types is in one commit, so the next start finds all of it or nothing.
+//! A read of the history that a close cuts short says that the store is closed,
+//! and never that a row does not read.
 //!
 //! After the last commit it lets go of the history index and of the journal,
 //! and each has the same limit. For a store with 1,000,000 rows that took 0.3
@@ -172,9 +190,13 @@
 #![forbid(unsafe_code)]
 
 mod folder;
+mod forms;
 mod grouped;
 mod history;
 mod levels;
+mod limits;
+mod moves;
+mod progress;
 mod queue;
 pub mod reversal;
 mod rows;
@@ -184,7 +206,7 @@ pub use folder::{DataFolder, StartError};
 pub use grouped::{Grouped, Reopen};
 pub use levels::{Readers, Upgrade};
 pub use store::{
-    CLOSED, FLUSH_TIMEOUT_ENV, GAP_ENV, MAX_PENDING_ENV, NodeStore, RETRY_DELAY_ENV,
+    CLOSED, FLUSH_TIMEOUT_ENV, GAP_ENV, MAX_PENDING_ENV, NodeStore, RAISE_LOG_ENV, RETRY_DELAY_ENV,
     STALL_TIMEOUT_ENV, Status, StoreOptions,
 };
 
