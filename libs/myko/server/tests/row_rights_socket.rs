@@ -364,7 +364,10 @@ async fn opened() -> (Fixture, Arc<LivePolicy>, Client) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_goes_on_after_a_policy_change_that_changes_nothing() -> TestResult {
     let (f, policy, alice) = opened().await;
-    let first = rows(&[("a1", "a1"), ("a2", "a2"), ("a3", "a3")]);
+    // A frame before the change, so that the numbers are past their start.
+    f.server.ctx().set(&scene("a3", "a", "three"))?;
+    alice.rest().await;
+    let first = rows(&[("a1", "a1"), ("a2", "a2"), ("a3", "three")]);
     assert_eq!(faults(&alice, &first, Some(&window(0, 2))), [""; 0]);
     let before = alice.got.lock().unwrap().len();
     // Alice never had a right on `b`.
@@ -375,12 +378,12 @@ async fn an_answer_goes_on_after_a_policy_change_that_changes_nothing() -> TestR
 
     f.server.ctx().set(&scene("a2", "a", "renamed"))?;
     alice.rest().await;
-    let renamed = rows(&[("a1", "a1"), ("a2", "renamed"), ("a3", "a3")]);
+    let renamed = rows(&[("a1", "a1"), ("a2", "renamed"), ("a3", "three")]);
     assert_eq!(faults(&alice, &renamed, Some(&window(0, 2))), [""; 0]);
 
     f.server.ctx().del(&scene("a1", "a", "a1"))?;
     alice.rest().await;
-    let fewer = rows(&[("a2", "renamed"), ("a3", "a3")]);
+    let fewer = rows(&[("a2", "renamed"), ("a3", "three")]);
     assert_eq!(faults(&alice, &fewer, Some(&window(0, 2))), [""; 0]);
     Ok(())
 }
