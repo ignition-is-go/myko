@@ -298,7 +298,7 @@ pub fn validate_type_kinds() -> anyhow::Result<()> {
         .into_iter()
         .filter(|edge| edge.pair_policy == PairPolicy::Unique)
         .map(|edge| edge.edge_type);
-    refuse(Kinds::linked().faults(unique))
+    refuse(&Kinds::linked().faults(unique))
 }
 
 /// As [`validate_type_kinds`], and every linked type says its kind. A service
@@ -318,10 +318,10 @@ pub fn validate_kinds_stated() -> anyhow::Result<()> {
         })
         .collect();
     silent.sort_unstable();
-    refuse(silent)
+    refuse(&silent)
 }
 
-fn refuse(faults: Vec<String>) -> anyhow::Result<()> {
+fn refuse(faults: &[String]) -> anyhow::Result<()> {
     if faults.is_empty() {
         return Ok(());
     }

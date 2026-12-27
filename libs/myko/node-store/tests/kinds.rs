@@ -190,8 +190,7 @@ fn every_type_of_the_framework_says_that_it_is_local() {
 fn a_service_that_joins_is_told_each_type_that_says_nothing() {
     validate_type_kinds().unwrap();
     let refused = validate_kinds_stated().unwrap_err().to_string();
-    let named: Vec<_> = refused.lines().collect();
-    assert_eq!(named.len(), 3, "{refused}");
+    assert_eq!(refused.lines().count(), 3, "{refused}");
     for name in ["`EditedRow`", "`StoreNote`", "`StoreTag`"] {
         assert!(refused.contains(name), "{refused}");
     }
@@ -357,6 +356,9 @@ impl Draws {
 /// The name of every row, by type and id.
 type Rows = BTreeMap<(&'static str, String), String>;
 
+/// What each row that a command wrote was before it.
+type Before = Vec<((&'static str, String), Option<String>)>;
+
 const TYPES: [&str; 3] = ["Plan", "Draft", "Tick"];
 const IDS: u64 = 3;
 
@@ -402,7 +404,7 @@ fn play(seed: u64) {
     let mut ctx = serve(&store);
     let mut model = Rows::new();
     // The stored rows before each command that can still be undone.
-    let mut undoable: Vec<Vec<((&'static str, String), Option<String>)>> = Vec::new();
+    let mut undoable: Vec<Before> = Vec::new();
     let mut stored = BTreeSet::new();
     for at in 0..14 {
         match draws.below(8) {

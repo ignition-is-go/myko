@@ -1602,44 +1602,24 @@ impl DurableStore for NodeStore {
             let Some(row) = row else {
                 continue;
             };
-            let kind = type_kind(&ty.name);
-            let outcome = match row {
-                Ok(event) => load.try_push(event),
-                Err(NotLoaded::Undecodable(_)) if kind == TypeKind::Transient => {
-                    Err(NotLoaded::Transient)
-                }
-                Err(why) => Err(why.clone()),
-            };
-            if outcome.is_ok() && matches!(kind, TypeKind::Shared(_)) {
-                let count = not_shared.entry(ty.to_string()).or_default();
-                *count = count.saturating_add(1);
-            }
-            if let Err(why) = &outcome
-                && *why != NotLoaded::Transient
-            {
-                load.leave(&ty.name, id, why);
-                if let Some(now) = now {
-                    // Rows name their parent by its type's name now.
-                    load.leave(now, id, why);
-                }
+            let outcome = hand_over(load, ty, id, *now, row);
+            if outcome.is_ok() && matches!(type_kind(&ty.name), TypeKind::Shared(_)) {
+                one_more(&mut not_shared, ty);
             }
             match outcome {
                 // A load has a place for rows of partitioned types.
                 Ok(()) | Err(NotLoaded::Partitioned) => {}
                 Err(NotLoaded::Transient) => {
-                    let count = transient.entry(ty.to_string()).or_default();
-                    *count = count.saturating_add(1);
+                    one_more(&mut transient, ty);
                 }
                 Err(NotLoaded::Held) => {
-                    let count = kept.entry(ty.to_string()).or_default();
-                    *count = count.saturating_add(1);
+                    one_more(&mut kept, ty);
                 }
                 Err(NotLoaded::Unregistered) => {
-                    let count = unregistered.entry(ty.to_string()).or_default();
-                    *count = count.saturating_add(1);
+                    let count = one_more(&mut unregistered, ty);
                     let linked = myko::stored::linked().get(&*ty.package);
                     if linked.is_some_and(|linked| !linked.knows(&ty.name)) {
-                        newer.insert(ty.to_string(), *count);
+                        newer.insert(ty.to_string(), count);
                     }
                 }
                 Err(NotLoaded::Undecodable(error)) => {
@@ -1695,6 +1675,41 @@ impl DurableStore for NodeStore {
         let provider: Arc<dyn HistoryReplayProvider> = self.history.clone();
         Some(provider)
     }
+}
+
+/// Gives one stored row to the load, and says there that a row which is not
+/// loaded exists. Of a transient type it does not say so.
+fn hand_over(
+    load: &mut LogLoad,
+    ty: &TypeName,
+    id: &Arc<str>,
+    now: Option<&'static str>,
+    row: &Result<MEvent, NotLoaded>,
+) -> Result<(), NotLoaded> {
+    let outcome = match row {
+        Ok(event) => load.try_push(event),
+        Err(NotLoaded::Undecodable(_)) if type_kind(&ty.name) == TypeKind::Transient => {
+            Err(NotLoaded::Transient)
+        }
+        Err(why) => Err(why.clone()),
+    };
+    if let Err(why) = &outcome
+        && *why != NotLoaded::Transient
+    {
+        load.leave(&ty.name, id, why);
+        if let Some(now) = now {
+            // Rows name their parent by its type's name now.
+            load.leave(now, id, why);
+        }
+    }
+    outcome
+}
+
+/// Counts one more row of `ty`, and returns how many that makes.
+fn one_more(counts: &mut BTreeMap<String, u64>, ty: &TypeName) -> u64 {
+    let count = counts.entry(ty.to_string()).or_default();
+    *count = count.saturating_add(1);
+    *count
 }
 
 /// How many rows the log names for each type and reason.
@@ -1758,7 +1773,8 @@ fn now_transient(transient: &BTreeMap<String, u64>) -> Option<String> {
         .collect();
     (!rows.is_empty()).then(|| {
         format!(
-            "an earlier build stored rows of types that are transient now. They stay in the store              as they are, and the server does not have them: {}. Make the type local to have them",
+            "an earlier build stored rows of types that are transient now. They stay in the store \
+             as they are, and the server does not have them: {}. Make the type local to have them",
             rows.join(", ")
         )
     })
@@ -1770,14 +1786,16 @@ fn log_kinds(transient: &BTreeMap<String, u64>, not_shared: &BTreeMap<String, u6
         tracing::warn!(
             r#type = %ty,
             rows,
-            "the type is transient and an earlier build stored rows of it; they were not loaded              and stay in the journal"
+            "the type is transient and an earlier build stored rows of it; they were not loaded \
+             and stay in the journal"
         );
     }
     for (ty, rows) in not_shared {
         tracing::info!(
             r#type = %ty,
             rows,
-            "the type says that it is shared; these rows are under the private root of this              node and are not shared"
+            "the type says that it is shared; these rows are under the private root of this \
+             node and are not shared"
         );
     }
 }

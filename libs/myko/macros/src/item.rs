@@ -653,6 +653,27 @@ struct PreparedItem {
     kind: crate::kind::Stated,
 }
 
+fn partial_eq_impl(name: &syn::Ident, input_struct: &ItemStruct) -> TokenStream {
+    let equal_fields = input_struct
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let member = field.ident.clone().map_or_else(
+                || syn::Member::Unnamed(syn::Index::from(index)),
+                syn::Member::Named,
+            );
+            quote! { self.#member == other.#member }
+        })
+        .reduce(|acc, term| quote! { (#acc) && (#term) })
+        .unwrap_or_else(|| quote! { true });
+    quote! {
+        impl PartialEq for #name {
+            fn eq(&self, other: &Self) -> bool { #equal_fields }
+        }
+    }
+}
+
 fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> syn::Result<PreparedItem> {
     let relationships = relationship::collect_relationships(&input_struct)?;
     let setters = setter::collect_setter_fields(&input_struct);
@@ -702,24 +723,7 @@ fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> syn::Result<Pr
         #[ts(crate = "myko::ts_rs")]
         #serde_attr
     };
-    let equal_fields = input_struct
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| {
-            let member = field.ident.clone().map_or_else(
-                || syn::Member::Unnamed(syn::Index::from(index)),
-                syn::Member::Named,
-            );
-            quote! { self.#member == other.#member }
-        })
-        .reduce(|acc, term| quote! { (#acc) && (#term) })
-        .unwrap_or_else(|| quote! { true });
-    let partial_eq_impl = quote! {
-        impl PartialEq for #name {
-            fn eq(&self, other: &Self) -> bool { #equal_fields }
-        }
-    };
+    let partial_eq_impl = partial_eq_impl(&name, &input_struct);
     let post_deserialize = args.post_deserialize.as_ref().map(|callback| {
         let helper_ident = format_ident!("{}DeserializeHelper", name_str);
         let mut helper_struct = input_struct.clone();
