@@ -485,6 +485,16 @@ enum OutboundMessage {
     },
 }
 
+impl OutboundMessage {
+    /// The message, unless it is encoded already.
+    const fn message(&self) -> Option<&MykoMessage> {
+        match self {
+            Self::Message(message) | Self::Response { message, .. } => Some(message),
+            Self::ReportJson { .. } | Self::SerializedCommand { .. } => None,
+        }
+    }
+}
+
 /// Writer half of the ordered outbound queue; releases a `Message` frame's
 /// slot in the shared bound as the writer takes it.
 struct OutboundReceiver {
@@ -1497,9 +1507,7 @@ impl WsHandler {
                 }
             }
         }
-        if let OutboundMessage::Message(message) | OutboundMessage::Response { message, .. } =
-            &message
-        {
+        if let Some(message) = message.message() {
             numbers.sent(message);
         }
         let payload_bytes = match &frame {

@@ -53,10 +53,11 @@ pub struct QueryBuildContext {
     judged: Arc<Mutex<Vec<Arc<EntityStore>>>>,
 }
 
-/// The stores as the caller of one query sees them: each holds the rows that
-/// the caller may read, as the stores have them. So a query may change these
-/// rows, or join them into others, and tells nothing that its caller may not
-/// read.
+/// The stores as the caller of one query sees them.
+///
+/// Each holds the rows that the caller may read, as the stores have them. So
+/// a query may change these rows, or join them into others, and tells nothing
+/// that its caller may not read.
 pub struct QueryStores(QueryBuildContext);
 
 impl QueryStores {

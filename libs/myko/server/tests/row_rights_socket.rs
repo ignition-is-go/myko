@@ -169,7 +169,7 @@ impl Drop for Client {
     }
 }
 
-fn window(offset: usize, limit: usize) -> QueryWindow {
+const fn window(offset: usize, limit: usize) -> QueryWindow {
     QueryWindow { offset, limit }
 }
 
@@ -275,9 +275,11 @@ impl Client {
     }
 
     fn count(&self) -> Option<u64> {
-        let got = self.got.lock().unwrap();
-        let mut reports = got.iter().filter(|got| got["data"]["tx"] == "count");
-        reports.next_back()?["data"]["response"]["count"].as_u64()
+        let last = |got: &Vec<serde_json::Value>| {
+            let mut reports = got.iter().filter(|got| got["data"]["tx"] == "count");
+            reports.next_back()?["data"]["response"]["count"].as_u64()
+        };
+        last(&self.got.lock().unwrap())
     }
 }
 
@@ -507,7 +509,7 @@ impl Rng {
         self.0 ^= self.0 << 17;
         self.0 % n
     }
-    fn id(&mut self) -> &'static str {
+    const fn id(&mut self) -> &'static str {
         ["a0", "a1", "a2", "a3", "a4", "b1"][self.below(6) as usize]
     }
 }
@@ -585,8 +587,8 @@ async fn histories_over_a_socket() -> TestResult {
             alice.rest().await;
         }
         let mut model = Model {
-            rows: ["a1", "a2", "a3", "b1"]
-                .map(|id| (id.to_owned(), (id[..1].to_owned(), id.to_owned())))
+            rows: [("a1", "a"), ("a2", "a"), ("a3", "a"), ("b1", "b")]
+                .map(|(id, project)| (id.to_owned(), (project.to_owned(), id.to_owned())))
                 .into(),
             granted: true,
             unseen: BTreeSet::new(),
