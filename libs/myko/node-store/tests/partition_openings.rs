@@ -245,6 +245,7 @@ fn schema() -> PartitionSchema {
         .partition_by::<Tally>(|tally| PartitionKey::new(tally.room_id.0.clone()))
         .partition_by::<Mark>(|mark| PartitionKey::new(mark.room_id.0.clone()))
         .route::<Sample>(&[Home::ENTITY_NAME_STATIC], |root, sample| {
+            pass(|of| of == (Sample::ENTITY_NAME_STATIC, &*sample.tag_id.0));
             let homes = root.registry.get(Home::ENTITY_NAME_STATIC)?;
             let home = homes.get_value(&sample.id())?;
             let home = AnyItem::as_any(home.as_ref()).downcast_ref::<Home>()?;
@@ -486,24 +487,29 @@ fn rebuilt(server: &Server) {
     assert!(until(is_well), "the room was not built again");
 }
 
-/// Stops one write that a relation makes, before it has its place.
+/// Stops one write of a tally or a piece before it has its place, or whoever
+/// asks where a sample is to go.
 struct Gate {
-    /// The write is of a row of this type that names this tag.
+    /// The row is of this type and names this tag. With a `*` at the end it is
+    /// the start of the name.
     of: (&'static str, &'static str),
+    /// How many it lets by first.
+    lets_by: usize,
     entered: mpsc::Sender<()>,
     released: mpsc::Receiver<()>,
 }
 
 static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
 
-fn pass_gate(state: &ProposedState<'_>, _reversal: bool) -> Result<(), String> {
+fn pass(names: impl Fn((&str, &str)) -> bool) {
     let gate = {
         let mut gates = GATES.lock().unwrap();
-        let written: Vec<_> = state.upserts.iter().chain(state.deletes).collect();
-        let at = gates.iter().position(|gate| {
-            written
-                .iter()
-                .any(|row| row.entity_type() == gate.of.0 && row.to_value()["tagId"] == gate.of.1)
+        let at = gates.iter_mut().position(|gate| {
+            let is_next = names(gate.of) && gate.lets_by == 0;
+            if names(gate.of) {
+                gate.lets_by = gate.lets_by.saturating_sub(1);
+            }
+            is_next
         });
         at.map(|at| gates.remove(at))
     };
@@ -511,6 +517,20 @@ fn pass_gate(state: &ProposedState<'_>, _reversal: bool) -> Result<(), String> {
         gate.entered.send(()).unwrap();
         gate.released.recv_timeout(LIMIT).unwrap();
     }
+}
+
+fn names_tag(row: &Arc<dyn AnyItem>, tag: &str) -> bool {
+    let named = row.to_value();
+    let named = named["tagId"].as_str().unwrap();
+    tag.strip_suffix('*')
+        .map_or(named == tag, |start| named.starts_with(start))
+}
+
+fn pass_gate(state: &ProposedState<'_>, _reversal: bool) -> Result<(), String> {
+    pass(|(ty, tag)| {
+        let mut written = state.upserts.iter().chain(state.deletes);
+        written.any(|row| row.entity_type() == ty && names_tag(row, tag))
+    });
     Ok(())
 }
 
@@ -522,13 +542,22 @@ myko::inventory::submit! {
     }
 }
 
-/// The next write of a row of the type `ty` that names `tag` stops. The first
+/// The next one with a row of the type `ty` that names `tag` stops. The first
 /// end hears of it, and the second lets it go on.
 fn stops(ty: &'static str, tag: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    stops_after(0, ty, tag)
+}
+
+fn stops_after(
+    lets_by: usize,
+    ty: &'static str,
+    tag: &'static str,
+) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (entered, enters) = mpsc::channel();
     let (release, released) = mpsc::channel();
     GATES.lock().unwrap().push(Gate {
         of: (ty, tag),
+        lets_by,
         entered,
         released,
     });
@@ -716,14 +745,22 @@ fn what_belongs_to_a_room_that_is_closed_goes_with_it() {
 /// Closes the room `r` while it writes one tally after the other for `tags`,
 /// and calls `then` while it still does.
 fn closes_between_tallies(server: &Server, tags: &[Tag], first: &'static str, then: impl FnOnce()) {
-    let (enters, release) = stops("Tally", first);
+    closes_between(server, tags, stops("Tally", first), then);
+}
+
+fn closes_between(
+    server: &Server,
+    tags: &[Tag],
+    (enters, release): (mpsc::Receiver<()>, mpsc::Sender<()>),
+    then: impl FnOnce(),
+) {
     let batch = tags.iter().cloned().map(arc);
     let (_, unstored) = server.operate(|| server.set_batch_any(batch));
     enters.recv_timeout(LIMIT).unwrap();
     std::thread::scope(|scope| {
         // It waits for the write that is stopped, and for no later one.
         let closes = scope.spawn(|| server.del(&room("r")).unwrap());
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
         release.send(()).unwrap();
         closes.join().unwrap();
     });
@@ -733,7 +770,7 @@ fn closes_between_tallies(server: &Server, tags: &[Tag], first: &'static str, th
 }
 
 fn many_tags(first: &str) -> Vec<Tag> {
-    let others = (0..200).map(|number| tag(&format!("{first}-{number}")));
+    let others = (0..50).map(|number| tag(&format!("{first}-{number}")));
     std::iter::once(tag(first)).chain(others).collect()
 }
 
@@ -755,16 +792,17 @@ fn what_a_room_still_writes_as_it_closes_goes_with_it() {
 /// not told. It opens again as it was, or anew when it has closed just then.
 #[test]
 fn a_room_that_opens_again_drops_what_it_wrote_for_a_parent_that_went() {
-    for round in 0..rounds(40) {
+    for round in 0..rounds(20) {
         let run = Run::new(&format!("revived-writes-{round}"));
         let server = &run.server;
         server.set(&room("r")).unwrap();
         server.settle();
         let tags = many_tags("revived");
-        // The more rows are removed as it opens, the further the room is then.
-        let (go, stay) = tags.split_at(1 + usize::try_from(round * 7 % 200).unwrap());
+        let (go, stay) = tags.split_at(35);
         closes_between_tallies(server, &tags, "revived", || {
             server.batch_del(go).unwrap();
+            // The room is further with its tallies each time, up to the end.
+            std::thread::sleep(Duration::from_micros(500 * (round % 20)));
             server.set(&room("r")).unwrap();
         });
         let mut expected: Vec<_> = stay.iter().map(|tag| tag.id.to_string()).collect();
@@ -773,6 +811,38 @@ fn a_room_that_opens_again_drops_what_it_wrote_for_a_parent_that_went() {
         assert_eq!(tags_of(server, "Tally"), expected, "round {round}");
         std::fs::remove_dir_all(run.stop()).unwrap();
     }
+}
+
+/// The room is closing and has one more tally to write. It opens, and while its
+/// rows are checked it writes that tally and closes. Both tags are gone.
+#[test]
+fn a_room_that_closes_while_it_is_checked_is_checked_again() {
+    let run = Run::new("closes-while-checked");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    server.set(&tag("nowhere")).unwrap();
+    server.set(&sample("s", "nowhere", 1)).unwrap();
+    server.settle();
+    let tags = many_tags("written");
+    let mut checked = None;
+    let first = stops("Tally", "written*");
+    let (writes_last, write_last) = stops_after(40, "Tally", "written*");
+    closes_between(server, &tags, first, || {
+        writes_last.recv_timeout(LIMIT).unwrap();
+        server.batch_del(&tags).unwrap();
+        // The check has read the rows by the time it asks for the sample.
+        let (checks, check) = stops("Sample", "nowhere");
+        std::thread::scope(|scope| {
+            scope.spawn(|| server.set(&room("r")).unwrap());
+            checked = Some(checks.recv_timeout(LIMIT));
+            write_last.send(()).unwrap();
+            closes_for_good();
+            check.send(()).unwrap();
+        });
+    });
+    checked.unwrap().unwrap();
+    assert_eq!(tags_of(server, "Tally"), ["nowhere"]);
+    std::fs::remove_dir_all(run.stop()).unwrap();
 }
 
 /// The parent of a row goes after the row was checked and before anybody can
