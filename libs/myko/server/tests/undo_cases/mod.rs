@@ -1610,6 +1610,10 @@ macro_rules! for_each_undo_case {
             an_undo_leaves_what_another_node_wrote
             a_row_of_another_node_that_comes_while_an_undo_reads_stays
             a_row_that_is_gone_is_found_once
+            a_range_does_not_bring_an_edge_back_to_a_row_that_it_removes
+            a_range_over_an_edit_of_anothers_row_does_not_take_the_row
+            a_routed_row_of_another_keeps_its_room_open
+            what_another_put_under_an_ensured_row_stays
         }
     };
 }

@@ -25,6 +25,9 @@ use std::{
     },
 };
 
+mod rule;
+pub use rule::*;
+
 mod room {
     use myko::prelude::*;
     #[myko_item(undoable)]
@@ -2090,8 +2093,10 @@ pub fn an_undo_asks_the_history_as_often_for_many_rows_as_for_one() -> anyhow::R
     let one = asked(1)?;
     let many = asked(200)?;
     anyhow::ensure!(one == many, "{one:?} for one, {many:?} for 200");
-    // Each type once, and where the rows come from once.
-    anyhow::ensure!(many.iter().all(|asked| *asked <= 4), "{many:?}");
+    // Each type that goes with a kind once: its settings, its traces and what
+    // is under a setting. Then whose the rows are that went, and whose the
+    // rows are that go now.
+    anyhow::ensure!(many.iter().all(|asked| *asked <= 5), "{many:?}");
     Ok(())
 }
 

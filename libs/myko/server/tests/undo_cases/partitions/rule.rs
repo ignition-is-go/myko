@@ -1,0 +1,251 @@
+//! The one rule of an undo: what goes with it is the work that it undoes or
+//! the server's alone, and what it leaves still has what it stands on.
+//!
+//! Each case that must be refused stands beside one that must be allowed.
+use super::*;
+
+mod item {
+    use super::UndoRoomId;
+    use myko::prelude::*;
+    #[myko_item(undoable)]
+    pub struct UndoItem {
+        #[myko_partition_key]
+        pub room_id: UndoRoomId,
+        pub name: String,
+    }
+}
+pub use item::*;
+
+mod pin {
+    use super::{UndoItem, UndoItemId, UndoRoomId};
+    use myko::prelude::*;
+    /// An edge between two items of one room.
+    #[myko_item(undoable)]
+    pub struct UndoPin {
+        #[myko_partition_key]
+        pub room_id: UndoRoomId,
+        pub from_id: UndoItemId,
+        pub to_id: UndoItemId,
+    }
+    #[myko_edge]
+    impl GraphEdge for UndoPin {
+        type Ends = Directed<ConcreteEndpoint<UndoItem>, ConcreteEndpoint<UndoItem>>;
+        fn ends(&self) -> (UndoItemId, UndoItemId) {
+            (self.from_id.clone(), self.to_id.clone())
+        }
+    }
+}
+pub use pin::*;
+
+mod remark {
+    use super::{UndoRoomId, UndoSetting, setting::UndoSettingId};
+    use myko::prelude::*;
+    /// What somebody says of a setting, which the server made.
+    #[myko_item(undoable)]
+    pub struct UndoRemark {
+        #[myko_partition_key]
+        pub room_id: UndoRoomId,
+        #[belongs_to(UndoSetting)]
+        pub setting_id: UndoSettingId,
+    }
+}
+pub use remark::*;
+
+fn item(id: &str, room: &str, name: &str) -> UndoItem {
+    UndoItem {
+        id: id.into(),
+        room_id: room.into(),
+        name: name.into(),
+    }
+}
+fn pin(room: &str, at: &str) -> UndoPin {
+    UndoPin {
+        id: "pin".into(),
+        room_id: room.into(),
+        from_id: at.into(),
+        to_id: at.into(),
+    }
+}
+fn desk(room: &str) -> UndoDesk {
+    UndoDesk {
+        id: "desk".into(),
+        room_id: room.into(),
+    }
+}
+
+impl Rooms {
+    fn delete<T: Eventable + serde::Serialize + Clone>(
+        &self,
+        user: &str,
+        tx: &str,
+        room: Option<&str>,
+        row: &T,
+    ) -> anyhow::Result<()> {
+        self.command(user, tx, room)?
+            .emit_del(row)
+            .map_err(command_error)?;
+        self.settled()
+    }
+
+    fn undone_range(&self, user: &str, ids: &[&str]) -> Result<Vec<String>, String> {
+        let ctx = self
+            .command(user, &format!("range-{}", uuid::Uuid::new_v4()), None)
+            .map_err(|error| error.to_string())?;
+        let undone = UndoTransactions {
+            transaction_ids: ids.iter().map(|id| Arc::from(*id)).collect(),
+        }
+        .execute(ctx)
+        .map_err(|error| error.message)?;
+        self.server.settle();
+        Ok(undone.lost.iter().map(|row| row.id.to_string()).collect())
+    }
+
+    /// The ids that an undo of `tx` says it could not bring back or keep.
+    fn lost(&self, user: &str, tx: &str) -> Result<Vec<String>, String> {
+        let ctx = self
+            .command(user, &format!("undo-{tx}-{}", uuid::Uuid::new_v4()), None)
+            .map_err(|error| error.to_string())?;
+        let undo = UndoTransaction {
+            transaction_id: tx.into(),
+        };
+        let undone = undo.execute(ctx).map_err(|error| error.message)?;
+        self.server.settle();
+        Ok(undone.lost.iter().map(|row| row.id.to_string()).collect())
+    }
+
+    fn count<T: Eventable>(&self, room: &str) -> usize {
+        self.server
+            .partition(&key(room))
+            .and_then(|partition| partition.registry.get(T::ENTITY_NAME_STATIC))
+            .map_or(0, |store| store.snapshot().len())
+    }
+}
+
+/// The refusal names the row of another that would go.
+fn names(result: &Result<Vec<String>, String>, row: &str) -> bool {
+    matches!(result, Err(why) if why.contains(&format!("newer dependent {row}")))
+}
+
+/// Finding 1. Bob made an item, somebody pinned it, and Bob took the pin
+/// off. A range over the unpinning and the item would write the pin back at
+/// an item that the same undo removes, and no node starts on that.
+pub fn a_range_does_not_bring_an_edge_back_to_a_row_that_it_removes() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("bob", "item", Some("red"), &item("i", "red", "his"))?;
+    rooms.edit("alice", "pin", Some("red"), &pin("red", "i"))?;
+    rooms.delete("bob", "unpin", Some("red"), &pin("red", "i"))?;
+    let undone = rooms.undone_range("bob", &["unpin", "item"]);
+    anyhow::ensure!(names(&undone, "UndoPin:pin"), "{undone:?}");
+    anyhow::ensure!(rooms.count::<UndoItem>("red") == 1 && rooms.count::<UndoPin>("red") == 0);
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.count::<UndoItem>("red") == 1 && rooms.count::<UndoPin>("red") == 0);
+
+    // The unpinning alone is undone, and the pin is at its item.
+    let undone = rooms.undone_range("bob", &["unpin"]);
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    anyhow::ensure!(rooms.count::<UndoPin>("red") == 1);
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.count::<UndoItem>("red") == 1 && rooms.count::<UndoPin>("red") == 1);
+
+    // All of it was his: the pin goes with the item.
+    let rooms = Rooms::new()?;
+    rooms.edit("bob", "item", Some("red"), &item("i", "red", "his"))?;
+    rooms.edit("bob", "pin", Some("red"), &pin("red", "i"))?;
+    rooms.delete("bob", "unpin", Some("red"), &pin("red", "i"))?;
+    let undone = rooms.undone_range("bob", &["unpin", "pin", "item"]);
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.count::<UndoItem>("red") == 0 && rooms.count::<UndoPin>("red") == 0);
+    Ok(())
+}
+
+/// Finding 2. Alice opened a room, Bob wrote an item in it, and Alice wrote
+/// over his item. That her edit is undone too makes the item no less his.
+pub fn a_range_over_an_edit_of_anothers_row_does_not_take_the_row() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "open", None, &room("green"))?;
+    rooms.edit("bob", "his", Some("green"), &item("i", "green", "his"))?;
+    rooms.edit("alice", "edit", Some("green"), &item("i", "green", "hers"))?;
+    let undone = rooms.undone_range("alice", &["edit", "open"]);
+    anyhow::ensure!(names(&undone, "UndoItem:i"), "{undone:?}");
+    let kept = rooms.row::<UndoItem>("green", "i").map(|item| item.name);
+    anyhow::ensure!(kept.as_deref() == Some("hers"), "{kept:?}");
+
+    // Her own item, which she wrote over, goes with her room.
+    rooms.edit("alice", "open-2", None, &room("white"))?;
+    rooms.edit("alice", "hers", Some("white"), &item("j", "white", "one"))?;
+    rooms.edit("alice", "edit-2", Some("white"), &item("j", "white", "two"))?;
+    let undone = rooms.undone_range("alice", &["edit-2", "hers", "open-2"]);
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    anyhow::ensure!(rooms.server.partition(&key("white")).is_none());
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.server.partition(&key("white")).is_none());
+    anyhow::ensure!(rooms.row::<UndoItem>("green", "i").is_some());
+    Ok(())
+}
+
+/// Finding 3. A mark is in the room of its desk and does not name the room.
+/// It is hidden when the room closes, as a row that names the room goes.
+pub fn a_routed_row_of_another_keeps_its_room_open() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "open", None, &room("green"))?;
+    rooms.server.set(&desk("green"))?;
+    rooms.edit("bob", "his", None, &mark("his"))?;
+    let undone = rooms.lost("alice", "open");
+    anyhow::ensure!(names(&undone, "UndoMark:mark"), "{undone:?}");
+    anyhow::ensure!(rooms.row::<UndoMark>("green", "mark").is_some());
+
+    // One that only the server wrote goes, and the undo says so.
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "open", None, &room("green"))?;
+    rooms.server.set(&desk("green"))?;
+    rooms.server.set(&mark("the server's"))?;
+    rooms.settled()?;
+    let undone = rooms.lost("alice", "open");
+    anyhow::ensure!(undone == Ok(vec!["mark".into()]), "{undone:?}");
+    anyhow::ensure!(rooms.server.partition(&key("green")).is_none());
+    Ok(())
+}
+
+/// Finding 4. The server made a setting for the kind that Alice made, and
+/// nobody wrote the setting. What Bob put under it is his all the same.
+pub fn what_another_put_under_an_ensured_row_stays() -> anyhow::Result<()> {
+    let remark = |rooms: &Rooms| -> anyhow::Result<UndoRemark> {
+        Ok(UndoRemark {
+            id: "remark".into(),
+            room_id: "red".into(),
+            setting_id: rooms.setting_of("light", "red")?.id,
+        })
+    };
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "kind", None, &kind("light"))?;
+    rooms.edit("bob", "his", Some("red"), &remark(&rooms)?)?;
+    let undone = rooms.lost("alice", "kind");
+    anyhow::ensure!(names(&undone, "UndoRemark:remark"), "{undone:?}");
+    let blocked = rooms.list("alice")?.entries;
+    let blocked = blocked
+        .first()
+        .and_then(|entry| entry.blocked_reason.as_ref());
+    anyhow::ensure!(blocked.is_some_and(|why| why.contains("UndoRemark:remark")));
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.has_kind("light") && rooms.count::<UndoRemark>("red") == 1);
+
+    // With nothing under them the settings go, and nothing is lost: the
+    // server makes them again as they were when the kind is made again.
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "kind", None, &kind("light"))?;
+    let undone = rooms.lost("alice", "kind");
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    anyhow::ensure!(!rooms.has_kind("light") && rooms.settings_of("light").is_empty());
+
+    // What only the server put under one goes, and the undo says so.
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "kind", None, &kind("light"))?;
+    rooms.server.set(&remark(&rooms)?)?;
+    rooms.settled()?;
+    let undone = rooms.lost("alice", "kind");
+    anyhow::ensure!(undone == Ok(vec!["remark".into()]), "{undone:?}");
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(!rooms.has_kind("light") && rooms.count::<UndoRemark>("red") == 0);
+    Ok(())
+}
