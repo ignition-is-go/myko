@@ -33,7 +33,7 @@ struct Shelf {
 }
 
 /// A partition, or none for a row that names none.
-type Named = Option<PartitionKey>;
+pub(super) type Named = Option<PartitionKey>;
 
 /// Nobody keeps a shelf. It is looked up by its partition each time, and is
 /// used while it is looked at, so an empty one can go at any time.
@@ -65,13 +65,13 @@ impl Whereabouts {
         if let Some(shelf) = self.shelves.get(named) {
             return change(&mut shelf.lock());
         }
-        let shelf = self.shelves.entry(named.clone()).or_insert_with(|| {
+        let made = self.shelves.entry(named.clone()).or_insert_with(|| {
             Mutex::new(Shelf {
                 version: self.next_version(),
                 ..Shelf::default()
             })
         });
-        change(&mut shelf.lock())
+        change(&mut made.lock())
     }
 
     /// The rows that name this partition, and the version of the list.
@@ -79,8 +79,8 @@ impl Whereabouts {
         self.shelves
             .get(named)
             .map_or_else(Default::default, |shelf| {
-                let shelf = shelf.lock();
-                (shelf.rows.values().cloned().collect(), shelf.version)
+                let kept = shelf.lock();
+                (kept.rows.values().cloned().collect(), kept.version)
             })
     }
 

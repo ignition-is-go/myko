@@ -219,7 +219,7 @@ use recovery::Recovery;
 mod transit;
 pub(crate) use transit::{Arrival, Leaves, Transit};
 mod whereabouts;
-use whereabouts::{Later, Moves, Whereabouts};
+use whereabouts::{Later, Moves, Named, Whereabouts};
 
 type Item = Arc<dyn AnyItem>;
 type KeyOf = Arc<dyn Fn(&dyn AnyItem) -> Option<PartitionKey> + Send + Sync>;
@@ -1480,11 +1480,15 @@ impl Partition {
     fn derive(&self, id: u64) {
         let (items, change, is_opening) = {
             let derivations = self.derivations.lock();
-            let Some(derivation) = derivations.get(&id) else {
+            let kept = derivations.get(&id).map(|derivation| {
+                let items = derivation.items.clone();
+                (items, derivation.change, derivation.is_opening)
+            });
+            drop(derivations);
+            let Some(kept) = kept else {
                 return;
             };
-            let items = derivation.items.clone();
-            (items, derivation.change, derivation.is_opening)
+            kept
         };
         let result = self.domain.enter(|| {
             if is_opening {
@@ -2295,13 +2299,7 @@ impl Partitions {
     /// A write of `item` in the partition `named` has its place in the store.
     /// The row is held. `is_routed` says that the caller places a routed row
     /// itself.
-    pub(crate) fn wrote(
-        &self,
-        named: &Option<PartitionKey>,
-        item: &Item,
-        change: MEventType,
-        is_routed: bool,
-    ) {
+    pub(crate) fn wrote(&self, named: &Named, item: &Item, change: MEventType, is_routed: bool) {
         let (entity_type, id) = (item.entity_type(), item.id());
         let before = if let Some(placements) = self.placements.get(entity_type) {
             let Some(key) = named.as_ref().filter(|_| !is_routed) else {
@@ -2548,10 +2546,11 @@ impl Partitions {
         let checks = !is_past && self.has_orphans;
         let mut removals = self.removals.load(Ordering::Acquire);
         let still_writes = self.closing.lock().contains_key(key);
-        let mut brought = Vec::new();
-        if checks {
-            brought = self.check_brought(key);
-        }
+        let mut brought = if checks {
+            self.check_brought(key)
+        } else {
+            Vec::new()
+        };
         let revived = self.open_again(key);
         let is_revived = revived.is_some();
         if checks && still_writes && !is_revived {
@@ -2669,17 +2668,17 @@ impl Partitions {
             Placement::Held(row) => Some(Arc::clone(row)),
             Placement::New | Placement::In(..) | Placement::Sent(..) => None,
         };
-        let mut rows: Vec<Item> = match only {
-            Some(ids) => ids
-                .iter()
-                .filter_map(|id| held(placements.rows.get(id)?.value()))
-                .collect(),
-            None => placements
-                .rows
-                .iter()
-                .filter_map(|placed| held(placed.value()))
-                .collect(),
-        };
+        let mut rows: Vec<Item> = only.map_or_else(
+            || {
+                let placed = placements.rows.iter();
+                placed.filter_map(|placed| held(placed.value())).collect()
+            },
+            |ids| {
+                ids.iter()
+                    .filter_map(|id| held(placements.rows.get(id)?.value()))
+                    .collect()
+            },
+        );
         rows.retain(|row| {
             (placements.resolve)(&self.root, row.as_ref()).is_some_and(|to| takes(&to))
         });
@@ -2732,14 +2731,15 @@ impl Partitions {
         partition.follow(Box::new(move || {
             let relations = target.ctx.relations();
             let checked = target.domain.enter(|| {
-                let rows: Vec<Item> = match rows {
-                    // As they are by now.
-                    Some(rows) => rows
-                        .iter()
-                        .filter_map(|row| target.store(row.entity_type()).get_value(&row.id()))
-                        .collect(),
-                    None => relations.dependents_here(&target.ctx),
-                };
+                let rows: Vec<Item> = rows.map_or_else(
+                    || relations.dependents_here(&target.ctx),
+                    |rows| {
+                        // As they are by now.
+                        rows.iter()
+                            .filter_map(|row| target.store(row.entity_type()).get_value(&row.id()))
+                            .collect()
+                    },
+                );
                 relations.remove_orphans(&target.ctx, &rows)
             });
             if let Err(error) = checked {
@@ -2830,7 +2830,7 @@ impl Partitions {
 
     /// Remove rows that name a partition which is not open. One that has not
     /// finished to close can open again as it is, so it hears of it.
-    fn remove_keyed(&self, named: &Option<PartitionKey>, rows: &[Item]) {
+    fn remove_keyed(&self, named: &Named, rows: &[Item]) {
         let closing = named
             .as_ref()
             .and_then(|key| self.closing.lock().get(key).cloned());

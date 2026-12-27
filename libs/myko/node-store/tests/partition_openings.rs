@@ -511,7 +511,9 @@ fn pass(names: impl Fn((&str, &str)) -> bool) {
             }
             is_next
         });
-        at.map(|at| gates.remove(at))
+        let gate = at.map(|at| gates.remove(at));
+        drop(gates);
+        gate
     };
     if let Some(gate) = gate {
         gate.entered.send(()).unwrap();
@@ -526,6 +528,7 @@ fn names_tag(row: &Arc<dyn AnyItem>, tag: &str) -> bool {
         .map_or(named == tag, |start| named.starts_with(start))
 }
 
+#[allow(clippy::unnecessary_wraps, reason = "a validator can refuse")]
 fn pass_gate(state: &ProposedState<'_>, _reversal: bool) -> Result<(), String> {
     pass(|(ty, tag)| {
         let mut written = state.upserts.iter().chain(state.deletes);
@@ -824,23 +827,23 @@ fn a_room_that_closes_while_it_is_checked_is_checked_again() {
     server.set(&sample("s", "nowhere", 1)).unwrap();
     server.settle();
     let tags = many_tags("written");
-    let mut checked = None;
+    let mut was_asked = None;
     let first = stops("Tally", "written*");
-    let (writes_last, write_last) = stops_after(40, "Tally", "written*");
+    let (stopped, resume) = stops_after(40, "Tally", "written*");
     closes_between(server, &tags, first, || {
-        writes_last.recv_timeout(LIMIT).unwrap();
+        stopped.recv_timeout(LIMIT).unwrap();
         server.batch_del(&tags).unwrap();
         // The check has read the rows by the time it asks for the sample.
-        let (checks, check) = stops("Sample", "nowhere");
+        let (asked, go_on) = stops("Sample", "nowhere");
         std::thread::scope(|scope| {
             scope.spawn(|| server.set(&room("r")).unwrap());
-            checked = Some(checks.recv_timeout(LIMIT));
-            write_last.send(()).unwrap();
+            was_asked = Some(asked.recv_timeout(LIMIT));
+            resume.send(()).unwrap();
             closes_for_good();
-            check.send(()).unwrap();
+            go_on.send(()).unwrap();
         });
     });
-    checked.unwrap().unwrap();
+    was_asked.unwrap().unwrap();
     assert_eq!(tags_of(server, "Tally"), ["nowhere"]);
     std::fs::remove_dir_all(run.stop()).unwrap();
 }
