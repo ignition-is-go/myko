@@ -76,6 +76,20 @@ mod set {
 }
 pub use set::*;
 
+mod label {
+    use super::{UndoItem, UndoItemId, UndoRoomId};
+    use myko::prelude::*;
+    /// It belongs to an item, which can be in another room.
+    #[myko_item(undoable)]
+    pub struct UndoLabel {
+        #[myko_partition_key]
+        pub room_id: UndoRoomId,
+        #[belongs_to(UndoItem)]
+        pub item_id: UndoItemId,
+    }
+}
+pub use label::*;
+
 mod hint {
     use super::{UndoItemId, UndoRoomId};
     use myko::prelude::*;
@@ -376,70 +390,9 @@ pub fn the_list_of_an_owner_without_a_row_that_went_is_stored() -> anyhow::Resul
     Ok(())
 }
 
-/// Runs `hook` when the notes of the server of `rooms` are next checked. An
-/// undo holds what it read at that moment.
-fn when_checked(rooms: &Rooms, hook: impl FnOnce() + Send + 'static) {
-    let checked = Moment::default();
-    checked.set(hook);
-    if let Ok(mut all) = CHECKED.lock() {
-        all.insert(rooms.server.host_id, checked);
-    }
-}
-
-type Began = Arc<Mutex<Option<std::thread::JoinHandle<anyhow::Result<()>>>>>;
-
-/// Ends what `began` holds, and says how it ended.
-fn ended(began: &Began) -> anyhow::Result<()> {
-    let began = began.lock().ok().and_then(|mut began| began.take());
-    let began = began.ok_or_else(|| anyhow::anyhow!("it never began"))?;
-    began.join().map_err(|_| anyhow::anyhow!("it panicked"))?
-}
-
-/// A set that goes takes the pieces that it lists from its own room, and an
-/// undo looks for them where a deletion does. That it finds none there says
-/// nothing of the other rooms, so none of them waits for the undo: a row in
-/// another room is written while the undo holds what it read.
-pub fn an_undo_looks_for_what_a_row_owns_where_a_deletion_does() -> anyhow::Result<()> {
-    let rooms = Rooms::new()?;
-    rooms.edit("alice", "write", Some("red"), &note("n", "red", "first"))?;
-    rooms.edit("bob", "his", Some("blue"), &item("i", "blue", "his"))?;
-    let hers = rooms.command("alice", "hers", Some("red"))?;
-    hers.emit_set(&note("n", "red", "hers"))
-        .map_err(command_error)?;
-    hers.emit_set(&set_of(&["x"])).map_err(command_error)?;
-    drop(hers);
-    rooms.settled()?;
-    let his = rooms.command("bob", "his-2", Some("blue"))?;
-    let (began, waited) = (Began::default(), Arc::new(AtomicBool::new(true)));
-    let (begins, waits) = (began.clone(), waited.clone());
-    when_checked(&rooms, move || {
-        let write = move || {
-            his.emit_set(&item("i", "blue", "his still"))
-                .map_err(command_error)
-        };
-        let write = std::thread::spawn(write);
-        let since = std::time::Instant::now();
-        while !write.is_finished() && since.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        waits.store(!write.is_finished(), Ordering::SeqCst);
-        if let Ok(mut begins) = begins.lock() {
-            *begins = Some(write);
-        }
-    });
-    let undone = rooms.lost("alice", "hers");
-    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
-    ended(&began)?;
-    rooms.settled()?;
-    anyhow::ensure!(!waited.load(Ordering::SeqCst), "the other room waited");
-    anyhow::ensure!(rooms.row::<UndoSet>("red", "set").is_none());
-    let left = rooms.row::<UndoItem>("blue", "i").map(|item| item.name);
-    anyhow::ensure!(left.as_deref() == Some("his still"), "{left:?}");
-    Ok(())
-}
-
-/// A row can refer to a row of another room. An undo that brings it back
-/// finds what it refers to there. When that is gone, the undo is refused.
+/// A row can refer to a row of another room. An undo does not take that row
+/// from under it. An undo that brings the first back finds what it refers to
+/// there, and when that is gone, the undo is refused.
 pub fn a_row_that_refers_into_another_room_comes_back() -> anyhow::Result<()> {
     let rooms = Rooms::new()?;
     let hint = UndoHint {
@@ -449,6 +402,8 @@ pub fn a_row_that_refers_into_another_room_comes_back() -> anyhow::Result<()> {
     };
     rooms.edit("bob", "his", Some("blue"), &item("i", "blue", "his"))?;
     rooms.edit("alice", "hers", Some("red"), &hint)?;
+    let undone = rooms.lost("bob", "his");
+    anyhow::ensure!(names(&undone, "UndoHint:hint"), "{undone:?}");
     rooms.delete("alice", "drop", Some("red"), &hint)?;
     let undone = rooms.lost("alice", "drop");
     anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
@@ -463,5 +418,60 @@ pub fn a_row_that_refers_into_another_room_comes_back() -> anyhow::Result<()> {
         "{undone:?}"
     );
     anyhow::ensure!(rooms.row::<UndoHint>("red", "hint").is_none());
+    Ok(())
+}
+
+/// A row can belong to a row of another room. A deletion leaves it, and the
+/// next start removes it. So an undo that removes what it belongs to is
+/// refused, and an undo that brings it back finds what it belongs to there.
+pub fn what_stays_in_another_room_keeps_what_it_belongs_to() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let label = UndoLabel {
+        id: "label".into(),
+        room_id: "blue".into(),
+        item_id: "i".into(),
+    };
+    rooms.edit("alice", "hers", Some("red"), &item("i", "red", "hers"))?;
+    rooms.edit("bob", "his", Some("blue"), &label)?;
+    let undone = rooms.lost("alice", "hers");
+    anyhow::ensure!(names(&undone, "UndoLabel:label"), "{undone:?}");
+    anyhow::ensure!(rooms.row::<UndoItem>("red", "i").is_some());
+
+    rooms.delete("bob", "drop", Some("blue"), &label)?;
+    let undone = rooms.lost("bob", "drop");
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    rooms.settled()?;
+    anyhow::ensure!(rooms.row::<UndoLabel>("blue", "label").is_some());
+
+    rooms.delete("bob", "drop-2", Some("blue"), &label)?;
+    let undone = rooms.lost("alice", "hers");
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    rooms.settled()?;
+    anyhow::ensure!(rooms.row::<UndoItem>("red", "i").is_none());
+    Ok(())
+}
+
+/// The graph of a room has the rows of that room. When the end of an edge
+/// was made again in another room, an undo does not bring the edge back, and
+/// the node starts.
+pub fn an_edge_comes_back_only_beside_its_end() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("bob", "his", Some("red"), &item("i", "red", "his"))?;
+    rooms.edit("alice", "hers", Some("red"), &pin("red", "i"))?;
+    rooms.delete("alice", "drop", Some("red"), &pin("red", "i"))?;
+    let undone = rooms.lost("alice", "drop");
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    rooms.settled()?;
+    anyhow::ensure!(rooms.row::<UndoPin>("red", "pin").is_some());
+
+    rooms.delete("alice", "drop-2", Some("red"), &pin("red", "i"))?;
+    rooms.delete("bob", "gone", Some("red"), &item("i", "red", "his"))?;
+    rooms.edit("bob", "again", Some("blue"), &item("i", "blue", "his"))?;
+    let undone = rooms.lost("alice", "drop-2");
+    anyhow::ensure!(
+        matches!(&undone, Err(why) if why.contains("missing dependency UndoItem:i")),
+        "{undone:?}"
+    );
+    anyhow::ensure!(rooms.row::<UndoPin>("red", "pin").is_none());
     Ok(())
 }

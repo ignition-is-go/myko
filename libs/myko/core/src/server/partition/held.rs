@@ -191,8 +191,9 @@ impl<'a> LiveRows<'a> {
     }
 
     /// The row `id` of `kind` wherever it lives, with every admitted write. A
-    /// reference can name a row of another partition. That no partition has
-    /// the row is not held, so the caller refuses then.
+    /// row can name a row of another partition, and a start looks that far for
+    /// it. That no partition has the row is not held, so the caller refuses
+    /// then.
     pub(crate) fn anywhere(&self, kind: &str, id: &Arc<str>) -> Option<Item> {
         self.found(kind, id, |partitions| {
             let open = partitions.all();
@@ -243,7 +244,11 @@ impl<'a> LiveRows<'a> {
     /// through `link`. It reads the relation index of each store and what is
     /// on its way, not every row. A routed type has no index by what its rows
     /// name, so all of its rows are read.
-    pub(crate) fn naming(&self, link: &Link, targets: &[Item]) -> Vec<Item> {
+    ///
+    /// A deletion looks in the partition of a target, and so does this. With
+    /// `anywhere` it looks in every partition, as a start does for what a row
+    /// belongs to.
+    pub(crate) fn naming(&self, link: &Link, targets: &[Item], anywhere: bool) -> Vec<Item> {
         let Some(partitions) = self.partitions_of(link.kind) else {
             return Stored(self.server).naming(link, targets);
         };
@@ -257,7 +262,7 @@ impl<'a> LiveRows<'a> {
                 .collect();
         }
         let is_shared = |target: &Item| !partitions.is_partitioned(target.entity_type());
-        if targets.first().is_some_and(is_shared) {
+        if anywhere || targets.first().is_some_and(is_shared) {
             self.reads.borrow_mut().every = true;
             let open = partitions.all();
             return open

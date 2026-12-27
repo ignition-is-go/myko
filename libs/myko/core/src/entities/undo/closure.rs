@@ -51,6 +51,9 @@ pub(super) type Changes = HashMap<HistoryEntityKey, Change>;
 struct Planned<'a> {
     live: &'a LiveRows<'a>,
     changes: &'a Changes,
+    /// Whether the rows that name a row are looked for in every partition,
+    /// and not only where a deletion looks.
+    anywhere: bool,
     /// The rows that it sets, by type.
     set: HashMap<&'static str, Vec<&'a Item>>,
     /// The edges among them, with what their type says.
@@ -58,7 +61,7 @@ struct Planned<'a> {
 }
 
 impl<'a> Planned<'a> {
-    fn new(live: &'a LiveRows<'a>, changes: &'a Changes) -> Self {
+    fn new(live: &'a LiveRows<'a>, changes: &'a Changes, anywhere: bool) -> Self {
         let mut set: HashMap<_, Vec<_>> = HashMap::new();
         for row in changes.values().filter_map(|change| change.after.as_ref()) {
             set.entry(row.entity_type()).or_default().push(row);
@@ -73,6 +76,7 @@ impl<'a> Planned<'a> {
         Self {
             live,
             changes,
+            anywhere,
             set,
             edges,
         }
@@ -103,17 +107,17 @@ impl<'a> Planned<'a> {
         self.left(found, set.filter(|row| self.live.is_in(owner, row)))
     }
 
-    /// Whether the row that `row` names is there for it. What it only refers
-    /// to can live in another partition.
-    fn has(&self, row: &Item, named: &EntityRef, only_refers: bool) -> bool {
+    /// Whether a row that is `named` is there. A start looks in every
+    /// partition for what a row belongs to. The end of an edge has to be
+    /// beside its edge, because a partition has a graph of its own.
+    fn has(&self, named: &EntityRef, edge: Option<&Item>) -> bool {
         self.changes.get(&key_of(named)).map_or_else(
             || {
                 let (kind, id) = (&named.entity_type, &named.id);
-                let found = if only_refers {
-                    self.live.anywhere(kind, id)
-                } else {
-                    self.live.beside(row, kind, id)
-                };
+                let found = edge.map_or_else(
+                    || self.live.anywhere(kind, id),
+                    |edge| self.live.beside(edge, kind, id),
+                );
                 self.live.server().exists_unloaded(kind, id) || found.is_some()
             },
             |change| change.after.is_some(),
@@ -129,7 +133,7 @@ impl Rows for Planned<'_> {
     fn naming(&self, link: &Link, targets: &[Item]) -> Vec<Item> {
         let named = named(targets);
         let set = self.set.get(link.kind).into_iter().flatten().copied();
-        let found = self.live.naming(link, targets);
+        let found = self.live.naming(link, targets, self.anywhere);
         self.left(
             found,
             set.filter(|row| link.names_any(row.as_ref(), &named)),
@@ -152,7 +156,7 @@ impl Closure {
     /// # Errors
     /// Returns the refusal of an edge that keeps its end.
     pub(super) fn of(live: &LiveRows<'_>, changes: &Changes) -> Result<Self, String> {
-        let planned = Planned::new(live, changes);
+        let planned = Planned::new(live, changes, false);
         let relations = live.server().relations();
         let mut rows = HashMap::new();
         let mut found: Vec<Item> = changes
@@ -246,12 +250,13 @@ impl Closure {
                 return Err(newer(&row.key));
             }
         }
-        let planned = Planned::new(live, changes);
+        // What stays is looked for where a start looks, in every partition.
+        let planned = Planned::new(live, changes, true);
         let relations = live.server().relations();
         let is_there =
             |key: &HistoryEntityKey| changes.get(key).is_none_or(|change| change.now.is_some());
-        // A deletion does not take these along. It rewrites a list, and it
-        // leaves a reference as it is.
+        // A deletion does not take these along. It rewrites a list, it leaves
+        // a reference as it is, and it does not look in another partition.
         let mut going: BTreeMap<_, Vec<Item>> = BTreeMap::new();
         for (_, row) in self.0.iter().filter(|(key, _)| is_there(key)) {
             going
@@ -267,25 +272,31 @@ impl Closure {
                 }
             }
         }
-        let stays = |row: &Item, (named, only_refers): &(EntityRef, bool)| {
-            !self.0.contains_key(&key_of(named)) && planned.has(row, named, *only_refers)
+        let stays = |named: &EntityRef, edge: Option<&Item>| {
+            !self.0.contains_key(&key_of(named)) && planned.has(named, edge)
         };
         let set = changes.iter().filter_map(|(key, change)| {
             let row = change.after.as_ref()?;
             (!self.0.contains_key(key)).then_some(row)
         });
         for row in set {
-            let mut stands_on = relations.stands_on(row.as_ref());
+            let stands_on = relations.stands_on(row.as_ref()).into_iter();
+            let mut missing = stands_on
+                .filter(|(named, _)| !stays(named, None))
+                .collect::<Vec<_>>();
             for (edge, _) in planned
                 .edges
                 .iter()
                 .filter(|(_, edge)| Arc::ptr_eq(edge, row))
             {
                 let ends = (edge.extract)(row.as_ref()).map_err(|error| error.to_string())?;
-                stands_on.extend([(ends.a.entity, false), (ends.b.entity, false)]);
+                let ends = [ends.a.entity, ends.b.entity].into_iter();
+                missing.extend(
+                    ends.filter(|end| !stays(end, Some(row)))
+                        .map(|end| (end, false)),
+                );
             }
-            if let Some((missing, only_refers)) = stands_on.iter().find(|named| !stays(row, named))
-            {
+            if let Some((missing, only_refers)) = missing.first() {
                 let what = if *only_refers {
                     "reference"
                 } else {

@@ -945,22 +945,22 @@ impl RelationshipManager {
             .map(move |lookup| (lookup, rows.naming(&lookup.link, items)))
     }
 
-    /// The rows that name one of `items`, which are of one type, and do not
-    /// go with it: the ones that own it by a list, which a deletion writes
-    /// again without it, and the ones that refer to it, which a deletion
-    /// leaves alone.
+    /// The rows that name one of `items`, which are of one type, by any
+    /// relation. Of these a deletion takes the ones that go with it, where it
+    /// looks. It writes the list of an owner again, and it leaves alone a row
+    /// that refers.
     pub(crate) fn leaning_on(
         &self,
         items: &[Arc<dyn AnyItem>],
         rows: &impl Rows,
     ) -> Vec<Arc<dyn AnyItem>> {
-        let referring = self
-            .references
-            .iter()
+        let kind = items.first().map_or("", |item| item.entity_type());
+        let links = self.going_with(kind).chain(&self.references);
+        let naming = links
             .filter(|link| rows.keeps(link.kind))
             .flat_map(|link| rows.naming(link, items));
         let owners = self.owners(items, rows).flat_map(|(_, owners)| owners);
-        owners.chain(referring).collect()
+        owners.chain(naming).collect()
     }
 
     /// The rows that `row` names, each with whether it only refers to it:
