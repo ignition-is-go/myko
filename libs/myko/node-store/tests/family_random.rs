@@ -117,10 +117,9 @@ type Key = (Ty, String);
 struct Row {
     /// The parent, or what a status is ensured for.
     up: String,
+    /// A server takes a deleted row out of the list of each owner that it
+    /// loaded, and stores that list.
     owned: Vec<String>,
-    /// Owned rows deleted since the start. A server takes them out of the list
-    /// it shows, and does not write that.
-    trimmed: BTreeSet<String>,
     label: String,
     /// This build cannot decode it.
     broken: bool,
@@ -199,9 +198,6 @@ impl Model {
         }
         if key.0 == Ty::Owner {
             for id in row.owned {
-                if row.trimmed.contains(&id) {
-                    continue;
-                }
                 let client = (Ty::Client, id);
                 if self.loaded(&client) {
                     gone += self.delete(&client);
@@ -210,11 +206,8 @@ impl Model {
         }
         if key.0 == Ty::Client {
             for (owner, _) in self.all_loaded(Ty::Owner) {
-                self.rows
-                    .get_mut(&owner)
-                    .unwrap()
-                    .trimmed
-                    .insert(key.1.clone());
+                let owner = self.rows.get_mut(&owner).unwrap();
+                owner.owned.retain(|id| *id != key.1);
             }
         }
         gone
@@ -241,7 +234,6 @@ impl Model {
                 Row {
                     up: server,
                     owned: Vec::new(),
-                    trimmed: BTreeSet::new(),
                     label: String::new(),
                     broken: false,
                 },
@@ -252,9 +244,6 @@ impl Model {
     /// What a start may do: remove the true orphans, and ensure.
     fn start(&mut self, met: &mut Met) {
         met.starts += 1;
-        for row in self.rows.values_mut() {
-            row.trimmed.clear();
-        }
         // A package at an older major with no row to bring over is raised.
         for (package, level) in &mut self.levels {
             let empty = !self.rows.keys().any(|key| key.0.package() == *package);
@@ -554,7 +543,6 @@ impl History<'_> {
                 self.id()
             },
             owned,
-            trimmed: BTreeSet::new(),
             label: format!("l{}", self.draws.below(1000)),
             broken: false,
         }
@@ -674,11 +662,10 @@ impl History<'_> {
                     }
                 }
             } else if let Some(row) = self.model.rows.get(&key).cloned() {
-                let mut row = Row {
+                let row = Row {
                     broken: false,
                     ..row
                 };
-                row.owned.retain(|id| !row.trimmed.contains(id));
                 self.done.push(format!("del {key:?}"));
                 let deleted = ctx.del_dyn(item(&key, &row));
                 if self.model.takes(key.0) {
