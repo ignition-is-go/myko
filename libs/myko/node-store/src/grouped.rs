@@ -173,15 +173,21 @@ impl<J: Journal> Grouped<J> {
     /// Returns the journal's error. The records keep waiting, so a later
     /// flush tries them again.
     pub fn flush(&self) -> Result<usize, JournalError> {
-        self.flush_records().map(|records| records.len())
+        self.flush_records(Vec::new()).map(|records| records.len())
     }
 
-    /// As [`Self::flush`], and returns every record that reached the disk
-    /// since the last call. A note takes what waits to the disk with it, so
-    /// some of them can have been there before this.
-    pub(crate) fn flush_records(&self) -> Result<Vec<Record>, JournalError> {
-        self.flush_noted(Vec::new())?;
+    /// As [`Self::flush`], with `notes` in the same commit, and returns every
+    /// record that reached the disk since the last call. A note takes what
+    /// waits to the disk with it, so some of them can have been there before
+    /// this.
+    pub(crate) fn flush_records(&self, notes: Vec<NoteEdit>) -> Result<Vec<Record>, JournalError> {
+        self.flush_noted(notes)?;
         Ok(std::mem::take(&mut *self.untold.borrow_mut()))
+    }
+
+    /// Stores `notes`, and all that waits with them.
+    pub(crate) fn note(&self, notes: Vec<NoteEdit>) -> Result<(), JournalError> {
+        self.flush_noted(notes)
     }
 
     fn flush_noted(&self, notes: Vec<NoteEdit>) -> Result<(), JournalError> {
@@ -413,8 +419,8 @@ mod tests {
             .commit_noted(Vec::new(), vec![NoteEdit::Keep(note)])
             .unwrap();
         assert_eq!(journal.waiting(), 0);
-        assert_eq!(journal.flush_records().unwrap(), [record]);
-        assert_eq!(journal.flush_records().unwrap(), []);
+        assert_eq!(journal.flush_records(Vec::new()).unwrap(), [record]);
+        assert_eq!(journal.flush_records(Vec::new()).unwrap(), []);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

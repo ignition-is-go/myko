@@ -23,6 +23,13 @@
 //! in the way of its undo. No change of a user moves a field that was decided
 //! before, so the undo of such a change leaves the field as it was decided.
 //!
+//! # Under which name a row is
+//!
+//! A row is under its type and the package that defines the type. A type that
+//! moved to another package can keep its name, and its rows there are others.
+//! Everybody outside this file knows a type that this build defines by its
+//! name alone, and one it does not define by both, as `package/Type`.
+//!
 //! # Commands that are stored in part
 //!
 //! A command that one commit holds whole is not named here. One that a commit
@@ -43,9 +50,10 @@ use std::{
     path::Path,
 };
 
+use myko::item::item_origin;
 use myko_entry::{
     CONTROL, Change, Commands, Content, Control, Delivery, Edit, FinishedTransactions, Group,
-    Opened, Origin, Root, Subject,
+    Opened, Origin, Root, Subject, TypeName,
 };
 use myko_journal::Record;
 use myko_journal_redb::Checked;
@@ -56,7 +64,7 @@ use redb::{
 
 /// Raised when what a table holds changes. A file of another form is made
 /// again.
-const FORM: u64 = 5;
+const FORM: u64 = 6;
 
 /// Entries indexed between two flushes of the index. It bounds what a crash
 /// makes the next open read again.
@@ -196,6 +204,33 @@ pub enum Source {
 }
 
 pub type Fault = String;
+
+/// A type as the tables have it.
+fn full(ty: &TypeName) -> String {
+    format!("{}/{}", ty.package, ty.name)
+}
+
+/// The type that `name` is outside this file, as the tables have it.
+fn kept_as(name: &str) -> String {
+    item_origin(name).map_or_else(
+        || name.to_owned(),
+        |origin| format!("{}/{name}", origin.package),
+    )
+}
+
+/// The name outside this file of a type that the tables have as `full`.
+fn known_as(full: &str) -> &str {
+    full.split_once('/')
+        .filter(|(package, name)| {
+            item_origin(name).is_some_and(|origin| origin.package == *package)
+        })
+        .map_or(full, |(_, name)| name)
+}
+
+/// The name of a type outside this file.
+pub fn name_of(ty: &TypeName) -> String {
+    known_as(&full(ty)).to_owned()
+}
 
 thread_local! {
     /// Whether the index failed on this thread since it was last asked.
@@ -520,7 +555,8 @@ impl<'t> Tables<'t> {
         let Subject::Entity(id) = &change.subject else {
             return Ok(());
         };
-        let (ty, id) = (&*change.ty.name, &**id);
+        let kept = full(&change.ty);
+        let (ty, id) = (&*kept, &**id);
         if self.commands.get(change.group.0).map_err(fault)?.is_some() {
             self.command_entries
                 .insert((change.group.0, number), number)
@@ -604,7 +640,7 @@ impl<'t> Tables<'t> {
         self.parts
             .insert((whose.transaction, whose.user, number), (ty, id))
             .map_err(fault)?;
-        self.special(number, change, whose, (ty, id), removal)
+        self.special(number, change, whose, (&change.ty.name, id), removal)
     }
 
     fn bounds(&self, whose: Whose<'_>) -> Result<Option<(u64, u64, bool, u64)>, Fault> {
@@ -781,7 +817,8 @@ fn standing(
     let Subject::Entity(id) = &change.subject else {
         return Ok(None);
     };
-    let row = (&*change.ty.name, &**id);
+    let kept = full(&change.ty);
+    let row = (&*kept, &**id);
     Ok(written(writes, levels, &change.ty.package, row, field, u64::MAX)?.map(|found| found.0))
 }
 
@@ -976,7 +1013,7 @@ impl View {
             .map(|part| {
                 let (key, row) = part.map_err(fault)?;
                 let (ty, id) = row.value();
-                Ok((key.value().2, ty.to_owned(), id.to_owned()))
+                Ok((key.value().2, known_as(ty).to_owned(), id.to_owned()))
             })
             .collect()
     }
@@ -1071,6 +1108,7 @@ impl View {
 
     /// How many changes of the row are not a migration's.
     pub fn count(&self, ty: &str, id: &str) -> Result<u64, Fault> {
+        let ty = &*kept_as(ty);
         Ok(self
             .table(ROWS)?
             .get((ty, id))
@@ -1091,6 +1129,7 @@ impl View {
         if after >= until {
             return Ok(());
         }
+        let ty = &*kept_as(ty);
         for found in self
             .table(ENTRIES)?
             .range((ty, id, after.saturating_add(1))..=(ty, id, until))
@@ -1128,12 +1167,36 @@ impl View {
         Ok(newest)
     }
 
+    /// The entries that change the row, up to `until`, the newest first, each
+    /// with whether a migration wrote it. It stops when `each` says so.
+    pub fn writers(
+        &self,
+        (package, ty): (&str, &str),
+        id: &str,
+        until: u64,
+        mut each: impl FnMut(u64, bool) -> Result<bool, Fault>,
+    ) -> Result<(), Fault> {
+        let ty = &*format!("{package}/{ty}");
+        let entries = self.table(ENTRIES)?;
+        for found in entries
+            .range((ty, id, 0)..=(ty, id, until))
+            .map_err(fault)?
+            .rev()
+        {
+            let (key, value) = found.map_err(fault)?;
+            if !each(key.value().2, value.value().1 & MIGRATED != 0)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Every row, by type and id.
     pub fn rows(&self, mut each: impl FnMut(&str, &str) -> Result<(), Fault>) -> Result<(), Fault> {
         for row in self.table(ROWS)?.iter().map_err(fault)? {
             let (key, _) = row.map_err(fault)?;
             let (ty, id) = key.value();
-            each(ty, id)?;
+            each(known_as(ty), id)?;
         }
         Ok(())
     }
@@ -1141,6 +1204,7 @@ impl View {
     /// Each removal of a row of the type `ty` after entry `after`, with the
     /// row, a migration's too.
     pub fn removals(&self, ty: &str, after: u64) -> Result<Vec<(u64, String)>, Fault> {
+        let ty = &*kept_as(ty);
         self.table(REMOVED_AT)?
             .range((ty, after.saturating_add(1))..=(ty, u64::MAX))
             .map_err(fault)?
@@ -1153,6 +1217,7 @@ impl View {
 
     /// The rows of the type `ty`.
     pub fn ids(&self, ty: &str) -> Result<Vec<String>, Fault> {
+        let ty = &*kept_as(ty);
         let mut ids = Vec::new();
         for row in self.table(ROWS)?.range((ty, "")..).map_err(fault)? {
             let (key, _) = row.map_err(fault)?;
@@ -1167,6 +1232,7 @@ impl View {
 
     /// Where the state of the row at entry `until` comes from.
     pub fn source(&self, package: &str, ty: &str, id: &str, until: u64) -> Result<Source, Fault> {
+        let ty = &*format!("{package}/{ty}");
         let tangled = self
             .table(ROWS)?
             .get((ty, id))
@@ -1196,7 +1262,7 @@ impl View {
 
     /// The entry that wrote the value `field` has at entry `until`. It is
     /// right only for a row whose changes name each other.
-    pub fn field(
+    fn field(
         &self,
         package: &str,
         ty: &str,

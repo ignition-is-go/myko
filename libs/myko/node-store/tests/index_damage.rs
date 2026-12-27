@@ -262,20 +262,50 @@ fn whatever_happens_to_the_index_file_a_start_gives_the_answers_of_the_journal()
         check(older, &format!("the copy {at}"));
     }
     assert!(check(&[], "an empty file"));
-    // A whole file that another version of the program wrote.
-    std::fs::write(&file, &whole).unwrap();
-    let database = redb::Database::create(&file).unwrap();
-    let write = database.begin_write().unwrap();
-    write
-        .open_table(redb::TableDefinition::<&str, u64>::new("meta"))
-        .unwrap()
-        .insert("form", 1)
-        .unwrap()
-        .unwrap();
-    write.commit().unwrap();
-    drop(database);
-    let other = std::fs::read(&file).unwrap();
-    assert!(check(&other, "a file of another form"));
+    // A whole file that another version of the program wrote. Two of them have
+    // the form 4, and two the form 5, and each means something else by it. The
+    // tables have the types under other names in one of the latter, and one
+    // table is not in the other.
+    let of_form = |form: u64, change: &dyn Fn(&redb::WriteTransaction)| {
+        std::fs::write(&file, &whole).unwrap();
+        let database = redb::Database::create(&file).unwrap();
+        let write = database.begin_write().unwrap();
+        write
+            .open_table(redb::TableDefinition::<&str, u64>::new("meta"))
+            .unwrap()
+            .insert("form", form)
+            .unwrap()
+            .unwrap();
+        change(&write);
+        write.commit().unwrap();
+        drop(database);
+        std::fs::read(&file).unwrap()
+    };
+    assert!(check(&of_form(4, &|_| {}), "a file of the form 4"));
+    let without_removals = of_form(5, &|write| {
+        let table = redb::TableDefinition::<(&str, u64), &str>::new("removed_at");
+        assert!(write.delete_table(table).unwrap());
+    });
+    assert!(check(&without_removals, "a file of one form 5"));
+    let with_other_names = of_form(5, &|write| {
+        let rows = redb::TableDefinition::<(&str, &str), (u64, bool)>::new("rows");
+        let mut rows = write.open_table(rows).unwrap();
+        let found: Vec<_> = redb::ReadableTable::iter(&rows)
+            .unwrap()
+            .map(|row| {
+                let (key, value) = row.unwrap();
+                let (ty, id) = key.value();
+                (ty.to_owned(), id.to_owned(), value.value())
+            })
+            .collect();
+        assert!(!found.is_empty());
+        for (ty, id, value) in found {
+            let (_, plain) = ty.split_once('/').unwrap();
+            rows.remove((&*ty, &*id)).unwrap();
+            rows.insert((plain, &*id), value).unwrap();
+        }
+    });
+    assert!(check(&with_other_names, "a file of the other form 5"));
     // Every byte of the header, which says where everything is.
     for at in (0..320).step_by(320_usize.div_ceil(damages / 4)) {
         let mut bytes = whole.clone();

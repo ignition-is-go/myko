@@ -62,6 +62,8 @@ A write that waited comes after the undo. When the undo removed what the row bel
 
 An undo that brings a shared row back does not hold the partitions. Each of them makes again what `ensure_for` asks for, after the undo. It looks whether the row is there and makes it in one step, so a row that somebody writes at that time stays. For a type with a resolved route the two are not one step.
 
+A row that this build keeps and does not read, see [stored types](stored-types.md), is there for an undo too. An undo that would write over it or remove it is refused and says so. One that removes what such a row belongs to leaves the row where it is, as an ordinary deletion does.
+
 ## When a store refuses a part
 
 What an undo does in partitions goes to the store as one group. A store that takes a group as one takes all of it or none, and after a refusal nothing has changed. A store that takes rows one by one, as the PostgreSQL store does, can refuse one after it took others. The same holds for the shared rows, which follow the partitions. Then memory has what the store took, and the error names those rows. The undo has no receipt.

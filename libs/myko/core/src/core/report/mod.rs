@@ -21,7 +21,7 @@ pub type ReportStream<T> = Pin<Box<dyn Stream<Item = T> + Send>>;
 // Re-export entity tree export types. Visible on wasm: the request/output
 // types are part of the wire contract, so clients must be able to name them
 // to call live_report — only the server-side compute is native-gated.
-pub use export_tree::{EntityTreeExport, ExportEntityTree, ExportedEntity};
+pub use export_tree::{EntityTreeExport, ExportEntityTree, ExportedEntity, WrittenAt};
 pub use handler::{ReportContext, ReportHandler};
 // Re-export registration types (server-only)
 pub use registration::{

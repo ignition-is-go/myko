@@ -31,6 +31,7 @@ const PATIENT: StoreOptions = StoreOptions {
     // Nobody waits for ever when a flush never comes.
     flush_limit: Some(LIMIT),
     stall_limit: None,
+    raise_logged_every: None,
     gap: Duration::from_millis(20),
 };
 

@@ -1,4 +1,7 @@
 //! Persisted grants, reactive permission entities, and protected administration.
+// The shapes of the rows this crate stores.
+myko::stored_types!();
+
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 mod admin;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
