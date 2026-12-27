@@ -19,8 +19,8 @@ use myko_entry::{
 use myko_journal::{Failure, Journal, MemoryJournal, Record, Shelf};
 use myko_node::{
     Build, Clock, Disagreement, Draft, Entropy, Env, Hands, HeadReading, Identity, LevelReading,
-    Migration, Node, Onward, Outcome as Learned, Refusal, Shown, Standing, Step, Taken, Verdict,
-    Walk, WriteError, standing,
+    Migration, Node, Onward, Outcome as Learned, Refusal, Serving, Shown, Slice, Standing, Step,
+    Taken, Verdict, Walk, WriteError, standing,
 };
 
 use crate::sessions::SignIns;
@@ -1470,16 +1470,20 @@ impl Mesh {
         };
         let mut ask = own.clone();
         edit(&mut ask);
+        let dice = self.replies;
         let source = self.node_mut(from)?;
         let reply = if ask != own {
             ahead = Ahead::default();
-            source.serve(&asker, &ask.encode(), room)?
+            sliced(source, &asker, Serving::new(ask.encode(), room), dice)?.0
         } else if let Some((_, reply)) = ahead.replies.pop_front() {
             reply
         } else {
             let (reply, next) = match ahead.next.take() {
-                Some(next) => source.serve_next(&asker, next, room)?,
-                None => source.serve_on(&asker, &ask.encode(), room)?,
+                Some(next) => {
+                    let next = Serving::next(Box::new(next), room);
+                    sliced(source, &asker, next, dice)?
+                }
+                None => sliced(source, &asker, Serving::new(ask.encode(), room), dice)?,
             };
             ahead.next = next;
             reply
@@ -1488,7 +1492,8 @@ impl Mesh {
             for _ in 0..self.replies % 4 {
                 let Some(next) = ahead.next.take() else { break };
                 let ask = next.digest();
-                let (reply, then) = self.node_mut(from)?.serve_next(&asker, next, room)?;
+                let next = Serving::next(Box::new(next), room);
+                let (reply, then) = sliced(self.node_mut(from)?, &asker, next, dice)?;
                 ahead.replies.push_back((ask, reply));
                 ahead.next = then;
             }
@@ -1765,5 +1770,32 @@ impl World {
             }
         }
         Ok(())
+    }
+}
+
+/// Has `source` answer in slices, which are of another size for each `dice`.
+///
+/// # Errors
+///
+/// Returns the journal's error.
+pub fn sliced<J: Journal>(
+    source: &mut Node<J, Keypair>,
+    asker: &myko_entry::PublicKey,
+    mut serving: Serving,
+    mut dice: u64,
+) -> Result<(Vec<u8>, Option<Onward>), myko_journal::JournalError> {
+    loop {
+        let work = match dice % 5 {
+            0 => usize::MAX,
+            1 => 1,
+            2 => 9,
+            3 => 40,
+            _ => 300,
+        };
+        dice = dice.wrapping_mul(5).wrapping_add(3).rotate_right(7);
+        match source.serve_some(asker, serving, work)? {
+            Slice::More(more) => serving = more,
+            Slice::Done(reply, next) => return Ok((reply, next.map(|next| *next))),
+        }
     }
 }

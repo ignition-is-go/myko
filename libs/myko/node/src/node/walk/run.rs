@@ -6,14 +6,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use myko_entry::{Ask, ChainId, EntryId, Part, Root, Signer};
+use myko_entry::{Ask, AskCursor, ChainId, EntryId, Root, Sequence, Signer};
 use myko_journal::{Journal, JournalError};
 
 use super::{Stage, Walk};
-use crate::{node::Node, standing::Kept};
+use crate::node::Node;
 
 /// The entries that an asker listed of each chain.
 pub(super) type Tips = BTreeMap<ChainId, BTreeSet<EntryId>>;
+
+/// The same while they are read.
+#[derive(Debug, Default)]
+pub(super) struct Listing {
+    pub(super) tips: Tips,
+    /// The last one before a fork of each chain.
+    last: BTreeMap<ChainId, (Sequence, EntryId)>,
+}
 
 /// What an asker asks next, if its source goes on by itself.
 #[derive(Debug)]
@@ -29,7 +37,8 @@ pub(super) struct Next {
 ///
 /// Of what the asker listed it is only what this node holds, and of a chain
 /// without a fork only the last entry. So it takes no more than what this node
-/// has, and to go on costs what the next page is about, however long the ask was.
+/// has and the bytes of the parts, and to go on costs what the next page is
+/// about, however long the ask was.
 #[derive(Debug, Clone)]
 pub struct Onward {
     pub(super) root: Root,
@@ -40,49 +49,16 @@ pub struct Onward {
     /// A chain without an entry here is one that the asker listed only unknown
     /// ones of.
     pub(super) tips: Tips,
-    pub(super) parts: Vec<Part>,
+    /// Bytes of the ask that hold the parts.
+    pub(super) body: Vec<u8>,
+    /// Where they begin in it.
+    pub(super) parts: AskCursor,
     /// The bytes that the parts take.
-    parts_size: usize,
-    /// Whether what this node does not need of the ask was dropped.
-    is_slim: bool,
-    digest: [u8; 32],
+    pub(super) parts_size: usize,
+    pub(super) digest: [u8; 32],
 }
 
 impl Onward {
-    /// All of an ask for the entries past the newest held, which is `ask` as it
-    /// came. `None` for another.
-    pub(super) fn of(ask: Ask, encoded: &[u8]) -> Option<Self> {
-        let Ask::Entries {
-            root,
-            bare,
-            after,
-            until,
-            tips,
-            parts,
-        } = ask
-        else {
-            return None;
-        };
-        let mut listed = Tips::new();
-        for (chain, id) in tips {
-            let is_asked = Some(chain) > after && until.is_none_or(|last| chain <= last);
-            if is_asked {
-                listed.entry(chain).or_default().insert(id);
-            }
-        }
-        Some(Self {
-            root,
-            bare,
-            after,
-            until,
-            tips: listed,
-            parts_size: Part::size_all(&parts),
-            parts,
-            is_slim: false,
-            digest: Ask::digest_of(encoded),
-        })
-    }
-
     #[must_use]
     pub const fn root(&self) -> &Root {
         &self.root
@@ -148,7 +124,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The same at the source. The page gave all that there is of the chains up
-    /// to `passed`, and took `sent` bytes.
+    /// to `passed`, and took `sent` bytes. What was listed of those is still to
+    /// be dropped.
     pub(super) fn onward(
         &self,
         mut on: Onward,
@@ -165,36 +142,38 @@ impl<J: Journal, S: Signer> Node<J, S> {
         on.digest = Ask::digest_after(&on.digest, &ends);
         on.bare = false;
         on.after = passed.max(on.after);
-        while let Some(first) = on.tips.first_entry()
-            && Some(*first.key()) <= on.after
-        {
-            first.remove();
-        }
-        if !on.is_slim {
-            on.is_slim = true;
-            on.tips.retain(|chain, _| self.is_served(&on.root, chain));
-            for (chain, ids) in &mut on.tips {
-                self.keep_needed(chain, ids);
-            }
-        }
         Some(on)
     }
 
-    /// Drops what says nothing here of what an asker has of `chain`: what this
-    /// node does not hold, and what comes before another one.
-    fn keep_needed(&self, chain: &ChainId, ids: &mut BTreeSet<EntryId>) {
-        ids.retain(|id| self.holds(chain, id));
-        let fork = self.engine.fork_point(chain);
-        let below = |kept: &&Kept| fork.is_none_or(|fork| kept.number < fork);
-        let last = ids
-            .iter()
-            .filter_map(|id| self.engine.kept(id))
-            .filter(below)
-            .max_by_key(|kept| kept.number)
-            .map(|kept| kept.id);
-        ids.retain(|id| {
-            Some(*id) == last || !self.engine.kept(id).is_some_and(|kept| below(&kept))
-        });
+    /// Notes that an asker listed `id` of `chain`, as far as that says something
+    /// here: when this node speaks of the chain, and holds the entry past a fork
+    /// or as the last one before it.
+    ///
+    /// `own` is its own chain, as far as it is one that it speaks of.
+    pub(super) fn note_listed(
+        &self,
+        (root, own): (&Root, Option<ChainId>),
+        listed: &mut Listing,
+        chain: ChainId,
+        id: EntryId,
+    ) {
+        if !self.tells(root, &chain) && Some(chain) != own {
+            return;
+        }
+        let ids = listed.tips.entry(chain).or_default();
+        let Some(kept) = self.engine.kept(&id).filter(|_| self.holds(&chain, &id)) else {
+            return;
+        };
+        let fork = self.engine.fork_point(&chain);
+        if fork.is_none_or(|fork| kept.number < fork) {
+            let last = listed.last.entry(chain).or_insert((kept.number, id));
+            if last.0 > kept.number {
+                return;
+            }
+            ids.remove(&last.1);
+            *last = (kept.number, id);
+        }
+        ids.insert(id);
     }
 
     /// Whether this walk asks something next that its source can answer by

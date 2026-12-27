@@ -54,8 +54,8 @@ use myko_entry::{
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{
-    Draft, End, Gap, Lapse, Limits, Onward, Outcome as Learned, Shown, Step, Verdict, Walk,
-    WriteError, standing,
+    Awaiting, Draft, End, Gap, Lapse, Limits, Onward, Outcome as Learned, Serving, Shown, Slice,
+    Step, Verdict, Walk, WriteError, standing,
 };
 use myko_proof_slice::{EVERY_ROLE, Outcome, Session, Way, Who, World, note};
 
@@ -131,6 +131,8 @@ struct Flight {
     replies: VecDeque<Coming>,
     /// What the source answers next if it goes on by itself.
     next: Option<Onward>,
+    /// What it answers now, and the ask when it was asked for that.
+    serving: Option<(Serving, Option<Ask>)>,
 }
 
 struct Coming {
@@ -196,6 +198,8 @@ struct Tally {
     crossed: u64,
     /// The replies that a source gave without being asked and that were taken.
     went_on: u64,
+    /// Replies that something else came in between of, once for each time.
+    sliced: u64,
     unknown: u64,
     messages: u64,
     decided: u64,
@@ -243,6 +247,7 @@ impl Tally {
             (&mut self.lent, other.lent),
             (&mut self.crossed, other.crossed),
             (&mut self.went_on, other.went_on),
+            (&mut self.sliced, other.sliced),
             (&mut self.unknown, other.unknown),
             (&mut self.messages, other.messages),
             (&mut self.decided, other.decided),
@@ -289,6 +294,9 @@ struct History {
     /// The browsers that a person signed in with at the first server, where the
     /// root is the owner's own. Everything that proves it lies under that root.
     browsers: Vec<Session>,
+    /// What a node on the owner's list gave each node in a walk, whole or as a
+    /// header.
+    vouched: BTreeSet<(Who, EntryId)>,
     /// Every entry any node made, whole, with the root it sits under.
     made: BTreeMap<EntryId, Entry>,
     /// The messages between voters that are on their way.
@@ -427,6 +435,7 @@ impl History {
             stranger,
             strays: BTreeSet::new(),
             browsers: Vec::new(),
+            vouched: BTreeSet::new(),
             dice,
             servers: [a, b, c],
             phone,
@@ -810,6 +819,7 @@ impl History {
             return Err(format!("{who:?} lost content when it stopped copying").into());
         }
         tally.stopped = tally.stopped.saturating_add(1);
+        self.vouched.retain(|(to, _)| *to != who);
         self.check_claims(who)
     }
 
@@ -1600,6 +1610,16 @@ impl History {
     /// Whether `who` can know that the chain of `entry` counts: its signer is
     /// on the owner's list, or a statement that `who` holds names it.
     fn counts(&self, who: Who, entry: &Entry) -> Outcome<bool> {
+        self.is_named_by(who, entry, |_| true)
+    }
+
+    /// The same, of the statements that `is_meant` says yes to.
+    fn is_named_by(
+        &self,
+        who: Who,
+        entry: &Entry,
+        is_meant: impl Fn(&Statement) -> bool,
+    ) -> Outcome<bool> {
         let chain = entry.header().chain();
         let browser = self
             .browsers
@@ -1622,7 +1642,7 @@ impl History {
                     .iter()
                     .filter_map(|held| self.made.get(held).and_then(content_of))
                     .any(|content| match content {
-                        Content::Statement(statement) => {
+                        Content::Statement(statement) if is_meant(&statement) => {
                             names(&statement, id)
                                 || match *statement {
                                     Statement::Lending(lending) => lending.node == id,
@@ -1639,8 +1659,12 @@ impl History {
     }
 
     /// Whether `entry` would not be in force at `who` if it were held whole, since
-    /// the right of its signer was removed or ended, forked or not. The rules of standing say so, of
-    /// all that `who` holds.
+    /// the right of its signer was removed or ended, whether or not its chain
+    /// forked, or since what names its signer is not in force yet, or does not let
+    /// it write. The rules of standing say so, of all that `who` holds.
+    ///
+    /// The second is a gap once a node of the owner gave the entry. The third is
+    /// none, whoever gave it.
     fn is_lost(&self, who: Who, entry: &Entry) -> Outcome<bool> {
         let id = entry.header().id();
         let mut set = BTreeMap::new();
@@ -1681,12 +1705,30 @@ impl History {
             });
             said = verdict(&set);
         }
-        Ok(matches!(
-            said,
-            Some(Verdict::NotInForce(
-                Lapse::Removed { .. } | Lapse::Expired { .. }
-            ))
-        ))
+        Ok(match said {
+            Some(Verdict::NotInForce(Lapse::Removed { .. } | Lapse::Expired { .. })) => true,
+            // NOTE(ts): an accepted lending waits for the founding of its lender,
+            // which can come some replies later.
+            // NOTE(ts): a grant to read names a signer too, and the grant to write
+            // may not have come, or as a header alone.
+            Some(Verdict::Pending(Awaiting::Statement(by)))
+                if !full(&self.w, who)?.contains(&by) =>
+            {
+                let lets_write = |statement: &Statement| match statement {
+                    Statement::Grant(grant) => grant.access.allows(Access::Write),
+                    _ => true,
+                };
+                !self.is_named_by(who, entry, lets_write)?
+            }
+            Some(Verdict::Pending(Awaiting::Statement(by)))
+                if !self.vouched.contains(&(who, id)) =>
+            {
+                let mut stands = standing(set.values(), now);
+                let by = stands.remove(&by).map(|stands| stands.verdict);
+                matches!(by, Some(Verdict::Pending(_)))
+            }
+            _ => false,
+        })
     }
 
     /// Fails when `who` says an answer is complete and holds a header that
@@ -2217,32 +2259,29 @@ impl History {
                 },
                 replies: VecDeque::new(),
                 next: None,
+                serving: None,
             };
             self.flights.push(flight);
         }
         let at = self.dice.below(self.flights.len());
         let mut flight = self.flights.swap_remove(at);
         let Flight { from, to, room, .. } = flight;
-        let asker = self.w.mesh.node(to)?.key();
         // NOTE(ts): the source goes on whatever the asker took, and what this
         // node may read is as it is then.
-        let goes_on = flight.next.is_some()
+        let goes_on = (flight.next.is_some() || flight.serving.is_some())
             && (flight.replies.is_empty() || flight.replies.len() < 4 && self.dice.chance(50));
-        if goes_on && let Some(next) = flight.next.take() {
+        if goes_on {
+            let (serving, ask) = match (flight.serving.take(), flight.next.take()) {
+                (Some(serving), _) => serving,
+                (None, Some(next)) => {
+                    let begin = || Serving::next(Box::new(next.clone()), room);
+                    self.check_slices(from, to, begin)?;
+                    (begin(), None)
+                }
+                (None, None) => return Err("nothing to go on with".into()),
+            };
             self.note(format!("{from:?} goes on for {to:?}"));
-            let may = self.may_read(from, to)?;
-            let source = self.w.mesh.node_mut(from)?;
-            let (reply, next) = source.serve_next(&asker, next, room)?;
-            if flight.replies.is_empty() {
-                self.check_going_on(&flight, &reply, &may)?;
-            }
-            let digest = next.as_ref().map(Onward::digest);
-            flight.next = next;
-            flight.replies.push_back(Coming {
-                reply,
-                may,
-                next: digest,
-            });
+            self.serve_slice(&mut flight, serving, ask, tally)?;
         } else if let Some(Coming { reply, may, next }) = flight.replies.pop_front() {
             self.note(format!("{to:?} gets a reply of {from:?}"));
             let had = full(&self.w, to)?;
@@ -2253,6 +2292,9 @@ impl History {
                 Err(error) => Err(error.into()),
             };
             let is_new = self.reopened(to, outcome, tally)?;
+            if !is_new {
+                self.vouch(from, to, &Reply::decode(&reply)?)?;
+            }
             self.check_given(from, to, &had, &may)?;
             self.check_claims(to)?;
             self.check_decisions(to)?;
@@ -2270,27 +2312,86 @@ impl History {
             } else {
                 flight.replies.clear();
                 flight.next = None;
+                flight.serving = None;
             }
         } else {
             let Some(ask) = self.w.mesh.node(to)?.ask(&mut flight.walk, room)? else {
                 return no_fault(&flight.walk, from, to);
             };
             self.note(format!("{to:?} asks {from:?} for {room}"));
-            let may = self.may_read(from, to)?;
-            let ask = Ask::decode(&ask)?;
-            let source = self.w.mesh.node_mut(from)?;
-            let (reply, next) = source.serve_on(&asker, &ask.encode(), room)?;
-            self.check_said(from, to, &ask, &Reply::decode(&reply)?, &may)?;
-            let next = next.filter(|_| Way::set() != Way::Asks);
-            let digest = next.as_ref().map(Onward::digest);
-            flight.next = next;
-            flight.replies.push_back(Coming {
-                reply,
-                may,
-                next: digest,
-            });
+            let begin = || Serving::new(ask.clone(), room);
+            self.check_slices(from, to, begin)?;
+            self.serve_slice(&mut flight, begin(), Some(Ask::decode(&ask)?), tally)?;
         }
         self.flights.push(flight);
+        Ok(())
+    }
+
+    /// Checks that a reply made in slices is the one that is made at once, while
+    /// nothing changes, and that the same follows on it.
+    fn check_slices(&mut self, from: Who, to: Who, begin: impl Fn() -> Serving) -> Outcome {
+        let asker = self.w.mesh.node(to)?.key();
+        let mut replies = Vec::new();
+        for sizes in [&[usize::MAX][..], &[1, 2, 7, 30, 200]] {
+            let mut serving = begin();
+            loop {
+                let work = self.dice.pick(sizes)?;
+                let source = self.w.mesh.node_mut(from)?;
+                match source.serve_some(&asker, serving, work)? {
+                    Slice::More(more) => serving = more,
+                    Slice::Done(reply, next) => {
+                        replies.push((reply, next.map(|next| next.digest())));
+                        break;
+                    }
+                }
+            }
+        }
+        match replies.as_slice() {
+            [once, sliced] if once == sliced => Ok(()),
+            _ => {
+                let replies: Vec<_> = replies.iter().map(|(of, _)| Reply::decode(of)).collect();
+                Err(format!("{from:?} says another thing in slices: {replies:?}").into())
+            }
+        }
+    }
+
+    /// Has the source of a flight work on a reply for one slice. Anything can
+    /// happen before the next one. `ask` is what it answers, unless it goes on
+    /// by itself.
+    fn serve_slice(
+        &mut self,
+        flight: &mut Flight,
+        serving: Serving,
+        ask: Option<Ask>,
+        tally: &mut Tally,
+    ) -> Outcome {
+        let Flight { from, to, .. } = *flight;
+        let asker = self.w.mesh.node(to)?.key();
+        let may = self.may_read(from, to)?;
+        let work = self.dice.pick(&[1, 5, 30, 200, usize::MAX, usize::MAX])?;
+        let source = self.w.mesh.node_mut(from)?;
+        let (reply, next) = match source.serve_some(&asker, serving, work)? {
+            Slice::More(serving) => {
+                tally.sliced = tally.sliced.saturating_add(1);
+                flight.serving = Some((serving, ask));
+                return Ok(());
+            }
+            Slice::Done(reply, next) => (reply, next.map(|next| *next)),
+        };
+        let is_run = ask.is_none() || Way::set() != Way::Asks;
+        match ask {
+            Some(ask) => self.check_said(from, to, &ask, &Reply::decode(&reply)?, &may)?,
+            None if flight.replies.is_empty() => self.check_going_on(flight, &reply, &may)?,
+            None => {}
+        }
+        let next = next.filter(|_| is_run);
+        let digest = next.as_ref().map(Onward::digest);
+        flight.next = next;
+        flight.replies.push_back(Coming {
+            reply,
+            may,
+            next: digest,
+        });
         Ok(())
     }
 
@@ -2300,6 +2401,20 @@ impl History {
         let ask = flight.walk.asked_entries();
         self.check_reply(flight.from, flight.to, &ask, &Reply::decode(reply)?, may)
             .map_err(|failure| format!("{failure}, going on: {ask:?}").into())
+    }
+
+    /// Notes what `to` took of `from`, if that is on the owner's list.
+    fn vouch(&mut self, from: Who, to: Who, reply: &Reply) -> Outcome {
+        let (Reply::Entries { entries, .. } | Reply::Named { entries, .. }) = reply else {
+            return Ok(());
+        };
+        if self.is_listed(from) {
+            for bytes in entries {
+                let id = Unverified::decode(bytes)?.header().id();
+                self.vouched.insert((to, id));
+            }
+        }
+        Ok(())
     }
 
     fn walk_on(&mut self, walk: &mut Walk, trip: &Trip, tally: &mut Tally) -> Outcome {
@@ -2326,6 +2441,7 @@ impl History {
                 let taken = mesh.step_changed(walk, from, to, room, |_| (), read)?;
                 if let Some((ask, reply)) = said {
                     self.check_said(from, to, &ask, &reply, &may)?;
+                    self.vouch(from, to, &reply)?;
                 }
                 taken.map(|taken| taken.len())
             };
@@ -2901,6 +3017,7 @@ fn every_node_holds_and_answers_what_its_scope_covers() -> Outcome {
         ("writes in a browser", tally.in_browser),
         ("sign-outs", tally.signed_out),
         ("second entries of a browser", tally.twins),
+        ("replies in more than one slice", tally.sliced),
     ] {
         assert!(count > 0 || histories < DEFAULT_HISTORIES, "no {name}");
     }

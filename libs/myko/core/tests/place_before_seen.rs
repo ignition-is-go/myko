@@ -22,8 +22,8 @@ use myko::{
     search::SearchIndex,
     server::{
         EventRecord, GroupedWrite, HandlerRegistry, MykoServerContext, MykoServerRuntime,
-        OperationId, PartitionKey, PartitionSchema, PersistError, RelationshipManager,
-        StoresOperations, WhenStored,
+        NotLoaded, OperationId, PartitionKey, PartitionSchema, PersistError, RelationshipManager,
+        SagaEvent, StoresOperations, WhenStored,
         persister::{Persister, PersisterRouter},
     },
     store::StoreRegistry,
@@ -136,6 +136,8 @@ struct Looks {
     got: Mutex<Vec<Vec<(MEventType, String, String)>>>,
     seen_first: Mutex<Vec<String>>,
     last: Mutex<std::collections::HashMap<String, serde_json::Value>>,
+    /// The id of a row that it takes no write of.
+    refuses: Mutex<Option<String>>,
 }
 
 impl Looks {
@@ -174,6 +176,17 @@ impl Persister for Store {
     }
 
     fn persist_batch(&self, writes: Vec<GroupedWrite>) -> Result<(), PersistError> {
+        let kept = self.0.refuses.lock().unwrap().clone();
+        let refused = writes
+            .iter()
+            .map(|write| &write.record.event)
+            .find(|event| kept.is_some() && event.item["id"].as_str() == kept.as_deref());
+        if let Some(event) = refused {
+            return Err(PersistError {
+                entity_type: Arc::clone(&event.item_type),
+                message: "kept as it is".into(),
+            });
+        }
         let mut batch = Vec::new();
         for write in writes {
             let event = write.record.event;
@@ -204,6 +217,11 @@ impl Persister for Store {
 }
 
 fn server() -> (MykoServerContext, Arc<Looks>) {
+    server_telling(None)
+}
+
+/// As [`server`], and `sagas` hear of its writes.
+fn server_telling(sagas: Option<flume::Sender<SagaEvent>>) -> (MykoServerContext, Arc<Looks>) {
     let looks = Arc::new(Looks::default());
     let mut persisters = PersisterRouter::default();
     persisters.set_default(Some(Arc::new(Store(Arc::clone(&looks)))));
@@ -216,7 +234,7 @@ fn server() -> (MykoServerContext, Arc<Looks>) {
         Arc::new(SearchIndex::new()),
         MykoServerRuntime {
             peer_clients: Arc::new(dashmap::DashMap::new()),
-            event_sink: None,
+            event_sink: sagas,
             history_replay: None,
         },
     )
@@ -390,4 +408,131 @@ fn a_seat_that_is_written_during_the_first_delete_goes_with_its_room() {
         let seats = root.registry.get("PsSeat").unwrap().snapshot();
         assert_eq!(seats.len(), 0, "round {round}");
     }
+}
+
+fn cursor(id: &str, x: i64) -> cursor::PsCursor {
+    cursor::PsCursor {
+        id: id.into(),
+        room_id: "a".into(),
+        seat_id: "s1".into(),
+        x,
+    }
+}
+
+/// Writes `cursors` behind a shared row, so they have their place and are on
+/// their way to the partition until the batch around this ends.
+fn send(root: &MykoServerContext, cursors: &[cursor::PsCursor]) {
+    let shared: Arc<dyn AnyItem> = Arc::new(seat("s1", "a", 2));
+    let rows = cursors
+        .iter()
+        .map(|row| -> Arc<dyn AnyItem> { Arc::new(row.clone()) });
+    root.set_batch_any(std::iter::once(shared).chain(rows))
+        .unwrap();
+}
+
+/// A room with a seat, and its partition.
+fn opened(root: &MykoServerContext) -> MykoServerContext {
+    root.set(&room("a", "a")).unwrap();
+    root.set(&seat("s1", "a", 1)).unwrap();
+    root.partition(&PartitionKey::new("a")).unwrap()
+}
+
+/// A later write came to memory first. The one that is passed over is stored
+/// all the same, and a saga that acts on each write hears of it.
+#[test]
+fn a_saga_hears_of_a_write_that_a_later_one_passed_in_memory() {
+    let nothing: [Arc<dyn AnyItem>; 0] = [];
+    // One row and several take different paths.
+    for ids in [&["u1"][..], &["u1", "u2"]] {
+        let (sagas, events) = flume::unbounded();
+        let (root, looks) = server_telling(Some(sagas));
+        let partition = opened(&root);
+        let of = |x| ids.iter().map(move |id| cursor(id, x)).collect::<Vec<_>>();
+        hyphae::batch(|| {
+            send(&root, &of(1));
+            let later = of(2)
+                .into_iter()
+                .map(|row| -> Arc<dyn AnyItem> { Arc::new(row) });
+            partition.replace_batch_any(later, nothing.clone()).unwrap();
+        });
+        partition.settle();
+        let mut heard: Vec<_> = events
+            .try_iter()
+            .filter(|event| &*event.item_type == "PsCursor")
+            .map(|event| {
+                let id = event.item["id"].as_str().unwrap().to_owned();
+                (id, event.item["x"].as_i64().unwrap())
+            })
+            .collect();
+        heard.sort_unstable();
+        let expected: Vec<_> = ids
+            .iter()
+            .flat_map(|id| [((*id).to_owned(), 1), ((*id).to_owned(), 2)])
+            .collect();
+        assert_eq!(heard, expected);
+        for id in ids {
+            assert_eq!(looks.shown("PsCursor", id).unwrap()["x"], 2, "{id}");
+        }
+    }
+}
+
+/// The write on its way is older than the removal, so there is no row that a
+/// second removal could remove.
+#[test]
+fn a_row_on_its_way_that_was_removed_is_not_removed_again() {
+    let (root, looks) = server();
+    let partition = opened(&root);
+    looks.take();
+    hyphae::batch(|| {
+        send(&root, &[cursor("u1", 1)]);
+        partition.del_by_id("PsCursor", "u1").unwrap();
+        partition.del_by_id("PsCursor", "u1").unwrap();
+    });
+    partition.settle();
+    assert_eq!(looks.shown("PsCursor", "u1"), None);
+    let got: Vec<_> = looks
+        .take()
+        .into_iter()
+        .flatten()
+        .filter(|(_, ty, _)| ty == "PsCursor")
+        .map(|(change, _, _)| change)
+        .collect();
+    assert_eq!(got, [MEventType::SET, MEventType::DEL]);
+}
+
+/// The store has a row that this server could not load. A write replaces it,
+/// and is removed before it came to memory. Then the row is nowhere.
+#[test]
+fn a_row_that_was_not_loaded_is_gone_when_the_write_over_it_is_removed_on_its_way() {
+    let (root, _looks) = server();
+    let mut load = root.load_log();
+    load.leave("PsCursor", "u1", &NotLoaded::Undecodable("a text".into()));
+    load.finish().unwrap();
+    let partition = opened(&root);
+    assert!(root.exists_unloaded("PsCursor", "u1"));
+    hyphae::batch(|| {
+        send(&root, &[cursor("u1", 1)]);
+        partition.del_by_id("PsCursor", "u1").unwrap();
+    });
+    partition.settle();
+    assert!(!root.exists_unloaded("PsCursor", "u1"));
+}
+
+/// The store keeps a row as it is and takes no write of it. Then none is on
+/// its way to the partition, and there is nothing to remove.
+#[test]
+fn a_write_that_the_store_refuses_is_not_on_its_way() {
+    let (root, looks) = server();
+    let partition = opened(&root);
+    *looks.refuses.lock().unwrap() = Some("u1".into());
+    hyphae::batch(|| {
+        let rows: [Arc<dyn AnyItem>; 2] = [Arc::new(seat("s1", "a", 2)), Arc::new(cursor("u1", 1))];
+        let refused = root.set_batch_any(rows).unwrap_err();
+        assert_eq!(refused.message, "kept as it is");
+        looks.take();
+        partition.del_by_id("PsCursor", "u1").unwrap();
+    });
+    partition.settle();
+    assert_eq!(looks.shown("PsCursor", "u1"), None);
+    assert_eq!(looks.take(), Vec::<Vec<_>>::new());
 }

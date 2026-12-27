@@ -913,6 +913,14 @@ impl<'p> Set<'p> {
             .any(|a| line.iter().any(|b| a.id != b.id && a.number == b.number))
     }
 
+    /// The entry `id`, when it is held under `root`. An entry under a root
+    /// can name any id, and how it stands tells nothing of what its holder
+    /// keeps under another root. So an entry of another root counts as one
+    /// that is not held.
+    fn held(&self, id: EntryId, root: Root) -> Option<&One> {
+        self.all.get(&id).filter(|it| it.root == root)
+    }
+
     /// Whether `head` names `one` or a later entry that links back to it.
     /// `None` when the node has not linked the entry it names.
     fn reaches(&self, head: &ChainHead, one: &One) -> Option<bool> {
@@ -923,8 +931,7 @@ impl<'p> Set<'p> {
             return Some(head.entry == one.id);
         }
         let mut at = self
-            .all
-            .get(&head.entry)
+            .held(head.entry, one.root)
             .filter(|tip| self.linked.contains(&tip.id))?;
         if at.chain != head.chain || at.number != head.number.get() {
             return Some(false);
@@ -2273,14 +2280,13 @@ impl<'p> Set<'p> {
             if lender.is_none() || !self.is_heard_for(owner, removal) {
                 return false;
             }
-            let Some(half) = self.all.get(&removed) else {
+            let Some(half) = self.held(removed, one.root) else {
                 return true;
             };
             let may_accept = Self::is_hidden(half)
                 || matches!(half.says.as_ref().and_then(states),
                     Some(Statement::LendingAccepted(accepted)) if accepted.lending == under);
-            half.root == one.root
-                && self.speaks_for(owner, half)
+            self.speaks_for(owner, half)
                 && may_accept
                 && self.may_yet_link(half)
                 && !(self.linked.contains(&removal.id) && self.linked.contains(&half.id))
@@ -2292,7 +2298,7 @@ impl<'p> Set<'p> {
         self.linked.contains(&one.id)
             || !one.current_rules
             || one.before.is_some_and(|before| {
-                self.all.get(&before).is_none_or(|it| {
+                self.held(before, one.root).is_none_or(|it| {
                     it.chain == one.chain
                         && it.number.checked_add(1) == Some(one.number)
                         && self.may_yet_link(it)

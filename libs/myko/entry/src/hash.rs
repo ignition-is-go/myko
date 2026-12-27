@@ -19,11 +19,15 @@ impl Digest {
     /// a valid hash for another.
     #[must_use]
     pub fn of(domain: &str, bytes: &[u8]) -> Self {
+        Self(*Self::begin(domain).update(bytes).finalize().as_bytes())
+    }
+
+    /// What [`Digest::of`] gives the bytes to.
+    pub(crate) fn begin(domain: &str) -> blake3::Hasher {
         let mut hasher = blake3::Hasher::new();
         hasher.update(domain.as_bytes());
         hasher.update(b"\n");
-        hasher.update(bytes);
-        Self(*hasher.finalize().as_bytes())
+        hasher
     }
 
     pub(crate) fn parse(text: &str) -> Result<Self, Malformed> {

@@ -46,6 +46,12 @@ pub struct Options {
     /// stored together. Without a limit it is all that had arrived when the
     /// round began.
     pub round_ms: u64,
+    /// Peers have at the least one part of so many of the time that the program's
+    /// work and the disk take in a round, also when that is longer than `round_ms`.
+    /// As long as it lasts, one with more to do has another turn after all others.
+    /// So a long ask ends however long the rounds are. 0 is no such part, and then
+    /// each has one turn in a round.
+    pub round_part: u32,
     /// After a round with a reply of a walk that took the disk longer than
     /// [`myko_peer::Options::slow_ms`], no walk is heard for one part of so
     /// many of that time. What must not wait then finds the thread free. 0 is
@@ -74,6 +80,7 @@ impl Default for Options {
             tick_ms: 250,
             work_ms: 20,
             round_ms: 5,
+            round_part: 4,
             rest_part: 4,
             check_threads: 4,
             events: 1024,

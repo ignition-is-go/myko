@@ -19,8 +19,8 @@ use crate::{
     subject::{EntityRef, Subject, TypeName},
 };
 
-const ENTRIES: &str = "myko/walk/ask-entries/1";
-const NAMED: &str = "myko/walk/ask-named/1";
+pub const ENTRIES: &str = "myko/walk/ask-entries/1";
+pub const NAMED: &str = "myko/walk/ask-named/1";
 const ONWARD: &str = "myko/walk/onward/1";
 const NOTHING: &str = "myko/walk/nothing/1";
 const GIVES: &str = "myko/walk/entries/1";
@@ -219,7 +219,19 @@ impl Part {
         }
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+    /// How many entities follow, when what follows is a [`Part::These`]. Reads
+    /// nothing otherwise.
+    pub(crate) fn read_these(reader: &mut Reader<'_>) -> Result<Option<u64>, Malformed> {
+        let mut ahead = *reader;
+        if ahead.tag("the part")? != 5 {
+            return Ok(None);
+        }
+        let count = ahead.u64("the entities")?;
+        *reader = ahead;
+        Ok(Some(count))
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         let part = match reader.tag("the part")? {
             1 => Self::All,
             2 => Self::Evidence,
@@ -900,7 +912,7 @@ pub enum Reading<'a> {
 /// As [`Counts`], in the bytes of a reply.
 pub type ListedCounts<'a> = Listed<'a, (u64, u64)>;
 
-fn read_flag(reader: &mut Reader<'_>, what: &'static str) -> Result<bool, Malformed> {
+pub fn read_flag(reader: &mut Reader<'_>, what: &'static str) -> Result<bool, Malformed> {
     match reader.tag(what)? {
         0 => Ok(false),
         1 => Ok(true),
@@ -908,11 +920,11 @@ fn read_flag(reader: &mut Reader<'_>, what: &'static str) -> Result<bool, Malfor
     }
 }
 
-fn read_chain(reader: &mut Reader<'_>) -> Result<ChainId, Malformed> {
+pub fn read_chain(reader: &mut Reader<'_>) -> Result<ChainId, Malformed> {
     ChainId::parse(reader.text("a chain")?)
 }
 
-fn read_entry(reader: &mut Reader<'_>) -> Result<EntryId, Malformed> {
+pub fn read_entry(reader: &mut Reader<'_>) -> Result<EntryId, Malformed> {
     EntryId::parse(reader.text("an entry id")?)
 }
 
@@ -956,14 +968,16 @@ fn write_runs(writer: &mut Writer, runs: &[(Sequence, Sequence)]) {
 }
 
 fn read_runs(reader: &mut Reader<'_>) -> Result<Vec<(Sequence, Sequence)>, Malformed> {
-    reader.list("the runs", |reader| {
-        let run = (read_number(reader)?, read_number(reader)?);
-        if run.0 <= run.1 {
-            Ok(run)
-        } else {
-            Err(Malformed::Invalid("a run ends where it starts or later"))
-        }
-    })
+    reader.list("the runs", read_run)
+}
+
+pub fn read_run(reader: &mut Reader<'_>) -> Result<(Sequence, Sequence), Malformed> {
+    let run = (read_number(reader)?, read_number(reader)?);
+    if run.0 <= run.1 {
+        Ok(run)
+    } else {
+        Err(Malformed::Invalid("a run ends where it starts or later"))
+    }
 }
 
 fn write_counts(writer: &mut Writer, counts: &[(u64, u64)]) {
@@ -989,7 +1003,7 @@ fn write_chain(writer: &mut Writer, chain: Option<&ChainId>) {
     };
 }
 
-fn read_bound(reader: &mut Reader<'_>) -> Result<Option<ChainId>, Malformed> {
+pub fn read_bound(reader: &mut Reader<'_>) -> Result<Option<ChainId>, Malformed> {
     Ok(if read_flag(reader, "whether a chain bounds it")? {
         Some(read_chain(reader)?)
     } else {

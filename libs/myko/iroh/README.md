@@ -27,7 +27,25 @@ What a line itself holds cannot be overtaken. A vote on a line of 100 kB in a se
 
 ## How it runs
 
-One thread owns the node, since a journal write blocks. Everything else hands it work. In each round the program's own work goes first for `work_ms`. Then the connections take turns for `round_ms`, by the shares of `myko-peer`, and each gets one turn in a round. A turn lets one in, hears one frame of it on whichever channel, or ends it. Then all that was written is stored in one flush, which is charged to those who had it written, and what rests on it is sent. The next frame of a channel is read only when the last one has its turn. So a peer that sends much waits for itself, and one that reads nothing holds up nobody else.
+One thread owns the node, since a journal write blocks. Everything else hands it work. In each round the program's own work goes first for `work_ms`. Then the connections take turns for `round_ms`, by the shares of `myko-peer`, and each gets one turn in a round. When the program's work and the disk take long, the turns go on for one `round_part` of that time, and a connection with more to do has another one after all others. So an ask that takes a hundred slices takes as long as its share of the time, and not a hundred rounds. What arrives meanwhile is heard in the next round, so a long message takes about one round for each of its parts, which are of `ahead_bytes` of `myko-peer`. A turn lets one in, hears one frame of it on whichever channel, or ends it. Then all that was written is stored in one flush, which is charged to those who had it written, and what rests on it is sent. The next frame of a channel is read only when the last one has its turn. So a peer that sends much waits for itself, and one that reads nothing holds up nobody else.
+
+A program whose own thread has to own the node, such as one with a store that writes to the same journal, uses `Peering::stepped`. It gives the same `Peering`, and a `Stepper` that does nothing by itself. The thread asks `rest` how long it may sleep, is woken by a function of its own, and calls `step` for one round with its own work first. What that wrote is stored with what the peers brought, in the order above, before `step` returns. `Peering::start` is a thread that does nothing else.
+
+```rust,ignore
+let (peering, mut node) = Peering::stepped(endpoint, options, wake, open)?;
+loop {
+    let work = queue.next();
+    let rest = node.rest();
+    if work.is_none() && !rest.is_zero() {
+        // Ends early when something comes for the thread or `wake` is called.
+        queue.wait(rest);
+    } else if node.step(|hub| store(hub, work)).is_over {
+        break;
+    }
+}
+```
+
+An ask of a peer that names a great many things takes many turns, see `serve_work` of `myko-peer`. So it keeps the thread for no longer than any other.
 
 A node that catches up has the next reply here before the last one is stored. On a slow disk each vote would then wait behind one reply on its way out and one on its way back. So after a slow flush walks rest for a moment, see `rest_part`.
 
@@ -75,10 +93,11 @@ What someone with many keys and addresses can still do:
 | `tick_ms` | 250 ms | How often the hub looks at the clock |
 | `work_ms` | 20 ms | How long the program's work goes first in a round |
 | `round_ms` | 5 ms | How long peers are heard before a flush |
+| `round_part` | 4 | Peers have one part of so many of the time that the program's work and the disk take in a round, if that is longer than `round_ms`. 0 is no such part, and each peer has one turn in a round |
 | `rest_part` | 4 | After a round with a walk in it whose flush took longer than `slow_ms` of `myko-peer`, no walk is heard for one part of so many of that time. 0 is no rest |
 | `check_threads` | 4 | Threads that check the signatures of a reply, the node's own among them. 0 is as many as the machine has |
 | `events` | 1024 | Events kept for a slow reader, and as many of guests |
 
 ## Tests
 
-`tests/connect.rs` runs nodes in one process, with peers that send garbage, too much, too little or nothing, and one that passes a proof on. `tests/strangers.rs` sends crowds, and `examples/storm.rs` measures larger ones. `tests/channels.rs` plays the streams by hand. `tests/slow.rs` copies long records over lines that are slow, lossy or far, and `MYKO_LINES_FULL=1` takes longer records and the default times. `tests/walks.rs` kills either end of a walk over a line that is slow, far and lossy, and compares both journals with a copy that nothing cut. `MYKO_WALK_KILLS` and `MYKO_WALK_ENTRIES` make it long. `tests/fair.rs` and `tests/turns.rs` have peers send without end. `tests/redial.rs` takes the waits before a dial. `tests/soak.rs` runs processes that write while they are killed, stopped and cut from each other. `MYKO_SOAK_SECONDS` and `MYKO_SOAK_NODES` make it long. `examples/measure.rs` prints how soon a write shows and what peers cost. `examples/behind.rs` copies a journal from one process to another over a line with lag and a rate, and prints what the copy, the votes meanwhile and the memory cost. `examples/votes.rs` prints how long a short ask takes beside live values, walks and guests.
+`tests/connect.rs` runs nodes in one process, with peers that send garbage, too much, too little or nothing, and one that passes a proof on. `tests/strangers.rs` sends crowds, and `examples/storm.rs` measures larger ones. `tests/channels.rs` plays the streams by hand. `tests/slow.rs` copies long records over lines that are slow, lossy or far, and `MYKO_LINES_FULL=1` takes longer records and the default times. `tests/walks.rs` kills either end of a walk over a line that is slow, far and lossy, and compares both journals with a copy that nothing cut. `MYKO_WALK_KILLS` and `MYKO_WALK_ENTRIES` make it long. `tests/fair.rs` and `tests/turns.rs` have peers send without end. `tests/stepped.rs` has a thread with work of its own step the node. In all of these the one half of the nodes has a thread of its own and the other half is stepped, and `MYKO_DRIVER=own` or `caller` has all of them do the same. `tests/write_wait.rs` prints how long a write waits beside a peer. `tests/redial.rs` takes the waits before a dial. `tests/soak.rs` runs processes that write while they are killed, stopped and cut from each other. `MYKO_SOAK_SECONDS` and `MYKO_SOAK_NODES` make it long. `examples/measure.rs` prints how soon a write shows and what peers cost. `examples/behind.rs` copies a journal from one process to another over a line with lag and a rate, and prints what the copy, the votes meanwhile and the memory cost. `examples/votes.rs` prints how long a short ask takes beside live values, walks and guests.
