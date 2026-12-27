@@ -3,13 +3,14 @@
 #![allow(
     clippy::unwrap_used,
     clippy::arithmetic_side_effects,
-    clippy::cast_precision_loss
+    clippy::cast_precision_loss,
+    clippy::as_conversions,
+    clippy::too_many_lines
 )]
 
 #[path = "common/mod.rs"]
 mod support;
-#[path = "common/user.rs"]
-mod user;
+use support::user;
 
 use std::{
     sync::{
@@ -26,7 +27,7 @@ use myko::{
     server::{PartitionKey, PartitionSchema},
 };
 use myko_node_store::NodeStore;
-use myko_server::{DurableStore as _, MykoServer};
+use myko_server::MykoServer;
 
 mod room {
     use myko::prelude::*;
@@ -103,10 +104,10 @@ fn measure(rooms: usize, rows: usize, owners: usize, entries: usize) {
     store.flush().unwrap();
     let is_done = Arc::new(AtomicBool::new(false));
     // When a write began, and how long it took.
-    let writes = Arc::new(Mutex::new(Vec::<(Instant, Duration)>::new()));
-    let writers: Vec<_> = (0..rooms)
+    let took = Arc::new(Mutex::new(Vec::<(Instant, Duration)>::new()));
+    let threads: Vec<_> = (0..rooms)
         .map(|room| {
-            let (server, is_done, writes) = (server.clone(), is_done.clone(), writes.clone());
+            let (server, is_done, all) = (server.clone(), is_done.clone(), took.clone());
             std::thread::spawn(move || {
                 let key = PartitionKey::new(format!("r{room}").as_str());
                 let context = server.partition(&key).unwrap();
@@ -124,7 +125,7 @@ fn measure(rooms: usize, rows: usize, owners: usize, entries: usize) {
                     next += TICK;
                     std::thread::sleep(next.saturating_duration_since(Instant::now()));
                 }
-                writes.lock().unwrap().extend(own);
+                all.lock().unwrap().extend(own);
             })
         })
         .collect();
@@ -142,19 +143,17 @@ fn measure(rooms: usize, rows: usize, owners: usize, entries: usize) {
         store.flush().unwrap();
         std::thread::sleep(Duration::from_millis(20));
         let began = Instant::now();
-        let undone = UndoTransaction {
-            transaction_id: tx.into(),
-        }
-        .execute(user::command(&server, "alice", &format!("undo-{undo}")))
-        .unwrap();
+        let undone = UndoTransaction { transaction_id: tx }
+            .execute(user::command(&server, "alice", &format!("undo-{undo}")))
+            .unwrap();
         assert_eq!(undone.events_applied, owners);
         undos.push((began, began.elapsed()));
     }
     is_done.store(true, Ordering::Relaxed);
-    for writer in writers {
-        writer.join().unwrap();
+    for thread in threads {
+        thread.join().unwrap();
     }
-    let writes = std::mem::take(&mut *writes.lock().unwrap());
+    let writes = std::mem::take(&mut *took.lock().unwrap());
     // The longest wait beside each undo, and all writes beside none.
     let is_beside = |(at, took): &(Instant, Duration), (began, lasted): &(Instant, Duration)| {
         *at < *began + *lasted && *at + *took > *began

@@ -9,8 +9,6 @@
 
 #[path = "common/mod.rs"]
 mod support;
-#[path = "common/user.rs"]
-mod user;
 
 use std::{
     sync::{
@@ -29,7 +27,7 @@ use myko::{
 };
 use myko_node_store::NodeStore;
 use myko_server::MykoServer;
-use user::command;
+use support::user::command;
 
 mod room {
     use myko::prelude::*;
@@ -122,17 +120,17 @@ fn ends(name: &str, take: impl Fn(&MykoServerContext, &str) + Send + 'static) ->
     let may_take = Arc::new(AtomicUsize::new(0));
     let is_done = Arc::new(AtomicBool::new(false));
     let (told, ended) = mpsc::channel();
-    let (takes, may, done, tell) = (
+    let (on, may, done, tell) = (
         server.clone(),
         may_take.clone(),
         is_done.clone(),
         told.clone(),
     );
-    let taker = std::thread::spawn(move || {
+    let taking = std::thread::spawn(move || {
         let mut taken = 0;
         while !done.load(Ordering::SeqCst) {
             if taken < may.load(Ordering::SeqCst) {
-                take(&takes, &taken.to_string());
+                take(&on, &taken.to_string());
                 taken += 1;
                 tell.send(()).unwrap();
             }
@@ -140,17 +138,17 @@ fn ends(name: &str, take: impl Fn(&MykoServerContext, &str) + Send + 'static) ->
         }
         taken
     });
-    let undoes = server.clone();
-    let undoer = std::thread::spawn(move || {
+    let by = server.clone();
+    let undoing = std::thread::spawn(move || {
         for round in 0..ROUNDS {
             may_take.store((round + 1) * TAKEN, Ordering::SeqCst);
             let tx = format!("write-{round}");
             let (id, room_id) = (tx.as_str().into(), "red".into());
-            let write = command(&undoes, "alice", &tx);
-            write.emit_set(&BpNote { id, room_id }).unwrap();
+            let write = command(&by, "alice", &tx);
+            write.emit_set(&BpNote { room_id, id }).unwrap();
             drop(write);
             let undo = UndoTransaction { transaction_id: tx };
-            undo.execute(command(&undoes, "alice", &format!("undo-{round}")))
+            undo.execute(command(&by, "alice", &format!("undo-{round}")))
                 .unwrap();
             told.send(()).unwrap();
         }
@@ -165,8 +163,8 @@ fn ends(name: &str, take: impl Fn(&MykoServerContext, &str) + Send + 'static) ->
         }
     };
     if ends {
-        undoer.join().unwrap();
-        assert!(taker.join().unwrap() > ROUNDS, "too few were taken beside");
+        undoing.join().unwrap();
+        assert!(taking.join().unwrap() > ROUNDS, "too few were taken beside");
     }
     if ends {
         server.settle();
@@ -184,9 +182,9 @@ fn an_undo_beside_a_removal_that_takes_protected_rows_comes_to_an_end() {
         let (project_id, folder_id) = ("p".into(), id.into());
         let id = id.into();
         let paper = BpPaper {
-            id,
             project_id,
             folder_id,
+            id,
         };
         server.set(&paper).unwrap();
         server.del(&folder).unwrap();

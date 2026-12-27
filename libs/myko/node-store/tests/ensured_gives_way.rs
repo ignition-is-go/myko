@@ -5,8 +5,7 @@
 
 #[path = "common/mod.rs"]
 mod support;
-#[path = "common/user.rs"]
-mod user;
+use support::user;
 
 use std::{
     sync::{
@@ -206,7 +205,7 @@ fn what_is_made_for_a_shared_row_gives_way_to_a_write_under_way() {
     *WRITTEN.lock().unwrap() = Some(Box::new(move || {
         writes.send(()).unwrap();
         // The setting may have to wait for this write. Then nobody tells him.
-        drop(may_go_on.recv_timeout(Duration::from_millis(500)));
+        let _ = may_go_on.recv_timeout(Duration::from_millis(500));
     }));
     let bob = user::command(&world.red, "bob", "writes");
     let bob = std::thread::spawn(move || {
@@ -217,8 +216,8 @@ fn what_is_made_for_a_shared_row_gives_way_to_a_write_under_way() {
     });
     is_writing.recv_timeout(Duration::from_secs(20)).unwrap();
     *MADE.lock().unwrap() = Some(Box::new(move || {
-        drop(goes_on.send(()));
-        drop(is_done.recv_timeout(Duration::from_millis(500)));
+        let _ = goes_on.send(());
+        let _ = is_done.recv_timeout(Duration::from_millis(500));
     }));
     let transaction_id = "removes".into();
     UndoTransaction { transaction_id }
@@ -250,7 +249,7 @@ fn what_is_made_for_a_shared_row_gives_way_to_a_write_on_its_way() {
         let first = is_told.swap(true, Ordering::AcqRel);
         if let Some((busy, is_free)) = first.then(|| once.lock().unwrap().take()).flatten() {
             busy.send(()).unwrap();
-            drop(is_free.recv_timeout(Duration::from_secs(5)));
+            let _ = is_free.recv_timeout(Duration::from_secs(5));
         }
     });
     world.server.set(&GiveKind { id: "cool".into() }).unwrap();

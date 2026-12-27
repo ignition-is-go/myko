@@ -137,8 +137,7 @@ pub(super) fn act_on<H, P, T>(
             }
             // What it says can be wrong already. It is asked again.
             drop(plan(&found, &live));
-            let reads = live.reads().clone();
-            reads
+            live.reads().clone()
         };
         loop {
             let done = server.hold(&held, || {

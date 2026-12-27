@@ -8,13 +8,13 @@
     clippy::expect_used,
     clippy::panic,
     clippy::arithmetic_side_effects,
-    clippy::cast_precision_loss
+    clippy::cast_precision_loss,
+    clippy::as_conversions
 )]
 
 #[path = "common/mod.rs"]
 mod support;
-#[path = "common/user.rs"]
-mod user;
+use support::user;
 
 use std::{
     path::PathBuf,
@@ -332,7 +332,7 @@ impl Race {
             });
             barrier.wait();
             let began = Instant::now();
-            let transaction_id = format!("a{n}").into();
+            let transaction_id = format!("a{n}");
             let undo = UndoTransaction { transaction_id }.execute(user::command(
                 &world.server,
                 "alice",
@@ -473,7 +473,7 @@ fn a_row_that_another_in_its_room_owns() {
             let room_id = "red".into();
             set(
                 &within(server, "red", "bob", tx)?,
-                &RaceItem { id, room_id },
+                &RaceItem { room_id, id },
             )
         },
         kind: RaceItem::ENTITY_NAME_STATIC,

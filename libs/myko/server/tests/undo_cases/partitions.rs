@@ -311,17 +311,17 @@ impl Counted {
         &self,
         mut records: impl Iterator<Item = &'a EventRecord>,
     ) -> Result<(), PersistError> {
-        let Ok(mut refuses) = self.refuses.lock() else {
+        let Ok(mut wanted) = self.refuses.lock() else {
             return Ok(());
         };
         let refused = records.find(|record| {
             let id = record.event.item.get("id").and_then(|id| id.as_str());
-            id.is_some() && id == refuses.as_deref()
+            id.is_some() && id == wanted.as_deref()
         });
         let Some(refused) = refused else {
             return Ok(());
         };
-        *refuses = None;
+        *wanted = None;
         Err(PersistError {
             entity_type: refused.event.item_type.clone(),
             message: "the store takes no more".into(),
@@ -2447,10 +2447,14 @@ pub fn what_an_undo_wrote_before_a_refusal_is_in_memory_too() -> anyhow::Result<
 }
 
 /// The propagation of a room panics.
+#[allow(
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    reason = "this is what the test is about"
+)]
 fn crash(rooms: &Rooms, room: &str) -> anyhow::Result<()> {
     let room = rooms.server.partition(&key(room));
     let room = room.ok_or_else(|| anyhow::anyhow!("the room is not open"))?;
-    #[allow(clippy::panic, reason = "this is what the test is about")]
     room.domain()
         .hand_off(|| panic!("a crash that a test wants"));
     room.domain().flush();
