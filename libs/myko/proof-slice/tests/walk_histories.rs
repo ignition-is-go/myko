@@ -1433,6 +1433,16 @@ impl History {
     /// Whether `who` can know that the chain of `entry` counts: its signer is
     /// on the owner's list, or a statement that `who` holds names it.
     fn counts(&self, who: Who, entry: &Entry) -> Outcome<bool> {
+        self.is_named_by(who, entry, |_| true)
+    }
+
+    /// The same, of the statements that `is_meant` says yes to.
+    fn is_named_by(
+        &self,
+        who: Who,
+        entry: &Entry,
+        is_meant: impl Fn(&Statement) -> bool,
+    ) -> Outcome<bool> {
         let chain = entry.header().chain();
         for writer in self.everyone().into_iter().chain([self.relay, self.lent]) {
             let node = self.w.mesh.node(writer)?;
@@ -1445,7 +1455,7 @@ impl History {
                     .iter()
                     .filter_map(|held| self.made.get(held).and_then(content_of))
                     .any(|content| match content {
-                        Content::Statement(statement) => {
+                        Content::Statement(statement) if is_meant(&statement) => {
                             names(&statement, id)
                                 || match *statement {
                                     Statement::Lending(lending) => lending.node == id,
@@ -1463,10 +1473,11 @@ impl History {
 
     /// Whether `entry` would not be in force at `who` if it were held whole, since
     /// the right of its signer was removed or ended, whether or not its chain
-    /// forked, or since what names its signer is not in force yet. The rules of
-    /// standing say so, of all that `who` holds.
+    /// forked, or since what names its signer is not in force yet, or does not let
+    /// it write. The rules of standing say so, of all that `who` holds.
     ///
-    /// The second is a gap once a node of the owner gave the entry.
+    /// The second is a gap once a node of the owner gave the entry. The third is
+    /// none, whoever gave it.
     fn is_lost(&self, who: Who, entry: &Entry) -> Outcome<bool> {
         let id = entry.header().id();
         let mut set = BTreeMap::new();
@@ -1511,6 +1522,15 @@ impl History {
             Some(Verdict::NotInForce(Lapse::Removed { .. } | Lapse::Expired { .. })) => true,
             // NOTE(ts): an accepted lending waits for the founding of its lender,
             // which can come some replies later.
+            // NOTE(ts): a grant to read names a signer too, and the grant to write
+            // may not have come.
+            Some(Verdict::Pending(Awaiting::Statement(by))) if !set.contains_key(&by) => {
+                let lets_write = |statement: &Statement| match statement {
+                    Statement::Grant(grant) => grant.access.allows(Access::Write),
+                    _ => true,
+                };
+                !self.is_named_by(who, entry, lets_write)?
+            }
             Some(Verdict::Pending(Awaiting::Statement(by)))
                 if !self.vouched.contains(&(who, id)) =>
             {
