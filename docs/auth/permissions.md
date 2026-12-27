@@ -473,6 +473,37 @@ that holds a count. A build that has to give other rows has two ways:
   whatever the report or the history told. Whoever writes the report and the
   query decides that.
 
+#### History of a row
+
+`EntityHistory` and `ctx.entity_history_page()` give the events of a row of a
+protected type to who may read the row now. They give all of them or none.
+Everybody else gets the answer for a row that never was, with a total of 0,
+and no frame when the hidden history grows.
+
+| the row | who gets its history |
+| --- | --- |
+| is stored | who may read the stored row |
+| is deleted | who could read it as it was last stored, under the parents that the stores have now |
+| moved out of the reader's reach | the reader gets nothing any more |
+| moved into the reader's reach | the reader gets all of it, also the events from before |
+
+- The parents count as they are now. When the parent of a deleted row is gone
+  too, a grant on that parent gives nothing. The history then goes to who
+  reads every row of the type.
+- The history and the stores do not take a write at one moment. Until both have
+  it, the row has to be in reach in both. So a history can be hidden for that
+  moment.
+- A history is hidden when this server cannot tell where the row was last: it
+  does not know the type, or it cannot read the last stored state.
+- A page that a report or a query build reads is judged once. The WebSocket
+  answer to `EntityHistory` follows the row and the policy.
+- `committed_history_event()`, `replay_store()` and the history provider of the
+  server give everything. Code that answers a caller from them has to judge.
+
+The stock policy has no scope for `EntityHistory`, since it serves every type.
+`ScopedAuthorizer` refuses it to everybody. An application that offers it does
+so through its own policy.
+
 #### When rights change
 
 One write stores one step: one row, or the rows of a batch. A read that

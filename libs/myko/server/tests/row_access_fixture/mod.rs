@@ -26,6 +26,8 @@ pub type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error +
 pub type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+pub mod history;
+
 pub mod project {
     use myko::prelude::*;
     #[myko_item(securable)]
@@ -334,7 +336,12 @@ pub async fn live_fixture() -> TestResult<(Fixture, Arc<LivePolicy>)> {
 
 /// The fixture behind `provider`, which authenticates with [`Tokens`].
 pub async fn fixture_with(provider: MykoAuthProvider) -> TestResult<Fixture> {
-    let server = Arc::new(MykoServer::builder().build());
+    fixture_on(provider, MykoServer::builder().build()).await
+}
+
+/// The fixture of `server`, which has no rows yet.
+pub async fn fixture_on(provider: MykoAuthProvider, server: MykoServer) -> TestResult<Fixture> {
+    let server = Arc::new(server);
     let ctx = server.ctx();
     for p in ["a", "b"] {
         ctx.set(&RlProject {

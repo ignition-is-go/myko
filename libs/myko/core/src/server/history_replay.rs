@@ -2,7 +2,7 @@
 
 use std::{
     any::Any,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use chrono::{DateTime, Utc};
@@ -10,10 +10,15 @@ use chrono::{DateTime, Utc};
 use crate::{
     common::with_id::{WithId, WithTypedId},
     core::capability::HistoryReading,
-    hyphae::{Cell, CellImmutable, CellMutable, Mutable, Signal, Watchable},
+    hyphae::{Cell, CellImmutable, CellMutable, Mutable, Signal, Watchable, WeakCell},
     item::{AnyItem, Eventable},
-    query::{QueryHandler, QueryWindowBuildArgs, WindowedQuerySnapshot, WindowedQuerySource},
-    server::HandlerRegistry,
+    query::{
+        QueryHandler, QueryWindowBuildArgs, ReadAccess, WindowedQuerySnapshot, WindowedQuerySource,
+    },
+    server::{
+        HandlerRegistry,
+        history_rights::{HistoryReader, Loaded},
+    },
     store::StoreRegistry,
     wire::{MEvent, QueryWindow},
 };
@@ -111,6 +116,10 @@ impl HistoryEntityKey {
 }
 
 /// Live, server-windowed durable history for one entity, newest first.
+///
+/// The history of a row of a protected type goes to who may read the row now.
+/// A deleted row is judged as it was last stored, under the parents that the
+/// stores have now. Everybody else gets the answer for a row that never was.
 #[myko_macros::myko_query(HistoryEvent, export = false)]
 pub struct EntityHistory {
     pub item_type: String,
@@ -137,121 +146,203 @@ impl QueryHandler for EntityHistory {
     ) -> Result<Option<WindowedQuerySource>, String> {
         let key = HistoryEntityKey::new(ctx.query.item_type.clone(), ctx.query.item_id.clone());
         Ok(Some(entity_history_window_source(
-            ctx.query_context,
+            &ctx.query_context,
             key,
             ctx.window,
         )?))
     }
 }
 
-fn refresh_history_window(
-    context: &crate::query::QueryBuildContext,
-    key: &HistoryEntityKey,
-    selection: &Mutex<QueryWindow>,
-    snapshots: &Cell<Arc<WindowedQuerySnapshot>, CellMutable>,
-) -> Result<(), String> {
-    let window = selection
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let page = context.entity_history_page(key, &window)?;
-    let entries = page
-        .events
-        .into_iter()
-        .map(|event| {
-            let id = event.id();
-            let event: Arc<dyn AnyItem> = Arc::new(event);
-            (id, event)
+/// One live page of a history.
+struct HistoryWindow {
+    reader: HistoryReader,
+    state: Mutex<HistoryWindowState>,
+}
+
+struct HistoryWindowState {
+    /// Where the answers go, once the first one is there.
+    out: Option<WeakCell<Arc<WindowedQuerySnapshot>, CellMutable>>,
+    read: ReadAccess,
+    selection: QueryWindow,
+    /// How many reads of the history were started.
+    started: u64,
+    /// The latest started read of those that came back.
+    held: Option<Held>,
+    /// The caller moved the window and has no answer for it yet.
+    owed: bool,
+    /// Whether the last answer was that of a row that never was.
+    empty: bool,
+}
+
+struct Held {
+    started: u64,
+    window: QueryWindow,
+    loaded: Loaded,
+    shown: bool,
+}
+
+impl HistoryWindow {
+    fn lock(&self) -> MutexGuard<'_, HistoryWindowState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Read the page again, at `next` when the caller moved the window. No
+    /// lock is held while the history is read.
+    fn refresh(&self, next: Option<QueryWindow>) -> Result<(), String> {
+        let (started, window, mut read) = {
+            let mut state = self.lock();
+            if let Some(next) = next {
+                state.selection = next;
+                state.owed = true;
+            }
+            state.started = state.started.wrapping_add(1);
+            (state.started, state.selection.clone(), state.read.clone())
+        };
+        let loaded = self.reader.load(&window, &mut read)?;
+        let mut state = self.lock();
+        if state
+            .held
+            .as_ref()
+            .is_none_or(|held| held.started < started)
+        {
+            state.held = Some(Held {
+                started,
+                window,
+                loaded,
+                shown: false,
+            });
+        }
+        drop(state);
+        self.show();
+        Ok(())
+    }
+
+    /// The first answer, in the cell that gets the later ones.
+    fn begin(&self) -> Cell<Arc<WindowedQuerySnapshot>, CellMutable> {
+        let mut state = self.lock();
+        let first = state
+            .answer(&self.reader)
+            .unwrap_or_else(|| WindowedQuerySnapshot {
+                entries: Vec::new(),
+                total_count: 0,
+                window: Some(state.selection.clone()),
+            });
+        let out = Cell::new(Arc::new(first));
+        state.out = Some(out.downgrade());
+        drop(state);
+        out
+    }
+
+    /// Judge the page again and give the answer, if there is a new one.
+    fn show(&self) {
+        let mut state = self.lock();
+        let Some(out) = state.out.as_ref().and_then(WeakCell::upgrade) else {
+            return;
+        };
+        // The state is held until the batch has the answer, so that two
+        // looks answer in the order in which they judged.
+        crate::hyphae::batch(move || {
+            if let Some(answer) = state.answer(&self.reader) {
+                out.set(Arc::new(answer));
+            }
+            drop(state);
+        });
+    }
+}
+
+impl HistoryWindowState {
+    /// The page if the caller may have it, else the page of a row that never
+    /// was. `None` when the caller has that answer already: another one would
+    /// tell that something happened to the row.
+    fn answer(&mut self, reader: &HistoryReader) -> Option<WindowedQuerySnapshot> {
+        let held = self.held.as_mut()?;
+        let page = Some(&held.loaded.page)
+            .filter(|page| page.total_count > 0)
+            .filter(|_| reader.allows(&held.loaded, &mut self.read));
+        let owed = self.owed && held.window == self.selection;
+        let news = if page.is_some() {
+            !held.shown
+        } else {
+            !self.empty
+        };
+        if !owed && !news {
+            return None;
+        }
+        self.owed &= !owed;
+        self.empty = page.is_none();
+        held.shown = page.is_some();
+        Some(WindowedQuerySnapshot {
+            entries: page
+                .into_iter()
+                .flat_map(|page| &page.events)
+                .map(|event| (event.id(), Arc::new(event.clone()) as Arc<dyn AnyItem>))
+                .collect(),
+            total_count: page.map_or(0, |page| page.total_count),
+            window: Some(held.window.clone()),
         })
-        .collect();
-    snapshots.set(Arc::new(WindowedQuerySnapshot {
-        entries,
-        total_count: page.total_count,
-        window: Some(window),
-    }));
-    Ok(())
+    }
 }
 
 fn entity_history_window_source(
-    context: crate::query::QueryBuildContext,
+    context: &crate::query::QueryBuildContext,
     key: HistoryEntityKey,
     initial_window: QueryWindow,
 ) -> Result<WindowedQuerySource, String> {
-    let snapshots = Cell::new(Arc::new(WindowedQuerySnapshot {
-        entries: Vec::new(),
-        total_count: 0,
-        window: Some(initial_window.clone()),
-    }));
-    let selection = Arc::new(Mutex::new(initial_window));
-    let dispatch = Arc::new(Mutex::new(()));
+    let (reader, read) = context.__history_reader(key)?;
+    let places = reader.places(&read);
+    let window = Arc::new(HistoryWindow {
+        reader,
+        state: Mutex::new(HistoryWindowState {
+            out: None,
+            read,
+            selection: initial_window,
+            started: 0,
+            held: None,
+            owed: false,
+            empty: true,
+        }),
+    });
 
-    let snapshots_weak = snapshots.downgrade();
-    let context_for_commits = context.clone();
-    let key_for_commits = key.clone();
-    let selection_for_commits = selection.clone();
-    let dispatch_for_commits = dispatch.clone();
-    let guard = context.committed_history_event().subscribe(move |signal| {
+    let for_commits = window.clone();
+    let commits = context.committed_history_event().subscribe(move |signal| {
         let Signal::Value(committed) = signal else {
             return;
         };
         let Some(committed) = committed.as_ref() else {
             return;
         };
-        if committed.key.item_id != key_for_commits.item_id
-            || !history_storage_types(&key_for_commits.item_type)
+        let reader = &for_commits.reader;
+        if committed.key.item_id != reader.key().item_id
+            || !reader
+                .kinds()
                 .iter()
                 .any(|kind| kind.as_str() == committed.key.item_type.as_ref())
         {
             return;
         }
-        let _dispatch = dispatch_for_commits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(snapshots) = snapshots_weak.upgrade() else {
-            return;
-        };
-        if let Err(error) = refresh_history_window(
-            &context_for_commits,
-            &key_for_commits,
-            &selection_for_commits,
-            &snapshots,
-        ) {
+        if let Err(error) = for_commits.refresh(None) {
             tracing::warn!(%error, "could not refresh entity history window");
         }
     });
-    snapshots.own(guard);
-
-    {
-        let _dispatch = dispatch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        refresh_history_window(&context, &key, &selection, &snapshots)?;
+    let moves: Vec<_> = places
+        .iter()
+        .map(|place| {
+            let for_moves = window.clone();
+            place.noted().subscribe(move |_| for_moves.show())
+        })
+        .collect();
+    window.refresh(None)?;
+    let snapshots = window.begin();
+    snapshots.own(commits);
+    for moved in moves {
+        snapshots.own(moved);
     }
 
-    let snapshots_for_window = snapshots.downgrade();
-    let context_for_window = context;
-    let key_for_window = key;
-    let selection_for_window = selection;
-    let dispatch_for_window = dispatch;
     let set_window = move |next: Option<QueryWindow>| {
         let Some(next) = next else {
             return;
         };
-        let _dispatch = dispatch_for_window
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *selection_for_window
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
-        let Some(snapshots) = snapshots_for_window.upgrade() else {
-            return;
-        };
-        if let Err(error) = refresh_history_window(
-            &context_for_window,
-            &key_for_window,
-            &selection_for_window,
-            &snapshots,
-        ) {
+        if let Err(error) = window.refresh(Some(next)) {
             tracing::warn!(%error, "could not move entity history window");
         }
     };
@@ -573,7 +664,7 @@ mod tests {
         ]));
         let key = HistoryEntityKey::new("TestEntity", "entity-1");
         let source = entity_history_window_source(
-            query_context(provider.clone()),
+            &query_context(provider.clone()),
             key.clone(),
             QueryWindow {
                 offset: 0,

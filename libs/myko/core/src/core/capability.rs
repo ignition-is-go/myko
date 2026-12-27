@@ -604,8 +604,9 @@ pub trait PeerAccess: ServerScoped {
 /// builders can read history without gaining access to command or event
 /// publishing facilities on the full server context.
 ///
-/// The history has rows as they were, and rows that are gone, and nothing
-/// judges them for the caller. So a query build that reads it can pick stored
+/// The history has rows as they were, and rows that are gone. A page is judged
+/// once for the caller, and an answer that holds it does not follow the row
+/// when the row moves. So a query build that reads it can pick stored
 /// rows of a protected type, and it cannot change them or make up its own.
 /// Such a row goes out only while the caller may read the stored row and the
 /// two are equal. A build that has to give other rows reads through
@@ -615,7 +616,15 @@ pub trait HistoryReading: sealed::Sealed {
     #[doc(hidden)]
     fn __history_replay(&self) -> Option<&Arc<dyn crate::server::HistoryReplayProvider>>;
 
-    /// Read one durable-history window for an entity, newest first.
+    #[doc(hidden)]
+    fn __history_reader(
+        &self,
+        key: crate::server::HistoryEntityKey,
+    ) -> Result<(crate::server::HistoryReader, crate::query::ReadAccess), String>;
+
+    /// Read one durable-history window for an entity, newest first. A request
+    /// that may not read the row gets the page of a row that never was, as
+    /// [`EntityHistory`](crate::query::EntityHistory) gives it.
     ///
     /// # Errors
     ///
@@ -626,10 +635,8 @@ pub trait HistoryReading: sealed::Sealed {
         key: &crate::server::HistoryEntityKey,
         window: &crate::wire::QueryWindow,
     ) -> Result<crate::server::HistoryPage, String> {
-        let provider = self
-            .__history_replay()
-            .ok_or_else(|| "No history replay provider configured".to_string())?;
-        crate::server::aside(|| provider.entity_history_page(key, window))
+        let (reader, mut read) = self.__history_reader(key.clone())?;
+        reader.page(window, &mut read)
     }
 
     /// Stream cell for committed history rows observed by the backend.
