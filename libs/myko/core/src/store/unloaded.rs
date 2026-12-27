@@ -43,7 +43,7 @@ pub struct Unloaded {
 /// or removes the row.
 const fn outlasts_a_write(why: &NotLoaded) -> bool {
     match why {
-        NotLoaded::Held | NotLoaded::Unregistered => true,
+        NotLoaded::Held | NotLoaded::Unregistered | NotLoaded::Transient => true,
         NotLoaded::Undecodable(_) | NotLoaded::Partitioned => false,
     }
 }

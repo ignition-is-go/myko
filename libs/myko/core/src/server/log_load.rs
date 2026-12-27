@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use super::MykoServerContext;
 use crate::{
-    core::item::AnyItem,
+    core::item::{AnyItem, TypeKind, type_kind},
     wire::{MEvent, MEventType},
 };
 
@@ -32,6 +32,9 @@ pub struct LoadSummary {
     /// Rows no open partition takes yet, by type. They are kept, outside
     /// every partition, and land when one opens that takes them.
     pub held: BTreeMap<Arc<str>, usize>,
+    /// Rows of transient types, by type. An earlier build stored them, and
+    /// they stay in the log.
+    pub transient: BTreeMap<Arc<str>, usize>,
 }
 
 impl std::fmt::Display for LoadSummary {
@@ -53,6 +56,13 @@ impl std::fmt::Display for LoadSummary {
                 list(&self.unreadable)
             )?;
         }
+        if !self.transient.is_empty() {
+            write!(
+                f,
+                "; of transient types, left in the log: {}",
+                list(&self.transient)
+            )?;
+        }
         Ok(())
     }
 }
@@ -70,6 +80,8 @@ pub enum NotLoaded {
     /// Another node wrote the row, and its type lives in partitions here,
     /// where such rows are not shown.
     Partitioned,
+    /// The type is transient. An earlier build stored the row.
+    Transient,
 }
 
 /// A snapshot being loaded into a context. Push every row, then
@@ -109,6 +121,17 @@ impl LogLoad {
     pub fn try_push(&mut self, event: &MEvent) -> Result<(), NotLoaded> {
         if event.change_type != MEventType::SET {
             return Ok(());
+        }
+        // NOTE(ts): not recorded as a row that exists. For the server it does
+        // not: its source makes it again, and an ensured one is created again.
+        if type_kind(&event.item_type) == TypeKind::Transient {
+            let count = self
+                .summary
+                .transient
+                .entry(Arc::clone(&event.item_type))
+                .or_default();
+            *count = count.saturating_add(1);
+            return Err(NotLoaded::Transient);
         }
         let item = self.ctx.try_parse_logged(event).inspect_err(|why| {
             // A row that names no id is recorded all the same: a parent like

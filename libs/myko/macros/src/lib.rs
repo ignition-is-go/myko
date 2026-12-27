@@ -15,6 +15,7 @@ mod command;
 mod graph;
 mod index;
 mod item;
+mod kind;
 mod message_events;
 mod operation_contract;
 mod permission;
@@ -579,6 +580,10 @@ pub fn myko_non_hash_cache_key(_attr: TokenStream, input: TokenStream) -> TokenS
 ///     pub internal_id: String,  // not searchable
 /// }
 /// ```
+///
+/// ## Which rows leave the node
+/// `#[myko_item(shared(root))]`, `shared(below = field)`, `local` or
+/// `transient`. A type that says nothing is local. See `myko::item::kind`.
 ///
 /// ## Row access
 /// `#[myko_item(securable)]` lets grants attach to rows of this type; rows

@@ -124,10 +124,12 @@ fn item_registry_index() -> &'static ItemIndex {
     })
 }
 
-/// Check wire entity names before starting a client or server.
+/// Check wire entity names and the kinds of types before starting a client or
+/// server.
 ///
 /// # Errors
-/// Reports every duplicate name and its declaring modules.
+/// Reports every duplicate name and its declaring modules, and what
+/// [`validate_type_kinds`](super::validate_type_kinds) refuses.
 pub fn validate_item_registrations() -> anyhow::Result<()> {
     let conflicts = &item_registry_index().conflicts;
     if !conflicts.is_empty() {
@@ -138,7 +140,7 @@ pub fn validate_item_registrations() -> anyhow::Result<()> {
             .join("\n");
         anyhow::bail!("{details}");
     }
-    Ok(())
+    super::validate_type_kinds()
 }
 
 #[track_caller]
@@ -326,6 +328,11 @@ pub trait Eventable:
 
     /// Whether this item owns entity permission scopes. Computed view rows opt out.
     const HAS_ENTITY_PERMISSIONS: bool = true;
+
+    /// The root type that a shared type is under. A shared type asks its parent
+    /// for it, so a path that ends at no root does not compile. `None` for a
+    /// type that is not shared, see [`kind`](super::kind).
+    const SHARED_ROOT: Option<&'static str> = None;
 
     /// Back-compat helper for generic call sites that still expect a function.
     #[must_use]

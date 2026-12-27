@@ -588,7 +588,7 @@ impl Persister for BlackholePersister {
 
 /// Resolves persisters by entity type using:
 /// 1) per-entity override
-/// 2) default persister
+/// 2) default persister, for a type that is not transient
 #[derive(Default, Clone)]
 pub struct PersisterRouter {
     default: Option<Arc<dyn Persister>>,
@@ -609,10 +609,11 @@ impl PersisterRouter {
     /// Resolve the persister for an entity type.
     #[must_use]
     pub fn resolve(&self, entity_type: &str) -> Option<Arc<dyn Persister>> {
-        self.overrides
-            .get(entity_type)
-            .cloned()
-            .or_else(|| self.default.clone())
+        self.overrides.get(entity_type).cloned().or_else(|| {
+            (crate::item::type_kind(entity_type) != crate::item::TypeKind::Transient)
+                .then(|| self.default.clone())
+                .flatten()
+        })
     }
 
     /// The stores that an answer waits for.

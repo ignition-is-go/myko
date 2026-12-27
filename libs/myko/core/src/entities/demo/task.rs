@@ -2,7 +2,7 @@ use super::status::{DemoStatus, DemoStatusId, GetDemoStatusById};
 use crate::prelude::*;
 
 /// A small canonical entity used by client integration demos.
-#[myko_item]
+#[myko_item(local)]
 #[derive(Eq)]
 #[myko_external(SET, DEL)]
 pub struct DemoTask {

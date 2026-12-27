@@ -20,6 +20,8 @@ pub struct ItemArgs {
     pub reads: Vec<crate::stored::Reads>,
     /// The names its rows were under before.
     pub was: Vec<crate::stored::Was>,
+    /// Which rows leave the node.
+    pub kind: Option<crate::kind::Kind>,
 }
 
 impl Parse for ItemArgs {
@@ -30,6 +32,19 @@ impl Parse for ItemArgs {
             let ident: syn::Ident = input.parse()?;
             if ident == "securable" {
                 args.securable = true;
+                if !input.is_empty() {
+                    input.parse::<Token![,]>()?;
+                }
+                continue;
+            }
+            if crate::kind::Kind::is_named(&ident) {
+                let kind = crate::kind::Kind::parse(&ident, input)?;
+                if args.kind.replace(kind).is_some() {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        "a type is of one kind: `shared(..)`, `local` or `transient`",
+                    ));
+                }
                 if !input.is_empty() {
                     input.parse::<Token![,]>()?;
                 }
@@ -635,6 +650,7 @@ struct PreparedItem {
     partial_eq_impl: TokenStream,
     post_deserialize: Option<TokenStream>,
     ingest_registration: Option<TokenStream>,
+    kind: crate::kind::Stated,
 }
 
 fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> syn::Result<PreparedItem> {
@@ -645,6 +661,10 @@ fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> syn::Result<Pr
     let id_type_ident = format_ident!("{}Id", name_str);
     let ctx = DeriveCtx::new();
     let krate = &ctx.krate;
+    let kind = args.kind.as_ref().map_or_else(
+        || Ok(crate::kind::Stated::default()),
+        |kind| kind.expand(&name, &relationships, args.undoable, krate),
+    )?;
     let serde_path = &ctx.serde_path;
     let ingest_registration = args.ingest_buffer_ms.map(|window_ms| quote! {
         #krate::submit! {
@@ -725,6 +745,7 @@ fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> syn::Result<Pr
     });
     Ok(PreparedItem {
         undoable: args.undoable,
+        kind,
         input_struct,
         relationships,
         setters,
@@ -828,6 +849,7 @@ fn generate_id_type(name: &syn::Ident, id: &syn::Ident, ctx: &DeriveCtx) -> Toke
 
 struct ItemExpansion {
     undoable: bool,
+    kind: crate::kind::Stated,
     name: syn::Ident,
     name_str: String,
     id_type_ident: syn::Ident,
@@ -846,6 +868,7 @@ struct ItemExpansion {
 fn expand_item(input: ItemExpansion) -> TokenStream {
     let ItemExpansion {
         undoable,
+        kind,
         name,
         name_str,
         id_type_ident,
@@ -861,6 +884,10 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
         generated_items,
     } = input;
     let krate = &ctx.krate;
+    let crate::kind::Stated {
+        shared_root,
+        registration: kind_registration,
+    } = kind;
     let id_type = generate_id_type(&name, &id_type_ident, &ctx);
     let undo_registration = undoable.then(|| {
         quote! {
@@ -898,9 +925,11 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
         #krate::submit! { #krate::auth::EntityScopeRegistration { entity_type: #name_str } }
         #ingest_registration
         #undo_registration
+        #kind_registration
 
         impl #krate::item::Eventable for #name {
             const ENTITY_NAME_STATIC: &'static str = #name_str;
+            #shared_root
         }
         impl #krate::prelude::AnyItem for #name {
             fn as_any(&self) -> &dyn std::any::Any { self }
@@ -1022,6 +1051,7 @@ fn expand_prepared_item(
 ) -> TokenStream {
     let PreparedItem {
         undoable,
+        kind,
         input_struct,
         relationships: rel_info,
         setters: setter_fields,
@@ -1195,6 +1225,7 @@ fn expand_prepared_item(
     let server_owned_impls = generate_server_owned_impls(&rel_info, krate);
     expand_item(ItemExpansion {
         undoable,
+        kind,
         name: name.clone(),
         name_str,
         id_type_ident,

@@ -17,7 +17,7 @@ use std::{
 use myko::{
     entities::undo::{UndoListChange, UndoPreviewInput},
     identity::UserId,
-    item::{item_origin, item_origin_conflicts, registered_entity_types},
+    item::{TypeKind, item_origin, item_origin_conflicts, registered_entity_types, type_kind},
     server::{
         CheckedPersistError, DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider,
         InterruptedCommand, InterruptedDelete, LogLoad, NotLoaded, NotStored, Operation,
@@ -250,6 +250,13 @@ pub struct Status {
     /// exactly, by type. Empty until a server has loaded
     /// the rows.
     pub held: BTreeMap<String, u64>,
+    /// Rows left in the journal because their type is transient now, by type.
+    /// An earlier build stored them. Empty until a server has loaded the rows.
+    pub transient: BTreeMap<String, u64>,
+    /// Rows of types that say they are shared, by type. This store keeps them
+    /// under the private root of the node, so no row of them is shared. Empty
+    /// until a server has loaded the rows.
+    pub not_shared: BTreeMap<String, u64>,
     /// Rows that hold a collision, by type, as the last load found them.
     /// Empty until a server has loaded the rows.
     pub collisions: BTreeMap<String, u64>,
@@ -401,6 +408,8 @@ struct Left {
     unregistered: BTreeMap<String, u64>,
     undecodable: BTreeMap<String, u64>,
     collisions: BTreeMap<String, u64>,
+    transient: BTreeMap<String, u64>,
+    not_shared: BTreeMap<String, u64>,
 }
 
 enum Life {
@@ -1383,7 +1392,8 @@ impl NodeStore {
         self.node
     }
 
-    /// The one owner every row sits under.
+    /// The private root of the node, which every row sits under. No peer is
+    /// told of it.
     #[must_use]
     pub const fn owner(&self) -> PrincipalId {
         self.owner
@@ -1426,6 +1436,8 @@ impl NodeStore {
             unregistered: left.unregistered,
             undecodable: left.undecodable,
             collisions: left.collisions,
+            transient: left.transient,
+            not_shared: left.not_shared,
         }
     }
 
@@ -1570,6 +1582,8 @@ impl DurableStore for NodeStore {
         let mut newer: BTreeMap<String, u64> = BTreeMap::new();
         let mut undecodable: BTreeMap<String, Undecodable> = BTreeMap::new();
         let mut collisions: BTreeMap<String, CollidedRows> = BTreeMap::new();
+        let mut transient: BTreeMap<String, u64> = BTreeMap::new();
+        let mut not_shared: BTreeMap<String, u64> = BTreeMap::new();
         for held in &held {
             let Held {
                 ty,
@@ -1588,11 +1602,21 @@ impl DurableStore for NodeStore {
             let Some(row) = row else {
                 continue;
             };
+            let kind = type_kind(&ty.name);
             let outcome = match row {
                 Ok(event) => load.try_push(event),
+                Err(NotLoaded::Undecodable(_)) if kind == TypeKind::Transient => {
+                    Err(NotLoaded::Transient)
+                }
                 Err(why) => Err(why.clone()),
             };
-            if let Err(why) = &outcome {
+            if outcome.is_ok() && matches!(kind, TypeKind::Shared(_)) {
+                let count = not_shared.entry(ty.to_string()).or_default();
+                *count = count.saturating_add(1);
+            }
+            if let Err(why) = &outcome
+                && *why != NotLoaded::Transient
+            {
                 load.leave(&ty.name, id, why);
                 if let Some(now) = now {
                     // Rows name their parent by its type's name now.
@@ -1602,6 +1626,10 @@ impl DurableStore for NodeStore {
             match outcome {
                 // A load has a place for rows of partitioned types.
                 Ok(()) | Err(NotLoaded::Partitioned) => {}
+                Err(NotLoaded::Transient) => {
+                    let count = transient.entry(ty.to_string()).or_default();
+                    *count = count.saturating_add(1);
+                }
                 Err(NotLoaded::Held) => {
                     let count = kept.entry(ty.to_string()).or_default();
                     *count = count.saturating_add(1);
@@ -1635,8 +1663,10 @@ impl DurableStore for NodeStore {
             }
         }
         log_left(&kept, &unregistered, &undecodable, &collisions);
+        log_kinds(&transient, &not_shared);
         let not_loaded = not_known(&newer)
             .into_iter()
+            .chain(now_transient(&transient))
             .chain(not_decoded(&undecodable));
         self.persister.limits.loaded(not_loaded.collect());
         *self.left.lock().unwrap_or_else(PoisonError::into_inner) = Left {
@@ -1650,6 +1680,8 @@ impl DurableStore for NodeStore {
                 .into_iter()
                 .map(|(ty, found)| (ty, found.count))
                 .collect(),
+            transient,
+            not_shared,
         };
         Ok(())
     }
@@ -1714,6 +1746,39 @@ fn not_decoded(undecodable: &BTreeMap<String, Undecodable>) -> Option<String> {
             rows.join(", ")
         )
     })
+}
+
+/// What the health says of rows that an earlier build stored, of types that
+/// are transient now.
+fn now_transient(transient: &BTreeMap<String, u64>) -> Option<String> {
+    let rows: Vec<_> = transient
+        .iter()
+        .map(|(ty, rows)| format!("{rows} of {ty}"))
+        .collect();
+    (!rows.is_empty()).then(|| {
+        format!(
+            "an earlier build stored rows of types that are transient now. They stay in the store              as they are, and the server does not have them: {}. Make the type local to have them",
+            rows.join(", ")
+        )
+    })
+}
+
+/// Logs what the kinds of types mean for the rows that are stored.
+fn log_kinds(transient: &BTreeMap<String, u64>, not_shared: &BTreeMap<String, u64>) {
+    for (ty, rows) in transient {
+        tracing::warn!(
+            r#type = %ty,
+            rows,
+            "the type is transient and an earlier build stored rows of it; they were not loaded              and stay in the journal"
+        );
+    }
+    for (ty, rows) in not_shared {
+        tracing::info!(
+            r#type = %ty,
+            rows,
+            "the type says that it is shared; these rows are under the private root of this              node and are not shared"
+        );
+    }
 }
 
 /// Logs what the server did not get, and what collides.
@@ -2006,6 +2071,9 @@ impl NodePersister {
         let Some(origin) = item_origin(&event.item_type) else {
             return Err(self.refuse(event, NO_ORIGIN.to_owned()));
         };
+        if type_kind(&event.item_type) == TypeKind::Transient {
+            return Err(self.refuse(event, TRANSIENT.to_owned()));
+        }
         if let Some(why) = self.held.get(origin.package) {
             return Err(self.refuse(event, why.clone()));
         }
@@ -2041,8 +2109,16 @@ impl NodePersister {
 const NO_ORIGIN: &str = "the type does not say which package defines it, so its entries cannot \
                          name it. Define it with #[myko_item].";
 
+/// Why a transient type is refused. A server hands no write of one to its
+/// default store, so only an override for the type brings it here.
+const TRANSIENT: &str = "the type is transient, and this store would keep its rows. Remove the \
+                         persister override, or make the type local.";
+
 impl Persister for NodePersister {
     fn refuses_type(&self, entity_type: &str) -> Option<String> {
+        if type_kind(entity_type) == TypeKind::Transient {
+            return Some(TRANSIENT.to_owned());
+        }
         item_origin(entity_type)
             .is_none()
             .then(|| NO_ORIGIN.to_owned())
@@ -2639,8 +2715,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
         ))
     }
 
-    /// The root a row sits under. Every row sits under the one owner for
-    /// now. A row that belongs to a project will sit under that project.
+    /// The root a row sits under. Every row sits under the private root for
+    /// now, also one of a type that says it is shared.
+    // NOTE(ts): the index, undo and the notes of forms order entries by their
+    // number in one chain, and each root has a chain of its own. The journal
+    // keeps no order between two chains, so a second root has to wait for one.
     const fn root_of(&self, _ty: &TypeName, _id: &str) -> Root {
         Root::Principal(self.owner)
     }

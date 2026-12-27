@@ -12,7 +12,7 @@ use crate::{
     server::client_registry,
 };
 
-#[myko_item]
+#[myko_item(local)]
 #[derive(Eq)]
 pub struct Client {
     #[belongs_to(Server)]

@@ -180,12 +180,13 @@
 //!
 //! - No saga cursor is kept.
 //! - Nothing is sent to another node, and no grant is written or checked.
-//! - Every row sits under one owner, founded at the first start.
+//! - Every row sits under one owner, founded at the first start. It is the
+//!   private root of the node. A row of a type that says it is shared (see
+//!   `myko::item::kind`) sits there too, so it is not shared yet. The start
+//!   logs these rows, and [`Status::not_shared`] counts them.
 //! - Undo, history and replay refuse on a journal that holds the chain of
 //!   another node. [`reversal`] has the rules for several chains, and no
 //!   server uses them yet.
-//! - Every type is written to the chain. A type meant to be transient is
-//!   not told apart.
 
 #![forbid(unsafe_code)]
 

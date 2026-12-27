@@ -73,7 +73,7 @@ mod authority {
     /// The one row per policy: its revision, and who made the latest edit and
     /// why. Every record is its own row. A row stored by 7.12 or earlier also
     /// carries a `document` field, which is not read.
-    #[myko::myko_item]
+    #[myko::myko_item(local)]
     pub struct PermissionAuthority {
         pub revision: u64,
         pub change_id: String,
@@ -98,7 +98,7 @@ mod principal {
     use super::{PermissionAuthority, PermissionAuthorityId, PermissionPrincipalKind};
     use myko::prelude::*;
 
-    #[myko::myko_item]
+    #[myko::myko_item(local)]
     pub struct PermissionPrincipal {
         #[belongs_to(PermissionAuthority)]
         pub authority_id: PermissionAuthorityId,
@@ -120,7 +120,7 @@ mod group {
     use myko::prelude::*;
 
     #[deprecated(note = "roles are the only grouping; bind roles to principals instead")]
-    #[myko::myko_item]
+    #[myko::myko_item(local)]
     pub struct PermissionGroup {
         #[belongs_to(PermissionAuthority)]
         pub authority_id: PermissionAuthorityId,
@@ -138,7 +138,7 @@ mod membership {
     use myko::prelude::*;
 
     #[deprecated(note = "roles are the only grouping; bind roles to principals instead")]
-    #[myko::myko_item]
+    #[myko::myko_item(local)]
     pub struct PermissionMembership {
         #[belongs_to(PermissionAuthority)]
         pub authority_id: PermissionAuthorityId,
@@ -152,7 +152,7 @@ mod role {
     use super::{PermissionAuthority, PermissionAuthorityId, PermissionRule};
     use myko::prelude::*;
 
-    #[myko::myko_item]
+    #[myko::myko_item(local)]
     pub struct PermissionRole {
         #[belongs_to(PermissionAuthority)]
         pub authority_id: PermissionAuthorityId,
@@ -167,7 +167,7 @@ mod binding {
     use super::{PermissionAuthority, PermissionAuthorityId, PermissionGrantee, PermissionRoleId};
     use myko::prelude::*;
 
-    #[myko::myko_item]
+    #[myko::myko_item(local)]
     pub struct PermissionRoleBinding {
         #[belongs_to(PermissionAuthority)]
         pub authority_id: PermissionAuthorityId,
@@ -181,7 +181,7 @@ mod permission_override {
     use super::{PermissionAuthority, PermissionAuthorityId, PermissionGrantee, PermissionRule};
     use myko::prelude::*;
 
-    #[myko::myko_item]
+    #[myko::myko_item(local)]
     pub struct PermissionOverride {
         #[belongs_to(PermissionAuthority)]
         pub authority_id: PermissionAuthorityId,
@@ -212,7 +212,7 @@ mod grant {
 
     /// Scopes allowed to one subject on one securable row and every row
     /// beneath it. At most one per (resource, subject).
-    #[myko::myko_item]
+    #[myko::myko_item(local)]
     pub struct PermissionGrant {
         #[belongs_to(PermissionAuthority)]
         pub authority_id: PermissionAuthorityId,
@@ -271,7 +271,7 @@ mod role_rule {
 
     /// Grants a role to every caller whose token carries a verified email
     /// that `email` matches.
-    #[myko::myko_item]
+    #[myko::myko_item(local)]
     pub struct PermissionRoleRule {
         #[belongs_to(PermissionAuthority)]
         pub authority_id: PermissionAuthorityId,
