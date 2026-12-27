@@ -231,9 +231,7 @@ impl Watchers {
     fn tell(&self, rows: &[Arc<str>], moved: bool) {
         // Its own statement, so that the lock is let go before the first look.
         let told = lock(&self.held).to_tell(rows, moved);
-        for (answer, rows) in told {
-            answer.look_at(&rows);
-        }
+        each_apart(told, |(answer, rows)| answer.look_at(&rows));
     }
 
     /// Have every answer look at every row that it holds.
@@ -244,9 +242,7 @@ impl Watchers {
             .filter(|(told, _)| moved || *told == Told::Changes)
             .filter_map(|(_, answer)| answer.upgrade())
             .collect();
-        for answer in told {
-            answer.look_at_all();
-        }
+        each_apart(told, |answer| answer.look_at_all());
     }
 
     /// A new answer, which holds no row yet.
@@ -328,6 +324,20 @@ impl Watchers {
         readers.insert(partition, Arc::downgrade(&reader));
         drop(readers);
         Some(reader)
+    }
+}
+
+/// Tell each of `answers`, also when one before it panicked, as the rule of a
+/// row can. Else the answers of other readers would keep what the change took
+/// from them. The first panic goes on once all are told.
+fn each_apart<T>(answers: Vec<T>, tell: impl Fn(T)) {
+    let mut first = None;
+    for answer in answers {
+        let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tell(answer)));
+        first = first.or(told.err());
+    }
+    if let Some(panic) = first {
+        std::panic::resume_unwind(panic);
     }
 }
 

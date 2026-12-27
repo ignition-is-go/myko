@@ -332,7 +332,14 @@ const SLOW: &str = "slow";
 /// Whether the rule of [`SLOW`] is at the slip `a`, and whether it may end.
 static AT: (Mutex<(bool, bool)>, Condvar) = (Mutex::new((false, false)), Condvar::new());
 
+/// Its rule fails for a slip with the text `fail`.
+const FAILING: &str = "failing";
+
 fn slip_rule(row: &ShSlip, _: EntityAction, who: &Who) -> bool {
+    assert!(
+        &*who.principal != FAILING || row.text != "fail",
+        "the rule failed"
+    );
     if &*who.principal == SLOW && row.text == "wait" {
         let mut at = AT.0.lock().unwrap();
         at.0 = true;
@@ -350,14 +357,18 @@ fn slip(id: &str, text: &str) -> ShSlip {
     }
 }
 
-fn reads_slips(ctx: &MykoServerContext, who: &str) -> ReportContext {
-    let read = Capability::new(vec![EntityScope {
-        entity_type: "ShSlip",
-        action: EntityAction::Read,
-    }]);
-    let team = ResourceRef {
-        entity_type: "VrTeam",
-        id: "t0".into(),
+/// A reader of the slips under each of `teams`.
+fn reads_slips(ctx: &MykoServerContext, who: &str, teams: &[&str]) -> ReportContext {
+    let grant = |team: &&str| {
+        let team = ResourceRef {
+            entity_type: "VrTeam",
+            id: (*team).into(),
+        };
+        let read = Capability::new(vec![EntityScope {
+            entity_type: "ShSlip",
+            action: EntityAction::Read,
+        }]);
+        (team, SubjectRef::Principal(who.to_owned().into()), read)
     };
     let access = Access::compile(
         Who {
@@ -365,7 +376,7 @@ fn reads_slips(ctx: &MykoServerContext, who: &str) -> ReportContext {
             roles: Arc::from([]),
         },
         [],
-        [(team, SubjectRef::Principal(who.to_owned().into()), read)],
+        teams.iter().map(grant),
     );
     context_under(ctx, who, Arc::new(Moving::new(access)))
 }
@@ -390,18 +401,19 @@ fn a_rule_that_takes_long_holds_up_nobody_else() {
             .collect()
     };
     std::thread::scope(|scope| {
-        let waits = scope.spawn(|| texts(&reads_slips(&ctx, SLOW).query_map_untyped(by_id("a"))));
+        let waits =
+            scope.spawn(|| texts(&reads_slips(&ctx, SLOW, &["t0"]).query_map_untyped(by_id("a"))));
         let at = AT.0.lock().unwrap();
         drop(AT.1.wait_while(at, |at| !at.0).unwrap());
         let (done, others) = mpsc::channel();
         scope.spawn(|| {
             let done = done;
-            let other = reads_slips(&ctx, "other");
+            let other = reads_slips(&ctx, "other", &["t0"]);
             let (a, b) = (
                 other.query_map_untyped(by_id("a")),
                 other.query_map_untyped(by_id("b")),
             );
-            let same = reads_slips(&ctx, SLOW).query_map_untyped(by_id("b"));
+            let same = reads_slips(&ctx, SLOW, &["t0"]).query_map_untyped(by_id("b"));
             ctx.set(&slip("b", "1")).unwrap();
             let _ = done.send([texts(&a), texts(&b), texts(&same)]);
         });
@@ -414,4 +426,60 @@ fn a_rule_that_takes_long_holds_up_nobody_else() {
         );
         assert_eq!(waits.join().unwrap(), ["wait"]);
     });
+}
+
+/// The rule of one reader panics when a change is told. The answers of the
+/// others are told all the same: they lose a row that they may not read any
+/// more, and they get the row as it is now.
+#[test]
+fn a_rule_that_panics_keeps_no_change_from_the_others() {
+    let _alone = alone();
+    let (_server, ctx) = world();
+    let rows = [slip("a", "0"), slip("b", "0")];
+    ctx.batch_set(&rows).unwrap();
+    Domain::root().flush();
+    let by_id = |who: &str, teams: &[&str]| {
+        let ids = vec!["a".into(), "b".into()];
+        reads_slips(&ctx, who, teams).query_map_untyped(GetShSlipsByIds { ids })
+    };
+    let first: Vec<_> = (0..4)
+        .map(|n| by_id(&format!("first{n}"), &["t0"]))
+        .collect();
+    // More than one, since the answers are told in no order.
+    let _failing = [
+        &["t0", "t1"][..],
+        &["t0", "t1", "t2"],
+        &["t0", "t1", "none"],
+    ]
+    .map(|teams| by_id(FAILING, teams));
+    let last: Vec<_> = (0..4)
+        .map(|n| by_id(&format!("last{n}"), &["t0"]))
+        .collect();
+    let texts = |map: &FilteredCellMap| -> Vec<serde_json::Value> {
+        let rows = map.snapshot();
+        rows.iter()
+            .map(|(_, row)| row.to_value()["text"].clone())
+            .collect()
+    };
+    let change = |change: &dyn Fn()| {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            change();
+            Domain::root().flush();
+        }));
+        assert!(ran.is_err(), "the rule did not fail");
+    };
+    change(&|| {
+        let _ = ctx.batch_set(&[slip("a", "fail"), slip("b", "fail")]);
+    });
+    for answer in first.iter().chain(&last) {
+        assert_eq!(texts(answer), ["fail", "fail"]);
+    }
+    // Their dir goes to a team that only the failing reader has a grant on,
+    // so its rule is asked again.
+    change(&|| {
+        let _ = ctx.set(&dir(0, 1));
+    });
+    for answer in first.iter().chain(&last) {
+        assert!(texts(answer).is_empty(), "a row was kept");
+    }
 }
