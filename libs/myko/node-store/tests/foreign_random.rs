@@ -79,7 +79,7 @@ impl Draws {
     }
 
     fn below(&mut self, bound: usize) -> usize {
-        usize::try_from((self.next() >> 8) % bound as u64).unwrap()
+        usize::try_from((self.next() >> 8) % u64::try_from(bound).unwrap()).unwrap()
     }
 
     fn one_in(&mut self, bound: usize) -> bool {
@@ -388,7 +388,7 @@ fn play(seed: u64, told: &mut BTreeSet<&'static str>) {
     let (mut site, peer, shared) = shared_with_a_peer(&format!("fr-one-{seed}"));
     let mut twin = Site::new(&format!("fr-two-{seed}"));
     twin.run("ann", "t-draft", |run| {
-        run.emit_set(&draft("d", "mine")).unwrap()
+        run.emit_set(&draft("d", "mine")).unwrap();
     });
     furnish(&site);
     furnish(&twin);
@@ -505,7 +505,7 @@ const fn kind_of(verdict: &Verdict) -> &'static str {
 #[test]
 fn nothing_that_is_received_changes_what_is_this_stores_alone() {
     let first = number("MYKO_NODE_STORE_FOREIGN_SEED", 1);
-    let count = number("MYKO_NODE_STORE_FOREIGN_HISTORIES", 12);
+    let count = number("MYKO_NODE_STORE_FOREIGN_HISTORIES", 60);
     let mut told = BTreeSet::new();
     for seed in first..first + count {
         let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -519,7 +519,7 @@ fn nothing_that_is_received_changes_what_is_this_stores_alone() {
     println!("{count} histories: {told:?}");
     for kind in ["accepted", "duplicate", "forked", "pending", "refused"] {
         assert!(
-            count < 12 || told.contains(kind),
+            count < 60 || told.contains(kind),
             "nothing was {kind}: {told:?}"
         );
     }

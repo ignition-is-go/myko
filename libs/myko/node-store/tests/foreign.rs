@@ -373,9 +373,7 @@ fn a_root_at_a_later_level_closes_its_own_rows_only() {
     });
     // The build of the other person raises the level with a decision.
     let mut other = other.restarted(reading(ours.major + 2));
-    let raises = [(ours.package.clone(), ours.major + 2)]
-        .into_iter()
-        .collect();
+    let raises = std::iter::once((ours.package.clone(), ours.major + 2)).collect();
     let (levels, version) = other.node.draft_levels(root, &raises).unwrap();
     let decided = other.node.decide(root, Motion::from(&levels), version);
     drop(decided.unwrap());

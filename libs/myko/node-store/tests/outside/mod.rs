@@ -2,6 +2,7 @@
 //! disk is in memory, a peer that may write in a shared root, and a stranger
 //! that signs what it likes.
 #![allow(dead_code, reason = "each test file uses a part of it")]
+#![allow(clippy::indexing_slicing, reason = "a test that finds nothing fails")]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -259,7 +260,7 @@ impl Site {
         self.server = Some(server);
     }
 
-    pub fn store(&self) -> &Arc<NodeStore> {
+    pub const fn store(&self) -> &Arc<NodeStore> {
         self.store.as_ref().unwrap()
     }
 
@@ -667,7 +668,7 @@ impl Stranger {
         let change = Change {
             writer: NodeId::of_first_key(&self.key.public()),
             made_for: owner,
-            by: self.by.clone(),
+            by: self.by,
             group: Group([1; 16]),
             origin: None,
             ty,

@@ -99,6 +99,10 @@ pub enum Parent {
 }
 
 /// One change as this module takes it.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "four things that an entry says, none of which follows from another"
+)]
 pub struct Said {
     pub entry: EntryId,
     pub at: u64,

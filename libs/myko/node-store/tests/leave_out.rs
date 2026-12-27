@@ -30,7 +30,7 @@ fn an_entry_that_is_left_out_shows_nothing_until_it_is_taken_in_again() {
     let root = Root::Principal(peer.person());
     let origin = here("Draft");
     common::raise(&mut peer.node, root, &origin.package, origin.major);
-    let mut write = |peer: &mut Peer, name: &str| {
+    let write = |peer: &mut Peer, name: &str| {
         let written = peer.node.write_seen(root, row_draft("Draft", "d", name));
         written.unwrap()
     };

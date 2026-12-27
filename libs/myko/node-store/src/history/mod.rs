@@ -351,6 +351,7 @@ impl History {
     }
 
     fn taken<'r>(&self, records: &'r [(u64, Record)]) -> Result<Vec<Taken<'r>>, String> {
+        let private = self.counts.read().private();
         records
             .iter()
             .map(|(at, record)| {
@@ -358,7 +359,7 @@ impl History {
                 Ok(Taken {
                     at: *at,
                     // The node writes no chain without a first entry.
-                    root: opening.map_or(self.counts.read().private(), |(_, root)| root),
+                    root: opening.map_or(private, |(_, root)| root),
                     is_own: opening.is_some_and(|(key, _)| key == self.key),
                     record,
                 })
@@ -388,7 +389,9 @@ impl History {
         let now = earlier.map_or(name, |(_, now)| now);
         let counts = self.counts.read();
         let home = counts.home(&(now.into(), id.into()));
-        home.unwrap_or_else(|| counts.private())
+        let home = home.unwrap_or_else(|| counts.private());
+        drop(counts);
+        home
     }
 
     /// Has the index made again on a thread of its own, unless one does. Every
@@ -544,7 +547,9 @@ impl History {
             .collect();
         let (records, again): (Vec<_>, Vec<_>) =
             records.into_iter().partition(|(at, _)| *at >= next);
-        let head = records.last().map_or(next.saturating_sub(1), |(at, _)| *at);
+        let head = records
+            .last()
+            .map_or_else(|| next.saturating_sub(1), |(at, _)| *at);
         let covered = {
             let mut state = self.lock();
             state.head = head;
@@ -558,10 +563,12 @@ impl History {
             if covered.saturating_add(1) != next || follow.clone().any(|(at, (is, _))| at != *is) {
                 return Err(index::fault(format!("it ends at entry {covered}")));
             }
-            let mut index = self.index_mut();
-            let index = index.as_mut().ok_or(CLOSED)?;
+            let mut guard = self.index_mut();
+            let index = guard.as_mut().ok_or(CLOSED)?;
             self.fill(index, &again)?;
-            self.take(index, &records)
+            let taken = self.take(index, &records);
+            drop(guard);
+            taken
         });
         match taken {
             Ok(()) => self.lock().covered = head,
@@ -1041,12 +1048,11 @@ impl Reading<'_> {
                     return Ok(true);
                 };
                 let root = self.history.home_of(&ty, &id);
-                let before = match unread.get(&(root, package)) {
-                    Some(before) => *before,
-                    None => {
-                        let before = self.unread(&root, package)?;
-                        *unread.entry((root, package)).or_insert(before)
-                    }
+                let before = if let Some(before) = unread.get(&(root, package)) {
+                    *before
+                } else {
+                    let before = self.unread(&root, package)?;
+                    *unread.entry((root, package)).or_insert(before)
                 };
                 if before.is_some_and(|before| first <= before) {
                     return Ok(true);

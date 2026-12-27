@@ -1939,13 +1939,6 @@ impl EdgeIds {
         }
     }
 
-    fn first(&self) -> Option<&Arc<str>> {
-        match self {
-            Self::One(id) => Some(id),
-            Self::Many(ids) => ids.first(),
-        }
-    }
-
     fn conflicting_id_ignoring(
         &self,
         candidate: &str,

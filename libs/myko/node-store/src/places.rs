@@ -293,10 +293,10 @@ impl Looks<'_> {
         if let Some(event) = before.and_then(|index| self.events.get(*index)) {
             return event.change_type == MEventType::DEL;
         }
-        match self.places.waiting.get(row) {
-            Some(waits) => waits.removed,
-            None => self.counts.home(row).is_none() || self.counts.is_removed(row),
-        }
+        self.places.waiting.get(row).map_or_else(
+            || self.counts.home(row).is_none() || self.counts.is_removed(row),
+            |waits| waits.removed,
+        )
     }
 
     /// Whether the batch writes the row after `at`.
@@ -434,16 +434,16 @@ impl Looks<'_> {
             }
             let mut missing = Vec::new();
             for named in goes_with(ty, &event.item) {
-                let named: RowKey = (named.entity_type, named.id);
-                match self.home(&named) {
-                    None => missing.push(named),
+                let row_named: RowKey = (named.entity_type, named.id);
+                match self.home(&row_named) {
+                    None => missing.push(row_named),
                     Some(root) if root != *under => {
                         return Err((
                             at,
                             format!(
                                 "{ty} {id} goes with {} {}, which is under another root. Rows \
                                  that are removed together are under one root",
-                                named.0, named.1
+                                row_named.0, row_named.1
                             ),
                         ));
                     }

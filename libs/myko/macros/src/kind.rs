@@ -167,15 +167,7 @@ impl Kind {
                  `{parent}` is not shared under the same root, so a node could hold one without \
                  the other. Share `{parent}` under that root, or make `{name}` local"
             );
-            checks.push(quote! {
-                const _: () = assert!(
-                    #krate::item::same_root(
-                        <#name as #krate::item::Eventable>::SHARED_ROOT,
-                        <#ty as #krate::item::Eventable>::SHARED_ROOT,
-                    ),
-                    #refusal
-                );
-            });
+            checks.push(under_one_root(name, &ty, &refusal, krate));
         }
         for parent in belongs {
             if parent == &name.to_string() {
@@ -189,15 +181,7 @@ impl Kind {
                      without the other. Share `{parent}` under that root, name it without \
                      `#[belongs_to(..)]`, or make `{name}` local"
                 );
-                checks.push(quote! {
-                    const _: () = assert!(
-                        #krate::item::same_root(
-                            <#name as #krate::item::Eventable>::SHARED_ROOT,
-                            <#ty as #krate::item::Eventable>::SHARED_ROOT,
-                        ),
-                        #refusal
-                    );
-                });
+                checks.push(under_one_root(name, &ty, &refusal, krate));
             }
             if !is_transient {
                 let refusal = format!(
@@ -213,6 +197,19 @@ impl Kind {
                 });
             }
         }
+        checks.extend(self.removals_of_owned(name, relations, krate));
+        quote!(#(#checks)*)
+    }
+
+    /// The same for the rows that this type owns.
+    fn removals_of_owned(
+        &self,
+        name: &Ident,
+        relations: &RelationshipInfo,
+        krate: &Path,
+    ) -> Vec<TokenStream> {
+        let is_transient = matches!(self, Self::Transient(_));
+        let mut checks = Vec::new();
         for child in relations.owns_many.iter().map(|it| &it.foreign_type) {
             if child == &name.to_string() {
                 continue;
@@ -247,7 +244,20 @@ impl Kind {
                 });
             }
         }
-        quote!(#(#checks)*)
+        checks
+    }
+}
+
+/// A check that both types are shared under one root type.
+fn under_one_root(name: &Ident, ty: &Ident, refusal: &str, krate: &Path) -> TokenStream {
+    quote! {
+        const _: () = assert!(
+            #krate::item::same_root(
+                <#name as #krate::item::Eventable>::SHARED_ROOT,
+                <#ty as #krate::item::Eventable>::SHARED_ROOT,
+            ),
+            #refusal
+        );
     }
 }
 

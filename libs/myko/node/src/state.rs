@@ -485,6 +485,9 @@ pub struct Sources {
     pub others: BTreeSet<u32>,
 }
 
+/// Entries in the order of their places.
+type InOrder = BTreeSet<((ChainId, Sequence), EntryId)>;
+
 /// The merged state of every subject a node holds accepted changes of.
 #[derive(Debug, Default, Clone)]
 pub struct State {
@@ -492,7 +495,7 @@ pub struct State {
     by_entry: BTreeMap<EntryId, Contribution>,
     /// What migrations wrote, by the root, the package and the major, each in
     /// the order of its chain.
-    migrated: BTreeMap<(Root, Arc<str>, u32), BTreeSet<((ChainId, Sequence), EntryId)>>,
+    migrated: BTreeMap<(Root, Arc<str>, u32), InOrder>,
     /// The major of each permitted change that this node holds with its
     /// content and that does not stand. It takes no part in what is shown. A migration
     /// reads it, to tell a source that was set aside from one not held.

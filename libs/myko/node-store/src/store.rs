@@ -1615,6 +1615,29 @@ impl NodeStore {
     }
 }
 
+impl NodeStore {
+    /// Says of which types no row can be written.
+    fn hold_types(&self, load: &mut LogLoad) {
+        let private = Root::Principal(self.owner);
+        for ty in registered_entity_types() {
+            let Some(here) = item_origin(ty) else {
+                continue;
+            };
+            // A shared type is held under one root and not under another, and
+            // each of its rows is asked for, see [`Persister::takes_no`].
+            let is_shared = matches!(type_kind(ty), TypeKind::Shared(_));
+            let why = if is_shared {
+                self.persister.held.anywhere(here.package)
+            } else {
+                self.persister.held.under(&private, here.package)
+            };
+            if why.is_some() {
+                load.hold_type(ty);
+            }
+        }
+    }
+}
+
 impl DurableStore for NodeStore {
     fn persister(&self) -> Arc<dyn Persister> {
         let persister: Arc<dyn Persister> = self.persister.clone();
@@ -1702,23 +1725,7 @@ impl DurableStore for NodeStore {
                 }
             }
         }
-        let private = Root::Principal(self.owner);
-        for ty in registered_entity_types() {
-            let Some(here) = item_origin(ty) else {
-                continue;
-            };
-            // A shared type is held under one root and not under another, and
-            // each of its rows is asked for, see [`Persister::takes_no`].
-            let is_shared = matches!(type_kind(ty), TypeKind::Shared(_));
-            let why = if is_shared {
-                self.persister.held.anywhere(here.package)
-            } else {
-                self.persister.held.under(&private, here.package)
-            };
-            if why.is_some() {
-                load.hold_type(ty);
-            }
-        }
+        self.hold_types(load);
         log_left(&kept, &unregistered, &undecodable, &collisions);
         log_kinds(&transient, &not_shared);
         let not_loaded = not_known(&newer)
@@ -2169,11 +2176,11 @@ impl NodePersister {
                 return Err(self.refuse(event, why));
             }
         };
-        let placed = placement.under.clone();
+        let under = placement.under.clone();
         places.take(placement, state.queue.newest().saturating_add(1));
         drop(places);
         let live = live.is_some();
-        for (write, under) in writes.iter_mut().zip(placed) {
+        for (write, under) in writes.iter_mut().zip(under) {
             write.under = under;
         }
         state.runs(by.as_ref());
@@ -3576,9 +3583,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
              goes on"
         );
         if let Some(by) = by {
-            let mut state = self.gate.lock();
-            let first = state.refused.entry(by.id);
-            first.or_insert_with(|| why.clone());
+            let refused = &mut self.gate.lock().refused;
+            refused.entry(by.id).or_insert_with(|| why.clone());
         }
         self.health.record_error_no_dequeue(why.clone());
         self.limits.refused(why);

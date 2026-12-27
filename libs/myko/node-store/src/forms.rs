@@ -256,6 +256,22 @@ fn plain(ty: &TypeName) -> PlainType {
     (Arc::clone(&ty.package), Arc::clone(&ty.name))
 }
 
+/// The types of `packages` that have a row under `root`.
+fn types_under<J: Journal, S: Signer>(
+    node: &Node<Shared<J>, S>,
+    root: Root,
+    packages: &BTreeMap<&'static str, u32>,
+) -> Result<BTreeSet<PlainType>, StartError> {
+    let mut there: BTreeSet<PlainType> = BTreeSet::new();
+    for (ty, _) in node.subjects(root)? {
+        let is_known = there.contains(&plain(ty));
+        if !is_known && packages.contains_key(&*ty.package) {
+            there.insert(plain(ty));
+        }
+    }
+    Ok(there)
+}
+
 impl Forms {
     /// What the journal has. `own` is the chain of the node under its owner,
     /// which a store of format 1 counted in.
@@ -561,13 +577,7 @@ impl Forms {
         next: u64,
         kept: &Kept,
     ) -> Result<(), StartError> {
-        let mut there: BTreeSet<PlainType> = BTreeSet::new();
-        for (ty, _) in node.subjects(root)? {
-            let is_known = there.contains(&plain(ty));
-            if !is_known && packages.contains_key(&*ty.package) {
-                there.insert(plain(ty));
-            }
-        }
+        let there = types_under(node, root, packages)?;
         // The notes are of types and not of roots. So a root that has no row to
         // migrate adds nothing to what the first one noted.
         let is_behind = packages.iter().any(|(package, writes)| {

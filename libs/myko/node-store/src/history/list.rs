@@ -147,7 +147,8 @@ impl Live {
                 }
             }
             Job::ReadAgain => {
-                for user in self.engine().watched() {
+                let watched = self.engine().watched();
+                for user in watched {
                     drop(self.jobs.send(Job::Hydrate(user)));
                 }
             }

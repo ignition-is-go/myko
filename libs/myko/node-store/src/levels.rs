@@ -279,7 +279,7 @@ pub fn settle<J: Journal, S: Signer>(
 /// the decision that raises the level.
 ///
 /// A raise says how many rows are ahead and how far it is, and adds itself to
-/// `raised`.
+/// `done`.
 ///
 /// # Errors
 ///
@@ -290,7 +290,7 @@ fn settle_one<J: Journal, S: Signer>(
     packages: &BTreeMap<&'static str, u32>,
     (forms, kept): (&mut Forms, &Kept),
     progress: &Progress,
-    raised: &mut Vec<Raised>,
+    done: &mut Vec<Raised>,
 ) -> Result<Held, StartError> {
     let mut held = in_the_way(node, root, packages)?;
     // Found out before anything is written, so that a package whose rows
@@ -330,7 +330,7 @@ fn settle_one<J: Journal, S: Signer>(
                     let migration = node
                         .migrate_telling(root, package, *writes, tell)
                         .map_err(|error| failed(&error))?;
-                    raised.push((*package, level, *writes, migration.values.len()));
+                    done.push((*package, level, *writes, migration.values.len()));
                 } else if matches!(node.left_to_migrate(root, package, *writes), Ok(1..)) {
                     // A value that no reader takes stays as it is, and its row
                     // is one that does not decode.
