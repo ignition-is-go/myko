@@ -25,6 +25,7 @@ use myko_node::{
 };
 use myko_proof_slice::{
     EVERY_ROLE, Outcome, Who, World, head_of, note,
+    plain::{Plain, plain_with},
     provider::{Provider, Said},
     relaxed,
 };
@@ -1183,12 +1184,12 @@ fn a_person_says_in_a_session_only_what_is_theirs_to_say() -> Outcome {
 
 /// Which commands of a node are stored in part, and which of its transactions
 /// are at their end, only that node says. A browser that says it in the name of
-/// the node is refused.
+/// the node is refused, and so is another node of the owner.
 #[test]
 fn a_browser_says_nothing_of_the_commands_of_a_node() -> Outcome {
     let mut desk = Desk::new()?;
     desk.session("tab")?;
-    let (project, [a, ..]) = (desk.w.project, desk.voters);
+    let (project, [a, b, _]) = (desk.w.project, desk.voters);
     let node = desk.w.mesh.node(a)?.id();
     let command = Group([7; 16]);
     let began = Began {
@@ -1213,12 +1214,30 @@ fn a_browser_says_nothing_of_the_commands_of_a_node() -> Outcome {
         of_commands(Vec::new(), Vec::new(), vec![command])?,
         Content::FinishedTransactions(finished),
     ];
+    // The node keeps none of them, so each takes the same place.
+    let key = desk.w.mesh.node(b)?.key();
+    let next = desk.w.mesh.next_place(b, &key, project)?;
     for content in said {
-        let entry = desk.said_by("tab", project, None, &content)?;
-        assert_eq!(
-            desk.w.mesh.deliver(a, &entry)?,
-            Verdict::Refused(Refusal::NotDesignated)
-        );
+        let by_browser = desk.said_by("tab", project, None, &content)?;
+        let by_other = desk.w.mesh.forge_at(b, next, &content)?;
+        for (entry, key) in [
+            (by_browser, browser("tab").public()),
+            (by_other, desk.w.mesh.key(b)?.public()),
+        ] {
+            assert_eq!(
+                desk.w.mesh.deliver(a, &entry)?,
+                Verdict::Refused(Refusal::NotDesignated)
+            );
+            let records = desk.w.mesh.node(a)?.journal().records();
+            let mut set: Vec<_> = records.map(|record| record.durable().clone()).collect();
+            let whole = Unverified::from(Delivery::Full(entry.clone())).verify(&key);
+            let Placed::Durable(whole) = whole.map_err(|bad| format!("{bad:?}"))?.placed() else {
+                return Err("an entry in a chain".into());
+            };
+            set.push(whole);
+            let plainly = plain_with(&set, desk.w.mesh.now(), &desk.providers);
+            assert_eq!(plainly.get(&entry.header().id()), Some(&Plain::Refused));
+        }
     }
     Ok(())
 }

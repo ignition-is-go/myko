@@ -2062,6 +2062,8 @@ Rows S556 to S587 came with undo for a person. All 32 rules were broken alone, w
 
 Rows S588 to S617 came when walks and sign-ins were joined. All 30 rules were broken alone, and each made a test fail (measured). The random histories were switched off, save for row S612. The plain function was broken in two of them too, for time and for forks, and the random histories failed each time. Before that the histories never had one voter confirm an entry past a fork, so the break of the second passed 200 of them. Now a copy of a key signs beside an entry that a voter has just confirmed. The first 3,000 histories of that kind failed in 9. Three of them showed the fault that row S607 holds.
 
+Rows S618 to S624 came when the walks that tell nothing of another root, offers that need the lender's founding and commands in parts were joined with browser sign-in. 58 rules that the join touched were broken alone, and each made a test fail (measured). At first eight passed. Two of those were run without the test that looks there. For the other six a test was missing or looked at nothing. They are rows S619 (two rules), S622, S623 and S624, and what the plain function says of who may finish a transaction, which the test of row S620 now asks too. The test of row S619 looked at nothing for two of its cases, because an offer that no node keeps held back what followed it.
+
 | # | Crate | What was broken | What failed |
 | --- | --- | --- | --- |
 | S588 | myko-entry | Walk: the word of a voter on a proof is kept back | `a_guest_judges_a_withdrawal_that_was_made_in_a_browser` (`tests/walk_sign_ins.rs`) |
@@ -2095,7 +2097,7 @@ Rows S588 to S617 came when walks and sign-ins were joined. All 30 rules were br
 | S616 | myko-node | Read chains: those a receipt names, when the receipt is known first | `a_write_that_a_voter_named_is_kept_from_a_source_that_is_not_believed` (`tests/walk_sign_ins.rs`) |
 | S617 | myko-node | Read chains: those a receipt names, when the chain is known first | `a_write_is_a_gap_once_a_receipt_names_it` (`tests/walk_sign_ins.rs`) |
 | S618 | myko-node | An entry of another root that a browser names is refused as such, and a walk takes it as not held | `a_browser_that_names_an_entry_of_another_root_learns_nothing_of_it` (`tests/walk_tells.rs`) |
-| S619 | myko-node | A source gives nothing for a sign-in that lies under another root than the entry | `a_source_does_not_tell_whom_it_knows_from_elsewhere` (`tests/walk_tells.rs`) |
+| S619 | myko-node | A source gives nothing for a sign-in or a statement that lies under another root than the entry | `a_source_does_not_tell_whom_it_knows_from_elsewhere` (`tests/walk_tells.rs`) |
 | S620 | myko-node | Only the node itself says which of its commands are stored in part | `a_browser_says_nothing_of_the_commands_of_a_node` (`tests/sessions.rs`) |
 | S621 | myko-node-store | A start passes over a removed row of another package | `a_start_goes_on_when_a_command_removed_a_row_of_another_package` (`node-store/tests/history.rs`) |
 | S622 | myko-node | A source gives the founding of a principal that a grant names, with a write made for it | `a_source_gives_the_founding_of_whom_a_grant_names_with_what_they_wrote` (`tests/walk_tells.rs`) |
