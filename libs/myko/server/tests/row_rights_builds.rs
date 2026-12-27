@@ -505,7 +505,7 @@ fn as_mids(
     docs: &FilteredCellMap,
 ) -> impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>> + use<> {
     docs.clone()
-        .map_values(|_, row| Arc::new(mid(&row.id(), &text(row))) as Arc<dyn AnyItem>)
+        .map_values(|_, row| -> Arc<dyn AnyItem> { Arc::new(mid(&row.id(), &text(row))) })
 }
 
 fn two(ctx: &myko::query::QueryBuildContext) -> FilteredCellMap {

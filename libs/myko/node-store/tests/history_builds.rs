@@ -30,7 +30,7 @@ use myko_auth::{
     SubjectRef, Who,
 };
 use myko_node_store::NodeStore;
-use myko_server::{DurableStore as _, MykoServer};
+use myko_server::MykoServer;
 
 mod shelf {
     use myko::prelude::*;
@@ -118,7 +118,7 @@ impl QueryHandler for HbVersions {
         let rows = versions(&ctx.query_context);
         Some(kept(
             rows.into_iter()
-                .map(|row| Arc::new(row) as Arc<dyn AnyItem>),
+                .map(|row| -> Arc<dyn AnyItem> { Arc::new(row) }),
         ))
     }
 }
@@ -133,9 +133,11 @@ impl QueryHandler for HbVersionLines {
     fn build_view(
         ctx: QueryBuildArgs<Self>,
     ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
-        let line = |row: HbPage| {
-            let (id, text) = (row.id.to_string().as_str().into(), row.text);
-            Arc::new(HbLine { id, text }) as Arc<dyn AnyItem>
+        let line = |row: HbPage| -> Arc<dyn AnyItem> {
+            Arc::new(HbLine {
+                id: row.id.to_string().as_str().into(),
+                text: row.text,
+            })
         };
         Some(kept(versions(&ctx.query_context).into_iter().map(line)))
     }
@@ -160,12 +162,12 @@ impl Authorizer for OnMine {
             principal: "r".to_owned().into(),
             roles: Arc::from([RoleKey("reader".into())]),
         };
-        let shelf = ResourceRef {
+        let mine = ResourceRef {
             entity_type: "HbShelf",
             id: "mine".into(),
         };
         let read = Capability::new(vec![scope("HbShelf"), scope("HbPage")]);
-        let grant = (shelf, SubjectRef::Principal("r".to_owned().into()), read);
+        let grant = (mine, SubjectRef::Principal("r".to_owned().into()), read);
         Some(Access::compile(who, [], [grant]))
     }
 }
@@ -182,7 +184,9 @@ fn reader(ctx: &MykoServerContext) -> ReportContext {
         scopes: vec![],
         delegation: vec![],
         claims: serde_json::Value::Null,
-        expires_at: SystemTime::now() + Duration::from_secs(3600),
+        expires_at: SystemTime::now()
+            .checked_add(Duration::from_secs(3600))
+            .unwrap(),
     };
     let request = RequestContext::from_client("tx".into(), "r".into(), ctx.host_id)
         .with_auth(Some(AuthSession::new(identity, Arc::new(OnMine))));
@@ -246,18 +250,18 @@ fn a_build_over_the_history_gives_the_stored_rows_its_reader_may_read() {
     // from before has only the old one.
     let before = reader.query_map_untyped(HbVersions {});
     assert_eq!(held(&before), rows(&[("p1", "two")]));
-    let told = Arc::new(std::sync::Mutex::new(String::new()));
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
     let guard = before.subscribe_diffs({
         let told = told.clone();
         move |diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>| {
-            told.lock().unwrap().push_str(&format!("{diff:?}"));
+            told.lock().unwrap().push(format!("{diff:?}"));
         }
     });
     ctx.set(&page("p2", "mine", "clean")).unwrap();
     assert_eq!(held(&before), rows(&[("p1", "two")]));
     // An answer is shared while someone holds it, so this one goes first.
     drop((guard, before));
-    let told = told.lock().unwrap().clone();
+    let told = told.lock().unwrap().concat();
     assert!(!told.contains("hidden"), "{told}");
     assert_eq!(ask(), rows(&[("p1", "two"), ("p2", "clean")]));
 

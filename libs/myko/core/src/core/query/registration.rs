@@ -1821,9 +1821,9 @@ mod belongs_to_source_index_tests {
     /// Returns once `holds` is true. For a state that a test running side by
     /// side can put off at any time.
     fn wait_until(what: &str, holds: impl Fn() -> bool) {
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let start = std::time::Instant::now();
         while !holds() {
-            assert!(std::time::Instant::now() < end, "{what}");
+            assert!(start.elapsed().as_secs() < 30, "{what}");
             std::thread::yield_now();
         }
     }
@@ -2128,7 +2128,7 @@ mod belongs_to_source_index_tests {
         store.insert(id, item);
         for (i, bucket) in buckets.iter().enumerate() {
             assert_eq!(
-                delivered(&bucket).len(),
+                delivered(bucket).len(),
                 1,
                 "handle {i} must observe the post-race insert — an orphaned bucket stays empty forever"
             );
