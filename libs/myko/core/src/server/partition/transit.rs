@@ -60,29 +60,32 @@ impl Transit {
     /// What the newest write on its way leaves of the row. `None` when memory
     /// has the newest one.
     pub(crate) fn leaves(&self, entity_type: &str, id: &Arc<str>) -> Option<Leaves> {
-        let transit = self.0.lock();
-        let newest = transit
-            .get(id)?
-            .iter()
-            .rfind(|sent| sent.item.entity_type() == entity_type)
-            .filter(|newest| !newest.is_late)?;
-        let leaves = match newest.change {
-            MEventType::SET => Leaves::Row(Arc::clone(&newest.item)),
-            MEventType::DEL => Leaves::Nothing,
-        };
-        drop(transit);
-        Some(leaves)
+        Self::newest_leaves(self.0.lock().get(id)?, entity_type)
     }
 
     /// What the newest writes on their way leave of the rows of a type that
     /// memory does not have so yet, by id.
     pub(crate) fn all_leave(&self, entity_type: &str) -> Vec<(Arc<str>, Leaves)> {
-        let transit = self.0.lock();
-        let ids = transit.keys().cloned().collect::<Vec<_>>();
-        drop(transit);
-        ids.into_iter()
-            .filter_map(|id| self.leaves(entity_type, &id).map(|leaves| (id, leaves)))
+        self.0
+            .lock()
+            .iter()
+            .filter_map(|(id, sent)| {
+                let leaves = Self::newest_leaves(sent, entity_type)?;
+                Some((Arc::clone(id), leaves))
+            })
             .collect()
+    }
+
+    /// What the newest of `sent` leaves of a row of the type.
+    fn newest_leaves(sent: &[Sent], entity_type: &str) -> Option<Leaves> {
+        let newest = sent
+            .iter()
+            .rfind(|sent| sent.item.entity_type() == entity_type)
+            .filter(|newest| !newest.is_late)?;
+        Some(match newest.change {
+            MEventType::SET => Leaves::Row(Arc::clone(&newest.item)),
+            MEventType::DEL => Leaves::Nothing,
+        })
     }
 
     /// `item` has its place and is on its way.
