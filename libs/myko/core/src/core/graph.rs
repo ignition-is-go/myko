@@ -4579,6 +4579,34 @@ pub struct TraversalResult {
 
 crate::register_typegen_type!(Direction, TraversalPath, TraversalResult);
 
+/// What `walk` finds, now and after each change of the edges `E`. For a
+/// caller that does not see every edge also after each change that can move
+/// an edge or a node into or out of its reach.
+#[doc(hidden)]
+pub fn live_traversal<E: GraphEdge>(
+    ctx: crate::report::ReportContext,
+    walk: impl Fn(&crate::report::ReportContext) -> TraversalResult + Send + Sync + 'static,
+) -> hyphae::Cell<Arc<TraversalResult>, hyphae::CellImmutable> {
+    use crate::core::capability::{RegistryScoped as _, RequestScoped as _};
+    use hyphae::{MapExt as _, Materialize as _};
+
+    let registry = ctx.__registry().clone();
+    let edges = registry.get_or_create(E::ENTITY_NAME_STATIC);
+    let read = ctx.__request().read_access();
+    match crate::query::EdgeGate::new(E::ENTITY_NAME_STATIC, &read, &registry) {
+        None => edges
+            .diffs()
+            .map(move |_| Arc::new(walk(&ctx)))
+            .materialize(),
+        Some(gate) => crate::report::live_answer(
+            &registry,
+            Some(edges.as_ref()),
+            gate.judged_types(),
+            move || walk(&ctx),
+        ),
+    }
+}
+
 impl TraversalResult {
     #[must_use]
     pub fn contains(&self, node: &EntityRef) -> bool {

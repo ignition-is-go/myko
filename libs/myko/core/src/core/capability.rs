@@ -273,6 +273,34 @@ pub trait Searching: ServerScoped {
             .take(limit)
             .collect()
     }
+
+    /// What [`Self::search`] gives now, without the rows that the request may
+    /// not read any more. It finds no new rows.
+    fn search_answer(
+        &self,
+        entity_type: &str,
+        query: &str,
+        limit: usize,
+    ) -> Cell<Arc<Vec<Arc<str>>>, CellImmutable> {
+        let found = self.search(entity_type, query, limit);
+        let read = self.__request().read_access();
+        if read.filtering(entity_type).is_none() {
+            return Cell::new(Arc::new(found)).lock();
+        }
+        let registry = self.__server_ctx().registry.clone();
+        let rows = (registry.clone(), entity_type.to_owned());
+        crate::report::live_answer(&registry, None, [entity_type], move || {
+            let (registry, entity_type) = &rows;
+            let mut read = read.clone();
+            found
+                .iter()
+                .filter(|id| {
+                    crate::query::readable_id(entity_type, id, &mut read, registry).is_some()
+                })
+                .cloned()
+                .collect()
+        })
+    }
 }
 
 /// Compose sub-reports (reports depending on reports).

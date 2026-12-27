@@ -5493,6 +5493,19 @@ impl MykoServerContext {
         let query_context = Arc::new(QueryContext { req: request });
         let query = Arc::new(query);
 
+        // Nothing else knows what such a query gives.
+        if query.snapshot_route().is_none()
+            && let Some(rows) =
+                crate::query::built_now(&query, &query_context, &Arc::new(self.clone()))
+        {
+            return rows
+                .iter()
+                .filter_map(|row| {
+                    downcast_any_item_arc::<Q::Item>(row, "MykoServerContext::query_snapshot")
+                })
+                .collect();
+        }
+
         let scoped = crate::query::registered_entity_source(
             &crate::query::QueryBuildContext::new(
                 query_context.clone(),

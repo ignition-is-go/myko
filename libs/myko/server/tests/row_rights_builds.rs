@@ -893,3 +893,42 @@ fn a_kept_row_that_is_given_out_late_is_judged_then() {
     let told = format!("{:?}", answer.taken());
     assert!(!told.contains("SECRET"), "{told}");
 }
+
+/// A one-shot read of a build has the rows that a live answer would have.
+#[test]
+fn a_one_shot_read_of_a_build_has_the_rows_of_a_live_answer() {
+    let _alone = alone();
+    let (_server, ctx, reader) = world();
+    let system = Arc::new(RequestContext::internal(
+        "tx".into(),
+        ctx.host_id,
+        "a test of builds",
+    ));
+    macro_rules! same_rows {
+        ($($query:expr),* $(,)?) => {$(
+            for request in [&reader.req, &system] {
+                let live = ctx.query_map_untyped($query, request.clone());
+                let once: BTreeMap<_, _> = ctx
+                    .query_snapshot($query, request.clone())
+                    .into_iter()
+                    .map(|row| (row.id.to_string(), row.text.clone()))
+                    .collect();
+                assert_eq!(once, held(&live), "{}", stringify!($query));
+            }
+        )*};
+    }
+    ctx.set(&mid("x", "ask")).unwrap();
+    for _ in 0..2 {
+        same_rows!(
+            GetAllVrDocs {},
+            BrFromReport {},
+            BrRetold {},
+            BrLetOut {},
+            BrMadeWhileAsked { replace: false },
+            GetAllBrCards {},
+            BrToldCards {},
+        );
+        ctx.set(&dir("theirs", "t")).unwrap();
+        ctx.set(&doc("x", "mine", "stored")).unwrap();
+    }
+}

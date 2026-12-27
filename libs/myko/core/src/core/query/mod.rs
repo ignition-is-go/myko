@@ -3,6 +3,7 @@
 pub mod cell;
 mod context;
 mod filter;
+mod one_shot;
 mod readable;
 mod readable_edges;
 mod registration;
@@ -22,6 +23,7 @@ pub use filter::{
     Unfilterable, in_matches, serde_index_key,
 };
 pub use readable::{ReadAccess, ReadPartition, readable, readable_id, readable_now};
+pub(crate) use one_shot::built_now;
 pub use readable_edges::EdgeGate;
 pub use registration::{
     QueryCellFactory, QueryFactory, QueryParseFn, QueryRegistration, QueryRuntimeMetrics,

@@ -449,6 +449,11 @@ registry holds every row, so reads through it bypass row filtering. In a query
 build it is the way to read rows. `ctx.query_context.registry()` in
 `build_view` or `build_window` gives the rows that the caller may read.
 
+A search report keeps the ids that it found when it was opened. An id leaves
+the answer while the reader may not read its row. Rows that start to match
+later are not added. A traversal report walks again when an edge changes, and
+when an edge or a node can have come into the reader's reach or left it.
+
 #### Queries that build their own answer
 
 What `build_view` returns is judged too, when the item type of the query is
@@ -461,6 +466,10 @@ protected. What goes out depends on what the build read.
 
 This follows later moves, deletes and policy changes, also for a build that
 keeps its rows. What a build reads after it returned counts from then on.
+
+A one-shot read of a query (`exec_query`, `query_snapshot`) gives the rows that
+the build gives, by the same rules. Only a query that builds nothing is
+answered from the stored rows and `test_entity`.
 
 A report can read as the system, and the history has rows as they were and
 rows that are gone. Nothing tells the server for whom such content was
