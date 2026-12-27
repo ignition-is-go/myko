@@ -27,10 +27,12 @@ use myko::{
     hyphae::{Gettable as _, scheduler::Domain},
     item::AnyItem,
     prelude::{GraphQuerying as _, Querying as _, Reporting as _, Searching as _, ToValue},
+    relationship::{AncestryIndex, Moved},
     server::MykoServerContext,
     store::hooks::{self, Place},
     wire::MEventType,
 };
+use myko_auth::Content;
 use myko_server::MykoServer;
 use row_rights_model::{
     doc::{CountAllVrDocs, GetAllVrDocs},
@@ -623,6 +625,98 @@ fn rows_under_a_store_that_loses_all_its_rows_are_taken_back() {
     let mut gone = docs.taken();
     gone.sort_by_key(|frame| format!("{frame:?}"));
     assert_eq!(gone, [Frame::Delete("x".into()), Frame::Delete("y".into())]);
+}
+
+/// The index of places for the docs of `ctx`, and the id of doc `x`.
+fn places(ctx: &MykoServerContext) -> (Arc<AncestryIndex>, Arc<str>) {
+    let index = AncestryIndex::of(&ctx.registry, "VrDoc").expect("docs are protected");
+    (index, "x".into())
+}
+
+/// Where doc `x` sits in the stores now.
+fn stored_place(ctx: &MykoServerContext) -> Arc<Content> {
+    ctx.registry.placed("VrDoc", "x").0.expect("x").content
+}
+
+/// One thread has taken up a delivered change and has not read the rows
+/// again yet. Another that comes for the same change waits for it. Else it
+/// would find nothing moved, and nothing would call it a second time.
+#[test]
+fn whoever_comes_for_a_change_that_is_taken_up_waits_for_the_rows() {
+    let _alone = alone();
+    let (_server, ctx) = world("t", "open");
+    let (index, x) = places(&ctx);
+    let before = index.current(&ctx.registry, &x).expect("x").content;
+    ctx.set(&dir("d", "t2")).unwrap();
+    Domain::root().flush();
+    let (_hooked, stop) = Stop::at(Place::ReadRow, 1);
+    let came_back = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            stop.me();
+            index.commit(&ctx.registry);
+        });
+        stop.reached();
+        scope.spawn(|| {
+            index.commit(&ctx.registry);
+            came_back.fetch_add(1, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(came_back.load(Ordering::SeqCst), 0, "it did not wait");
+        stop.go();
+    });
+    let mut seen = 0;
+    assert!(matches!(index.moved_since(&mut seen), Moved::Rows(rows) if rows == [x.clone()]));
+    let now = index.current(&ctx.registry, &x).expect("x").content;
+    assert!(now != before && now == stored_place(&ctx));
+}
+
+/// A read of a row began before a step, and the change of that step was
+/// taken up before the read was kept. The row is read again, since nothing
+/// else would.
+#[test]
+fn a_row_read_before_a_change_was_taken_up_is_read_again() {
+    let _alone = alone();
+    let (_server, ctx) = world("t", "open");
+    let (index, x) = places(&ctx);
+    let (_hooked, stop) = Stop::at(Place::RowRead, 1);
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| {
+            stop.me();
+            index.current(&ctx.registry, &x).expect("x").content
+        });
+        stop.reached();
+        ctx.set(&dir("d", "t2")).unwrap();
+        Domain::root().flush();
+        index.commit(&ctx.registry);
+        stop.go();
+        assert!(read.join().unwrap() == stored_place(&ctx));
+    });
+    assert!(index.current(&ctx.registry, &x).expect("x").content == stored_place(&ctx));
+}
+
+/// Two threads read one row, one before a step and one after it. The one
+/// that comes second with the older read gets what the other one kept.
+#[test]
+fn an_older_read_does_not_replace_a_newer_one() {
+    let _alone = alone();
+    let (_server, ctx) = world("t", "open");
+    let (index, x) = places(&ctx);
+    let (_hooked, stop) = Stop::at(Place::RowRead, 1);
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| {
+            stop.me();
+            index.current(&ctx.registry, &x).expect("x").content
+        });
+        stop.reached();
+        // No answer is open, so nobody takes the change up.
+        ctx.set(&dir("d", "t2")).unwrap();
+        let newer = index.current(&ctx.registry, &x).expect("x").content;
+        assert!(newer == stored_place(&ctx));
+        stop.go();
+        assert!(read.join().unwrap() == newer);
+    });
+    assert!(index.current(&ctx.registry, &x).expect("x").content == stored_place(&ctx));
 }
 
 /// A row whose parent is of a type that the server has no row of. Nobody

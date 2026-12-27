@@ -714,6 +714,7 @@ impl AncestryIndex {
             return Some(kept.clone());
         }
         let (found, stamp) = registry.placed(self.entity_type, id);
+        crate::store::hooks::reach(crate::store::hooks::Place::RowRead);
         let mut state = self.lock();
         let (found, stamp) = if stamp < state.taken_up {
             // The delivered changes were taken up after this read began. With

@@ -12,6 +12,8 @@ pub enum Place {
     Stored,
     /// A whole read is about to read one row.
     ReadRow,
+    /// An index of places has read a row and has not kept it yet.
+    RowRead,
     /// An index of places has taken a delivered change down and has told no
     /// answer of it yet.
     Noted,
