@@ -1809,6 +1809,8 @@ impl MykoServerContext {
             }
             if persists && let Some(item) = &existing {
                 self.overtake(std::iter::once(item));
+                // The write on its way was to say so, and changes nothing now.
+                self.registry.unloaded().written(entity_type, &id_arc);
             }
 
             crate::server::entity_set_stats::record_del(entity_type);
