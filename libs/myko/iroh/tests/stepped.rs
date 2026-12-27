@@ -76,14 +76,20 @@ async fn the_network_wakes_the_thread() -> Outcome {
 /// has its part of each round, and the thread has its own in each.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_that_never_rests_hears_its_peers() -> Outcome {
+    const MANY: usize = 3_000;
     ends(async {
         let folder = scratch()?;
         let one = station(folder.path(), 0, 0, Options::default()).await?;
         let (_, project) = one.found(2).await?;
-        for note in 0..300 {
-            one.write(project, &format!("note {note}"), &[7; 500])
-                .await?;
-        }
+        one.handle
+            .with(move |node| -> Outcome {
+                for note in 0..MANY {
+                    let draft = relaxed(&format!("note {note}"), "title", &[7; 500]);
+                    node.write(project, draft.map_err(|error| error.to_string())?)?;
+                }
+                Ok(())
+            })
+            .await??;
         slow_disk(folder.path(), 2)?;
         let (busy, store) = with_store(folder.path(), 1, Options::default()).await?;
         busy.want(&[project]).await?;
@@ -107,7 +113,7 @@ async fn a_thread_that_never_rests_hears_its_peers() -> Outcome {
         }
         connect(&busy, &one).await?;
         until("the copy is whole", MOST, || {
-            same([&one, &busy], project, 300)
+            same([&one, &busy], project, MANY)
         })
         .await?;
         is_over.store(true, Ordering::Relaxed);
@@ -150,6 +156,67 @@ async fn a_round_stores_what_was_written_in_it() -> Outcome {
         let (listed, _, _) = again.answers(project).await?;
         assert_eq!(listed, 1);
         again.stop().await
+    })
+    .await
+}
+
+/// The caller's work panics, and the caller goes on. What the peers had sent until
+/// then is heard in the next round, so none of them waits for an answer that never
+/// comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_that_is_caught_loses_nothing_that_arrived() -> Outcome {
+    ends(async {
+        let folder = scratch()?;
+        let peer = station(folder.path(), 1, 0, Options::default()).await?;
+        let endpoint = endpoint(0, 0).await?;
+        let open = opening(folder.path(), 0);
+        let runtime = tokio::runtime::Handle::current();
+        let (sender, made) = tokio::sync::oneshot::channel();
+        let used = endpoint.clone();
+        let thread = std::thread::spawn(move || {
+            let entered = runtime.enter();
+            let stepped = Peering::stepped(used, Options::default(), || (), open);
+            drop(entered);
+            let Ok((handle, mut node)) = stepped else {
+                return;
+            };
+            sender.send(handle).ok();
+            loop {
+                // Whatever arrives does so before the work that fails.
+                std::thread::sleep(node.rest().min(Duration::from_millis(1)));
+                let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    node.step(|_| std::panic::resume_unwind(Box::new(())))
+                }));
+                assert!(failed.is_err());
+                if node.step(|_| ()).is_over {
+                    return;
+                }
+            }
+        });
+        let one = Station {
+            number: 0,
+            handle: made.await?,
+            router: iroh::protocol::Router::builder(endpoint).spawn(),
+        };
+        let (_, project) = one.found(2).await?;
+        for note in 0..20 {
+            one.write(project, &format!("note {note}"), b"1").await?;
+        }
+        peer.want(&[project]).await?;
+        one.handle.name(peer.key(), About::Everything).await?;
+        peer.handle.name(one.key(), About::Everything).await?;
+        let stations = [&one, &peer];
+        one.handle
+            .dial(peer.key(), peer.address()?, About::Everything)
+            .await?;
+        until("the copy is whole", Duration::from_secs(10), || {
+            same(stations, project, 20)
+        })
+        .await?;
+        peer.stop().await?;
+        one.stop().await?;
+        thread.join().map_err(|_| "the thread failed")?;
+        Ok(())
     })
     .await
 }

@@ -27,7 +27,7 @@ What a line itself holds cannot be overtaken. A vote on a line of 100 kB in a se
 
 ## How it runs
 
-One thread owns the node, since a journal write blocks. Everything else hands it work. In each round the program's own work goes first for `work_ms`. Then the connections take turns for `round_ms`, by the shares of `myko-peer`, and each gets one turn in a round. A turn lets one in, hears one frame of it on whichever channel, or ends it. Then all that was written is stored in one flush, which is charged to those who had it written, and what rests on it is sent. The next frame of a channel is read only when the last one has its turn. So a peer that sends much waits for itself, and one that reads nothing holds up nobody else.
+One thread owns the node, since a journal write blocks. Everything else hands it work. In each round the program's own work goes first for `work_ms`. Then the connections take turns for `round_ms`, by the shares of `myko-peer`, and each gets one turn in a round. When the program's work and the disk take long, the turns go on for one `round_part` of that time, and a connection with more to do has another one after all others. What arrives meanwhile is among it. So an ask that takes a hundred slices takes as long as its share of the time, and not a hundred rounds. A turn lets one in, hears one frame of it on whichever channel, or ends it. Then all that was written is stored in one flush, which is charged to those who had it written, and what rests on it is sent. The next frame of a channel is read only when the last one has its turn. So a peer that sends much waits for itself, and one that reads nothing holds up nobody else.
 
 A program whose own thread has to own the node, such as one with a store that writes to the same journal, uses `Peering::stepped`. It gives the same `Peering`, and a `Stepper` that does nothing by itself. The thread asks `rest` how long it may sleep, is woken by a function of its own, and calls `step` for one round with its own work first. What that wrote is stored with what the peers brought, in the order above, before `step` returns. `Peering::start` is a thread that does nothing else.
 
@@ -93,6 +93,7 @@ What someone with many keys and addresses can still do:
 | `tick_ms` | 250 ms | How often the hub looks at the clock |
 | `work_ms` | 20 ms | How long the program's work goes first in a round |
 | `round_ms` | 5 ms | How long peers are heard before a flush |
+| `round_part` | 4 | Peers have one part of so many of the time that the program's work and the disk take in a round, if that is longer than `round_ms`. 0 is no such part, and each peer has one turn in a round |
 | `rest_part` | 4 | After a round with a walk in it whose flush took longer than `slow_ms` of `myko-peer`, no walk is heard for one part of so many of that time. 0 is no rest |
 | `check_threads` | 4 | Threads that check the signatures of a reply, the node's own among them. 0 is as many as the machine has |
 | `events` | 1024 | Events kept for a slow reader, and as many of guests |

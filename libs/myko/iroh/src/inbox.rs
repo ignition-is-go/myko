@@ -176,6 +176,11 @@ impl<J: Journal, S: Signer> Inbox<J, S> {
         state.works.is_empty() && state.lanes.is_empty() && !state.stopping
     }
 
+    /// Takes what waits of the connections. Work and the word to stop are left.
+    pub fn take_lanes(&self) -> BTreeMap<LinkId, Lane> {
+        std::mem::take(&mut self.state().lanes)
+    }
+
     /// Takes all that waits.
     pub fn take(&self) -> Batch<J, S> {
         let mut state = self.state();
