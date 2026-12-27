@@ -267,7 +267,7 @@ fn rows_of_a_type_that_became_transient_stay_and_are_counted_and_told() {
         common::write_row(&folder, &ty, id, &[("id", &quoted), ("name", "\"old\"")]);
     }
     // One that no build of this type reads.
-    common::write_row(&folder, &ty, "bad", &[("id", "\"bad\""), ("name", "5")]);
+    common::write_row(&folder, &ty, "bad", &[("id", "\"bad\""), ("name", "{")]);
     // The row that is ensured for the board, as an earlier build stored it.
     let beat = myko::relationship::ensure_for_id("Beat", &["b".into()]);
     let quoted = format!("\"{beat}\"");
