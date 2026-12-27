@@ -3747,6 +3747,60 @@ mod tests {
         partition.settle_all();
     }
 
+    /// A close holds the topology while it waits for the writes in a partition.
+    /// So a write that has to ask a route again does it once it is over.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_write_waits_for_the_topology_only_once_it_is_over() {
+        let root = root();
+        let partitions = root.partitions().expect("it has partitions");
+        let partition = partitions.open(&PartitionKey::new("a"));
+        let write = |what: &dyn Fn()| {
+            let write = || {
+                partition.admit_here("Row", |_| {
+                    what();
+                    Ok(())
+                })
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)).is_ok_and(|it| it.is_ok())
+        };
+        let asks_again = || {
+            let astray = BTreeMap::from([("Row", vec!["a".into()])]);
+            whereabouts::later(partitions.this.clone(), Later::AskAgain(astray));
+        };
+        assert!(write(&asks_again));
+        assert!(!write(&|| drop(partitions.lock_topology())));
+        assert!(!write(&|| partitions.ask_again(BTreeMap::new())));
+    }
+
+    /// Whoever tells the partitions of a shared write has a list of them. One
+    /// that is replaced just then is told in its new form.
+    #[test]
+    fn a_partition_that_is_replaced_is_told_of_a_shared_write() {
+        let root = root();
+        let partitions = root.partitions().expect("it has partitions");
+        let key = PartitionKey::new("a");
+        let old = partitions.open(&key);
+        let fresh = Partition::with_recovery(&partitions, key.clone(), Arc::clone(&old.recovery));
+        let mut admitting = old.admitting.write();
+        let telling = &partitions;
+        std::thread::scope(|scope| {
+            let (starts, started) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                assert!(starts.send(()).is_ok());
+                telling.derive_in_partitions(&[], MEventType::DEL, &BTreeSet::new());
+            });
+            assert!(started.recv().is_ok());
+            // It waits for the old one by now.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            partitions.open.insert(key, Arc::clone(&fresh));
+            *admitting = false;
+            drop(admitting);
+        });
+        assert_eq!(old.queued.load(Ordering::Acquire), 0);
+        assert_eq!(fresh.queued.load(Ordering::Acquire), 1);
+    }
+
     /// A queued job runs on the thread of whoever comes next. What it writes
     /// still belongs to the operation that queued it.
     #[test]
