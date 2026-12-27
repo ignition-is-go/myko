@@ -1314,7 +1314,12 @@ fn a_user_of_a_node_and_a_person_share_no_transaction() -> Outcome {
         ..origin("edit", None)
     };
     let node = town.w.mesh.node_mut(voter)?;
-    node.write_seen_from(project, set(note(), "m", &[("title", "1")])?, Some(by))?;
+    node.write_seen_from(
+        project,
+        set(note(), "m", &[("title", "1")])?,
+        Some(by),
+        None,
+    )?;
     let user = Finish {
         transaction: "edit".into(),
         user: "ann".into(),
@@ -1908,7 +1913,12 @@ fn a_session_draws_no_boundary() -> Outcome {
         ..origin("edit", None)
     };
     let node = town.w.mesh.node_mut(voter)?;
-    let theirs = node.write_seen_from(project, set(note(), "m", &[("title", "1")])?, Some(by))?;
+    let theirs = node.write_seen_from(
+        project,
+        set(note(), "m", &[("title", "1")])?,
+        Some(by),
+        None,
+    )?;
     let user = Finish {
         transaction: "edit".into(),
         user: "ann".into(),

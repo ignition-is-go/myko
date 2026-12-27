@@ -22,8 +22,8 @@ mod unbuilt;
 
 pub use forged::{Rewrite, edited, garble, renew, tamper};
 pub use mesh::{
-    Cursor, Disk, EVERY_ROLE, Mesh, Outcome, TestNode, UNSEEN, Who, World, draft, head_of, named,
-    note, relaxed, removal,
+    Cursor, Disk, EVERY_ROLE, Mesh, Outcome, TestNode, UNSEEN, Way, Who, World, draft, head_of,
+    named, note, relaxed, removal,
 };
 pub use sessions::{EdgeAttempt, Session};
 pub use unbuilt::{

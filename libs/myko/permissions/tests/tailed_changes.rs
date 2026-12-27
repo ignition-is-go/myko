@@ -673,3 +673,31 @@ fn a_tailing_host_never_holds_part_of_a_logged_change() -> TestResult {
     );
     Ok(())
 }
+
+/// Policy rows that another node wrote change the policy here as well, so the
+/// node has to judge who may write them.
+#[test]
+fn policy_rows_of_a_peer_change_the_policy_in_one_step() -> TestResult {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Phases {
+        setup,
+        revoke,
+        delete_role,
+        ..
+    } = writer_phases()?;
+    let reader = host(MykoServer::builder().build())?;
+    let peers = reader.context.peer_rows();
+    assert_eq!(peers.show(&setup, |_, _| false)?.not_loaded, 0);
+    assert!(holds_editor(&reader, "alice"));
+    let revision = reader.permissions.revision();
+    peers.show(&revoke, |_, _| false)?;
+    assert!(!holds_editor(&reader, "alice"));
+    assert_ne!(reader.permissions.revision(), revision);
+
+    let watch = watch_policy(&reader);
+    peers.show(&delete_role, |_, _| false)?;
+    assert_eq!(*watch.invalid.lock().unwrap(), Vec::<String>::new());
+    Ok(())
+}

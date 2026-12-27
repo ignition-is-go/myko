@@ -154,8 +154,10 @@ pub fn proven<V: View>(
 ) -> Result<(), Verdict> {
     let unproven = || Verdict::Refused(Refusal::NoFreshProof);
     let proof = proof.ok_or_else(unproven)?;
+    // NOTE(ts): what lies under another root is told apart from what proves
+    // nothing. A walk treats it as an entry that this node does not hold.
     let or_unproven = |verdict| match verdict {
-        Verdict::Pending(_) => verdict,
+        Verdict::Pending(_) | Verdict::Refused(Refusal::UnderAnotherRoot { .. }) => verdict,
         _ => unproven(),
     };
     let page = page(view, &proof.page, owner).map_err(or_unproven)?;

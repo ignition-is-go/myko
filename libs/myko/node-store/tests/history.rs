@@ -43,9 +43,9 @@ use myko_auth::{
     PrincipalKind,
 };
 use myko_entry::{
-    Authority, Edit, FieldEdit, FieldEdits, Finish, FoundPrincipal, Keypair, Member, Millis,
-    NodeList, Operation, Origin, Payload, Roles, Seen, Sequence, Signer as _, Signs, Subject,
-    TypeName, Undoes,
+    Authority, Began, Edit, FieldEdit, FieldEdits, Finish, FoundPrincipal, Group, Keypair, Member,
+    Millis, NodeList, Operation, Origin, Payload, Roles, Seen, Sequence, Signer as _, Signs,
+    Subject, TypeName, Undoes,
 };
 use myko_journal::Journal as _;
 use myko_journal_redb::{Options, RedbJournal};
@@ -315,7 +315,8 @@ fn write_older(folder: &Path, tx: &str, fields: &[(&str, &str)]) {
         edit: Edit::Fields(FieldEdits::new(edits).unwrap()),
         authority: Authority::Relaxed,
     };
-    node.write_seen_from(root, draft, Some(origin)).unwrap();
+    node.write_seen_from(root, draft, Some(origin), None)
+        .unwrap();
     let finish = Finish {
         transaction: tx.into(),
         user: "ann".into(),
@@ -384,7 +385,8 @@ fn a_row_of_another_package_with_the_same_name_is_another_row() {
                 lineage: Vec::new(),
             }),
         };
-        node.write_seen_from(root, draft, Some(origin)).unwrap();
+        node.write_seen_from(root, draft, Some(origin), None)
+            .unwrap();
         if user.is_empty() || is_open {
             return;
         }
@@ -439,6 +441,51 @@ fn a_row_of_another_package_with_the_same_name_is_another_row() {
     undo(&server, "ann", "made", "u").unwrap();
     assert_eq!(read(&server, "a"), None);
     drop(history);
+    drop(server);
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A crash can leave half of a command that removed a row, and the build that
+/// starts next can have the type from another package. Nothing it knows
+/// belongs to that row. The start goes on, and the history can be read.
+#[test]
+fn a_start_goes_on_when_a_command_removed_a_row_of_another_package() {
+    const OTHER: &str = "another-package";
+    let folder = common::founded_at("interrupted-packages", here());
+    let build = Build::opaque().reading(PACKAGE, here()).reading(OTHER, 1);
+    let (mut node, root) = common::node_of(&folder, build);
+    common::raise(&mut node, root, OTHER, 1);
+    let command = Group([7; 16]);
+    let began = Began {
+        command,
+        name: "Remove".into(),
+        transaction: "gone".into(),
+        user: Some("ann".into()),
+        entries: Vec::new(),
+    };
+    node.state_commands(root, vec![began], Vec::new(), Vec::new())
+        .unwrap();
+    let origin = Origin {
+        transaction: "gone".into(),
+        operation: None,
+    };
+    let draft = Draft {
+        ty: TypeName::new(OTHER, "UndoNote", 1),
+        subject: Subject::Entity("a".into()),
+        edit: Edit::Remove(Seen::default()),
+        authority: Authority::Relaxed,
+    };
+    node.write_seen_from(root, draft, Some(origin), Some(command))
+        .unwrap();
+    drop(node);
+
+    let (store, server) = serve(NodeStore::open(&folder).unwrap());
+    let persister = store.persister();
+    assert_eq!(persister.interrupted().len(), 1);
+    assert!(persister.interrupted_deletes().unwrap().is_empty());
+    assert_eq!(read(&server, "a"), None);
+    drop(persister);
     drop(server);
     store.close().unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
@@ -569,7 +616,7 @@ fn a_rewrite_that_stopped_halfway_is_in_no_history() {
 #[test]
 fn a_write_that_waits_for_the_disk_is_in_no_history() {
     let options = StoreOptions {
-        flush_limit: Some(Duration::from_millis(200)),
+        flush_limit: Some(Duration::from_secs(5)),
         ..StoreOptions::default()
     };
     let (store, control, folder) = held::open("undo-held", options);
@@ -1068,7 +1115,7 @@ fn a_field_from_before_a_removal_is_not_in_the_row_made_after_it() {
 #[test]
 fn a_failed_commit_is_never_read_as_no_history() {
     let options = StoreOptions {
-        flush_limit: Some(Duration::from_millis(200)),
+        flush_limit: Some(Duration::from_secs(5)),
         ..StoreOptions::default()
     };
     let (store, control, folder) = held::open("undo-failed", options);

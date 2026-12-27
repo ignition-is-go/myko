@@ -83,6 +83,21 @@
 //! is unhealthy too while writes are stored and one still waited that long,
 //! because then they arrive faster than they are stored.
 //!
+//! # One order
+//!
+//! The journal always holds a beginning of the order in which all writes were
+//! made in memory. An answer waits until everything written before its end is
+//! stored, so it waits for all that its command saw. A flush ends where no
+//! command is open, when there is such a place within [`GAP_ENV`], and else
+//! goes through the commands that run. An entry then names those, and another
+//! one says when they ended. After a crash, a command without an end is listed
+//! as interrupted. A change that comes from no command and can write more than
+//! one row, such as a removal that a client publishes, is one too. The README
+//! says what a person and an operator do then.
+//!
+//! An answer says nothing of a command of a saga that a write set off, nor of a
+//! thread that a command left behind. They write later.
+//!
 //! # Undo, history and replay
 //!
 //! The entry of a write says which transaction it belongs to, and which
@@ -107,13 +122,28 @@
 //!
 //! # Closing
 //!
-//! [`NodeStore::close`] goes on for as long as writes reach the disk. When
+//! [`NodeStore::close`] lets the commands that run write until their end. One
+//! that has not ended after [`FLUSH_TIMEOUT_ENV`] is stored as far as it came,
+//! and the next start lists it as interrupted. A read of the history returns
+//! that the store is closed from the start of the close on, so a command that
+//! the disk blocks in one ends too.
+//!
+//! A close goes on for as long as writes reach the disk. When
 //! none did for [`FLUSH_TIMEOUT_ENV`], it gives up and returns how many are
 //! lost. One commit that takes longer than that looks the same as a disk that
 //! hangs, because a commit says nothing until it returns. So the limit must be
 //! longer than the disk's slowest commit. A server logs that at ERROR, and `MykoServer::run` returns the error.
 //! A second signal to a server that closes its store is logged and changes
 //! nothing.
+//!
+//! After the last commit it lets go of the history index and of the journal,
+//! and each has the same limit. For a store with 1,000,000 rows that took 0.3
+//! seconds at most for the index and 0.04 for the journal, and in a debug build
+//! 0.7 and 0.04 (measured). The index holds at most 65,536 entries that are not
+//! flushed, so that part does not grow with the store (read from the code). A
+//! disk that others write to can take seconds for one flush, and says nothing
+//! until it is done. Freeing the memory of that store took 6 to 20 seconds, and
+//! a close does not wait for it.
 //!
 //! # Memory
 //!
@@ -136,8 +166,6 @@
 //! - Undo, history and replay refuse on a journal that holds the chain of
 //!   another node. [`reversal`] has the rules for several chains, and no
 //!   server uses them yet.
-//! - An undo is several entries, which can be in two commits. A crash between
-//!   them leaves part of an undo, which is then a transaction not at its end.
 //! - Every type is written to the chain. A type meant to be transient is
 //!   not told apart.
 
@@ -147,6 +175,7 @@ mod folder;
 mod grouped;
 mod history;
 mod levels;
+mod queue;
 pub mod reversal;
 mod rows;
 mod store;
@@ -155,16 +184,21 @@ pub use folder::{DataFolder, StartError};
 pub use grouped::{Grouped, Reopen};
 pub use levels::{Readers, Upgrade};
 pub use store::{
-    CLOSED, FLUSH_TIMEOUT_ENV, MAX_PENDING_ENV, NodeStore, RETRY_DELAY_ENV, STALL_TIMEOUT_ENV,
-    Status, StoreOptions,
+    CLOSED, FLUSH_TIMEOUT_ENV, GAP_ENV, MAX_PENDING_ENV, NodeStore, RETRY_DELAY_ENV,
+    STALL_TIMEOUT_ENV, Status, StoreOptions,
 };
 
-/// An empty folder for one test, under `MYKO_NODE_STORE_TEST_DIR` when that
-/// is set and under the system's temporary folder when it is not.
+/// An empty folder for one test, in memory where the system has a folder for
+/// that. The tests beside the code are about the store, and a real disk that is
+/// busy would add waits of its own.
 #[cfg(test)]
 pub(crate) fn test_folder(name: &str) -> Result<std::path::PathBuf, String> {
-    let root = std::env::var_os("MYKO_NODE_STORE_TEST_DIR")
-        .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let memory = std::path::PathBuf::from("/dev/shm");
+    let root = if memory.is_dir() {
+        memory
+    } else {
+        std::env::temp_dir()
+    };
     let folder = root.join(format!("myko-node-store-{name}-{}", std::process::id()));
     if folder.exists() {
         std::fs::remove_dir_all(&folder).map_err(|error| error.to_string())?;

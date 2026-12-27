@@ -28,11 +28,11 @@ mod strict;
 mod subject;
 mod walk;
 
-pub use bytes::{Malformed, Reader, Writer};
+pub use bytes::{Listed, Malformed, Reader, Writer};
 pub use content::{
-    ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, Finish, FinishedInSession,
-    FinishedParts, FinishedTransactions, FoundPrincipal, FoundThing, Group, Height, Millis, Opened,
-    Operation, Origin, Receipt, Salt, Sealed, Seen, Undoes, WallTime,
+    ActsBy, Authority, Began, Change, Commands, Content, Edit, FieldEdit, FieldEdits, Finish,
+    FinishedInSession, FinishedParts, FinishedTransactions, FoundPrincipal, FoundThing, Group,
+    Height, Millis, Opened, Operation, Origin, Receipt, Salt, Sealed, Seen, Undoes, WallTime,
 };
 pub use entry::{
     Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified, stored,
@@ -66,6 +66,6 @@ pub use strict::{
 };
 pub use subject::{EntityRef, Payload, Subject, TypeName};
 pub use walk::{
-    Ask, Bookmark, Counts, Extent, LookBack, Next, Part, Placing, Reply, Spots, Stop,
-    decode_labels, encode_labels, newest_digest, note_name,
+    Ask, Bookmark, Counts, Extent, ListedCounts, LookBack, Next, Part, Placing, Reading, Reply,
+    Spots, Stop, Told, decode_labels, encode_labels, newest_digest, note_name,
 };

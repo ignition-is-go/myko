@@ -7,20 +7,24 @@ use std::{
 };
 
 use myko_entry::{
-    Ask, Bookmark, ChainHead, ChainId, Content, Counts, Edit, EntityRef, EntryId, Extent, LookBack,
-    Next, Part, Placing, PublicKey, Reply, Root, Scope, Seen, Sequence, Signer, Spots, Statement,
-    Stop, Subject, Unverified, encode_labels, newest_digest, note_name,
+    Ask, Bookmark, ChainHead, ChainId, Content, Counts, Edit, EntityRef, EntryId, Extent, Listed,
+    ListedCounts, LookBack, Next, Part, Placing, PublicKey, Reading, Root, Scope, Seen, Sequence,
+    Signer, Spots, Stop, Subject, Told, encode_labels, newest_digest, note_name,
 };
 use myko_journal::{Journal, JournalError, NoteEdit};
 
 use super::{
     BOOKMARK, CHARGED, EXTENT, End, Fault, GIVEN, Item, LABELS, LEFT_OUT, LeftOut, Limits, Owed,
-    Pass, Passed, Stage, Taken, Tally, WANTS, Walk, at_major, change_of, facts::Labels, is_of,
-    keep, merged, note_key, past,
+    Pass, Passed, Stage, TOLD, Taken, Tally, WANTS, Walk, at_major, change_of,
+    facts::{Labels, tell, told_upto},
+    is_of, keep, merged, note_key, past,
 };
 use crate::{
-    node::{Draft, Node, WriteError},
-    standing::{Body, Kept, engine::Right},
+    node::{Draft, Node, WriteError, checks::next_slice},
+    standing::{
+        Body, Kept,
+        engine::{Engine, Right},
+    },
     verdict::{Awaiting, Refusal, Verdict},
 };
 
@@ -46,6 +50,30 @@ enum Place {
     LeftOut,
 }
 
+/// How far this node takes what a source says by number, of each chain.
+#[derive(Default)]
+struct Agreed {
+    /// Up to this number.
+    upto: BTreeMap<ChainId, Sequence>,
+    /// The chains of which it said something of entries that are not held, with
+    /// what was known of those before. It is of the branch that the source has.
+    told: BTreeMap<ChainId, Told>,
+    /// The chains of which the source has another branch than what was told is of.
+    wrong: Vec<ChainId>,
+}
+
+/// What a source that is believed said is outside each part.
+#[derive(Default)]
+struct Outside {
+    /// Whether that explains a header that is held.
+    explains: bool,
+    /// What it said of entries that are not held, of the chains in
+    /// [`Agreed::told`].
+    apart: BTreeMap<Part, Spots>,
+    /// Whether the rest was not gone through, for want of [`Limits::reading`].
+    is_cut: bool,
+}
+
 /// What the entries of one reply came to.
 #[derive(Default)]
 struct Brought {
@@ -63,6 +91,28 @@ struct Brought {
     left: BTreeMap<ChainId, LeftOut>,
     /// The chains that this node does not copy or cannot hold.
     untaken: BTreeSet<ChainId>,
+    /// Whether the rest of the reply was not read, since what there is to note
+    /// of it takes more than [`Limits::reading`].
+    is_cut: bool,
+}
+
+impl Brought {
+    /// About the bytes that this takes.
+    fn size(&self) -> usize {
+        const EACH: usize = size_of::<(ChainId, EntryId)>();
+        let chains = self.unfit.len().saturating_add(self.untaken.len());
+        let left = self.left.len().saturating_mul(size_of::<LeftOut>());
+        // NOTE(ts): a list that grows has room for twice what is in it.
+        [
+            self.given.len().saturating_mul(EACH),
+            self.taken.len().saturating_mul(size_of::<Taken>()),
+            chains.saturating_mul(size_of::<ChainId>()),
+            left,
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+        .saturating_mul(2)
+    }
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -78,6 +128,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     fn wanted(&self, root: &Root) -> impl Iterator<Item = &Part> {
         self.walks.wants.get(root).into_iter().flatten()
+    }
+
+    /// The roots this node was told to copy, or holds an entry of.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn roots(&self) -> Result<BTreeSet<Root>, JournalError> {
+        self.running()?;
+        let wanted = self.walks.wants.keys();
+        Ok(wanted.chain(self.engine.roots()).copied().collect())
     }
 
     /// Has this node copy these parts of `root` and no others. With no part
@@ -122,10 +183,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 } else {
                     &mut extent.outside
                 };
-                self.add_all(into, &known.outside);
+                self.add_all(&root, into, &known.outside);
             }
             held.insert(part.clone(), extent);
         }
+        let told: Vec<_> = self
+            .walks
+            .told
+            .get(&root)
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .map(|told| Self::told_for(told, held.keys()))
+            .collect();
         let was: BTreeSet<_> = self
             .walks
             .parts(&root)
@@ -149,7 +218,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
             vec![(None, unlabeled)]
         };
         notes.extend(label_note(&root, &labels));
+        notes.extend(told.iter().map(|told| told_note(&root, told)));
         self.note(notes, |node| {
+            let by_chain = node.walks.told.entry(root).or_default();
+            by_chain.extend(told.into_iter().map(|told| (told.head.chain, told)));
             node.walks.wants.insert(root, wants);
             node.walks.held.insert(root, held);
             node.keep_labels(root, &labels);
@@ -173,6 +245,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         for chain in self.walks.given.get(&root).into_iter().flatten() {
             keys.push(given_key(&root, *chain));
+        }
+        for chain in self
+            .walks
+            .told
+            .get(&root)
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+        {
+            keys.push(told_key(&root, *chain));
         }
         for source in self
             .walks
@@ -198,10 +279,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
             node.walks.wants.remove(&root);
             node.walks.held.remove(&root);
             node.walks.given.remove(&root);
+            node.walks.told.remove(&root);
             node.walks.labels.remove(&root);
             node.walks.bookmarks.remove(&root);
             node.walks.charged.remove(&root);
             node.walks.left_out.remove(&root);
+            node.walks.short.remove(&root);
         })
     }
 
@@ -239,10 +322,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Adds what `from` has to `into`.
-    fn add_all(&self, into: &mut Spots, from: &Spots) {
+    fn add_all(&self, root: &Root, into: &mut Spots, from: &Spots) {
         for (chain, first, last) in from.runs() {
             into.add_run(chain, first, last, |end, start| {
-                self.joins(&chain, end, start)
+                self.joins(root, &chain, end, start)
             });
         }
         for id in from.ids() {
@@ -292,16 +375,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
             bare: false,
             skipped: false,
             unfit: 0,
+            unfit_entries: 0,
             pace: None,
             known: BTreeMap::new(),
             shared: BTreeMap::new(),
             strange: BTreeSet::new(),
             tips: BTreeMap::new(),
             parts: Vec::new(),
+            digest: [0; 32],
+            next: None,
             walked: None,
             spent: 0,
-            is_slow: false,
+            slow: None,
+            is_cramped: false,
+            began: self.untold(&root),
             tally: Tally::default(),
+            settled: Tally::default(),
             room: 0,
             owed: Owed::default(),
             says: limits.unproved,
@@ -362,6 +451,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
             })
     }
 
+    /// The bytes that this node keeps of what `source` gave of `root` without
+    /// believing it, which [`Limits::unproved`] limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn unbelieved_bytes(&self, root: &Root, source: &PublicKey) -> Result<usize, JournalError> {
+        self.running()?;
+        let kept = self.charges(root, source);
+        let kept = kept.filter(|(id, _)| !self.is_settled(id));
+        Ok(kept.fold(0, |sum, (_, size)| sum.saturating_add(size)))
+    }
+
     /// Whether an entry that was charged takes no room any more: it counts by
     /// now, or was never stored.
     fn is_settled(&self, id: &EntryId) -> bool {
@@ -376,10 +478,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// node shows or serves: its signer has the right to write there, and
     /// nothing speaks against it.
     fn counts(&self, kept: &Kept, verdict: &Verdict) -> bool {
+        // NOTE(ts): what names a statement of another root, or a lender that is
+        // known by another root, would wait if this node did not hold that one.
+        // So it counts as if it did.
         let is_sound = matches!(
             verdict,
             Verdict::Accepted | Verdict::Withheld | Verdict::Pending(_) | Verdict::Unjudged(_)
-        );
+        ) || self.engine.elsewhere(kept, verdict).is_some()
+            || Engine::is_refused_by_lender(kept, verdict);
         is_sound && self.engine.right(kept) == Right::Yes
     }
 
@@ -387,10 +493,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// node of the owner gives is kept. The two entries that say who owns a
     /// root are taken always. Their ids are known before they come.
     fn place(&mut self, walk: &mut Walk, kept: &Kept, size: usize) -> Result<Place, JournalError> {
-        let is_founding = kept
-            .founds
-            .is_some_and(|root| root == walk.root || self.engine.awaits_founding(&root));
-        if is_founding
+        // A founding comes here only when it is of the root, or when something
+        // under the root waits for it.
+        if kept.founds.is_some()
             || self.engine.lists(&walk.root, &walk.source)
             || self.counts(kept, &self.engine.would(kept).verdict)
         {
@@ -401,6 +506,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         if walk.room < size {
             walk.unfit = walk.unfit.saturating_add(size);
+            walk.unfit_entries = walk.unfit_entries.saturating_add(size);
             return Ok(Place::Unfit);
         }
         walk.room = walk.room.saturating_sub(size);
@@ -484,7 +590,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.advance(walk);
         Ok(match walk.stage {
             Stage::Done(_) => None,
-            Stage::Entries => Some(self.ask_entries(walk, space).encode()),
+            Stage::Entries => {
+                let ask = self.ask_entries(walk, space).encode();
+                walk.digest = Ask::digest_of(&ask);
+                Some(ask)
+            }
             Stage::Headers | Stage::Follow | Stage::Rests => {
                 Some(self.ask_named(walk, space).encode())
             }
@@ -613,6 +723,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         walk.spent = bookmark.spent;
         walk.skipped = bookmark.skipped;
         walk.unfit = usize::try_from(bookmark.unfit).unwrap_or(usize::MAX);
+        walk.unfit_entries = walk.unfit;
         if bookmark.again {
             walk.pass = Pass::Resumed;
         } else if !matches!(bookmark.place, Stop::Entries { after: None, .. }) {
@@ -839,22 +950,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         walk.tips = tips;
         walk.parts = self.walks.asked_parts(&root);
         walk.bare = self.engine.owner(&root).is_err();
-        Ask::Entries {
-            root,
-            bare: walk.bare,
-            after: walk.after,
-            until: walk.until,
-            tips: walk
-                .tips
-                .iter()
-                .flat_map(|(chain, ids)| ids.iter().map(|id| (*chain, *id)))
-                .collect(),
-            parts: walk.parts.clone(),
-        }
+        walk.asked_entries()
     }
 
     /// The entries of `chain` that this node says it has.
-    fn to_list(&self, walk: &Walk, chain: &ChainId) -> BTreeSet<EntryId> {
+    pub(super) fn to_list(&self, walk: &Walk, chain: &ChainId) -> BTreeSet<EntryId> {
         let mut ids: BTreeSet<_> = walk
             .known
             .get(chain)
@@ -889,6 +989,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
             if !walk.asked.is_empty() && (size > space || is_enough) {
                 break;
             }
+            // NOTE(ts): a source names one entry for all numbers of a chain. What
+            // is not held here may be of another branch than what is, so it is
+            // asked about apart.
+            if let Item::Run(chain, from, _) = item
+                && !is_new
+                && self.is_past_held(&root, chain, *from)
+            {
+                break;
+            }
             match item {
                 Item::Run(chain, from, to) => match runs.last_mut().filter(|(of, _)| of == chain) {
                     Some((_, runs)) => runs.push((*from, *to)),
@@ -906,7 +1015,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             // asker asks for the entries themselves. It may read every entity
             // or it could not ask what one contains.
             Stage::Follow => parts = vec![Part::Of(Scope::Root)],
-            Stage::Rests if is_under => parts.push(Part::Of(Scope::Root)),
+            Stage::Rests if is_under && !parts.contains(&Part::Of(Scope::Root)) => {
+                parts.push(Part::Of(Scope::Root));
+            }
             _ => {}
         }
         walk.parts = parts;
@@ -956,15 +1067,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         headers.past.extend(self.unheld_removals(root));
         for head in self.engine.reported(root) {
-            if let Some(from) = self.unheld(root, head)
-                && !self.is_here(root, &head.entry)
-                && !spots.iter().all(|spots| self.is_told_of(root, spots, head))
-            {
-                headers
-                    .runs
-                    .entry(head.chain)
-                    .or_default()
-                    .push((from, head.number));
+            // NOTE(ts): it goes on after what an owner's node said before. So a
+            // long run that no walk gets through is behind this node all the same
+            // after some.
+            let told = self.told(root, &head.chain);
+            if let Some(from) = self.first_untold(root, &parts, told, head) {
+                // NOTE(ts): what was told is of a branch that ends earlier. The
+                // source names its entry there, which shows whether the later one
+                // is of the same.
+                let end = told.map(|told| told.head.number);
+                let runs = headers.unheld.entry(head.chain).or_default();
+                match end.filter(|end| (from..head.number).contains(end)) {
+                    Some(end) => {
+                        runs.push((from, end));
+                        runs.extend(end.next().map(|next| (next, head.number)));
+                    }
+                    None => runs.push((from, head.number)),
+                }
             }
         }
         headers.items()
@@ -1015,24 +1134,25 @@ impl<J: Journal, S: Signer> Node<J, S> {
     fn rests(&self, root: &Root, followed: &BTreeSet<EntityRef>) -> VecDeque<Item> {
         let parts = self.walks.asked_parts(root);
         let waits = |kept: &&Kept| {
-            let is_offer = matches!(kept.statement(), Some(Statement::Lending(_)));
+            let is_offer = self.is_wanted_offer(kept);
             // NOTE(ts): what was said through a session waits for how the
             // person signed in, and is given whole to who needs it.
             let is_through = matches!(&kept.body, Body::Read(Content::Through(_)));
             (is_offer || is_through || change_of(kept).is_some())
                 && self.engine.is_linked(&kept.id)
-                && waits_for_basis(
-                    self.engine
-                        .standing(&kept.id)
-                        .map(|now| now.verdict)
-                        .as_ref(),
-                )
+                && self.engine.standing(&kept.id).is_some_and(|now| {
+                    waits_for_basis(&now.verdict)
+                        || self.engine.elsewhere(kept, &now.verdict).is_some()
+                })
                 && (is_offer || is_through || parts.iter().any(|part| is_of(kept, part, followed)))
         };
         let waiting: BTreeSet<_> = self
             .engine
             .rooted(root)
             .flat_map(|chain| self.engine.unjudged(chain))
+            // NOTE(ts): what names a statement of another root is asked about as
+            // if this node did not hold that one.
+            .chain(self.engine.crossed(root))
             .filter_map(|id| self.engine.kept(id))
             .filter(waits)
             .map(|kept| kept.id)
@@ -1062,32 +1182,58 @@ impl<J: Journal, S: Signer> Node<J, S> {
             walk.stage = Stage::Done(End::BrokenOff);
             return Ok(Vec::new());
         }
-        let before = walk.tally;
         let taken = self.take_answer(walk, reply)?;
-        walk.settle(before);
+        walk.settle();
+        self.look_how_far(walk);
         self.advance(walk);
         self.note_bookmark(walk)?;
+        self.note_short(walk);
         Ok(taken)
     }
 
+    /// Of a walk that ended slow, looks whether the next one begins further on.
+    ///
+    /// NOTE(ts): once, at the end. A source can take back with one reply what it
+    /// said with another.
+    fn look_how_far(&self, walk: &mut Walk) {
+        if let Stage::Done(End::Slow { is_noted, .. }) = &mut walk.stage {
+            *is_noted = self.is_further(&walk.root, &walk.began);
+        }
+    }
+
+    /// Notes in memory whether there was no room for what the source gave, once
+    /// a walk from it is over.
+    fn note_short(&mut self, walk: &Walk) {
+        let short = self.walks.short.entry(walk.root).or_default();
+        match walk.end() {
+            Some(End::RoomTooSmall { needs }) => drop(short.insert(walk.source, needs)),
+            // It gives nothing now, and what it gave is lacked as before.
+            Some(End::Refused) | None => {}
+            Some(_) => drop(short.remove(&walk.source)),
+        }
+        if short.is_empty() {
+            self.walks.short.remove(&walk.root);
+        }
+    }
+
     fn take_answer(&mut self, walk: &mut Walk, reply: &[u8]) -> Result<Vec<Taken>, JournalError> {
-        match (walk.stage, Reply::decode(reply)) {
-            (_, Ok(Reply::Nothing)) => {
+        match (walk.stage, Reading::of(reply)) {
+            (_, Ok(Reading::Nothing)) => {
                 walk.stage = Stage::Done(End::Refused);
                 Ok(Vec::new())
             }
             (
                 Stage::Entries,
-                Ok(Reply::Entries {
+                Ok(Reading::Entries {
                     entries,
                     walked,
                     heads,
                     more,
                 }),
-            ) => self.take_page(walk, &entries, &walked, &heads, more),
+            ) => self.take_page(walk, entries, &walked, &heads, more),
             (
                 Stage::Headers | Stage::Follow | Stage::Rests,
-                Ok(Reply::Named {
+                Ok(Reading::Named {
                     entries,
                     by,
                     outside,
@@ -1097,10 +1243,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
             ) => {
                 // NOTE(ts): what it says is of what was asked. A receipt that
                 // it gives can name more of the same chain.
-                let agreed = self.agreed(&walk.root, &by);
-                let brought = self.take_entries(walk, &entries)?;
-                self.take_facts(walk, &agreed, &outside, &labels)?;
-                self.go_past(walk, done);
+                let agreed = self.agreed(walk, &by);
+                let brought = self.take_entries(walk, entries)?;
+                if walk.is_done() {
+                    return Ok(brought.taken);
+                }
+                if !brought.is_cut && self.take_facts(walk, agreed, outside, labels)? {
+                    self.go_past(walk, done);
+                } else {
+                    walk.ask_less();
+                }
                 Ok(brought.taken)
             }
             _ => {
@@ -1113,12 +1265,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
     fn take_page(
         &mut self,
         walk: &mut Walk,
-        entries: &[Vec<u8>],
-        walked: &[u64],
-        heads: &[ChainHead],
+        entries: Listed<'_, &[u8]>,
+        walked: &Listed<'_, u64>,
+        heads: &Listed<'_, ChainHead>,
         more: bool,
     ) -> Result<Vec<Taken>, JournalError> {
         let brought = self.take_entries(walk, entries)?;
+        if walk.is_done() {
+            return Ok(brought.taken);
+        }
+        walk.next = (more && !brought.is_cut)
+            .then(|| brought.given.iter().map(|(_, id)| *id).collect::<Vec<_>>())
+            .and_then(|given| self.following(walk, &given));
+        // NOTE(ts): what was not read is as good as not given.
+        let more = more || brought.is_cut;
         self.note_shared(walk, &brought.taken);
         // NOTE(ts): it can hold these and not have listed them, since nothing
         // it holds names their signer. Listed, they are not given again.
@@ -1163,7 +1323,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Goes on after a page that is not the last one of an ask.
-    fn go_on(&self, walk: &mut Walk, brought: &Brought, walked: &[u64], heads: &[ChainHead]) {
+    fn go_on(
+        &self,
+        walk: &mut Walk,
+        brought: &Brought,
+        walked: &Listed<'_, u64>,
+        heads: &Listed<'_, ChainHead>,
+    ) {
         // NOTE(ts): a reply with nothing new still gets the walk further when
         // the next ask lists more. Another source can have brought the same
         // since the last one.
@@ -1206,8 +1372,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         &self,
         walk: &mut Walk,
         brought: &Brought,
-        walked: &[u64],
-        heads: &[ChainHead],
+        walked: &Listed<'_, u64>,
+        heads: &Listed<'_, ChainHead>,
     ) {
         let Some((open, _)) = brought.given.last() else {
             return;
@@ -1225,7 +1391,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             })
             .map(|(chain, _)| *chain);
         let apart = heads
-            .iter()
+            .clone()
             .filter(|head| !self.has_head(&walk.root, head))
             .map(|head| head.chain);
         let stop = refused
@@ -1249,21 +1415,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Goes further back in the chains of which the source knew no entry that
     /// was listed, when it has one that this node does not. Answers whether
     /// there is one to ask again for.
-    fn look_back(&self, walk: &mut Walk, heads: &[ChainHead]) -> bool {
+    fn look_back(&self, walk: &mut Walk, heads: &Listed<'_, ChainHead>) -> bool {
         let mut again = false;
         let mut of: BTreeMap<ChainId, bool> = BTreeMap::new();
-        for head in heads {
-            *of.entry(head.chain).or_default() |= !self.has_head(&walk.root, head);
-        }
         // NOTE(ts): only of chains that were listed. The source could name
         // others without end.
-        let listed = &walk.tips;
-        let again_of: Vec<_> = of
-            .into_iter()
-            .filter(|(chain, is_new)| *is_new && listed.contains_key(chain))
-            .map(|(chain, _)| chain)
-            .collect();
-        for chain in again_of {
+        for head in heads
+            .clone()
+            .filter(|head| walk.tips.contains_key(&head.chain))
+        {
+            *of.entry(head.chain).or_default() |= !self.has_head(&walk.root, &head);
+        }
+        for (chain, _) in of.into_iter().filter(|(_, is_new)| *is_new) {
             let known = match walk.known.get(&chain) {
                 None => self.further_back(&chain),
                 // The two chains differ from their first entry on.
@@ -1277,20 +1440,73 @@ impl<J: Journal, S: Signer> Node<J, S> {
         again
     }
 
-    /// Takes the entries of a reply.
+    /// Takes the entries of a reply, as many at once as [`Limits::reading`] has
+    /// room for. The walk can be over after any of these pieces.
     fn take_entries(
         &mut self,
         walk: &mut Walk,
-        entries: &[Vec<u8>],
+        entries: Listed<'_, &[u8]>,
     ) -> Result<Brought, JournalError> {
-        let root = walk.root;
         let mut brought = Brought::default();
-        for bytes in entries {
-            let Ok(unverified) = Unverified::decode(bytes) else {
+        // NOTE(ts): half of the room is for what is noted of the reply.
+        let room = walk.limits.reading.checked_div(2).unwrap_or(0);
+        let mut left = entries.peekable();
+        let mut is_whole = true;
+        loop {
+            let slice = next_slice(&mut left, room);
+            let (read, taken) = (brought.given.len(), brought.taken.len());
+            self.take_slice(walk, &slice, &mut brought)?;
+            is_whole &= left.peek().is_none();
+            // NOTE(ts): a reply can hold any number of entries that are nothing.
+            // So each piece of it counts as a reply does. A piece with an entry
+            // that can be read is no fault by itself. Another source may have
+            // given the same, or what it rests on is in another piece.
+            walk.is_cramped |=
+                !is_whole && brought.given.len() > read && walk.tally == walk.settled;
+            if left.peek().is_none() {
+                break;
+            }
+            // NOTE(ts): an answer about one header can hold more than there is
+            // room for, and no ask is for less. The foundings come before all
+            // else as long as one of them is lacking. So what this node had
+            // before takes no room, or the walk would never come to the rest.
+            let is_same = match walk.stage {
+                Stage::Entries => walk.bare && brought.size() > room,
+                _ => true,
+            };
+            if is_same && walk.tally == walk.settled {
+                brought.given.truncate(read);
+                brought.taken.truncate(taken);
+            }
+            brought.is_cut = brought.size() > room;
+            // The last piece that is read counts at the end of the reply.
+            if brought.is_cut {
+                break;
+            }
+            walk.settle();
+            if walk.is_done() {
+                break;
+            }
+        }
+        if !brought.left.is_empty() {
+            brought.is_new |= self.note_left_out(walk.root, brought.left.clone())?;
+        }
+        Ok(brought)
+    }
+
+    fn take_slice(
+        &mut self,
+        walk: &mut Walk,
+        entries: &[&[u8]],
+        brought: &mut Brought,
+    ) -> Result<(), JournalError> {
+        let root = walk.root;
+        for (bytes, arrived) in entries.iter().zip(self.read_page(&root, entries)) {
+            let Some(arrived) = arrived else {
                 brought.is_bad = true;
                 continue;
             };
-            let header = unverified.header();
+            let header = arrived.header();
             let (entry, chain, number) = (header.id(), header.chain(), header.number());
             // NOTE(ts): a chain that this node holds of another root is one that
             // it does not know here. Else the next asks would tell which ones it
@@ -1300,19 +1516,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .or_else(|| self.opening_of(&chain).filter(|(_, of)| *of == root))
                 .map(|(_, under)| under);
             brought.given.push((chain, entry));
-            let is_whole = unverified.is_full();
+            let is_whole = arrived.is_full();
             if brought.unfit.contains(&chain) {
                 walk.unfit = walk.unfit.saturating_add(bytes.len());
+                walk.unfit_entries = walk.unfit_entries.saturating_add(bytes.len());
                 walk.owe(entry, is_whole);
                 continue;
             }
             // NOTE(ts): a source gives entries of the root asked for, and the
-            // foundings that something held waits for. A node that took
-            // anything else could be made to store what it never asked for.
+            // foundings that something held there waits for. A node that took
+            // anything else could be made to store what it never asked for. If
+            // it took what waits under another root, it would tell so.
             if under != Some(root)
                 && !header
                     .founds()
-                    .is_some_and(|founded| self.engine.awaits_founding(&founded))
+                    .is_some_and(|founded| self.engine.awaits_founding(&founded, Some(&root)))
             {
                 if under.is_none() && !brought.untaken.contains(&chain) {
                     brought.is_bad = true;
@@ -1331,7 +1549,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             let was = self.engine.kept(&entry).map(Kept::is_full);
             let mut place = Place::Free;
             let mut left = None;
-            let Some(verdict) = self.admit(unverified, |node, kept| {
+            let Some(verdict) = self.admit(arrived, |node, kept| {
                 place = node.place(walk, kept, bytes.len())?;
                 left = Some(LeftOut {
                     key: kept.key,
@@ -1381,10 +1599,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 verdict,
             });
         }
-        if !brought.left.is_empty() {
-            brought.is_new |= self.note_left_out(root, brought.left.clone())?;
-        }
-        Ok(brought)
+        Ok(())
     }
 
     /// Notes a chain that a source that is believed gives an entry of.
@@ -1439,65 +1654,62 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Takes what a source says of the entries it was asked about. A source
-    /// that is not believed only helps to ask it for more.
+    /// that is not believed only helps to ask it for more. Answers whether all
+    /// of it was gone through. That is not so when it takes more than
+    /// [`Limits::reading`] to keep apart what was said and what was not.
     fn take_facts(
         &mut self,
         walk: &mut Walk,
-        agreed: &BTreeMap<ChainId, Sequence>,
-        outside: &[(u64, Counts)],
-        labels: &[(Option<Placing>, Counts)],
-    ) -> Result<(), JournalError> {
+        agreed: Agreed,
+        outside: Listed<'_, (u64, ListedCounts<'_>)>,
+        labels: Listed<'_, (Option<Placing>, ListedCounts<'_>)>,
+    ) -> Result<bool, JournalError> {
         let root = walk.root;
         let believed = self.engine.lists(&root, &walk.source);
         // NOTE(ts): a source can say the same thing any number of times. Each
         // entry is told once of each part, and once which entity it changes,
         // so the work follows what was asked and the length of the reply.
-        let asked = Asked::new(&walk.asked, agreed);
-        let mut is_new = false;
-        if believed {
-            let mut changed: BTreeMap<Part, Extent> = BTreeMap::new();
-            let mut told = BTreeSet::new();
-            for (place, counts) in outside.iter().filter(|(place, _)| told.insert(*place)) {
-                let part = usize::try_from(*place)
-                    .ok()
-                    .and_then(|place| walk.parts.get(place))
-                    .filter(|part| !matches!(part, Part::Under(_)));
-                let Some((part, extent)) =
-                    part.and_then(|part| self.walks.held.get(&root)?.get_key_value(part))
-                else {
-                    continue;
-                };
-                let extent = changed
-                    .entry(part.clone())
-                    .or_insert_with(|| extent.clone());
-                for item in asked.items(counts, &mut Covered::default()) {
-                    match item {
-                        Item::Run(chain, from, to) => {
-                            extent.outside.add_run(chain, from, to, |end, start| {
-                                self.joins(&chain, end, start)
-                            });
-                        }
-                        Item::Lacks(id) => extent.outside.add_id(id),
-                        Item::Rests(_) => {}
+        let Agreed { upto, told, wrong } = agreed;
+        let asked = Asked::new(&walk.asked, &upto);
+        let reading = walk.limits.reading;
+        let most = reading.checked_div(COUNT_BYTES).unwrap_or(0).max(1);
+        let outside = if believed {
+            self.take_outside(walk, &asked, &told, outside, most)?
+        } else {
+            Outside::default()
+        };
+        let mut explains = outside.explains;
+        let mut no_entity = Spots::default();
+        let (mut new, mut new_size) = (Vec::new(), 0_usize);
+        // It is there as it was read, as a note, and once more in the journal.
+        let batch = reading.div_euclid(4);
+        let mut covered = Covered::new(most);
+        // NOTE(ts): some counts of a label at a time, as if each had a label.
+        let pieces = labels.flat_map(|(what, mut counts)| {
+            std::iter::from_fn(move || {
+                let piece: Vec<_> = counts.by_ref().take(most).collect();
+                (!piece.is_empty()).then(|| (what.clone(), piece))
+            })
+        });
+        for (what, counts) in pieces {
+            // NOTE(ts): which entity one changes is noted of none that is not
+            // held. A source gives every header of a chain with such a change to
+            // who may be told of it.
+            let items = asked.items(counts, &mut covered).filter(|item| match item {
+                Item::Run(chain, from, to) if told.contains_key(chain) => {
+                    if what.is_none() {
+                        no_entity.add_run(*chain, *from, *to, |_, _| false);
                     }
+                    false
                 }
-            }
-            changed.retain(|part, extent| {
-                self.walks.held.get(&root).and_then(|held| held.get(part)) != Some(extent)
+                _ => true,
             });
-            is_new = !changed.is_empty();
-            self.note_extents(root, changed)?;
-        }
-        let mut new = Vec::new();
-        let mut covered = Covered::default();
-        for (what, counts) in labels {
-            let items = asked.items(counts, &mut covered);
             let at = self.unlabeled(walk, believed, what.is_some(), items);
             if at.is_empty() {
                 continue;
             }
+            let size = label_size(what.as_ref(), &at);
             if !believed {
-                let size = label_size(what.as_ref(), &at);
                 let Some(left) = walk.says.checked_sub(size) else {
                     walk.unfit = walk.unfit.saturating_add(size);
                     continue;
@@ -1505,23 +1717,39 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 walk.says = left;
             }
             if self.is_blind(what.as_ref()) {
-                self.add_all(&mut walk.blind, &at);
-            } else {
-                new.push((what.clone(), at));
+                self.add_all(&root, &mut walk.blind, &at);
+                continue;
+            }
+            if believed && !explains {
+                let labels = self.walks.labels.get(&root);
+                explains = self.has_header(&root, &at, |kept| {
+                    let fork = self.engine.fork_point(&kept.chain);
+                    labels.is_some_and(|labels| labels.label(kept, fork).is_some())
+                });
+            }
+            new.push((what, at));
+            new_size = new_size.saturating_add(size);
+            if believed && new_size > batch {
+                self.note_labels(root, &std::mem::take(&mut new))?;
+                new_size = 0;
             }
         }
+        let is_all = !covered.is_full && !outside.is_cut;
         if believed {
             // NOTE(ts): this node keeps what an owner's node says of an entry
-            // for good. So it holds something new, though no entry came.
-            if is_new || !new.is_empty() {
+            // for good. That pays for a reply only when it explains a header
+            // that is held, since there are no more of those than were given. Of
+            // the numbers that a receipt names there is always a new one.
+            if explains {
                 walk.tally.kept = walk.tally.kept.saturating_add(1);
             }
-            let notes = label_note(&root, &new).into_iter().collect();
-            return self.note(notes, |node| node.keep_labels(root, &new));
+            self.note_labels(root, &new)?;
+            self.note_told(root, told, &wrong, &outside.apart, &no_entity)?;
+            return Ok(is_all);
         }
         for (what, at) in &new {
             walk.labels.take(what.as_ref(), at, |chain, end, start| {
-                self.joins(chain, end, start)
+                self.joins(&root, chain, end, start)
             });
             if let Some(placing) = what {
                 let by_id = self.placed_by_id(&placing.entity);
@@ -1533,24 +1761,257 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 }
             }
         }
-        Ok(())
+        Ok(is_all)
     }
 
-    /// The last number of each chain that the source and this node agree on.
-    fn agreed(&self, root: &Root, by: &[ChainHead]) -> BTreeMap<ChainId, Sequence> {
-        let mut agreed = BTreeMap::new();
-        for head in by.iter().filter(|head| self.agrees(root, head)) {
-            let upto = agreed.entry(head.chain).or_insert(head.number);
-            *upto = head.number.max(*upto);
+    /// Keeps what a source that is believed said of headers.
+    fn note_labels(
+        &mut self,
+        root: Root,
+        labels: &[(Option<Placing>, Spots)],
+    ) -> Result<(), JournalError> {
+        let notes = label_note(&root, labels).into_iter().collect();
+        self.note(notes, |node| node.keep_labels(root, labels))
+    }
+
+    /// Takes what a source that is believed says is outside each part. The
+    /// entries of `told` are not held.
+    fn take_outside(
+        &mut self,
+        walk: &Walk,
+        asked: &Asked<'_>,
+        told: &BTreeMap<ChainId, Told>,
+        outside: Listed<'_, (u64, ListedCounts<'_>)>,
+        most: usize,
+    ) -> Result<Outside, JournalError> {
+        let root = walk.root;
+        let mut found = Outside::default();
+        let mut changed: BTreeMap<Part, Extent> = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for (place, counts) in outside {
+            let part = usize::try_from(place)
+                .ok()
+                .and_then(|place| walk.parts.get(place))
+                .filter(|part| !matches!(part, Part::Under(_)))
+                .filter(|_| seen.insert(place));
+            let Some((part, extent)) =
+                part.and_then(|part| self.walks.held.get(&root)?.get_key_value(part))
+            else {
+                continue;
+            };
+            let extent = changed
+                .entry(part.clone())
+                .or_insert_with(|| extent.clone());
+            let mut covered = Covered::new(most);
+            for item in asked.items(counts, &mut covered) {
+                if let Item::Run(chain, from, to) = item
+                    && told.contains_key(&chain)
+                {
+                    let apart = found.apart.entry(part.clone()).or_default();
+                    apart.add_run(chain, from, to, |_, _| false);
+                    continue;
+                }
+                found.explains |= self.explains(&root, &extent.outside, &item);
+                match item {
+                    Item::Run(chain, from, to) => {
+                        extent.outside.add_run(chain, from, to, |end, start| {
+                            self.joins(&root, &chain, end, start)
+                        });
+                    }
+                    Item::Lacks(id) => extent.outside.add_id(id),
+                    Item::Rests(_) => {}
+                }
+            }
+            found.is_cut |= covered.is_full;
         }
+        changed.retain(|part, extent| {
+            self.walks.held.get(&root).and_then(|held| held.get(part)) != Some(extent)
+        });
+        self.note_extents(root, changed)?;
+        Ok(found)
+    }
+
+    /// Whether `item`, which is said to be outside a part, has a header that is
+    /// held under `root` and that `outside` does not have.
+    fn explains(&self, root: &Root, outside: &Spots, item: &Item) -> bool {
+        let mut spots = Spots::default();
+        match *item {
+            Item::Run(chain, from, to) => {
+                for (from, to) in outside.outside(&chain, from, to) {
+                    spots.add_run(chain, from, to, |_, _| false);
+                }
+            }
+            Item::Lacks(id) if !outside.has_id(&id) => spots.add_id(id),
+            Item::Lacks(_) | Item::Rests(_) => {}
+        }
+        self.has_header(root, &spots, |_| false)
+    }
+
+    /// Whether one of these entries is a header that is held under `root` and
+    /// is not `known` yet.
+    fn has_header(&self, root: &Root, at: &Spots, known: impl Fn(&Kept) -> bool) -> bool {
+        self.withheld_in(Some(at)).any(|(_, _, id)| {
+            let kept = self.engine.kept(&id);
+            kept.is_some_and(|kept| kept.root == *root && !known(kept))
+        })
+    }
+
+    /// How far this node takes what the source says by number, of each chain.
+    ///
+    /// A number says something of the branch that the source has. Of what is held
+    /// that is the same one up to an entry that both hold. What is not held is
+    /// noted with the entry that a receipt names, once the source is known to
+    /// have that one in the line that ends what this node has of the chain.
+    fn agreed(&self, walk: &Walk, by: &Listed<'_, ChainHead>) -> Agreed {
+        let root = &walk.root;
+        let mut agreed = Agreed::default();
+        let is_believed = self.engine.lists(root, &walk.source);
+        for head in by.clone() {
+            // NOTE(ts): what a source that is not believed says explains nothing.
+            // It may serve to ask for more.
+            let is_same = self.has_head(root, &head)
+                || !is_believed && self.engine.reported_of(root, &head.chain) == Some(&head);
+            if is_same {
+                let upto = agreed.upto.entry(head.chain).or_insert(head.number);
+                *upto = head.number.max(*upto);
+            }
+        }
+        let mut unheld = BTreeMap::new();
+        for item in walk.asked.iter().filter(|_| is_believed) {
+            if let Item::Run(chain, from, _) = item
+                && self.is_past_held(root, chain, *from)
+            {
+                agreed.upto.remove(chain);
+                unheld.insert(*chain, (*from, BTreeSet::new()));
+            }
+        }
+        let mut wrong = BTreeSet::new();
+        for head in by.clone() {
+            let Some((_, named)) = unheld.get_mut(&head.chain) else {
+                continue;
+            };
+            let known = self.told(root, &head.chain).map(|told| told.head);
+            if known.is_some_and(|known| head.number == known.number && head != known) {
+                wrong.insert(head.chain);
+            }
+            // NOTE(ts): only what this node knows of, so the source cannot make
+            // this list long.
+            if known == Some(head)
+                || self.engine.reported_of(root, &head.chain) == Some(&head)
+                || self.has_head(root, &head)
+            {
+                named.insert(head);
+            }
+        }
+        for (chain, (from, named)) in unheld {
+            let known = self.told(root, &chain);
+            let known = known.filter(|_| !wrong.contains(&chain));
+            if let Some(told) = self.goes_on(root, known, from, &named) {
+                agreed.upto.insert(chain, told.head.number);
+                agreed.told.insert(chain, told);
+            }
+        }
+        agreed.wrong = wrong.into_iter().collect();
         agreed
     }
 
-    /// Whether what a source says by number, of a chain up to this entry,
-    /// says something here: both hold the same one, or a receipt that this
-    /// node holds names it.
-    fn agrees(&self, root: &Root, head: &ChainHead) -> bool {
-        self.has_head(root, head) || self.engine.reported_of(root, &head.chain) == Some(head)
+    /// What is known of the entries that are not held, before those from `from`
+    /// on, in the branch of a source that names these entries of the chain. `None`
+    /// when this node cannot tell whether what it has is of that branch.
+    fn goes_on(
+        &self,
+        root: &Root,
+        known: Option<&Told>,
+        from: Sequence,
+        by: &BTreeSet<ChainHead>,
+    ) -> Option<Told> {
+        let is_named = |head: &ChainHead| {
+            self.engine.reported_of(root, &head.chain) == Some(head)
+                || known.is_some_and(|known| known.head == *head)
+        };
+        let named = by.iter().filter(|head| is_named(head));
+        let head = *named.max_by_key(|head| head.number)?;
+        let has_held = by
+            .iter()
+            .any(|head| head.number.next() == Some(from) && self.has_head(root, head));
+        let mut told = match known {
+            Some(known) if by.contains(&known.head) => Told {
+                head,
+                ..known.clone()
+            },
+            // Of a branch that may leave what is held earlier it says nothing of
+            // the first numbers. So nothing is noted then.
+            _ => Told::of(head),
+        };
+        if has_held {
+            // What is held answers for itself.
+            let before = from.previous();
+            told.no_entity = told.no_entity.max(before);
+            for (part, _) in self.walks.parts(root) {
+                if let Some(before) = before.filter(|before| told_upto(&told, part) < Some(*before))
+                {
+                    told.outside.insert(part.clone(), before);
+                }
+            }
+        }
+        Some(told)
+    }
+
+    /// Notes what a node of the owner said of entries that are not held.
+    fn note_told(
+        &mut self,
+        root: Root,
+        told: BTreeMap<ChainId, Told>,
+        wrong: &[ChainId],
+        outside: &BTreeMap<Part, Spots>,
+        no_entity: &Spots,
+    ) -> Result<(), JournalError> {
+        let held: Vec<Part> = self
+            .walks
+            .parts(&root)
+            .map(|(part, _)| part.clone())
+            .collect();
+        let mut changed: BTreeMap<ChainId, Option<Told>> =
+            wrong.iter().map(|chain| (*chain, None)).collect();
+        for (chain, mut told) in told {
+            tell(&mut told, &held, outside, no_entity);
+            let is_some = told.no_entity.is_some() || !told.outside.is_empty();
+            if is_some && self.told(&root, &chain) != Some(&told) {
+                changed.insert(chain, Some(told));
+            }
+        }
+        let notes = changed
+            .iter()
+            .map(|(chain, told)| {
+                told.as_ref().map_or_else(
+                    || NoteEdit::Remove(told_key(&root, *chain)),
+                    |told| told_note(&root, told),
+                )
+            })
+            .collect();
+        self.note(notes, |node| {
+            let by_chain = node.walks.told.entry(root).or_default();
+            for (chain, told) in changed {
+                match told {
+                    Some(told) => drop(by_chain.insert(chain, told)),
+                    None => drop(by_chain.remove(&chain)),
+                }
+            }
+        })
+    }
+
+    /// What `told` says of these parts, before those it was of are given up.
+    fn told_for<'a>(told: &Told, parts: impl Iterator<Item = &'a Part>) -> Told {
+        // NOTE(ts): what is outside all changes is no change of an entity.
+        let around = [Part::All, Part::Of(Scope::Root)];
+        let around = around.iter().filter_map(|part| told.outside.get(part));
+        Told {
+            head: told.head,
+            outside: parts
+                .filter_map(|part| Some((part.clone(), told_upto(told, part)?)))
+                .collect(),
+            no_entity: around.copied().chain(told.no_entity).max(),
+        }
     }
 
     /// Whether `what` was read by a build that does not know what the entity
@@ -1566,7 +2027,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// NOTE(ts): a run that was said to change nothing is not new when it is said
     /// again. Else a source that says it with each reply would never be left.
-    fn unlabeled(&self, walk: &Walk, believed: bool, is_exact: bool, items: Vec<Item>) -> Spots {
+    fn unlabeled(
+        &self,
+        walk: &Walk,
+        believed: bool,
+        is_exact: bool,
+        items: impl Iterator<Item = Item>,
+    ) -> Spots {
         let labels = if believed {
             self.walks.labels.get(&walk.root)
         } else {
@@ -1623,7 +2090,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let into = self.walks.labels.entry(root).or_default();
         for (what, at) in labels {
             into.take(what.as_ref(), at, |chain, end, start| {
-                super::facts::joins(engine, chain, end, start)
+                super::facts::joins(engine, &root, chain, end, start)
             });
         }
         for placing in labels.iter().filter_map(|(what, _)| what.as_ref()) {
@@ -1700,6 +2167,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     fn go_past(&self, walk: &mut Walk, done: u64) {
         let was = walk.queue.len();
         let first = walk.queue.front().copied();
+        let size = |item: Option<&Item>| item.map_or(0, |item| item.size());
+        let before = size(first.as_ref());
         walk.drop_done(done);
         // NOTE(ts): what a reply has no room for is named again in the next
         // ask. So that names about twice as much as this one got through.
@@ -1718,7 +2187,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         } else {
             // NOTE(ts): a source that has all of the run and little room for a
             // reply goes no faster, and nothing tells one that lies from it.
-            walk.is_slow = true;
+            let further = before.saturating_sub(size(walk.queue.front()));
+            walk.slow = Some(walk.slow.unwrap_or(0).saturating_add(further));
         }
     }
 
@@ -1740,17 +2210,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
 }
 
 /// Whether an entry waits for what a source gives as its basis.
-const fn waits_for_basis(verdict: Option<&Verdict>) -> bool {
+const fn waits_for_basis(verdict: &Verdict) -> bool {
     matches!(
         verdict,
-        Some(
-            Verdict::Pending(
-                Awaiting::Statement(_)
-                    | Awaiting::Grant(_)
-                    | Awaiting::Founding(_)
-                    | Awaiting::Naming(_)
-            ) | Verdict::Refused(Refusal::NoAcceptance)
-        )
+        Verdict::Pending(
+            Awaiting::Statement(_)
+                | Awaiting::Grant(_)
+                | Awaiting::Founding(_)
+                | Awaiting::Naming(_)
+        ) | Verdict::Refused(Refusal::NoAcceptance)
     )
 }
 
@@ -1829,6 +2297,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
 }
 
 impl Walk {
+    /// The ask for entries that this walk stands at, also when its source came
+    /// to it by itself.
+    #[must_use]
+    pub fn asked_entries(&self) -> Ask {
+        let tips = self.tips.iter();
+        Ask::Entries {
+            root: self.root,
+            bare: self.bare,
+            after: self.after,
+            until: self.until,
+            tips: tips
+                .flat_map(|(chain, ids)| ids.iter().map(|id| (*chain, *id)))
+                .collect(),
+            parts: self.parts.clone(),
+        }
+    }
+
     /// Goes through all of it once more.
     fn begin_again(&mut self, pass: Pass) {
         self.pass = pass;
@@ -1837,6 +2322,7 @@ impl Walk {
         self.until = None;
         self.skipped = false;
         self.unfit = 0;
+        self.unfit_entries = 0;
         self.walked = None;
         self.known.clear();
         self.shared.clear();
@@ -1868,15 +2354,16 @@ impl Walk {
         }
     }
 
-    /// The one rule of what a walk may cost. Every reply comes through here,
-    /// and `before` is what the walk had come to when the reply came.
+    /// The one rule of what a walk may cost. Every reply comes through here, and
+    /// every piece of one that is read in pieces.
     ///
     /// A reply costs one of [`Limits::idle`]. It gets that back when the node
     /// holds something new, or has one of its own questions behind it. One
     /// that brought an entry which counts pays for one other reply too. So a
     /// walk takes no more replies than `idle`, twice what was gained, what was
     /// kept in the room for the rest, and the questions of the node itself.
-    fn settle(&mut self, before: Tally) {
+    fn settle(&mut self) {
+        let before = std::mem::replace(&mut self.settled, self.tally);
         let back = if self.tally.gained > before.gained {
             2
         } else {
@@ -1884,12 +2371,25 @@ impl Walk {
         };
         self.spent = self.spent.saturating_add(1).saturating_sub(back);
         if self.spent > self.limits.idle && !self.is_done() {
-            self.stage = Stage::Done(if self.unfit > 0 {
+            // NOTE(ts): only an entry can pay for a reply. So a label that did not
+            // fit is not why a slow source used the replies up.
+            self.stage = Stage::Done(if self.unfit_entries > 0 {
                 self.too_small()
-            } else if self.is_slow {
-                End::IdleTooSmall {
-                    needs: self.limits.idle.saturating_mul(2).saturating_add(1),
+            } else if let Some(passed) = self.slow {
+                End::Slow {
+                    passed,
+                    is_noted: false,
+                    left: self
+                        .queue
+                        .iter()
+                        .fold(0, |left, item| item.size().saturating_add(left)),
                 }
+            } else if self.is_cramped {
+                End::ReadingTooSmall {
+                    needs: self.limits.reading.saturating_mul(2).saturating_add(1),
+                }
+            } else if self.unfit > 0 {
+                self.too_small()
             } else {
                 End::Fault(Fault::NothingBelieved)
             });
@@ -1926,18 +2426,25 @@ impl Walk {
 
     /// Keeps of the parts that the source knows from the founding on those
     /// that this reply says too.
-    fn count_walked(&mut self, walked: &[u64]) {
+    fn count_walked(&mut self, walked: &Listed<'_, u64>) {
         // NOTE(ts): what this node did not take of a chain can be of any part.
         let walked: BTreeSet<Part> = walked
-            .iter()
+            .clone()
             .filter(|_| !self.skipped)
-            .filter_map(|place| self.parts.get(usize::try_from(*place).ok()?))
+            .filter_map(|place| self.parts.get(usize::try_from(place).ok()?))
             .cloned()
             .collect();
         self.walked = Some(match self.walked.take() {
             Some(before) => before.intersection(&walked).cloned().collect(),
             None => walked,
         });
+    }
+
+    /// Has the next ask name half as much, since there was no room to read all
+    /// of the reply. What was read of it is held by now.
+    fn ask_less(&mut self) {
+        self.pace = Some(self.asked.len().div_euclid(2).max(1));
+        self.is_cramped = true;
     }
 
     fn drop_done(&mut self, done: u64) {
@@ -2017,25 +2524,34 @@ impl<'a> Asked<'a> {
 
     /// The entries with these counts, as far as they can be told, without
     /// those that are covered already.
-    fn items(&self, counts: &[(u64, u64)], covered: &mut Covered) -> Vec<Item> {
-        let mut found = Vec::new();
+    fn items(
+        &self,
+        counts: impl IntoIterator<Item = (u64, u64)>,
+        covered: &mut Covered,
+    ) -> impl Iterator<Item = Item> {
         let all = self.items.last().map_or(0, |(first, item)| {
             first.saturating_add(item.size().saturating_sub(1))
         });
         let new = counts
-            .iter()
-            .flat_map(|(from, to)| covered.add(*from, (*to).min(all)));
-        for (from, to) in &new.collect::<Vec<_>>() {
+            .into_iter()
+            .flat_map(move |(from, to)| covered.add(from, to.min(all)));
+        new.flat_map(|(from, to)| self.between(from, to))
+    }
+
+    /// The entries with the counts `from` to `to`.
+    fn between(&self, from: u64, to: u64) -> Vec<Item> {
+        let mut found = Vec::new();
+        {
             let start = self
                 .items
-                .partition_point(|(first, _)| first <= from)
+                .partition_point(|(first, _)| *first <= from)
                 .saturating_sub(1);
             for (first, item) in self.items.iter().skip(start) {
-                if first > to {
+                if *first > to {
                     break;
                 }
                 let last = first.saturating_add(item.size().saturating_sub(1));
-                let (one, other) = ((*from).max(*first), (*to).min(last));
+                let (one, other) = (from.max(*first), to.min(last));
                 if one > other {
                     continue;
                 }
@@ -2059,18 +2575,36 @@ impl<'a> Asked<'a> {
 }
 
 /// Counts that something was said of, as runs that do not touch.
-#[derive(Default)]
-struct Covered(BTreeMap<u64, u64>);
+struct Covered {
+    runs: BTreeMap<u64, u64>,
+    /// How many of them there may be.
+    most: usize,
+    /// Whether there were more. Nothing is new from then on.
+    is_full: bool,
+}
+
+/// About the bytes that one of them takes, and that a list of what is new
+/// takes besides.
+const COUNT_BYTES: usize = 64;
 
 impl Covered {
+    const fn new(most: usize) -> Self {
+        Self {
+            runs: BTreeMap::new(),
+            most,
+            is_full: false,
+        }
+    }
+
     /// Adds the counts `from` to `to`, and answers which of them are new.
     fn add(&mut self, from: u64, to: u64) -> Counts {
-        if from > to {
+        self.is_full |= self.runs.len() >= self.most;
+        if from > to || self.is_full {
             return Vec::new();
         }
-        let before = self.0.range(..from).next_back().map(|(a, b)| (*a, *b));
+        let before = self.runs.range(..from).next_back().map(|(a, b)| (*a, *b));
         let mut met: Vec<_> = before.filter(|(_, end)| *end >= from).into_iter().collect();
-        met.extend(self.0.range(from..=to).map(|(a, b)| (*a, *b)));
+        met.extend(self.runs.range(from..=to).map(|(a, b)| (*a, *b)));
         let (mut start, mut last) = (from, to);
         let mut new = Vec::new();
         // The first count that is not looked at yet. `None` past the last.
@@ -2082,13 +2616,13 @@ impl Covered {
                 new.push((at, a.saturating_sub(1)));
             }
             at = b.checked_add(1);
-            self.0.remove(&a);
+            self.runs.remove(&a);
             (start, last) = (start.min(a), last.max(b));
         }
         if let Some(at) = at.filter(|at| *at <= to) {
             new.push((at, to));
         }
-        self.0.insert(start, last);
+        self.runs.insert(start, last);
         new
     }
 }
@@ -2097,6 +2631,8 @@ impl Covered {
 #[derive(Default)]
 struct Headers {
     runs: BTreeMap<ChainId, Vec<Run>>,
+    /// Numbers past all that is held of the chain.
+    unheld: BTreeMap<ChainId, Vec<Run>>,
     past: BTreeSet<EntryId>,
 }
 
@@ -2111,11 +2647,17 @@ impl Headers {
 
     /// All runs first, since a reply counts what an ask names in that order.
     fn items(self) -> VecDeque<Item> {
-        self.runs
+        let mut runs: BTreeMap<_, _> = self
+            .runs
             .into_iter()
+            .map(|(chain, runs)| (chain, joined(runs)))
+            .collect();
+        for (chain, unheld) in self.unheld {
+            runs.entry(chain).or_default().extend(unheld);
+        }
+        runs.into_iter()
             .flat_map(|(chain, runs)| {
-                joined(runs)
-                    .into_iter()
+                runs.into_iter()
                     .map(move |(from, to)| Item::Run(chain, from, to))
             })
             .chain(self.past.into_iter().map(Item::Lacks))
@@ -2148,6 +2690,16 @@ fn given_key(root: &Root, chain: ChainId) -> Vec<u8> {
     let mut key = note_key(root, GIVEN, None);
     key.extend(chain.to_string().into_bytes());
     key
+}
+
+fn told_key(root: &Root, chain: ChainId) -> Vec<u8> {
+    let mut key = note_key(root, TOLD, None);
+    key.extend(chain.to_string().into_bytes());
+    key
+}
+
+fn told_note(root: &Root, told: &Told) -> NoteEdit {
+    keep(told_key(root, told.head.chain), told.encode())
 }
 
 fn left_key(root: &Root, chain: ChainId) -> Vec<u8> {

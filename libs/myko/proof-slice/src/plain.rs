@@ -342,6 +342,12 @@ enum Right {
     Unknown,
 }
 
+/// Any grant lets its holder say what its own build reads.
+fn covers(change: &Change, grant: &Grant) -> bool {
+    grant.allows(Access::Write, &change.ty, &change.subject)
+        || Control::reads(&change.writer) == (change.ty.clone(), change.subject.clone())
+}
+
 impl<'p> Set<'p> {
     fn of<'a>(
         kept: impl IntoIterator<Item = &'a Durable>,
@@ -615,6 +621,7 @@ impl<'p> Set<'p> {
         };
         match says {
             Content::Receipt(receipt) if receipt.list == ListVersion::FIRST => Right::Never,
+            Content::FinishedTransactions(_) | Content::Commands(_) => Right::Never,
             Content::Through(through) => self
                 .right_in_session(one, through.session, None, owner)
                 .and_then(|person| {
@@ -824,12 +831,15 @@ impl<'p> Set<'p> {
             ActsBy::Designation(list) if list != ListVersion::FIRST => Right::Unknown,
             ActsBy::Designation(_) => Right::Never,
             ActsBy::Grant { grant, list } => {
-                if list != ListVersion::FIRST || self.principal(change.made_for).is_none() {
+                // What the root says of the person comes before who that is.
+                let is_theirs = matches!(self.statement(one.root, grant), Some(Statement::Grant(grant))
+                    if grant.holder == Holder::Principal(change.made_for) && covers(change, grant));
+                if list != ListVersion::FIRST
+                    || is_theirs && self.principal(change.made_for).is_none()
+                {
                     Right::Unknown
-                } else if listed(change.made_for) {
-                    self.never_a_statement(one, grant)
                 } else {
-                    Right::Never
+                    self.never_a_statement(one, grant)
                 }
             }
             ActsBy::Statement(on) => {
@@ -1063,6 +1073,12 @@ impl<'p> Set<'p> {
                 self.person(one, finished.session, owner).is_some()
                     && self.lists_root(one, finished.session, owner)
             }
+            Content::FinishedTransactions(finished) => self
+                .member(owner, one.key)
+                .is_some_and(|member| member.node == finished.writer),
+            Content::Commands(commands) => self
+                .member(owner, one.key)
+                .is_some_and(|member| member.node == commands.writer),
             Content::Change(change) => {
                 change.is_at_one_level()
                     && Control::of(change).is_ok()
@@ -1798,15 +1814,10 @@ impl<'p> Set<'p> {
             self.member(principal, one.key)
                 .is_some_and(|member| member.node == change.writer)
         };
-        // Any grant lets its holder say what its own build reads.
-        let covers = |grant: &Grant| {
-            grant.allows(Access::Write, &change.ty, &change.subject)
-                || Control::reads(&change.writer) == (change.ty.clone(), change.subject.clone())
-        };
         let granted = |grant: EntryId| {
             matches!(self.statement(one.root, grant), Some(Statement::Grant(grant))
                 if grant.holder == Holder::Principal(change.made_for)
-                    && covers(grant))
+                    && covers(change, grant))
         };
         match change.by.clone() {
             ActsBy::Session {
@@ -1845,7 +1856,7 @@ impl<'p> Set<'p> {
                     && match self.statement(one.root, id) {
                         Some(Statement::ActsFor(acts)) => acts.node == change.writer,
                         Some(Statement::Grant(grant)) => {
-                            grant.holder == Holder::Node(change.writer) && covers(grant)
+                            grant.holder == Holder::Node(change.writer) && covers(change, grant)
                         }
                         Some(Statement::Lending(lending)) => {
                             lending.node == change.writer

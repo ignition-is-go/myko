@@ -1,4 +1,6 @@
+mod checks;
 mod deciding;
+mod seen;
 pub mod walk;
 
 use std::{
@@ -7,18 +9,18 @@ use std::{
 };
 
 use myko_entry::{
-    ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    Edit, EntityRef, Entry, EntryId, FieldEdit, FieldEdits, Finish, FinishedInSession,
-    FinishedParts, FinishedTransactions, FoundPrincipal, FoundThing, Group, Link, ListVersion,
-    Login, Majors, Mark, MigrationId, NodeId, NodeList, Opened, Opens, Origin, Part, Payload,
-    Place, Placed, PrincipalId, ProofAccepted, PublicKey, Receipt, RecordVersion, Right, Root,
-    RootKind, RuleSet, Salt, Seen, Sequence, SessionTerms, Signer, StartId, Starts, Statement,
-    Subject, ThingId, TypeName, Unsigned, Unverified, WallTime,
+    ActsBy, Authority, Began, CONTROL, ChainHead, ChainId, Change, Commands, Content, Control,
+    Delivery, Durable, Edit, EntityRef, Entry, EntryId, FieldEdit, FieldEdits, Finish,
+    FinishedInSession, FinishedParts, FinishedTransactions, FoundPrincipal, FoundThing, Group,
+    Link, ListVersion, Login, Majors, Mark, MigrationId, NodeId, NodeList, Opened, Opens, Origin,
+    Part, Payload, Place, Placed, PrincipalId, ProofAccepted, PublicKey, Receipt, RecordVersion,
+    Right, Root, RootKind, RuleSet, Salt, Seen, Sequence, SessionTerms, Signer, StartId, Starts,
+    Statement, Subject, ThingId, TypeName, Unsigned, Unverified, WallTime,
 };
 use myko_journal::{Journal, JournalError, NoteEdit, Record, Shelf};
 
 use crate::{
-    env::Env,
+    env::{Env, Hands},
     level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness},
     marks::Marks,
     standing::{
@@ -35,6 +37,7 @@ use crate::{
     },
 };
 
+use checks::Arrived;
 pub use deciding::{Outcome, Step, Waiting};
 use walk::{Answer, Gap, Walks};
 
@@ -124,6 +127,8 @@ pub struct Node<J, S> {
     journal: J,
     env: Env,
     starts: Starts,
+    /// Whether an entry of its own was checked since it was opened.
+    signs_as_named: bool,
     /// How every entry in the journal stands. The shelves in the journal
     /// are a durable copy of this answer, and it is made again from the
     /// journal at open.
@@ -150,8 +155,12 @@ pub struct Node<J, S> {
     marks: Marks,
     /// One that it was shown and did not know.
     forgotten: Option<Mark>,
+    /// When each peer was last connected, as the transport said.
+    seen: BTreeMap<PublicKey, WallTime>,
     /// Why the journal failed, once it has. The node is stopped then.
     failure: Option<JournalError>,
+    /// Who checks signatures with it.
+    hands: Option<Box<dyn Hands>>,
 }
 
 /// A kept entry whose standing in the node, or whose shelf in the journal,
@@ -223,6 +232,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut start = [0; 16];
         env.entropy.fill(&mut start);
         let mut notes = journal.notes()?;
+        let seen = seen::take_from(&mut notes)?;
         let walks = Walks::take_from(&mut notes)?;
         let marks = Marks::new(StartId(start), Marks::take_from(&mut notes)?);
         let deciding = deciding::Deciding::load(notes)?;
@@ -250,6 +260,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             journal,
             env,
             starts,
+            signs_as_named: false,
             engine,
             state: State::default(),
             build,
@@ -260,7 +271,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             deciding,
             marks,
             forgotten: None,
+            seen,
             failure: None,
+            hands: None,
         };
         node.reindex(&records);
         node.read_labels();
@@ -299,6 +312,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.refused = BTreeSet::new();
             self.tree = Tree::default();
             self.walks = Walks::default();
+            self.seen = BTreeMap::new();
             self.deciding = deciding::Deciding::default();
         }
         result
@@ -310,6 +324,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.journal
     }
 
+    /// Has `hands` check the signatures of what a walk brings. With `None` the
+    /// node does so itself, as it does at first.
+    pub fn lend(&mut self, hands: Option<Box<dyn Hands>>) {
+        self.hands = hands;
+    }
+
     #[must_use]
     pub const fn id(&self) -> NodeId {
         self.identity.node
@@ -318,6 +338,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
     #[must_use]
     pub fn key(&self) -> PublicKey {
         self.identity.key.public()
+    }
+
+    /// The key this node signs with, for a transport to prove it by. What it
+    /// signs starts with a kind of its own, so it can never pass for an entry.
+    #[must_use]
+    pub const fn signer(&self) -> &S {
+        &self.identity.key
+    }
+
+    /// The root a chain is under, when this node holds its first entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn root_of(&self, chain: &ChainId) -> Result<Option<Root>, JournalError> {
+        self.running()?;
+        Ok(self.engine.opening(chain).map(|(_, root)| root))
     }
 
     #[must_use]
@@ -509,7 +546,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns an error if this node would not accept the entry from another,
     /// or could not make it durable. Nothing is written then.
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
-        self.write_from(root, draft, None)
+        self.write_from(root, draft, None, None)
     }
 
     fn write_from(
@@ -517,11 +554,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         root: Root,
         draft: Draft,
         origin: Option<Origin>,
+        group: Option<Group>,
     ) -> Result<Entry, WriteError> {
         self.running()?;
         self.at_level(&root, &draft.ty)?;
         let acting = self.for_owner(&root)?;
-        let group = self.group();
+        let group = group.unwrap_or_else(|| self.group());
         self.change(root, acting, draft, group, origin)
     }
 
@@ -926,11 +964,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// As [`Node::write`].
     pub fn write_seen(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
-        self.write_seen_from(root, draft, None)
+        self.write_seen_from(root, draft, None, None)
     }
 
     /// As [`Node::write_seen`], for a change that is part of the transaction
-    /// `origin` names. The node signs for what it says there.
+    /// `origin` names and of the command `group`. The node signs for what it
+    /// says there. `None` makes the change a command of its own.
     ///
     /// # Errors
     ///
@@ -940,10 +979,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         root: Root,
         draft: Draft,
         origin: Option<Origin>,
+        group: Option<Group>,
     ) -> Result<Entry, WriteError> {
         self.running()?;
         let draft = self.naming_seen(root, draft);
-        self.write_from(root, draft, origin)
+        self.write_from(root, draft, origin, group)
     }
 
     /// `draft`, naming every entry this node shows as current for each field
@@ -987,6 +1027,26 @@ impl<J: Journal, S: Signer> Node<J, S> {
             &Target::Under(root),
             &Content::FinishedTransactions(finished),
         )
+    }
+
+    /// States under `root` which commands of this node are stored in part,
+    /// which of those are at their end, and which an operator has seen.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`], and when no command is named, or one is named
+    /// twice.
+    pub fn state_commands(
+        &mut self,
+        root: Root,
+        began: Vec<Began>,
+        ended: Vec<Group>,
+        seen: Vec<Group>,
+    ) -> Result<Entry, WriteError> {
+        let commands = Commands::new(self.identity.node, began, ended, seen).ok_or(
+            WriteError::Unbuildable("a statement names each command once"),
+        )?;
+        self.append(&Target::Under(root), &Content::Commands(commands))
     }
 
     /// What this node shows for one field of one subject under `root`, at
@@ -1653,7 +1713,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.running()?;
         match Unverified::decode(bytes) {
             Ok(unverified) => {
-                let verdict = self.admit(unverified, |_, _| Ok(true))?;
+                let verdict = self.admit(unverified.into(), |_, _| Ok(true))?;
                 // Nothing is turned away here.
                 Ok(verdict.unwrap_or(Verdict::Duplicate))
             }
@@ -1666,11 +1726,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// when it says no, and then nothing is kept.
     fn admit(
         &mut self,
-        unverified: Unverified,
+        arrived: Arrived,
         is_wanted: impl FnOnce(&mut Self, &Kept) -> Result<bool, JournalError>,
     ) -> Result<Option<Verdict>, JournalError> {
         self.expire()?;
-        let header = unverified.header();
+        let header = arrived.header();
         let known = header.opening();
         let Some(opening) = known.or_else(|| self.opening_of(&header.chain())) else {
             return Ok(Some(Verdict::Refused(Refusal::UnknownChain(
@@ -1682,11 +1742,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let root = opening.1;
         if self.engine.kept(&header.id()).is_none()
             && !self.is_copied(&root)
-            && !(header.founds() == Some(root) && self.engine.awaits_founding(&root))
+            && !(header.founds() == Some(root) && self.engine.awaits_founding(&root, None))
         {
             return Ok(Some(Verdict::NotCopied(root)));
         }
-        let verified = match unverified.verify(&opening.0) {
+        let verified = match arrived.verify(&opening.0) {
             Ok(verified) => verified,
             Err(unsound) => return Ok(Some(Verdict::Refused(Refusal::Unsound(unsound)))),
         };
@@ -1946,11 +2006,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
         };
         let mut salt = [0; 32];
         self.env.entropy.fill(&mut salt);
-        let entry = Unsigned::new(RuleSet::CURRENT, self.starts, place, content, Salt(salt))
-            .sign(&self.identity.key);
-        let verified = Unverified::from(Delivery::Full(entry.clone()))
-            .verify(&key)
-            .map_err(|_| WriteError::Unbuildable("the node's key did not sign its own entry"))?;
+        let unsigned = Unsigned::new(RuleSet::CURRENT, self.starts, place, content, Salt(salt));
+        // NOTE(ts): the first entry since the node was opened shows that the
+        // signer signs with the key it names. The check costs more than all
+        // the rest of a write, so the entries after it go without.
+        let verified = if self.signs_as_named {
+            unsigned.sign_own(&self.identity.key)
+        } else {
+            let entry = unsigned.sign(&self.identity.key);
+            Unverified::from(Delivery::Full(entry))
+                .verify(&key)
+                .map_err(|_| WriteError::Unbuildable("the node's key did not sign its own entry"))?
+        };
+        self.signs_as_named = true;
+        let Delivery::Full(entry) = verified.delivery().clone() else {
+            return Err(WriteError::Unbuildable(
+                "a node's own write has its content",
+            ));
+        };
         let Placed::Durable(durable) = verified.placed() else {
             return Err(WriteError::Unbuildable("a node's own write is numbered"));
         };

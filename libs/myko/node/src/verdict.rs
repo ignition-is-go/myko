@@ -150,6 +150,10 @@ pub enum Refusal {
         "the entry it names is not a statement of the kind this entry rests on, under this root"
     )]
     NotAStatement,
+    /// It is held here under a root where nothing that this entry rests on
+    /// lies. A node that does not copy that root cannot say so, and waits.
+    #[error("{statement}, which it names, lies under another root")]
+    UnderAnotherRoot { statement: EntryId },
     #[error("the statement names another node or another principal")]
     NotTheStatedActor,
     #[error("the signer is not a designated node of the principal the statement speaks for")]
@@ -228,6 +232,7 @@ impl Refusal {
             | Self::NotReady(_)
             | Self::OutsideGrant
             | Self::NotAStatement
+            | Self::UnderAnotherRoot { .. }
             | Self::NotTheStatedActor
             | Self::NotTheirStatement
             | Self::NotTheirNode

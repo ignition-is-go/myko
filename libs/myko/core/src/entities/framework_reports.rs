@@ -426,6 +426,54 @@ impl ReportHandler for GetPersistHealth {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Interrupted commands
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The commands that a crash interrupted, the oldest first, also those that an
+/// operator has dealt with.
+#[myko_macros::myko_report(Vec<crate::server::InterruptedCommand>)]
+pub struct GetInterruptedCommands {}
+
+impl ReportHandler for GetInterruptedCommands {
+    type Output = Vec<crate::server::InterruptedCommand>;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn compute(&self, ctx: ReportContext) -> impl Materialize<Arc<Self::Output>, Definite> {
+        let server = Arc::clone(crate::core::capability::ServerScoped::__server_ctx(&ctx));
+        interval(Duration::from_secs(1))
+            .map(move |_tick| Arc::new(server.interrupted_commands()))
+            .deduped()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn compute(&self, _ctx: ReportContext) -> impl Materialize<Arc<Self::Output>, Definite> {
+        Cell::new(Arc::new(Vec::new())).lock()
+    }
+}
+
+/// Says that an operator has dealt with interrupted commands. The health is no
+/// longer bad for them. Nothing that they wrote changes.
+#[myko_macros::myko_command(usize)]
+pub struct SeeInterruptedCommands {
+    pub ids: Vec<Arc<str>>,
+}
+
+impl crate::command::CommandHandler for SeeInterruptedCommands {
+    fn execute(
+        self,
+        ctx: crate::command::CommandContext,
+    ) -> Result<usize, crate::command::CommandError> {
+        use crate::core::capability::{RequestScoped as _, ServerScoped as _};
+        ctx.__server_ctx()
+            .see_interrupted(&self.ids)
+            .map(|()| self.ids.len())
+            .map_err(|why| {
+                crate::command::CommandError::new(ctx.tx().to_owned(), &*ctx.command_id, why)
+            })
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // ts-rs Export Registrations
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -435,5 +483,6 @@ crate::register_typegen_type!(
     EntitySnapshotDifferenceData,
     LogLevel,
     EventContainer,
-    PersistHealthStatus
+    PersistHealthStatus,
+    crate::server::InterruptedCommand
 );

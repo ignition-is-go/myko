@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    bytes::{Malformed, Reader, Writer, strictly_ascending},
+    bytes::{Listed, Malformed, Reader, Writer, strictly_ascending},
     content::{Change, Content},
     hash::Digest,
     header::{ChainHead, Sequence},
@@ -21,11 +21,13 @@ use crate::{
 
 const ENTRIES: &str = "myko/walk/ask-entries/1";
 const NAMED: &str = "myko/walk/ask-named/1";
+const ONWARD: &str = "myko/walk/onward/1";
 const NOTHING: &str = "myko/walk/nothing/1";
 const GIVES: &str = "myko/walk/entries/1";
 const ANSWERS: &str = "myko/walk/named/1";
 const EXTENT: &str = "myko/walk/extent/1";
 const LABELS: &str = "myko/walk/labels/1";
+const TOLD: &str = "myko/walk/told/1";
 const NEWEST: &str = "myko/walk/newest/1";
 const PARTS: &str = "myko/walk/parts/1";
 const BOOKMARK: &str = "myko/walk/bookmark/3";
@@ -131,7 +133,7 @@ impl Content {
             // NOTE(ts): it names users and their transactions, which one who
             // reads a part only may not know. They are told that its header is
             // no change, as they are of a grant.
-            Self::FinishedTransactions(_) | Self::FinishedInSession(_) => false,
+            Self::FinishedTransactions(_) | Self::FinishedInSession(_) | Self::Commands(_) => false,
         }
     }
 }
@@ -241,6 +243,17 @@ impl Part {
         let parts: Vec<_> = parts.iter().collect();
         writer.list(&parts, |writer, part| part.write(writer));
         writer.finish()
+    }
+
+    /// The bytes that these take in an ask.
+    #[must_use]
+    pub fn size_all(parts: &[Self]) -> usize {
+        let mut writer = Writer::new(PARTS);
+        let none = writer.len();
+        parts.iter().fold(0, |sum: usize, part| {
+            part.write(writer.truncate(none));
+            sum.saturating_add(writer.len().saturating_sub(none))
+        })
     }
 
     /// Reads what [`Part::encode_all`] wrote.
@@ -426,6 +439,68 @@ impl Extent {
         let outside = Spots::read(&mut reader)?;
         reader.finish()?;
         Ok(Self { outside, walked })
+    }
+}
+
+/// What a node was told of the first entries of a chain that it does not hold,
+/// from a source of the owner that holds `head` there.
+///
+/// A number says something of one branch alone. So what is said by number of an
+/// entry that is not held is kept with the entry that ends its branch, and
+/// explains no header that comes later. Of each part there is one number, so
+/// this does not grow with what is said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Told {
+    pub head: ChainHead,
+    /// The entries up to this one are outside the part.
+    pub outside: BTreeMap<Part, Sequence>,
+    /// The entries up to this one change no entity.
+    pub no_entity: Option<Sequence>,
+}
+
+impl Told {
+    #[must_use]
+    pub const fn of(head: ChainHead) -> Self {
+        Self {
+            head,
+            outside: BTreeMap::new(),
+            no_entity: None,
+        }
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer::new(TOLD);
+        write_heads(&mut writer, &[self.head]);
+        let outside: Vec<_> = self.outside.iter().collect();
+        writer.list(&outside, |writer, (part, upto)| {
+            part.write(writer);
+            writer.u64(upto.get());
+        });
+        writer.u64(self.no_entity.map_or(0, Sequence::get));
+        writer.finish()
+    }
+
+    /// Reads what [`Told::encode`] wrote.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let mut reader = Reader::new(bytes, TOLD)?;
+        let [head] = reader.list("the heads", read_head)?[..] else {
+            return Err(Malformed::Invalid("one entry ends a branch"));
+        };
+        let outside = reader.list("the parts", |reader| {
+            Ok((Part::read(reader)?, read_number(reader)?))
+        })?;
+        let no_entity = Sequence::new(reader.u64("a number")?);
+        reader.finish()?;
+        Ok(Self {
+            head,
+            outside: outside.into_iter().collect(),
+            no_entity,
+        })
     }
 }
 
@@ -784,8 +859,10 @@ pub enum Reply {
     },
     Named {
         entries: Vec<Vec<u8>>,
-        /// The last entry of each chain that the counts of numbers speak of.
-        /// They say something to an asker that has the same one there.
+        /// The last entry of each chain that the counts of numbers speak of, and
+        /// the one before the first of them. The source holds both in one line,
+        /// so an asker that has the same one there can tell of which branch the
+        /// numbers are.
         by: Vec<ChainHead>,
         /// For a part, by its place in the ask, the entries outside it.
         outside: Vec<(u64, Counts)>,
@@ -796,6 +873,32 @@ pub enum Reply {
         done: u64,
     },
 }
+
+/// A reply in the bytes that it came in. Its lists are read as they are gone
+/// through, so it takes no memory whatever is in them.
+#[derive(Debug, Clone)]
+pub enum Reading<'a> {
+    /// As [`Reply::Nothing`].
+    Nothing,
+    /// As [`Reply::Entries`].
+    Entries {
+        entries: Listed<'a, &'a [u8]>,
+        walked: Listed<'a, u64>,
+        heads: Listed<'a, ChainHead>,
+        more: bool,
+    },
+    /// As [`Reply::Named`].
+    Named {
+        entries: Listed<'a, &'a [u8]>,
+        by: Listed<'a, ChainHead>,
+        outside: Listed<'a, (u64, ListedCounts<'a>)>,
+        labels: Listed<'a, (Option<Placing>, ListedCounts<'a>)>,
+        done: u64,
+    },
+}
+
+/// As [`Counts`], in the bytes of a reply.
+pub type ListedCounts<'a> = Listed<'a, (u64, u64)>;
 
 fn read_flag(reader: &mut Reader<'_>, what: &'static str) -> Result<bool, Malformed> {
     match reader.tag(what)? {
@@ -821,6 +924,23 @@ fn write_ids(writer: &mut Writer, ids: &[EntryId]) {
     writer.list(ids, |writer, id| {
         writer.text(&id.to_string());
     });
+}
+
+/// The parts of an ask, each once. One takes a byte of an ask and a hundred here,
+/// and is looked for in what the source holds.
+fn read_parts(reader: &mut Reader<'_>) -> Result<Vec<Part>, Malformed> {
+    let mut seen = BTreeSet::new();
+    reader.list("the parts", |reader| {
+        let from = reader.rest();
+        let part = Part::read(reader)?;
+        // NOTE(ts): a part has one form, so its bytes tell it from the others.
+        let bytes = from.len().saturating_sub(reader.rest().len());
+        if seen.insert(from.get(..bytes)) {
+            Ok(part)
+        } else {
+            Err(Malformed::Invalid("each part once"))
+        }
+    })
 }
 
 fn write_tips(writer: &mut Writer, tips: &[(ChainId, EntryId)]) {
@@ -852,10 +972,14 @@ fn write_counts(writer: &mut Writer, counts: &[(u64, u64)]) {
     });
 }
 
-fn read_counts(reader: &mut Reader<'_>) -> Result<Vec<(u64, u64)>, Malformed> {
-    reader.list("the counts", |reader| {
+fn read_counts<'a>(reader: &mut Reader<'a>) -> Result<ListedCounts<'a>, Malformed> {
+    reader.listed("the counts", |reader| {
         Ok((reader.u64("a count")?, reader.u64("a count")?))
     })
+}
+
+fn read_delivery<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], Malformed> {
+    reader.bytes("an entry")
 }
 
 fn write_chain(writer: &mut Writer, chain: Option<&ChainId>) {
@@ -882,13 +1006,11 @@ fn write_heads(writer: &mut Writer, heads: &[ChainHead]) {
     });
 }
 
-fn read_heads(reader: &mut Reader<'_>) -> Result<Vec<ChainHead>, Malformed> {
-    reader.list("the heads", |reader| {
-        Ok(ChainHead {
-            chain: read_chain(reader)?,
-            number: read_number(reader)?,
-            entry: read_entry(reader)?,
-        })
+fn read_head(reader: &mut Reader<'_>) -> Result<ChainHead, Malformed> {
+    Ok(ChainHead {
+        chain: read_chain(reader)?,
+        number: read_number(reader)?,
+        entry: read_entry(reader)?,
     })
 }
 
@@ -898,6 +1020,36 @@ impl Ask {
         match self {
             Self::Entries { root, .. } | Self::Named { root, .. } => root,
         }
+    }
+
+    /// A hash that names this ask.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        Self::digest_of(&self.encode())
+    }
+
+    /// The same, of an ask that is encoded already.
+    #[must_use]
+    pub fn digest_of(encoded: &[u8]) -> [u8; 32] {
+        *Digest::of(ENTRIES, encoded).as_bytes()
+    }
+
+    /// A hash that names what is asked next by itself after the ask named
+    /// `before`, when the page gave of each of these chains up to these
+    /// entries. Two that agree on the ask before and on the page agree on
+    /// this, and neither needs the whole ask for it.
+    #[must_use]
+    pub fn digest_after(
+        before: &[u8; 32],
+        given: &BTreeMap<ChainId, BTreeSet<EntryId>>,
+    ) -> [u8; 32] {
+        let mut writer = Writer::new(ONWARD);
+        writer.bytes(before);
+        for (chain, ends) in given {
+            let ends: Vec<_> = ends.iter().copied().collect();
+            write_ids(writer.text(&chain.to_string()), &ends);
+        }
+        *Digest::of(ONWARD, &writer.finish()).as_bytes()
     }
 
     #[must_use]
@@ -943,6 +1095,19 @@ impl Ask {
         }
     }
 
+    /// The root that an encoded ask is of. Nothing after it is read, so the
+    /// rest may be malformed.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes that do not begin as an ask does.
+    pub fn root_of(bytes: &[u8]) -> Result<Root, Malformed> {
+        match Reader::any(bytes)? {
+            (ENTRIES | NAMED, mut reader) => Root::parse(reader.text("the root")?),
+            _ => Err(Malformed::Invalid("an ask of a known kind")),
+        }
+    }
+
     /// Reads an ask off the wire.
     ///
     /// # Errors
@@ -960,11 +1125,11 @@ impl Ask {
                 tips: reader.list("the tips", |reader| {
                     Ok((read_chain(reader)?, read_entry(reader)?))
                 })?,
-                parts: reader.list("the parts", Part::read)?,
+                parts: read_parts(&mut reader)?,
             },
             NAMED => Self::Named {
                 root: root(&mut reader)?,
-                parts: reader.list("the parts", Part::read)?,
+                parts: read_parts(&mut reader)?,
                 places: read_flag(&mut reader, "whether to say what is changed")?,
                 runs: reader.list("the chains", |reader| {
                     Ok((read_chain(reader)?, read_runs(reader)?))
@@ -1033,27 +1198,64 @@ impl Reply {
     ///
     /// Refuses bytes that are not a reply in its one form.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let all = |entries: Listed<'_, &[u8]>| entries.map(<[u8]>::to_vec).collect();
+        Ok(match Reading::of(bytes)? {
+            Reading::Nothing => Self::Nothing,
+            Reading::Entries {
+                entries,
+                walked,
+                heads,
+                more,
+            } => Self::Entries {
+                entries: all(entries),
+                walked: walked.collect(),
+                heads: heads.collect(),
+                more,
+            },
+            Reading::Named {
+                entries,
+                by,
+                outside,
+                labels,
+                done,
+            } => Self::Named {
+                entries: all(entries),
+                by: by.collect(),
+                outside: outside
+                    .map(|(part, counts)| (part, counts.collect()))
+                    .collect(),
+                labels: labels
+                    .map(|(what, counts)| (what, counts.collect()))
+                    .collect(),
+                done,
+            },
+        })
+    }
+}
+
+impl<'a> Reading<'a> {
+    /// As [`Reply::decode`], without taking anything out.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes that are not a reply in its one form.
+    pub fn of(bytes: &'a [u8]) -> Result<Self, Malformed> {
         let (kind, mut reader) = Reader::any(bytes)?;
-        let deliveries = |reader: &mut Reader<'_>| {
-            reader.list("the entries", |reader| {
-                Ok(reader.bytes("an entry")?.to_vec())
-            })
-        };
         let reply = match kind {
             NOTHING => Self::Nothing,
             GIVES => Self::Entries {
-                entries: deliveries(&mut reader)?,
-                walked: reader.list("the parts", |reader| reader.u64("a part"))?,
-                heads: read_heads(&mut reader)?,
+                entries: reader.listed("the entries", read_delivery)?,
+                walked: reader.listed("the parts", |reader| reader.u64("a part"))?,
+                heads: reader.listed("the heads", read_head)?,
                 more: read_flag(&mut reader, "whether there is more")?,
             },
             ANSWERS => Self::Named {
-                entries: deliveries(&mut reader)?,
-                by: read_heads(&mut reader)?,
-                outside: reader.list("the parts", |reader| {
+                entries: reader.listed("the entries", read_delivery)?,
+                by: reader.listed("the heads", read_head)?,
+                outside: reader.listed("the parts", |reader| {
                     Ok((reader.u64("a part")?, read_counts(reader)?))
                 })?,
-                labels: reader.list("the labels", |reader| {
+                labels: reader.listed("the labels", |reader| {
                     Ok((Placing::read(reader)?, read_counts(reader)?))
                 })?,
                 done: reader.u64("how many were looked at")?,
@@ -1095,6 +1297,25 @@ mod tests {
         assert_eq!(spots.outside(&chain, at(3), at(4)), Vec::new());
         spots.add_run(chain, at(8), Sequence::LAST, |_, _| false);
         assert_eq!(spots.outside(&chain, at(5), Sequence::LAST), whole(5, 6));
+    }
+
+    #[test]
+    fn what_was_told_of_a_chain_reads_back() -> Result<(), Malformed> {
+        let head = ChainHead {
+            chain: ChainId::LEAST,
+            number: at(9),
+            entry: EntryId::LEAST,
+        };
+        let none = Told::of(head);
+        let some = Told {
+            outside: BTreeMap::from([(Part::All, at(3)), (Part::Mine, at(9))]),
+            no_entity: Some(at(4)),
+            ..none
+        };
+        for told in [none, some] {
+            assert_eq!(Told::decode(&told.encode())?, told);
+        }
+        Ok(())
     }
 
     /// A bookmark reads back as it was written, and one that is further on is

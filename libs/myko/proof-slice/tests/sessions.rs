@@ -1691,7 +1691,11 @@ fn a_session_under_another_principal_is_worth_nothing_here() -> Outcome {
         &Content::Change(Box::new(change)),
     )?;
     let verdict = desk.w.mesh.deliver(a, &write)?;
-    assert_eq!(verdict, Verdict::Refused(Refusal::NotAStatement));
+    let statement = session.header().id();
+    assert_eq!(
+        verdict,
+        Verdict::Refused(Refusal::UnderAnotherRoot { statement })
+    );
     Ok(())
 }
 

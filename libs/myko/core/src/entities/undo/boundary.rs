@@ -11,25 +11,34 @@ pub fn begin_undo_history(
     server: &Arc<crate::server::MykoServerContext>,
     id: &str,
 ) -> Result<bool, String> {
-    server.registry.coordinate_exclusive(|| {
-        server.flush_history_writes()?;
-        let provider = server
-            .history_replay()
-            .ok_or("durable undo history is unavailable")?;
-        if provider.undo_boundary_exists(id)? {
+    server.settle_history()?;
+    let provider = server
+        .history_replay()
+        .ok_or("durable undo history is unavailable")?;
+    if provider.undo_boundary_exists(id)? {
+        return Ok(false);
+    }
+    server.require_undo_backend(UndoHistoryBoundary::ENTITY_NAME_STATIC)?;
+    let request = Arc::new(crate::request::RequestContext::internal(
+        Uuid::new_v4().to_string().into(),
+        server.host_id,
+        "undo-boundary",
+    ));
+    let ctx = CommandContext::new("myko:undo-history-boundary".into(), request, server.clone());
+    // Another caller can have begun it since, and is not on the disk yet.
+    let begins = server.registry.coordinate_exclusive(|| {
+        let boundary = UndoHistoryBoundary { id: id.into() };
+        if server
+            .entity_snapshot::<UndoHistoryBoundary>(&boundary.id)
+            .is_some()
+        {
             return Ok(false);
         }
-        server.require_undo_backend(UndoHistoryBoundary::ENTITY_NAME_STATIC)?;
-        let request = Arc::new(crate::request::RequestContext::internal(
-            Uuid::new_v4().to_string().into(),
-            server.host_id,
-            "undo-boundary",
-        ));
-        let ctx = CommandContext::new("myko:undo-history-boundary".into(), request, server.clone());
-        ctx.emit_set(&UndoHistoryBoundary { id: id.into() })
-            .map_err(|error| error.message)?;
-        drop(ctx);
-        server.flush_history_writes()?;
-        Ok(true)
-    })
+        ctx.emit_set(&boundary)
+            .map_err(|error| error.message)
+            .map(|()| true)
+    })?;
+    drop(ctx);
+    server.settle_history()?;
+    Ok(begins)
 }

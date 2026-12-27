@@ -798,7 +798,12 @@ impl Story {
         for pass in 0..2 {
             dice.shuffle(&mut order);
             if pass > 0 {
-                order.sort_by_key(|entry| entry.header().opening().is_none());
+                // An offer to lend is not taken before the founding that says who
+                // may sign it.
+                order.sort_by_key(|entry| {
+                    let header = entry.header();
+                    (header.founds().is_none(), header.opening().is_none())
+                });
             }
             for entry in &order {
                 if headers.contains(&entry.header().id()) || pass == 0 && dice.chance(25) {

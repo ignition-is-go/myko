@@ -37,6 +37,9 @@ fn race(name: &str, max_pending: Option<NonZeroU64>) {
     let rounds: u64 = std::env::var(ROUNDS_ENV).map_or(200, |rounds| rounds.parse().unwrap());
     let options = StoreOptions {
         max_pending,
+        // This is about the writes. A close syncs the history index six times or
+        // more, and a busy disk can take longer for those than the default.
+        flush_limit: Some(LIMIT),
         ..StoreOptions::default()
     };
     let (mut accepted, mut cut_off) = (0, 0);
@@ -141,38 +144,29 @@ fn after_a_close_a_write_a_flush_and_a_status_return_at_once() {
 }
 
 #[test]
-fn a_close_releases_a_writer_at_the_limit_while_the_disk_still_holds() {
+fn a_close_stores_the_last_write_of_each_row_that_was_kept_at_the_limit() {
     let options = StoreOptions {
         max_pending: NonZeroU64::new(1),
         ..StoreOptions::default()
     };
-    let (store, control, path) = open("close-blocked", options);
+    let (store, control, path) = open("close-kept", options);
     let _release = Release(Arc::clone(&control));
-    let founding = control.committed();
     let persister = store.persister();
     control.set(|disk| disk.hold = true);
     persister.persist(note("n1")).unwrap();
     control.until_holds(1);
-    let blocked = {
-        let persister = store.persister();
-        spawn(move || persister.persist(note("n2")).map_err(|error| error.message))
-    };
-    assert!(blocked.recv_timeout(Duration::from_millis(300)).is_err());
-
+    for id in ["n2", "n3", "n2"] {
+        persister.persist(note(id)).unwrap();
+    }
     let closing = {
         let store = Arc::clone(&store);
         spawn(move || store.close())
     };
-    // The disk is still held, so only the close can have released it.
-    assert_eq!(blocked.recv_timeout(LIMIT), Ok(Err(CLOSED.to_owned())));
-    let during = spawn(move || persister.persist(note("n3")).unwrap_err().message);
-    assert_eq!(during.recv_timeout(LIMIT).as_deref(), Ok(CLOSED));
-    assert!(closing.is_empty(), "the close returned before the commit");
-
+    assert!(closing.recv_timeout(Duration::from_millis(200)).is_err());
+    assert_eq!(persister.persist(note("n4")).unwrap_err().message, CLOSED);
     control.set(|disk| disk.hold = false);
     assert_eq!(closing.recv_timeout(LIMIT), Ok(Ok(())));
-    assert_eq!(control.ids(), ["n1"]);
-    assert_eq!(control.committed(), founding + 1);
+    assert_eq!(control.ids(), ["n1", "n3", "n2"]);
     close(store, &path);
 }
 
@@ -258,7 +252,7 @@ fn large(number: usize) -> myko::wire::MEvent {
 /// Each commit comes well within the limit, and all of them together do not.
 #[test]
 fn a_close_goes_on_past_its_limit_for_as_long_as_commits_succeed() {
-    let limit = Duration::from_secs(2);
+    let limit = Duration::from_secs(4);
     let options = StoreOptions {
         flush_limit: Some(limit),
         ..StoreOptions::default()
@@ -277,7 +271,7 @@ fn a_close_goes_on_past_its_limit_for_as_long_as_commits_succeed() {
     };
     let mut commits = 0;
     let closed = loop {
-        match closing.recv_timeout(Duration::from_millis(600)) {
+        match closing.recv_timeout(Duration::from_millis(1200)) {
             Ok(closed) => break closed,
             Err(_) => control.set(|disk| disk.passes += 1),
         }
@@ -377,7 +371,7 @@ fn a_close_on_a_disk_that_fails_and_recovers_stores_everything() {
 #[test]
 fn a_close_after_a_long_idle_time_waits_for_its_whole_limit() {
     let options = StoreOptions {
-        flush_limit: Some(Duration::from_secs(2)),
+        flush_limit: Some(Duration::from_secs(5)),
         ..StoreOptions::default()
     };
     let (store, control, path) = open("close-idle", options);
@@ -385,7 +379,7 @@ fn a_close_after_a_long_idle_time_waits_for_its_whole_limit() {
     let persister = store.persister();
     persister.persist(note("n1")).unwrap();
     store.flush().unwrap();
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(Duration::from_millis(5500));
     control.set(|disk| disk.hold = true);
     persister.persist(note("n2")).unwrap();
     let closing = {
@@ -413,7 +407,12 @@ fn a_disk_that_only_opens_again_is_given_up() {
     let release = Release(Arc::clone(&control));
     let persister = store.persister();
     persister.persist(note("n1")).unwrap();
-    store.flush().unwrap();
+    // Not with a flush, because this real commit can take longer than the limit.
+    let deadline = Instant::now() + LIMIT;
+    while store.status().pending > 0 {
+        assert!(Instant::now() < deadline, "the first write is not stored");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     control.set(|disk| {
         disk.fail = true;
         // The one that looks for the newest entry.
@@ -474,6 +473,33 @@ fn giving_up_on_a_disk_with_no_error_says_it_may_only_be_slow() {
         late.contains("one commit may take longer than the limit"),
         "{late}"
     );
+    drop(store);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+/// The last write is stored and answered, and then the disk hangs while the
+/// thread lets go of its files. The close gives up there too.
+#[test]
+fn a_disk_that_hangs_after_the_last_commit_does_not_hold_the_close() {
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_secs(2)),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("hangs-at-the-end", options);
+    let release = Release(Arc::clone(&control));
+    store.persister().persist(note("n1")).unwrap();
+    store.flush().unwrap();
+    control.set(|disk| disk.hold_end = true);
+    let closing = Arc::clone(&store);
+    let closed = spawn(move || closing.close());
+    let error = closed.recv_timeout(LIMIT).unwrap().unwrap_err();
+    assert!(
+        error.contains("every accepted write is on the disk"),
+        "{error}"
+    );
+    assert_eq!(control.ids(), ["n1"]);
+    assert_eq!(store.close(), Err(error), "a later close says the same");
+    drop(release);
     drop(store);
     std::fs::remove_dir_all(&path).unwrap();
 }

@@ -6,10 +6,11 @@ in a data folder, and no database is needed. The crate documentation in
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS` | 10 | A flush or a close gives up when no write reached the disk for this long. Set it above the slowest commit of the disk: a longer one looks the same as a disk that hangs. 0 never gives up. |
+| `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS` | 10 | A flush or a close gives up when no write reached the disk for this long. Set it above the slowest commit of the disk: a longer one looks the same as a disk that hangs. A close then gives the history index and the journal the same time each to be closed. 0 never gives up. |
 | `MYKO_NODE_STORE_STALL_TIMEOUT_SECS` | 10 | The health report turns unhealthy when writes wait and none was stored for this long, or when one write waited this long while others were stored. 0 never reports it. |
 | `MYKO_NODE_STORE_RETRY_DELAY_MS` | 1000 | The wait between tries to reach a disk that failed. |
-| `MYKO_NODE_STORE_MAX_PENDING` | no limit | Writes that may wait for the disk before a write blocks. |
+| `MYKO_NODE_STORE_MAX_PENDING` | no limit | Writes that may wait for the disk before the store keeps only the last value of each row that nobody waits for and no user made. It does that without this number too, once writes wait and none was stored for `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS`, or for 10 seconds when that is 0. No write blocks. |
+| `MYKO_NODE_STORE_GAP_MS` | 5 | How long a flush looks for a moment at which no command runs. A command that is shorter is then whole after a crash, unless others overlap with it for all that time. It is the same when many writes wait for the disk. 0 does not look. An answer comes later by up to this much while others have a command open. |
 | `MYKO_NODE_STORE_HISTORY_CACHE_BYTES` | 67108864 | Memory for pages of the history index. |
 
 A supervisor must give the process longer to stop than the store needs to
@@ -28,6 +29,82 @@ gives up on a disk that has come back.
 Memory grows with every write, not only with rows. Each rewrite of one field
 of a small row added about 4.8 KB of resident memory (measured over 90,000
 rewrites).
+
+## For the author of a command
+
+There is nothing to call and nothing to note. You may rely on this:
+
+1. The disk always holds a beginning of the order in which all writes were made. A crash takes away the newest writes and nothing from the middle.
+2. An answer, also an error or a "not found", means that everything written before its end is on the disk. What the command saw is part of that.
+3. A command reads its own writes. Others see them at once too, and are answered while it runs.
+4. "May still be stored" comes only when the disk is late, after `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS`.
+
+Know this:
+
+5. A crash can cut a command that runs for longer than `MYKO_NODE_STORE_GAP_MS`, and a shorter one when commands overlap without a pause for that long. What it wrote until then stays. Its client was never told "done". See below.
+6. Rows that must never be on the disk without each other belong in one call, such as `emit_set_batch`. No crash cuts that.
+7. "Done" covers what the command wrote before it returned, with what its writes set off by relations and graph edges. It does not cover a command of a saga that one of its writes set off, nor what a thread writes that it started and did not wait for. Those come later. A crash before they write anything loses them, and nothing lists that.
+8. One server has one journal. A server with two does not start.
+
+## Answers and the disk
+
+Every write gets its place in one order before anybody can see it. That order is
+what the disk gets. So whoever saw a change ends after it in that order, and the
+answer waits for its own place only. Nobody notes what a command read.
+
+A long command holds up nobody. A flush looks for a moment at which no command
+runs, for `MYKO_NODE_STORE_GAP_MS`. Without one it goes through the commands that
+run, where it can at a place where only those run that take longer. It stores
+with their entries that they have no end yet. The end of a command is stored
+with its last write. How long a command runs counts, and never how long its
+writes waited. When more waits than one commit takes, each commit ends by the
+same rule, and the time is that in which the writes were made.
+
+A write that the store refuses after it has its place would leave a hole that
+others may have built on. The store then stops, as it does with a disk that
+fails: writes and answers fail with the cause, and so does the health report.
+
+One batch is signed and stored as a whole, and everything that is written after
+it waits for that.
+
+The server cannot see what a client read in a live view before it sent a
+command.
+
+## A command that a crash interrupted
+
+A command that is on the disk without its end was interrupted. Nothing takes it
+back by itself, because others may have built on it. The next start shows it:
+
+- The log has an error with its name, its id and its person.
+- The health report is not good, and names it.
+- The report `GetInterruptedCommands` lists it with the rows that it wrote.
+- The history of the person has it, with `interrupted` set.
+
+The person can undo it like any other transaction. When somebody changed one of
+its rows since, the undo is refused and names the rows. A command that no person
+called, such as one of a thread of the server, has no history to undo it from.
+
+A delete that was cut is finished by the start. What belonged to the row, by a
+relation or as an edge of a graph, is removed as a part of the same command, so
+one undo brings all of it back.
+
+A change that comes from no command and can write more than one row is such a
+command too. It is called `DEL` or `SET` and the type, such as `DEL Machine`.
+These are:
+
+- The removal of a row that others belong to, that owns others, or that
+  edges end at. It does not matter whether a client publishes it as an event, a
+  peer sends it, or the server or a start does it.
+- A new row whose type ensures others.
+- Events that a client sends together, when one of them removes a row.
+
+When a signed in person sent it, it is in their history, and they can undo it.
+Other events that come together stand each for themselves, because they can be
+live values, of which only the last is kept when the disk is late. A crash can
+leave the first of them.
+
+The command `SeeInterruptedCommands` says that an operator has dealt with it.
+The health report is good again, and the list keeps it with `seen` set.
 
 ## A checked batch
 

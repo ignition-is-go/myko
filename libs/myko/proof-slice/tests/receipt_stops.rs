@@ -5,8 +5,8 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, Content, Entry, Grant, Holder, Lending, Link, Opened, Opens, Place, Removal, Removed,
-    Scope, Statement, Subject, WallTime,
+    ActsBy, Content, Entry, Grant, Holder, Lending, Link, Opened, Opens, Part, Place, Removal,
+    Removed, Scope, Statement, Subject, WallTime,
 };
 use myko_journal::{Journal as _, Record, Shelf};
 use myko_node::{Awaiting, ChainStop, Lapse, StoppedBy, Verdict};
@@ -262,9 +262,16 @@ fn a_stop_follows_a_statement_to_what_that_waits_for() -> Outcome {
         not_after: None,
     });
     let grant = w.mesh.node_mut(a)?.state(project, grant)?;
-    for entry in [&grant, &lending, &write] {
-        w.mesh.deliver(c, entry)?;
+    // The first node was invited and knows the lender. It gives the offer to
+    // the other one, which does not.
+    w.mesh
+        .node_mut(a)?
+        .want(myko_entry::Root::Principal(principal), [Part::All])?;
+    for entry in [&founding, &grant, &lending, &write] {
+        w.mesh.deliver(a, entry)?;
     }
+    w.mesh.node_mut(c)?.want(project, [Part::All])?;
+    w.mesh.walk(a, c, project)?;
     let stop = only(&w, c)?;
     assert_eq!(stop.entry, lending.header().id());
     assert_eq!(

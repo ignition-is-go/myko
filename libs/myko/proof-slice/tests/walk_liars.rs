@@ -97,6 +97,7 @@ fn lied_to(entries: u32) -> Outcome<(World, [Who; 3], Vec<Entry>)> {
 const FEW: Limits = Limits {
     idle: 10,
     unproved: 3_000,
+    reading: 8 << 20,
 };
 
 const fn page(entries: Vec<Vec<u8>>, heads: Vec<ChainHead>, more: bool) -> Reply {
@@ -143,8 +144,15 @@ fn a_far_number_is_not_walked_to_one_by_one() -> Outcome {
         };
         node.take_reply(&mut walk, &reply.encode())?;
     }
-    // One that has little room does the same, so no fault is named.
-    assert_eq!(walk.end(), Some(End::IdleTooSmall { needs: 21 }));
+    // One that has little room does the same, so no fault is named. Nothing was
+    // said for the next walk, so it comes no further.
+    let passed = u64::from(asks) - 1;
+    let end = End::Slow {
+        passed,
+        left: (1 << 60) - passed,
+        is_noted: false,
+    };
+    assert_eq!(walk.end(), Some(end));
     Ok(())
 }
 
@@ -268,6 +276,7 @@ fn an_entry_that_is_believed_later_gives_its_room_back() -> Outcome {
     let limits = Limits {
         idle: 10,
         unproved: size.saturating_mul(2).saturating_add(20),
+        reading: 8 << 20,
     };
     let held = |w: &World| -> Outcome<usize> {
         let mut count = 0_usize;
@@ -319,6 +328,7 @@ fn an_entry_that_is_believed_later_leaves_its_room_to_others() -> Outcome {
     let limits = Limits {
         idle: 10,
         unproved: largest.ok_or("one")?.saturating_mul(2),
+        reading: 8 << 20,
     };
     let give = |w: &mut World, some: &[Entry]| -> Outcome<usize> {
         let node = w.mesh.node_mut(b)?;
@@ -364,6 +374,7 @@ fn an_entry_that_fits_by_the_end_of_a_pass_is_asked_for_again() -> Outcome {
     let limits = Limits {
         idle: 10,
         unproved: all.iter().map(Vec::len).sum::<usize>() / 2 + 20,
+        reading: 8 << 20,
     };
     let held = |w: &World| -> Outcome<usize> {
         let records = w.mesh.node(b)?.journal().records();
@@ -409,6 +420,7 @@ fn by_turns(w: &mut World, b: Who, source: Who, news: &[Entry]) -> Outcome<(usiz
     let limits = Limits {
         idle: 10,
         unproved: 1 << 20,
+        reading: 8 << 20,
     };
     let mut walk = node.walk_within(w.project, source, limits)?;
     let mut replies = 0_usize;
@@ -479,6 +491,7 @@ fn a_node_of_the_owner_is_charged_for_nothing() -> Outcome {
     let limits = Limits {
         idle: 10,
         unproved: 0,
+        reading: 8 << 20,
     };
     let mut walk = node.walk_within(w.project, source, limits)?;
     assert!(node.ask(&mut walk, ROOM)?.is_some());
@@ -631,6 +644,7 @@ fn the_room_that_an_end_names_would_have_done() -> Outcome {
     let mut limits = Limits {
         idle: 10,
         unproved: 0,
+        reading: 8 << 20,
     };
     for is_enough in [false, true] {
         let node = w.mesh.node_mut(b)?;
@@ -815,6 +829,7 @@ fn a_node_that_stops_copying_gives_the_room_back() -> Outcome {
     let limits = Limits {
         idle: 10,
         unproved: some.iter().map(size).max().ok_or("one")?,
+        reading: 8 << 20,
     };
     for (turn, entry) in some.iter().enumerate() {
         if turn == 1 {
@@ -1176,6 +1191,7 @@ fn a_room_that_is_too_small_is_no_fault_of_the_source() -> Outcome {
     let mut limits = Limits {
         idle: 3,
         unproved: 0,
+        reading: 8 << 20,
     };
     let mut walks = 0;
     let end = loop {
@@ -1228,8 +1244,8 @@ fn walk_slowly(
 }
 
 /// An honest source with little room for a reply looks at one entry of a long
-/// run with each. It is slow and not at fault, and the end names more replies
-/// to walk with next. That holds also when the walk is cut on the way.
+/// run with each. It is slow and not at fault, and walks with more replies come
+/// through. That holds also when the walk is cut on the way.
 #[test]
 fn a_slow_source_is_not_at_fault() -> Outcome {
     for cut in [usize::MAX, 1, 4] {
@@ -1243,9 +1259,10 @@ fn a_slow_source_is_not_at_fault() -> Outcome {
             for walks in 0.. {
                 assert!(walks < 500, "the walks do not come to an end");
                 match walk_slowly(&mut w, [b, honest], limits, 90, cut)?.1 {
-                    Some(End::IdleTooSmall { needs }) => {
-                        assert!(needs > limits.idle);
-                        limits.idle = needs;
+                    // This source is known to be honest, so more replies help.
+                    Some(End::Slow { left, .. }) => {
+                        assert!(left > 0 && left <= u64::try_from(count)?);
+                        limits.idle = 2 * limits.idle + 1;
                         grown += 1;
                     }
                     None => w.mesh.restart(b)?,
@@ -1262,17 +1279,18 @@ fn a_slow_source_is_not_at_fault() -> Outcome {
 }
 
 /// What the limits that a caller gets by default leave a slow source. Below
-/// about 200 bytes for a reply it gets through one entry with each.
+/// about 300 bytes for a reply it gets through one entry with each. Naming the two
+/// entries that say which branch it speaks of takes most of that.
 #[test]
 fn by_default_only_a_source_with_hardly_any_room_is_too_slow() -> Outcome {
     let (mut w, b, honest) = far_ahead(1_100)?;
     let disk = w.mesh.snapshot(b)?;
-    for (room, is_slow) in [(90, true), (200, true), (210, false), (16_384, false)] {
+    for (room, is_slow) in [(90, true), (200, true), (300, false), (16_384, false)] {
         w.mesh.roll_back(b, disk.clone())?;
         let limits = Limits::default();
         let (replies, end) = walk_slowly(&mut w, [b, honest], limits, room, usize::MAX)?;
         println!("room {room}: {replies} replies, {end:?}");
-        let is = matches!(end, Some(End::IdleTooSmall { needs: 2_049 }));
+        let is = matches!(end, Some(End::Slow { .. }));
         assert_eq!(is, is_slow, "{room}: {end:?}");
         assert!(is_slow || end == Some(End::Through), "{room}: {end:?}");
     }
@@ -1289,6 +1307,7 @@ fn what_had_no_room_is_remembered_over_a_cut() -> Outcome {
     let limits = Limits {
         idle: 3,
         unproved: 0,
+        reading: 8 << 20,
     };
     let node = w.mesh.node_mut(b)?;
     let mut walk = node.walk_within(w.project, source, limits)?;

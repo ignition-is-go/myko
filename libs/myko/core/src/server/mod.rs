@@ -50,14 +50,23 @@ mod log_load;
 pub use durable_store::DurableStore;
 pub use log_load::{LoadSummary, LogLoad, NotLoaded};
 pub mod partition;
+pub mod peer_rows;
+pub use peer_rows::{PeerRows, PeerRowsShown, SagaEvent};
 mod pending_writes;
 pub use pending_writes::PendingWrites;
 pub mod persister;
 mod provenance;
 pub use provenance::{EventRecord, OperationProvenance};
+mod aside;
 mod protocol;
 mod relationship_manager;
 pub mod report_cache_stats;
+pub(crate) use aside::aside;
+pub use aside::{StepAside, set_step_aside};
+mod stored_answer;
+pub use stored_answer::{
+    NotStored, Operation, OperationId, StoresOperations, Unstored, WhenStored,
+};
 
 pub use client_registry::{client_registry, init_client_registry, try_client_registry};
 pub use client_session::{
@@ -79,8 +88,8 @@ pub use partition::{
     PartitionServices, QueryPlacement, RouteInput, SubscriptionWatch,
 };
 pub use persister::{
-    BlackholePersister, CheckedPersistError, GroupedWrite, NullPersister, PersistError,
-    PersistHealth, Persister, PersisterRouter, RevisionGuard,
+    BlackholePersister, CheckedPersistError, GroupedWrite, InterruptedCommand, InterruptedDelete,
+    NullPersister, PersistError, PersistHealth, Persister, PersisterRouter, RevisionGuard,
 };
 pub use protocol::{message_to_cbor, message_to_json};
 pub use relationship_manager::RelationshipManager;

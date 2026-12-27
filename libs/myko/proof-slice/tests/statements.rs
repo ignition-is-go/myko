@@ -230,9 +230,11 @@ fn a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borr
         Verdict::Refused(Refusal::Misplaced)
     );
     let not_the_lender = forged(&w, stranger, under_borrower, lending(&w, lent)?)?;
+    // Nobody asked for an offer that no node of the lender signed. So it is not
+    // kept, and what becomes of it does not tell that the lender is known.
     assert_eq!(
         w.mesh.deliver(other, &not_the_lender)?,
-        Verdict::Refused(Refusal::NotTheirStatement)
+        Verdict::NotCopied(Root::Principal(w.owner))
     );
     let not_its_node = forged(&w, lent, under_borrower, lending(&w, stranger)?)?;
     // The lent node keeps what its key signed, so its next entry follows.
@@ -247,16 +249,22 @@ fn a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borr
     let offer = w.mesh.lend(lent, borrower)?;
     assert_eq!(w.mesh.deliver(other, &offer)?, Verdict::Accepted);
 
-    // A node that does not hold the lender's founding cannot tell whose node
-    // it is, and waits.
+    // A node that does not hold the lender's founding cannot tell whose offer
+    // it is, and keeps nothing of it. It takes it once it has the founding.
     let late = w.mesh.start("late")?;
     assert_eq!(w.mesh.deliver(late, &borrower_founding)?, Verdict::Accepted);
-    w.mesh.deliver(late, &not_its_node)?;
+    assert_eq!(
+        w.mesh.deliver(late, &not_its_node)?,
+        Verdict::NotCopied(Root::Principal(w.owner))
+    );
+    // The first entry of that chain was not kept, so nothing tells whose it is.
     assert_eq!(
         w.mesh.deliver(late, &offer)?,
-        Verdict::Pending(Awaiting::Founding(Root::Principal(w.owner)))
+        Verdict::Refused(Refusal::UnknownChain(offer.header().chain()))
     );
     w.join(late)?;
+    w.mesh.deliver(late, &not_its_node)?;
+    assert_eq!(w.mesh.deliver(late, &offer)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(late, &offer)?, Some(Shelf::Accepted));
     Ok(())
 }
@@ -552,10 +560,13 @@ fn a_write_names_a_statement_that_lets_a_node_act_under_its_root() -> Outcome {
             w.project,
             draft.clone(),
         )?;
-        assert_eq!(
-            w.mesh.deliver(peer, &write)?,
-            Verdict::Refused(Refusal::NotAStatement)
-        );
+        let statement = not_one.header().id();
+        let expected = if statement == under_another_root.header().id() {
+            Refusal::UnderAnotherRoot { statement }
+        } else {
+            Refusal::NotAStatement
+        };
+        assert_eq!(w.mesh.deliver(peer, &write)?, Verdict::Refused(expected));
     }
     let write = under(&w, guest, w.owner, grant.header().id(), w.project, draft)?;
     assert_eq!(w.mesh.deliver(peer, &write)?, Verdict::Accepted);
