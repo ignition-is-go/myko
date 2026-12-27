@@ -1742,10 +1742,15 @@ where
 
         if let Some(built) = Q::build_view(QueryBuildArgs {
             query: query.clone(),
-            query_context: query_cell_ctx,
+            query_context: query_cell_ctx.clone(),
         }) {
             let built = hyphae::MapQuery::materialize(built);
-            return Ok(super::readable(built, entity_type, &read, &registry));
+            if query_cell_ctx.gave_unjudged() {
+                return Ok(super::readable(built, entity_type, &read, &registry));
+            }
+            // Made of rows that were judged before it, and not judged again:
+            // a row that it changed is like none that is stored.
+            return Ok(built);
         }
 
         let store: crate::store::EntityStore =

@@ -23,6 +23,11 @@ pub fn registered_entity_source(
     entity_type: &str,
     query: &dyn Any,
 ) -> Option<FilteredCellMap> {
+    if !has_entity_source(entity_type) {
+        return None;
+    }
+    // It reads every row, and what it makes is judged by its own content.
+    drop(ctx.__stored());
     inventory::iter::<EntityQuerySourceRegistration>
         .into_iter()
         .filter(|source| source.entity_type == entity_type)

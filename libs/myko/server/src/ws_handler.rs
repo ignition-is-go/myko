@@ -49,7 +49,7 @@ use crate::{
     outbound_queue::{self, Pushed},
     router::{self, AdmittedRequest},
     subscription_authorization::{Delivery, Rebind, SubscriptionAuthorization},
-    view_sampling::{ViewDelivery, ViewDeliveryControl},
+    view_sampling::{FrameNumbers, ViewDelivery, ViewDeliveryControl},
     ws_liveness::{Liveness, PING_INTERVAL, Verdict, record_liveness_disconnect},
 };
 
@@ -790,18 +790,24 @@ impl WsHandler {
         }
     }
 
-    /// Open the subscription `tx` again where its partition now is. The
-    /// client keeps what it holds until the new subscription's initial
-    /// response replaces it.
+    /// Open the subscription `tx` again where its partition now is, as a new
+    /// binding. The client keeps what it holds, and its window, until the new
+    /// graph is built.
     fn replace_subscription<W: WsWriter>(
         session: &mut ClientSession<W>,
         ctx: Arc<MykoServerContext>,
         message_context: &MessageContext<'_>,
+        subscription_auth: &SubscriptionAuthorization,
         (tx, message): (Arc<str>, MykoMessage),
     ) {
         message_context.placements.forget(&tx);
         message_context.subscription_builds.cancel(&tx);
-        session.cancel(&tx);
+        // Without live permissions nobody counts what went out, so the rows
+        // are replaced.
+        let (epoch, delivered) = subscription_auth
+            .next_binding(&tx)
+            .unwrap_or_else(|| (session.epoch(&tx).next(), 0));
+        session.rebind(&tx, epoch, delivered);
         Self::handle_message(session, ctx, message_context, message);
     }
 
@@ -1053,7 +1059,7 @@ impl WsHandler {
         {
             return false;
         }
-        let tx_id = match &ready {
+        let tx = match &ready {
             SubscriptionReady::Report { tx_id, .. }
             | SubscriptionReady::WindowedQuery { tx_id, .. }
             | SubscriptionReady::Query { tx_id, .. }
@@ -1063,15 +1069,15 @@ impl WsHandler {
             .auth
             .as_ref()
             .is_some_and(AuthSession::uses_live_permissions)
-            && !state.subscription_auth.active(&tx_id)
+            && !state.subscription_auth.active(&tx)
         {
             return true;
         }
         if let Ok(mut map) = state.subscribe_started_by_tx.lock() {
-            map.remove(&tx_id);
+            map.remove(&tx);
         }
         if let Some(diagnostics) = &state.drop_logger.diagnostics {
-            diagnostics.ready(&tx_id);
+            diagnostics.ready(&tx);
         }
         match ready {
             SubscriptionReady::Report {
@@ -1105,6 +1111,8 @@ impl WsHandler {
                 session.subscribe_erased_view(tx_id, view_id, cellmap, window);
             }
         }
+        let job = session.prepare_asked_window(&tx);
+        Self::send_window_job(&state.query_window_tx, tx, job);
         true
     }
 
@@ -1172,6 +1180,7 @@ impl WsHandler {
                         session,
                         state.ctx.clone(),
                         &Self::message_context(&state),
+                        &state.subscription_auth,
                         moved,
                     );
                 }
@@ -1430,7 +1439,13 @@ impl WsHandler {
         diagnostics: &DeliveryDiagnostics,
         auth: Option<&AuthSession>,
         subscription_auth: &SubscriptionAuthorization,
+        numbers: &mut FrameNumbers,
     ) -> bool {
+        if let OutboundMessage::Message(message) | OutboundMessage::Response { message, .. } =
+            &mut message
+        {
+            numbers.number(message);
+        }
         let (kind, tx, sequence) = Self::outbound_metadata(&message);
         Self::track_outbound_command(&message, commands, client_id);
         let serialize_started = Instant::now();
@@ -1480,6 +1495,11 @@ impl WsHandler {
                     frame = error_frame;
                 }
             }
+        }
+        if let OutboundMessage::Message(message) | OutboundMessage::Response { message, .. } =
+            &message
+        {
+            numbers.sent(message);
         }
         let payload_bytes = match &frame {
             Message::Binary(bytes) => bytes.len(),
@@ -1646,6 +1666,7 @@ impl WsHandler {
         let mut priority_open = true;
         let mut deferred_open = true;
         let mut delivery = ViewDelivery::default();
+        let mut numbers = FrameNumbers::default();
         let mut unflushed = 0usize;
         let mut ping_interval = interval(PING_INTERVAL);
         ping_interval.reset();
@@ -1693,6 +1714,9 @@ impl WsHandler {
                     continue;
                 }
                 Some(control) = view_delivery_rx.recv() => {
+                    if let ViewDeliveryControl::Cancel(tx) = &control {
+                        numbers.forget(tx);
+                    }
                     delivery.control(control, Instant::now());
                     continue;
                 }
@@ -1749,6 +1773,7 @@ impl WsHandler {
                 &diagnostics,
                 auth.as_ref(),
                 &subscription_auth,
+                &mut numbers,
             )
             .await
             {
@@ -2618,6 +2643,31 @@ impl WsHandler {
         Some((built.tx, ready))
     }
 
+    /// Whether `tx` is subscribed or on its way to be.
+    fn is_open<W: WsWriter>(
+        session: &ClientSession<W>,
+        message_context: &MessageContext<'_>,
+        tx: &Arc<str>,
+    ) -> bool {
+        session.has_subscription(tx) || message_context.subscription_builds.is_pending(tx)
+    }
+
+    fn send_window_job(
+        jobs: &mpsc::UnboundedSender<QueryWindowJob>,
+        tx_id: Arc<str>,
+        job: Option<(WindowedQuerySource, Option<QueryWindow>)>,
+    ) {
+        if let Some((source, window)) = job
+            && let Err(error) = jobs.send(QueryWindowJob {
+                tx_id,
+                source,
+                window,
+            })
+        {
+            tracing::error!(%error, "query window worker is unavailable");
+        }
+    }
+
     fn handle_subscription_control<W: WsWriter>(
         session: &mut ClientSession<W>,
         message_context: &MessageContext<'_>,
@@ -2628,6 +2678,9 @@ impl WsHandler {
                 message_context.placements.forget(&tx);
                 message_context.subscription_builds.cancel(&tx);
                 let tx: Arc<str> = tx.into();
+                let _ = message_context
+                    .view_delivery_tx
+                    .send(ViewDeliveryControl::Cancel(tx.clone()));
                 if let Ok(mut map) = message_context.query_ids_by_tx.lock() {
                     map.remove(&tx);
                 }
@@ -2638,18 +2691,16 @@ impl WsHandler {
             }
             MykoMessage::QueryWindow(QueryWindowUpdate { tx, window }) => {
                 let tx_id: Arc<str> = tx.into();
-                if let Some((source, window)) = session.prepare_query_window_update(&tx_id, window)
-                    && let Err(error) = message_context.query_window_tx.send(QueryWindowJob {
-                        tx_id: tx_id.clone(),
-                        source,
-                        window,
-                    })
-                {
-                    tracing::error!(tx = %tx_id, %error, "query window worker is unavailable");
+                if Self::is_open(session, message_context, &tx_id) {
+                    let job = session.prepare_query_window_update(&tx_id, window);
+                    Self::send_window_job(message_context.query_window_tx, tx_id, job);
                 }
             }
             MykoMessage::QueryCursorWindow(QueryCursorWindowUpdate { tx, window }) => {
-                session.update_query_cursor_window(&Arc::from(tx), window);
+                let tx_id: Arc<str> = tx.into();
+                if Self::is_open(session, message_context, &tx_id) {
+                    session.update_query_cursor_window(&tx_id, window);
+                }
             }
             MykoMessage::ViewCancel(CancelSubscription { tx }) => {
                 message_context.placements.forget(&tx);
@@ -2675,7 +2726,10 @@ impl WsHandler {
                     });
             }
             MykoMessage::ViewWindow(ViewWindowUpdate { tx, window }) => {
-                session.update_view_window(&Arc::from(tx), window);
+                let tx_id: Arc<str> = tx.into();
+                if Self::is_open(session, message_context, &tx_id) {
+                    session.update_view_window(&tx_id, window);
+                }
             }
             MykoMessage::ReportCancel(CancelSubscription { tx }) => {
                 message_context.placements.forget(&tx);

@@ -10,7 +10,7 @@ use std::{
 use myko::{
     item::AnyItem,
     server::{PendingQueryResponse, SubscriptionEpoch},
-    wire::ViewSampleRate,
+    wire::{MykoMessage, ViewSampleRate},
 };
 
 /// A response and the subscription binding that produced it.
@@ -30,8 +30,8 @@ pub enum ViewDeliveryControl {
 
 struct Subscription {
     rate: Option<ViewSampleRate>,
-    next_sequence: u64,
-    last_emit: Instant,
+    /// The newest binding seen. What an earlier one left here is dropped.
+    epoch: SubscriptionEpoch,
     /// Changes for the frame due at `due`.
     pending: Option<(Instant, PendingDelta)>,
     /// Changes produced at or after `pending`'s frame instant, while that
@@ -41,18 +41,15 @@ struct Subscription {
 
 struct PendingDelta {
     latest: PendingQueryResponse,
-    /// The binding of `latest`: a frame belongs to the newest binding merged.
-    epoch: SubscriptionEpoch,
     changes: BTreeMap<Arc<str>, Option<Arc<dyn AnyItem>>>,
 }
 
 impl PendingDelta {
-    fn new((mut response, epoch): Stamped) -> Self {
+    fn new(mut response: PendingQueryResponse) -> Self {
         let mut changes = BTreeMap::new();
         Self::take_changes(&mut changes, &mut response);
         Self {
             latest: response,
-            epoch,
             changes,
         }
     }
@@ -69,8 +66,7 @@ impl PendingDelta {
         }
     }
 
-    fn merge(&mut self, (mut response, epoch): Stamped) {
-        self.epoch = epoch;
+    fn merge(&mut self, mut response: PendingQueryResponse) {
         Self::take_changes(&mut self.changes, &mut response);
         // An update without a window change must preserve a previously queued
         // order change in this interval.
@@ -80,15 +76,14 @@ impl PendingDelta {
         self.latest = response;
     }
 
-    fn finish(mut self, sequence: u64) -> Stamped {
-        self.latest.sequence = sequence;
+    fn finish(mut self) -> PendingQueryResponse {
         for (id, item) in self.changes {
             match item {
                 Some(item) => self.latest.upsert_items.push(item),
                 None => self.latest.deletes.push(id),
             }
         }
-        (self.latest, self.epoch)
+        self.latest
     }
 }
 
@@ -101,16 +96,14 @@ impl ViewDelivery {
     pub(crate) fn control(&mut self, control: ViewDeliveryControl, now: Instant) {
         match control {
             ViewDeliveryControl::Subscribe { tx, rate } => {
-                self.subscriptions.insert(
-                    tx,
-                    Subscription {
-                        rate,
-                        next_sequence: 0,
-                        last_emit: now,
-                        pending: None,
-                        late: None,
-                    },
-                );
+                // A subscription that is bound again keeps the rate that its
+                // client set since.
+                self.subscriptions.entry(tx).or_insert(Subscription {
+                    rate,
+                    epoch: SubscriptionEpoch::default(),
+                    pending: None,
+                    late: None,
+                });
             }
             ViewDeliveryControl::SetRate { tx, rate } => {
                 if let Some(subscription) = self.subscriptions.get_mut(&tx) {
@@ -136,26 +129,28 @@ impl ViewDelivery {
     /// at its grid instant: a change produced at or after the instant of the
     /// frame still pending goes to the frame after it, so every subscription
     /// puts one change in the same frame however late its connection wakes.
+    ///
+    /// The frame that comes back has no number yet. It says only whether it
+    /// replaces the rows, and [`FrameNumbers`] numbers it.
     pub(crate) fn push(
         &mut self,
-        (mut response, epoch): Stamped,
+        (response, epoch): Stamped,
         produced: Instant,
     ) -> Option<Stamped> {
         let subscription = self.subscriptions.get_mut(&response.tx)?;
-        if response.sequence == 0 {
+        if epoch < subscription.epoch {
+            return None;
+        }
+        if epoch > subscription.epoch || response.sequence == 0 {
+            subscription.epoch = epoch;
             subscription.pending = None;
             subscription.late = None;
-            subscription.next_sequence = 1;
-            subscription.last_emit = produced;
+        }
+        if response.sequence == 0
+            || (subscription.rate.is_none() && subscription.pending.is_none())
+        {
             return Some((response, epoch));
         }
-        if subscription.rate.is_none() && subscription.pending.is_none() {
-            response.sequence = subscription.next_sequence;
-            subscription.next_sequence = subscription.next_sequence.saturating_add(1);
-            subscription.last_emit = produced;
-            return Some((response, epoch));
-        }
-        let response = (response, epoch);
         let due = next_frame(produced, subscription.rate);
         match &mut subscription.pending {
             Some((pending_due, _)) if produced >= *pending_due && subscription.rate.is_some() => {
@@ -186,10 +181,40 @@ impl ViewDelivery {
         })?;
         let (_, pending) = subscription.pending.take()?;
         subscription.pending = subscription.late.take();
-        let response = pending.finish(subscription.next_sequence);
-        subscription.next_sequence = subscription.next_sequence.saturating_add(1);
-        subscription.last_emit = now;
-        Some(response)
+        Some((pending.finish(), subscription.epoch))
+    }
+}
+
+/// The numbers of the frames of a connection. This is the one place that
+/// numbers a frame, after all that can merge it with another or drop it. So
+/// what a client gets has no gap, whatever was dropped before.
+#[derive(Default)]
+pub struct FrameNumbers {
+    /// The number of the next frame, by subscription.
+    next: HashMap<Arc<str>, u64>,
+}
+
+impl FrameNumbers {
+    /// Give `message` its number, when it is a frame of rows. The number is
+    /// taken only by [`Self::sent`].
+    pub(crate) fn number(&self, message: &mut MykoMessage) {
+        if let MykoMessage::QueryResponse(response) | MykoMessage::ViewResponse(response) = message
+            && response.sequence != 0
+        {
+            response.sequence = self.next.get(&response.tx).copied().unwrap_or(1);
+        }
+    }
+
+    pub(crate) fn sent(&mut self, message: &MykoMessage) {
+        if let MykoMessage::QueryResponse(response) | MykoMessage::ViewResponse(response) = message
+        {
+            self.next
+                .insert(response.tx.clone(), response.sequence.saturating_add(1));
+        }
+    }
+
+    pub(crate) fn forget(&mut self, tx: &str) {
+        self.next.remove(tx);
     }
 }
 

@@ -14,7 +14,7 @@ pub use source::{EntityQuerySourceRegistration, has_entity_source, registered_en
 // Re-export all public types
 pub use crate::server::{EntityHistory, HistoryEvent};
 pub use cell::{FilteredCellMap, WindowedQuerySnapshot, WindowedQuerySource};
-pub use context::{QueryBuildContext, QueryContext};
+pub use context::{QueryBuildContext, QueryContext, QueryStores};
 pub use filter::{
     BelongsToRoute, CanonicalFilter, CompoundFkExtractor, CompoundKey, ContainsFilter, EqFilter,
     EqualityKeys, Filter, Filterable, ID_ROUTE_FIELD_NAMES, IdFilter, IndexKey, IndexKeysExtractor,

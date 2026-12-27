@@ -1,6 +1,9 @@
 //! Minimal server context for query handlers.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use hyphae::{Cell, CellImmutable};
 
@@ -11,7 +14,7 @@ use crate::{
     core::report::{ReportFactory, ReportHandler, ReportOutputType},
     request::RequestContext,
     server::MykoServerContext,
-    store::StoreRegistry,
+    store::{EntityStore, StoreRegistry},
 };
 
 /// Minimal server context provided to query handlers.
@@ -42,11 +45,40 @@ pub struct QueryBuildContext {
     pub query_context: Arc<QueryContext>,
     registry: Arc<StoreRegistry>,
     server_ctx: Option<Arc<MykoServerContext>>,
+    /// The build was given rows that nobody judged for the caller, so what
+    /// it makes of them has to be judged. Shared by every clone.
+    unjudged: Arc<AtomicBool>,
+}
+
+/// The stores as the caller of one query sees them: each holds the rows that
+/// the caller may read, as the stores have them. So a query may change these
+/// rows, or join them into others, and tells nothing that its caller may not
+/// read.
+pub struct QueryStores(QueryBuildContext);
+
+impl QueryStores {
+    /// The rows of `entity_type` that the caller may read.
+    #[must_use]
+    pub fn get_or_create(&self, entity_type: &str) -> Arc<EntityStore> {
+        let Self(ctx) = self;
+        let store = ctx.registry.get_or_create(entity_type);
+        let read = ctx.query_context.req.read_access();
+        // What a build makes of unjudged rows is judged after it.
+        if ctx.gave_unjudged() || read.filtering(entity_type).is_none() {
+            return store;
+        }
+        Arc::new(super::readable::readable_rows(
+            &store.as_ref().clone().lock(),
+            entity_type,
+            &read,
+            &ctx.registry,
+        ))
+    }
 }
 
 impl QueryBuildContext {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         query_context: Arc<QueryContext>,
         registry: Arc<StoreRegistry>,
         server_ctx: Option<Arc<MykoServerContext>>,
@@ -55,7 +87,12 @@ impl QueryBuildContext {
             query_context,
             registry,
             server_ctx,
+            unjudged: Arc::default(),
         }
+    }
+
+    pub(super) fn gave_unjudged(&self) -> bool {
+        self.unjudged.load(Ordering::Relaxed)
     }
 
     /// Build a reactive `CellMap` for another query using the same request context.
@@ -116,8 +153,19 @@ impl QueryBuildContext {
         Ok(server_ctx.report(report, self.query_context.req.clone()))
     }
 
+    /// The rows that the caller may read, by entity type.
     #[must_use]
-    pub fn registry(&self) -> Arc<StoreRegistry> {
+    pub fn registry(&self) -> QueryStores {
+        QueryStores(self.clone())
+    }
+
+    /// Every row, for a generated query that gives rows as they are stored.
+    /// What it gives is judged row by row against the stores, so a row that
+    /// it changed is not shown.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __stored(&self) -> Arc<StoreRegistry> {
+        self.unjudged.store(true, Ordering::Relaxed);
         self.registry.clone()
     }
 
@@ -211,7 +259,7 @@ impl QueryBuildContext {
         );
         Ok(crate::graph::graph_related_entity_watch::<E, T>(
             &edges,
-            self.registry.as_ref(),
+            self.__stored().as_ref(),
             related_position,
         ))
     }
@@ -237,7 +285,7 @@ impl QueryBuildContext {
         );
         Ok(crate::graph::graph_related_entity_watch::<E, T>(
             &edges,
-            self.registry.as_ref(),
+            self.__stored().as_ref(),
             related_position,
         ))
     }
@@ -272,7 +320,7 @@ impl QueryBuildContext {
         );
         Ok(crate::graph::graph_neighbor_entity_watch::<E, T>(
             &edges,
-            self.registry.as_ref(),
+            self.__stored().as_ref(),
             endpoint,
         ))
     }

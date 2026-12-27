@@ -27,8 +27,20 @@ struct Subscription {
     epoch: SubscriptionEpoch,
     /// How many responses of the binding in force went to the client.
     delivered: u64,
+    /// A response of the binding in force was dropped, so the client lacks
+    /// what it said. Nothing more of this binding goes out, and it is built
+    /// again also when the rights are back to what they were.
+    missed: bool,
 }
 impl Subscription {
+    /// Start the next binding. How many responses of the one before went out
+    /// comes back with it.
+    fn rebind(&mut self) -> (SubscriptionEpoch, u64) {
+        self.bound = self.current;
+        self.epoch = self.epoch.next();
+        self.missed = false;
+        (self.epoch, std::mem::take(&mut self.delivered))
+    }
     fn check(&mut self, auth: &AuthSession) -> Result<(), AuthError> {
         for _ in 0..3 {
             let revision = auth.policy_revision();
@@ -118,6 +130,7 @@ impl SubscriptionAuthorization {
                 current: bound,
                 epoch: SubscriptionEpoch::default(),
                 delivered: 0,
+                missed: false,
             },
         );
         true
@@ -159,23 +172,31 @@ impl SubscriptionAuthorization {
                 rechecked.errors.push(subscription.error(tx, error));
                 continue;
             }
-            if subscription.current == subscription.bound {
+            if subscription.current == subscription.bound && !subscription.missed {
                 continue;
             }
             let Some(request) = subscription.request.clone() else {
                 continue;
             };
-            subscription.bound = subscription.current;
-            subscription.epoch = subscription.epoch.next();
+            let (epoch, delivered) = subscription.rebind();
             rechecked.rebinds.push(Rebind {
                 tx: tx.clone(),
-                epoch: subscription.epoch,
-                delivered: std::mem::take(&mut subscription.delivered),
+                epoch,
+                delivered,
                 request,
             });
         }
         drop(subscriptions);
         rechecked
+    }
+    /// Start the next binding of `tx`, for a caller that builds it again for
+    /// another reason than its rights. `None` when `tx` is not followed here.
+    pub fn next_binding(&self, tx: &str) -> Option<(SubscriptionEpoch, u64)> {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(tx)
+            .map(Subscription::rebind)
     }
     /// Runs immediately before network delivery, including queued/sampled output.
     /// Denials replace the first response with a typed error; later output drops.
@@ -222,7 +243,10 @@ impl SubscriptionAuthorization {
             return Delivery::Drop;
         }
         let delivery = match subscription.check(auth) {
-            Ok(()) if subscription.current != subscription.bound => Delivery::Drop,
+            Ok(()) if subscription.missed || subscription.current != subscription.bound => {
+                subscription.missed = true;
+                Delivery::Drop
+            }
             Ok(()) => {
                 subscription.delivered = subscription.delivered.saturating_add(1);
                 Delivery::Allow

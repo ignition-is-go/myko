@@ -23,7 +23,7 @@ use super::FilteredCellMap;
 use crate::{
     core::item::AnyItem,
     relationship::{AccessTree, AncestryIndex, Moved, Placed, content_of, row_allows_under, same},
-    store::{StoreRegistry, Whole},
+    store::{EntityStore, StoreRegistry, Whole},
 };
 
 /// Identifies a set of callers whose row decisions agree everywhere under
@@ -243,15 +243,25 @@ pub fn readable(
     if read.filtering(entity_type).is_none() {
         return source;
     }
+    readable_rows(&source, entity_type, read, registry).lock()
+}
+
+/// As [`readable`], for a type that `read` filters.
+pub(super) fn readable_rows(
+    source: &FilteredCellMap,
+    entity_type: &str,
+    read: &ReadAccess,
+    registry: &Arc<StoreRegistry>,
+) -> EntityStore {
     let Some(rows) = ReadableRows::new(entity_type, read, registry) else {
-        return CellMap::new().lock();
+        return CellMap::new();
     };
     let watched = Watched {
         index: rows.index.clone(),
         own: true,
     };
     let outside = rows.outside;
-    gate(&source, registry, vec![watched], outside, move |id, row| {
+    gate(source, registry, vec![watched], outside, move |id, row| {
         rows.judge(id, row)
     })
 }
@@ -494,7 +504,7 @@ pub(super) fn gate(
     watched: Vec<Watched>,
     every_time: bool,
     judge: impl Fn(&Arc<str>, &Arc<dyn AnyItem>) -> Verdict + Send + Sync + 'static,
-) -> FilteredCellMap {
+) -> EntityStore {
     let out = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
     let gate = Arc::new(Gate {
         state: Mutex::new(GateState {
@@ -522,7 +532,7 @@ pub(super) fn gate(
             looker.look(&out);
         }
     }));
-    out.lock()
+    out
 }
 
 /// `row` as the stores have it now, if the caller may read it there. For a
@@ -593,7 +603,7 @@ mod tests {
         let source = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
         drop(source.insert("a".into(), row("a")));
         let shown = |_: &Arc<str>, _: &Arc<dyn AnyItem>| Verdict::Shown;
-        let out = gate(&source.clone().lock(), &registry, Vec::new(), true, shown);
+        let out = gate(&source.clone().lock(), &registry, Vec::new(), true, shown).lock();
         assert!(out.get_value(&"a".into()).is_some());
         source.apply_diff_owned(MapDiff::Initial {
             entries: vec![("b".into(), row("b"))],

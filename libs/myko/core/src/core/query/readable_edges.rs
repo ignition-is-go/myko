@@ -168,6 +168,7 @@ impl EdgeGate {
                 Verdict::Later
             }
         })
+        .lock()
     }
 }
 
