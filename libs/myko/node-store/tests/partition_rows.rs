@@ -41,6 +41,8 @@ use common::{
 use home::Home;
 use leaf::Leaf;
 use myko::{
+    command::CommandHandler as _,
+    entities::undo::UndoTransaction,
     hyphae::MapDiff,
     item::AnyItem,
     prelude::*,
@@ -550,6 +552,33 @@ fn a_room_that_opens_again_has_its_rows() {
     run.server.del(&room("r")).unwrap();
     run.server.set(&room("r")).unwrap();
     run.ends_as_shown();
+}
+
+/// The room is closed by a user and comes back with an undo, at once or after
+/// it has let go of everything. Meanwhile one of its rows is removed.
+#[test]
+fn an_undo_of_the_end_of_a_room_brings_its_rows_back() {
+    for pause in [0, 50] {
+        let run = Run::new(&format!("undone-{pause}"));
+        place(&run.server, "s");
+        run.server.set(&page("p", 1, 1)).unwrap();
+        let before = shown(&run.server);
+        let ctx = command(&run.server, "ann", "closes");
+        let (closed, unstored) = run.server.operate(|| ctx.emit_del(&room("r")));
+        closed.unwrap();
+        unstored.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(pause));
+        assert_eq!(shown(&run.server), Rows::new());
+        let undo = UndoTransaction {
+            transaction_id: "closes".into(),
+        };
+        let ctx = command(&run.server, "ann", "undoes");
+        let (undone, unstored) = run.server.operate(|| undo.execute(ctx));
+        undone.unwrap();
+        unstored.wait().unwrap();
+        assert_eq!(shown(&run.server), before);
+        run.ends_as_shown();
+    }
 }
 
 #[test]

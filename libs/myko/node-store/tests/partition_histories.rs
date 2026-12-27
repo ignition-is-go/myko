@@ -585,18 +585,12 @@ fn history(name: &str, seed: u64, threads: u64) {
 fn rooms_that_open_and_close_show_every_row_that_names_them() {
     let rounds = number("MYKO_NODE_STORE_RACE_ROUNDS", 40);
     let seed = number("MYKO_NODE_STORE_RACE_SEED", 0x0b5e_55ed);
-    let limit = LIMIT + Duration::from_millis(600) * u32::try_from(rounds).unwrap();
-    // A thread that failed leaves the others waiting for it.
-    held::spawn(move || {
-        for round in 0..rounds {
-            let seed = seed.wrapping_add(round.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            history(
-                &format!("{seed}"),
-                seed,
-                [1, 4, 2][usize::try_from(round % 3).unwrap()],
-            );
-        }
-    })
-    .recv_timeout(limit)
-    .expect("a history failed or did not end");
+    for round in 0..rounds {
+        let seed = seed.wrapping_add(round.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let threads = [1, 4, 2][usize::try_from(round % 3).unwrap()];
+        // A thread that failed leaves the others waiting for it.
+        held::spawn(move || history(&format!("{seed}"), seed, threads))
+            .recv_timeout(LIMIT)
+            .unwrap_or_else(|error| panic!("the history of {seed}, {threads} threads: {error}"));
+    }
 }
