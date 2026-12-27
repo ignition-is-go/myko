@@ -231,7 +231,11 @@ fn on_disk(folder: &Path) -> OnDisk {
                 let Subject::Entity(id) = &change.subject else {
                     continue;
                 };
-                found.roots.entry((ty, id.to_string())).or_default().insert(root);
+                found
+                    .roots
+                    .entry((ty, id.to_string()))
+                    .or_default()
+                    .insert(root);
                 let name = match &change.edit {
                     Edit::Remove(_) => Some(format!("removed {id}")),
                     Edit::Fields(fields) => fields
@@ -304,7 +308,10 @@ fn after_a_kill_a_command_over_several_roots_is_whole_or_absent() {
             let cut = interrupted.iter().any(|command| {
                 name.ends_with(&*command.transaction_id) || name.starts_with("removed")
             });
-            assert!(cut, "round {round}: {name} is written {sheets} {sides} {tabs} times");
+            assert!(
+                cut,
+                "round {round}: {name} is written {sheets} {sides} {tabs} times"
+            );
         }
         commands = found.written.len();
         let history = store.history().unwrap();

@@ -272,7 +272,9 @@ impl<J: Journal> Grouped<J> {
         journal.commit_noted(batch, notes)?;
         drop(inner);
         let stored = std::mem::take(&mut *self.waiting.borrow_mut()).batch;
-        self.untold.borrow_mut().extend(places.into_iter().zip(stored));
+        self.untold
+            .borrow_mut()
+            .extend(places.into_iter().zip(stored));
         Ok(())
     }
 
@@ -492,7 +494,10 @@ mod tests {
             .unwrap();
         assert_eq!(journal.waiting(), 0);
         let first = myko_journal::Position::FIRST;
-        assert_eq!(journal.flush_records(Vec::new()).unwrap(), [(first, record)]);
+        assert_eq!(
+            journal.flush_records(Vec::new()).unwrap(),
+            [(first, record)]
+        );
         assert_eq!(journal.flush_records(Vec::new()).unwrap(), []);
         std::fs::remove_dir_all(&folder).unwrap();
     }

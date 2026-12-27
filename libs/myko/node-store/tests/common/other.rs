@@ -12,8 +12,8 @@ use std::{
 
 use myko_entry::{
     Access, Authority, ChainId, Content, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Grant,
-    Holder, Keypair, NodeId, Opened, Payload, PublicKey, Root, Scope, Seen, Sequence,
-    Signer as _, Statement, Subject, TypeName, WallTime,
+    Holder, Keypair, NodeId, Opened, Payload, PublicKey, Root, Scope, Seen, Sequence, Signer as _,
+    Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal, MemoryJournal, Ordered, Position, Record};
 use myko_node::{Build, Clock, Draft, Env, Identity, Node};

@@ -466,7 +466,9 @@ impl Forms {
             let oldest = sources.own.map(|own| position(node, &chain, own));
             let unknown = suspect.unknown(sources, oldest.transpose()?, linked);
             let changed = node.changed(root, &at, subject)?;
-            let newest = changed.own.map(|(number, _)| position(node, &chain, number));
+            let newest = changed
+                .own
+                .map(|(number, _)| position(node, &chain, number));
             let newest = newest.transpose()?.zip(changed.own);
             let of_another_form = newest.and_then(|(number, (_, major))| {
                 let era = self.at(&key, number, major)?;

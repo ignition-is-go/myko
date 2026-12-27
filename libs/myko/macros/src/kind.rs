@@ -80,7 +80,12 @@ impl Kind {
                         "a transient row is in no history, so its type cannot be undoable",
                     ));
                 }
-                (quote!(Transient), quote!(const TRANSIENT: bool = true;))
+                (
+                    quote!(Transient),
+                    quote!(
+                        const TRANSIENT: bool = true;
+                    ),
+                )
             }
             Self::SharedRoot => (
                 quote!(Shared(#krate::item::SharedAt::Root)),

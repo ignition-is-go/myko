@@ -605,10 +605,22 @@ mod tests {
         ];
         assert_eq!(kinds.removal_faults(fine), Vec::<String>::new());
         for (broken, says) in [
-            (removal("Step", "belongs to", "Folder"), "`Step` is shared and belongs to `Folder`"),
-            (removal("Step", "is owned by", "Card"), "`Step` is shared and is owned by `Card`"),
-            (removal("Step", "belongs to", "Silent"), "`Step` is shared and belongs to `Silent`"),
-            (removal("Plan", "belongs to", "Board"), "`Plan` is shared and belongs to `Board`"),
+            (
+                removal("Step", "belongs to", "Folder"),
+                "`Step` is shared and belongs to `Folder`",
+            ),
+            (
+                removal("Step", "is owned by", "Card"),
+                "`Step` is shared and is owned by `Card`",
+            ),
+            (
+                removal("Step", "belongs to", "Silent"),
+                "`Step` is shared and belongs to `Silent`",
+            ),
+            (
+                removal("Plan", "belongs to", "Board"),
+                "`Plan` is shared and belongs to `Board`",
+            ),
         ] {
             let faults = kinds.removal_faults([broken]);
             assert!(
@@ -635,7 +647,10 @@ mod tests {
             for how in ["belongs to", "is owned by"] {
                 let faults = kinds.removal_faults([removal(child, how, "Cursor")]);
                 let says = format!("`{child}` is stored and {how} `Cursor`, which is transient");
-                assert!(faults.iter().any(|fault| fault.contains(&says)), "{faults:?}");
+                assert!(
+                    faults.iter().any(|fault| fault.contains(&says)),
+                    "{faults:?}"
+                );
             }
         }
     }

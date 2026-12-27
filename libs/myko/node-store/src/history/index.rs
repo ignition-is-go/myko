@@ -544,7 +544,8 @@ impl<'t> Tables<'t> {
             // began where the first of these statements is.
             let held = self.commands.get(began.command.0).map_err(fault)?;
             let held = held.map(|held| (held.value().0, held.value().1));
-            let (first, seen) = held.map_or((number, false), |(first, seen)| (first.min(number), seen));
+            let (first, seen) =
+                held.map_or((number, false), |(first, seen)| (first.min(number), seen));
             self.commands
                 .insert(
                     began.command.0,
@@ -552,12 +553,14 @@ impl<'t> Tables<'t> {
                 )
                 .map_err(fault)?;
             let mut run: Option<(u64, u64)> = None;
-            for named in began.entries.iter().flat_map(|(first, last)| *first..=*last) {
+            for named in began
+                .entries
+                .iter()
+                .flat_map(|(first, last)| *first..=*last)
+            {
                 let next = at(named)?;
                 run = match run {
-                    Some((first, last)) if last.checked_add(1) == Some(next) => {
-                        Some((first, next))
-                    }
+                    Some((first, last)) if last.checked_add(1) == Some(next) => Some((first, next)),
                     held => {
                         if let Some((first, last)) = held {
                             self.command_entries
@@ -657,10 +660,8 @@ impl<'t> Tables<'t> {
         // NOTE(ts): only the node's rule knows which decided version stands,
         // so a row with one is always read by that rule.
         // An entry of another node can be set aside, which the rule knows too.
-        let tangled = tangled
-            || is_decided
-            || !is_own
-            || (!migrated && self.passes_over(ty, id, change)?);
+        let tangled =
+            tangled || is_decided || !is_own || (!migrated && self.passes_over(ty, id, change)?);
         self.rows
             .insert((ty, id), (count, tangled))
             .map_err(fault)?;

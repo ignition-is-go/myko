@@ -501,7 +501,12 @@ fn rows_of_shared_types_from_before_stay_under_the_private_root_and_are_counted(
     server.ctx().set(&draft("d", "draft")).unwrap();
     close(store, server);
     // As a build wrote them that had one root.
-    common::write_row(&folder, &type_here("Plan"), "p", &[("id", "\"p\""), ("name", "\"plan\"")]);
+    common::write_row(
+        &folder,
+        &type_here("Plan"),
+        "p",
+        &[("id", "\"p\""), ("name", "\"plan\"")],
+    );
     assert_eq!(chains(&folder), 1);
 
     let (store, server, _) = start(&folder);
@@ -865,7 +870,11 @@ fn play(seed: u64) {
                     let id = format!("r{}", draws.below(IDS));
                     let plan = ("Plan", id.clone());
                     let has_plan = model.contains_key(&plan) || batch.contains_key(&plan);
-                    let ty = if ty == "Step" && !has_plan { "Draft" } else { ty };
+                    let ty = if ty == "Step" && !has_plan {
+                        "Draft"
+                    } else {
+                        ty
+                    };
                     batch.insert((ty, id), format!("n{at}"));
                 }
                 let before: Vec<_> = batch

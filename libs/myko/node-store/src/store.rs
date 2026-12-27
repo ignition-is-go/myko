@@ -2766,9 +2766,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             forms,
             host: Arc::clone(&source),
         };
-        let history = opening
-            .open(node.journal())
-            .map_err(StartError::History)?;
+        let history = opening.open(node.journal()).map_err(StartError::History)?;
         let left_out = left_out(&held, &kept, &rows);
         // In the health for as long as the store is open: the log line of a
         // start scrolls away, and the rows stay out of sight.
@@ -2888,8 +2886,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// Founds the thing that the rows placed under `new` sit under. `ty` is
     /// the type of the first row written there.
     fn found(&mut self, new: u64, ty: &TypeName) -> Result<ThingId, Fault> {
-        let name = root_type(&ty.name)
-            .ok_or_else(|| format!("{ty} is under no root type, and a write placed it under one"))?;
+        let name = root_type(&ty.name).ok_or_else(|| {
+            format!("{ty} is under no root type, and a write placed it under one")
+        })?;
         let of_root = self.name(&Arc::from(name))?;
         let owner = self.owner;
         let waiting = self.node.journal().waiting();

@@ -536,7 +536,12 @@ fn eras_that_were_counted_in_the_chain_are_counted_in_the_order_after_a_start() 
         (own, node.journal().top(&own).unwrap().unwrap().get() + 1)
     };
     let new = TypeName::new(PACKAGE, "Task", 2);
-    common::write_row(&folder, &new, "new", &[("id", "\"new\""), ("title", "\"t\"")]);
+    common::write_row(
+        &folder,
+        &new,
+        "new",
+        &[("id", "\"new\""), ("title", "\"t\"")],
+    );
     let first = (1, 1, "stored Task\n  id: string\n");
     let second = "stored Task\n  id: string\n  title: string?\n";
     note_forms(&folder, &[first, (next, 2, second)]);
@@ -558,13 +563,19 @@ fn eras_that_were_counted_in_the_chain_are_counted_in_the_order_after_a_start() 
             .sum();
         before + next
     };
-    assert_ne!(expected, next, "the chain of the other node is to come first");
+    assert_ne!(
+        expected, next,
+        "the chain of the other node is to come first"
+    );
     start(&folder, "mine");
     let notes = notes_of(&folder);
     let form = format!("form/{PACKAGE}/Task");
     let (_, eras) = notes.iter().find(|(name, _)| *name == form).unwrap();
     let eras: Vec<(u64, u32, String)> = serde_json::from_str(eras).unwrap();
-    let eras: Vec<_> = eras.iter().map(|(from, major, _)| (*from, *major)).collect();
+    let eras: Vec<_> = eras
+        .iter()
+        .map(|(from, major, _)| (*from, *major))
+        .collect();
     assert_eq!(eras, [(1, 1), (expected, 2)]);
     let (_, opened) = notes.iter().find(|(name, _)| name == "opened").unwrap();
     assert!(opened.starts_with("[2,"), "{opened}");

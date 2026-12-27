@@ -128,10 +128,7 @@ impl<J: Journal + Send> Entries for OnDisk<J> {
     }
 
     fn opening(&self, chain: &ChainId) -> Result<(PublicKey, Root), String> {
-        let mut openings = self
-            .openings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut openings = self.openings.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(opening) = openings.get(chain) {
             return Ok(*opening);
         }
@@ -514,8 +511,7 @@ impl History {
         };
         let (taken, _) = index::guarded(|| {
             let follow = (covered.saturating_add(1)..).zip(&records);
-            if covered.saturating_add(1) != next || follow.clone().any(|(at, (is, _))| at != *is)
-            {
+            if covered.saturating_add(1) != next || follow.clone().any(|(at, (is, _))| at != *is) {
                 return Err(index::fault(format!("it ends at entry {covered}")));
             }
             let mut index = self.index_mut();
