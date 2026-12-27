@@ -363,7 +363,8 @@ fn partial(dice: &mut Dice) -> Outcome<Partial> {
     let (mut w, [asker, other, source]) = World::trio()?;
     w.mesh.unaudited = true;
     let root = w.project;
-    w.mesh.node_mut(source)?.want(root, parts(dice, false))?;
+    let mut wants = parts(dice, false);
+    w.mesh.node_mut(source)?.want(root, wants.clone())?;
     // It learns who may read what, and that is judged here before it is asked.
     w.mesh.walk(asker, source, root)?;
     for at in 0..8 {
@@ -377,10 +378,15 @@ fn partial(dice: &mut Dice) -> Outcome<Partial> {
     if dice.below(2) == 0 {
         w.mesh.walk(asker, source, root)?;
     }
-    if dice.below(3) == 0 {
-        w.mesh.node_mut(source)?.want(root, parts(dice, false))?;
+    if dice.below(2) == 0 {
+        wants.extend(parts(dice, false));
+        w.mesh.node_mut(source)?.want(root, wants.clone())?;
     }
-    let named = parts(dice, true);
+    let named = if dice.below(2) == 0 {
+        wants.clone()
+    } else {
+        parts(dice, true)
+    };
     let every = vec![(Sequence::FIRST, Sequence::LAST)];
     let mut runs = Vec::new();
     for by in [asker, other] {
@@ -403,16 +409,19 @@ fn partial(dice: &mut Dice) -> Outcome<Partial> {
         lacks: Vec::new(),
         rests: Vec::new(),
     };
+    let later = if dice.below(4) == 0 {
+        parts(dice, false)
+    } else {
+        // It leaves out some.
+        wants.retain(|_| dice.below(2) == 0);
+        wants
+    };
     Ok(Partial {
         w,
         source,
         asker,
         asks: [newer.encode(), named.encode()],
-        later: if dice.below(4) == 0 {
-            Vec::new()
-        } else {
-            parts(dice, false)
-        },
+        later,
     })
 }
 
@@ -590,6 +599,63 @@ fn a_chain_that_is_forked_between_two_slices_is_spoken_of_to_the_fork() -> Outco
             return Ok(());
         }
         cut += 1;
+    }
+    Err("the answer takes too many slices".into())
+}
+
+/// A source noted that an entry is outside of one part. It takes another part to
+/// copy, which has that entry in it, and drops it after one of the slices. It
+/// never says that the entry is outside of that one.
+#[test]
+fn what_is_noted_of_one_part_is_not_said_of_another() -> Outcome {
+    let these = |ids: [&str; 2]| {
+        let entity = |id: &str| EntityRef {
+            ty: note().plain(),
+            id: id.into(),
+        };
+        Part::These(ids.map(entity).into())
+    };
+    let (dropped, kept) = (these(["note 0", "note 1"]), these(["note 1", "note 2"]));
+    for after in 1..200 {
+        let (mut w, [writer, source]) = World::pair()?;
+        w.mesh.unaudited = true;
+        let root = w.project;
+        let entry = w.mesh.write(writer, root, "note 0", "title", b"one")?;
+        let number = entry.header().number().ok_or("a number")?;
+        w.mesh.node_mut(source)?.want(root, [kept.clone()])?;
+        w.mesh.walk(writer, source, root)?;
+        let both = [dropped.clone(), kept.clone()];
+        w.mesh.node_mut(source)?.want(root, both)?;
+        let ask = |part: &Part| {
+            let ask = Ask::Named {
+                root,
+                parts: vec![part.clone()],
+                places: false,
+                runs: vec![(entry.header().chain(), vec![(number, number)])],
+                lacks: Vec::new(),
+                rests: Vec::new(),
+            };
+            ask.encode()
+        };
+        let is_outside = |reply: Reply| match reply {
+            Reply::Named { outside, .. } => Ok(!outside.is_empty()),
+            _ => Err("another reply"),
+        };
+        let (reply, _) = in_slices(&mut w, (source, writer), ask(&kept), 1, |_, _| Ok(()))?;
+        assert!(is_outside(reply)?, "it is noted of the one");
+        let mut is_dropped = false;
+        let (reply, _) = in_slices(&mut w, (source, writer), ask(&dropped), 1, |w, slices| {
+            if slices == after {
+                is_dropped = true;
+                w.mesh.node_mut(source)?.want(root, [kept.clone()])?;
+            }
+            Ok(())
+        })?;
+        assert!(!is_outside(reply)?, "after {after}");
+        if !is_dropped {
+            assert!(after > 5, "{after}");
+            return Ok(());
+        }
     }
     Err("the answer takes too many slices".into())
 }
