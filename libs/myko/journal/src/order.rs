@@ -39,7 +39,7 @@
 //! the entry with the least id keeps the position of the place.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write as _,
     num::NonZeroU64,
     sync::{
@@ -137,16 +137,18 @@ struct Span {
 
 const NO_ENTRY: u32 = u32::MAX;
 
-/// A run of one chain as its chain finds it: first number, count, position.
-type Stretch = (u64, u64, u64);
+/// The runs of one chain: the first number of each, with its count and its
+/// first position. Entries come in any order of their numbers, so a run can
+/// go before every other one.
+type Stretches = BTreeMap<u64, (u64, u64)>;
 
 #[derive(Default)]
 struct Order {
     spans: Vec<Span>,
     chains: Vec<ChainId>,
     chain_of: HashMap<ChainId, u32>,
-    /// The runs of each chain, by their first number.
-    stretches: Vec<Vec<Stretch>>,
+    /// The runs of each chain.
+    stretches: Vec<Stretches>,
     ones: Vec<EntryId>,
     one_at: HashMap<EntryId, u64>,
     /// The position the next entry gets.
@@ -174,7 +176,7 @@ impl Order {
             .filter(|index| *index != NO_ENTRY)
             .ok_or_else(|| failed("it holds too many chains"))?;
         self.chains.push(chain);
-        self.stretches.push(Vec::new());
+        self.stretches.push(Stretches::new());
         self.chain_of.insert(chain, index);
         Ok(index)
     }
@@ -184,8 +186,7 @@ impl Order {
         let stretches = self
             .stretches
             .get(usize::try_from(*self.chain_of.get(chain)?).ok()?)?;
-        let after = stretches.partition_point(|(first, _, _)| *first <= number);
-        let (first, count, at) = stretches.get(after.checked_sub(1)?)?;
+        let (first, (count, at)) = stretches.range(..=number).next_back()?;
         let offset = number.checked_sub(*first)?;
         (offset < *count).then(|| at.saturating_add(offset))
     }
@@ -242,14 +243,12 @@ impl Order {
             && last.chain == chain
             && last.one == NO_ENTRY
             && last.first.checked_add(last.count) == Some(number)
-            && let Some(stretch) = stretches.last_mut()
-            && stretch.2 == last.at
+            && let Some(stretch) = stretches.get_mut(&last.first)
         {
             last.count = last.count.saturating_add(1);
-            stretch.1 = last.count;
+            stretch.0 = last.count;
         } else {
-            let before = stretches.partition_point(|(first, _, _)| *first <= number);
-            stretches.insert(before, (number, 1, at));
+            stretches.insert(number, (1, at));
             self.spans.push(Span {
                 at,
                 first: number,
@@ -341,20 +340,16 @@ impl Order {
                     .stretches
                     .get_mut(usize::try_from(chain).unwrap_or(usize::MAX))
                     .ok_or_else(bad)?;
-                let before = stretches.partition_point(|(first, _, _)| *first <= number);
+                let before = stretches.range(..=number).next_back();
                 let overlaps = before
-                    .checked_sub(1)
-                    .and_then(|index| stretches.get(index))
-                    .is_some_and(|(first, count, _)| first.saturating_add(*count) > number)
-                    || stretches
-                        .get(before)
-                        .is_some_and(|(first, _, _)| *first < end);
+                    .is_some_and(|(first, (count, _))| first.saturating_add(*count) > number)
+                    || stretches.range(number..end).next().is_some();
                 if overlaps {
                     return Err(failed(format!(
                         "the line {line:?} gives a second position to a place"
                     )));
                 }
-                stretches.insert(before, (number, count, at));
+                stretches.insert(number, (count, at));
                 self.spans.push(Span {
                     at,
                     first: number,

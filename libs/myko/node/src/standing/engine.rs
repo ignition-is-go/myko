@@ -725,6 +725,14 @@ impl Engine {
         owner(&self.facts, root)
     }
 
+    /// What the founding of `root` says a thing is of.
+    pub(crate) fn thing_type(&self, root: &Root) -> Option<&TypeName> {
+        match &self.facts.founding(root)?.body {
+            Body::Read(Content::FoundThing(founding)) => Some(&founding.ty),
+            _ => None,
+        }
+    }
+
     pub(crate) fn principal(&self, id: &PrincipalId) -> Option<&FoundPrincipal> {
         super::principal(&self.facts, id)
     }

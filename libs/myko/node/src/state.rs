@@ -490,6 +490,9 @@ pub struct Sources {
 pub struct State {
     subjects: BTreeMap<SubjectKey, SubjectState>,
     by_entry: BTreeMap<EntryId, Contribution>,
+    /// What migrations wrote, by the root, the package and the major, each in
+    /// the order of its chain.
+    migrated: BTreeMap<(Root, Arc<str>, u32), BTreeSet<((ChainId, Sequence), EntryId)>>,
     /// The major of each permitted change that this node holds with its
     /// content and that does not stand. It takes no part in what is shown. A migration
     /// reads it, to tell a source that was set aside from one not held.
@@ -593,6 +596,11 @@ impl State {
         if contribution.decided {
             state.settle_decided(&contribution.fields, contribution.removal, false);
         }
+        if migrated {
+            let of = (root, Arc::clone(&contribution.key.ty.package), major);
+            let written = self.migrated.entry(of).or_default();
+            written.insert((contribution.at, id));
+        }
         self.by_entry.insert(id, contribution);
     }
 
@@ -658,11 +666,22 @@ impl State {
                 })
     }
 
-    fn forget(&mut self, id: &EntryId) {
+    /// Takes out what the entry `id` contributed, when it did.
+    pub fn forget(&mut self, id: &EntryId) {
         self.set_aside.remove(id);
         let Some(contribution) = self.by_entry.remove(id) else {
             return;
         };
+        if contribution.migrated {
+            let Contribution { key, major, at, .. } = &contribution;
+            let of = (key.root, Arc::clone(&key.ty.package), *major);
+            if let Some(written) = self.migrated.get_mut(&of) {
+                written.remove(&(*at, *id));
+                if written.is_empty() {
+                    self.migrated.remove(&of);
+                }
+            }
+        }
         self.touch(&contribution.key);
         let Some(state) = self.subjects.get_mut(&contribution.key) else {
             return;
@@ -831,10 +850,35 @@ impl State {
     /// Every subject the node holds an accepted change of under `root`,
     /// removed ones included, ordered by type. The major in a type is 0.
     pub fn subjects(&self, root: Root) -> impl Iterator<Item = (&TypeName, &Subject)> {
-        self.subjects
-            .iter()
-            .filter(move |(key, state)| key.root == root && !state.is_empty())
+        self.under(root, "")
+            .filter(|(_, state)| !state.is_empty())
             .map(|(key, _)| (&key.ty, &key.subject))
+    }
+
+    /// The subjects under `root` in the order of their types, from those of
+    /// `package` on. No package has a name before the empty one.
+    fn under(
+        &self,
+        root: Root,
+        package: &str,
+    ) -> impl Iterator<Item = (&SubjectKey, &SubjectState)> {
+        let first = SubjectKey {
+            root,
+            ty: TypeName::new(package, "", 0),
+            subject: Subject::Entity("".into()),
+        };
+        self.subjects
+            .range(first..)
+            .take_while(move |(key, _)| key.root == root)
+    }
+
+    /// Every accepted change with its content.
+    pub fn changes(&self) -> impl Iterator<Item = HeldChange<'_>> {
+        self.by_entry.iter().map(|(entry, by)| HeldChange {
+            entry: *entry,
+            by,
+            state: self,
+        })
     }
 
     /// Who wrote the accepted changes of a subject up to the major in `ty`.
@@ -953,27 +997,16 @@ impl State {
     /// What the migration of `package` under `root` to `major` wrote, by chain
     /// and number.
     pub fn of_migration(&self, root: Root, package: &str, major: u32) -> Vec<EntryId> {
-        let mut entries: Vec<_> = self
-            .by_entry
-            .iter()
-            .filter(|(_, by)| {
-                by.migrated
-                    && by.key.root == root
-                    && &*by.key.ty.package == package
-                    && by.major == major
-            })
-            .map(|(id, by)| (by.at, *id))
-            .collect();
-        entries.sort_unstable();
-        entries.into_iter().map(|(_, id)| id).collect()
+        let written = self.migrated.get(&(root, package.into(), major));
+        written.into_iter().flatten().map(|(_, id)| *id).collect()
     }
 
     /// Every package and major under `root` that a migration wrote values at.
     pub fn migrations(&self, root: Root) -> BTreeSet<(std::sync::Arc<str>, u32)> {
-        self.by_entry
-            .values()
-            .filter(|by| by.migrated && by.key.root == root)
-            .map(|by| (by.key.ty.package.clone(), by.major))
+        self.migrated
+            .range((root, Arc::from(""), 0)..)
+            .take_while(|((under, ..), _)| *under == root)
+            .map(|((_, package, major), _)| (Arc::clone(package), *major))
             .collect()
     }
 
@@ -996,9 +1029,8 @@ impl State {
         to: u32,
         (forms, own): (&Forms, &ChainId),
     ) -> Vec<(TypeName, Subject, Vec<Rewrite>)> {
-        self.subjects
-            .iter()
-            .filter(|(key, _)| key.root == root && &*key.ty.package == package)
+        self.under(root, package)
+            .take_while(|(key, _)| &*key.ty.package == package)
             .filter(|(key, _)| {
                 let left = forms.left.get(&key.plain());
                 left.is_none_or(|left| !left.contains(&key.subject))
@@ -1136,6 +1168,58 @@ impl State {
             })
             .map(|(id, _)| *id)
             .collect()
+    }
+}
+
+/// One accepted change that a node holds with its content.
+#[derive(Clone, Copy)]
+pub struct HeldChange<'a> {
+    entry: EntryId,
+    by: &'a Contribution,
+    state: &'a State,
+}
+
+impl<'a> HeldChange<'a> {
+    #[must_use]
+    pub const fn entry(&self) -> EntryId {
+        self.entry
+    }
+
+    #[must_use]
+    pub const fn root(&self) -> Root {
+        self.by.key.root
+    }
+
+    /// The type of its subject. The major is 0, since a subject is the same
+    /// at every major.
+    #[must_use]
+    pub const fn ty(&self) -> &'a TypeName {
+        &self.by.key.ty
+    }
+
+    #[must_use]
+    pub const fn subject(&self) -> &'a Subject {
+        &self.by.key.subject
+    }
+
+    /// Its chain and its number there.
+    #[must_use]
+    pub const fn at(&self) -> (ChainId, Sequence) {
+        self.by.at
+    }
+
+    /// Whether it removes its subject.
+    #[must_use]
+    pub const fn removes(&self) -> bool {
+        self.by.removal
+    }
+
+    /// What it sets `field` to, with `None` for a field that it deletes. `None`
+    /// when it does not name the field.
+    #[must_use]
+    pub fn sets(&self, field: &str) -> Option<Option<&'a [u8]>> {
+        let held = self.state.subjects.get(&self.by.key)?.fields.get(field)?;
+        Some(held.writes.get(&self.entry)?.value.as_deref())
     }
 }
 

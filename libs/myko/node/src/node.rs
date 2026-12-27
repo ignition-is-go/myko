@@ -27,7 +27,7 @@ use crate::{
         engine::{Engine, Moves},
         reference::standing,
     },
-    state::{Changed, Forms, Shown, Sources, State},
+    state::{Changed, Forms, HeldChange, Shown, Sources, State},
     strict::ProposalRefused,
     tree::Tree,
     verdict::{Awaiting, ChainStop, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
@@ -120,6 +120,8 @@ pub struct Node<J, S> {
     engine: Engine,
     /// State by field, rebuilt from the journal at open.
     state: State,
+    /// The entries that the holder leaves out of the state.
+    left_out: BTreeSet<EntryId>,
     /// What this program reads.
     build: Build,
     /// What the holder said of the forms of values.
@@ -254,6 +256,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             signs_as_named: false,
             engine,
             state: State::default(),
+            left_out: BTreeSet::new(),
             build,
             forms: Forms::default(),
             levels: Levels::default(),
@@ -1454,6 +1457,71 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(self.state.subjects(root))
     }
 
+    /// Every accepted change that this node holds with its content and does
+    /// not leave out.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed, as for
+    /// [`Node::fields`].
+    pub fn changes(&self) -> Result<impl Iterator<Item = HeldChange<'_>>, JournalError> {
+        self.running()?;
+        Ok(self.state.changes())
+    }
+
+    /// Leaves each of these entries out of everything this node shows, or
+    /// takes it in again.
+    ///
+    /// It is for a holder that has a rule of its own for what is a change
+    /// here. An entry that is left out keeps its standing. It is stored and
+    /// handed on as before, and what this node writes does not say that it had
+    /// seen it. A node that is opened again leaves out nothing until it is told.
+    ///
+    /// What an entity is contained in is read from what is shown, and a
+    /// statement can reach as far as that. So a holder whose build reads
+    /// containers leaves out nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read. The node is stopped
+    /// then, as [`Node::failure`] says.
+    pub fn leave_out(
+        &mut self,
+        entries: impl IntoIterator<Item = (EntryId, bool)>,
+    ) -> Result<(), JournalError> {
+        self.running()?;
+        let mut turned = Vec::new();
+        for (id, is_out) in entries {
+            let is_new = if is_out {
+                self.left_out.insert(id)
+            } else {
+                self.left_out.remove(&id)
+            };
+            if !is_new {
+                continue;
+            }
+            if is_out {
+                self.state.forget(&id);
+                continue;
+            }
+            let found = self.journal.entry(&id);
+            turned.extend(self.or_stop(found)?);
+        }
+        self.reindex(&turned);
+        Ok(())
+    }
+
+    /// The type of the thing that `root` is, as its founding says. `None` for
+    /// a principal, and while this node does not hold the founding whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn thing_type(&self, root: &Root) -> Result<Option<&TypeName>, JournalError> {
+        self.running()?;
+        Ok(self.engine.thing_type(root))
+    }
+
     /// Signs a receipt for every chain this node holds under `root`. A chain
     /// whose key nothing permitted names is left out.
     ///
@@ -1875,7 +1943,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
             if let Some((_, root)) = self.engine.opening(&record.header().chain())
                 && let Some(standing) = self.engine.standing(&id)
             {
-                self.state.index(root, record, &standing);
+                if self.left_out.contains(&id) {
+                    self.state.forget(&id);
+                } else {
+                    self.state.index(root, record, &standing);
+                }
                 self.levels.index(root, record, &standing);
                 if let Some(kept) = self.engine.kept(&id) {
                     self.walks.index(kept);
