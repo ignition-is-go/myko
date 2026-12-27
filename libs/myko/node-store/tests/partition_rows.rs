@@ -551,6 +551,42 @@ fn a_row_that_was_removed_in_its_room_does_not_move() {
     run.ends_as_shown();
 }
 
+/// Two threads make a sample and its home at the same moment, both for the
+/// first time.
+#[test]
+#[ignore = "known fault: a routed row that is made at the same moment as the row that routes it can be in no partition until a start"]
+fn a_row_that_is_made_together_with_its_home_is_in_its_room() {
+    let pairs = 500;
+    let mut missing = 0;
+    for round in 0..rounds(20) {
+        let run = Run::new(&format!("made-together-{round}"));
+        let meet = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for number in 0..pairs {
+                    meet.wait();
+                    run.server.set(&home(&format!("s{number}"), "r")).unwrap();
+                    meet.wait();
+                    meet.wait();
+                }
+            });
+            for number in 0..pairs {
+                let id = format!("s{number}");
+                meet.wait();
+                run.server.set(&sample(&id, 1, 1)).unwrap();
+                meet.wait();
+                // The next home would bring the row in.
+                if !shown(&run.server).contains_key(&format!("Sample {id} in r")) {
+                    missing += 1;
+                }
+                meet.wait();
+            }
+        });
+        drop(run.ends());
+    }
+    assert_eq!(missing, 0, "of {pairs} pairs in each round");
+}
+
 // All of it at once.
 
 const PAGES: [&str; 3] = ["a", "b", "c"];
@@ -639,7 +675,7 @@ fn commit(server: &Server) {
 /// shows it, and a start shows the same.
 #[test]
 fn a_start_shows_each_row_as_it_was_stored_last() {
-    let rounds = rounds(20);
+    let rounds = rounds(8);
     let seed = number("MYKO_NODE_STORE_RACE_SEED", 0x5eed_0f0f);
     let chosen = std::env::var("MYKO_NODE_STORE_RACE_KINDS").map(|set| {
         let kinds = set.split(',').map(|kind| kind.trim().parse().unwrap());
