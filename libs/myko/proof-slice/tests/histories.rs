@@ -24,8 +24,18 @@
 //! changes but for a removal or a fork, or for a later version when an earlier
 //! copy of the same one is known.
 //!
+//! A history has two roots, and an entry under one names entries of the
+//! other. A removal names one as what it removes and as the last entry it
+//! leaves of a chain. A receipt names one as the head of a chain, and any
+//! entry names one as the entry before it. So each root is also compared
+//! with itself alone, which is the set without the entries of other roots.
+//! Every entry of the root stands the same there.
+//!
 //! `MYKO_HISTORIES` sets how many histories run, and `MYKO_HISTORY_THREADS`
-//! on how many threads.
+//! on how many threads. `MYKO_HISTORY_FROM` sets the number of the first. A
+//! number names a history of this form of the generator alone. With
+//! `MYKO_HISTORY_SHRINK` set, a history where the function and [`mod@plain`]
+//! disagree is also printed as the smallest part that keeps both answers.
 
 #![allow(clippy::panic_in_result_fn)]
 
@@ -834,8 +844,14 @@ impl History {
         for writer in writers {
             if writer != by
                 && dice.chance(70)
-                && let Some(head) = self.head_in(dice, (writer, root))
+                && let Some(mut head) = self.head_in(dice, (writer, root))
             {
+                // The id of an entry of the other root, which covers nothing.
+                if dice.chance(6)
+                    && let Some(other) = self.elsewhere(dice, root)
+                {
+                    head.entry = other.header().id();
+                }
                 heads.push(head);
             }
         }
