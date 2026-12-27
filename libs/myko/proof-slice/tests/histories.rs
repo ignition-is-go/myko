@@ -1216,6 +1216,69 @@ fn check_level(w: &World, at: Who) -> Outcome {
     }
 }
 
+/// Every entry of a history whole, with the foundings that each node was
+/// handed before it began.
+fn whole_set(w: &World, holder: Who, entries: &[Made]) -> Outcome<Vec<Durable>> {
+    let mut set: Vec<Durable> = entries.iter().map(durable).collect::<Outcome<_>>()?;
+    let generated: BTreeSet<EntryId> = entries
+        .iter()
+        .map(|made| made.entry.header().id())
+        .collect();
+    for record in w.mesh.node(holder)?.journal().records() {
+        if !generated.contains(&record.header().id()) {
+            set.push(record.durable().clone());
+        }
+    }
+    Ok(set)
+}
+
+/// Where an entry stands otherwise in `set` than beside its own root alone,
+/// or where the plain rule answers otherwise there.
+///
+/// Its own root alone is the set without the entries of other roots. A
+/// founding stays, since a root names its owner, a lender and a person by
+/// theirs. The plain forms are compared. An entry that names a statement of
+/// another root is refused where that is held and waits where it is not, and
+/// neither is shown.
+fn apart(set: &[Durable], now: WallTime) -> Vec<String> {
+    let roots: BTreeMap<ChainId, Root> = set
+        .iter()
+        .filter_map(|durable| Some((durable.header().chain(), durable.header().opening()?.1)))
+        .collect();
+    let under = |durable: &Durable, root: Root| roots.get(&durable.header().chain()) == Some(&root);
+    let together = standing(set.iter(), now);
+    let mut failures = Vec::new();
+    for root in roots.values().copied().collect::<BTreeSet<Root>>() {
+        let alone: Vec<Durable> = set
+            .iter()
+            .filter(|durable| under(durable, root) || durable.header().founds().is_some())
+            .cloned()
+            .collect();
+        let stands = standing(alone.iter(), now);
+        for id in alone
+            .iter()
+            .filter(|durable| under(durable, root))
+            .map(|durable| durable.header().id())
+        {
+            let (beside, apart) = (
+                together.get(&id).map(Plain::of),
+                stands.get(&id).map(Plain::of),
+            );
+            if beside != apart {
+                failures.push(format!(
+                    "{id}: {beside:?} beside other roots, and {apart:?} without them"
+                ));
+            }
+        }
+        for (id, (plainly, function)) in disagreed(&alone, now) {
+            failures.push(format!(
+                "{id}, without other roots: plainly {plainly:?}, and the function {function:?}"
+            ));
+        }
+    }
+    failures
+}
+
 /// Where a node that holds every entry whole answers anything but the
 /// standing function, or the function anything but its plain form.
 fn against_the_functions(
@@ -1228,19 +1291,10 @@ fn against_the_functions(
     let mut failures = Vec::new();
     // The standing function, on the whole set. No node computed it, and
     // it has no order.
-    let mut set: Vec<Durable> = entries.iter().map(durable).collect::<Outcome<_>>()?;
-    let mut generated: BTreeSet<EntryId> = BTreeSet::new();
-    for made in entries {
-        generated.insert(made.entry.header().id());
-    }
-    // The foundings every node was handed before the history began.
-    for record in w.mesh.node(first)?.journal().records() {
-        if !generated.contains(&record.header().id()) {
-            set.push(record.durable().clone());
-        }
-    }
+    let set = whole_set(w, first, entries)?;
     let expected = standing(set.iter(), w.mesh.now());
     let plainly = plain(set.iter(), w.mesh.now());
+    failures.extend(apart(&set, w.mesh.now()));
     for made in entries {
         let id = made.entry.header().id();
         // The function leaves out an entry of a chain whose first entry is
@@ -1336,14 +1390,10 @@ fn shrink(
             }
         }
         for at in 0..set.len() {
-            let id = set.get(at).ok_or("an entry")?.header().id();
-            let is_header = matches!(
-                set.get(at).ok_or("an entry")?.delivery(),
-                Delivery::Withheld(_)
-            );
-            if let Some(made) = entries.iter().find(|made| made.entry.header().id() == id)
-                && is_header
-            {
+            let held = set.get(at).ok_or("an entry")?;
+            let id = held.header().id();
+            let made = entries.iter().find(|made| made.entry.header().id() == id);
+            if let (Delivery::Withheld(_), Some(made)) = (held.delivery(), made) {
                 let mut whole = set.clone();
                 *whole.get_mut(at).ok_or("an entry")? = durable(made)?;
                 if keeps(&whole) {
@@ -1355,6 +1405,33 @@ fn shrink(
             return Ok(set);
         }
     }
+}
+
+/// Prints, for each entry of `set` that the standing function and its plain
+/// form answer differently for, the smallest part of `set` that keeps both
+/// answers.
+fn print_shrunk(label: &str, set: &[Durable], now: WallTime, entries: &[Made]) -> Outcome {
+    for (about, pair) in disagreed(set, now) {
+        println!("shrunk, {label}, clock {}, about {about}: {pair:?}", now.0);
+        for durable in shrink(set.to_vec(), now, about, pair, entries)? {
+            let header = durable.header();
+            let name = entries
+                .iter()
+                .find(|made| made.entry.header().id() == header.id())
+                .map_or("a founding", |made| made.name.as_str());
+            let form = match durable.delivery() {
+                Delivery::Full(_) => "whole",
+                Delivery::Withheld(_) => "header",
+            };
+            println!(
+                "  {form}: {name} = {} at {:?} of {}",
+                header.id(),
+                header.number().map(Sequence::get),
+                header.chain()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Runs one history. An error names what disagreed.
@@ -1413,7 +1490,9 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
         tally,
     )?;
     let on_disk = w.mesh.snapshot(*partial)?;
-    let expected = plain(on_disk.records().map(Record::durable), w.mesh.now());
+    let disk: Vec<Durable> = on_disk.records().map(Record::durable).cloned().collect();
+    failures.extend(apart(&disk, w.mesh.now()));
+    let expected = plain(disk.iter(), w.mesh.now());
     for (id, expected) in expected {
         let node = w.mesh.node(*partial)?.standing_of(&id)?;
         if node.as_ref().map(Plain::of) != Some(expected) {
@@ -1434,47 +1513,11 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
         return Ok(());
     }
     if std::env::var_os("MYKO_HISTORY_SHRINK").is_some() {
-        let mut whole_set: Vec<Durable> = entries.iter().map(durable).collect::<Outcome<_>>()?;
-        for record in w.mesh.node(*one)?.journal().records() {
-            if entries
-                .iter()
-                .all(|made| made.entry.header().id() != record.header().id())
-            {
-                whole_set.push(record.durable().clone());
-            }
-        }
-        let disk: Vec<Durable> = on_disk
-            .records()
-            .map(|record| record.durable().clone())
-            .collect();
         for (label, set) in [
-            ("the whole set", whole_set),
+            ("the whole set", whole_set(&w, *one, &entries)?),
             ("the disk with headers", disk),
         ] {
-            for (about, pair) in disagreed(&set, w.mesh.now()) {
-                let small = shrink(set.clone(), w.mesh.now(), about, pair, &entries)?;
-                println!(
-                    "shrunk, {label}, now {:?}, about {about}: {pair:?}",
-                    w.mesh.now()
-                );
-                for durable in &small {
-                    let id = durable.header().id();
-                    let name = entries
-                        .iter()
-                        .find(|made| made.entry.header().id() == id)
-                        .map_or("a founding", |made| made.name.as_str());
-                    let form = if matches!(durable.delivery(), Delivery::Full(_)) {
-                        "whole"
-                    } else {
-                        "header"
-                    };
-                    println!(
-                        "  {form}: {name} = {id} at {:?} of {}",
-                        durable.header().number().map(Sequence::get),
-                        durable.header().chain()
-                    );
-                }
-            }
+            print_shrunk(label, &set, w.mesh.now(), &entries)?;
         }
     }
     let listed: Vec<String> = entries
