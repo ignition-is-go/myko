@@ -30,6 +30,10 @@ pub struct StoreRegistry {
     pub(crate) transactions: super::transactions::TransactionCoordinator,
     /// Read through [`Self::access_gate`]: a partition registry uses root's.
     access: super::transactions::AccessGate,
+    /// Read through [`Self::steps`]: a partition registry uses root's.
+    pub(super) steps: super::steps::Steps,
+    /// Set by [`Self::policy_made_of`].
+    pub(super) policy_types: std::sync::OnceLock<Box<[&'static str]>>,
     /// Set on the registry of one partition. `None` on a root registry.
     partition: Option<PartitionStores>,
     /// Set on a root registry once its server declares partitions: whether an
@@ -156,6 +160,8 @@ impl StoreRegistry {
         Self {
             transactions: super::transactions::TransactionCoordinator::default(),
             access: super::transactions::AccessGate::default(),
+            steps: super::steps::Steps::default(),
+            policy_types: std::sync::OnceLock::new(),
             partition: None,
             partitioned: std::sync::OnceLock::new(),
             stores: DashMap::with_hasher(ahash::RandomState::new()),
@@ -286,6 +292,16 @@ impl StoreRegistry {
             .map_or(&self.access, |partition| partition.root.access_gate())
     }
 
+    /// The root registry, on the registry of one partition.
+    pub(super) fn root(&self) -> Option<&Arc<Self>> {
+        self.partition.as_ref().map(|partition| &partition.root)
+    }
+
+    /// The domain of the stores of one partition. `None` on a root registry.
+    pub(super) fn partition_domain(&self) -> Option<&hyphae::scheduler::Domain> {
+        self.partition.as_ref().map(|partition| &partition.domain)
+    }
+
     /// The rows that exist and are in no store, shared by root and every
     /// partition.
     pub(crate) fn unloaded(&self) -> &super::unloaded::Unloaded {
@@ -342,13 +358,22 @@ impl StoreRegistry {
     /// 7. What is short and calls nothing else: the writes on their way to a
     ///    partition, its queue, and what the store locks to give a write its
     ///    place. None of them waits for the disk.
+    /// 8. The step of [`Self::step`], shared, around the calls that change the
+    ///    stores and around nothing else. Only a write that stores a type which
+    ///    row rights or a policy depend on takes it.
     ///
     /// A partition has a 2 and a 3 of its own. Whether it still admits writes
     /// is read anywhere before 6. Only a close waits for those readers, and it
     /// holds nothing after 4.
     ///
-    /// A peer's row takes 1, 2, 3 and 6. It has no place in the order of the
-    /// store.
+    /// A peer's row takes 1, 2, 3, 6 and 8. It has no place in the order of the
+    /// store. A write that comes late to a partition changes nothing there, so
+    /// it takes no 8 and is no step for a reader.
+    ///
+    /// A reader of whole steps ([`Self::whole`]) takes 8 alone and exclusive,
+    /// and only after it has tried without a lock. It holds at most the state
+    /// of one answer and one index of places, which no write takes. Under 8 it
+    /// reads the stores and calls nothing that waits for 1 to 7.
     pub(crate) fn hold_rows<'a>(
         &self,
         rows: impl Iterator<Item = &'a Arc<dyn crate::item::AnyItem>>,

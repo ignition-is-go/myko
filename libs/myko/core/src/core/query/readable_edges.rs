@@ -5,18 +5,18 @@
 //! itself too when its type is protected. Ids, counts, existence checks,
 //! watches and traversals all see visible edges only.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
-use hyphae::{CellImmutable, CellMap, MapExt, MapQuery, Materialize, SelectCellExt, join_vec};
-
-use super::{FilteredCellMap, ReadAccess, readable, readable_row};
-use crate::{
-    graph::{EdgeRegistration, EntityRef, requirement_names},
-    item::AnyItem,
-    relationship::{AccessTree, RowLookup},
-    store::StoreRegistry,
+use super::{
+    FilteredCellMap, ReadAccess,
+    readable::{ReadableRows, Verdict, Watched, gate},
 };
-
+use crate::{
+    core::item::AnyItem,
+    graph::{EdgeRegistration, EntityRef, requirement_names},
+    relationship::{AccessTree, Placed, content_of, same},
+    store::{StoreRegistry, Whole},
+};
 /// Which edges of one type a restricted caller sees.
 #[derive(Clone)]
 pub struct EdgeGate(Arc<Inner>);
@@ -25,12 +25,8 @@ struct Inner {
     edge: &'static EdgeRegistration,
     read: ReadAccess,
     registry: Arc<StoreRegistry>,
-    /// Readable edge rows; the whole store when the edge type is not
-    /// protected, so every live watch row has at least one gate part.
-    edges: FilteredCellMap,
-    /// Readable rows of every protected type an endpoint may name.
-    nodes: HashMap<&'static str, FilteredCellMap>,
-    none: FilteredCellMap,
+    /// Every protected type an endpoint may name.
+    nodes: Vec<&'static str>,
 }
 
 impl EdgeGate {
@@ -55,66 +51,75 @@ impl EdgeGate {
         if node_types.is_empty() && read.filtering(edge.edge_type).is_none() {
             return None;
         }
-        let source =
-            |entity_type: &str| registry.get_or_create(entity_type).as_ref().clone().lock();
-        let nodes = node_types
-            .into_iter()
-            .map(|entity_type| {
-                (
-                    entity_type,
-                    readable(source(entity_type), entity_type, read, registry),
-                )
-            })
-            .collect();
         Some(Self(Arc::new(Inner {
             edge,
             read: read.clone(),
             registry: registry.clone(),
-            edges: readable(source(edge.edge_type), edge.edge_type, read, registry),
-            nodes,
-            none: CellMap::new().lock(),
+            nodes: node_types,
         })))
     }
 
-    fn node_readable(&self, node: &EntityRef) -> bool {
-        let Inner { read, registry, .. } = self.0.as_ref();
-        read.filtering(&node.entity_type).is_none()
-            || registry
-                .row(&node.entity_type, &node.id)
-                .is_some_and(|row| readable_row(row.as_ref(), read, registry.as_ref()))
+    /// Edge `id` and its ends as the stores have them between the same
+    /// steps. `None` when there is no such edge. With `ends` the edge is
+    /// taken to join those, else the ends are read from its row.
+    fn find(
+        &self,
+        whole: &Whole<'_>,
+        read: &ReadAccess,
+        id: &str,
+        ends: Option<[&EntityRef; 2]>,
+    ) -> Option<Found> {
+        let edge = self.0.edge;
+        let row = whole.row(edge.edge_type, id)?;
+        let node = |node: &EntityRef| {
+            if read.filtering(&node.entity_type).is_none() {
+                return End::Open;
+            }
+            whole
+                .placed(&node.entity_type, &node.id)
+                .map_or(End::Missing, End::Placed)
+        };
+        let nodes = match ends {
+            Some([a, b]) => Some([node(a), node(b)]),
+            None => (edge.extract)(row.as_ref())
+                .ok()
+                .map(|ends| [node(&ends.a.entity), node(&ends.b.entity)]),
+        };
+        Some(Found {
+            own: read
+                .filtering(edge.edge_type)
+                .is_some()
+                .then(|| Arc::new(content_of(row.as_ref(), whole))),
+            row,
+            nodes,
+        })
+    }
+
+    /// The stored edge `id`, if it is visible. For a one-shot read: the row
+    /// that comes back is the one that was judged.
+    #[must_use]
+    pub fn stored(&self, id: &str) -> Option<Arc<dyn AnyItem>> {
+        self.judged(id, None)
+    }
+
+    fn judged(&self, id: &str, ends: Option<[&EntityRef; 2]>) -> Option<Arc<dyn AnyItem>> {
+        let mut read = self.0.read.clone();
+        let found = read.read_whole(&self.0.registry, |whole, read| {
+            self.find(whole, read, id, ends)
+        })?;
+        found.visible(&read).then_some(found.row)
     }
 
     /// Whether the edge `id` joining `a` and `b` is visible.
     #[must_use]
     pub fn allows_ends(&self, id: &str, a: &EntityRef, b: &EntityRef) -> bool {
-        let Inner {
-            edge,
-            read,
-            registry,
-            ..
-        } = self.0.as_ref();
-        let row_readable = read.filtering(edge.edge_type).is_none()
-            || registry
-                .row(edge.edge_type, id)
-                .is_some_and(|row| readable_row(row.as_ref(), read, registry.as_ref()));
-        row_readable && self.node_readable(a) && self.node_readable(b)
+        self.judged(id, Some([a, b])).is_some()
     }
 
     /// Whether the stored edge `id` is visible. A missing edge is not.
     #[must_use]
     pub fn allows_id(&self, id: &str) -> bool {
-        let Inner {
-            edge,
-            read,
-            registry,
-            ..
-        } = self.0.as_ref();
-        registry.row(edge.edge_type, id).is_some_and(|row| {
-            readable_row(row.as_ref(), read, registry.as_ref())
-                && (edge.extract)(row.as_ref()).is_ok_and(|ends| {
-                    self.node_readable(&ends.a.entity) && self.node_readable(&ends.b.entity)
-                })
-        })
+        self.stored(id).is_some()
     }
 
     /// The visible ids of `ids`, order kept.
@@ -125,34 +130,78 @@ impl EdgeGate {
     }
 
     /// `edges` restricted to visible edges, tracking endpoint and edge rows
-    /// as they become readable or unreadable.
+    /// as they become readable or unreadable. An edge and both its ends are
+    /// judged as the stores have them between the same steps.
     #[must_use]
+    #[allow(clippy::needless_pass_by_value)]
     pub fn watch(&self, edges: FilteredCellMap) -> FilteredCellMap {
-        let gate = self.clone();
-        edges
-            .select_cell(move |id, edge| gate.visible(id, edge.as_ref()))
-            .materialize()
-    }
-
-    fn visible(&self, id: &Arc<str>, edge: &dyn AnyItem) -> hyphae::Cell<bool, CellImmutable> {
-        let inner = self.0.as_ref();
-        let mut parts = vec![inner.edges.get(id).materialize()];
-        match (inner.edge.extract)(edge) {
-            Ok(ends) => {
-                for node in [ends.a.entity, ends.b.entity] {
-                    if inner.read.filtering(&node.entity_type).is_some() {
-                        let rows = inner
-                            .nodes
-                            .get(node.entity_type.as_ref())
-                            .unwrap_or(&inner.none);
-                        parts.push(rows.get(&node.id).materialize());
+        let this = self.clone();
+        let inner = &self.0;
+        let rows = |entity_type: &str| ReadableRows::new(entity_type, &inner.read, &inner.registry);
+        // An edge is judged from the stores at every look, and not from what
+        // an index keeps. So each delivered change that can move the edge
+        // row or one of its ends has every edge judged again.
+        let watched = std::iter::once(inner.edge.edge_type)
+            .chain(inner.nodes.iter().copied())
+            .filter_map(rows)
+            .map(|rows| Watched {
+                index: rows.index,
+                own: false,
+                store: None,
+            })
+            .collect();
+        gate(&edges, &inner.registry, watched, false, move |id, edge| {
+            let Inner { read, registry, .. } = this.0.as_ref();
+            let verdict = match registry.whole(|whole| this.find(whole, read, id, None)) {
+                Some(found) if found.visible(read) => {
+                    if same(&found.row, edge) {
+                        Verdict::Shown
+                    } else {
+                        Verdict::Later
                     }
                 }
+                _ => Verdict::Hidden,
+            };
+            // As for a row: asked after the edge and its ends were read.
+            if read.is_current() {
+                verdict
+            } else {
+                Verdict::Later
             }
-            Err(_) => parts.push(inner.none.get(id).materialize()),
-        }
-        join_vec(parts)
-            .map(|rows: &Vec<Option<Arc<dyn AnyItem>>>| rows.iter().all(Option::is_some))
-            .materialize()
+        })
+        .lock()
+    }
+}
+
+/// An edge and what decides who sees it, read between the same steps.
+struct Found {
+    row: Arc<dyn AnyItem>,
+    /// Where the edge row sits, when its type is protected.
+    own: Option<Arc<myko_auth::Content>>,
+    /// The ends. `None` is an edge row that names no ends.
+    nodes: Option<[End; 2]>,
+}
+
+/// One end of an edge.
+enum End {
+    /// Its type is not protected.
+    Open,
+    /// Its type is protected and no row is stored.
+    Missing,
+    Placed(Placed),
+}
+
+impl Found {
+    fn visible(&self, read: &ReadAccess) -> bool {
+        self.own
+            .as_ref()
+            .is_none_or(|content| read.allows(self.row.as_ref(), content))
+            && self.nodes.as_ref().is_some_and(|nodes| {
+                nodes.iter().all(|node| match node {
+                    End::Open => true,
+                    End::Missing => false,
+                    End::Placed(node) => read.allows(node.row.as_ref(), &node.content),
+                })
+            })
     }
 }

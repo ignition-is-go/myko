@@ -25,7 +25,9 @@
 //! - [`StoreRegistry`]: Central registry managing all entity stores
 
 mod entity_store;
+pub mod hooks;
 mod registry;
+mod steps;
 pub(crate) mod transactions;
 mod unloaded;
 pub use transactions::CommandCausation;
@@ -33,3 +35,4 @@ pub use transactions::CommandCausation;
 pub use entity_store::{EntityDiffCell, EntityEntriesCell, EntityStore};
 pub use registry::StoreRegistry;
 pub(crate) use registry::{IsPartitioned, RowsHeld, record_root_read, watch_root_reads};
+pub use steps::Whole;

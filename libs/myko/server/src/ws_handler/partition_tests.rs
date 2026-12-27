@@ -457,7 +457,13 @@ impl Client {
             .flatten()
             .unwrap_or_else(|| panic!("no subscription moved"));
         self.handle(ctx, |session, ctx, context| {
-            WsHandler::replace_subscription(session, ctx, context, moved);
+            WsHandler::replace_subscription(
+                session,
+                ctx,
+                context,
+                &SubscriptionAuthorization::new(mpsc::unbounded_channel().0),
+                moved,
+            );
         });
     }
 

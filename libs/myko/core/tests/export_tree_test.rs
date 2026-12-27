@@ -235,7 +235,7 @@ fn registered_tree_matches_independent_inventory_and_reexports_after_restore() -
             "ArchiveRoot",
             "same",
             registry,
-            &ReadAccess::Unrestricted,
+            &ReadAccess::unrestricted(),
             &["ArchiveChild", "ArchiveDefault"],
         )
     };
@@ -279,7 +279,7 @@ fn checked_export_rejects_dangling_ids_missing_domains_and_wrong_keys() {
             "ArchiveRoot",
             id,
             &registry,
-            &ReadAccess::Unrestricted,
+            &ReadAccess::unrestricted(),
             required,
         )
     };
@@ -329,7 +329,7 @@ fn checked_export_refuses_rows_that_lose_fields_on_restore() {
             "LossyArchive",
             "id",
             &registry,
-            &ReadAccess::Unrestricted,
+            &ReadAccess::unrestricted(),
             &[]
         )
         .is_err()
@@ -378,7 +378,7 @@ fn every_three_node_ownership_graph_exports_exactly_its_reachable_set() -> anyho
                 "ArchiveNode",
                 root,
                 &registry,
-                &ReadAccess::Unrestricted,
+                &ReadAccess::unrestricted(),
                 &[],
             )?;
             let mut ids = rows

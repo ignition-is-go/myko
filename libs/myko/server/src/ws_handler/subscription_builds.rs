@@ -88,6 +88,13 @@ impl SubscriptionBuilds {
         owner
     }
 
+    pub fn is_pending(&self, tx: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(tx)
+    }
+
     pub fn cancel(&self, tx: &str) {
         let owner = self
             .pending

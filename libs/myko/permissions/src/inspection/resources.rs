@@ -6,9 +6,9 @@ use crate::inspection::{GetPermissionResources, PermissionResourceList, Permissi
 use hyphae::{JoinExt, MapExt, Materialize};
 use myko::{
     item::AnyItem,
-    relationship::ancestry::{AccessTree, row_allows},
+    query::{ReadAccess, readable_id},
+    relationship::ancestry::AccessTree,
 };
-use myko_auth::EntityAction;
 use std::sync::Arc;
 
 fn label(row: &dyn AnyItem, id: &str) -> String {
@@ -60,17 +60,21 @@ impl ReportHandler for GetPermissionResources {
                 } else if !valid {
                     result.status = PermissionInspectionStatus::Unsupported;
                     result.message = "Select a securable entity type".into();
-                } else if let Some(access) = ctx
+                } else if ctx
                     .req
                     .auth
                     .as_ref()
                     .and_then(myko_auth::AuthSession::access)
+                    .is_some()
                 {
                     let registry = ctx.__server_ctx().registry.as_ref();
+                    let mut read = ReadAccess::of(ctx.req.auth.as_ref());
                     for (id, row) in entries {
-                        if !row_allows(&access, EntityAction::Read, row.as_ref(), registry) {
+                        // The row and the rights are of the same steps.
+                        let Some(row) = readable_id(row.entity_type(), id, &mut read, registry)
+                        else {
                             continue;
-                        }
+                        };
                         let label = label(row.as_ref(), id);
                         if !label.to_lowercase().contains(&needle)
                             && !id.to_lowercase().contains(&needle)

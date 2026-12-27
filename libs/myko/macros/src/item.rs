@@ -150,7 +150,7 @@ fn generate_get_all_query(
                 // the raw map avoids installing a no-op `select(|_| true)` runtime.
                 Some(
                     ctx.query_context
-                        .registry()
+                        .__stored()
                         .get_or_create(<#name as #krate::prelude::Eventable>::ENTITY_NAME_STATIC)
                         .as_ref()
                         .clone()
@@ -199,7 +199,7 @@ fn generate_get_by_ids_query(
                 let ids: Vec<std::sync::Arc<str>> = ctx.query.ids.iter()
                     .map(|id| std::sync::Arc::<str>::from(id.clone()))
                     .collect();
-                let store = ctx.query_context.registry().get_or_create(#name_str);
+                let store = ctx.query_context.__stored().get_or_create(#name_str);
                 Some(#krate::query::build_ids_source_map(&store, &ids))
             }
         }
@@ -439,12 +439,12 @@ fn generate_filter_query(
                         // id filter has nothing left to reject. Testing it
                         // again would scan the id list for every changed row.
                         std::sync::Arc::make_mut(&mut residual).0.id = None;
-                        let store = ctx.query_context.registry().get_or_create(#name_str);
+                        let store = ctx.query_context.__stored().get_or_create(#name_str);
                         #krate::query::build_ids_source_map(&store, &ids)
                     }
                     #krate::query::QueryRoute::BelongsTo(route) => {
                         #krate::query::build_index_union_source_map(
-                            ctx.query_context.registry(),
+                            ctx.query_context.__stored(),
                             #name_str, route,
                         )
                     }

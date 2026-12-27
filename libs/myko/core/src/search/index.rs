@@ -106,6 +106,13 @@ impl SearchIndex {
         hits
     }
 
+    /// Whether `item` as it is given is a hit for `query`, whatever the
+    /// index holds for its id.
+    #[must_use]
+    pub fn matches(&self, item: &dyn AnyItem, query: &str) -> bool {
+        self.owner(item.entity_type()).registry.matches(item, query)
+    }
+
     /// True if a `SearchIndex<T>` is registered for this entity type.
     #[must_use]
     pub fn is_searchable(&self, entity_type: &str) -> bool {

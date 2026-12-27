@@ -1271,10 +1271,12 @@ fn reconcile_registered_live_source<F: LiveFilterQuery>(
         }),
         registry.clone(),
         None,
-    );
+    )
+    .giving(F::entity_type());
     let Some(source) = super::registered_entity_source(&context, F::entity_type(), filter) else {
         return false;
     };
+    let source = context.with_its_stores(source);
     state.scan_guard = None;
     state.source_override = None;
     state.bucket_guards.clear();
@@ -1738,14 +1740,18 @@ where
         let entity_type = <Q::Item as Eventable>::ENTITY_NAME_STATIC;
         let query_ctx = Arc::new(QueryContext { req: request_ctx });
         let query_cell_ctx =
-            QueryBuildContext::new(query_ctx.clone(), registry.clone(), server_ctx);
+            QueryBuildContext::new(query_ctx.clone(), registry.clone(), server_ctx)
+                .giving(entity_type);
 
         if let Some(built) = Q::build_view(QueryBuildArgs {
             query: query.clone(),
-            query_context: query_cell_ctx,
+            query_context: query_cell_ctx.clone(),
         }) {
             let built = hyphae::MapQuery::materialize(built);
-            return Ok(super::readable(built, entity_type, &read, &registry));
+            let marks = query_cell_ctx.marks().clone();
+            let judged =
+                super::readable::readable_output(built, entity_type, &read, &registry, marks);
+            return Ok(query_cell_ctx.with_its_stores(judged));
         }
 
         let store: crate::store::EntityStore =
@@ -1784,11 +1790,13 @@ where
             return Ok(None);
         }
         let query_context = Arc::new(QueryContext { req: request_ctx });
-        Q::build_window(QueryWindowBuildArgs {
+        let build = QueryBuildContext::new(query_context, registry, Some(server_ctx));
+        let source = Q::build_window(QueryWindowBuildArgs {
             query: Arc::new(request.query),
-            query_context: QueryBuildContext::new(query_context, registry, Some(server_ctx)),
+            query_context: build.clone(),
             window,
-        })
+        })?;
+        Ok(source.map(|source| source.holding(build.take_stores())))
     }
 }
 
@@ -1801,6 +1809,24 @@ mod belongs_to_source_index_tests {
 
     use super::*;
     use crate::common::with_id::WithId;
+
+    /// The rows of `map` once every write before this call is delivered. When
+    /// tests run side by side, the thread of one of them can deliver the
+    /// writes of all, so a write can return before its rows are here.
+    fn delivered<M>(map: &hyphae::CellMap<Arc<str>, AnyItemArc, M>) -> Vec<(Arc<str>, AnyItemArc)> {
+        hyphae::scheduler::Domain::root().flush();
+        map.snapshot()
+    }
+
+    /// Returns once `holds` is true. For a state that a test running side by
+    /// side can put off at any time.
+    fn wait_until(what: &str, holds: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !holds() {
+            assert!(start.elapsed().as_secs() < 30, "{what}");
+            std::thread::yield_now();
+        }
+    }
 
     static MEMBERSHIP_EXTRACTIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -1820,14 +1846,15 @@ mod belongs_to_source_index_tests {
                     .collect(),
             });
             let index = BelongsToSourceIndex::new(store, KeyExtractor::One(counted_parent_fk));
+            hyphae::scheduler::Domain::root().flush();
             assert_eq!(MEMBERSHIP_EXTRACTIONS.load(Ordering::Relaxed), size);
             for i in 0..size {
                 let key = smallvec::smallvec![Arc::from(format!("parent-{i}"))];
                 let bucket = index.bucket_for(key.clone());
-                assert_eq!(bucket.snapshot().len(), 1);
+                assert_eq!(delivered(&bucket).len(), 1);
                 drop(bucket);
                 index.sweep_dead_buckets();
-                assert_eq!(index.bucket_for(key).snapshot().len(), 1);
+                assert_eq!(delivered(&index.bucket_for(key)).len(), 1);
             }
             assert_eq!(MEMBERSHIP_EXTRACTIONS.load(Ordering::Relaxed), size);
         }
@@ -1842,22 +1869,22 @@ mod belongs_to_source_index_tests {
         let (_, new) = child("child", "new");
         store.insert(id.clone(), new);
         let old_bucket = index.bucket_for(smallvec::smallvec![Arc::from("old")]);
-        assert!(old_bucket.snapshot().is_empty());
+        assert!(delivered(&old_bucket).is_empty());
         let new_key = smallvec::smallvec![Arc::from("new")];
         let bucket = index.bucket_for(new_key.clone());
-        assert_eq!(bucket.snapshot().len(), 1);
+        assert_eq!(delivered(&bucket).len(), 1);
         drop(bucket);
         index.sweep_dead_buckets();
         store.remove(&id);
-        assert!(index.bucket_for(new_key).snapshot().is_empty());
+        assert!(delivered(&index.bucket_for(new_key)).is_empty());
         store.apply_diff_owned(MapDiff::Initial {
             entries: vec![child("reset", "old")],
         });
-        assert_eq!(old_bucket.snapshot().len(), 1);
+        assert_eq!(delivered(&old_bucket).len(), 1);
         store.apply_diff_owned(MapDiff::Initial {
             entries: Vec::new(),
         });
-        assert!(old_bucket.snapshot().is_empty());
+        assert!(delivered(&old_bucket).is_empty());
         assert!(
             index
                 .mutation_gate
@@ -1897,14 +1924,16 @@ mod belongs_to_source_index_tests {
                 generation: 0,
                 filter: ClientQuery::default(),
             }));
-            let _reconciliation = synchronization.reconciliation_gate.lock();
+            let reconciliation = synchronization.reconciliation_gate.lock();
             let _guard = bucket.subscribe_diffs(build_live_diff_callback(
                 &result,
                 filter,
                 &synchronization,
                 LiveDiffScope::Bucket(Arc::new(crate::store::EntityStore::new())),
             ));
-            assert_eq!(result.snapshot().len(), 2);
+            // Another thread may be the one that delivers, and it needs the gate.
+            drop(reconciliation);
+            assert_eq!(delivered(&result).len(), 2);
             assert!(done.send(()).is_ok());
         });
         assert!(
@@ -1976,6 +2005,7 @@ mod belongs_to_source_index_tests {
             drop(bucket); // simulates every subscriber unsubscribing
         }
 
+        hyphae::scheduler::Domain::root().flush();
         index.sweep_dead_buckets();
         assert_eq!(
             index.buckets.len(),
@@ -1997,19 +2027,19 @@ mod belongs_to_source_index_tests {
 
         let index = BelongsToSourceIndex::new(store.clone(), KeyExtractor::One(extract_parent_fk));
         let bucket = index.bucket_for(smallvec::smallvec![Arc::from("parent-x")]);
-        assert_eq!(bucket.snapshot().len(), 1);
+        assert_eq!(delivered(&bucket).len(), 1);
 
         // Remove the only child — bucket goes empty, but `bucket` is still
         // held here, simulating a live subscriber.
         store.remove_many(vec![id]);
-        assert_eq!(bucket.snapshot().len(), 0);
+        assert_eq!(delivered(&bucket).len(), 0);
 
         // A new child arrives under the same parent — the still-held handle
         // must see it, not a disconnected/orphaned bucket.
         let (id2, item2) = child("c2", "parent-x");
         store.insert(id2, item2);
         assert_eq!(
-            bucket.snapshot().len(),
+            delivered(&bucket).len(),
             1,
             "a live subscriber must see re-population after its bucket went empty"
         );
@@ -2029,14 +2059,14 @@ mod belongs_to_source_index_tests {
 
         {
             let bucket = index.bucket_for(smallvec::smallvec![Arc::from("parent-y")]);
-            assert_eq!(bucket.snapshot().len(), 1);
+            assert_eq!(delivered(&bucket).len(), 1);
         }
         index.sweep_dead_buckets();
         assert!(index.buckets.is_empty());
 
         let bucket = index.bucket_for(smallvec::smallvec![Arc::from("parent-y")]);
         assert_eq!(
-            bucket.snapshot().len(),
+            delivered(&bucket).len(),
             1,
             "resubscribing after the bucket was reaped must backfill current children, not start empty"
         );
@@ -2098,7 +2128,7 @@ mod belongs_to_source_index_tests {
         store.insert(id, item);
         for (i, bucket) in buckets.iter().enumerate() {
             assert_eq!(
-                bucket.snapshot().len(),
+                delivered(bucket).len(),
                 1,
                 "handle {i} must observe the post-race insert — an orphaned bucket stays empty forever"
             );
@@ -2140,7 +2170,7 @@ mod belongs_to_source_index_tests {
             };
             assert!(insert_thread.join().is_ok());
             assert_eq!(
-                bucket.snapshot().len(),
+                delivered(&bucket).len(),
                 1,
                 "iteration {i} lost the insert racing first bucket construction"
             );
@@ -2201,10 +2231,10 @@ mod belongs_to_source_index_tests {
             .map(|rows| rows.len())
         };
 
-        assert_eq!(snapshot(), Some(1));
+        wait_until("1 rows from the index", || snapshot() == Some(1));
         let (id, item) = child("child-2", "parent-1");
         store.insert(id, item);
-        assert_eq!(snapshot(), Some(2));
+        wait_until("2 rows from the index", || snapshot() == Some(2));
 
         hyphae::batch(|| {
             let (id, item) = child("child-3", "parent-1");
@@ -2215,7 +2245,7 @@ mod belongs_to_source_index_tests {
                 "the index is behind the store until the batch drains"
             );
         });
-        assert_eq!(snapshot(), Some(3));
+        wait_until("3 rows from the index", || snapshot() == Some(3));
     }
 
     #[test]
@@ -2244,9 +2274,9 @@ mod belongs_to_source_index_tests {
         drop(again);
 
         drop(registry);
-        assert!(
-            weak.upgrade().is_none(),
-            "the index outlived the registry that owns its store"
+        wait_until(
+            "the index outlived the registry that owns its store",
+            || weak.upgrade().is_none(),
         );
     }
 
@@ -2342,12 +2372,12 @@ mod belongs_to_source_index_tests {
         let bucket_b = index.bucket_for(key_b);
 
         assert_eq!(
-            bucket_a.snapshot().len(),
+            delivered(&bucket_a).len(),
             1,
             "node-A's bucket sees only its own cursor"
         );
         assert_eq!(
-            bucket_b.snapshot().len(),
+            delivered(&bucket_b).len(),
             1,
             "node-B's bucket sees only its own cursor"
         );
@@ -2363,12 +2393,12 @@ mod belongs_to_source_index_tests {
         let (alpha_id, alpha_item) = cursor("cursor-a-tick2", "node-A", "session-PROD");
         store.insert(alpha_id, alpha_item);
         assert_eq!(
-            bucket_a.snapshot().len(),
+            delivered(&bucket_a).len(),
             2,
             "node-A's bucket must see its own new entry"
         );
         assert_eq!(
-            bucket_b.snapshot().len(),
+            delivered(&bucket_b).len(),
             1,
             "node-B's bucket must be unaffected by node-A's insert"
         );
@@ -2376,7 +2406,7 @@ mod belongs_to_source_index_tests {
         let (bravo_id, bravo_item) = cursor("cursor-b-tick2", "node-B", "session-PROD");
         store.insert(bravo_id, bravo_item);
         assert_eq!(
-            bucket_b.snapshot().len(),
+            delivered(&bucket_b).len(),
             2,
             "node-B's bucket must independently see its own new entry — this is the \
              regression rship-qtu hit: the second-registered watcher never received \
@@ -2401,7 +2431,7 @@ mod belongs_to_source_index_tests {
             BelongsToSourceIndex::new(store, KeyExtractor::One(extract_node_and_session_fk));
         let key: CompoundKey = smallvec::smallvec![Arc::from("node-A"), Arc::from("session-PROD")];
         let bucket = index.bucket_for(key.clone());
-        assert_eq!(bucket.snapshot().len(), 0);
+        assert_eq!(delivered(&bucket).len(), 0);
         assert!(index.buckets.contains_key(&key));
     }
 
@@ -2469,7 +2499,7 @@ mod belongs_to_source_index_tests {
         );
 
         assert_eq!(
-            union.snapshot().len(),
+            delivered(&union).len(),
             2,
             "union must contain exactly node-A's and node-B's cursors, not node-C's"
         );
@@ -2477,7 +2507,7 @@ mod belongs_to_source_index_tests {
         let (alpha_id, alpha_item) = cursor("cursor-a2", "node-A", "session-PROD");
         store.insert(alpha_id, alpha_item);
         assert_eq!(
-            union.snapshot().len(),
+            delivered(&union).len(),
             3,
             "union must keep tracking writes to any of its unioned buckets"
         );
@@ -2485,7 +2515,7 @@ mod belongs_to_source_index_tests {
         let (charlie_id, charlie_item) = cursor("cursor-c2", "node-C", "session-PROD");
         store.insert(charlie_id, charlie_item);
         assert_eq!(
-            union.snapshot().len(),
+            delivered(&union).len(),
             3,
             "writes to a non-unioned bucket must never appear in the union"
         );
@@ -2522,11 +2552,13 @@ mod belongs_to_source_index_tests {
                 .is_some_and(|cursor| cursor.anchor_id.as_ref() == "anchor-match")
         }));
         let items = filtered.items().materialize();
+        hyphae::scheduler::Domain::root().flush();
         assert_eq!(items.get().len(), 1);
 
         // One row remains in the store, so remove_many emits Batch { Remove }
         // rather than Initial { empty }. Both deletion shapes must propagate.
         store.remove_many(vec![matched_id]);
+        hyphae::scheduler::Domain::root().flush();
 
         assert_eq!(items.get().len(), 0);
     }
@@ -2562,7 +2594,7 @@ mod belongs_to_source_index_tests {
                     store.insert(id, item);
                 }
                 assert_eq!(
-                    union.snapshot().len(),
+                    delivered(&union).len(),
                     4,
                     "pair {pair} round {round}: a row that moved between two keys left the union"
                 );
@@ -2584,6 +2616,6 @@ mod belongs_to_source_index_tests {
             extract_node_and_session_fk,
             Vec::new(),
         );
-        assert_eq!(union.snapshot().len(), 0);
+        assert_eq!(delivered(&union).len(), 0);
     }
 }

@@ -126,7 +126,7 @@ fn tree_export_refuses_ambiguous_restore_types() -> anyhow::Result<()> {
         "SameNameStream",
         "media",
         &registry,
-        &myko::query::ReadAccess::Unrestricted,
+        &myko::query::ReadAccess::unrestricted(),
         &[],
     );
     anyhow::ensure!(result.is_err_and(|e| e.to_string().contains("duplicate Myko entity")));

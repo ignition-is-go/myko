@@ -20,7 +20,7 @@ use crate::core::capability::{RegistryScoped, Replaying};
 use crate::{
     common::to_value::ToValue,
     item::{AnyItem, lookup_item_registration, validate_item_registrations},
-    query::{ReadAccess, readable_row},
+    query::{ReadAccess, readable_id},
     relationship::{Relation, iter_relations},
     request::RequestCacheScope,
     store::StoreRegistry,
@@ -306,18 +306,11 @@ pub fn export_tree_checked(
     traverse(root_type, root_id, registry, &adjacency, Some(read))
 }
 
-fn checked_data(
-    entity: &dyn AnyItem,
-    name: &str,
-    id: &str,
-    registry: &StoreRegistry,
-    read: &ReadAccess,
-) -> anyhow::Result<Value> {
+fn checked_data(entity: &dyn AnyItem, name: &str, id: &str) -> anyhow::Result<Value> {
     ensure!(
         entity.entity_type() == name && entity.id().as_ref() == id,
         "tree row identity mismatch for {name}"
     );
-    ensure!(readable_row(entity, read, registry), "tree row unavailable");
     let registration = lookup_item_registration(name).context("missing tree codec")?;
     let value = serde_json::to_value(entity).with_context(|| format!("cannot serialize {name}"))?;
     ensure!(
@@ -353,18 +346,24 @@ fn traverse<S: std::hash::BuildHasher>(
     queue.push_back((root_type.clone(), root_id.clone()));
     visited.insert((root_type, root_id));
 
+    let mut read = read.cloned();
     while let Some((entity_type, entity_id)) = queue.pop_front() {
-        let Some(entity) = registry
-            .get(&entity_type)
-            .and_then(|store| store.get_value(&entity_id))
-        else {
+        // For a caller with limited rights the row that is exported is the
+        // one that was judged, as the stores have it between steps.
+        let entity = read.as_mut().map_or_else(
+            || {
+                registry
+                    .get(&entity_type)
+                    .and_then(|store| store.get_value(&entity_id))
+            },
+            |read| readable_id(&entity_type, &entity_id, read, registry),
+        );
+        let Some(entity) = entity else {
             ensure!(read.is_none(), "tree row unavailable");
             continue;
         };
         let data = match read {
-            Some(access) => {
-                checked_data(entity.as_ref(), &entity_type, &entity_id, registry, access)?
-            }
+            Some(_) => checked_data(entity.as_ref(), &entity_type, &entity_id)?,
             None => entity.to_value(),
         };
         result.push(ExportedEntity {

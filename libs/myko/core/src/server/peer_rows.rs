@@ -65,7 +65,7 @@
 //! writes change memory and go to their store while they hold the row, and a
 //! peer's row asks while it holds it, so there is no moment between the two. A
 //! local write goes over a peer's row only when it was made after it. All of
-//! them take their locks in the order that `StoreRegistry::in_order` gives.
+//! them take their locks in the order that `StoreRegistry::hold_rows` gives.
 //!
 //! The rows of one set are held together, so a local write of another row can
 //! wait for them too. A set of 1,000 rows holds it for about 0.4 ms and one of
