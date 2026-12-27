@@ -412,7 +412,7 @@ fn an_answer_opened_while_a_step_is_delivered_comes_to_rest() {
 }
 
 /// A reader may read a doc before and after a step that changes it and puts
-/// it into another dir. A look
+/// it under another team. A look
 /// between the store and the delivery of that step finds another row in the
 /// stores than the answer holds. It takes nothing away, so the reader gets
 /// the new row and no delete before it.
@@ -420,7 +420,8 @@ fn an_answer_opened_while_a_step_is_delivered_comes_to_rest() {
 fn a_row_that_stays_readable_is_never_taken_back() {
     let _alone = alone();
     let (_server, ctx) = world("t", "a");
-    ctx.set(&dir("d2", "t")).expect("step");
+    ctx.set(&team("t3", "o")).expect("step");
+    ctx.set(&dir("d3", "t3")).expect("step");
     let tap = Tap::new(reader(&ctx, "r").query_map_untyped(GetAllVrDocs {}));
     Domain::root().flush();
     assert_eq!(tap.taken(), [upsert("x", &doc("x", "d", "a"))]);
@@ -428,18 +429,18 @@ fn a_row_that_stays_readable_is_never_taken_back() {
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
             stop.me();
-            ctx.set(&doc("x", "d2", "b")).expect("step");
+            ctx.set(&doc("x", "d3", "b")).expect("step");
         });
         stop.reached();
         // A change of another team makes the answer look at the docs that
-        // sit somewhere else now.
+        // sit under another team now.
         ctx.set(&team("t9", "o")).expect("step");
         Domain::root().flush();
         assert_eq!(tap.taken(), []);
         stop.go();
         writer.join().unwrap();
         Domain::root().flush();
-        assert_eq!(tap.taken(), [upsert("x", &doc("x", "d2", "b"))]);
+        assert_eq!(tap.taken(), [upsert("x", &doc("x", "d3", "b"))]);
     });
 }
 
