@@ -525,7 +525,6 @@ impl<J: Journal, S: Signer> Owner<J, S> {
 
     /// Gives each connection that has something to do a turn, and those that
     /// have more to do another one after all others, for as long as a round lasts.
-    /// What arrives meanwhile is among it.
     /// Answers the classes that had something written.
     ///
     /// `rest` is what the rest of a round takes. The peers have a part of that at
@@ -542,18 +541,7 @@ impl<J: Journal, S: Signer> Owner<J, S> {
         let began = Instant::now();
         let mut writers = BTreeSet::new();
         let mut has_more = Vec::new();
-        loop {
-            // NOTE(ts): a long message comes in parts, and the next one is read
-            // while the last one is heard. If it waited for the next round, each
-            // part would take one.
-            if began.elapsed() < part {
-                for (id, new) in self.shared.inbox.take_lanes() {
-                    self.merge(id, new);
-                }
-            }
-            let Some((class, id)) = self.turns.take_turn() else {
-                break;
-            };
+        while let Some((class, id)) = self.turns.take_turn() {
             let started = Instant::now();
             let before = self.hub.writes();
             let lane = self.lanes.remove(&id).unwrap_or_default();

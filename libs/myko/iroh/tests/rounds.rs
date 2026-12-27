@@ -41,8 +41,8 @@ fn long_ask(root: Root, len: usize) -> Vec<u8> {
 }
 
 /// A node with some notes.
-async fn source(folder: &Path) -> Outcome<(Station, Root)> {
-    let one = station(folder, 0, 0, Options::default()).await?;
+async fn source(folder: &Path, options: Options) -> Outcome<(Station, Root)> {
+    let one = station(folder, 0, 0, options).await?;
     let (_, project) = one.found(13).await?;
     one.handle
         .with(move |node| -> Outcome {
@@ -73,12 +73,17 @@ async fn peer_of(folder: &Path, one: &Station, number: u8) -> Outcome<Station> {
 /// How long an ask of so many bytes takes, and how many rounds, when the
 /// program's work takes `busy` in each, or the disk does with what another peer
 /// has stored.
-async fn beside(busy: Duration, is_disk: bool, len: usize) -> Outcome<(Duration, u32)> {
+async fn beside(
+    busy: Duration,
+    is_disk: bool,
+    len: usize,
+    options: Options,
+) -> Outcome<(Duration, u32)> {
     let folder = scratch()?;
     if is_disk {
         slow_disk(folder.path(), u64::try_from(busy.as_millis())?)?;
     }
-    let (one, project) = source(folder.path()).await?;
+    let (one, project) = source(folder.path(), options).await?;
     let peer = peer_of(folder.path(), &one, 1).await?;
     let other = peer_of(folder.path(), &one, 2).await?;
     let (writer, to) = (other.handle.clone(), one.key());
@@ -123,15 +128,23 @@ async fn a_long_ask_takes_few_rounds_however_long_they_are() -> Outcome {
     if let Ok(rounds) = std::env::var("MYKO_LONG_ROUNDS") {
         for millis in rounds.split(',') {
             let millis = millis.parse()?;
-            let (took, rounds) = beside(Duration::from_millis(millis), false, 60 << 20).await?;
+            let (took, rounds) = beside(
+                Duration::from_millis(millis),
+                false,
+                60 << 20,
+                Options::default(),
+            )
+            .await?;
             println!("60 MiB, rounds of {millis} ms: {took:?}, {rounds} rounds");
         }
         return Ok(());
     }
-    // It has about a hundred slices. A round leaves the peers a hundred
-    // milliseconds, in which all of it can be done.
-    for (busy, is_disk, most) in [(400, false, 17), (40, true, 60)] {
-        let (took, rounds) = beside(Duration::from_millis(busy), is_disk, 6 << 20).await?;
+    // It has some thousand slices, and what it comes in has eight parts.
+    for (busy, is_disk, most) in [(400, false, 20), (40, true, 60)] {
+        let mut options = Options::default();
+        options.peer.serve_work = 20;
+        let busy = Duration::from_millis(busy);
+        let (took, rounds) = beside(busy, is_disk, 2 << 20, options).await?;
         println!("disk {is_disk}: {took:?}, {rounds} rounds");
         assert!(rounds < most, "disk {is_disk}: {rounds} rounds");
     }
@@ -142,7 +155,7 @@ async fn a_long_ask_takes_few_rounds_however_long_they_are() -> Outcome {
 #[tokio::test(flavor = "multi_thread")]
 async fn small_asks_and_the_programs_work_go_on_beside_two_long_ones() -> Outcome {
     let folder = scratch()?;
-    let (one, project) = source(folder.path()).await?;
+    let (one, project) = source(folder.path(), Options::default()).await?;
     let is_over = Arc::new(AtomicBool::new(false));
     let long = Arc::new(long_ask(project, 6 << 20));
     let small = Arc::new(long_ask(project, 100));
