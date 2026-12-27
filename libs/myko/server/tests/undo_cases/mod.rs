@@ -1614,6 +1614,7 @@ macro_rules! for_each_undo_case {
             a_range_over_an_edit_of_anothers_row_does_not_take_the_row
             a_routed_row_of_another_keeps_its_room_open
             what_another_put_under_an_ensured_row_stays
+            the_list_of_an_owner_without_a_row_that_went_is_stored
         }
     };
 }

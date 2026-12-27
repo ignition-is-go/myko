@@ -51,6 +51,31 @@ mod remark {
 }
 pub use remark::*;
 
+mod piece {
+    use super::UndoRoomId;
+    use myko::prelude::*;
+    #[myko_item(undoable)]
+    pub struct UndoPiece {
+        #[myko_partition_key]
+        pub room_id: UndoRoomId,
+    }
+}
+pub use piece::*;
+
+mod set {
+    use super::{UndoPieceId, UndoRoomId};
+    use myko::prelude::*;
+    /// It lists the pieces that are its own.
+    #[myko_item(undoable)]
+    pub struct UndoSet {
+        #[myko_partition_key]
+        pub room_id: UndoRoomId,
+        #[owns_many(UndoPiece)]
+        pub pieces: Vec<UndoPieceId>,
+    }
+}
+pub use set::*;
+
 fn item(id: &str, room: &str, name: &str) -> UndoItem {
     UndoItem {
         id: id.into(),
@@ -247,5 +272,87 @@ pub fn what_another_put_under_an_ensured_row_stays() -> anyhow::Result<()> {
     anyhow::ensure!(undone == Ok(vec!["remark".into()]), "{undone:?}");
     let rooms = rooms.restart()?;
     anyhow::ensure!(!rooms.has_kind("light") && rooms.count::<UndoRemark>("red") == 0);
+    Ok(())
+}
+
+fn set_of(pieces: &[&str]) -> UndoSet {
+    UndoSet {
+        id: "set".into(),
+        room_id: "red".into(),
+        pieces: pieces.iter().map(|id| (*id).into()).collect(),
+    }
+}
+fn piece(id: &str) -> UndoPiece {
+    UndoPiece {
+        id: id.into(),
+        room_id: "red".into(),
+    }
+}
+
+/// The list of an owner changes when one of its rows goes. A start reads the
+/// list as it was left, among shared rows and in a room.
+pub fn the_list_of_an_owner_without_a_row_that_went_is_stored() -> anyhow::Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.seed()?;
+    let group = |fixture: &Fixture| fixture.item::<UndoGroup>("UndoGroup", "group");
+    fixture
+        .context("alice", "own")
+        .emit_set(&UndoGroup {
+            id: "group".into(),
+            nodes: vec!["a".into(), "b".into()],
+        })
+        .map_err(command_error)?;
+    fixture
+        .context("bob", "drop")
+        .emit_del(&fixture.node("a")?)
+        .map_err(command_error)?;
+    anyhow::ensure!(group(&fixture)?.nodes == vec![UndoNodeId::from("b")]);
+    fixture.restart()?;
+    let nodes = group(&fixture)?.nodes;
+    anyhow::ensure!(nodes == vec![UndoNodeId::from("b")], "{nodes:?}");
+
+    let rooms = Rooms::new()?;
+    let pieces = |rooms: &Rooms| rooms.row::<UndoSet>("red", "set").map(|set| set.pieces);
+    rooms.edit("alice", "one", Some("red"), &piece("p"))?;
+    rooms.edit("alice", "two", Some("red"), &piece("q"))?;
+    rooms.edit("alice", "own", Some("red"), &set_of(&["p", "q"]))?;
+    rooms.delete("bob", "drop", Some("red"), &piece("p"))?;
+    anyhow::ensure!(pieces(&rooms) == Some(vec!["q".into()]));
+    let rooms = rooms.restart()?;
+    let left = pieces(&rooms);
+    anyhow::ensure!(left == Some(vec!["q".into()]), "{left:?}");
+    anyhow::ensure!(rooms.count::<UndoPiece>("red") == 1);
+
+    // The change of the list is a part of the deletion, and is undone with
+    // it: the row is back, and in the list where it was.
+    let undo = UndoTransaction {
+        transaction_id: "drop".into(),
+    };
+    undo.execute(fixture.context("bob", "undo-drop"))
+        .map_err(command_error)?;
+    fixture.restart()?;
+    let nodes = group(&fixture)?.nodes;
+    anyhow::ensure!(
+        nodes == vec![UndoNodeId::from("a"), "b".into()],
+        "{nodes:?}"
+    );
+    anyhow::ensure!(fixture.node("a").is_ok());
+    let undone = rooms.lost("bob", "drop");
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    let rooms = rooms.restart()?;
+    let left = pieces(&rooms);
+    anyhow::ensure!(left == Some(vec!["p".into(), "q".into()]), "{left:?}");
+    anyhow::ensure!(rooms.count::<UndoPiece>("red") == 2);
+
+    // A list that somebody wrote since is not written over.
+    rooms.delete("bob", "drop-2", Some("red"), &piece("p"))?;
+    rooms.edit("alice", "three", Some("red"), &piece("r"))?;
+    rooms.edit("alice", "own-2", Some("red"), &set_of(&["q", "r"]))?;
+    let undone = rooms.lost("bob", "drop-2");
+    anyhow::ensure!(
+        matches!(&undone, Err(why) if why.contains("conflicts with later edits")),
+        "{undone:?}"
+    );
+    anyhow::ensure!(pieces(&rooms) == Some(vec!["q".into(), "r".into()]));
     Ok(())
 }

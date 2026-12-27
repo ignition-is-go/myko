@@ -89,6 +89,7 @@ pub enum Origin {
     /// An in-place relationship bookkeeping update, such as removing a deleted
     /// child ID from an `owns_many` parent. It must not start another structural
     /// cascade, or the fixup can feed back into the relation that produced it.
+    /// It is stored like any write: a start reads the row as it was left.
     RelationshipFixup,
     /// A live-only mutation such as an in-progress editor gesture. It updates
     /// local reactive state and relationships without durable persistence.
@@ -170,7 +171,7 @@ impl Origin {
     const fn should_produce(self) -> bool {
         !matches!(
             self,
-            Self::RelationshipFixup | Self::Transient | Self::Replay | Self::Logged | Self::Peer
+            Self::Transient | Self::Replay | Self::Logged | Self::Peer
         )
     }
 }
