@@ -35,7 +35,10 @@ use myko::{
     hyphae::MapDiff,
     item::AnyItem,
     prelude::*,
-    server::{MykoServerContext, PartitionKey, PartitionSchema},
+    server::{
+        MutationValidatorRegistration, MykoServerContext, PartitionKey, PartitionSchema,
+        ProposedState,
+    },
     wire::{MEvent, MEventType},
 };
 use myko_node_store::{NodeStore, StoreOptions};
@@ -289,6 +292,15 @@ fn shown(server: &Server, name: &str) -> Vec<String> {
     ids
 }
 
+/// The tags that have a tally in the closed room `r`, and its other rows. A log
+/// opens it with what waits for it, and then nothing is checked or made.
+fn opened_by_a_log(server: &Server) -> (Vec<String>, Vec<String>) {
+    server
+        .replay([MEvent::from_item(&room("r"), MEventType::SET, "log")])
+        .unwrap();
+    (tallies(server), shown(server, "r"))
+}
+
 /// The tags that the room `r` has a tally for.
 fn tallies(server: &Server) -> Vec<String> {
     let room = server.partition(&PartitionKey::new("r")).unwrap();
@@ -302,6 +314,10 @@ fn tallies(server: &Server) -> Vec<String> {
         .collect();
     tags.sort();
     tags
+}
+
+fn arc(item: impl AnyItem) -> Arc<dyn AnyItem> {
+    Arc::new(item)
 }
 
 fn room(id: &str) -> Room {
@@ -412,6 +428,55 @@ fn rebuilt(server: &Server) {
     assert!(until(is_well), "the room was not built again");
 }
 
+/// Stops one write that a relation makes, before it has its place.
+struct Gate {
+    /// The write is of a row of this type that names this tag.
+    of: (&'static str, &'static str),
+    entered: mpsc::Sender<()>,
+    released: mpsc::Receiver<()>,
+}
+
+static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
+
+fn pass_gate(state: &ProposedState<'_>, _reversal: bool) -> Result<(), String> {
+    let gate = {
+        let mut gates = GATES.lock().unwrap();
+        let written: Vec<_> = state.upserts.iter().chain(state.deletes).collect();
+        let at = gates.iter().position(|gate| {
+            written
+                .iter()
+                .any(|row| row.entity_type() == gate.of.0 && row.to_value()["tagId"] == gate.of.1)
+        });
+        at.map(|at| gates.remove(at))
+    };
+    if let Some(gate) = gate {
+        gate.entered.send(()).unwrap();
+        gate.released.recv_timeout(LIMIT).unwrap();
+    }
+    Ok(())
+}
+
+myko::inventory::submit! {
+    MutationValidatorRegistration {
+        validate_reversal_deletes: false,
+        entity_types: &["Piece", "Tally"],
+        validate: pass_gate,
+    }
+}
+
+/// The next write of a row of the type `ty` that names `tag` stops. The first
+/// end hears of it, and the second lets it go on.
+fn stops(ty: &'static str, tag: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entered, enters) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    GATES.lock().unwrap().push(Gate {
+        of: (ty, tag),
+        entered,
+        released,
+    });
+    (enters, release)
+}
+
 // A row that a shared row takes along.
 
 /// Rows of each kind that belong to the tag `goes` or to the tag `stays`.
@@ -483,6 +548,20 @@ fn a_room_opens_after_a_start_without_the_rows_whose_parent_went() {
     run.server.set(&room("r")).unwrap();
     assert_eq!(tallies(&run.server), ["stays"]);
     run.ends_with(&STAYS);
+}
+
+/// A start removes them from the disk also when their room stays closed.
+#[test]
+fn a_start_removes_the_rows_that_wait_and_whose_parent_went() {
+    let run = Run::new("waits-start");
+    fill(&run.server);
+    run.server.del(&room("r")).unwrap();
+    closes_for_good();
+    run.server.del(&tag("goes")).unwrap();
+    let run = run.restart();
+    let (_, rows) = opened_by_a_log(&run.server);
+    assert_eq!(rows, STAYS);
+    std::fs::remove_dir_all(run.stop()).unwrap();
 }
 
 /// The parent is back before the room is, so no start would miss it.
@@ -572,33 +651,86 @@ fn what_belongs_to_a_room_that_is_closed_goes_with_it() {
     run.ends_with(&["page"]);
 }
 
-/// The room still makes a tally for a new tag after its row was removed. The
-/// tally belongs to the room as well.
+/// Closes the room `r` while it writes one tally after the other for `tags`,
+/// and calls `then` while it still does.
+fn closes_between_tallies(server: &Server, tags: &[Tag], first: &'static str, then: impl FnOnce()) {
+    let (enters, release) = stops("Tally", first);
+    let batch = tags.iter().cloned().map(arc);
+    let (_, unstored) = server.operate(|| server.set_batch_any(batch));
+    enters.recv_timeout(LIMIT).unwrap();
+    std::thread::scope(|scope| {
+        // It waits for the write that is stopped, and for no later one.
+        let closes = scope.spawn(|| server.del(&room("r")).unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+        release.send(()).unwrap();
+        closes.join().unwrap();
+    });
+    then();
+    unstored.wait().unwrap();
+    server.settle();
+}
+
+fn many_tags(first: &str) -> Vec<Tag> {
+    let others = (0..200).map(|number| tag(&format!("{first}-{number}")));
+    std::iter::once(tag(first)).chain(others).collect()
+}
+
+/// The row of the room is removed while the room writes tallies. Those that
+/// come after that belong to the room as well.
 #[test]
-fn what_a_room_still_makes_as_it_closes_goes_with_it() {
-    let run = Run::new("closing-makes");
+fn what_a_room_still_writes_as_it_closes_goes_with_it() {
+    let run = Run::new("closing-writes");
     let server = &run.server;
     server.set(&room("r")).unwrap();
     server.set(&page("page")).unwrap();
-    let (release, released) = mpsc::channel::<()>();
-    server
-        .partition(&PartitionKey::new("r"))
-        .unwrap()
-        .domain()
-        .hand_off(move || released.recv_timeout(LIMIT).unwrap());
-    let (_, unstored) = server.operate(|| server.set(&tag("new")));
-    server.del(&room("r")).unwrap();
-    release.send(()).unwrap();
-    unstored.wait().unwrap();
+    closes_between_tallies(server, &many_tags("late"), "late", || ());
     closes_for_good();
-    // A log opens the room with what waits for it, and checks and makes
-    // nothing.
-    server
-        .replay([MEvent::from_item(&room("r"), MEventType::SET, "log")])
-        .unwrap();
-    assert_eq!(tallies(server), Vec::<String>::new());
-    assert_eq!(shown(server, "r"), ["page"]);
+    assert_eq!(opened_by_a_log(server), (vec![], vec!["page".to_owned()]));
     std::fs::remove_dir_all(run.stop()).unwrap();
+}
+
+/// The same, and the tags go while the room is closing. So the room is not
+/// told, and it opens again as it was.
+#[test]
+fn a_room_that_opens_again_drops_what_it_wrote_for_a_parent_that_went() {
+    let run = Run::new("revived-writes");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    server.settle();
+    let tags = many_tags("revived");
+    closes_between_tallies(server, &tags, "revived", || {
+        for tag in &tags {
+            server.del(tag).unwrap();
+        }
+        server.set(&room("r")).unwrap();
+    });
+    assert_eq!(tallies(server), Vec::<String>::new());
+    run.ends_with(&[]);
+}
+
+/// The parent of a row goes after the row was checked and before anybody can
+/// find the room that opens with it.
+#[test]
+fn a_parent_that_goes_while_the_room_opens_takes_its_rows_along() {
+    let run = Run::new("goes-while-opening");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    for name in ["first", "second"] {
+        server.set(&tag(name)).unwrap();
+        server.set(&piece(&format!("piece-{name}"), name)).unwrap();
+    }
+    server.del(&room("r")).unwrap();
+    closes_for_good();
+    server.del(&tag("first")).unwrap();
+    let (enters, release) = stops("Piece", "first");
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.set(&room("r")).unwrap());
+        enters.recv_timeout(LIMIT).unwrap();
+        server.del(&tag("second")).unwrap();
+        release.send(()).unwrap();
+    });
+    assert_eq!(tallies(server), Vec::<String>::new());
+    run.ends_with(&[]);
 }
 
 /// The process ends somewhere in the removal of a room. The next start does
@@ -643,11 +775,11 @@ fn a_crash_in_the_removal_of_a_room_leaves_nothing_that_belongs_to_it() {
             assert_eq!(shown(server, "r"), ["memo", "page"]);
             assert_eq!(tallies(server), ["t"]);
         } else {
-            server
-                .replay([MEvent::from_item(&room("r"), MEventType::SET, "log")])
-                .unwrap();
-            assert_eq!(shown(server, "r"), ["page"], "a crash at {end} of {ended}");
-            assert_eq!(tallies(server), Vec::<String>::new(), "a crash at {end}");
+            assert_eq!(
+                opened_by_a_log(server),
+                (vec![], vec!["page".to_owned()]),
+                "a crash at {end} of {ended}"
+            );
         }
         std::fs::remove_dir_all(run.stop()).unwrap();
     }
@@ -719,6 +851,21 @@ fn a_room_that_opened_again_has_its_rows_after_a_crash() {
     // The log took the first page from memory alone.
     server.del(&page("first")).unwrap();
     std::fs::remove_dir_all(run.stop()).unwrap();
+}
+
+/// A row can come before its parent, so it is not refused. A start removes it
+/// when the parent is not there, and so does the room that is built again.
+#[test]
+fn a_room_that_is_built_again_shows_what_a_start_shows() {
+    let run = Run::new("crash-orphan");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    server.set(&page("page")).unwrap();
+    server.set(&piece("early", "never")).unwrap();
+    assert_eq!(shown(server, "r"), ["early", "page"]);
+    crash(server);
+    rebuilt(server);
+    run.ends_with(&["page"]);
 }
 
 /// What a removal takes along in a room that crashed is taken in the room that

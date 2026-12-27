@@ -2522,17 +2522,20 @@ impl Partitions {
         }
         // Checked before anybody can see the partition, and once it is seen
         // again for what went meanwhile.
-        let removals = self.removals.load(Ordering::Acquire);
+        let checks = !is_past && self.has_orphans;
+        let mut removals = self.removals.load(Ordering::Acquire);
+        let still_writes = self.closing.lock().contains_key(key);
         let mut brought = Vec::new();
-        if !is_past && self.has_orphans {
-            brought = self.whereabouts.rows(&Some(key.clone())).0;
-            for entity_type in self.placements.keys() {
-                brought.extend(self.landing(entity_type, None, |to| to == key));
-            }
-            self.check(&brought, false);
+        if checks {
+            brought = self.check_brought(key);
         }
         let revived = self.open_again(key);
         let is_revived = revived.is_some();
+        if checks && still_writes && !is_revived {
+            // It has closed meanwhile, and wrote its last rows after the check.
+            removals = self.removals.load(Ordering::Acquire);
+            brought = self.check_brought(key);
+        }
         let partition = revived.unwrap_or_else(|| self.open_new(key));
         for (id, starter) in self.services.lock().iter() {
             self.start_service(&partition, *id, Arc::clone(starter));
@@ -2540,7 +2543,7 @@ impl Partitions {
         for entity_type in self.placements.keys() {
             self.reroute(entity_type, None);
         }
-        if is_revived && !is_past && self.has_orphans {
+        if is_revived && checks {
             // It still wrote while no removal could find it.
             Self::check_behind(&partition, None);
         } else {
@@ -2557,6 +2560,17 @@ impl Partitions {
             }
         }
         partition
+    }
+
+    /// [`check`](Self::check) the rows that wait for the partition `key`, and
+    /// return them.
+    fn check_brought(&self, key: &PartitionKey) -> Vec<Item> {
+        let mut brought = self.whereabouts.rows(&Some(key.clone())).0;
+        for entity_type in self.placements.keys() {
+            brought.extend(self.landing(entity_type, None, |to| to == key));
+        }
+        self.check(&brought);
+        brought
     }
 
     /// Open a partition that has not finished to close. It is as it was, and
@@ -2651,14 +2665,11 @@ impl Partitions {
 
     /// Remove those of `rows` that a start would remove, and what goes with
     /// them. No partition shows them. The caller holds the topology.
-    ///
-    /// `rebuilds` says that the partition of these rows is over and is about to
-    /// be made anew, and that the caller holds every stripe.
-    fn check(&self, rows: &[Item], rebuilds: bool) {
+    fn check(&self, rows: &[Item]) {
         let relations = self.root.relations();
         let orphans = relations.orphans(&self.root, rows);
         if !orphans.is_empty() {
-            self.remove_waiting(relations.gone_with(rows, &orphans), rebuilds);
+            self.remove_waiting(relations.gone_with(rows, &orphans));
         }
     }
 
@@ -2667,7 +2678,7 @@ impl Partitions {
         let _topology = self.lock_topology();
         let mut rows = self.whereabouts.waiting(|key| self.open.contains_key(key));
         rows.extend(self.held());
-        self.check(&rows, false);
+        self.check(&rows);
     }
 
     /// The routed rows that wait.
@@ -2732,7 +2743,7 @@ impl Partitions {
             .root
             .relations()
             .gone_with(&rows, std::slice::from_ref(opener));
-        self.remove_waiting(gone, false);
+        self.remove_waiting(gone);
     }
 
     /// A crash interrupted the removal of `row`. It would have removed these.
@@ -2762,7 +2773,7 @@ impl Partitions {
     /// Remove `gone`, rows that no partition shows, in memory and from the
     /// store. No command made these writes, as with all that a shared write
     /// derives in a partition.
-    fn remove_waiting(&self, gone: Vec<Item>, rebuilds: bool) {
+    fn remove_waiting(&self, gone: Vec<Item>) {
         let Some(first) = gone.first() else {
             return;
         };
@@ -2783,7 +2794,7 @@ impl Partitions {
                 self.remove_keyed(&named, &rows);
             }
             for (placements, row) in routed {
-                Self::warn_of(self.remove_routed(placements, &row, rebuilds));
+                Self::warn_of(self.remove_routed(placements, &row));
             }
         });
     }
@@ -2828,21 +2839,15 @@ impl Partitions {
         self.whereabouts.forget_empty(named);
     }
 
-    /// Remove a routed row that waits. `rebuilds` as in [`check`](Self::check).
-    fn remove_routed(
-        &self,
-        placements: &Placements,
-        row: &Item,
-        rebuilds: bool,
-    ) -> Result<(), PersistError> {
+    /// Remove a routed row that waits.
+    fn remove_routed(&self, placements: &Placements, row: &Item) -> Result<(), PersistError> {
         let id = row.id();
-        let _stripe = (!rebuilds).then(|| placements.lock([&id]));
+        let _stripe = placements.lock([&id]);
         self.root.admit_removal(
             std::slice::from_ref(row),
             |row| {
                 placements.rows.get(&id).is_some_and(|placed| {
-                    (rebuilds || matches!(placed.value(), Placement::Held(_)))
-                        && placed.row().is_some_and(|now| Arc::ptr_eq(now, row))
+                    matches!(placed.value(), Placement::Held(now) if Arc::ptr_eq(now, row))
                 })
             },
             |rows, _| {
@@ -3407,7 +3412,7 @@ impl Partitions {
     fn reroute_checked(&self, entity_type: &'static str, only: Option<Vec<Arc<str>>>) {
         let removals = self.removals.load(Ordering::Acquire);
         let landing = self.landing(entity_type, only.as_deref(), |to| self.get(to).is_some());
-        self.check(&landing, false);
+        self.check(&landing);
         self.reroute_rows(entity_type, None, only);
         for row in landing {
             if let Some(partition) = self

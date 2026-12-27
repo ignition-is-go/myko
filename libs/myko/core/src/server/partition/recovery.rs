@@ -221,10 +221,6 @@ impl Partitions {
         };
         let fresh = Partition::with_recovery(self, old.key.clone(), Arc::clone(&old.recovery));
         let named = Some(old.key.clone());
-        let mut brought = self.whereabouts.rows(&named).0;
-        brought.extend(self.routed_to(&old.key));
-        let removals = self.removals.load(Ordering::Acquire);
-        self.check(&brought, true);
         let (mut rows, version) = self.whereabouts.rows(&named);
         rows.extend(self.routed_to(&old.key));
         fresh.restore(rows.clone(), false);
@@ -261,7 +257,10 @@ impl Partitions {
         for derivation in old.take_derivations() {
             fresh.derive_later(derivation);
         }
-        self.check_landed(&fresh, rows, removals);
+        // A check that the old one was still to make is made here as well.
+        if self.has_orphans {
+            Self::check_behind(&fresh, None);
+        }
         if self
             .root
             .ensures_into(&|entity_type| self.is_partitioned(entity_type))
