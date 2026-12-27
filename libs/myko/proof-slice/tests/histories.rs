@@ -254,7 +254,7 @@ impl History {
             3..=4 => (Some(garble), format!("{name}, as garbage")),
             5..=7 => {
                 if let Some(before) = self.elsewhere(dice, root) {
-                    return self.sign_across((by, root), &before, content, name);
+                    return self.sign_across((by, root), &before, content, &name);
                 }
                 (None, name)
             }
@@ -278,7 +278,7 @@ impl History {
         (by, root): (usize, usize),
         before: &Entry,
         content: &Content,
-        name: String,
+        name: &str,
     ) -> Outcome<Entry> {
         let who = self.who(by)?;
         let key = self.w.mesh.key(who)?.public();
