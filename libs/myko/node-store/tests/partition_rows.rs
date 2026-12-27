@@ -628,9 +628,12 @@ fn a_piece_that_threads_move_at_once_is_in_one_room() {
     for round in 0..rounds(60) {
         let run = Run::new(&format!("moved-at-once-{round}"));
         let server = &run.server;
-        for id in ["one", "two"] {
+        for id in ["one", "two", "none"] {
             server.set(&tag(id, 0)).unwrap();
         }
+        // The first removal makes the index of what belongs to a tag. From here
+        // on every write keeps it.
+        server.del(&tag("none", 0)).unwrap();
         let meet = Barrier::new(3);
         std::thread::scope(|scope| {
             for thread in 0..3_u64 {
