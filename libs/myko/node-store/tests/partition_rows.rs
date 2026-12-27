@@ -554,6 +554,187 @@ fn a_room_that_opens_again_has_its_rows() {
     run.ends_as_shown();
 }
 
+/// A room that has not finished to close opens again. What it still had to
+/// apply removes a row, and the room does not come back with that row.
+#[test]
+fn a_room_that_opens_again_applies_what_it_had_admitted() {
+    let run = Run::new("reopened-while-closing");
+    let server = &run.server;
+    let whole = tag("whole", 1);
+    server.set(&whole).unwrap();
+    let piece = Piece {
+        id: "piece".into(),
+        room: "r".into(),
+        tag_id: "whole".into(),
+    };
+    server.set(&piece).unwrap();
+    myko::hyphae::batch(|| {
+        server.del(&whole).unwrap();
+        server.del(&room("r")).unwrap();
+        server.set(&room("r")).unwrap();
+    });
+    assert_eq!(shown(server), Rows::new());
+    run.ends_as_shown();
+}
+
+/// Pages leave a closed room for another one while it opens with them.
+#[test]
+fn a_page_that_leaves_while_its_room_opens_is_not_in_it() {
+    let run = Run::new("leaves-while-opening");
+    let server = &run.server;
+    let pages = 3000;
+    let of = |number: usize, name: &str| Page {
+        room: name.into(),
+        ..page(&format!("p{number}"), 1, 1)
+    };
+    server.set(&room("s")).unwrap();
+    for number in 0..pages {
+        server.set(&of(number, "s")).unwrap();
+    }
+    for turn in 0..8 {
+        server.del(&room("s")).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let meet = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                meet.wait();
+                server.set(&room("s")).unwrap();
+            });
+            meet.wait();
+            for number in (turn * 300)..(turn * 300 + 300) {
+                server.set(&of(number, "q")).unwrap();
+            }
+        });
+        server.settle();
+        let count = |name: &str| {
+            let room = server.partition(&PartitionKey::new(name)).unwrap();
+            room.registry.get_or_create("Page").snapshot().len()
+        };
+        let left = (turn + 1) * 300;
+        assert_eq!(
+            (count("s"), count("q")),
+            (pages - left, left),
+            "turn {turn}"
+        );
+    }
+    run.ends_as_shown();
+}
+
+/// Several threads move, change and remove the same pieces at the same moment.
+/// Each piece is in one room at the end, the one that a start puts it in, and
+/// the removal of what it belongs to finds it there.
+#[test]
+fn a_piece_that_threads_move_at_once_is_in_one_room() {
+    for round in 0..rounds(60) {
+        let run = Run::new(&format!("moved-at-once-{round}"));
+        let server = &run.server;
+        for id in ["one", "two"] {
+            server.set(&tag(id, 0)).unwrap();
+        }
+        let meet = Barrier::new(3);
+        std::thread::scope(|scope| {
+            for thread in 0..3_u64 {
+                let (server, meet) = (server, &meet);
+                scope.spawn(move || {
+                    let draws = Draws::new((round << 8) ^ thread ^ 0x51_1de5);
+                    let pick = |of: [&'static str; 2]| of[usize::from(draws.below(2) == 1)];
+                    for step in 0..40 {
+                        meet.wait();
+                        let piece = Piece {
+                            id: format!("piece{}", step / 2).as_str().into(),
+                            room: pick(["r", "q"]).into(),
+                            tag_id: pick(["one", "two"]).into(),
+                        };
+                        match draws.below(6) {
+                            0 => server.del(&piece).unwrap(),
+                            1 | 2 => server
+                                .set_batch_any([arc(tag("t", step)), arc(piece)])
+                                .unwrap(),
+                            _ => server.set(&piece).unwrap(),
+                        }
+                    }
+                });
+            }
+        });
+        server.settle();
+        let rows = shown(server);
+        let ids: BTreeSet<_> = rows.keys().map(|row| row.split(" in ").next()).collect();
+        assert_eq!(ids.len(), rows.len(), "round {round}: {rows:?}");
+        if round % 2 == 0 {
+            for id in ["one", "two"] {
+                server.del(&tag(id, 0)).unwrap();
+            }
+            assert_eq!(shown(server), Rows::new(), "round {round}");
+        }
+        run.ends_as_shown();
+    }
+}
+
+/// A removal says which row, and what that was once. The book is in another room
+/// by now, and what belongs to it there goes with it.
+#[test]
+fn a_removal_with_an_old_room_removes_the_row_where_it_is() {
+    let run = Run::new("old-room");
+    let server = &run.server;
+    let book = |name: &str| Book {
+        id: "b".into(),
+        room: name.into(),
+    };
+    server.set(&book("r")).unwrap();
+    server.set(&book("q")).unwrap();
+    let leaf = Leaf {
+        id: "l".into(),
+        room: "q".into(),
+        book_id: "b".into(),
+    };
+    server.set(&leaf).unwrap();
+    server.del(&book("r")).unwrap();
+    let room = server.partition(&PartitionKey::new("q")).unwrap();
+    for ty in [Book::ENTITY_NAME_STATIC, Leaf::ENTITY_NAME_STATIC] {
+        let left = room.registry.get_or_create(ty).snapshot().len();
+        assert_eq!(left, 0, "{ty}");
+    }
+    drop(room);
+    run.ends_as_shown();
+}
+
+/// The home of a sample moves while others write the sample, with and without
+/// its route.
+#[test]
+fn a_sample_that_moves_while_threads_write_it_has_the_last_write() {
+    for round in 0..rounds(60) {
+        let run = Run::new(&format!("moves-while-written-{round}"));
+        let server = &run.server;
+        place(server, "s");
+        let meet = Barrier::new(3);
+        std::thread::scope(|scope| {
+            for thread in 0..3_u64 {
+                let (server, meet) = (server, &meet);
+                scope.spawn(move || {
+                    let draws = Draws::new((round << 8) ^ thread ^ 0x3a_11);
+                    for step in 0..40 {
+                        meet.wait();
+                        let name = if draws.below(2) == 0 { "r" } else { "q" };
+                        let row = sample("s", step, i64::try_from(thread).unwrap());
+                        if thread == 0 {
+                            server.set(&home("s", name)).unwrap();
+                            continue;
+                        }
+                        let room = server.partition(&PartitionKey::new(name)).unwrap();
+                        match draws.below(4) {
+                            0 => drop(room.del_by_id(Sample::ENTITY_NAME_STATIC, "s").unwrap()),
+                            1 => server.set(&row).unwrap(),
+                            _ => drop(room.replace_batch_any([arc(row)], NOTHING).unwrap()),
+                        }
+                    }
+                });
+            }
+        });
+        let (memory, disk) = run.ends();
+        assert_eq!(memory, disk, "round {round}");
+    }
+}
+
 /// The room is closed by a user and comes back with an undo, at once or after
 /// it has let go of everything. Meanwhile one of its rows is removed.
 #[test]

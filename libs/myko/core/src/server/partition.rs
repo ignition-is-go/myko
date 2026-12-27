@@ -814,6 +814,9 @@ struct Placements {
     stripes: Vec<Mutex<()>>,
     hasher: ahash::RandomState,
     rows: DashMap<Arc<str>, Placement, ahash::RandomState>,
+    /// How many rows were removed by a write that takes no stripe. Changed
+    /// while the row is held, after the row went from `rows`.
+    removed: AtomicU64,
 }
 
 impl Placements {
@@ -825,6 +828,7 @@ impl Placements {
             stripes: (0..STRIPES).map(|_| Mutex::new(())).collect(),
             hasher: ahash::RandomState::new(),
             rows: DashMap::with_hasher(ahash::RandomState::new()),
+            removed: AtomicU64::new(0),
         }
     }
 
@@ -2094,7 +2098,11 @@ impl Partitions {
                     let here = Placement::In(key.clone(), Arc::clone(item));
                     placements.rows.insert(Arc::clone(&id), here)
                 }
-                MEventType::DEL => placements.rows.remove(&id).map(|(_, before)| before),
+                MEventType::DEL => {
+                    let before = placements.rows.remove(&id).map(|(_, before)| before);
+                    placements.removed.fetch_add(1, Ordering::AcqRel);
+                    before
+                }
             };
             before
                 .as_ref()
@@ -2210,9 +2218,14 @@ impl Partitions {
                     .push(item.id());
             }
         }
-        if astray.is_empty() {
-            return;
+        if !astray.is_empty() {
+            self.ask_again(astray);
         }
+    }
+
+    /// Ask the routes of placed rows again, and move those that go elsewhere.
+    /// The caller holds nothing.
+    fn ask_again(&self, astray: BTreeMap<&'static str, Vec<Arc<str>>>) {
         let this = self.this.clone();
         let route = move || {
             if let Some(partitions) = this.upgrade() {
@@ -2665,26 +2678,34 @@ impl Partitions {
         };
         let ids: Vec<Arc<str>> = items.iter().map(|item| item.id()).collect();
         let mut queued = Queued::default();
+        // Before a row is looked for. One that is there needs no mark, but a
+        // removal that takes no stripe can take it away while its route is
+        // asked. Whoever changes the answer then finds no row to move.
+        let removed = placements.removed.load(Ordering::Acquire);
         let result = {
             let _rows = placements.lock(&ids);
-            items.into_iter().zip(ids).try_for_each(|(item, id)| {
+            items.into_iter().zip(&ids).try_for_each(|(item, id)| {
                 // Before the route is asked. See `Placement::New`.
-                let is_new = write.change == MEventType::SET && placements.mark_new(&id);
+                let is_new = write.change == MEventType::SET && placements.mark_new(id);
                 let admitted = self.admit_routed(
                     entity_type,
                     placements,
-                    (item, Arc::clone(&id)),
+                    (item, Arc::clone(id)),
                     write,
                     follows_shared,
                     &mut queued,
                 );
                 if is_new && admitted.is_err() {
-                    placements.unmark_new(&id);
+                    placements.unmark_new(id);
                 }
                 admitted
             })
         };
         queued.run();
+        if write.change == MEventType::SET && placements.removed.load(Ordering::Acquire) != removed
+        {
+            self.ask_again(BTreeMap::from([(entity_type, ids)]));
+        }
         result
     }
 
