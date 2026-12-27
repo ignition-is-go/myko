@@ -82,12 +82,12 @@ pub use history_replay::{
     CommittedHistoryEvent, EntityHistory, EntityHistoryAliasRegistration, HistoryEntityKey,
     HistoryEvent, HistoryPage, HistoryReplayProvider, history_storage_types,
 };
+pub(crate) use partition::{LiveRows, Reads, Replacement, ReversalPlan};
 pub use partition::{
     MergedAcrossPartitions, MergedViewRegistration, PartitionError, PartitionKey,
     PartitionKeyField, PartitionKeyRegistration, PartitionRecovery, PartitionSchema,
     PartitionServices, QueryPlacement, RouteInput, SubscriptionWatch,
 };
-pub(crate) use partition::{Replacement, ReversalPlan};
 pub use persister::{
     BlackholePersister, CheckedPersistError, GroupedWrite, InterruptedCommand, InterruptedDelete,
     NullPersister, PersistError, PersistHealth, Persister, PersisterRouter, RevisionGuard,
@@ -106,6 +106,6 @@ pub use transaction_history::{
     TransactionHistory, UserTransaction,
 };
 pub(crate) use write_authority::{
-    AdmittedRow, WriterScope, affects_access, authorize_rows, current_writer,
+    AdmittedRow, WriterScope, affects_access, authorize_rows, current_writer, reaches_access,
 };
 pub use write_authority::{WriteAuthority, WriteDenied};

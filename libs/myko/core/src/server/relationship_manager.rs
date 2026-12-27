@@ -1151,39 +1151,37 @@ impl RelationshipManager {
         }
 
         // Recheck after reserving: another publisher may have completed between
-        // the caller's snapshot and this reservation.
+        // the caller's snapshot and this reservation. The row can also have
+        // been written by somebody, who must not lose it to this one.
         let store = ctx.registry.get_or_create(lookup.local_type);
-        let mut exists = false;
-        store.for_each(|_, item| {
-            exists = exists
-                || lookup
-                    .dependencies
-                    .iter()
-                    .zip(combo)
-                    .all(|(dependency, expected)| {
-                        (dependency.extract_fk)(item.as_any()).is_some_and(|fk| fk == *expected)
-                    });
-        });
-        if exists {
-            self.ensure_for_in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&reservation);
-            Ok(false)
-        } else {
+        let is_it = |item: &Arc<dyn AnyItem>| {
+            lookup
+                .dependencies
+                .iter()
+                .zip(combo)
+                .all(|(dependency, expected)| {
+                    (dependency.extract_fk)(item.as_any()).is_some_and(|fk| fk == *expected)
+                })
+        };
+        let result = ctx.in_one_step(&Arc::clone(&entity), || {
+            let mut exists = ctx.is_on_its_way(lookup.local_type, is_it);
+            store.for_each(|_, item| exists = exists || is_it(item));
+            if exists {
+                return Ok(false);
+            }
             trace!(
                 "RelationshipManager: Creating ensured {} for {:?}",
                 lookup.local_type, combo
             );
-            let result = Self::publish_set_cascade(ctx, lookup.local_type, entity);
-            if result.is_err() {
-                self.ensure_for_in_flight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&reservation);
-            }
-            result.map(|()| true)
+            Self::publish_set_cascade(ctx, lookup.local_type, entity).map(|()| true)
+        });
+        if !matches!(result, Ok(true)) {
+            self.ensure_for_in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&reservation);
         }
+        result
     }
 
     /// Handle `EnsureFor`: when a dependency entity is deleted, delete the

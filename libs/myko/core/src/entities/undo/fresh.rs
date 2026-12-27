@@ -1,19 +1,17 @@
 //! Reading the history without keeping anybody from writing.
 //!
 //! An undo reads what the disk holds, and that can take as long as the disk
-//! does. So it waits and reads with no lock. It then takes the locks of root
-//! and of each partition that it changes, looks whether anybody wrote what it
-//! read, and makes its own changes in memory. If somebody did, it starts again.
-
-use std::sync::Arc;
+//! does. So it waits and reads with no lock. It then keeps others from writing
+//! root and the rows in partitions that it looks at, looks whether anybody
+//! wrote what it read, and makes its own changes in memory. If somebody did, it
+//! starts again.
 
 use super::{Around, TransactionUndo, UndoHistoryBoundary, UndoReadContext, failure};
 use crate::{
     command::{CommandContext, CommandError, answer},
     identity::UserId,
-    item::AnyItem,
     prelude::*,
-    server::{HistoryEntityKey, MykoServerContext, TransactionHistory, aside},
+    server::{HistoryEntityKey, LiveRows, Reads, TransactionHistory, aside},
     store::transactions::Written,
 };
 
@@ -55,7 +53,7 @@ pub(super) struct Relies<'a> {
 
 impl Relies<'_> {
     /// Whether `written` can change what was read.
-    fn is_outdated(&self, server: &MykoServerContext, written: &Written) -> bool {
+    fn is_outdated(&self, live: &LiveRows<'_>, written: &Written) -> bool {
         // A later change of a row stays, and the undo says so.
         let conflicts = |history: &&TransactionHistory| {
             history.changes.iter().any(|change| change.has_conflict)
@@ -84,60 +82,87 @@ impl Relies<'_> {
             })
             || self
                 .around
-                .is_some_and(|around| around.is_outdated(server, &self.histories, written))
-    }
-
-    /// Each changed row as the transactions left it and as they found it, and
-    /// the rows that can go with one.
-    fn rows(&self, server: &MykoServerContext) -> Vec<Arc<dyn AnyItem>> {
-        self.histories
-            .iter()
-            .flat_map(|history| &history.changes)
-            .flat_map(|change| [Some(&change.last), change.before.as_ref()])
-            .flatten()
-            .filter_map(|event| server.parse_item(&event.item_type, event.item.clone()))
-            .chain(
-                self.around
-                    .into_iter()
-                    .flat_map(|around| around.ensured.rows())
-                    .cloned(),
-            )
-            .collect()
+                .is_some_and(|around| around.is_outdated(live, &self.histories, written))
     }
 }
 
-/// Reads the history with `read`, and hands what it gave to `act` while nobody
-/// else writes what it relies on. `relies` says what of it must still hold
-/// then. `may_go_on` is asked before each and must not wait.
-pub(super) fn act_on<H, T>(
+/// What an undo does with the history that it read.
+pub(super) struct Steps<P, C, W> {
+    /// Says what to write, from the rows as they are.
+    pub plan: P,
+    /// Runs what else can refuse the plan. It can call the application.
+    pub check: C,
+    pub write: W,
+}
+
+/// Reads the history with `read`, and takes `steps` with what it gave while
+/// nobody else writes what they read. `relies` says what of the history must
+/// still hold then. `may_go_on` is asked before each and must not wait.
+///
+/// It plans once with nothing held, only to learn which rows that reads. That
+/// keeps the time short in which others wait.
+pub(super) fn act_on<H, P, T>(
     ctx: &CommandContext,
     may_go_on: impl Fn() -> Result<(), CommandError>,
     mut read: impl FnMut() -> Result<H, CommandError>,
     relies: impl Fn(&H) -> Relies<'_>,
-    act: impl FnOnce(H) -> Result<T, CommandError>,
+    steps: Steps<
+        impl Fn(&H, &LiveRows<'_>) -> Result<P, CommandError>,
+        impl Fn(&P, &LiveRows<'_>) -> Result<(), CommandError>,
+        impl FnOnce(P) -> Result<T, CommandError>,
+    >,
 ) -> Result<T, CommandError> {
+    enum Look<P> {
+        Outdated,
+        Reads(Reads),
+        Ready(P),
+    }
     let server = ctx.__server_ctx();
-    let mut act = Some(act);
-    loop {
+    let Steps { plan, check, write } = steps;
+    let mut write = Some(write);
+    'read: loop {
         may_go_on()?;
         let watch = server.registry.transactions.watch();
         settle(ctx)?;
         let found = aside(&mut read)?;
-        let rows = relies(&found).rows(server);
-        let done = server.hold_for_reversal(&rows, || {
-            may_go_on()?;
+        let is_outdated = |live: &LiveRows<'_>| {
             let written = watch.written();
             // Reading looks whether another command has the id of this one.
-            if written.transactions.contains(ctx.tx())
-                || relies(&found).is_outdated(server, &written)
-            {
-                return Ok(None);
+            written.transactions.contains(ctx.tx()) || relies(&found).is_outdated(live, &written)
+        };
+        let mut held = {
+            let live = LiveRows::of(server);
+            if is_outdated(&live) {
+                continue;
             }
-            drop(written);
-            act.take().map(|act| act(found)).transpose()
-        });
-        if let Some(done) = done.transpose()?.flatten() {
-            return Ok(done);
+            // What it says can be wrong already. It is asked again.
+            drop(plan(&found, &live));
+            let reads = live.reads().clone();
+            reads
+        };
+        loop {
+            let done = server.hold(&held, || {
+                may_go_on()?;
+                let live = LiveRows::of(server);
+                if is_outdated(&live) {
+                    return Ok(Look::Outdated);
+                }
+                let planned = plan(&found, &live)
+                    .and_then(|planned| check(&planned, &live).map(|()| planned));
+                if !held.covers(&live.reads()) {
+                    return Ok(Look::Reads(live.reads().clone()));
+                }
+                let planned = planned?;
+                write
+                    .take()
+                    .map_or(Ok(Look::Outdated), |write| write(planned).map(Look::Ready))
+            });
+            match done.transpose()? {
+                None => {}
+                Some(Look::Reads(reads)) => held.add(&reads),
+                Some(Look::Outdated) => continue 'read,
+                Some(Look::Ready(done)) => return Ok(done),
+            }
         }
     }
 }

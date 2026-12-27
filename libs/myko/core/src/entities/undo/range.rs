@@ -1,18 +1,17 @@
 //! Checked multi-transaction reversal and inspectable, user-scoped history.
 use super::{
-    Around, UndoReadContext, checked, contains_undoable_changes,
+    Around, UndoReadContext, check, contains_undoable_changes,
     ensured::{Ensured, Reversed},
     failure, fresh, fresh_history, is_at_rest,
     keyed::Keyed,
-    prepare_changes_with, validate_target, write,
+    placed, prepare_changes_with, validate_target, write,
 };
 use crate::{
     command::{CommandContext, CommandError, CommandHandler},
-    core::capability::ServerScoped,
     item::AnyItem,
     prelude::*,
     server::{
-        HistoryEntityKey, HistoryReplayProvider, MykoServerContext, Replacement,
+        HistoryEntityKey, HistoryReplayProvider, LiveRows, Replacement, ReversalPlan,
         TransactionHistory, aside,
     },
     store::transactions::Watch,
@@ -150,7 +149,7 @@ fn candidates(
 
 fn extend(
     ctx: &impl UndoReadContext,
-    server: &MykoServerContext,
+    live: &LiveRows<'_>,
     history: &TransactionHistory,
     overlay: &mut Overlay,
     watch: Option<&Watch>,
@@ -161,7 +160,7 @@ fn extend(
         if let Some(planned) = overlay.get(key) {
             return Ok(planned.after.clone());
         }
-        let now = server.admitted_row(last)?;
+        let now = live.row(last)?;
         read.borrow_mut().insert(key.clone(), now.clone());
         Ok(now)
     };
@@ -181,7 +180,7 @@ fn extend(
     Ok(count)
 }
 
-fn changes(server: &MykoServerContext, overlay: &Overlay, reversed: Reversed<'_>) -> Replacement {
+fn changes(live: &LiveRows<'_>, overlay: &Overlay, reversed: Reversed<'_>) -> Replacement {
     let mut changes = Replacement::default();
     for planned in overlay.values() {
         match (&planned.after, &planned.now) {
@@ -190,7 +189,7 @@ fn changes(server: &MykoServerContext, overlay: &Overlay, reversed: Reversed<'_>
             (None, None) => {}
         }
     }
-    reversed.drop_ensured(server, &mut changes);
+    reversed.drop_ensured(live, &mut changes);
     changes
 }
 
@@ -281,6 +280,7 @@ pub fn undo_log_matching(
         .iter()
         .map(|(_, history)| history.transaction_id.clone())
         .collect();
+    let live = LiveRows::of(&server);
     let mut overlay = Overlay::new();
     let mut hard_error: Option<String> = None;
     let mut entries = Vec::new();
@@ -291,12 +291,13 @@ pub fn undo_log_matching(
             transactions: ids.get(..=index).unwrap_or_default(),
         };
         if hard_error.is_none()
-            && let Err(error) = extend(ctx, &server, &history, &mut overlay, Some(&watch))
+            && let Err(error) = extend(ctx, &live, &history, &mut overlay, Some(&watch))
         {
             hard_error = Some(error.message);
         }
         let reason = hard_error.clone().or_else(|| {
-            checked(ctx, changes(&server, &overlay, reversed), reversed, None)
+            placed(ctx, changes(&live, &overlay, reversed), reversed, &live)
+                .and_then(|plan| check(ctx, &plan, &live, None))
                 .err()
                 .map(|error| error.message)
         });
@@ -352,35 +353,63 @@ pub fn undo_range_matching(
                 // Another selection is refused, whatever was written since.
                 latest_of: is_selection(histories).then(|| user.clone()),
             },
-            |(histories, around)| {
-                if !is_selection(&histories) {
-                    return Err(failure(
-                        ctx,
-                        "Undo history changed. Refresh the log and select the range again.",
-                    ));
-                }
-                let server = ctx.__server_ctx();
-                let mut overlay = Overlay::new();
-                let mut reversed = Vec::new();
-                for (_, history) in &histories {
-                    let count = extend(ctx, server, history, &mut overlay, None)?;
-                    reversed.push((history.transaction_id.clone(), count));
-                }
-                let undone = Reversed {
-                    ensured: &around.ensured,
-                    keyed: &around.keyed,
-                    transactions: ids,
-                };
-                let changes = changes(server, &overlay, undone);
-                let result = UndoBatchResult {
-                    transactions_undone: ids.len(),
-                    entities_changed: changes.upserts.len().saturating_add(changes.deletes.len()),
-                    lost: around.lost.after(&changes),
-                };
-                let plan = checked(ctx, changes, undone, Some(ctx.__write_authority()))?;
-                write(ctx, &user, plan, &reversed)?;
-                Ok(result)
+            fresh::Steps {
+                plan: |(histories, around): &(Vec<_>, Around), live: &LiveRows<'_>| {
+                    if !is_selection(histories) {
+                        return Err(failure(
+                            ctx,
+                            "Undo history changed. Refresh the log and select the range again.",
+                        ));
+                    }
+                    planned_range(ctx, histories, around, ids, live)
+                },
+                check: |range: &PlannedRange, live: &LiveRows<'_>| {
+                    check(ctx, &range.plan, live, Some(ctx.__write_authority()))
+                },
+                write: |range: PlannedRange| {
+                    write(ctx, &user, range.plan, &range.receipts)?;
+                    Ok(range.result)
+                },
             },
         )
+    })
+}
+
+struct PlannedRange {
+    plan: ReversalPlan,
+    /// Each transaction, and how many rows its reversal changes.
+    receipts: Vec<(Arc<str>, usize)>,
+    result: UndoBatchResult,
+}
+
+fn planned_range(
+    ctx: &CommandContext,
+    histories: &[(i64, TransactionHistory)],
+    around: &Around,
+    ids: &[Arc<str>],
+    live: &LiveRows<'_>,
+) -> Result<PlannedRange, CommandError> {
+    let mut overlay = Overlay::new();
+    let mut receipts = Vec::new();
+    for (_, history) in histories {
+        let count = extend(ctx, live, history, &mut overlay, None)?;
+        receipts.push((history.transaction_id.clone(), count));
+    }
+    let undone = Reversed {
+        ensured: &around.ensured,
+        keyed: &around.keyed,
+        transactions: ids,
+    };
+    let changes = changes(live, &overlay, undone);
+    let result = UndoBatchResult {
+        transactions_undone: ids.len(),
+        entities_changed: changes.upserts.len().saturating_add(changes.deletes.len()),
+        lost: around.lost.after(&changes),
+    };
+    let plan = placed(ctx, changes, undone, live)?;
+    Ok(PlannedRange {
+        plan,
+        receipts,
+        result,
     })
 }

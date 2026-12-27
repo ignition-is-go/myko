@@ -43,6 +43,29 @@ The history of a node's journal reads one chain. While the journal holds entries
 
 An undo of deletions asks the history once for each type that lost rows, from the oldest deletion on. On a node's journal that reads the removals since then. The undo of a deletion that closed a partition also looks at every row of the types that partitions hold.
 
+## What an undo holds
+
+An undo checks rows as they are and then writes. What the check read stays as it was until the undo has written, so an undo never removes a row that somebody else wrote before it.
+
+It holds shared data, so no shared row is written and no partition opens or closes meanwhile. Of the partitions it holds the ones whose rows the check read:
+
+- An undo of a change in a partition holds that partition.
+- An undo that puts back a row of a partition also keeps rows from arriving in the other ones. A write of a row that is there already goes on.
+- An undo that removes a row on which rows of partitions can depend holds every open partition. A row can depend on another through `belongs_to`, `ensure_for`, `owns_many`, a registered reference or an edge.
+- For a routed type it holds the rows of that type, wherever they are.
+
+Everybody who writes there waits for that moment. It lasts as long as the check over the rows in memory and the change in memory. The undo has read the history before it, and waits for the disk after it. A rule of the application that is checked for an undo runs in this moment too, so it must be short and must not wait for another write.
+
+An undo that needs every partition waits for a write that is under way in each of them, and shared writes wait behind it.
+
+A write that waited comes after the undo. When the undo removed what the row belongs to, the row is removed as after an ordinary deletion of its owner. Its writer had an answer that it was written, and it was, to something that was gone.
+
+An undo that brings a shared row back does not hold the partitions. Each of them makes again what `ensure_for` asks for, after the undo. It looks whether the row is there and makes it in one step, so a row that somebody writes at that time stays. For a type with a resolved route the two are not one step.
+
+## When a store refuses a part
+
+What an undo does in partitions goes to the store as one group. A store that takes a group as one takes all of it or none, and after a refusal nothing has changed. A store that takes rows one by one, as the PostgreSQL store does, can refuse one after it took others. The same holds for the shared rows, which follow the partitions. Then memory has what the store took, and the error names those rows. The undo has no receipt.
+
 ## Live history
 
 The undo log is maintained in memory as a bounded live list with field-level diffs cached from committed mutations, so read-only history previews update without replaying the event store. `UndoHistoryBoundary` marks where history becomes durable after startup migrations; transactions before the boundary are not offered for undo.

@@ -219,6 +219,78 @@ impl AccessTree {
                 .any(|edge| matches!(edge, Edge::Via { via_type, .. } if *via_type == entity_type))
     }
 
+    /// Whether writing a row of `entity_type` can also write one that
+    /// [`Self::affects_access`], by a relation or as an edge that goes with
+    /// its end. Such a write takes the access gate before it holds anything
+    /// else. Taken only for the row that comes with it, the gate would be
+    /// waited for with a transaction gate held.
+    #[must_use]
+    pub fn reaches_access(&self, entity_type: &str) -> bool {
+        static REACHES: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
+        self.affects_access(entity_type)
+            || REACHES
+                .get_or_init(|| {
+                    let relations = inventory::iter::<RelationRegistration>;
+                    Self::registered().reaching(
+                        &relations
+                            .into_iter()
+                            .map(|registration| &registration.relation),
+                    )
+                })
+                .contains(entity_type)
+    }
+
+    /// The types from which a relation of `relations`, or a registered edge,
+    /// leads to one that affects access.
+    fn reaching<'a>(
+        &self,
+        relations: &(impl Iterator<Item = &'a Relation> + Clone),
+    ) -> BTreeSet<&'static str> {
+        let mut steps = Vec::new();
+        for relation in relations.clone() {
+            match relation {
+                Relation::BelongsTo {
+                    local_type,
+                    foreign_type,
+                    ..
+                } => steps.push((*foreign_type, *local_type)),
+                Relation::OwnsMany {
+                    local_type,
+                    foreign_type,
+                    ..
+                } => steps.extend([(*foreign_type, *local_type), (*local_type, *foreign_type)]),
+                Relation::EnsureFor {
+                    local_type,
+                    dependencies,
+                    ..
+                } => steps.extend(
+                    dependencies
+                        .iter()
+                        .map(|dependency| (dependency.foreign_type, *local_type)),
+                ),
+            }
+        }
+        for item in inventory::iter::<crate::item::ItemRegistration> {
+            for edge in inventory::iter::<crate::graph::EdgeRegistration> {
+                if edge.goes_with(item.entity_type) {
+                    steps.push((item.entity_type, edge.edge_type));
+                }
+            }
+        }
+        let mut found = BTreeSet::new();
+        loop {
+            let before = found.len();
+            for (from, to) in &steps {
+                if self.affects_access(to) || found.contains(to) {
+                    found.insert(*from);
+                }
+            }
+            if found.len() == before {
+                return found;
+            }
+        }
+    }
+
     /// Whether any registered type is protected at all.
     #[must_use]
     pub fn protects_anything(&self) -> bool {

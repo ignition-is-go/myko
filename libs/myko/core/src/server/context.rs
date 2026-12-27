@@ -3099,7 +3099,7 @@ impl MykoServerContext {
         // Taken before anything a write locks, so a routed row's lock or a
         // transaction gate is never held waiting for it.
         let exclusive = writer.checks(items.iter());
-        let shared = super::affects_access(items.iter());
+        let shared = super::reaches_access(items.iter());
         self.registry
             .access_gate()
             .hold(exclusive, shared, || match self.partitions() {
@@ -3290,7 +3290,13 @@ impl MykoServerContext {
         }
         if origin.should_persist() {
             let old: Vec<_> = items.iter().map(before).collect();
-            let rows = items.iter().zip(&old);
+            let rows = || items.iter().zip(&old);
+            let _arrival = self.arrive(
+                rows().map(|(item, old)| (item, old.as_ref())),
+                change,
+                origin,
+            );
+            let rows = rows();
             let rows = rows.map(|(item, old)| (item, change, old.as_ref()));
             let (first, after): (Vec<_>, Vec<_>) =
                 rows.partition(|(item, ..)| self.hands_over_first(item.entity_type()));
@@ -3497,7 +3503,7 @@ impl MykoServerContext {
     ) -> Result<bool, PersistError> {
         let _writer = WriterScope::enter(writer);
         let exclusive = writer.checks(upserts.iter().chain(&deletes));
-        let shared = super::affects_access(upserts.iter().chain(&deletes));
+        let shared = super::reaches_access(upserts.iter().chain(&deletes));
         self.registry.access_gate().hold(exclusive, shared, || {
             self.submit_replace_mutation_gated(
                 writer,
@@ -3693,6 +3699,24 @@ impl MykoServerContext {
         }
     }
 
+    /// Keeps an undo from taking `rows` for absent here, when one of them is
+    /// new in this partition and gets its place in the store next. Each comes
+    /// with its value before. See `StoreRegistry::arrival`.
+    fn arrive<'a>(
+        &self,
+        rows: impl IntoIterator<Item = (&'a Arc<dyn AnyItem>, Option<&'a Arc<dyn AnyItem>>)>,
+        change: MEventType,
+        origin: Origin,
+    ) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+        self.home.as_ref()?;
+        if change == MEventType::DEL || !origin.should_persist() {
+            return None;
+        }
+        rows.into_iter()
+            .any(|(item, old)| old.is_none() && self.keyed_to(item).is_some())
+            .then(|| self.registry.arrival())
+    }
+
     fn canonical_item(&self, item: &dyn AnyItem) -> Option<Arc<dyn AnyItem>> {
         self.registry
             .get(item.entity_type())
@@ -3716,6 +3740,7 @@ impl MykoServerContext {
         let _authority = coordinated_graph.map(|graph| graph.lock_authority());
         let held = self.registry.hold_rows(std::iter::once(&item));
         let old = self.canonical_item(item.as_ref());
+        let arrival = self.arrive([(&item, old.as_ref())], change, origin);
         let mut graph_cascades = Vec::new();
         if let Some(graph) = coordinated_graph {
             if change == MEventType::DEL {
@@ -3757,7 +3782,7 @@ impl MykoServerContext {
                 }
                 Ok(())
             };
-            drop(held);
+            drop((held, arrival));
             let watch_result = coordinated_graph
                 .filter(|graph| {
                     graph.has_watch_subscribers()
@@ -3884,6 +3909,15 @@ impl MykoServerContext {
                 old_by_key.insert((item.entity_type(), item.id()), old);
             }
         }
+        let old_of = |item: &Arc<dyn AnyItem>| {
+            let old = old_by_key.get(&(item.entity_type(), item.id()));
+            old.and_then(Option::as_ref)
+        };
+        let arrival = self.arrive(
+            items.iter().map(|item| (item, old_of(item))),
+            change,
+            origin,
+        );
         let graph_watch_changes = coordinated_graph
             .filter(|graph| graph.has_watch_subscribers())
             .map_or_else(Vec::new, |graph| {
@@ -3993,7 +4027,7 @@ impl MykoServerContext {
                 }
                 Ok(())
             })();
-            drop(held);
+            drop((held, arrival));
             let watch_result = if graph_watch_changes.is_empty() {
                 Ok(())
             } else if let Some(graph) = coordinated_graph {
@@ -4102,6 +4136,12 @@ impl MykoServerContext {
                 self.canonical_item(item.as_ref()),
             );
         }
+        let old_of = |item: &Arc<dyn AnyItem>| {
+            let old = old_by_key.get(&(item.entity_type(), item.id()));
+            old.and_then(Option::as_ref)
+        };
+        let set = upserts.iter().map(|item| (item, old_of(item)));
+        let arrival = self.arrive(set, MEventType::SET, origin);
         if let Some(graph) = coordinated_graph.filter(|_| origin != Origin::Peer) {
             graph
                 .preflight_replace_batch(upserts, &effective_deletes, mode)
@@ -4268,7 +4308,7 @@ impl MykoServerContext {
                     )?;
                 }
             }
-            drop(held);
+            drop((held, arrival));
             if !graph_watch_changes.is_empty()
                 && let Some(graph) = coordinated_graph
             {
@@ -4401,7 +4441,8 @@ impl MykoServerContext {
         shows: &mut ShowsPeerRow<'_>,
     ) -> Result<(), PersistError> {
         let access = super::affects_access(upserts.iter().chain(deletes));
-        self.registry.access_gate().hold(false, access, || {
+        let reaches = super::reaches_access(upserts.iter().chain(deletes));
+        self.registry.access_gate().hold(false, reaches, || {
             self.registry
                 .transactions
                 .coordinate_guarded(false, access, || {
@@ -4799,6 +4840,33 @@ impl MykoServerContext {
             ))
         });
         super::GroupedWrite { record, preview }
+    }
+
+    /// Gives `rows` their place in the order of their store, for a caller that
+    /// applies them later and keeps others from writing them. A store that
+    /// takes a group as one has all of them or none.
+    ///
+    /// Returns the ones that have a place, in the order of `rows`, and why the
+    /// next one has none.
+    pub(crate) fn hand_over<'a>(
+        &self,
+        rows: Vec<RowChange<'a>>,
+    ) -> (Vec<RowChange<'a>>, Result<(), PersistError>) {
+        // The rows of an undo are all with the store of its history.
+        let (mut taken, after): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|(item, ..)| self.hands_over_first(item.entity_type()));
+        if let Err(error) = self.hand_over_first(&taken) {
+            return (Vec::new(), Err(error));
+        }
+        for row in after {
+            let (item, change, old) = row;
+            if let Err(error) = self.persist_mutation(item, change, old) {
+                return (taken, Err(error));
+            }
+            taken.push(row);
+        }
+        (taken, Ok(()))
     }
 
     /// Whether the store of `entity_type` gets a write before anybody sees it.

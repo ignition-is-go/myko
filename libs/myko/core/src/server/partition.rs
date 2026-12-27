@@ -149,8 +149,10 @@ use crate::{
     wire::MEventType,
 };
 
+mod held;
 mod recovery;
 mod reversal;
+pub use held::{LiveRows, Reads};
 pub use recovery::PartitionRecovery;
 use recovery::Recovery;
 pub use reversal::{Replacement, ReversalPlan};

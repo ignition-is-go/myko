@@ -50,6 +50,8 @@ pub struct StoreRegistry {
     /// Set on a root registry whose rows peers write too. Read through
     /// [`Self::hold_rows`].
     held_rows: std::sync::OnceLock<Box<[std::sync::Mutex<()>]>>,
+    /// Read through [`Self::arrival`]: a partition registry uses root's.
+    arrivals: parking_lot::RwLock<()>,
     /// Read through [`Self::unloaded`]: a partition registry uses root's.
     unloaded: Arc<super::unloaded::Unloaded>,
 }
@@ -147,6 +149,7 @@ impl StoreRegistry {
             relations: std::sync::OnceLock::new(),
             order: std::array::from_fn(|_| std::sync::Mutex::default()),
             held_rows: std::sync::OnceLock::new(),
+            arrivals: parking_lot::RwLock::default(),
             unloaded: Arc::default(),
         }
     }
@@ -299,8 +302,10 @@ impl StoreRegistry {
     ///
     /// 1. The access gate.
     /// 2. The transaction gate of the registry. An undo takes that of root,
-    ///    then what `partition/reversal.rs` names.
-    /// 3. The graph authority.
+    ///    then what `partition/held.rs` names.
+    /// 3. The graph authority, then the arrivals of [`Self::arrival`]. An undo
+    ///    has the arrivals before it takes the authority of root. It keeps
+    ///    others from that by 2, so nobody waits for the two in turn.
     /// 4. The rows of [`Self::hold_rows`], by rising index.
     /// 5. The rows of this, by rising index.
     /// 6. What the store locks to give a write its place. It waits for no disk.
@@ -330,6 +335,26 @@ impl StoreRegistry {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             })
             .collect()
+    }
+
+    /// Taken by a write that puts a row into a partition which lacks it, until
+    /// the store has the write and memory shows it. A row that moves from one
+    /// partition to another comes this way.
+    pub(crate) fn arrival(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+        self.partition.as_ref().map_or_else(
+            || self.arrivals.read_recursive(),
+            |partition| partition.root.arrival(),
+        )
+    }
+
+    /// Keeps every row from arriving in a partition. An undo that puts a row
+    /// back has to know that no other partition gets it meanwhile, and holds
+    /// this and not every partition.
+    pub(crate) fn keep_arrivals(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+        self.partition.as_ref().map_or_else(
+            || self.arrivals.write(),
+            |partition| partition.root.keep_arrivals(),
+        )
     }
 
     /// Say that rows other nodes wrote are shown here too, from now on.

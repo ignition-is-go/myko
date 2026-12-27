@@ -227,6 +227,32 @@ impl TransactionCoordinator {
         })
     }
 
+    /// Runs `action` holding the gate of each of `coordinators` exclusively.
+    /// They are taken in the order given, which has to be the same for all.
+    pub(crate) fn hold_each<'a, T>(
+        coordinators: impl Iterator<Item = &'a Self>,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        // Release authority before the reactive batch drains callbacks.
+        hyphae::batch(|| {
+            let _gates: Vec<_> = coordinators
+                .filter_map(|coordinator| {
+                    let key = std::ptr::from_ref(coordinator).addr();
+                    if HELD.with(|held| held.borrow().contains(&key)) {
+                        return None;
+                    }
+                    let gate = coordinator
+                        .gate
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    HELD.with(|held| held.borrow_mut().push(key));
+                    Some((Held(key), gate))
+                })
+                .collect();
+            action()
+        })
+    }
+
     /// Notes every write from now on, in root and in every partition. No
     /// reversal is half made at that moment. Another write is noted after it
     /// was handed to its store, so each one is either noted or with its store.
