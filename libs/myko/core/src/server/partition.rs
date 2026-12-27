@@ -1634,30 +1634,21 @@ impl Partition {
     }
 
     /// Bring rows here that nobody writes: they were admitted before, and this
-    /// partition starts with them. Each of them that has gone elsewhere by now
-    /// is left out.
-    fn restore(self: &Arc<Self>, partitions: &Partitions, rows: &[Item], follows_shared: bool) {
-        let here: Vec<Item> = rows
-            .iter()
-            .filter(|row| {
-                let (entity_type, id) = (row.entity_type(), row.id());
-                let _held = partitions.root.registry.hold_row(entity_type, &id);
-                let is_here = partitions.is_at(&self.key, entity_type, &id);
-                if is_here {
-                    self.transit.sent(row, MEventType::SET);
-                }
-                is_here
-            })
-            .cloned()
-            .collect();
-        if here.is_empty() {
+    /// partition starts with them. Nobody can find it yet, so no write of them
+    /// is on its way here. Those that leave meanwhile are
+    /// [taken out](Partitions::take_out_departed) once it can be found.
+    fn restore(self: &Arc<Self>, rows: Vec<Item>, follows_shared: bool) {
+        if rows.is_empty() {
             return;
+        }
+        for row in &rows {
+            self.transit.sent(row, MEventType::SET);
         }
         if follows_shared {
             let partition = Arc::clone(self);
-            self.follow(Box::new(move || partition.restore_now(here)));
+            self.follow(Box::new(move || partition.restore_now(rows)));
         } else {
-            self.restore_now(here);
+            self.restore_now(rows);
         }
     }
 
@@ -2540,14 +2531,21 @@ impl Partitions {
             }
             self.check(&brought, false);
         }
-        let partition = self.open_again(key).unwrap_or_else(|| self.open_new(key));
+        let revived = self.open_again(key);
+        let is_revived = revived.is_some();
+        let partition = revived.unwrap_or_else(|| self.open_new(key));
         for (id, starter) in self.services.lock().iter() {
             self.start_service(&partition, *id, Arc::clone(starter));
         }
         for entity_type in self.placements.keys() {
             self.reroute(entity_type, None);
         }
-        self.check_landed(&partition, brought, removals);
+        if is_revived && !is_past && self.has_orphans {
+            // It still wrote while no removal could find it.
+            Self::check_behind(&partition, None);
+        } else {
+            self.check_landed(&partition, brought, removals);
+        }
         for watch in self.watches.lock().values() {
             let covers = match &watch.opened {
                 Opened::Span(_, keys) => keys.contains(&partition.key),
@@ -2613,7 +2611,7 @@ impl Partitions {
         let follows_shared =
             SharedWrite::active() || Domain::propagating().is_some_and(|wave| wave.is_root());
         let (rows, version) = self.whereabouts.rows(&Some(key.clone()));
-        partition.restore(self, &rows, follows_shared);
+        partition.restore(rows.clone(), follows_shared);
         self.open.insert(key.clone(), Arc::clone(&partition));
         self.take_out_departed(&partition, &rows, version);
         partition
@@ -2689,15 +2687,25 @@ impl Partitions {
         if rows.is_empty() || self.removals.load(Ordering::Acquire) == removals {
             return;
         }
+        Self::check_behind(partition, Some(rows));
+    }
+
+    /// Check `rows` in `partition`, or all that it has, once it has applied
+    /// what was admitted before. A parent that goes after that finds the
+    /// partition open and is derived there.
+    fn check_behind(partition: &Arc<Partition>, rows: Option<Vec<Item>>) {
         let target = Arc::clone(partition);
         partition.follow(Box::new(move || {
             let relations = target.ctx.relations();
             let checked = target.domain.enter(|| {
-                // As they are by now.
-                let rows: Vec<Item> = rows
-                    .iter()
-                    .filter_map(|row| target.store(row.entity_type()).get_value(&row.id()))
-                    .collect();
+                let rows: Vec<Item> = match rows {
+                    // As they are by now.
+                    Some(rows) => rows
+                        .iter()
+                        .filter_map(|row| target.store(row.entity_type()).get_value(&row.id()))
+                        .collect(),
+                    None => relations.dependents_here(&target.ctx),
+                };
                 relations.remove_orphans(&target.ctx, &rows)
             });
             if let Err(error) = checked {
@@ -2846,7 +2854,8 @@ impl Partitions {
     }
 
     /// Take out those of `rows`, which `partition` started with, that somebody
-    /// moved elsewhere before it could be found. `version` is that of its list
+    /// moved elsewhere before it could be found. Nobody removes one then: what
+    /// removes a row that waits holds the topology. `version` is that of its list
     /// from when they were read.
     fn take_out_departed(&self, partition: &Partition, rows: &[Item], version: u64) {
         if self.whereabouts.version(&Some(partition.key.clone())) == version {

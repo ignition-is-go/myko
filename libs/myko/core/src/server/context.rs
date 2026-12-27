@@ -908,13 +908,19 @@ impl MykoServerContext {
         items: &[Arc<dyn AnyItem>],
         change: MEventType,
     ) -> Result<(), PersistError> {
-        match change {
-            MEventType::SET => self.relationship_manager.forward_set_batch(items, self),
-            MEventType::DEL => {
-                self.relationship_manager.forward_del_batch(items, self)?;
-                self.cascade_edges_of(items)
-            }
+        if change == MEventType::DEL {
+            self.relationship_manager.forward_del_batch(items, self)?;
+            self.cascade_edges_of(items)?;
         }
+        // Two writers of one row can be here in another order than their
+        // writes. So what is ensured follows from what is there now. A write
+        // that comes after this look derives after it.
+        let there: Vec<_> = items
+            .iter()
+            .filter(|item| self.is_anywhere(item.entity_type(), &item.id()))
+            .cloned()
+            .collect();
+        self.relationship_manager.forward_set_batch(&there, self)
     }
 
     /// Delete this partition's edges whose policy cascades from deleting

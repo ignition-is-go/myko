@@ -189,7 +189,7 @@ impl RelationshipManager {
     }
 
     /// The rows in the stores of `ctx` that can be orphans.
-    pub(super) fn dependents_here(&self, ctx: &MykoServerContext) -> Vec<Item> {
+    pub(crate) fn dependents_here(&self, ctx: &MykoServerContext) -> Vec<Item> {
         let types: HashSet<&'static str> = self
             .belongs_to_by_local
             .keys()

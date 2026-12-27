@@ -1,0 +1,713 @@
+//! What a partition shows when it opens again, against what the next start
+//! shows, and what stays of it once the row that opened it is removed.
+//!
+//! A partition is closed by the removal of a shared row, here a room. Rows of
+//! it that belong to the room go with the room, wherever they are. The others
+//! wait until the room is there again. Meanwhile a shared row that they belong
+//! to can go. Then they are gone too when the room opens, as after a start.
+//!
+//! `MYKO_NODE_STORE_RACE_ROUNDS` makes the races longer.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines
+)]
+
+mod common;
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use binder::Binder;
+use home::Home;
+use memo::Memo;
+use myko::{
+    hyphae::MapDiff,
+    item::AnyItem,
+    prelude::*,
+    server::{MykoServerContext, PartitionKey, PartitionSchema},
+};
+use myko_node_store::{NodeStore, StoreOptions};
+use myko_server::MykoServer;
+use page::Page;
+use piece::Piece;
+use room::Room;
+use sample::Sample;
+use sheet::Sheet;
+use tag::Tag;
+use tally::Tally;
+
+mod room {
+    use myko::prelude::*;
+
+    /// Shared. Setting one opens the partition named by its id.
+    #[myko_item]
+    pub struct Room {}
+}
+
+mod tag {
+    use myko::prelude::*;
+
+    /// Shared.
+    #[myko_item]
+    pub struct Tag {}
+}
+
+mod page {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    /// Lives in the room that it names, and belongs to nothing.
+    #[myko_item]
+    pub struct Page {
+        #[myko_partition_key]
+        pub room: Arc<str>,
+    }
+}
+
+mod memo {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    use super::room::{Room, RoomId};
+
+    /// Lives in a room and belongs to it.
+    #[myko_item]
+    pub struct Memo {
+        #[myko_partition_key]
+        pub room: Arc<str>,
+        #[belongs_to(Room)]
+        pub room_id: RoomId,
+    }
+}
+
+mod piece {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    use super::tag::{Tag, TagId};
+
+    /// Lives in a room, and goes with the shared row that it belongs to.
+    #[myko_item]
+    pub struct Piece {
+        #[myko_partition_key]
+        pub room: Arc<str>,
+        #[belongs_to(Tag)]
+        pub tag_id: TagId,
+    }
+}
+
+mod tally {
+    use myko::prelude::*;
+
+    use super::{
+        room::{Room, RoomId},
+        tag::{Tag, TagId},
+    };
+
+    /// One for each room and tag, in the room.
+    #[myko_item]
+    pub struct Tally {
+        #[ensure_for(Room)]
+        pub room_id: RoomId,
+        #[ensure_for(Tag)]
+        #[belongs_to(Tag)]
+        pub tag_id: TagId,
+    }
+}
+
+mod sheet {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    /// Lives in a room, and is owned by a binder.
+    #[myko_item]
+    pub struct Sheet {
+        #[myko_partition_key]
+        pub room: Arc<str>,
+    }
+}
+
+mod binder {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    use super::{
+        sheet::SheetId,
+        tag::{Tag, TagId},
+    };
+
+    /// Lives in a room, belongs to a tag and owns sheets.
+    #[myko_item]
+    pub struct Binder {
+        #[myko_partition_key]
+        pub room: Arc<str>,
+        #[belongs_to(Tag)]
+        pub tag_id: TagId,
+        #[owns_many(Sheet)]
+        pub sheets: Vec<SheetId>,
+    }
+}
+
+mod home {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    /// Shared. Says in which room the sample of the same id lives.
+    #[myko_item]
+    pub struct Home {
+        pub room: Arc<str>,
+    }
+}
+
+mod sample {
+    use myko::prelude::*;
+
+    use super::tag::{Tag, TagId};
+
+    /// Lives where the [`Home`](super::home::Home) of its id says.
+    #[myko_item]
+    pub struct Sample {
+        #[belongs_to(Tag)]
+        pub tag_id: TagId,
+        pub n: i64,
+    }
+}
+
+type Server = Arc<MykoServerContext>;
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+fn schema() -> PartitionSchema {
+    PartitionSchema::new()
+        .lifecycle::<Room>()
+        .partition_by::<Tally>(|tally| PartitionKey::new(tally.room_id.0.clone()))
+        .route::<Sample>(&[Home::ENTITY_NAME_STATIC], |root, sample| {
+            let homes = root.registry.get(Home::ENTITY_NAME_STATIC)?;
+            let home = homes.get_value(&sample.id())?;
+            let home = AnyItem::as_any(home.as_ref()).downcast_ref::<Home>()?;
+            Some(PartitionKey::new(home.room.clone()))
+        })
+}
+
+fn options() -> StoreOptions {
+    StoreOptions {
+        retry_delay: Duration::from_millis(5),
+        flush_limit: Some(LIMIT),
+        ..StoreOptions::default()
+    }
+}
+
+struct Run {
+    path: PathBuf,
+    store: Arc<NodeStore>,
+    started: MykoServer,
+    server: Server,
+}
+
+impl Run {
+    fn new(name: &str) -> Self {
+        Self::at(common::folder_in_memory(&format!(
+            "partition-openings-{name}"
+        )))
+    }
+
+    /// A start, up to where the rows are loaded.
+    fn at(path: PathBuf) -> Self {
+        let store = Arc::new(NodeStore::open_with(&path, options()).unwrap());
+        let started = MykoServer::builder()
+            .with_store(store.clone())
+            .with_partitions(schema())
+            .build();
+        started.load_store().unwrap();
+        let server = Arc::new(started.ctx());
+        Self {
+            path,
+            store,
+            started,
+            server,
+        }
+    }
+
+    fn stop(self) -> PathBuf {
+        self.store.flush().unwrap();
+        drop((self.started, self.server));
+        self.store.close().unwrap();
+        self.path
+    }
+
+    /// The whole of a start.
+    fn restart(self) -> Self {
+        let run = Self::at(self.stop());
+        run.started.establish_relations();
+        run.server.settle();
+        run
+    }
+
+    /// The room `r` shows `expected`, and so it does after a start.
+    fn ends_with(self, expected: &[&str]) {
+        assert_eq!(shown(&self.server, "r"), expected, "before a start");
+        let run = self.restart();
+        assert_eq!(shown(&run.server, "r"), expected, "after a start");
+        std::fs::remove_dir_all(run.stop()).unwrap();
+    }
+}
+
+/// The rows in the open room `name`, without the tallies.
+fn shown(server: &Server, name: &str) -> Vec<String> {
+    let Some(room) = server.partition(&PartitionKey::new(name)) else {
+        return vec!["closed".to_owned()];
+    };
+    server.settle();
+    let mut ids: Vec<String> = ["Binder", "Memo", "Page", "Piece", "Sample", "Sheet"]
+        .into_iter()
+        .flat_map(|ty| room.registry.get_or_create(ty).snapshot())
+        .map(|(id, _)| id.to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The tags that the room `r` has a tally for.
+fn tallies(server: &Server) -> Vec<String> {
+    let room = server.partition(&PartitionKey::new("r")).unwrap();
+    server.settle();
+    let mut tags: Vec<String> = room
+        .registry
+        .get_or_create("Tally")
+        .snapshot()
+        .into_iter()
+        .map(|(_, row)| row.to_value()["tagId"].as_str().unwrap().to_owned())
+        .collect();
+    tags.sort();
+    tags
+}
+
+fn room(id: &str) -> Room {
+    Room { id: id.into() }
+}
+
+fn tag(id: &str) -> Tag {
+    Tag { id: id.into() }
+}
+
+fn page(id: &str) -> Page {
+    Page {
+        id: id.into(),
+        room: "r".into(),
+    }
+}
+
+fn memo(id: &str) -> Memo {
+    Memo {
+        id: id.into(),
+        room: "r".into(),
+        room_id: "r".into(),
+    }
+}
+
+fn piece(id: &str, tag: &str) -> Piece {
+    Piece {
+        id: id.into(),
+        room: "r".into(),
+        tag_id: tag.into(),
+    }
+}
+
+fn sheet(id: &str) -> Sheet {
+    Sheet {
+        id: id.into(),
+        room: "r".into(),
+    }
+}
+
+fn binder(id: &str, tag: &str, sheets: &[&str]) -> Binder {
+    Binder {
+        id: id.into(),
+        room: "r".into(),
+        tag_id: tag.into(),
+        sheets: sheets.iter().map(|sheet| (*sheet).into()).collect(),
+    }
+}
+
+fn home(id: &str, room: &str) -> Home {
+    Home {
+        id: id.into(),
+        room: room.into(),
+    }
+}
+
+fn sample(id: &str, tag: &str, n: i64) -> Sample {
+    Sample {
+        id: id.into(),
+        tag_id: tag.into(),
+        n,
+    }
+}
+
+/// Gives a room that was closed the time to let go of everything.
+fn closes_for_good() {
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+fn until(mut done: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    while !done() {
+        if started.elapsed() > LIMIT {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
+/// The payload of a crash that a test asks for.
+struct Injected;
+
+/// Makes the propagation of the room `r` fail.
+fn crash(server: &Server) {
+    static QUIET: Once = Once::new();
+    QUIET.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if info.payload().downcast_ref::<Injected>().is_none() {
+                before(info);
+            }
+        }));
+    });
+    let domain = server.partition(&PartitionKey::new("r")).unwrap().domain();
+    domain.hand_off(|| std::panic::panic_any(Injected));
+    domain.flush();
+    assert!(domain.failure().is_some());
+}
+
+/// Waits until the room `r` is built again.
+fn rebuilt(server: &Server) {
+    let is_well = || {
+        server
+            .partition(&PartitionKey::new("r"))
+            .is_some_and(|room| room.domain().failure().is_none())
+    };
+    assert!(until(is_well), "the room was not built again");
+}
+
+// A row that a shared row takes along.
+
+/// Rows of each kind that belong to the tag `goes` or to the tag `stays`.
+fn fill(server: &Server) {
+    server.set(&room("r")).unwrap();
+    server.set(&tag("goes")).unwrap();
+    server.set(&tag("stays")).unwrap();
+    server.set(&page("page")).unwrap();
+    server.set(&piece("piece-goes", "goes")).unwrap();
+    server.set(&piece("piece-stays", "stays")).unwrap();
+    server.set(&sheet("sheet-goes")).unwrap();
+    server.set(&sheet("sheet-stays")).unwrap();
+    server
+        .set(&binder("binder-goes", "goes", &["sheet-goes"]))
+        .unwrap();
+    server
+        .set(&binder("binder-stays", "stays", &["sheet-stays"]))
+        .unwrap();
+    for (id, tag) in [("sample-goes", "goes"), ("sample-stays", "stays")] {
+        server.set(&home(id, "r")).unwrap();
+        server.set(&sample(id, tag, 1)).unwrap();
+    }
+    server.settle();
+}
+
+const STAYS: [&str; 5] = [
+    "binder-stays",
+    "page",
+    "piece-stays",
+    "sample-stays",
+    "sheet-stays",
+];
+
+#[test]
+fn a_room_opens_without_the_rows_whose_parent_went_while_it_was_closed() {
+    let run = Run::new("parent-went");
+    fill(&run.server);
+    run.server.del(&room("r")).unwrap();
+    closes_for_good();
+    run.server.del(&tag("goes")).unwrap();
+    run.server.set(&room("r")).unwrap();
+    assert_eq!(tallies(&run.server), ["stays"]);
+    run.ends_with(&STAYS);
+}
+
+#[test]
+fn a_room_opens_without_the_rows_whose_parent_went_while_it_was_closing() {
+    let run = Run::new("parent-went-closing");
+    fill(&run.server);
+    let server = &run.server;
+    myko::hyphae::batch(|| {
+        server.del(&room("r")).unwrap();
+        server.del(&tag("goes")).unwrap();
+        server.set(&room("r")).unwrap();
+    });
+    assert_eq!(tallies(server), ["stays"]);
+    run.ends_with(&STAYS);
+}
+
+/// The room is closed over the start.
+#[test]
+fn a_room_opens_after_a_start_without_the_rows_whose_parent_went() {
+    let run = Run::new("parent-went-start");
+    fill(&run.server);
+    run.server.del(&room("r")).unwrap();
+    closes_for_good();
+    run.server.del(&tag("goes")).unwrap();
+    let run = run.restart();
+    run.server.set(&room("r")).unwrap();
+    assert_eq!(tallies(&run.server), ["stays"]);
+    run.ends_with(&STAYS);
+}
+
+/// The parent is back before the room is, so no start would miss it.
+#[test]
+fn a_row_waits_for_its_room_when_its_parent_went_and_came_back() {
+    let run = Run::new("parent-back");
+    fill(&run.server);
+    run.server.del(&room("r")).unwrap();
+    closes_for_good();
+    run.server.del(&tag("goes")).unwrap();
+    run.server.set(&tag("goes")).unwrap();
+    run.server.set(&room("r")).unwrap();
+    assert_eq!(tallies(&run.server), ["goes", "stays"]);
+    let mut all = STAYS.to_vec();
+    all.extend(["binder-goes", "piece-goes", "sample-goes", "sheet-goes"]);
+    all.sort_unstable();
+    run.ends_with(&all);
+}
+
+/// A routed row whose home names a room that is closed waits. It is checked
+/// when its home names an open one.
+#[test]
+fn a_routed_row_that_waited_does_not_land_once_its_parent_went() {
+    let run = Run::new("routed-lands");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    server.set(&room("other")).unwrap();
+    server.set(&tag("goes")).unwrap();
+    server.set(&home("s", "other")).unwrap();
+    server.set(&sample("s", "goes", 1)).unwrap();
+    server.del(&room("other")).unwrap();
+    closes_for_good();
+    server.del(&tag("goes")).unwrap();
+    server.set(&home("s", "r")).unwrap();
+    run.ends_with(&[]);
+}
+
+// The row that opened the room is removed.
+
+/// The memo belongs to the room and the page does not. The memo is gone from
+/// the disk too: a room of the same id does not find it after a start.
+#[test]
+fn what_belongs_to_a_room_goes_with_it_and_the_rest_waits() {
+    let run = Run::new("room-goes");
+    run.server.set(&room("r")).unwrap();
+    run.server.set(&memo("memo")).unwrap();
+    run.server.set(&page("page")).unwrap();
+    run.server.del(&room("r")).unwrap();
+    closes_for_good();
+    // Only the rows are loaded, so nothing is checked by this start.
+    let run = Run::at(run.stop());
+    run.server.set(&room("r")).unwrap();
+    run.ends_with(&["page"]);
+}
+
+#[test]
+fn what_belongs_to_a_room_is_gone_when_the_room_comes_back_at_once() {
+    let run = Run::new("room-back");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    server.set(&memo("memo")).unwrap();
+    server.set(&page("page")).unwrap();
+    server.settle();
+    myko::hyphae::batch(|| {
+        server.del(&room("r")).unwrap();
+        server.set(&room("r")).unwrap();
+    });
+    run.ends_with(&["page"]);
+}
+
+/// The room is closed already when its row is removed: a log said that it is
+/// gone, and took nothing along.
+#[test]
+fn what_belongs_to_a_room_that_is_closed_goes_with_it() {
+    use myko::wire::{MEvent, MEventType};
+    let run = Run::new("room-closed");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    server.set(&memo("memo")).unwrap();
+    server.set(&page("page")).unwrap();
+    server
+        .replay([MEvent::from_item(&room("r"), MEventType::DEL, "log")])
+        .unwrap();
+    closes_for_good();
+    server.del(&room("r")).unwrap();
+    let run = Run::at(run.stop());
+    run.server.set(&room("r")).unwrap();
+    run.ends_with(&["page"]);
+}
+
+// A room that crashed.
+
+/// A log removes the last row of a room that is closing, so nothing is kept
+/// for it any more. The room opens again as it was.
+#[test]
+fn a_room_that_opened_again_has_its_rows_after_a_crash() {
+    use myko::wire::{MEvent, MEventType};
+    let run = Run::new("crash-rows");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    server.set(&page("first")).unwrap();
+    myko::hyphae::batch(|| {
+        server.del(&room("r")).unwrap();
+        server
+            .replay([MEvent::from_item(&page("first"), MEventType::DEL, "log")])
+            .unwrap();
+        server.set(&room("r")).unwrap();
+    });
+    server.set(&page("p1")).unwrap();
+    server.set(&page("p2")).unwrap();
+    crash(server);
+    rebuilt(server);
+    assert_eq!(shown(server, "r"), ["p1", "p2"]);
+    // The log took the first page from memory alone.
+    server.del(&page("first")).unwrap();
+    std::fs::remove_dir_all(run.stop()).unwrap();
+}
+
+/// What a removal takes along in a room that crashed is taken in the room that
+/// is built instead, and the command ends.
+#[test]
+fn a_removal_that_meets_a_crashed_room_reaches_the_one_that_replaces_it() {
+    for round in 0..5 {
+        let run = Run::new(&format!("crash-derives-{round}"));
+        let server = &run.server;
+        fill(server);
+        crash(server);
+        let (removed, unstored) = server.operate(|| server.del(&tag("goes")));
+        removed.unwrap();
+        unstored.wait().unwrap();
+        rebuilt(server);
+        assert_eq!(shown(server, "r"), STAYS);
+        assert_eq!(tallies(server), ["stays"]);
+        let run = run.restart();
+        assert!(run.server.interrupted_commands().is_empty());
+        run.ends_with(&STAYS);
+    }
+}
+
+/// A room that crashed is closed before it is built again. Nobody runs what it
+/// had left to do, and the commands that did it end all the same.
+#[test]
+fn a_command_ends_when_its_crashed_room_is_closed() {
+    let run = Run::new("crash-close");
+    let server = &run.server;
+    fill(server);
+    crash(server);
+    let (_, first) = server.operate(|| server.del(&tag("goes")));
+    let (closed, second) = server.operate(|| server.del(&room("r")));
+    closed.unwrap();
+    let (tell, told) = mpsc::channel();
+    for unstored in [first, second] {
+        let tell = tell.clone();
+        unstored.when_stored(move |stored| tell.send(stored).unwrap());
+    }
+    for _ in 0..2 {
+        told.recv_timeout(LIMIT)
+            .expect("a command never ends")
+            .unwrap();
+    }
+    let run = run.restart();
+    assert!(run.server.interrupted_commands().is_empty());
+    run.server.set(&room("r")).unwrap();
+    run.ends_with(&STAYS);
+}
+
+/// A sample leaves a room that is closing, for another room, and the first
+/// room opens again before it has closed. The sample is in the other room
+/// alone.
+///
+/// A write in the first room is stopped inside its delivery, so the closing
+/// waits for it with the room out of the list of the open ones. The home of
+/// the sample changes, and waits for the closing before it can move the
+/// sample. The sample is written then: its route names the other room, and its
+/// place is still the room that closes.
+#[test]
+fn a_row_that_leaves_a_closing_room_is_not_in_it_when_it_opens_again() {
+    let run = Run::new("leaves-closing");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    server.set(&room("q")).unwrap();
+    server.set(&tag("t")).unwrap();
+    server.set(&home("s", "r")).unwrap();
+    server.set(&sample("s", "t", 1)).unwrap();
+    assert_eq!(shown(server, "r"), ["s"]);
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let (entered, enters) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let partition = server.partition(&PartitionKey::new("r")).unwrap();
+    let pages = partition.registry.get_or_create("Page");
+    let is_armed = Arc::clone(&armed);
+    let gate = partition.in_domain(|| {
+        pages.subscribe_diffs(move |diff| {
+            if !matches!(diff, MapDiff::Initial { .. }) && is_armed.swap(false, Ordering::SeqCst) {
+                entered.send(()).unwrap();
+                released.lock().unwrap().recv_timeout(LIMIT).unwrap();
+            }
+        })
+    });
+    drop(partition);
+    armed.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.set(&page("slow")).unwrap());
+        enters
+            .recv_timeout(LIMIT)
+            .expect("the write reached its delivery");
+        scope.spawn(|| {
+            myko::hyphae::batch(|| {
+                server.del(&room("r")).unwrap();
+                server.set(&room("r")).unwrap();
+            });
+        });
+        let is_closing = || server.partition(&PartitionKey::new("r")).is_none();
+        assert!(until(is_closing), "the room left the open ones");
+        scope.spawn(|| server.set(&home("s", "q")).unwrap());
+        let names_q = || {
+            server
+                .registry
+                .get(Home::ENTITY_NAME_STATIC)
+                .and_then(|homes| homes.get_value(&"s".into()))
+                .is_some_and(|home| home.to_value()["room"] == "q")
+        };
+        assert!(until(names_q), "the home names the other room");
+        scope.spawn(|| server.set(&sample("s", "t", 2)).unwrap());
+        // The write of the sample has its place long before this ends.
+        std::thread::sleep(Duration::from_millis(300));
+        release.send(()).unwrap();
+    });
+    drop(gate);
+    assert_eq!(shown(server, "q"), ["s"]);
+    run.ends_with(&["slow"]);
+}

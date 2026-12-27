@@ -227,7 +227,7 @@ impl Partitions {
         self.check(&brought, true);
         let (mut rows, version) = self.whereabouts.rows(&named);
         rows.extend(self.routed_to(&old.key));
-        fresh.restore(self, &rows, false);
+        fresh.restore(rows.clone(), false);
         if let Some(error) = fresh.domain.failure() {
             fresh.domain.close();
             tracing::error!(partition = %old.key, attempt, %error, "partition recovery failed");
