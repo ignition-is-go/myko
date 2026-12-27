@@ -111,15 +111,14 @@ impl Partitions {
     /// A partition that failed while it closed applies nothing more. Its rows
     /// are known without it.
     fn drop_failed_closing(&self) {
-        let failed: Vec<_> = {
-            let mut closing = self.closing.lock();
-            let keys: Vec<_> = closing
-                .iter()
-                .filter(|(_, partition)| partition.domain.failure().is_some())
-                .map(|(key, _)| key.clone())
-                .collect();
-            keys.iter().filter_map(|key| closing.remove(key)).collect()
-        };
+        let mut closing = self.closing.lock();
+        let keys: Vec<_> = closing
+            .iter()
+            .filter(|(_, partition)| partition.domain.failure().is_some())
+            .map(|(key, _)| key.clone())
+            .collect();
+        let failed: Vec<_> = keys.iter().filter_map(|key| closing.remove(key)).collect();
+        drop(closing);
         for partition in failed {
             crate::core::off_wave::off_wave(move || drop(partition));
         }

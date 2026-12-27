@@ -252,7 +252,7 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     fn pick<'b>(&self, of: &[&'b str]) -> &'b str {
-        of[usize::try_from(self.draws.below(of.len() as u64)).unwrap()]
+        of[usize::try_from(self.draws.below(u64::try_from(of.len()).unwrap())).unwrap()]
     }
 
     fn id(&self, kind: &str) -> String {
@@ -280,7 +280,7 @@ impl Writer<'_> {
         let kind = if self.last.is_some() && self.draws.below(4) == 0 {
             17
         } else {
-            self.draws.below(KINDS as u64)
+            self.draws.below(u64::try_from(KINDS).unwrap())
         };
         let done = |done: Result<(), PersistError>| match done {
             Ok(()) => {

@@ -2085,13 +2085,13 @@ impl Partitions {
             .or_else(|| self.get(key))
     }
 
-    /// A write of `item` in the partition of `shelf` has its place in the
+    /// A write of `item` in the partition of `kept` has its place in the
     /// store. The row is held. `is_routed` says that the caller places a routed
     /// row itself.
-    pub(crate) fn wrote(&self, shelf: &Shelf, item: &Item, change: MEventType, is_routed: bool) {
+    pub(crate) fn wrote(&self, kept: &Shelf, item: &Item, change: MEventType, is_routed: bool) {
         let (entity_type, id) = (item.entity_type(), item.id());
         let before = if let Some(placements) = self.placements.get(entity_type) {
-            let Some(key) = shelf.key().filter(|_| !is_routed) else {
+            let Some(key) = kept.key().filter(|_| !is_routed) else {
                 return;
             };
             let before = match change {
@@ -2111,7 +2111,7 @@ impl Partitions {
                 .filter(|before| *before != key)
                 .cloned()
         } else {
-            self.whereabouts.wrote(shelf, item, change)
+            self.whereabouts.wrote(kept, item, change)
         };
         let Some(before) = before else {
             return;
@@ -2245,17 +2245,22 @@ impl Partitions {
 
     /// Keep a row whose partition is not open, as a log or a peer has it.
     /// Returns the row when the partition is open after all.
-    fn keep(&self, named: &Option<PartitionKey>, item: Item, change: MEventType) -> Option<Item> {
+    fn keep(&self, named: Option<&PartitionKey>, item: Item, change: MEventType) -> Option<Item> {
         let _moves = Moves::begin();
         let _topology = self.topology.lock();
-        if named.as_ref().is_some_and(|key| self.get(key).is_some()) {
+        if named.is_some_and(|key| self.get(key).is_some()) {
             return Some(item);
         }
-        let closing = named.as_ref().and_then(|key| self.find(key));
+        let closing = named.and_then(|key| self.find(key));
         let mut ticket = None;
         {
             let _held = self.root.registry.hold_row(item.entity_type(), &item.id());
-            self.wrote(&self.whereabouts.shelf(named), &item, change, false);
+            self.wrote(
+                &self.whereabouts.shelf(&named.cloned()),
+                &item,
+                change,
+                false,
+            );
             // It can open again as it is.
             if let Some(partition) = &closing {
                 partition.transit.sent(&item, change);
@@ -2270,7 +2275,7 @@ impl Partitions {
             partition.dispatch(ticket);
         }
         if change == MEventType::DEL {
-            self.whereabouts.forget_empty(named);
+            self.whereabouts.forget_empty(&named.cloned());
         }
         None
     }
@@ -2291,7 +2296,7 @@ impl Partitions {
             .collect()
     }
 
-    pub(crate) fn open(self: &Arc<Self>, key: PartitionKey) -> Arc<Partition> {
+    pub(crate) fn open(self: &Arc<Self>, key: &PartitionKey) -> Arc<Partition> {
         let _topology = self.topology.lock();
         self.open_held(key)
     }
@@ -2305,18 +2310,18 @@ impl Partitions {
         let is_there = registry.one_row(row.entity_type(), &id).is_some();
         let key = PartitionKey(id);
         if is_there {
-            drop(self.open_held(key));
+            drop(self.open_held(&key));
         } else {
             self.close_held(&key);
         }
     }
 
     /// [`Self::open`] for a caller that holds the topology.
-    fn open_held(self: &Arc<Self>, key: PartitionKey) -> Arc<Partition> {
-        if let Some(partition) = self.get(&key) {
+    fn open_held(self: &Arc<Self>, key: &PartitionKey) -> Arc<Partition> {
+        if let Some(partition) = self.get(key) {
             return partition;
         }
-        let partition = self.open_again(&key).unwrap_or_else(|| self.open_new(&key));
+        let partition = self.open_again(key).unwrap_or_else(|| self.open_new(key));
         for (id, starter) in self.services.lock().iter() {
             self.start_service(&partition, *id, Arc::clone(starter));
         }
@@ -2344,10 +2349,12 @@ impl Partitions {
             let partition = Arc::clone(closing.get(key)?);
             if partition.failure().is_some() || partition.domain.is_closed() {
                 closing.remove(key);
+                drop(closing);
                 return None;
             }
             // From here on its close does nothing.
             partition.turns.fetch_add(1, Ordering::AcqRel);
+            drop(closing);
             partition
         };
         *partition.admitting.write() = true;
@@ -2385,8 +2392,7 @@ impl Partitions {
         // the partition and write one of them. They are older.
         let follows_shared =
             SharedWrite::active() || Domain::propagating().is_some_and(|wave| wave.is_root());
-        let shelf = self.whereabouts.shelf(&Some(key.clone()));
-        let (rows, departed) = shelf.rows();
+        let (rows, departed) = self.whereabouts.shelf(&Some(key.clone())).rows();
         partition.restore(self, &rows, follows_shared);
         self.open.insert(key.clone(), Arc::clone(&partition));
         self.take_out_departed(&partition, &rows, departed);
@@ -2525,19 +2531,17 @@ impl Partitions {
             match self.schema.routes.get(item.entity_type()) {
                 None => shared.push(item),
                 Some(Route::Keyed(key_of)) => {
-                    let mut named = key_of(item.as_ref());
                     // A removal goes where the row is. A row that waits has no
                     // such place, and goes from there wherever it is removed.
-                    if change == MEventType::DEL
-                        && !is_in_partition
-                        && let Some(place) =
-                            self.whereabouts.place_of(item.entity_type(), &item.id())
-                        && (is_past || place.as_ref().is_some_and(|key| self.get(key).is_some()))
-                    {
-                        named = place;
-                    }
+                    let place = (change == MEventType::DEL && !is_in_partition)
+                        .then(|| self.whereabouts.place_of(item.entity_type(), &item.id()))
+                        .flatten()
+                        .filter(|place| {
+                            is_past || place.as_ref().is_some_and(|key| self.get(key).is_some())
+                        });
+                    let named = place.unwrap_or_else(|| key_of(item.as_ref()));
                     if is_past && named.as_ref().is_none_or(|key| self.get(key).is_none()) {
-                        match self.keep(&named, item, change) {
+                        match self.keep(named.as_ref(), item, change) {
                             None => continue,
                             Some(open) => item = open,
                         }
@@ -3200,7 +3204,7 @@ mod tests {
     fn a_thread_that_holds_a_row_waits_for_no_partition() {
         let root = root();
         let partitions = root.partitions().expect("it has partitions");
-        let partition = partitions.open(PartitionKey::new("a"));
+        let partition = partitions.open(&PartitionKey::new("a"));
         let stops = |what: &dyn Fn()| {
             let _held = partition.ctx.registry.hold_row("Row", &"a".into());
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(what)).is_err()
@@ -3222,7 +3226,7 @@ mod tests {
     fn a_job_that_another_thread_runs_belongs_to_the_operation_that_queued_it() {
         let root = root();
         let partitions = root.partitions().expect("it has partitions");
-        let partition = partitions.open(PartitionKey::new("a"));
+        let partition = partitions.open(&PartitionKey::new("a"));
         let (ran, runs) = std::sync::mpsc::channel();
         let ((queued_by, ticket), _unstored) = Operation::run(|| {
             let job = move || {

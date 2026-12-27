@@ -700,8 +700,12 @@ impl MykoServerContext {
     /// one if it is already open, and `None` when this server declared no
     /// partitions.
     #[must_use]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the signature that callers have"
+    )]
     pub fn open_partition(&self, key: PartitionKey) -> Option<Self> {
-        Some(self.partitions()?.open(key).ctx().clone())
+        Some(self.partitions()?.open(&key).ctx().clone())
     }
 
     /// Close the partition `key`: it takes no further writes, its domain

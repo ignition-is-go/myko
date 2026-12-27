@@ -81,34 +81,34 @@ impl Whereabouts {
     }
 
     pub(super) fn shelf(&self, named: &Named) -> Arc<Shelf> {
-        if let Some(shelf) = self.shelves.get(named) {
-            return Arc::clone(&shelf);
+        if let Some(kept) = self.shelves.get(named) {
+            return Arc::clone(&kept);
         }
-        let shelf = self.shelves.entry(named.clone());
-        Arc::clone(&shelf.or_insert_with(|| Shelf::new(named.clone())))
+        let entry = self.shelves.entry(named.clone());
+        Arc::clone(&entry.or_insert_with(|| Shelf::new(named.clone())))
     }
 
-    fn on_shelf<R>(&self, shelf: &Shelf, change: impl FnOnce(&mut Shelved) -> R) -> R {
-        let mut shelved = shelf.shelved.lock();
+    fn on_shelf<R>(&self, kept: &Shelf, change: impl FnOnce(&mut Shelved) -> R) -> R {
+        let mut shelved = kept.shelved.lock();
         if !shelved.is_stale {
             return change(&mut shelved);
         }
         drop(shelved);
         loop {
-            let shelf = self.shelf(&shelf.named);
-            let mut shelved = shelf.shelved.lock();
+            let kept = self.shelf(&kept.named);
+            let mut shelved = kept.shelved.lock();
             if !shelved.is_stale {
                 return change(&mut shelved);
             }
         }
     }
 
-    /// A write of `item` in the partition of `shelf` has its place in the
-    /// store. The row is held. Returns the partition that the row was in, when that is
+    /// A write of `item` in the partition of `kept` has its place in the store. The
+    /// row is held. Returns the partition that the row was in, when that is
     /// another one: it has a copy to take out.
     pub(super) fn wrote(
         &self,
-        shelf: &Shelf,
+        kept: &Shelf,
         item: &Item,
         change: MEventType,
     ) -> Option<PartitionKey> {
@@ -116,20 +116,20 @@ impl Whereabouts {
         let row = (item.entity_type(), item.id());
         let before = match change {
             MEventType::SET => {
-                let is_new = self.on_shelf(shelf, |shelved| {
+                let is_new = self.on_shelf(kept, |shelved| {
                     shelved.rows.insert(row.clone(), Arc::clone(item)).is_none()
                 });
                 if !is_new {
                     return None;
                 }
-                places.insert(item.id(), shelf.named.clone())
+                places.insert(item.id(), kept.named.clone())
             }
             MEventType::DEL => {
-                self.on_shelf(shelf, |shelved| shelved.rows.remove(&row));
+                self.on_shelf(kept, |shelved| shelved.rows.remove(&row));
                 places.remove(&item.id()).map(|(_, before)| before)
             }
         };
-        let before = before.filter(|before| *before != shelf.named)?;
+        let before = before.filter(|before| *before != kept.named)?;
         self.on_shelf(&self.shelf(&before), |shelved| {
             shelved.rows.remove(&row);
             shelved.departed = shelved.departed.wrapping_add(1);

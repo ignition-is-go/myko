@@ -725,9 +725,9 @@ fn a_sample_that_moves_while_threads_write_it_has_the_last_write() {
                         }
                         let room = server.partition(&PartitionKey::new(name)).unwrap();
                         match draws.below(4) {
-                            0 => drop(room.del_by_id(Sample::ENTITY_NAME_STATIC, "s").unwrap()),
+                            0 => room.del_by_id(Sample::ENTITY_NAME_STATIC, "s").unwrap(),
                             1 => server.set(&row).unwrap(),
-                            _ => drop(room.replace_batch_any([arc(row)], NOTHING).unwrap()),
+                            _ => room.replace_batch_any([arc(row)], NOTHING).unwrap(),
                         }
                     }
                 });
