@@ -70,6 +70,7 @@ impl Kind {
         krate: &Path,
     ) -> Result<Stated> {
         let name_str = name.to_string();
+        let removals = self.removals(name, relations, krate);
         let (kind, shared_root) = match self {
             Self::Local => (quote!(Local), quote!()),
             Self::Transient(at) => {
@@ -79,7 +80,7 @@ impl Kind {
                         "a transient row is in no history, so its type cannot be undoable",
                     ));
                 }
-                (quote!(Transient), quote!())
+                (quote!(Transient), quote!(const TRANSIENT: bool = true;))
             }
             Self::SharedRoot => (
                 quote!(Shared(#krate::item::SharedAt::Root)),
@@ -112,6 +113,7 @@ impl Kind {
             registration: quote! {
                 // Asked here, so that it is computed though nobody reads it.
                 const _: Option<&'static str> = <#name as #krate::item::Eventable>::SHARED_ROOT;
+                #removals
                 #krate::submit! {
                     #krate::item::TypeKindRegistration {
                         entity_type: #name_str,
@@ -120,6 +122,92 @@ impl Kind {
                 }
             },
         })
+    }
+}
+
+impl Kind {
+    /// Refuses a parent whose removal removes a row that it must not take
+    /// along. `#[belongs_to(..)]` and `#[owns_many(..)]` remove the child with
+    /// the parent. A relation that only names a row removes nothing.
+    ///
+    /// A shared row goes with a parent under the same root only: a node that
+    /// copies the root has both, or neither. A stored row does not go with a
+    /// transient parent, which no store has.
+    fn removals(&self, name: &Ident, relations: &RelationshipInfo, krate: &Path) -> TokenStream {
+        let is_transient = matches!(self, Self::Transient(_));
+        let is_shared = matches!(self, Self::SharedRoot | Self::SharedBelow(_));
+        let mut checks = Vec::new();
+        for parent in relations.belongs_to.iter().map(|it| &it.foreign_type) {
+            if parent == &name.to_string() {
+                continue;
+            }
+            let ty = format_ident!("{parent}");
+            if is_shared {
+                let refusal = format!(
+                    "`{name}` is shared and belongs to `{parent}`, whose removal removes it. \
+                     `{parent}` is not shared under the same root, so a node could hold one \
+                     without the other. Share `{parent}` under that root, name it without \
+                     `#[belongs_to(..)]`, or make `{name}` local"
+                );
+                checks.push(quote! {
+                    const _: () = assert!(
+                        #krate::item::same_root(
+                            <#name as #krate::item::Eventable>::SHARED_ROOT,
+                            <#ty as #krate::item::Eventable>::SHARED_ROOT,
+                        ),
+                        #refusal
+                    );
+                });
+            }
+            if !is_transient {
+                let refusal = format!(
+                    "`{name}` is stored and belongs to `{parent}`, which is transient. No store \
+                     has a `{parent}`, so none removes the `{name}` with it. Make `{name}` \
+                     transient, or name `{parent}` without `#[belongs_to(..)]`"
+                );
+                checks.push(quote! {
+                    const _: () = assert!(
+                        !<#ty as #krate::item::Eventable>::TRANSIENT,
+                        #refusal
+                    );
+                });
+            }
+        }
+        for child in relations.owns_many.iter().map(|it| &it.foreign_type) {
+            if child == &name.to_string() {
+                continue;
+            }
+            let ty = format_ident!("{child}");
+            let refusal = format!(
+                "`{child}` is shared, and `{name}` owns it, so its removal removes the \
+                 `{child}`. `{name}` is not shared under the same root, so a node could hold \
+                 one without the other. Share `{name}` under that root, or make `{child}` local"
+            );
+            checks.push(quote! {
+                const _: () = assert!(
+                    <#ty as #krate::item::Eventable>::SHARED_ROOT.is_none()
+                        || #krate::item::same_root(
+                            <#ty as #krate::item::Eventable>::SHARED_ROOT,
+                            <#name as #krate::item::Eventable>::SHARED_ROOT,
+                        ),
+                    #refusal
+                );
+            });
+            if is_transient {
+                let refusal = format!(
+                    "`{child}` is stored, and `{name}` owns it and is transient. No store has \
+                     a `{name}`, so none removes the `{child}` with it. Make `{child}` \
+                     transient, or name it without `#[owns_many(..)]`"
+                );
+                checks.push(quote! {
+                    const _: () = assert!(
+                        <#ty as #krate::item::Eventable>::TRANSIENT,
+                        #refusal
+                    );
+                });
+            }
+        }
+        quote!(#(#checks)*)
     }
 }
 

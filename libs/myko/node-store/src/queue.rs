@@ -16,8 +16,9 @@ use myko::{
     server::{EventRecord, OperationId},
 };
 use myko_entry::{Finish, Group};
+use myko_node::Verdict;
 
-use crate::{forms::Mark, store::Found};
+use crate::{forms::Mark, places::Under, store::Found};
 
 /// A row's type and its id.
 pub type RowName = (Arc<str>, Arc<str>);
@@ -46,6 +47,9 @@ pub enum Request {
     SeenForms(Vec<Mark>),
     /// The rows as they are at this place.
     Rows(flume::Sender<Result<Vec<Found>, String>>),
+    /// Entries of other nodes, as they came. Each is answered with what the
+    /// node made of it.
+    Receive(Vec<Vec<u8>>, flume::Sender<Result<Vec<Verdict>, String>>),
     /// A reader could not read the journal, so the node's thread tries it too.
     Check,
 }
@@ -71,6 +75,9 @@ pub struct Write {
     pub record: EventRecord,
     /// What the undo list shows of the change. It is never stored.
     pub preview: Option<Arc<UndoPreviewInput>>,
+    /// The root that the row sits under, which is known once the write has
+    /// its place.
+    pub under: Under,
 }
 
 /// One request at its place.

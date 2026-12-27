@@ -3,7 +3,9 @@
 //! An entry names the major of its type. Until a release has that major, two
 //! builds can give it two forms, and the entry does not say which one it has.
 //! So the store notes the form of each type when a build first writes it here,
-//! with the number of the entry it counts from. A build with another form of
+//! with the position of the entry it counts from. That is the entry's place
+//! in the order in which the node stored its entries, under whatever root, see
+//! [`myko_journal::Position`]. A build with another form of
 //! the same major then finds out which rows it reads exactly. The others are
 //! kept: they stay in the journal as they are, the server does not get them,
 //! and a write to them is refused. Every other row of the type goes on, and so
@@ -41,7 +43,7 @@ use std::{
 
 use myko::stored::{self, Again, Between, Form, Linked};
 use myko_entry::{ChainId, Root, Sequence, Signer, Subject, TypeName};
-use myko_journal::{Journal, Note, NoteEdit};
+use myko_journal::{Journal, Note, NoteEdit, Position};
 use myko_node::{LevelReading, Node, OWNER_NOTE, PlainType, Sources};
 use serde_json::{Map, Value};
 
@@ -53,7 +55,7 @@ use crate::{
     rows::Row,
 };
 
-/// The entries from one number on that name `major` are in `form`, up to the
+/// The entries from one position on that name `major` are in `form`, up to the
 /// next era of that major.
 #[derive(Clone)]
 struct Era {
@@ -72,7 +74,8 @@ impl Era {
     }
 }
 
-/// An [`Era`] as the note has it: its number, its major and its form.
+/// An [`Era`] as the note has it: its position, its major and its form. In a
+/// store of [`FORMAT`] 1 it is the number in the node's chain under its owner.
 type Noted = (u64, u32, String);
 
 /// What the rows of one type lost, as its note has it: how many they are, the
@@ -139,10 +142,15 @@ pub struct Served {
 /// What a store keeps beside its entries, counted up with each change that an
 /// older build does not read: a note of another kind, of this crate or of
 /// `myko-node`, or another text of one that there is.
-const FORMAT: u32 = 1;
+///
+/// | Format | What it has more |
+/// | --- | --- |
+/// | 1 | the notes of forms, which count from a number in one chain |
+/// | 2 | the notes of the order of the entries, and forms that count from a position in it |
+const FORMAT: u32 = 2;
 
-/// The number of the first entry of a chain.
-const FIRST: u64 = Sequence::FIRST.get();
+/// The position of the first entry of a journal.
+const FIRST: u64 = Position::FIRST.get();
 
 /// This build, as the note names it.
 const BUILD: &str = concat!("myko-node-store ", env!("CARGO_PKG_VERSION"));
@@ -185,6 +193,9 @@ pub struct Forms {
     /// The types some of whose rows can be in a form that this build does not
     /// have.
     mixed: BTreeSet<PlainType>,
+    /// Whether the notes on the disk count from numbers in one chain. What
+    /// is here counts from positions, and the next [`Forms::begin`] stores it.
+    is_translated: bool,
 }
 
 /// The rows that a store keeps back one by one.
@@ -240,12 +251,27 @@ fn plain(ty: &TypeName) -> PlainType {
 }
 
 impl Forms {
-    /// What the journal has.
+    /// What the journal has. `own` is the chain of the node under its owner,
+    /// which a store of format 1 counted in.
     ///
     /// # Errors
     ///
     /// Returns an error if the journal fails or a note does not read.
-    pub fn load<J: Journal>(journal: &Shared<J>) -> Result<Self, StartError> {
+    pub fn load<J: Journal>(journal: &Shared<J>, own: &ChainId) -> Result<Self, StartError> {
+        let counts_in_chain = opened_by(journal)?.is_some_and(|(format, _)| format < 2);
+        // An era that began after the last entry begins with the next one.
+        let position = |from: u64| -> Result<u64, StartError> {
+            if !counts_in_chain || from == FIRST {
+                return Ok(from);
+            }
+            let number = Sequence::new(from).ok_or_else(|| {
+                StartError::Level("a note of a form counts from entry 0".to_owned())
+            })?;
+            Ok(match journal.position_at(own, number)? {
+                Some(position) => position.get(),
+                None => journal.next_position()?.get(),
+            })
+        };
         let mut all = BTreeMap::new();
         let mut lost = BTreeMap::new();
         let mut seen = BTreeMap::new();
@@ -285,7 +311,8 @@ impl Forms {
                 serde_json::from_slice(&note.value).map_err(|error| bad(error.to_string()))?;
             let mut eras = Vec::new();
             for (from, major, form) in noted {
-                eras.push(Era::new(from, major, Form::parse(&form).map_err(bad)?));
+                let form = Form::parse(&form).map_err(bad)?;
+                eras.push(Era::new(position(from)?, major, form));
             }
             all.insert(ty, eras);
         }
@@ -294,10 +321,12 @@ impl Forms {
             lost,
             seen,
             mixed: BTreeSet::new(),
+            is_translated: counts_in_chain,
         })
     }
 
-    /// The form that entry `number` has, when it names `major` of the type.
+    /// The form that the entry at position `number` has, when it names
+    /// `major` of the type.
     /// `None` when the store has no note of it.
     fn at(&self, ty: &PlainType, number: u64, major: u32) -> Option<&Era> {
         let mut eras = self.noted.get(ty)?.iter().rev();
@@ -310,7 +339,7 @@ impl Forms {
         !self.mixed.is_empty() && self.mixed.contains(&(package.into(), name.into()))
     }
 
-    /// The number from which on the store knows the form of each row of the
+    /// The position from which on the store knows the form of each row of the
     /// type that it wrote. One before it is from before the store took notes.
     ///
     /// The form it took those rows to have is noted from the first entry on,
@@ -340,7 +369,8 @@ impl Forms {
     }
 
     /// Why this build does not read `row` exactly, a row of `package` and
-    /// `name` as entry `number` left it, at `major`. `None` when it does.
+    /// `name` as the entry at position `number` left it, at `major`. `None`
+    /// when it does.
     pub fn misread(
         &self,
         (package, name): (&str, &str),
@@ -363,9 +393,20 @@ impl Forms {
     pub fn judge<J: Journal, S: Signer>(
         &self,
         node: &mut Node<Shared<J>, S>,
-        root: Root,
+        roots: &[Root],
     ) -> Result<Kept, StartError> {
-        let kept = self.judged(node, root)?;
+        let mut kept = Kept {
+            served: Served {
+                lost: self.lost.clone(),
+                seen: self.seen.clone(),
+                ..Served::default()
+            },
+            ..Kept::default()
+        };
+        // A row is under one root, so what is kept of each adds up.
+        for root in roots {
+            self.judged(node, *root, &mut kept)?;
+        }
         node.know_forms(myko_node::Forms {
             left: kept.subjects(),
             ..myko_node::Forms::default()
@@ -377,17 +418,10 @@ impl Forms {
         &self,
         node: &Node<Shared<J>, S>,
         root: Root,
-    ) -> Result<Kept, StartError> {
-        let mut kept = Kept {
-            served: Served {
-                lost: self.lost.clone(),
-                seen: self.seen.clone(),
-                ..Served::default()
-            },
-            ..Kept::default()
-        };
-        let own = ChainId::of(&node.key(), &root);
-        let has_others = node.journal().chains()?.iter().any(|chain| *chain != own);
+        kept: &mut Kept,
+    ) -> Result<(), StartError> {
+        let chain = ChainId::of(&node.key(), &root);
+        let has_others = others(node)?;
         let mut levels: BTreeMap<Arc<str>, Option<u32>> = BTreeMap::new();
         let mut suspects: BTreeMap<PlainType, Option<Suspect<'_>>> = BTreeMap::new();
         for (ty, subject) in node.subjects(root)? {
@@ -428,10 +462,14 @@ impl Forms {
                 ..ty.clone()
             };
             // One that is kept is told of as that, and nothing more.
-            let unknown = suspect.unknown(sources(node, root, &at, subject)?, linked);
+            let sources = sources(node, root, &at, subject)?;
+            let oldest = sources.own.map(|own| position(node, &chain, own));
+            let unknown = suspect.unknown(sources, oldest.transpose()?, linked);
             let changed = node.changed(root, &at, subject)?;
-            let of_another_form = changed.own.and_then(|(number, major)| {
-                let era = self.at(&key, number.get(), major)?;
+            let newest = changed.own.map(|(number, _)| position(node, &chain, number));
+            let newest = newest.transpose()?.zip(changed.own);
+            let of_another_form = newest.and_then(|(number, (_, major))| {
+                let era = self.at(&key, number, major)?;
                 let mut eras = suspect.eras.iter();
                 eras.find(|(other, _)| (other.from, other.major) == (era.from, era.major))
             });
@@ -479,12 +517,12 @@ impl Forms {
                 kept.served.lose(key, id, field);
             }
         }
-        Ok(kept)
+        Ok(())
     }
 
     /// Notes the form in which this build writes each type, before it writes
     /// one, and tells the node which values are in another. `next` is the
-    /// number of the next entry.
+    /// position of the next entry.
     ///
     /// # Errors
     ///
@@ -555,11 +593,22 @@ impl Forms {
                     noted.insert(ty.clone());
                 }
                 if level.is_some_and(|level| level < *writes)
-                    && let Some(from) = eras.last().and_then(|era| Sequence::new(era.from))
+                    && let Some(era) = eras.last()
                 {
+                    // The node counts in its chain under this root.
+                    let from = first_from(node, &root, era.from)?;
                     told.migrated_from.insert(ty, from);
                 }
             }
+        }
+        if std::mem::take(&mut self.is_translated) {
+            // Every note is stored again, in the commit that says the format.
+            noted.extend(self.noted.keys().cloned());
+            tracing::info!(
+                types = self.noted.len(),
+                "the store now keeps the order in which it stored its entries, and its notes \
+                 of forms count from a place in that order; an earlier build no longer opens it"
+            );
         }
         let mut edits = Vec::new();
         for ty in &noted {
@@ -610,6 +659,57 @@ const SEE_NOTES: &str = "SeeFormNotes says that this was seen";
 
 /// How many rows the log names for each type.
 const IDS_LOGGED: usize = 5;
+
+/// Whether the journal holds a chain that another node writes.
+fn others<J: Journal, S: Signer>(node: &Node<Shared<J>, S>) -> Result<bool, StartError> {
+    let key = node.key();
+    for chain in node.journal().chains()? {
+        let root = node.root_of(&chain)?;
+        if root.is_none_or(|root| ChainId::of(&key, &root) != chain) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The position of entry `number` of the chain `own`, which the node writes.
+fn position<J: Journal, S: Signer>(
+    node: &Node<Shared<J>, S>,
+    own: &ChainId,
+    number: Sequence,
+) -> Result<u64, StartError> {
+    let position = node.journal().position_at(own, number)?;
+    position.map(Position::get).ok_or_else(|| {
+        StartError::Level(format!(
+            "the journal has no position for entry {} of the node's chain {own}",
+            number.get()
+        ))
+    })
+}
+
+/// The number of the first entry in the node's chain under `root` that is at
+/// position `from` or after it. It is the next number when there is none.
+fn first_from<J: Journal, S: Signer>(
+    node: &Node<Shared<J>, S>,
+    root: &Root,
+    from: u64,
+) -> Result<Sequence, StartError> {
+    let own = ChainId::of(&node.key(), root);
+    let top = node.journal().top(&own)?.map_or(0, Sequence::get);
+    // The node wrote its chain in the order of its numbers, so the positions
+    // rise with them.
+    let (mut low, mut high) = (1, top.saturating_add(1));
+    while low < high {
+        let middle = low.midpoint(high);
+        let number = Sequence::new(middle).unwrap_or(Sequence::FIRST);
+        if position(node, &own, number)? < from {
+            low = middle.saturating_add(1);
+        } else {
+            high = middle;
+        }
+    }
+    Sequence::new(low).ok_or_else(|| StartError::Level("a chain has no entry 0".to_owned()))
+}
 
 /// Whose changes the values of a row are from. One that a start wrote under the
 /// new name of its type has them from what was removed under `ty`.
@@ -679,13 +779,14 @@ impl KeptType {
 
 impl Suspect<'_> {
     /// Why nothing says the form of a row whose values are from `sources`.
-    fn unknown(&self, sources: Sources, linked: &Linked) -> Unknown {
+    /// `oldest` is the position of the oldest change of the node itself.
+    fn unknown(&self, sources: Sources, oldest: Option<u64>, linked: &Linked) -> Unknown {
         let mut others = sources.others;
         // Two builds that write one major are two builds of one release, or
         // of what becomes one.
         others.retain(|major| Some(*major) != linked.major());
         Unknown {
-            is_older: sources.own.is_some_and(|own| own.get() < self.known_from),
+            is_older: oldest.is_some_and(|oldest| oldest < self.known_from),
             others,
         }
     }

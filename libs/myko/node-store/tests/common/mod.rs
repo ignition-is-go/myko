@@ -1043,9 +1043,13 @@ pub mod held {
             kept.commit(records.at(&chain, number).unwrap()).unwrap();
             at = number.next();
         }
-        // A store notes the forms of its types before its first row.
+        // A store notes the forms of its types before its first row. The
+        // order is written with the entries, so what is cut takes its part of
+        // the order along. Without those notes the order is that of the one
+        // chain, which is what the store had.
         let notes = records.notes().unwrap().into_iter();
         let notes = notes.filter(|note| note.name.first() == Some(&OWNER_NOTE));
+        let notes = notes.filter(|note| !myko_journal::is_order_note(&note.name));
         let notes = notes.map(NoteEdit::Keep).collect();
         kept.commit_noted(Vec::new(), notes).unwrap();
         let cut = Arc::new(Control::default());

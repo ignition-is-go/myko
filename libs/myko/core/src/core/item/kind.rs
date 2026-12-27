@@ -131,6 +131,62 @@
 //! The macro also refuses a relation that can be empty, one that is no
 //! relation, a type below itself, and a transient type that is undoable.
 //!
+//! # What a removal takes along
+//!
+//! `#[belongs_to(..)]` and `#[owns_many(..)]` remove a row with its parent. A
+//! relation that only names a row removes nothing, and decides nothing here.
+//!
+//! | The child | Its parent must be |
+//! |---|---|
+//! | shared | shared, under the same root. A node that copies the root then has both or neither. |
+//! | stored, so shared or local | stored. No store has a transient row, so none would remove the child with it. |
+//!
+//! A type that says its kind does not compile otherwise, and the parent or the
+//! child it names must be in scope for that:
+//!
+//! ```compile_fail
+//! # pub use myko::*;
+//! mod plan {
+//!     use myko::prelude::*;
+//!
+//!     #[myko_item(shared(root))]
+//!     pub struct Plan {}
+//!
+//!     #[myko_item(local)]
+//!     pub struct Folder {}
+//!
+//!     /// Removed with its folder, which a node that copies the plan lacks.
+//!     #[myko_item(shared(below = plan_id))]
+//!     pub struct Step {
+//!         #[belongs_to(Plan)]
+//!         pub plan_id: PlanId,
+//!         #[belongs_to(Folder)]
+//!         pub folder_id: FolderId,
+//!     }
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! ```compile_fail
+//! # pub use myko::*;
+//! mod plan {
+//!     use myko::prelude::*;
+//!
+//!     #[myko_item(transient)]
+//!     pub struct Cursor {}
+//!
+//!     /// Stored, and removed with a row that no store has.
+//!     #[myko_item(local)]
+//!     pub struct Mark {
+//!         #[belongs_to(Cursor)]
+//!         pub cursor_id: CursorId,
+//!     }
+//! }
+//! # fn main() {}
+//! ```
+//!
+//! A type that says nothing is checked when a program starts.
+//!
 //! # What is checked when a program starts
 //!
 //! [`validate_type_kinds`] asks the same of all types that are linked, so a
@@ -146,7 +202,10 @@ use std::{
 };
 
 use super::traits::registered_entity_types;
-use crate::graph::{EdgeRegistration, PairPolicy};
+use crate::{
+    graph::{EdgeRegistration, PairPolicy},
+    relationship::{Relation, iter_relations},
+};
 
 /// Which rows of a type leave the node, see the [module](self).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,6 +292,40 @@ impl Kinds {
         }
     }
 
+    /// Why a removal takes along a row that it must not, for each `child`
+    /// that is removed with its `parent`.
+    fn removal_faults(&self, removals: impl IntoIterator<Item = Removal>) -> Vec<String> {
+        let mut faults = Vec::new();
+        for Removal { child, parent, how } in removals {
+            if child == parent {
+                continue;
+            }
+            let (of_child, of_parent) = (self.stated(child), self.stated(parent));
+            if matches!(of_child, Some(TypeKind::Shared(_))) {
+                let roots = (self.root(child), self.root(parent));
+                let same = matches!(&roots, (Ok(one), Ok(other)) if one == other);
+                // A shared type without a root is said by itself.
+                if !same && roots.0.is_ok() {
+                    faults.push(format!(
+                        "`{child}` is shared and {how} `{parent}`, whose removal removes it. \
+                         `{parent}` is not shared under the same root, so a node could hold one \
+                         without the other"
+                    ));
+                }
+            }
+            let is_stored = of_child != Some(TypeKind::Transient);
+            if is_stored && of_parent == Some(TypeKind::Transient) {
+                faults.push(format!(
+                    "`{child}` is stored and {how} `{parent}`, which is transient. No store has \
+                     a `{parent}`, so none removes the `{child}` with it"
+                ));
+            }
+        }
+        faults.sort_unstable();
+        faults.dedup();
+        faults
+    }
+
     fn faults(&self, unique_edges: impl IntoIterator<Item = &'static str>) -> Vec<String> {
         let mut faults = Vec::new();
         for (entity_type, stated) in &self.0 {
@@ -254,6 +347,61 @@ impl Kinds {
         }
         faults
     }
+}
+
+/// A relation whose parent takes the child along when it is removed.
+struct Removal {
+    child: &'static str,
+    parent: &'static str,
+    /// How the child stands to the parent, as a sentence has it.
+    how: &'static str,
+}
+
+impl Removal {
+    fn linked() -> impl Iterator<Item = Self> {
+        iter_relations().filter_map(|registration| match registration.relation {
+            Relation::BelongsTo {
+                local_type,
+                foreign_type,
+                ..
+            } => Some(Self {
+                child: local_type,
+                parent: foreign_type,
+                how: "belongs to",
+            }),
+            Relation::OwnsMany {
+                local_type,
+                foreign_type,
+                ..
+            } => Some(Self {
+                child: foreign_type,
+                parent: local_type,
+                how: "is owned by",
+            }),
+            Relation::EnsureFor { .. } => None,
+        })
+    }
+}
+
+/// Whether two types are under the same root. For a check in a constant: a
+/// type that is not shared has `None`, and is under no root.
+#[must_use]
+pub const fn same_root(one: Option<&'static str>, other: Option<&'static str>) -> bool {
+    let (Some(one), Some(other)) = (one, other) else {
+        return false;
+    };
+    let (one, other) = (one.as_bytes(), other.as_bytes());
+    if one.len() != other.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < one.len() {
+        if one[at] != other[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
 }
 
 /// The kind of `entity_type`. One that says nothing is [`TypeKind::Local`],
@@ -292,13 +440,17 @@ pub fn root_type(entity_type: &str) -> Option<&'static str> {
 ///
 /// # Errors
 /// Names each shared type that has no path to a root or has a unique pair of
-/// ends, and each type of more than one kind.
+/// ends, each type of more than one kind, and each parent whose removal takes
+/// along a row that it must not, see the [module](self).
 pub fn validate_type_kinds() -> anyhow::Result<()> {
     let unique = inventory::iter::<EdgeRegistration>
         .into_iter()
         .filter(|edge| edge.pair_policy == PairPolicy::Unique)
         .map(|edge| edge.edge_type);
-    refuse(&Kinds::linked().faults(unique))
+    let kinds = Kinds::linked();
+    let mut faults = kinds.faults(unique);
+    faults.extend(kinds.removal_faults(Removal::linked()));
+    refuse(&faults)
 }
 
 /// As [`validate_type_kinds`], and every linked type says its kind. A service
@@ -330,7 +482,7 @@ fn refuse(faults: &[String]) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kinds, SharedAt, TypeKind, TypeKindRegistration};
+    use super::{Kinds, Removal, SharedAt, TypeKind, TypeKindRegistration, same_root};
 
     const ROOT: TypeKind = TypeKind::Shared(SharedAt::Root);
 
@@ -414,6 +566,74 @@ mod tests {
                 .iter()
                 .any(|fault| fault.contains("more than one kind"))
         );
+    }
+
+    const fn removal(child: &'static str, how: &'static str, parent: &'static str) -> Removal {
+        Removal { child, parent, how }
+    }
+
+    #[test]
+    fn a_shared_row_goes_only_with_a_parent_under_its_root() {
+        let kinds = kinds(&[
+            ("Plan", ROOT),
+            ("Board", ROOT),
+            ("Step", below("Plan")),
+            ("Card", below("Board")),
+            ("Folder", TypeKind::Local),
+            ("Draft", TypeKind::Local),
+        ]);
+        // Under the same root, and a local child of anything stored.
+        let fine = [
+            removal("Step", "belongs to", "Plan"),
+            removal("Draft", "belongs to", "Step"),
+            removal("Draft", "is owned by", "Folder"),
+            removal("Draft", "belongs to", "Silent"),
+        ];
+        assert_eq!(kinds.removal_faults(fine), Vec::<String>::new());
+        for (broken, says) in [
+            (removal("Step", "belongs to", "Folder"), "`Step` is shared and belongs to `Folder`"),
+            (removal("Step", "is owned by", "Card"), "`Step` is shared and is owned by `Card`"),
+            (removal("Step", "belongs to", "Silent"), "`Step` is shared and belongs to `Silent`"),
+            (removal("Plan", "belongs to", "Board"), "`Plan` is shared and belongs to `Board`"),
+        ] {
+            let faults = kinds.removal_faults([broken]);
+            assert!(
+                matches!(faults.as_slice(), [fault] if fault.contains(says)),
+                "{says}: {faults:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_row_does_not_go_with_a_transient_parent() {
+        let kinds = kinds(&[
+            ("Cursor", TypeKind::Transient),
+            ("Trail", TypeKind::Transient),
+            ("Mark", TypeKind::Local),
+            ("Plan", ROOT),
+        ]);
+        let fine = [
+            removal("Trail", "belongs to", "Cursor"),
+            removal("Trail", "belongs to", "Mark"),
+        ];
+        assert_eq!(kinds.removal_faults(fine), Vec::<String>::new());
+        for child in ["Mark", "Silent", "Plan"] {
+            for how in ["belongs to", "is owned by"] {
+                let faults = kinds.removal_faults([removal(child, how, "Cursor")]);
+                let says = format!("`{child}` is stored and {how} `Cursor`, which is transient");
+                assert!(faults.iter().any(|fault| fault.contains(&says)), "{faults:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn roots_are_the_same_by_their_names() {
+        assert!(same_root(Some("Plan"), Some("Plan")));
+        assert!(!same_root(Some("Plan"), Some("Plane")));
+        assert!(!same_root(Some("Plan"), Some("Flan")));
+        assert!(!same_root(None, Some("Plan")));
+        assert!(!same_root(Some("Plan"), None));
+        assert!(!same_root(None, None));
     }
 
     #[test]

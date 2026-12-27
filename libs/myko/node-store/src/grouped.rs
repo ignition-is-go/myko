@@ -8,7 +8,9 @@ use std::{
 };
 
 use myko_entry::{ChainHead, ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
+use myko_journal::{
+    Journal, JournalError, MemoryJournal, Note, NoteEdit, Ordered, Position, Record,
+};
 
 /// A journal over `J` whose commits wait for [`Grouped::flush`].
 ///
@@ -16,16 +18,19 @@ use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record}
 /// commits gather in memory, where every read sees them, and one flush makes
 /// them durable as one batch. So nothing a node wrote is durable until the
 /// flush returns, and a crash before it loses the whole group and no part.
+///
+/// The flush also gives each entry its [`Position`]: the journal keeps the
+/// order in which it stored them, across every chain it holds.
 pub struct Grouped<J> {
     /// `None` while a journal that failed is closed and did not open again.
     /// It is shared with the readers of [`Grouped::stored`].
-    inner: Arc<Mutex<Option<J>>>,
+    inner: Arc<Mutex<Option<Ordered<J>>>>,
     /// The journal's own reader, when it has one. A commit holds `inner` for
     /// as long as the disk takes, and those readers must not wait for it.
-    reader: Arc<Mutex<Option<J>>>,
+    reader: Arc<Mutex<Option<Ordered<J>>>>,
     waiting: RefCell<Waiting>,
     /// Records on the disk that [`Grouped::flush_records`] has not returned.
-    untold: RefCell<Vec<Record>>,
+    untold: RefCell<Vec<(Position, Record)>>,
     /// How many records may wait before a commit flushes them by itself.
     spill: Cell<Option<usize>>,
     reopen: Option<RefCell<Reopen<J>>>,
@@ -37,23 +42,35 @@ pub type Reopen<J> = Box<dyn FnMut() -> Result<J, JournalError> + Send>;
 /// What is on the disk of a [`Grouped`] journal, for a reader on any thread.
 /// It never sees a record that waits.
 pub struct Stored<J> {
-    inner: Arc<Mutex<Option<J>>>,
-    reader: Arc<Mutex<Option<J>>>,
+    inner: Arc<Mutex<Option<Ordered<J>>>>,
+    reader: Arc<Mutex<Option<Ordered<J>>>>,
 }
 
 impl<J: Journal> Stored<J> {
-    /// The record with this number in `chain`. `None` when there is none, or
-    /// more than one.
-    pub fn at(&self, chain: &ChainId, number: Sequence) -> Result<Option<Record>, JournalError> {
-        let mut records = self.read(|journal| journal.at(chain, number))?;
+    /// The record at `position`. `None` when the disk holds none there.
+    pub fn at(&self, position: Position) -> Result<Option<Record>, JournalError> {
+        self.read(|journal| journal.at_position(position))
+    }
+
+    /// The first record of `chain`, which says what the chain sits under.
+    pub fn first_of(&self, chain: &ChainId) -> Result<Option<Record>, JournalError> {
+        let mut records = self.read(|journal| journal.at(chain, Sequence::FIRST))?;
         Ok(records.pop().filter(|_| records.is_empty()))
     }
 
-    pub fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
-        self.read(J::chains)
+    /// The position of the record that was stored first at a place.
+    pub fn position_at(
+        &self,
+        chain: &ChainId,
+        number: Sequence,
+    ) -> Result<Option<Position>, JournalError> {
+        self.read(|journal| journal.position_at(chain, number))
     }
 
-    fn read<T>(&self, call: impl FnOnce(&J) -> Result<T, JournalError>) -> Result<T, JournalError> {
+    fn read<T>(
+        &self,
+        call: impl FnOnce(&Ordered<J>) -> Result<T, JournalError>,
+    ) -> Result<T, JournalError> {
         if let Some(reader) = lock(&self.reader).as_ref() {
             return call(reader);
         }
@@ -72,7 +89,13 @@ impl<J: Journal> Stored<J> {
 #[cfg(test)]
 impl<J> Stored<J> {
     /// Keeps the journal in use, as a call that hangs in the disk does.
-    pub fn hold(&self) -> (MutexGuard<'_, Option<J>>, MutexGuard<'_, Option<J>>) {
+    #[allow(clippy::type_complexity, reason = "the two locks, for a test")]
+    pub fn hold(
+        &self,
+    ) -> (
+        MutexGuard<'_, Option<Ordered<J>>>,
+        MutexGuard<'_, Option<Ordered<J>>>,
+    ) {
         (lock(&self.reader), lock(&self.inner))
     }
 }
@@ -95,6 +118,7 @@ struct Waiting {
 
 impl<J: Journal> Grouped<J> {
     pub fn new(inner: J) -> Self {
+        let inner = Ordered::new(inner);
         Self {
             reader: Arc::new(Mutex::new(inner.reader())),
             inner: Arc::new(Mutex::new(Some(inner))),
@@ -137,6 +161,10 @@ impl<J: Journal> Grouped<J> {
                 "the journal opened again without the entry {newest}, which it held"
             )));
         }
+        // The order is read again from what the disk holds. An entry that
+        // waits gets the position it had, which is the next one.
+        let mut journal = Ordered::new(journal);
+        journal.load()?;
         *lock(&self.reader) = journal.reader();
         *lock(&self.inner) = Some(journal);
         Ok(())
@@ -159,7 +187,47 @@ impl<J: Journal> Grouped<J> {
         self.waiting.borrow().batch.last()?.header().head()
     }
 
-    fn read<T>(&self, call: impl FnOnce(&J) -> Result<T, JournalError>) -> Result<T, JournalError> {
+    /// The position of the last entry on the disk.
+    pub(crate) fn end(&self) -> Result<Option<Position>, JournalError> {
+        self.read(Ordered::end)
+    }
+
+    /// The position that the next entry gets which is written now. Those
+    /// that wait have theirs before it.
+    pub(crate) fn next_position(&self) -> Result<Position, JournalError> {
+        let waiting = self.waiting.borrow();
+        let mut inner = lock(&self.inner);
+        let journal = inner.as_mut().ok_or_else(closed)?;
+        journal.stage(&waiting.batch)?;
+        journal.next()
+    }
+
+    /// The position of the entry that came first to a place, on the disk or
+    /// waiting.
+    pub(crate) fn position_at(
+        &self,
+        chain: &ChainId,
+        number: Sequence,
+    ) -> Result<Option<Position>, JournalError> {
+        let waiting = self.waiting.borrow();
+        let found = waiting.index.at(chain, number)?;
+        let mut inner = lock(&self.inner);
+        let journal = inner.as_mut().ok_or_else(closed)?;
+        if found.is_empty() {
+            return journal.position_at(chain, number);
+        }
+        let batch = &waiting.batch;
+        let places = journal.stage(batch)?;
+        let mut placed = batch.iter().zip(places);
+        Ok(placed
+            .find(|(record, _)| record.header().chain() == *chain && record.number() == number)
+            .map(|(_, position)| position))
+    }
+
+    fn read<T>(
+        &self,
+        call: impl FnOnce(&Ordered<J>) -> Result<T, JournalError>,
+    ) -> Result<T, JournalError> {
         lock(&self.inner)
             .as_ref()
             .map_or_else(|| Err(closed()), call)
@@ -177,10 +245,13 @@ impl<J: Journal> Grouped<J> {
     }
 
     /// As [`Self::flush`], with `notes` in the same commit, and returns every
-    /// record that reached the disk since the last call. A note takes what
-    /// waits to the disk with it, so some of them can have been there before
-    /// this.
-    pub(crate) fn flush_records(&self, notes: Vec<NoteEdit>) -> Result<Vec<Record>, JournalError> {
+    /// record that reached the disk since the last call, each with its
+    /// position. A note takes what waits to the disk with it, so some of them
+    /// can have been there before this.
+    pub(crate) fn flush_records(
+        &self,
+        notes: Vec<NoteEdit>,
+    ) -> Result<Vec<(Position, Record)>, JournalError> {
         self.flush_noted(notes)?;
         Ok(std::mem::take(&mut *self.untold.borrow_mut()))
     }
@@ -195,12 +266,13 @@ impl<J: Journal> Grouped<J> {
         if batch.is_empty() && notes.is_empty() {
             return Ok(());
         }
-        lock(&self.inner)
-            .as_mut()
-            .ok_or_else(closed)?
-            .commit_noted(batch, notes)?;
+        let mut inner = lock(&self.inner);
+        let journal = inner.as_mut().ok_or_else(closed)?;
+        let places = journal.stage(&batch)?;
+        journal.commit_noted(batch, notes)?;
+        drop(inner);
         let stored = std::mem::take(&mut *self.waiting.borrow_mut()).batch;
-        self.untold.borrow_mut().extend(stored);
+        self.untold.borrow_mut().extend(places.into_iter().zip(stored));
         Ok(())
     }
 
@@ -318,7 +390,7 @@ impl<J: Journal> Journal for Grouped<J> {
     }
 
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
-        self.read(J::notes)
+        self.read(Ordered::notes)
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -347,7 +419,7 @@ impl<J: Journal> Journal for Grouped<J> {
     }
 
     fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
-        let mut chains = self.read(J::chains)?;
+        let mut chains = self.read(Ordered::chains)?;
         chains.extend(self.waiting.borrow().index.chains()?);
         chains.sort();
         chains.dedup();
@@ -355,7 +427,7 @@ impl<J: Journal> Journal for Grouped<J> {
     }
 
     fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
-        let mut forks = self.read(J::forks)?;
+        let mut forks = self.read(Ordered::forks)?;
         let places: Vec<_> = self
             .waiting
             .borrow()
@@ -376,7 +448,7 @@ impl<J: Journal> Journal for Grouped<J> {
     fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
         let waiting = self.waiting.borrow();
         let mut aside = waiting.index.set_aside()?;
-        for record in self.read(J::set_aside)? {
+        for record in self.read(Ordered::set_aside)? {
             if waiting.index.entry(&record.header().id())?.is_none() {
                 aside.push(record);
             }
@@ -419,7 +491,8 @@ mod tests {
             .commit_noted(Vec::new(), vec![NoteEdit::Keep(note)])
             .unwrap();
         assert_eq!(journal.waiting(), 0);
-        assert_eq!(journal.flush_records(Vec::new()).unwrap(), [record]);
+        let first = myko_journal::Position::FIRST;
+        assert_eq!(journal.flush_records(Vec::new()).unwrap(), [(first, record)]);
         assert_eq!(journal.flush_records(Vec::new()).unwrap(), []);
         std::fs::remove_dir_all(&folder).unwrap();
     }

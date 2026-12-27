@@ -48,8 +48,7 @@ impl History {
         if let Some(listed) = listed.as_ref() {
             return Ok(Arc::clone(listed));
         }
-        // They are all in the node's own chain, whatever other chains there are.
-        let found = self.checked(|| self.reading(self.view_of_own_chain()?).interrupted())?;
+        let found = self.checked(|| self.read()?.interrupted())?;
         let found: Arc<[_]> = found.into();
         *listed = Some(Arc::clone(&found));
         drop(listed);
@@ -68,13 +67,6 @@ impl History {
     /// removes what belongs to it as it does for any row that is not there, and
     /// not as a part of the command.
     pub(crate) fn interrupted_deletes(self: &Arc<Self>) -> Result<Vec<InterruptedDelete>, String> {
-        if let Some(foreign) = &self.lock().foreign {
-            tracing::warn!(
-                %foreign,
-                "what an interrupted command removed is not looked up"
-            );
-            return Ok(Vec::new());
-        }
         self.checked(|| {
             let mut reading = self.read()?;
             let mut deletes = Vec::new();

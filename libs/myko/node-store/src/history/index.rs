@@ -1,5 +1,10 @@
-//! The index over the node's own chain: which entries a transaction, a row, a
-//! field and a person have, by number.
+//! The index over the journal of one node: which entries a transaction, a
+//! row, a field and a person have, by number.
+//!
+//! The number of an entry here is its position in the order in which the node
+//! stored its entries, see [`myko_journal::Position`]. It is not the number
+//! in a chain: the node writes a chain under each root, and holds the chains
+//! of other nodes.
 //!
 //! It holds no value. A reader finds the number of an entry here and the
 //! value in the journal. It is made from the journal alone, so it can be
@@ -22,6 +27,15 @@
 //! change of its row like any other, and one that came after a transaction is
 //! in the way of its undo. No change of a user moves a field that was decided
 //! before, so the undo of such a change leaves the field as it was decided.
+//!
+//! # What another node wrote
+//!
+//! An entry of a chain that this node does not write is nobody's own change
+//! here either. It is in no transaction and in no command, so nobody undoes it
+//! through this node. It is a change of its row, and one that came after a
+//! transaction is in the way of its undo. Its row is read by the node's rule,
+//! which also knows whether the entry is accepted: the index has it from when
+//! it was stored, whatever its shelf.
 //!
 //! # Under which name a row is
 //!
@@ -52,8 +66,8 @@ use std::{
 
 use myko::item::item_origin;
 use myko_entry::{
-    CONTROL, Change, Commands, Content, Control, Delivery, Edit, FinishedTransactions, Group,
-    Opened, Origin, Root, Subject, TypeName,
+    CONTROL, ChainId, Change, Commands, Content, Control, Delivery, Edit, FinishedTransactions,
+    Group, Opened, Origin, Root, Subject, TypeName,
 };
 use myko_journal::Record;
 use myko_journal_redb::Checked;
@@ -64,7 +78,7 @@ use redb::{
 
 /// Raised when what a table holds changes. A file of another form is made
 /// again.
-const FORM: u64 = 5;
+const FORM: u64 = 8;
 
 /// Entries indexed between two flushes of the index. It bounds what a crash
 /// makes the next open read again.
@@ -260,6 +274,20 @@ pub fn change_of(record: &Record) -> Option<Box<Change>> {
     }
 }
 
+/// One stored entry as the index takes it.
+pub struct Taken<'a> {
+    /// Its position.
+    pub at: u64,
+    /// The root its chain sits under.
+    pub root: Root,
+    /// Whether this node writes its chain.
+    pub is_own: bool,
+    pub record: &'a Record,
+}
+
+/// The position of the entry that came first to a number of a chain.
+pub type Positions<'a> = &'a dyn Fn(&ChainId, u64) -> Result<u64, Fault>;
+
 /// `file` as the index uses it: a page that the disk returns damaged is an
 /// error, and never an answer.
 fn storage(file: File) -> Result<Checked<FileBackend>, Fault> {
@@ -375,9 +403,15 @@ impl Index {
         Ok(View { txn })
     }
 
-    /// Takes in `records`, which are the next entries of the one chain, in
-    /// order. All of them are in the index when this returns, or none.
-    pub fn take(&mut self, root: &Root, records: &[Record]) -> Result<(), Fault> {
+    /// Takes in `records`, which are the next entries of the journal whose
+    /// node writes the chain `journal`, in the order of their positions. All
+    /// of them are in the index when this returns, or none.
+    pub fn take(
+        &mut self,
+        journal: &ChainId,
+        records: &[Taken<'_>],
+        positions: Positions<'_>,
+    ) -> Result<(), Fault> {
         let Some(last) = records.last() else {
             return Ok(());
         };
@@ -388,17 +422,17 @@ impl Index {
         {
             let mut tables = Tables::open(&txn)?;
             for record in records {
-                tables.take(root, record)?;
+                tables.take(record, positions)?;
             }
             drop(tables);
             let mut head = txn.open_table(HEAD).map_err(fault)?;
-            head.insert("chain", last.header().chain().to_string().as_str())
+            head.insert("chain", journal.to_string().as_str())
                 .map_err(fault)?;
-            head.insert("entry", last.header().id().to_string().as_str())
+            head.insert("entry", last.record.header().id().to_string().as_str())
                 .map_err(fault)?;
             txn.open_table(META)
                 .map_err(fault)?
-                .insert("covered", last.number().get())
+                .insert("covered", last.at)
                 .map_err(fault)?;
         }
         txn.commit().map_err(fault)?;
@@ -457,10 +491,21 @@ impl<'t> Tables<'t> {
         })
     }
 
-    fn take(&mut self, root: &Root, record: &Record) -> Result<(), Fault> {
-        let number = record.number().get();
+    fn take(&mut self, taken: &Taken<'_>, positions: Positions<'_>) -> Result<(), Fault> {
+        let Taken {
+            at: number,
+            root,
+            is_own,
+            record,
+        } = taken;
+        let (number, is_own) = (*number, *is_own);
         let Delivery::Full(entry) = record.delivery() else {
-            return Err(fault(format!("entry {number} is held without its content")));
+            // This node was refused what another node wrote.
+            return if is_own {
+                Err(fault(format!("entry {number} is held without its content")))
+            } else {
+                Ok(())
+            };
         };
         match entry.open().map_err(fault)? {
             Opened::Content(Content::Change(change)) if &*change.ty.package == CONTROL => {
@@ -470,28 +515,62 @@ impl<'t> Tables<'t> {
                 self.ids
                     .insert(number, record.header().id().as_bytes())
                     .map_err(fault)?;
-                self.change(root, number, &change)
+                self.change(root, number, &change, is_own)
             }
-            Opened::Content(Content::FinishedTransactions(finished)) => {
+            // What another node says of its transactions and its commands is
+            // of what was written through it.
+            Opened::Content(Content::FinishedTransactions(finished)) if is_own => {
                 self.finish(number, &finished)
             }
-            Opened::Content(Content::Commands(commands)) => self.commands(number, &commands),
+            Opened::Content(Content::Commands(commands)) if is_own => {
+                let chain = record.header().chain();
+                self.commands(number, &commands, &|at| positions(&chain, at))
+            }
             _ => Ok(()),
         }
     }
 
-    fn commands(&mut self, number: u64, commands: &Commands) -> Result<(), Fault> {
+    /// `at` gives the position of an entry of the chain that holds the
+    /// statement, which names entries by their numbers there.
+    fn commands(
+        &mut self,
+        number: u64,
+        commands: &Commands,
+        at: &dyn Fn(u64) -> Result<u64, Fault>,
+    ) -> Result<(), Fault> {
         for began in commands.began() {
             let user = began.user.as_deref().unwrap_or_default();
+            // A command with entries in several chains is named in each, and
+            // began where the first of these statements is.
+            let held = self.commands.get(began.command.0).map_err(fault)?;
+            let held = held.map(|held| (held.value().0, held.value().1));
+            let (first, seen) = held.map_or((number, false), |(first, seen)| (first.min(number), seen));
             self.commands
                 .insert(
                     began.command.0,
-                    (number, false, &*began.name, &*began.transaction, user),
+                    (first, seen, &*began.name, &*began.transaction, user),
                 )
                 .map_err(fault)?;
-            for (first, last) in &began.entries {
+            let mut run: Option<(u64, u64)> = None;
+            for named in began.entries.iter().flat_map(|(first, last)| *first..=*last) {
+                let next = at(named)?;
+                run = match run {
+                    Some((first, last)) if last.checked_add(1) == Some(next) => {
+                        Some((first, next))
+                    }
+                    held => {
+                        if let Some((first, last)) = held {
+                            self.command_entries
+                                .insert((began.command.0, first), last)
+                                .map_err(fault)?;
+                        }
+                        Some((next, next))
+                    }
+                };
+            }
+            if let Some((first, last)) = run {
                 self.command_entries
-                    .insert((began.command.0, *first), *last)
+                    .insert((began.command.0, first), last)
                     .map_err(fault)?;
             }
         }
@@ -534,13 +613,19 @@ impl<'t> Tables<'t> {
         Ok(())
     }
 
-    fn change(&mut self, root: &Root, number: u64, change: &Change) -> Result<(), Fault> {
+    fn change(
+        &mut self,
+        root: &Root,
+        number: u64,
+        change: &Change,
+        is_own: bool,
+    ) -> Result<(), Fault> {
         let Subject::Entity(id) = &change.subject else {
             return Ok(());
         };
         let kept = full(&change.ty);
         let (ty, id) = (&*kept, &**id);
-        if self.commands.get(change.group.0).map_err(fault)?.is_some() {
+        if is_own && self.commands.get(change.group.0).map_err(fault)?.is_some() {
             self.command_entries
                 .insert((change.group.0, number), number)
                 .map_err(fault)?;
@@ -548,7 +633,7 @@ impl<'t> Tables<'t> {
         let migrated = change.migration(root).is_some();
         let removal = matches!(change.edit, Edit::Remove(_));
         let is_decided = change.authority.decision().is_some();
-        let origin = change.origin.as_ref().filter(|_| !is_decided);
+        let origin = change.origin.as_ref().filter(|_| !is_decided && is_own);
         let whose = Whose {
             transaction: origin.map_or("", |origin| &origin.transaction),
             user: origin.and_then(user_of).map_or("", |user| user),
@@ -571,7 +656,11 @@ impl<'t> Tables<'t> {
         let count = count.saturating_add(u64::from(!migrated));
         // NOTE(ts): only the node's rule knows which decided version stands,
         // so a row with one is always read by that rule.
-        let tangled = tangled || is_decided || (!migrated && self.passes_over(ty, id, change)?);
+        // An entry of another node can be set aside, which the rule knows too.
+        let tangled = tangled
+            || is_decided
+            || !is_own
+            || (!migrated && self.passes_over(ty, id, change)?);
         self.rows
             .insert((ty, id), (count, tangled))
             .map_err(fault)?;

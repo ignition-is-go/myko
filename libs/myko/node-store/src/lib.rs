@@ -197,6 +197,7 @@ mod history;
 mod levels;
 mod limits;
 mod moves;
+mod places;
 mod progress;
 mod queue;
 pub mod reversal;

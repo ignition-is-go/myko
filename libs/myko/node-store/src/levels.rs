@@ -28,7 +28,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use myko::stored::{self, Linked, Unread};
-use myko_entry::{ChainId, Motion, Root, Signer, TypeName};
+use myko_entry::{Motion, Root, Signer, TypeName};
 use myko_journal::Journal;
 pub use myko_node::Upgrade;
 use myko_node::{Build, LevelReading, LevelRefused, Lift, Node, Outcome, WriteError};
@@ -186,8 +186,7 @@ pub fn settle<J: Journal, S: Signer>(
     // Found out before anything is written, so that a package whose rows
     // cannot all come along keeps the level it has.
     moves::find(node, root, packages, &mut held, kept)?;
-    let top = node.journal().top(&ChainId::of(&node.key(), &root))?;
-    let next = top.map_or(1, |top| top.get().saturating_add(1));
+    let next = node.journal().next_position()?.get();
     forms.begin(node, root, (packages, &held), next, kept)?;
 
     let progress = Progress::start(logged_every)?;
@@ -271,6 +270,39 @@ pub fn settle<J: Journal, S: Signer>(
     progress.then("storing the rows under the new names");
     node.journal().flush()?;
     Ok(held)
+}
+
+/// Gives a root that has just been founded the level of each package that
+/// has none there, which is the major this build writes it at. The founding
+/// gives the package of the root's type its level, and a row of another
+/// package below it needs one too.
+///
+/// It changes nothing when every package has a level, so it can be called
+/// again after a journal that failed.
+///
+/// # Errors
+///
+/// Returns an error if the journal fails or the decision is not accepted.
+pub fn open_root<J: Journal, S: Signer>(
+    node: &mut Node<Shared<J>, S>,
+    root: Root,
+    packages: &BTreeMap<&'static str, u32>,
+    held: &HeldPackages,
+) -> Result<(), StartError> {
+    let mut raises = BTreeMap::new();
+    for (package, writes) in packages {
+        match node.level(&root, package) {
+            LevelReading::Unrecorded if !held.contains_key(package) => {
+                raises.insert(Arc::from(*package), *writes);
+            }
+            LevelReading::Stopped => return Err(stopped(node)),
+            _ => {}
+        }
+    }
+    if raises.is_empty() {
+        return Ok(());
+    }
+    raise(node, root, &raises)
 }
 
 /// Decides one change that raises each of these packages.

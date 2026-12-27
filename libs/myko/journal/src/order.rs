@@ -61,6 +61,12 @@ pub const OWNER_NOTE: u8 = 0xff;
 /// After [`OWNER_NOTE`] in the name of a note of the order.
 const ORDER: &[u8] = b"order/";
 
+/// Whether a note with this name holds a part of the order.
+#[must_use]
+pub fn is_order_note(name: &[u8]) -> bool {
+    matches!(name.split_first(), Some((&OWNER_NOTE, rest)) if rest.starts_with(ORDER))
+}
+
 /// The lines one note holds. The last note is written again with each commit
 /// that adds to it, so this bounds what a commit writes for the order.
 const LINES: usize = 32;
@@ -453,11 +459,24 @@ impl<J: Journal> Ordered<J> {
         self.inner
     }
 
-    /// Goes on with `inner`, which is the same storage opened again. What it
-    /// holds is read at the next call.
-    pub fn reopened(&mut self, inner: J) {
-        self.inner = inner;
-        self.is_in_doubt = true;
+    /// Reads the order, when this handle has not. Reading it stores a
+    /// position for each entry that had none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal fails, or its notes do not read.
+    pub fn load(&mut self) -> Result<(), JournalError> {
+        self.settle()
+    }
+
+    /// The position that the next entry gets which has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the order is not read yet.
+    pub fn next(&self) -> Result<Position, JournalError> {
+        self.read(|order| Position::new(order.next))?
+            .ok_or_else(|| failed("a position is 0"))
     }
 
     fn note_unwritten(&mut self, span: usize) {

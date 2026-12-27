@@ -188,6 +188,7 @@ impl Opened {
             let writes = vec![Write {
                 record,
                 preview: None,
+                under: crate::places::Under::Private,
             }];
             let part_of = None;
             let batch = Batch { writes, part_of };

@@ -419,72 +419,53 @@ fn a_power_loss_between_any_two_steps_leaves_entries_and_positions_together() {
     println!("{count} power losses");
 }
 
-/// Each step of a commit fails in turn. The handle that failed, and one that
-/// opens the disk after it, give the entries the positions they were told.
+/// Each step of a commit fails in turn. A handle that opens the disk after
+/// it gives the entries the positions they were told.
 #[test]
 fn a_commit_that_fails_at_any_step_keeps_the_positions_it_gave() {
     let batches = batches();
     let (first, rest) = batches.split_at(3);
     let batch: Vec<Record> = rest.iter().take(2).flatten().cloned().collect();
     let mut steps = 0;
-    for reopens in [false, true] {
-        for fails_at in 0.. {
-            let disk = Noted::of(Vec::new());
-            let mut journal = opened(disk.clone());
-            for batch in first {
-                journal
-                    .commit(batch.clone())
-                    .unwrap_or_else(|error| panic!("{error}"));
-            }
-            let before = order(&journal);
-            let told = journal
-                .stage(&batch)
-                .unwrap_or_else(|error| panic!("{error}"));
-            disk.arm(Some(fails_at));
-            let failed = journal.commit(batch.clone()).is_err();
-            disk.arm(None);
-            if !failed {
-                steps = fails_at;
-                break;
-            }
-            // A redb journal that failed refuses until it is opened again.
-            let stored = disk.now.bytes().clone();
-            let again = RedbJournal::open_backend(Noted::of(stored), Options::default())
-                .unwrap_or_else(|error| panic!("step {fails_at}: {error}"));
-            let mut journal = if reopens {
-                drop(journal);
-                let mut journal = Ordered::new(again);
-                journal
-                    .start()
-                    .unwrap_or_else(|error| panic!("step {fails_at}: {error}"));
-                journal
-            } else {
-                journal.reopened(again);
-                journal
-            };
-            let held = journal
-                .end()
-                .unwrap_or_else(|error| panic!("step {fails_at}: {error}"))
-                .map_or(0, Position::get);
-            if !reopens {
-                // The handle reads the disk at its next call.
-                assert_eq!(held, count(before.len()), "step {fails_at}");
-            }
-            assert_eq!(
-                journal
-                    .stage(&batch)
-                    .unwrap_or_else(|error| panic!("step {fails_at}: {error}")),
-                told,
-                "step {fails_at}"
-            );
+    for fails_at in 0.. {
+        let disk = Noted::of(Vec::new());
+        let mut journal = opened(disk.clone());
+        for batch in first {
             journal
                 .commit(batch.clone())
-                .unwrap_or_else(|error| panic!("step {fails_at}: {error}"));
-            let mut expected = before;
-            expected.extend(batch.iter().map(|record| record.header().id()));
-            assert_eq!(order(&journal), expected, "step {fails_at}");
+                .unwrap_or_else(|error| panic!("{error}"));
         }
+        let mut expected = order(&journal);
+        let told = journal
+            .stage(&batch)
+            .unwrap_or_else(|error| panic!("{error}"));
+        disk.arm(Some(fails_at));
+        let failed = journal.commit(batch.clone()).is_err();
+        disk.arm(None);
+        if !failed {
+            steps = fails_at;
+            break;
+        }
+        // No reader sees a position of a commit that failed.
+        let held = journal.end().unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(held.map_or(0, Position::get), count(expected.len()));
+        // A redb journal that failed refuses until it is opened again.
+        drop(journal);
+        let stored = disk.now.bytes().clone();
+        let mut journal = opened(Noted::of(stored));
+        assert_eq!(
+            journal
+                .stage(&batch)
+                .unwrap_or_else(|error| panic!("step {fails_at}: {error}")),
+            told,
+            "step {fails_at}"
+        );
+        journal
+            .commit(batch.clone())
+            .unwrap_or_else(|error| panic!("step {fails_at}: {error}"));
+        expected.extend(batch.iter().map(|record| record.header().id()));
+        assert_eq!(order(&journal), expected, "step {fails_at}");
     }
     assert!(steps > 3, "a commit has more than {steps} steps");
-    println!("{steps} steps failed, each with and without a new handle");
+    println!("{steps} steps failed");
 }

@@ -334,6 +334,9 @@ pub trait Eventable:
     /// type that is not shared, see [`kind`](super::kind).
     const SHARED_ROOT: Option<&'static str> = None;
 
+    /// Whether no store gets a row of the type, see [`kind`](super::kind).
+    const TRANSIENT: bool = false;
+
     /// Back-compat helper for generic call sites that still expect a function.
     #[must_use]
     fn entity_name_static() -> &'static str {

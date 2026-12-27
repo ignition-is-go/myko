@@ -1,14 +1,17 @@
-//! Undo, history and replay, read from the node's own chain.
+//! Undo, history and replay, read from the journal of the node.
 //!
 //! # The order
 //!
-//! The row id that [`HistoryReplayProvider`] speaks of is the number of an
-//! entry in this node's own chain. One node wrote all of them, one after the
-//! other, so of two entries the one with the greater number is the newer one.
-//! The clock orders nothing. It only answers what the rows were at a time.
+//! The row id that [`HistoryReplayProvider`] speaks of is the position of an
+//! entry in the order in which this node stored its entries: its own under
+//! every root, and those of other nodes. The journal keeps that order, see
+//! [`myko_journal::Position`]. Of two entries the one with the greater
+//! position is the newer one here. The clock orders nothing. It only answers
+//! what the rows were at a time.
 //!
-//! A journal that holds the chain of another node has no such order. Every
-//! call then refuses. [`crate::reversal`] has the rule for several chains.
+//! An undo takes back what its person wrote through this node. What another
+//! node wrote later on the same row is a later edit, as a change of anybody
+//! else is.
 //!
 //! # What is durable
 //!
@@ -52,13 +55,13 @@ use myko::{
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
-    ChainHead, ChainId, Change, Edit, Operation, Origin, Root, Sequence, Subject, TypeName,
+    ChainId, Change, Edit, Operation, Origin, PublicKey, Root, Sequence, Subject, TypeName,
 };
-use myko_journal::{Journal, Record};
+use myko_journal::{Journal, Position, Record, Shelf};
 use myko_node::{Build, Shown, shown_by};
 use serde_json::{Map, Value};
 
-use self::index::{Index, Source, View, Whose, change_of, name_of};
+use self::index::{Index, Source, Taken, View, Whose, change_of, name_of};
 use self::interrupted::Interrupted;
 pub use self::{
     index::user_of,
@@ -89,31 +92,59 @@ fn cache() -> Result<usize, String> {
     }
 }
 
-/// Reads one entry of the node's own chain from the disk.
-trait Chain: Send + Sync {
-    fn at(&self, number: u64) -> Result<Record, String>;
-    /// The other chains the journal holds.
-    fn others(&self) -> Result<usize, String>;
+/// Reads the entries of the journal from the disk.
+trait Entries: Send + Sync {
+    /// The entry at a position.
+    fn at(&self, position: u64) -> Result<Record, String>;
+    /// The position of the entry that came first to a number of a chain.
+    fn position(&self, chain: &ChainId, number: u64) -> Result<u64, String>;
+    /// The key that writes a chain, and the root it sits under.
+    fn opening(&self, chain: &ChainId) -> Result<(PublicKey, Root), String>;
     fn close(&self);
 }
 
-struct Own<J> {
-    chain: ChainId,
+struct OnDisk<J> {
     journal: Stored<J>,
+    /// What the first entry of each chain says. It never changes.
+    openings: Mutex<HashMap<ChainId, (PublicKey, Root)>>,
 }
 
-impl<J: Journal + Send> Chain for Own<J> {
-    fn at(&self, number: u64) -> Result<Record, String> {
-        let at = Sequence::new(number).ok_or("chain numbers start at 1")?;
+impl<J: Journal + Send> Entries for OnDisk<J> {
+    fn at(&self, position: u64) -> Result<Record, String> {
+        let at = Position::new(position).ok_or("positions start at 1")?;
         self.journal
-            .at(&self.chain, at)
+            .at(at)
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("the journal does not give entry {number} of the chain"))
+            .ok_or_else(|| format!("the journal does not give the entry at position {position}"))
     }
 
-    fn others(&self) -> Result<usize, String> {
-        let chains = self.journal.chains().map_err(|error| error.to_string())?;
-        Ok(chains.iter().filter(|chain| **chain != self.chain).count())
+    fn position(&self, chain: &ChainId, number: u64) -> Result<u64, String> {
+        let at = Sequence::new(number).ok_or("chain numbers start at 1")?;
+        self.journal
+            .position_at(chain, at)
+            .map_err(|error| error.to_string())?
+            .map(Position::get)
+            .ok_or_else(|| format!("the journal has no position for entry {number} of {chain}"))
+    }
+
+    fn opening(&self, chain: &ChainId) -> Result<(PublicKey, Root), String> {
+        let mut openings = self
+            .openings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(opening) = openings.get(chain) {
+            return Ok(*opening);
+        }
+        let first = self
+            .journal
+            .first_of(chain)
+            .map_err(|error| error.to_string())?;
+        let opening = first
+            .and_then(|first| first.header().opening())
+            .ok_or_else(|| format!("the journal does not give the first entry of {chain}"))?;
+        openings.insert(*chain, opening);
+        drop(openings);
+        Ok(opening)
     }
 
     fn close(&self) {
@@ -121,7 +152,7 @@ impl<J: Journal + Send> Chain for Own<J> {
     }
 }
 
-/// The history of one store: the index, and the chain it points into.
+/// The history of one store: the index, and the journal it points into.
 ///
 /// The node's thread writes the index. Any thread reads it.
 pub struct History {
@@ -129,9 +160,11 @@ pub struct History {
     path: PathBuf,
     /// The bytes of page cache of the index.
     cache: usize,
-    chain: Box<dyn Chain>,
+    entries: Box<dyn Entries>,
+    /// The chain of the node under its own root, which names the journal.
     id: ChainId,
-    root: Root,
+    /// The key of the node. An entry of another key is another node's.
+    key: PublicKey,
     build: Build,
     /// The major this build defines each package at.
     packages: BTreeMap<&'static str, u32>,
@@ -149,13 +182,10 @@ pub struct History {
 
 #[derive(Default)]
 struct State {
-    /// The last entry in the index.
+    /// The position of the last entry in the index.
     covered: u64,
-    /// The last entry of the chain in the journal.
+    /// The position of the last entry in the journal.
     head: u64,
-    /// Why this journal has no order that the index could follow. Nothing that
-    /// is written here changes that.
-    foreign: Option<String>,
     /// Why the index does not hold what the journal holds.
     failure: Option<String>,
     /// Makes the index again. `None` when no thread does.
@@ -167,7 +197,7 @@ struct State {
 pub struct Opening {
     pub folder: PathBuf,
     pub chain: ChainId,
-    pub root: Root,
+    pub key: PublicKey,
     pub build: Build,
     pub packages: BTreeMap<&'static str, u32>,
     pub forms: Forms,
@@ -175,14 +205,13 @@ pub struct Opening {
 }
 
 impl Opening {
-    /// Opens the history of the chain that `journal` holds up to `newest`.
+    /// Opens the history of what `journal` holds on the disk.
     pub fn open<J: Journal + Send + 'static>(
         self,
         journal: &Grouped<J>,
-        newest: Option<ChainHead>,
     ) -> Result<Arc<History>, String> {
-        let head = newest.map_or(0, |head| head.number.get());
-        History::open(self, journal.stored(), head)
+        let end = journal.end().map_err(|error| error.to_string())?;
+        History::open(self, journal.stored(), end.map_or(0, Position::get))
     }
 }
 
@@ -200,31 +229,23 @@ impl History {
         journal: Stored<J>,
         head: u64,
     ) -> Result<Arc<Self>, String> {
-        let chain = Own {
-            chain: opening.chain,
+        let entries = OnDisk {
             journal,
+            openings: Mutex::default(),
         };
-        let others = chain.others()?;
-        let foreign = (others > 0).then(|| {
-            format!(
-                "the journal holds {others} chain(s) of other nodes, and undo, history and replay \
-                 read one chain"
-            )
-        });
         let history = Arc::new(Self {
             index: RwLock::new(None),
             path: opening.folder.join(INDEX_FILE),
             cache: cache()?,
-            chain: Box::new(chain),
+            entries: Box::new(entries),
             id: opening.chain,
-            root: opening.root,
+            key: opening.key,
             build: opening.build,
             packages: opening.packages,
             forms: opening.forms,
             host: opening.host,
             state: Mutex::new(State {
                 head,
-                foreign,
                 ..State::default()
             }),
             moved: Condvar::new(),
@@ -298,10 +319,34 @@ impl History {
         let covered = index.head()?.map_or(0, |(_, covered, _)| covered);
         let records = (covered.saturating_add(1)..=head)
             .take(STEP)
-            .map(|number| self.record(number))
-            .collect::<Result<Vec<_>, _>>()?;
-        index.take(&self.root, &records)?;
+            .map(|number| Ok((number, self.record(number)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        self.take(index, &records)?;
         Ok(!records.is_empty())
+    }
+
+    /// Puts `records` into `index`, each with its position.
+    fn take(&self, index: &mut Index, records: &[(u64, Record)]) -> Result<(), String> {
+        let taken = records
+            .iter()
+            .map(|(at, record)| {
+                let (key, root) = self.entries.opening(&record.header().chain())?;
+                Ok(Taken {
+                    at: *at,
+                    root,
+                    is_own: key == self.key,
+                    record,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        index.take(&self.id, &taken, &|chain, number| {
+            self.entries.position(chain, number)
+        })
+    }
+
+    /// The root that the chain of `record` sits under.
+    fn root_of(&self, record: &Record) -> Result<Root, String> {
+        Ok(self.entries.opening(&record.header().chain())?.1)
     }
 
     /// Has the index made again on a thread of its own, unless one does. Every
@@ -400,9 +445,9 @@ impl History {
         drop(self.unreadable.set(Box::new(then)));
     }
 
-    /// Entry `number` of the chain.
+    /// The entry at position `number`.
     fn record(&self, number: u64) -> Result<Record, String> {
-        self.chain.at(number).inspect_err(|_| {
+        self.entries.at(number).inspect_err(|_| {
             if let Some(unreadable) = self.unreadable.get() {
                 unreadable();
             }
@@ -441,33 +486,40 @@ impl History {
         self.index.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes in `records`, which the journal has just stored and which end at
-    /// entry `head`. When the index cannot, it is made again. A commit can hold
-    /// entries of other nodes too, and the index has none of those.
-    pub(crate) fn stored(self: &Arc<Self>, mut records: Vec<Record>, head: u64) {
-        records.retain(|record| record.header().chain() == self.id);
-        if records.is_empty() {
-            return;
-        }
+    /// Takes in `records`, which the journal has just stored, each with its
+    /// position. When the index cannot, it is made again.
+    ///
+    /// A commit can hold an entry once more that has its position from
+    /// before, on another shelf. The index has that one.
+    pub(crate) fn stored(self: &Arc<Self>, records: Vec<(Position, Record)>) {
         let next = {
+            let state = self.lock();
+            state.head.saturating_add(1)
+        };
+        let records: Vec<(u64, Record)> = records
+            .into_iter()
+            .map(|(at, record)| (at.get(), record))
+            .filter(|(at, _)| *at >= next)
+            .collect();
+        let Some(head) = records.last().map(|(at, _)| *at) else {
+            return;
+        };
+        let covered = {
             let mut state = self.lock();
             state.head = head;
             if state.failure.is_some() {
                 return;
             }
-            state.covered.saturating_add(1)
+            state.covered
         };
         let (taken, _) = index::guarded(|| {
-            if records
-                .first()
-                .is_none_or(|record| record.number().get() != next)
+            let follow = (covered.saturating_add(1)..).zip(&records);
+            if covered.saturating_add(1) != next || follow.clone().any(|(at, (is, _))| at != *is)
             {
-                return Err(index::fault(format!("it ends before entry {next}")));
+                return Err(index::fault(format!("it ends at entry {covered}")));
             }
-            self.index_mut()
-                .as_mut()
-                .ok_or(CLOSED)?
-                .take(&self.root, &records)
+            let mut index = self.index_mut();
+            self.take(index.as_mut().ok_or(CLOSED)?, &records)
         });
         match taken {
             Ok(()) => self.lock().covered = head,
@@ -484,7 +536,7 @@ impl History {
         user: &str,
     ) -> Result<Option<bool>, String> {
         let whose = Whose { transaction, user };
-        let found = self.checked(|| self.view_of_own_chain()?.transaction(whose))?;
+        let found = self.checked(|| self.view()?.transaction(whose))?;
         Ok(found.map(|(_, end)| end.is_some()))
     }
 
@@ -496,7 +548,7 @@ impl History {
         id: &str,
     ) -> Result<Option<String>, String> {
         self.checked(|| {
-            let last = self.view_of_own_chain()?.newest(ty, id, u64::MAX)?;
+            let last = self.view()?.newest(ty, id, u64::MAX)?;
             Ok(last.map(|place| place.user))
         })
     }
@@ -525,19 +577,11 @@ impl History {
             tracing::warn!(%error, "the next open reads part of the history index again");
         }
         done(LetGo::Index);
-        self.chain.close();
+        self.entries.close();
         done(LetGo::Journal);
     }
 
     fn view(&self) -> Result<View, String> {
-        if let Some(foreign) = &self.lock().foreign {
-            return Err(format!("history is not available: {foreign}"));
-        }
-        self.view_of_own_chain()
-    }
-
-    /// As [`Self::view`], for what the node's own chain alone decides.
-    fn view_of_own_chain(&self) -> Result<View, String> {
         if let Some(failure) = &self.lock().failure {
             return Err(format!("history is not available: {failure}"));
         }
@@ -679,15 +723,19 @@ impl Reading<'_> {
                 }
             }
             Source::All(numbers) => {
-                let records = numbers
+                let mut records = numbers
                     .into_iter()
                     .map(|number| self.record(number))
                     .collect::<Result<Vec<_>, _>>()?;
+                // An entry of another node that is set aside changes no row.
+                records.retain(|record| record.shelf == Shelf::Accepted);
+                let Some(first) = records.first() else {
+                    return Ok(values);
+                };
+                let root = self.history.root_of(first)?;
                 let subject = Subject::Entity(id.into());
                 let majors = self.view.majors(&ty.package)?.into_keys().collect();
-                for (field, shown) in
-                    shown_by(self.history.root, ty, &subject, &records, ty.major, &majors)
-                {
+                for (field, shown) in shown_by(root, ty, &subject, &records, ty.major, &majors) {
                     let (value, major) = match shown {
                         Shown::Value(value) => (value, ty.major),
                         Shown::Older { value, major } => (value, major),

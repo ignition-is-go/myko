@@ -15,7 +15,7 @@ mod order;
 pub use conformance::{conformance, order_conformance};
 pub use memory::{Failure, MemoryJournal};
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, SignedHeader, Starts};
-pub use order::{OWNER_NOTE, Ordered, Placed, Position};
+pub use order::{OWNER_NOTE, Ordered, Placed, Position, is_order_note};
 
 /// Where a stored entry stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
