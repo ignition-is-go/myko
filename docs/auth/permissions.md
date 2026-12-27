@@ -500,6 +500,11 @@ and no frame when the hidden history grows.
 - `committed_history_event()`, `replay_store()` and the history provider of the
   server give everything. Code that answers a caller from them has to judge.
 
+`ExportEntityTree` with `as_of` exports rows of the past. Each one is judged
+like a history: by the row as it is stored now, or as it was last stored. Where
+the row sat at that time gives no right. A deleted row costs one look at the
+history.
+
 The stock policy has no scope for `EntityHistory`, since it serves every type.
 `ScopedAuthorizer` refuses it to everybody. An application that offers it does
 so through its own policy.

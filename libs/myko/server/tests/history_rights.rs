@@ -17,7 +17,7 @@ use myko::{
     core::capability::HistoryReading as _,
     prelude::Eventable,
     query::EntityHistory,
-    report::ReportContext,
+    report::{ExportEntityTree, ReportContext},
     request::RequestContext,
     server::HistoryEntityKey,
     wire::{
@@ -464,5 +464,45 @@ async fn a_page_that_a_report_reads_is_judged() -> TestResult {
     }
     let system = report_of(&t, "alice")?.as_system("the report shows a count of its own");
     assert_eq!(system.entity_history_page(&key, &first)?.total_count, 1);
+    Ok(())
+}
+
+/// The ids of the tree under `a` as it was after the event `until`.
+fn tree(t: &Test, who: &str, until: i64) -> TestResult<Vec<String>> {
+    let export = ExportEntityTree {
+        root_type: "RlProject".into(),
+        root_id: "a".into(),
+        as_of: Some(until.to_string().into()),
+    };
+    let rows = export.try_export(&report_of(t, who)?, &[])?;
+    let mut ids: Vec<_> = rows
+        .iter()
+        .map(|row| row.data["id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// A row of the past goes to who may read it now, wherever it sat then.
+#[tokio::test]
+async fn a_tree_of_the_past_is_judged_by_the_rights_of_now() -> TestResult {
+    let t = start().await?;
+    let start = 6;
+    assert_eq!(tree(&t, "alice", start)?, ["a", "a1", "a2", "a3"]);
+    assert!(tree(&t, "bob", start).is_err());
+
+    t.take_away(&scene("a1", "a", "a1"))?;
+    assert_eq!(tree(&t, "alice", start)?, ["a", "a1", "a2", "a3"]);
+
+    t.put(&scene("a2", "b", "a2"))?;
+    assert!(tree(&t, "alice", start).is_err(), "a row that is in b now");
+    assert_eq!(tree(&t, "admin", start)?, ["a", "a1", "a2", "a3"]);
+    assert_eq!(tree(&t, "alice", start + 2)?, ["a", "a3"]);
+
+    t.take_away(&scene("a2", "b", "a2"))?;
+    assert!(
+        tree(&t, "alice", start).is_err(),
+        "a row that was in b last"
+    );
     Ok(())
 }

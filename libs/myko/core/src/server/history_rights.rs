@@ -211,6 +211,27 @@ impl HistoryReader {
         known && newest.as_ref().is_some_and(allows) && stored.iter().all(allows)
     }
 
+    /// Whether the caller may read the row: as it is stored, or as it was
+    /// last stored when it is gone.
+    ///
+    /// # Errors
+    ///
+    /// The error of the history, which is asked only for a row that is gone.
+    pub(crate) fn in_reach(&self, read: &mut ReadAccess) -> Result<bool, String> {
+        if !self.is_judged(read) {
+            return Ok(true);
+        }
+        if let Some(allowed) = self.stored_in_reach(read) {
+            return Ok(allowed);
+        }
+        let newest = QueryWindow {
+            offset: 0,
+            limit: 1,
+        };
+        let loaded = self.load(&newest, read)?;
+        Ok(loaded.page.total_count > 0 && self.allows(&loaded, read))
+    }
+
     /// `None` when the row is not stored.
     fn stored_in_reach(&self, read: &mut ReadAccess) -> Option<bool> {
         let stored = read.read_whole(&self.registry, |whole, _| self.stored(whole));
