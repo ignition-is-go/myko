@@ -196,10 +196,14 @@ struct Tally {
     handed: u64,
     lent: u64,
     crossed: u64,
+    /// The removals that a receipt named and that were not held.
+    unheld: u64,
     /// The replies that a source gave without being asked and that were taken.
     went_on: u64,
     /// Replies that something else came in between of, once for each time.
     sliced: u64,
+    /// Walks that ended `Through`, after which one more brought nothing.
+    through: u64,
     unknown: u64,
     messages: u64,
     decided: u64,
@@ -248,6 +252,8 @@ impl Tally {
             (&mut self.crossed, other.crossed),
             (&mut self.went_on, other.went_on),
             (&mut self.sliced, other.sliced),
+            (&mut self.through, other.through),
+            (&mut self.unheld, other.unheld),
             (&mut self.unknown, other.unknown),
             (&mut self.messages, other.messages),
             (&mut self.decided, other.decided),
@@ -1731,6 +1737,57 @@ impl History {
         })
     }
 
+    /// Fails when a receipt that counts at `who` names a removal, and `who`
+    /// neither holds the removal nor names it as a gap.
+    fn check_removals(&self, who: Who, tally: &mut Tally) -> Outcome {
+        let node = self.w.mesh.node(who)?;
+        let gaps = node.gaps(&self.w.project, &Part::All)?;
+        if gaps.contains(&Gap::Stopped) {
+            return Ok(());
+        }
+        for record in node.journal().records() {
+            let header = record.header();
+            if self.roots.get(&header.chain()) != Some(&self.w.project) {
+                continue;
+            }
+            let Delivery::Full(entry) = record.delivery() else {
+                continue;
+            };
+            let Some(Content::Receipt(receipt)) = content_of(entry) else {
+                continue;
+            };
+            let standing = node.standing_of(&header.id())?;
+            if standing.is_none_or(|it| it.verdict != Verdict::Accepted) {
+                continue;
+            }
+            for removal in receipt.removals() {
+                // NOTE(ts): a signer names each header that it cannot read, since
+                // it may be a removal. When it is none, a source may say so.
+                let is_removal = match self.made.get(removal).and_then(content_of) {
+                    Some(Content::Statement(statement)) => {
+                        matches!(*statement, Statement::Removal(_))
+                    }
+                    Some(Content::Through(through)) => {
+                        matches!(through.statement, Statement::Removal(_))
+                    }
+                    _ => false,
+                };
+                if !is_removal || node.journal().entry(removal)?.is_some() {
+                    continue;
+                }
+                if !gaps.contains(&Gap::Removal(*removal)) {
+                    let receipt = header.id();
+                    return Err(format!(
+                        "{who:?} lacks {removal}, which {receipt} names, and says {gaps:?}"
+                    )
+                    .into());
+                }
+                tally.unheld = tally.unheld.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
     /// Fails when `who` says an answer is complete and holds a header that
     /// hides a change of it.
     fn check_claims(&self, who: Who) -> Outcome {
@@ -2156,11 +2213,55 @@ impl History {
             // It went on behind the chain of what it was given and cannot
             // take. The next one begins at the start, so it brings all.
             tally.broken_off = tally.broken_off.saturating_add(1);
+            self.is_told_of_a_break(from, to)?;
             if self.walk_once(from, to, most, room, tally)? {
                 return Err(format!("{to:?} is broken off twice by {from:?}").into());
             }
         }
         Ok(())
+    }
+
+    /// Fails unless `to` names a gap in what it wants, and its next walk from
+    /// `from` begins at the start.
+    fn is_told_of_a_break(&self, from: Who, to: Who) -> Outcome {
+        let project = self.w.project;
+        let source = self.w.mesh.node(from)?.key();
+        let node = self.w.mesh.node(to)?;
+        let mut is_named = false;
+        for part in node.wants(&project)? {
+            is_named |= !node.gaps(&project, part)?.is_empty();
+        }
+        if !is_named {
+            return Err(format!("{to:?} is broken off by {from:?} and names no gap").into());
+        }
+        let mut next = node.walk_within(project, source, HONEST)?;
+        let ask = node.ask(&mut next, usize::MAX)?.ok_or("no ask")?;
+        let is_at_the_start = matches!(Ask::decode(&ask)?, Ask::Entries { after: None, .. });
+        if next.is_resumed() || !is_at_the_start {
+            return Err(format!("{to:?} goes on behind what {from:?} broke off at").into());
+        }
+        Ok(())
+    }
+
+    /// Fails when one more walk brings anything. Nothing happened since the last
+    /// one ended `Through`, so that one passed over what this one brings.
+    fn is_through(&mut self, from: Who, to: Who, tally: &mut Tally) -> Outcome {
+        let had = self.w.mesh.node(to)?.journal().records().count();
+        let had = (had, full(&self.w, to)?);
+        let project = self.w.project;
+        self.w.mesh.walk(from, to, project)?;
+        let has = self.w.mesh.node(to)?.journal().records().count();
+        let has = (has, full(&self.w, to)?);
+        tally.through = tally.through.saturating_add(1);
+        if had == has {
+            return Ok(());
+        }
+        let more: Vec<_> = has.1.difference(&had.1).collect();
+        Err(format!(
+            "{to:?} was through with {from:?}, which had {} entries more, and {more:?} whole",
+            has.0.saturating_sub(had.0)
+        )
+        .into())
     }
 
     /// Answers whether it went on where an earlier one was and was broken off.
@@ -2210,6 +2311,9 @@ impl History {
             // It says so of the time when an earlier walk began its pass.
             tally.resumed = tally.resumed.saturating_add(1);
             return self.walk_once(from, to, most, room, tally);
+        }
+        if walk.end() == Some(End::Through) && !walk.is_resumed() && most == WHOLE {
+            self.is_through(from, to, tally)?;
         }
         if !walk.is_done() {
             tally.cut_walks = tally.cut_walks.saturating_add(1);
@@ -2297,6 +2401,7 @@ impl History {
             }
             self.check_given(from, to, &had, &may)?;
             self.check_claims(to)?;
+            self.check_removals(to, tally)?;
             self.check_decisions(to)?;
             tally.crossed = tally.crossed.saturating_add(1);
             // A run is left when the two do not find the same next ask.
@@ -2457,6 +2562,7 @@ impl History {
             }
             self.check_given(from, to, &had, &may)?;
             self.check_claims(to)?;
+            self.check_removals(to, tally)?;
             self.check_decisions(to)?;
         }
         Ok(())
@@ -3018,6 +3124,8 @@ fn every_node_holds_and_answers_what_its_scope_covers() -> Outcome {
         ("sign-outs", tally.signed_out),
         ("second entries of a browser", tally.twins),
         ("replies in more than one slice", tally.sliced),
+        ("walks that ended through and left nothing", tally.through),
+        ("removals named and not held", tally.unheld),
     ] {
         assert!(count > 0 || histories < DEFAULT_HISTORIES, "no {name}");
     }

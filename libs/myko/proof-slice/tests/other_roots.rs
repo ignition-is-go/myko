@@ -23,8 +23,8 @@ use myko_entry::{
 use myko_journal::Record;
 use myko_node::{Lapse, Standing, Verdict};
 use myko_proof_slice::{
-    EVERY_ROLE, Outcome, Who, World, head_of,
-    plain::{Plain, plain},
+    EVERY_ROLE, Outcome, Who, World, head_of, note,
+    plain::{Plain, plain_with},
     relaxed,
 };
 
@@ -104,7 +104,11 @@ impl Case {
                 Some(expected)
             );
             let disk = self.w.mesh.snapshot(who)?;
-            let answers = plain(disk.records().map(Record::durable), self.w.mesh.now());
+            let answers = plain_with(
+                disk.records().map(Record::durable),
+                self.w.mesh.now(),
+                std::slice::from_ref(self.w.mesh.provider()),
+            );
             assert_eq!(answers.get(&id), Some(&plainly));
         }
         Ok(())
@@ -273,6 +277,30 @@ fn a_removal_of_an_entry_of_another_root_waits_for_it() -> Outcome {
     c.give(&[&removal])?;
     c.stands(
         &l.write,
+        &standing(Verdict::Accepted, true, Some(&c.far)),
+        Plain::ForNow,
+    )
+}
+
+/// A voter of the owner removes an entry of another root. Under the owner's
+/// root that is an entry which is not held, and it may state a sign-in once
+/// more. So a write in the browser names it as what it lacks, also at a node
+/// that holds it elsewhere.
+#[test]
+fn a_removal_of_an_entry_of_another_root_may_end_a_sign_in() -> Outcome {
+    let mut c = case()?;
+    let [edge, voter, _] = c.voters;
+    let (home, project) = (Root::Principal(c.w.owner), c.w.project);
+    let session = c.w.mesh.session(edge, c.w.owner, &[(project, note())])?;
+    let write =
+        c.w.mesh
+            .session_write(&session, project, &relaxed("x", "title", b"1")?)?;
+    c.give(&[&session.statement, &write])?;
+    let removal = removal(&c.far, Vec::new())?;
+    let removal = c.w.mesh.forge_content(voter, home, &removal)?;
+    c.give(&[&removal])?;
+    c.stands(
+        &write,
         &standing(Verdict::Accepted, true, Some(&c.far)),
         Plain::ForNow,
     )

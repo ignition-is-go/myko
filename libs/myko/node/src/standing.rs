@@ -68,6 +68,7 @@
 //! | what a browser sign-in rests on: the session, the login, the page, the keys, and the grant it was made for | the statement is of this root or of the root of the owner, whom this root names. Any other is refused, and `Engine::elsewhere` has a walk take that as waiting | it is permitted there |
 //! | the chains of the key of a sign-in | a write here in that sign-in is permitted | whether one of them forks, whatever its root |
 //! | the ends of a sign-in | a write here in it is permitted | what the root of the owner says of it |
+//! | [`session::awaited`], what an end of a sign-in removes | the entry is of the root of the owner | whether it may state the sign-in again |
 //! | an acceptance | its signer is a voter of the owner | the offer is permitted here |
 //! | a removal | what it removes is permitted here | the list of who said it |
 //! | `reach`, the head that a removal or a receipt names | the entry is of the root of the chain | whether the chain leads there |

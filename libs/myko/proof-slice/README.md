@@ -808,7 +808,7 @@ What moved out goes on costing its changes. A build that does not know what plac
 
 **How a walk ends.** From a source that holds something the asker lacks and may read, each walk that begins at the start brings it, however small the room. A reply holds at least one entry, or says something of at least one header. `Walk::end` says why a walk is over.
 
-- `Through`: the source was asked for all that was lacking when the last pass over it began. `Node::missing` names what it did not give.
+- `Through`: the source was asked for all that was lacking when the last pass over it began. `Node::missing` names what it did not give. A source passes a chain over without a word until something it holds names the signer. That can come to it after it went past, as a sign-in does to what was written in it. So when a pass brought the name of a signer and nothing of its chain, one more pass follows (measured, `tests/walk_slices.rs`). That costs a second look at the root in the first walk that brings a signer who wrote nothing there yet.
 - `Refused`: the source answers nothing of the root.
 - `BrokenOff`: the node went past something that it did not take and was not given again, or it was told to copy nothing more. No fault of the source shows.
 - `RoomTooSmall`: what the source gave did not fit in the room for what may change nothing here. No fault of the source shows. The end names the room to walk with next. That is at least twice what there was, so a few walks find the one that would do. Until then `Node::gaps` has `Gap::NoRoom` beside any other gap. It is no gap by itself, since anyone can give what nothing speaks for, and that must make no complete answer unsure.
@@ -2112,6 +2112,10 @@ Rows S618 to S624 came when the walks that tell nothing of another root, offers 
 | S623 | myko-node | A header of a browser whose sign-in ended is left out, and is a gap before | `a_header_of_a_browser_that_is_signed_out_is_left_out` (`tests/walk_sign_ins.rs`) |
 | S624 | myko-journal-redb | A journal from before browser sign-in is refused by name | `a_journal_of_an_older_layout_is_refused_by_name_and_left_as_it_was` (`node-store/tests/refused_files.rs`) |
 | S625 | myko-node | What a browser wrote is from somebody else than the node, also once the node migrated it | `what_a_browser_wrote_is_not_from_the_node_it_signed_in_at` (`tests/levels.rs`) |
+| S626 | myko-node | A walk is `Through` only after a pass that began with the name of each signer whose chain it gave nothing of | `a_sign_in_that_begins_or_ends_between_two_slices_leaves_nothing_out_unsaid` (`tests/walk_slices.rs`) |
+| S627 | myko-node | What an end of a sign-in removes is looked up under the root of the owner | `a_removal_of_an_entry_of_another_root_may_end_a_sign_in` (`tests/other_roots.rs`) |
+| S628 | myko-node-store | An undo whose sign-in ends on the way names the entries that it wrote | `an_undo_whose_session_ends_on_the_way_says_what_it_wrote` (`tests/undo.rs`) |
+| S629 | myko-node-store | A row that a browser wrote is raised with its type, and one that nothing raises stays | `a_row_of_a_browser_comes_along_to_a_later_major` (`node-store/tests/browser_rows.rs`) |
 
 These 34 rules were broken alone against the code after that, and each made a rule test in `tests/sessions.rs` fail (measured). Eight passed at first, and a test was added for each. The last row was found by a random history and not by a test.
 

@@ -150,8 +150,8 @@ use std::{
 
 use myko_entry::{
     Bookmark, ChainHead, ChainId, Change, Content, EntityRef, EntryId, Extent, Malformed, Part,
-    PublicKey, Root, RuleSet, Scope, Sequence, Signer, Spots, Statement, Subject, Told, TypeName,
-    decode_labels,
+    PublicKey, Root, RuleSet, Scope, Sequence, Signer, Spots, Starts, Statement, Subject, Told,
+    TypeName, decode_labels,
 };
 use myko_journal::{Journal, JournalError, Note, NoteEdit};
 pub use run::Onward;
@@ -494,6 +494,11 @@ pub struct Walk {
     /// The chains that counted when the pass began, with an entry that lacks
     /// the one before it.
     apart: BTreeSet<ChainId>,
+    /// How many keys counted here when the pass began, and in which start of
+    /// this node. After another start they are in another order.
+    names: (Starts, usize),
+    /// The chains that the source gave something of in this pass.
+    heard: BTreeSet<ChainId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

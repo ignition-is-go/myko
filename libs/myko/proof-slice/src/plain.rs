@@ -1193,7 +1193,8 @@ impl<'p> Set<'p> {
             on.extend([proof.page, proof.login, proof.keys]);
         }
         let mut found: BTreeSet<EntryId> = BTreeSet::new();
-        if let Some(began) = self.all.get(&session)
+        if let Some(owner) = self.owner(one.root)
+            && let Some(began) = self.held(session, Root::Principal(owner))
             && let Some(Statement::Session(begun)) = began.says.as_ref().and_then(states)
         {
             on.extend([begun.terms.page, begun.terms.login, begun.keys]);
@@ -1209,14 +1210,16 @@ impl<'p> Set<'p> {
         found
     }
 
-    /// Whether some entry in the set, wherever it lies, withdraws this
-    /// statement, or would once a voter accepts its proof. One that needs a
+    /// Whether some entry in the set, wherever it lies in its chain, withdraws
+    /// this statement of how the signer of `judged` signed in, or would once a
+    /// voter accepts its proof. One that needs a
     /// voter does not stand in the way of another withdrawal.
     fn is_withdrawn(&self, id: EntryId, judged: &One) -> bool {
         !self.withdrawals(id, judged).is_empty()
     }
 
     fn withdrawals(&self, id: EntryId, judged: &One) -> Vec<&One> {
+        let home = self.owner(judged.root).map(Root::Principal);
         let counts = |one: &&One| {
             let waits = || {
                 self.owner(one.root)
@@ -1226,7 +1229,7 @@ impl<'p> Set<'p> {
         };
         self.all
             .values()
-            .filter(|one| withdraws(one) == Some(id))
+            .filter(|one| Some(one.root) == home && withdraws(one) == Some(id))
             .filter(counts)
             .collect()
     }
@@ -1251,7 +1254,7 @@ impl<'p> Set<'p> {
             return false;
         };
         let is_good = |id: EntryId| {
-            self.all.get(&id).is_some_and(|on| self.in_force(on))
+            self.held(id, home).is_some_and(|on| self.in_force(on))
                 && self.statement(home, id).is_some()
                 && self.removals(home, id).is_empty()
         };
@@ -1363,7 +1366,8 @@ impl<'p> Set<'p> {
             ..Cuts::default()
         };
         for (with, since) in self.ended_with(home, id) {
-            self.cut_by(one, with, (since, Listed::End), voters_hide, &mut cuts);
+            let list = (since, Listed::End);
+            self.cut_by(one, (home, with), list, voters_hide, &mut cuts);
         }
         if self.is_copied(session.terms.key) {
             if self.a_voter_named(one) {
@@ -1373,7 +1377,7 @@ impl<'p> Set<'p> {
             }
         }
         for on in [id, session.terms.page, session.terms.login, session.keys] {
-            if !self.all.get(&on).is_some_and(|on| self.in_force(on)) {
+            if !self.held(on, home).is_some_and(|on| self.in_force(on)) {
                 cuts.lapses.push(ends_hide);
             }
         }
@@ -1390,25 +1394,23 @@ impl<'p> Set<'p> {
         })
     }
 
-    /// Adds what the removals of the statement `removed` cut of the entry.
+    /// Adds what the removals of the statement `removed` under `home` cut of the
+    /// entry.
     ///
     /// `since` is the entry of somebody else that let the removals reach it.
     fn cut_by(
         &self,
         one: &One,
-        removed: EntryId,
+        (home, removed): (Root, EntryId),
         (since, list): (Option<&One>, Listed),
         voters_hide: bool,
         cuts: &mut Cuts,
     ) {
-        let (Some(owner), Some(stated)) = (self.owner(one.root), self.all.get(&removed)) else {
+        let Some(owner) = self.owner(one.root) else {
             return;
         };
-        let lent = matches!(
-            self.statement(stated.root, removed),
-            Some(Statement::Lending(_))
-        );
-        for (signed, removal) in self.removals(stated.root, removed) {
+        let lent = matches!(self.statement(home, removed), Some(Statement::Lending(_)));
+        for (signed, removal) in self.removals(home, removed) {
             // Whose word cuts what lies past the entry it names, though a
             // receipt covers it.
             let by_a_node = matches!(signed.says, Some(Content::Statement(_)));
@@ -1452,13 +1454,13 @@ impl<'p> Set<'p> {
         for removed in std::iter::once(under).chain(removed) {
             self.cut_by(
                 one,
-                removed,
+                (home, removed),
                 (None, Listed::Removal),
                 voters_hide,
                 &mut cuts,
             );
         }
-        if !self.all.get(&under).is_some_and(|it| self.in_force(it)) {
+        if !self.held(under, home).is_some_and(|it| self.in_force(it)) {
             cuts.lapses.push(voters_hide);
         }
         // Without an acceptance that counts no date helps, so that is asked
@@ -1551,11 +1553,10 @@ impl<'p> Set<'p> {
 
     /// Whether the entry states the session again, or may.
     fn may_state_it(&self, home: Root, on: EntryId, session: &myko_entry::Session) -> bool {
-        self.all.get(&on).is_none_or(|on| {
-            on.root == home
-                && (Self::is_hidden(on)
-                    || matches!(on.says.as_ref().and_then(states),
-                        Some(Statement::Session(other)) if other.terms == session.terms))
+        self.held(on, home).is_none_or(|on| {
+            Self::is_hidden(on)
+                || matches!(on.says.as_ref().and_then(states),
+                    Some(Statement::Session(other)) if other.terms == session.terms)
         })
     }
 
@@ -1591,7 +1592,7 @@ impl<'p> Set<'p> {
                     return waits;
                 }
                 self.may_state_it(home, on, session)
-                    && self.all.get(&on).is_none_or(|on| {
+                    && self.held(on, home).is_none_or(|on| {
                         self.may_yet_link(on) && (waits || !self.linked.contains(&on.id))
                     })
             })
@@ -1619,7 +1620,7 @@ impl<'p> Set<'p> {
             && self.now <= session.terms.not_after
             && [id, session.terms.page, session.terms.login, session.keys]
                 .iter()
-                .all(|on| self.all.get(on).is_some_and(|on| self.in_force(on)))
+                .all(|on| self.held(*on, home).is_some_and(|on| self.in_force(on)))
     }
 
     /// Whether an entry of this key could speak for `principal`: it is a
@@ -1809,7 +1810,9 @@ impl<'p> Set<'p> {
                             })
                             || person.is_none()
                                 && (session.terms.key == one.key
-                                    || self.all.get(&removed).is_some_and(|by| by.key == one.key))
+                                    || self
+                                        .held(removed, one.root)
+                                        .is_some_and(|by| by.key == one.key))
                     }
                     Some(_) => speaks(owner),
                 }

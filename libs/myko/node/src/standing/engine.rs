@@ -145,6 +145,9 @@ struct Facts {
     /// The founding of each root.
     roots: BTreeMap<Root, EntryId>,
     keys: BTreeSet<(Root, PublicKey)>,
+    /// Each key that came to count, in the order in which it did, with the root
+    /// that names it. The key of a session counts under every root.
+    names: Vec<(Option<Root>, PublicKey)>,
     nodes: BTreeSet<(Root, NodeId)>,
     /// The roots where a grant or a login names a principal.
     naming: BTreeMap<PrincipalId, BTreeSet<Root>>,
@@ -439,6 +442,7 @@ impl Facts {
     fn name_key(&mut self, root: Root, key: PublicKey, changed: &mut Vec<Asked>) {
         if self.keys.insert((root, key)) {
             changed.push(Asked::Key(root, key));
+            self.names.push((Some(root), key));
             // A lender's statements were in the chain before its name was.
             let chain = ChainId::of(&key, &root);
             if self.tops.contains_key(&chain) {
@@ -695,7 +699,11 @@ impl Facts {
                 .or_default()
                 .insert(session.terms.key);
         }
-        self.keyed.entry(session.terms.key).or_default().insert(id);
+        let stated = self.keyed.entry(session.terms.key).or_default();
+        if stated.is_empty() {
+            self.names.push((None, session.terms.key));
+        }
+        stated.insert(id);
         for (root, chain) in self.signed.get(&session.terms.key).into_iter().flatten() {
             self.read_chains.entry(*root).or_default().insert(*chain);
         }
@@ -1083,6 +1091,27 @@ impl Engine {
             .read_chains
             .get(root)
             .is_some_and(|chains| chains.contains(chain))
+    }
+
+    /// How many keys came to count so far, under all roots.
+    pub(crate) const fn named_so_far(&self) -> usize {
+        self.facts.names.len()
+    }
+
+    /// The chains under `root` of the keys that came to count since there were
+    /// `before` of them, whether or not anything of them is held. The nodes of
+    /// the owner are not among them. They count for whoever has the foundings,
+    /// and nobody answers for a root without those.
+    pub(crate) fn named_since(
+        &self,
+        root: Root,
+        before: usize,
+    ) -> impl Iterator<Item = ChainId> + '_ {
+        let new = self.facts.names.get(before..).unwrap_or_default().iter();
+        new.filter(move |(under, key)| {
+            under.is_none_or(|under| under == root) && !self.lists(&root, key)
+        })
+        .map(move |(_, key)| ChainId::of(key, &root))
     }
 
     /// The furthest head of `chain` that `signer` named below the fork of its

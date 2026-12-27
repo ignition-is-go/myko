@@ -33,7 +33,9 @@ anyhow.workspace = true
 dashmap.workspace = true
 myko-auth.workspace = true
 myko-permissions = { workspace = true, features = ["server"] }
+myko-proof-slice = { path = "../proof-slice" }
 myko-server.workspace = true
+myko-sign-in.workspace = true
 # Exact, as in `myko-journal-redb`, whose files a test changes.
 redb = "=4.6.0"
 # `#[myko_item]` derives name the crate.

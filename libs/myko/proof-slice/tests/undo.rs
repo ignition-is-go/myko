@@ -7,7 +7,9 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -19,8 +21,11 @@ use myko_entry::{
     RecordVersion, Removal, Removed, Right, Root, Scope, Seen, SessionTerms, SignInPage,
     Signer as _, SignsInFor, Statement, Subject, TypeName, Undoes, WallTime,
 };
-use myko_journal::Shelf;
-use myko_node::{Awaiting, Draft, Lapse, Refusal as Refused, Shown, Verdict, WriteError};
+use myko_journal::{Journal as _, Shelf};
+use myko_node::{
+    Awaiting, Build, Clock, Draft, Entropy, Env, Identity, Lapse, Node, Refusal as Refused, Shown,
+    Verdict, WriteError,
+};
 use myko_node_store::reversal::{
     Asked, Did, Doer, Done, Histories, Older, Parts, Refusal, UndoRefused, Undone, done_by, undo,
 };
@@ -2295,5 +2300,123 @@ fn no_undo_takes_away_what_another_person_wrote() -> Outcome {
     }
     let shown: Vec<_> = failures.iter().take(5).collect();
     assert!(failures.is_empty(), "{} failed: {shown:#?}", failures.len());
+    Ok(())
+}
+
+/// A whole second at which a session is over.
+const OVER: u64 = NOW + LONGEST + 1000;
+
+/// A clock that says a session is over once it was read so many times.
+struct Ticks {
+    left: Rc<Cell<u64>>,
+}
+
+impl Clock for Ticks {
+    fn now(&self) -> WallTime {
+        let left = self.left.get();
+        self.left.set(left.saturating_sub(1));
+        WallTime(if left == 0 { OVER } else { NOW })
+    }
+}
+
+struct Salts(u64);
+
+impl Entropy for Salts {
+    fn fill(&mut self, into: &mut [u8]) {
+        self.0 = self.0.wrapping_add(1);
+        for (byte, from) in into.iter_mut().zip(self.0.to_be_bytes().iter().cycle()) {
+            *byte = *from;
+        }
+    }
+}
+
+/// The time of a session runs out at each moment of an undo of three rows. The
+/// person is told that nothing was written only when nothing was, and else
+/// which changes were. In the next session they undo what is left.
+#[test]
+fn an_undo_whose_session_ends_on_the_way_says_what_it_wrote() -> Outcome {
+    let rows = ["n", "m", "o"];
+    let mut seen = BTreeSet::new();
+    for reads in 0.. {
+        let mut town = Town::new()?;
+        let tab = town.sign_in("tab", 0, 0)?;
+        let drafts = rows.map(|row| set(note(), row, &[("title", "1")]));
+        let drafts = drafts.into_iter().collect::<Outcome<Vec<_>>>()?;
+        town.edit(tab, "edit", drafts)?;
+        let (voter, project) = (town.voter, town.w.project);
+        town.copy(tab.node, voter)?;
+        town.w.mesh.receipt(voter, project)?;
+        town.copy(voter, tab.node)?;
+
+        let left = Rc::new(Cell::new(u64::MAX));
+        let mut browser = Node::open(
+            Identity::first(town.w.mesh.key(tab.node)?),
+            town.w.mesh.snapshot(tab.node)?,
+            Build::storing().reading(&note().package, 1),
+            Env {
+                clock: Box::new(Ticks {
+                    left: Rc::clone(&left),
+                }),
+                entropy: Box::new(Salts(0)),
+            },
+        )?;
+        let chain = ChainId::of(&browser.key(), &project);
+        let top = browser.journal().top(&chain)?.ok_or("an edit")?;
+        left.set(reads);
+        let asked = Asked {
+            undoes: tab.did("edit"),
+            transaction: "u".into(),
+            command: "Undo".into(),
+            parts: Parts::All,
+            older: Older::Refuse,
+        };
+        let done = undo(&mut browser, project, tab.session, &asked);
+        let mut written = Vec::new();
+        let mut at = top.next();
+        while let Some(number) = at {
+            let found = browser.journal().at(&chain, number)?;
+            at = number.next().filter(|_| !found.is_empty());
+            for record in &found {
+                written.push(record.header().id());
+                let bytes = record.delivery().encode();
+                town.w.mesh.node_mut(voter)?.receive(&bytes)?;
+            }
+        }
+        seen.insert(written.len());
+        match done {
+            Ok(done) => {
+                assert_eq!(written.len(), rows.len() + 1, "the changes and the finish");
+                assert_eq!(done.changes, written[..rows.len()]);
+                break;
+            }
+            Err(UndoRefused::SessionEnded) => assert_eq!(written, []),
+            Err(UndoRefused::Partly { changes, why }) => {
+                assert_eq!(changes, written);
+                assert_eq!(*why, UndoRefused::SessionEnded);
+                assert!(!changes.is_empty());
+            }
+            Err(other) => return Err(format!("after {reads}: {other:?}").into()),
+        }
+
+        // The voter had them in time and confirms them.
+        town.w.mesh.receipt(voter, project)?;
+        town.w.mesh.set_now(OVER);
+        for who in [voter, town.servers[1]] {
+            town.w.mesh.expire(who)?;
+        }
+        town.copy(voter, town.servers[1])?;
+        let next = town.sign_in("next", 1, 1)?;
+        town.copy(voter, next.node)?;
+        let is_all_back = written.len() == rows.len();
+        match town.undo(next, &tab.did("edit"), "v")? {
+            Ok(done) => assert!(!is_all_back && !done.changes.is_empty(), "{written:?}"),
+            Err(UndoRefused::Refusal(Refusal::Undone)) => assert!(is_all_back, "{written:?}"),
+            Err(other) => return Err(format!("{} written: {other:?}", written.len()).into()),
+        }
+        for row in rows {
+            assert_eq!(town.shown(next.node, row, "title")?, None, "after {reads}");
+        }
+    }
+    assert_eq!(seen, BTreeSet::from([0, 1, 2, 3, 4]));
     Ok(())
 }

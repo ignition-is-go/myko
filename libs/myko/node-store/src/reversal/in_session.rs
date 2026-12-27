@@ -8,8 +8,8 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use myko_entry::{
-    Authority, Edit, EntryId, FieldEdit, FieldEdits, FinishedParts, Operation, Origin, Payload,
-    PrincipalId, Root, Seen, Signer, Subject, TypeName, Undoes,
+    Authority, ChainId, Edit, EntryId, FieldEdit, FieldEdits, FinishedParts, Operation, Origin,
+    Payload, PrincipalId, Root, Seen, Sequence, Signer, Subject, TypeName, Undoes,
 };
 use myko_journal::{Journal, JournalError};
 use myko_node::{
@@ -82,7 +82,9 @@ pub struct Blocked {
     pub by: Option<EntryId>,
 }
 
-/// Why nothing was undone.
+/// Why an undo did not come to its end. Nothing was written, unless it says
+/// [`UndoRefused::Partly`] or a commit failed. After a failed commit the node is
+/// stopped, and what was stored shows when it opens again.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UndoRefused {
     #[error(transparent)]
@@ -110,6 +112,16 @@ pub enum UndoRefused {
     /// The write failed for another reason.
     #[error(transparent)]
     Write(Box<WriteError>),
+    /// Some of it was written before `why` came, such as the end of the session.
+    /// Each of these changes stands as any other of its session does. So one that
+    /// no voter confirms in the time of the session ends with it. Asking again,
+    /// in a session that holds, does what is left.
+    #[error("{} changes were written, and then the undo stopped: {why}", .changes.len())]
+    Partly {
+        /// The changes that were written.
+        changes: Vec<EntryId>,
+        why: Box<Self>,
+    },
 }
 
 impl From<WriteError> for UndoRefused {
@@ -166,8 +178,8 @@ pub fn done_by<J: Journal, S: Signer>(
 ///
 /// # Errors
 ///
-/// Says why it cannot. Nothing is undone then, unless a commit failed after
-/// another.
+/// Says why it cannot, and what of it was written all the same. Each change is
+/// an entry of its own, so a session can end between two of them.
 pub fn undo<J: Journal, S: Signer>(
     node: &mut Node<J, S>,
     root: Root,
@@ -176,12 +188,8 @@ pub fn undo<J: Journal, S: Signer>(
 ) -> Result<Undone, UndoRefused> {
     node.expire()?;
     let Some((_, person)) = node.session(&session)? else {
-        return Err(match node.session_over(&session)? {
-            Some(SessionOver::SignedOut) => UndoRefused::SignedOut,
-            Some(SessionOver::Expired) => UndoRefused::SessionEnded,
-            Some(SessionOver::Withdrawn) => UndoRefused::AccessWithdrawn,
-            Some(SessionOver::Unknown) | None => WriteError::no_session(session).into(),
-        });
+        let over = node.session_over(&session)?.and_then(ended);
+        return Err(over.unwrap_or_else(|| WriteError::no_session(session).into()));
     };
     let by = super::Doer::Person { person, session };
     if !asked.undoes.by.is_same(&by) {
@@ -214,20 +222,81 @@ pub fn undo<J: Journal, S: Signer>(
             Ok((draft(node, root, row, asked.older)?, origin))
         })
         .collect::<Result<Vec<_>, UndoRefused>>()?;
-    let changes: Vec<EntryId> = node
-        .write_beside_in_session(root, session, drafts, &beside)?
-        .iter()
-        .map(|entry| entry.header().id())
-        .collect();
-    let finished = FinishedParts::new(Arc::clone(&asked.transaction), changes.iter().copied());
-    node.finish_in_session(root, session, finished.into_iter().collect())?;
-    Ok(Undone {
-        did: Did {
-            transaction: Arc::clone(&asked.transaction),
-            by,
-        },
-        changes,
-    })
+    let did = Did {
+        transaction: Arc::clone(&asked.transaction),
+        by,
+    };
+    let chain = ChainId::of(&node.key(), &root);
+    let before = node.journal().top(&chain)?;
+    let written = node
+        .write_beside_in_session(root, session, drafts, &beside)
+        .and_then(|entries| {
+            let changes: Vec<_> = entries.iter().map(|entry| entry.header().id()).collect();
+            let finished =
+                FinishedParts::new(Arc::clone(&did.transaction), changes.iter().copied());
+            node.finish_in_session(root, session, finished.into_iter().collect())?;
+            Ok(changes)
+        });
+    match written {
+        Ok(changes) => Ok(Undone { did, changes }),
+        Err(error) => Err(stopped(node, &session, (&chain, before), error)),
+    }
+}
+
+/// Why a session that is over undoes nothing. `None` for one that nobody
+/// knows.
+const fn ended(over: SessionOver) -> Option<UndoRefused> {
+    match over {
+        SessionOver::SignedOut => Some(UndoRefused::SignedOut),
+        SessionOver::Expired => Some(UndoRefused::SessionEnded),
+        SessionOver::Withdrawn => Some(UndoRefused::AccessWithdrawn),
+        SessionOver::Unknown => None,
+    }
+}
+
+/// What to say when `error` came after every row was checked, and the last
+/// entry of the browser's `chain` had been `before`. A session that ended since
+/// is the reason, whatever the write says of it.
+///
+/// NOTE(ts): a node whose commit failed answers nothing more, so its error
+/// stays as it is.
+fn stopped<J: Journal, S: Signer>(
+    node: &Node<J, S>,
+    session: &EntryId,
+    (chain, before): (&ChainId, Option<Sequence>),
+    error: WriteError,
+) -> UndoRefused {
+    let (Ok(over), Ok(changes)) = (
+        node.session_over(session),
+        written_since(node, chain, before),
+    ) else {
+        return error.into();
+    };
+    let why = over.and_then(ended).unwrap_or_else(|| error.into());
+    if changes.is_empty() {
+        why
+    } else {
+        UndoRefused::Partly {
+            changes,
+            why: Box::new(why),
+        }
+    }
+}
+
+/// The entries of `chain` after the one with the number `before`.
+fn written_since<J: Journal, S: Signer>(
+    node: &Node<J, S>,
+    chain: &ChainId,
+    before: Option<Sequence>,
+) -> Result<Vec<EntryId>, JournalError> {
+    let mut found = Vec::new();
+    let mut at = before.map_or(Some(Sequence::FIRST), Sequence::next);
+    while let Some(number) = at {
+        let records = node.journal().at(chain, number)?;
+        at = number.next().filter(|_| !records.is_empty());
+        found.extend(records.iter().map(|record| record.header().id()));
+    }
+    Ok(found)
 }
 
 /// The change that puts `row` back, when it is still as the transaction left

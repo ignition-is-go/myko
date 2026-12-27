@@ -100,6 +100,11 @@ impl<J: Disk> Mesh<J> {
         Ok(voters)
     }
 
+    /// The provider that everybody here signs in with.
+    pub const fn provider(&self) -> &Provider {
+        &self.sign_ins.provider
+    }
+
     /// From now on only the node that states a login, a page or keys holds the
     /// entry. The others have to walk it.
     pub const fn state_quietly(&mut self) {

@@ -6,11 +6,12 @@
 use std::collections::BTreeSet;
 
 use myko_entry::{
-    Ask, ChainId, EntityRef, Entry, EntryId, Keypair, Part, Reply, Root, Scope, Sequence,
-    Signer as _, Subject, Unverified,
+    Ask, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Keypair, Part, Removal, Removed,
+    Reply, Root, Scope, Sequence, Signer as _, Statement, Subject, Unverified,
 };
-use myko_node::{Serving, Slice};
-use myko_proof_slice::{Outcome, Who, World, note, relaxed};
+use myko_journal::Journal as _;
+use myko_node::{End, Serving, Slice, Verdict};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Session, Who, World, note, relaxed};
 
 const SPACE: usize = 1 << 24;
 /// How many of a thing an ask names, or a reply gives.
@@ -933,4 +934,262 @@ fn what_is_noted_of_one_part_is_not_said_of_another() -> Outcome {
         }
     }
     Err("the answer takes too many slices".into())
+}
+
+/// What happens to a browser sign-in at the source while it answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Happens {
+    /// What states the sign-in arrives. Until then the chain of the browser
+    /// counts for nobody.
+    SignsIn,
+    /// The person signs out, in the browser.
+    SignsOut,
+    /// A voter of the owner ends the sign-in.
+    IsRemoved,
+    /// Its time is over.
+    Expires,
+}
+
+/// A source that holds the writes of a browser under the owner's root, and a
+/// node that wants all of that root and holds none.
+struct Signing {
+    w: World,
+    from: Who,
+    to: Who,
+    home: Root,
+    session: Session,
+    writes: [Entry; 2],
+    /// What happens, when that is an entry.
+    comes: Option<Entry>,
+}
+
+/// Until its last entry `comes`, the source holds all the rest. `browsers`
+/// others signed in before and wrote something. So the chain of this one lies
+/// elsewhere among the chains for each number of them, and a reply can end
+/// between it and the chain that states its sign-in.
+fn signing(happens: Happens, browsers: usize) -> Outcome<Signing> {
+    let (mut w, [a, edge, third]) =
+        World::with([("a", EVERY_ROLE), ("b", EVERY_ROLE), ("c", EVERY_ROLE)])?;
+    w.mesh.unaudited = true;
+    let home = Root::Principal(w.owner);
+    let level = w.mesh.raise(a, home, &[(&*note().package, 1)])?;
+    for who in [edge, third] {
+        w.mesh.deliver(who, &level)?;
+    }
+    for at in 0..browsers {
+        let other = w.mesh.session(edge, w.owner, &[(home, note())])?;
+        let draft = relaxed(&format!("other {at}"), "title", &[7; 900])?;
+        let write = w.mesh.session_write(&other, home, &draft)?;
+        w.mesh.deliver(edge, &write)?;
+    }
+    let session = w.mesh.session(edge, w.owner, &[(home, note())])?;
+    // The edge holds all of it. The source learns what it holds by a walk.
+    let mut writes = Vec::new();
+    for id in ["n", "m"] {
+        let write = w
+            .mesh
+            .session_write(&session, home, &relaxed(id, "title", b"n")?)?;
+        assert_eq!(w.mesh.deliver(edge, &write)?, Verdict::Accepted);
+        writes.push(write);
+    }
+    let removal = Removal::new(
+        Removed::Statement(session.statement.header().id()),
+        Vec::new(),
+    )
+    .ok_or("an end")?;
+    let removal = Statement::Removal(removal);
+    let comes = match happens {
+        Happens::SignsIn => Some(session.statement.clone()),
+        Happens::SignsOut => {
+            let out = Content::Statement(Box::new(removal));
+            Some(w.mesh.forge_in_session(&session, home, &out)?)
+        }
+        Happens::IsRemoved => {
+            // Only to have the statement of a voter that the source lacks.
+            let voter = w.mesh.blank_twin(edge)?;
+            w.mesh.node_mut(voter)?.want(home, [Part::All])?;
+            w.mesh.walk(edge, voter, home)?;
+            Some(w.mesh.node_mut(voter)?.state(home, removal)?)
+        }
+        Happens::Expires => None,
+    };
+    let records: Vec<_> = w
+        .mesh
+        .node(edge)?
+        .journal()
+        .records()
+        .map(|record| record.delivery().clone())
+        .collect();
+    // The first entry of a chain may come after another one of it.
+    for delivery in records.iter().chain(&records) {
+        if let Delivery::Full(entry) = delivery
+            && comes.as_ref() != Some(entry)
+        {
+            w.mesh.deliver(a, entry)?;
+        }
+    }
+    let is_accepted = w
+        .mesh
+        .node(a)?
+        .standing_of(&writes.first().ok_or("a write")?.header().id())?
+        .is_some_and(|standing| standing.verdict == Verdict::Accepted);
+    assert_eq!(is_accepted, happens != Happens::SignsIn);
+    let to = w.mesh.blank_twin(third)?;
+    w.mesh.node_mut(to)?.want(home, [Part::All])?;
+    Ok(Signing {
+        w,
+        from: a,
+        to,
+        home,
+        session,
+        writes: <[Entry; 2]>::try_from(writes).map_err(|_| "two of them")?,
+        comes,
+    })
+}
+
+impl Signing {
+    /// Walks with replies in slices of `work`, and does `between` after so many
+    /// of them in all. Answers how the walk ended and how many there were.
+    fn walk(
+        &mut self,
+        (space, work): (usize, usize),
+        mut between: impl FnMut(&mut Self, usize) -> Outcome,
+    ) -> Outcome<(End, usize)> {
+        let (source, asker) = (
+            self.w.mesh.node(self.from)?.key(),
+            self.w.mesh.node(self.to)?.key(),
+        );
+        let mut walk = self.w.mesh.node(self.to)?.walk(self.home, source)?;
+        let mut slices = 0_usize;
+        while let Some(ask) = self.w.mesh.node(self.to)?.ask(&mut walk, space)? {
+            let mut serving = Serving::new(ask, space);
+            let reply = loop {
+                let source = self.w.mesh.node_mut(self.from)?;
+                let slice = source.serve_some(&asker, serving, work)?;
+                slices = slices.saturating_add(1);
+                between(self, slices)?;
+                match slice {
+                    Slice::Done(reply, _) => break reply,
+                    Slice::More(more) => serving = more,
+                }
+            };
+            self.w
+                .mesh
+                .node_mut(self.to)?
+                .take_reply(&mut walk, &reply)?;
+        }
+        Ok((walk.end().ok_or("it did not end")?, slices))
+    }
+
+    fn happens(&mut self) -> Outcome {
+        if let Some(entry) = self.comes.clone() {
+            let taken = self.w.mesh.deliver(self.from, &entry)?;
+            assert_eq!(taken, Verdict::Accepted);
+        } else {
+            self.w.mesh.set_now(self.w.mesh.now().0 + 24 * 3_600_000);
+            for who in [self.from, self.to] {
+                self.w.mesh.node_mut(who)?.expire()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_whole(&self, who: Who, entry: &Entry) -> Outcome<bool> {
+        let record = self
+            .w
+            .mesh
+            .node(who)?
+            .journal()
+            .entry(&entry.header().id())?;
+        Ok(record.is_some_and(|record| matches!(record.delivery(), Delivery::Full(_))))
+    }
+
+    /// How each write stands at `who`.
+    fn stand(&self, who: Who) -> Outcome<Vec<Option<Verdict>>> {
+        let node = self.w.mesh.node(who)?;
+        self.writes
+            .iter()
+            .map(|write| {
+                let standing = node.standing_of(&write.header().id())?;
+                Ok(standing.map(|standing| standing.verdict))
+            })
+            .collect()
+    }
+}
+
+/// A sign-in, a sign-out, an end by a voter and an expiry each arrive at the
+/// source after each slice of a walk in turn, within a reply and between two.
+///
+/// A walk that ends `Through` with no gap has missed nothing that it could name.
+/// A node that holds the sign-in holds what was written in it, and one that holds
+/// an end judges by it. What came at the source after its place was passed may be
+/// missing, with all that only it made count. The next walk brings it.
+#[test]
+fn a_sign_in_that_begins_or_ends_between_two_slices_leaves_nothing_out_unsaid() -> Outcome {
+    for happens in [
+        Happens::SignsIn,
+        Happens::SignsOut,
+        Happens::IsRemoved,
+        Happens::Expires,
+    ] {
+        let mut seen = [0_u32; 3];
+        let mut wrong = Vec::new();
+        for browsers in 0..4 {
+            for space in [2_500, SPACE] {
+                let mut at = 1;
+                loop {
+                    let mut case = signing(happens, browsers)?;
+                    let (end, slices) = case.walk((space, 1), |case, slices| {
+                        if slices == at { case.happens() } else { Ok(()) }
+                    })?;
+                    if at > slices {
+                        break;
+                    }
+                    let name = format!(
+                        "{happens:?} after {at} of {slices} in {space}, beside {browsers}: {end:?}"
+                    );
+                    let gaps = case.w.mesh.node(case.to)?.gaps(&case.home, &Part::All)?;
+                    let holds = [
+                        case.is_whole(case.to, &case.session.statement)?,
+                        case.is_whole(case.to, &case.writes[0])?,
+                        case.is_whole(case.to, &case.writes[1])?,
+                    ];
+                    if end == End::Through && gaps.is_empty() {
+                        // The sign-in and what it wrote come together.
+                        if holds.iter().any(|has| *has != holds[0]) {
+                            wrong.push(format!("{name}: holds {holds:?}"));
+                        }
+                        seen[usize::from(holds[0])] += 1;
+                        if let Some(comes) = case.comes.clone()
+                            && !case.is_whole(case.to, &comes)?
+                        {
+                            assert!(!holds[0] || happens != Happens::SignsIn, "{name}");
+                        } else if case.stand(case.to)? != case.stand(case.from)? {
+                            wrong.push(format!("{name}: stands otherwise"));
+                        }
+                    } else {
+                        seen[2] += 1;
+                    }
+                    // The next one has all of it.
+                    let mut again = 0;
+                    while case.walk((SPACE, usize::MAX), |_, _| Ok(()))?.0 != End::Through {
+                        again += 1;
+                        assert!(again < 3, "{name}");
+                    }
+                    assert_eq!(
+                        case.stand(case.to)?,
+                        case.stand(case.from)?,
+                        "{name}, again"
+                    );
+                    let gaps = case.w.mesh.node(case.to)?.gaps(&case.home, &Part::All)?;
+                    assert_eq!(gaps, [], "{name}, again");
+                    at += 1;
+                }
+            }
+        }
+        println!("{happens:?}: without it, with it, not complete {seen:?}");
+        assert!(seen[1] > 0);
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+    Ok(())
 }

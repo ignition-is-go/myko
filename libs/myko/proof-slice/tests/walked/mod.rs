@@ -136,6 +136,28 @@ fn offers(history: &History) -> (BTreeSet<EntryId>, BTreeMap<EntryId, EntryId>) 
     (offers, withdrawn)
 }
 
+/// The offers that an acceptance in `set` takes up. By then something names
+/// the lender, so a walker is given the offer or says that it lacks it.
+fn taken_up(set: &[Durable], plainly: &BTreeMap<EntryId, Plain>) -> BTreeSet<EntryId> {
+    let stands = |id: &EntryId| {
+        let plain = plainly.get(id);
+        plain.is_some_and(|plain| matches!(plain, Plain::ForNow | Plain::Covered | Plain::Final))
+    };
+    set.iter()
+        .filter(|one| stands(&one.header().id()))
+        .filter_map(|one| match one.delivery() {
+            Delivery::Full(entry) => match entry.open() {
+                Ok(Opened::Content(Content::Statement(statement))) => match *statement {
+                    Statement::LendingAccepted(accepted) => Some(accepted.lending),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 /// Whether both nodes say that an entry waits for one sign-in, which `whole`
 /// cannot judge either, and the walker names it. The chain of an owner's node
 /// has a hole there, so no walk gives the sign-in.
@@ -202,6 +224,7 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
     let (set, of_the_roots) = copied(&all, &roots);
     let plainly = plain_with(&set, mesh.now(), &providers);
     let everything = plain_with(&all, mesh.now(), &providers);
+    let taken_up = taken_up(&set, &plainly);
     let (served, lost) = by_founding(&all, &roots);
     let as_given = plain_with(&copied(&all, &served).0, mesh.now(), &providers);
     let gaps = gaps_of(mesh, walker, &roots)?;
@@ -246,7 +269,9 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
                 tally.count("walked: surer, without what waits for an entry that nobody has");
             }
             // Nothing names a lender before its offer is accepted.
-            None if offers.contains(id) => tally.count("walked: an offer that nobody took up"),
+            None if offers.contains(id) && !taken_up.contains(id) => {
+                tally.count("walked: an offer that nobody took up")
+            }
             None if takes_back_an_unseen_offer => {
                 tally.count("walked: the end of an offer that nobody took up");
             }

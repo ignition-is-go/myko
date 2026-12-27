@@ -475,9 +475,8 @@ pub fn assert_all_stand(folder: &Path) {
     assert_eq!(node.journal().forks().unwrap(), Vec::new());
 }
 
-/// The node of a closed store, as another build of the same application opens
-/// it, and the root its rows sit under.
-pub fn node_of(folder: &Path, build: Build) -> (Node<RedbJournal, Keypair>, Root) {
+/// The seed of the key of a closed store's node.
+pub fn seed_of(folder: &Path) -> [u8; 32] {
     let text = std::fs::read_to_string(folder.join("node.key")).unwrap();
     let digits = text.lines().next().unwrap();
     let mut seed = [0_u8; 32];
@@ -485,8 +484,14 @@ pub fn node_of(folder: &Path, build: Build) -> (Node<RedbJournal, Keypair>, Root
         let pair = digits.get(index * 2..index * 2 + 2).unwrap();
         *byte = u8::from_str_radix(pair, 16).unwrap();
     }
+    seed
+}
+
+/// The node of a closed store, as another build of the same application opens
+/// it, and the root its rows sit under.
+pub fn node_of(folder: &Path, build: Build) -> (Node<RedbJournal, Keypair>, Root) {
     let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
-    let key = Keypair::from_seed(&seed);
+    let key = Keypair::from_seed(&seed_of(folder));
     let node = Node::open(Identity::first(key), journal, build, fixed_env()).unwrap();
     let chains = node.journal().chains().unwrap();
     let root = chains

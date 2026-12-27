@@ -55,7 +55,9 @@ use myko_node::{
     Awaiting, Draft, HeadReading, Lapse, LevelReading, Refusal, Standing, Verdict, standing,
 };
 use myko_proof_slice::{
-    EVERY_ROLE, Outcome, Rewrite, Who, World, edited,
+    EVERY_ROLE, Outcome, Rewrite, Who, World,
+    apart::apart,
+    edited,
     finality::grow,
     garble, head_of, note,
     plain::{Plain, plain},
@@ -1311,53 +1313,6 @@ fn whole_set(w: &World, holder: Who, entries: &[Made]) -> Outcome<Vec<Durable>> 
     Ok(set)
 }
 
-/// Where an entry stands otherwise in `set` than beside its own root alone,
-/// or where the plain rule answers otherwise there.
-///
-/// Its own root alone is the set without the entries of other roots. A
-/// founding stays, since a root names its owner, a lender and a person by
-/// theirs. The plain forms are compared. An entry that names a statement of
-/// another root is refused where that is held and waits where it is not, and
-/// neither is shown.
-fn apart(set: &[Durable], now: WallTime) -> Vec<String> {
-    let roots: BTreeMap<ChainId, Root> = set
-        .iter()
-        .filter_map(|durable| Some((durable.header().chain(), durable.header().opening()?.1)))
-        .collect();
-    let under = |durable: &Durable, root: Root| roots.get(&durable.header().chain()) == Some(&root);
-    let together = standing(set.iter(), now);
-    let mut failures = Vec::new();
-    for root in roots.values().copied().collect::<BTreeSet<Root>>() {
-        let alone: Vec<Durable> = set
-            .iter()
-            .filter(|durable| under(durable, root) || durable.header().founds().is_some())
-            .cloned()
-            .collect();
-        let stands = standing(alone.iter(), now);
-        for id in alone
-            .iter()
-            .filter(|durable| under(durable, root))
-            .map(|durable| durable.header().id())
-        {
-            let (beside, apart) = (
-                together.get(&id).map(Plain::of),
-                stands.get(&id).map(Plain::of),
-            );
-            if beside != apart {
-                failures.push(format!(
-                    "{id}: {beside:?} beside other roots, and {apart:?} without them"
-                ));
-            }
-        }
-        for (id, (plainly, function)) in disagreed(&alone, now) {
-            failures.push(format!(
-                "{id}, without other roots: plainly {plainly:?}, and the function {function:?}"
-            ));
-        }
-    }
-    failures
-}
-
 /// Where a node that holds every entry whole answers anything but the
 /// standing function, or the function anything but its plain form.
 fn against_the_functions(
@@ -1373,7 +1328,7 @@ fn against_the_functions(
     let set = whole_set(w, first, entries)?;
     let expected = standing(set.iter(), w.mesh.now());
     let plainly = plain(set.iter(), w.mesh.now());
-    failures.extend(apart(&set, w.mesh.now()));
+    failures.extend(apart(&set, w.mesh.now(), &[]));
     for made in entries {
         let id = made.entry.header().id();
         // The function leaves out an entry of a chain whose first entry is
@@ -1570,7 +1525,7 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     )?;
     let on_disk = w.mesh.snapshot(*partial)?;
     let disk: Vec<Durable> = on_disk.records().map(Record::durable).cloned().collect();
-    failures.extend(apart(&disk, w.mesh.now()));
+    failures.extend(apart(&disk, w.mesh.now(), &[]));
     let expected = plain(disk.iter(), w.mesh.now());
     for (id, expected) in expected {
         let node = w.mesh.node(*partial)?.standing_of(&id)?;

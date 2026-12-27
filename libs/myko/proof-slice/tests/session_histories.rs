@@ -38,9 +38,9 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, CONTROL, ChainId, Content, Delivery, Durable, Edit, Entry, EntryId,
-    FinishedInSession, FinishedParts, Grant, Group, Holder, IssuerKeys, Keypair, Lending, Link,
-    ListVersion, Login, MigrationId, Millis, NodeId, Opened, Opens, Operation, Origin, Place,
+    Access, ActsBy, ActsFor, CONTROL, ChainHead, ChainId, Content, Delivery, Durable, Edit, Entry,
+    EntryId, FinishedInSession, FinishedParts, Grant, Group, Holder, IssuerKeys, Keypair, Lending,
+    Link, ListVersion, Login, MigrationId, Millis, NodeId, Opened, Opens, Operation, Origin, Place,
     Placed, PrincipalId, ProofAccepted, Receipt, Removal, Removed, Right, Roles, Root, Scope, Seen,
     Sequence, Session, SessionTerms, SignIn, SignInPage, Signer, Signs, SignsInFor, Statement,
     Subject, Through, TypeName, Undoes, Unverified, WallTime,
@@ -56,6 +56,7 @@ use myko_node_store::reversal::{
 };
 use myko_proof_slice::{
     EVERY_ROLE, Mesh, Outcome, Who, World,
+    apart::apart,
     finality::{Grown, grow},
     head_of, note,
     plain::{
@@ -155,6 +156,18 @@ struct History {
     /// Draws the times of grants. None in the histories that were found before
     /// grants had any, so that these stay what they were.
     times: Option<Dice>,
+    /// Draws where a history names an entry of another root in place of one of
+    /// its own. None in the histories from before they did.
+    crossed: Option<Dice>,
+}
+
+/// Which histories a number gives. The later ones draw more, and those that
+/// disagreed once stay what they were.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Drawn {
+    First,
+    Timed,
+    Crossed,
 }
 
 #[derive(Clone)]
@@ -269,6 +282,7 @@ impl History {
             stated: Vec::new(),
             wrote: Vec::new(),
             times: None,
+            crossed: None,
         })
     }
 
@@ -366,6 +380,64 @@ impl History {
         }
     }
 
+    /// Any entry under another root than the one at `at`.
+    fn of_another_root(&self, dice: &mut Dice, at: usize) -> Outcome<ChainHead> {
+        let others = self.lines.iter().filter(|((_, under), _)| *under != at);
+        let others: Vec<&Entry> = others.flat_map(|(_, of)| of.iter().flatten()).collect();
+        let other = dice.pick(&others)?;
+        Ok(head_of(other)?)
+    }
+
+    /// Now and then one of `heads`, of chains under `at`, names an entry of
+    /// another root as the one after it.
+    fn cross_a_head(&mut self, heads: &mut [ChainHead], at: usize) -> Outcome {
+        let Some(mut dice) = self.crossed.take_if(|crossed| crossed.chance(20)) else {
+            return Ok(());
+        };
+        if !heads.is_empty() {
+            let chosen = dice.below(heads.len());
+            let other = self.of_another_root(&mut dice, at)?;
+            if let Some(head) = heads.get_mut(chosen)
+                && let Some(number) = head.number.next()
+            {
+                head.number = number;
+                head.entry = other.entry;
+            }
+        }
+        self.crossed = Some(dice);
+        Ok(())
+    }
+
+    /// Now and then the statement says that it comes after an entry of another
+    /// root. It never has a place in its chain, and the others go on without it.
+    fn state_across(
+        &mut self,
+        (by, at): (usize, usize),
+        name: &str,
+        statement: &Statement,
+    ) -> Outcome<Option<EntryId>> {
+        let Some(mut dice) = self.crossed.take_if(|crossed| crossed.chance(4)) else {
+            return Ok(None);
+        };
+        let other = self.of_another_root(&mut dice, at)?;
+        self.crossed = Some(dice);
+        let key = self.key(by)?.public();
+        let chain = ChainId::of(&key, &self.root(at)?);
+        let link = Link::after(&ChainHead { chain, ..other }).ok_or("the chain is full")?;
+        let run = *self.cast.first().ok_or("a node")?;
+        let content = Content::Statement(Box::new(statement.clone()));
+        let mesh = &self.w.mesh;
+        let entry = mesh.forge_with_key(self.key(by)?, run, Place::Next(link), &content)?;
+        let id = entry.header().id();
+        self.made.push(Made {
+            name: format!("{name}, after an entry of another root, by {by} under {at}"),
+            entry,
+            key,
+        });
+        self.note_statement(id, at, statement.clone());
+        Ok(Some(id))
+    }
+
     fn state(
         &mut self,
         dice: &mut Dice,
@@ -373,6 +445,9 @@ impl History {
         name: &str,
         statement: Statement,
     ) -> Outcome<EntryId> {
+        if let Some(id) = self.state_across((by, at), name, &statement)? {
+            return Ok(id);
+        }
         let kept = statement.clone();
         let id = self.sign(dice, (by, at), name, |_, _, _, _| {
             Ok(Content::Statement(Box::new(statement)))
@@ -1138,10 +1213,27 @@ impl History {
         )
     }
 
+    /// Now and then a removal lies under another root than what it removes, or
+    /// names an entry of another root as the last that it leaves.
+    fn cross(&mut self, removal: Statement, at: usize) -> Outcome<(Statement, usize)> {
+        let Statement::Removal(removal) = removal else {
+            return Err("a removal".into());
+        };
+        let roots = self.roots.len();
+        let crossed = self.crossed.as_mut();
+        let to = crossed.and_then(|dice| dice.chance(20).then(|| dice.below(roots)));
+        let at = to.unwrap_or(at);
+        let mut last = removal.last().to_vec();
+        self.cross_a_head(&mut last, at)?;
+        let crossed = Removal::new(removal.removes.clone(), last).ok_or("a removal")?;
+        Ok((Statement::Removal(crossed), at))
+    }
+
     fn remove(&mut self, dice: &mut Dice, step: usize) -> Outcome {
         let Some((removal, at)) = self.a_removal(dice)? else {
             return Ok(());
         };
+        let (removal, at) = self.cross(removal, at)?;
         let by = match dice.below(10) {
             0..=3 => dice.below(2),
             4 | 5 => dice.pick(&EDGES)?,
@@ -1247,6 +1339,7 @@ impl History {
                 heads.extend(entry.as_ref().map(head_of).transpose()?);
             }
         }
+        self.cross_a_head(&mut heads, at)?;
         // Some signers know every end, some know a few, and some name an entry
         // that ends nothing. An end lies under the owner's root, whatever root
         // the receipt is under.
@@ -1322,6 +1415,8 @@ impl History {
     }
 
     fn grow(&mut self, dice: &mut Dice, size: usize) -> Outcome {
+        // What each history begins with is as it should be.
+        let crossed = self.crossed.take();
         for (provider, principal) in [
             (0, self.person),
             (1, self.person),
@@ -1372,6 +1467,7 @@ impl History {
         self.state(dice, (0, 1), "grant", grant)?;
         self.grow_the_persons_own(dice)?;
         self.begin_well(dice)?;
+        self.crossed = crossed;
         for step in 0..size {
             match dice.below(100) {
                 0..=4 => {
@@ -2915,10 +3011,11 @@ fn refuse_offers(history: &mut History, tally: &mut Tally) -> Outcome<Vec<String
     Ok(failures)
 }
 
-fn run(seed: u64, size: usize, has_times: bool, tally: &mut Tally) -> Outcome {
+fn run(seed: u64, size: usize, drawn: Drawn, tally: &mut Tally) -> Outcome {
     let mut dice = Dice(seed);
     let mut history = History::new()?;
-    history.times = has_times.then_some(Dice(!seed));
+    history.times = (drawn >= Drawn::Timed).then_some(Dice(!seed));
+    history.crossed = (drawn >= Drawn::Crossed).then_some(Dice(seed.rotate_left(32) ^ 0x5bd1));
     history.grow(&mut dice, size)?;
     lose_one(&mut history, &mut dice);
     let mut failures = refuse_offers(&mut history, tally)?;
@@ -2949,6 +3046,9 @@ fn run(seed: u64, size: usize, has_times: bool, tally: &mut Tally) -> Outcome {
     let now = history.w.mesh.now();
     let plainly = plain_with(&set, now, &history.providers);
     let function = standing(&set, now);
+    failures.extend(apart(&set, now, &history.providers));
+    let held = disk(&history.w.mesh, partial)?;
+    failures.extend(apart(&held, now, &history.providers));
     for _ in kept_by_one_voter(&set, now, &history.providers) {
         tally.count("past a fork, and kept by one voter");
     }
@@ -3017,7 +3117,7 @@ fn run(seed: u64, size: usize, has_times: bool, tally: &mut Tally) -> Outcome {
     Err(format!("{}\n{}", listed.join("\n"), failures.join("\n")).into())
 }
 
-fn span_of_histories(from: u64, to: u64, has_times: bool) -> (Tally, Vec<String>) {
+fn span_of_histories(from: u64, to: u64, drawn: Drawn) -> (Tally, Vec<String>) {
     let mut tally = Tally::default();
     let mut failures = Vec::new();
     for number in from..to {
@@ -3026,7 +3126,7 @@ fn span_of_histories(from: u64, to: u64, has_times: bool) -> (Tally, Vec<String>
             .copied()
             .unwrap_or(12);
         let seed = number.wrapping_mul(6271).wrapping_add(41);
-        if let Err(failure) = run(seed, size, has_times, &mut tally) {
+        if let Err(failure) = run(seed, size, drawn, &mut tally) {
             failures.push(format!("history {number}, size {size}\n{failure}"));
         }
     }
@@ -3053,13 +3153,13 @@ fn setting(name: &str, default: u64) -> u64 {
 #[test]
 fn histories_that_disagreed_before_agree() {
     for seed in [203_397, 210_783, 300_312, 402_465] {
-        let (_, failures) = span_of_histories(seed, seed + 1, false);
+        let (_, failures) = span_of_histories(seed, seed + 1, Drawn::First);
         assert_eq!(failures, Vec::<String>::new());
     }
     for seed in [
         57_000_518, 57_000_519, 57_001_553, 57_012_046, 57_006_228, 57_025_800,
     ] {
-        let (_, failures) = span_of_histories(seed, seed + 1, true);
+        let (_, failures) = span_of_histories(seed, seed + 1, Drawn::Timed);
         assert_eq!(failures, Vec::<String>::new());
     }
 }
@@ -3075,7 +3175,8 @@ fn every_node_judges_sessions_as_the_plain_function_does() -> Outcome {
             let from = thread.saturating_mul(share).min(histories);
             let to = from.saturating_add(share).min(histories);
             std::thread::spawn(move || {
-                span_of_histories(first.saturating_add(from), first.saturating_add(to), true)
+                let to = first.saturating_add(to);
+                span_of_histories(first.saturating_add(from), to, Drawn::Crossed)
             })
         })
         .collect();

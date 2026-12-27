@@ -411,6 +411,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             named: <(BTreeSet<_>, BTreeSet<_>)>::default(),
             followed: None,
             apart: self.told_apart(&root),
+            names: (self.starts, self.engine.named_so_far()),
+            heard: BTreeSet::new(),
         };
         if self.walks.wants.get(&root).is_none_or(BTreeSet::is_empty) {
             walk.stage = Stage::Done(End::Through);
@@ -665,8 +667,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // the asker has no part in it. Then what came out of its place there is
         // asked for once the chain is listed.
         let apart = self.told_apart(&walk.root);
-        let is_late = !apart.is_subset(&walk.apart);
+        let is_late = !apart.is_subset(&walk.apart) || self.is_passed_over(walk);
         walk.apart = apart;
+        walk.names = (self.starts, self.engine.named_so_far());
+        walk.heard.clear();
         if walk.pass == Pass::Rest {
             walk.begin_again(Pass::Again);
         } else if is_late && walk.pass != Pass::Last {
@@ -680,6 +684,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 End::Through
             });
         }
+    }
+
+    /// Whether a signer was named in this pass and the source gave nothing of its
+    /// chain. The source can have held some of it all the time. It passes a
+    /// chain over without a word until something it holds names the signer, and
+    /// that can come to it after it went past, as a sign-in does to what was
+    /// written in it.
+    fn is_passed_over(&self, walk: &Walk) -> bool {
+        let (starts, names) = walk.names;
+        let before = if starts == self.starts { names } else { 0 };
+        let mut named = self.engine.named_since(walk.root, before);
+        named.any(|chain| !walk.heard.contains(&chain))
     }
 
     /// The chains that count and of which this node holds an entry without the
@@ -1294,6 +1310,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 walk.strange.insert(*chain);
             }
         }
+        walk.heard
+            .extend(brought.given.iter().map(|(chain, _)| *chain));
         let before = walk.after;
         if more {
             self.go_on(walk, &brought, walked, heads);

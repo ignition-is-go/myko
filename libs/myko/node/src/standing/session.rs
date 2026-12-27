@@ -557,20 +557,16 @@ pub fn known_ends<V: View>(view: &V, id: &EntryId) -> Vec<EntryId> {
         .collect()
 }
 
-/// Whether `removed`, for all this node can tell, states the session `id`
-/// again. It does not hold that entry, or not what it says, or it holds one of
-/// the same terms that nothing permits yet.
-fn may_state<V: View>(view: &V, removed: &EntryId, id: &EntryId) -> bool {
-    view.kept(removed).is_none_or(|kept| {
-        let is_beside = view.kept(id).is_some_and(|began| began.root == kept.root);
-        is_beside
-            && (kept.is_hidden()
-                || match (kept.statement(), stated(view, id)) {
-                    (Some(Statement::Session(other)), Some(session)) => {
-                        other.terms == session.terms
-                    }
-                    _ => false,
-                })
+/// Whether the entry that is removed, for all this node can tell, states the
+/// session `id` again. It does not hold that entry, or not what it says, or it
+/// holds one of the same terms that nothing permits yet.
+fn may_state<V: View>(view: &V, removed: Option<&Kept>, id: &EntryId) -> bool {
+    removed.is_none_or(|kept| {
+        kept.is_hidden()
+            || match (kept.statement(), stated(view, id)) {
+                (Some(Statement::Session(other)), Some(session)) => other.terms == session.terms,
+                _ => false,
+            }
     })
 }
 
@@ -640,10 +636,12 @@ pub fn awaited<V: View>(
                 .flatten()
                 .or_else(|| judged().filter(|_| !removal.is_hidden()));
         };
-        if !may_state(view, &removed, id) {
+        // NOTE(ts): an entry of another root counts as one that is not held.
+        let stated = view.kept(&removed).filter(|it| it.root == root);
+        if !may_state(view, stated, id) {
             return None;
         }
-        let Some(stated) = view.kept(&removed) else {
+        let Some(stated) = stated else {
             return waits.flatten().or(Some(removed));
         };
         match unlinked(stated) {
