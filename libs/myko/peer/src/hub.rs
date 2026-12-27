@@ -1471,8 +1471,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// Whether the next frame of a channel may be handed over now. While the
     /// asks that are worked on hold much, it waits at the driver, see
     /// [`Hub::waits`]. A frame on [`Channel::First`] waits only for an ask that
-    /// came there. So one peer has no more here than two of its longest asks and
-    /// one message on its way.
+    /// came there. So of one peer no more is worked on than two of its longest
+    /// asks. A run that waits to go on holds its ask besides, and the limit of
+    /// [`kind::WALK`] says how many there are.
     #[must_use]
     pub fn takes(&self, id: LinkId, channel: Channel) -> bool {
         let stage = self.links.get(&id).map(|link| &link.stage);
