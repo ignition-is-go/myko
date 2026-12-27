@@ -55,7 +55,7 @@ fn in_slices(
         }
         between(w, slices)?;
         slices = slices.saturating_add(1);
-        if slices > 1_000_000 {
+        if slices > 20_000 {
             return Err("the answer does not end".into());
         }
     }
@@ -224,7 +224,7 @@ fn gives(reply: &Reply, ids: &[EntryId; 2]) -> Outcome<Option<[bool; 2]>> {
 fn a_right_that_ends_between_two_slices_is_heeded_by_the_next() -> Outcome {
     for kind in 0..2 {
         let mut had_both = 0;
-        for ends in 1.. {
+        for ends in 1..500 {
             let mut case = reader()?;
             let ask = case.asks.get(kind).ok_or("no such ask")?.clone();
             let (root, a) = (case.w.project, case.a);
@@ -318,7 +318,7 @@ struct Partial {
     later: Vec<Part>,
 }
 
-const NOTES: u64 = 5;
+const NOTES: u64 = 3;
 
 struct Dice(u64);
 
@@ -345,25 +345,27 @@ fn partial(dice: &mut Dice) -> Outcome<Partial> {
     let these = |dice: &mut Dice, most: u64| {
         let count = dice.between(1, most);
         let some = (0..count).map(|_| EntityRef {
-            ty: note(),
+            ty: note().plain(),
             id: format!("note {}", dice.below(NOTES)).into(),
         });
         Part::These(some.collect())
     };
-    let parts = |dice: &mut Dice, most: u64| -> Vec<Part> {
+    let parts = |dice: &mut Dice, is_ask: bool| -> Vec<Part> {
         let count = dice.between(1, 3);
         (0..count)
-            .map(|_| match dice.below(5) {
-                0 | 1 => one(&format!("note {}", dice.below(NOTES))),
-                2 if most < NOTES => Part::Of(Scope::Type(note())),
-                _ => these(dice, most),
+            .map(|_| match dice.below(6) {
+                0..=2 if !is_ask => one(&format!("note {}", dice.below(NOTES))),
+                3 if !is_ask => Part::Of(Scope::Type(note().plain())),
+                _ => these(dice, NOTES),
             })
             .collect()
     };
     let (mut w, [asker, other, source]) = World::trio()?;
     w.mesh.unaudited = true;
     let root = w.project;
-    w.mesh.node_mut(source)?.want(root, parts(dice, 3))?;
+    w.mesh.node_mut(source)?.want(root, parts(dice, false))?;
+    // It learns who may read what, and that is judged here before it is asked.
+    w.mesh.walk(asker, source, root)?;
     for at in 0..8 {
         let by = if dice.below(2) == 0 { asker } else { other };
         let entity = format!("note {}", dice.below(NOTES));
@@ -372,10 +374,13 @@ fn partial(dice: &mut Dice) -> Outcome<Partial> {
             w.mesh.walk(by, source, root)?;
         }
     }
-    if dice.below(3) == 0 {
-        w.mesh.node_mut(source)?.want(root, parts(dice, 3))?;
+    if dice.below(2) == 0 {
+        w.mesh.walk(asker, source, root)?;
     }
-    let named = parts(dice, 5);
+    if dice.below(3) == 0 {
+        w.mesh.node_mut(source)?.want(root, parts(dice, false))?;
+    }
+    let named = parts(dice, true);
     let every = vec![(Sequence::FIRST, Sequence::LAST)];
     let mut runs = Vec::new();
     for by in [asker, other] {
@@ -406,7 +411,7 @@ fn partial(dice: &mut Dice) -> Outcome<Partial> {
         later: if dice.below(4) == 0 {
             Vec::new()
         } else {
-            parts(dice, 3)
+            parts(dice, false)
         },
     })
 }
@@ -457,9 +462,13 @@ fn says(reply: &Reply) -> BTreeSet<String> {
 /// nothing that neither of them says.
 #[test]
 fn a_source_that_copies_something_else_from_a_slice_on_says_nothing_wrong() -> Outcome {
-    let mut changed = 0;
-    for seed in 0..4_000 {
-        let ends = Dice::new(seed).between(1, 16);
+    let mut changed = 0_u64;
+    let count = match std::env::var("MYKO_HISTORIES") {
+        Ok(count) => count.parse()?,
+        Err(_) => 4_000,
+    };
+    for seed in 0..count {
+        let ends = Dice::new(seed).between(1, 30);
         let mut replies = Vec::new();
         for at in [None, Some(0), usize::try_from(ends).ok()] {
             let mut case = partial(&mut Dice::new(seed))?;
@@ -488,6 +497,7 @@ fn a_source_that_copies_something_else_from_a_slice_on_says_nothing_wrong() -> O
                     }
                     Ok(())
                 })?;
+            assert!(reply != Reply::Nothing, "seed {seed}");
             replies.push(says(&reply));
         }
         let [before, after, sliced] = &replies[..] else {
@@ -507,7 +517,7 @@ fn a_source_that_copies_something_else_from_a_slice_on_says_nothing_wrong() -> O
         );
     }
     println!("{changed} changes in the middle");
-    assert!(changed > 500, "{changed}");
+    assert!(changed > count / 2, "{changed}");
     Ok(())
 }
 

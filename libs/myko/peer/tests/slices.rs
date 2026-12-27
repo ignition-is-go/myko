@@ -326,7 +326,6 @@ fn what_a_node_becomes_sure_of_between_two_turns_is_told() -> Outcome {
         let draft = relaxed("other", "title", b"one")?;
         let entry = net.local(1, |node| node.write(project, draft))??;
         let header = Delivery::Withheld(entry.header().clone()).encode();
-        net.local(0, |node| node.receive(&header))??;
         let one = Scope::Subject {
             ty: note(),
             subject: Subject::Entity("note 3".into()),
@@ -335,7 +334,14 @@ fn what_a_node_becomes_sure_of_between_two_turns_is_told() -> Outcome {
         let ask = long(&walk_of(&net, 1, project, from)?)?;
         let (mut hand, _) = reader(&mut net, project, one)?;
         let hub = net.hub(0)?;
+        // The peer was answered when the node lacked nothing, and once more now.
         let mut waiting = asks(&hand.give(hub, &asking(1, kind::WALK, &ask)));
+        while hub.goes_on(hand.link) {
+            hub.go_on_with(hand.link, 1);
+            waiting.extend(asks(&hub.release(1)));
+        }
+        hub.local(|node| node.receive(&header))??;
+        waiting.extend(asks(&hand.give(hub, &asking(2, kind::WALK, &ask))));
         waiting.extend((0..100).map(|id| (id, String::new(), Vec::new())));
         for _ in 0..turns {
             hub.go_on_with(hand.link, 1);
