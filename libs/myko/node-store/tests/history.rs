@@ -485,6 +485,19 @@ fn a_start_goes_on_when_a_command_removed_a_row_of_another_package() {
     assert_eq!(persister.interrupted().len(), 1);
     assert!(persister.interrupted_deletes().unwrap().is_empty());
     assert_eq!(read(&server, "a"), None);
+    // A feed says so of the row, and the index is whole.
+    let history = store.history().unwrap();
+    let mut feed = history.subscribe_history(HistoryFilter::default()).unwrap();
+    let told = loop {
+        if let HistoryUpdate::Rows(rows) = feed.poll(LIMIT).unwrap() {
+            break rows.into_iter().next().unwrap().event;
+        }
+    };
+    let told = told.unwrap_err();
+    assert!(told.contains(OTHER), "{told}");
+    assert!(history.transaction_exists("gone").unwrap());
+    drop(feed);
+    drop(history);
     drop(persister);
     drop(server);
     store.close().unwrap();
