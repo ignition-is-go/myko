@@ -391,6 +391,8 @@ pub async fn fixture_on(provider: MykoAuthProvider, server: MykoServer) -> TestR
     let runtime = server.clone();
     let task = tokio::spawn(async move {
         while let Ok((stream, peer)) = listener.accept().await {
+            // As the server does it.
+            let _ = stream.set_nodelay(true);
             let ctx = Arc::new(runtime.ctx());
             let info = runtime.server_info();
             let provider = provider.clone();
@@ -408,7 +410,12 @@ pub async fn connect(f: &Fixture, token: &str) -> TestResult<Socket> {
     request
         .headers_mut()
         .insert("Authorization", format!("Bearer {token}").parse()?);
-    Ok(tokio_tungstenite::connect_async(request).await?.0)
+    let nodelay = true;
+    Ok(
+        tokio_tungstenite::connect_async_with_config(request, None, nodelay)
+            .await?
+            .0,
+    )
 }
 
 pub async fn send(socket: &mut Socket, message: &MykoMessage) -> TestResult {

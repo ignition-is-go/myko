@@ -37,6 +37,7 @@ use myko::{
         WindowedQuerySource, build_ids_source_map,
     },
     report::ReportContext,
+    request::RequestContext,
     server::MykoServerContext,
     store::hooks::{self, Place},
     wire::QueryWindow,
@@ -705,4 +706,190 @@ fn a_row_on_its_way_out_of_the_stores_is_not_told() {
     drop(hooked);
     Domain::root().flush();
     assert_eq!(answer.taken(), []);
+}
+
+/// Cards that a build makes itself after it read a report.
+#[myko::myko_query(BrCard)]
+pub struct BrToldCards {}
+impl QueryHandler for BrToldCards {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        ctx.query_context.report(BrEveryDoc {}).ok()?;
+        Some(cards())
+    }
+}
+
+/// The rows of a source are judged by where they say that they sit. A build
+/// that read a report can have put anything into such a row, so where its
+/// rows say that they sit counts for nothing.
+#[test]
+fn a_build_over_a_report_does_not_place_the_rows_of_a_source() {
+    let _alone = alone();
+    let (_server, ctx, reader) = world();
+    let answer = Tap::new(reader.query_map_untyped(BrToldCards {}));
+    assert_eq!(held(&answer.map), rows(&[]));
+    ctx.set(&dir("theirs", "t")).unwrap();
+    assert_eq!(held(&answer.map), rows(&[]));
+}
+
+/// A page of docs that its source makes over a report.
+#[myko::myko_query(VrDoc)]
+pub struct BrDocPage {}
+impl QueryHandler for BrDocPage {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_window(
+        ctx: QueryWindowBuildArgs<Self>,
+    ) -> Result<Option<WindowedQuerySource>, String> {
+        let report = ctx.query_context.report(BrEveryDoc {})?;
+        let docs = told(&report, "");
+        Ok(Some(WindowedQuerySource::from_map(&docs, ctx.window)))
+    }
+}
+
+/// Nothing judges a page that its source makes. So a reader that may not read
+/// every row of the type gets no such page.
+#[test]
+fn a_page_of_a_protected_type_that_its_source_makes_is_for_who_reads_every_row() {
+    let _alone = alone();
+    let (_server, ctx, reader) = world();
+    let page = |request: &Arc<RequestContext>| {
+        let query: Arc<dyn AnyQuery> =
+            Arc::new(QueryRequest::with_tx(BrDocPage {}, request.tx.clone()));
+        let window = QueryWindow {
+            offset: 0,
+            limit: 5,
+        };
+        let (registry, server) = (ctx.registry.clone(), Arc::new(ctx.clone()));
+        BrDocPage::window_cell_factory(query, registry, request.clone(), server, window).unwrap()
+    };
+    assert!(page(&reader.req).is_none());
+    let system = Arc::new(RequestContext::internal(
+        "tx".into(),
+        ctx.host_id,
+        "a test of pages",
+    ));
+    let whole = page(&system).expect("a page").snapshots().get();
+    assert_eq!(whole.total_count, 4, "three docs and their count");
+}
+
+/// Doc `x` with the text `made` while mid `x` is stored. With `replace` the
+/// build says all its rows at each change, else only what came or went.
+fn made_while_asked(ctx: &myko::query::QueryBuildContext, replace: bool) -> Rows {
+    let out = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
+    let to = out.downgrade();
+    let mids = ctx.registry().get_or_create("VrMid");
+    let watched = mids.clone();
+    out.own(mids.subscribe_diffs(move |_| {
+        let Some(out) = to.upgrade() else {
+            return;
+        };
+        let id = Arc::<str>::from("x");
+        let row = || Arc::new(doc("x", "nowhere", "made")) as Arc<dyn AnyItem>;
+        let asked = watched.get_value(&id).is_some();
+        if replace {
+            let entries = asked.then(|| (id, row())).into_iter().collect();
+            out.apply_diff_owned(MapDiff::Initial { entries });
+        } else if !asked {
+            drop(out.remove(&id));
+        } else if out.get_value(&id).is_none() {
+            drop(out.insert(id, row()));
+        }
+    }));
+    out.lock()
+}
+
+#[myko::myko_query(VrDoc)]
+pub struct BrMadeWhileAsked {
+    pub replace: bool,
+}
+impl QueryHandler for BrMadeWhileAsked {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        Some(made_while_asked(&ctx.query_context, ctx.query.replace))
+    }
+}
+
+/// A made row stays hidden once the stores had a row with its id, for as long
+/// as the build holds it. When the build drops it and makes it again, it goes
+/// out.
+#[test]
+fn a_made_row_that_was_dropped_and_made_again_goes_out() {
+    let _alone = alone();
+    for replace in [false, true] {
+        let (_server, ctx, reader) = world();
+        let answer = Tap::new(reader.query_map_untyped(BrMadeWhileAsked { replace }));
+        for round in 0..3 {
+            ctx.set(&mid("x", "ask")).unwrap();
+            assert_eq!(
+                held(&answer.map),
+                rows(&[("x", "made")]),
+                "{replace} {round}"
+            );
+            ctx.set(&doc("x", "theirs", "SECRET")).unwrap();
+            assert_eq!(held(&answer.map), rows(&[]), "{replace} {round}");
+            ctx.del(&doc("x", "theirs", "SECRET")).unwrap();
+            ctx.set(&dir("other", "t")).unwrap();
+            assert_eq!(held(&answer.map), rows(&[]), "{replace} {round}");
+            ctx.del(&mid("x", "ask")).unwrap();
+            assert_eq!(held(&answer.map), rows(&[]), "{replace} {round}");
+        }
+        let told = format!("{:?}", answer.taken());
+        assert!(!told.contains("SECRET"), "{told}");
+    }
+}
+
+/// The docs that the reader could read when the answer was built, given out
+/// when the first mid comes.
+#[myko::myko_query(VrDoc)]
+pub struct BrLateKept {}
+impl QueryHandler for BrLateKept {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        let registry = ctx.query_context.registry();
+        let taken = registry.get_or_create("VrDoc").snapshot();
+        let out = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
+        let to = out.downgrade();
+        let mids = registry.get_or_create("VrMid");
+        let watched = mids.clone();
+        out.own(mids.subscribe_diffs(move |_| {
+            if let Some(out) = to.upgrade().filter(|_| !watched.snapshot().is_empty()) {
+                for (id, row) in &taken {
+                    drop(out.insert(id.clone(), row.clone()));
+                }
+            }
+        }));
+        Some(out.lock())
+    }
+}
+
+/// A build gives rows out later than it took them. A row that left reach
+/// since is hidden, and one that is gone goes out as the reader could read it.
+#[test]
+fn a_kept_row_that_is_given_out_late_is_judged_then() {
+    let _alone = alone();
+    let (_server, ctx, reader) = world();
+    let answer = Tap::new(reader.query_map_untyped(BrLateKept {}));
+    assert_eq!(held(&answer.map), rows(&[]));
+    ctx.set(&doc("m1", "theirs", "SECRET")).unwrap();
+    ctx.set(&doc("m2", "theirs", "SECRET")).unwrap();
+    ctx.del(&doc("m2", "theirs", "SECRET")).unwrap();
+    Domain::root().flush();
+    ctx.set(&mid("go", "go")).unwrap();
+    assert_eq!(held(&answer.map), rows(&[("m2", "m2")]));
+    let told = format!("{:?}", answer.taken());
+    assert!(!told.contains("SECRET"), "{told}");
 }
