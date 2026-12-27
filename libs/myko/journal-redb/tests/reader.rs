@@ -1,6 +1,6 @@
 //! A second handle that only reads: a commit that the disk holds up does not
-//! hold it up, it never sees a commit that is not durable, and it refuses
-//! once a commit failed.
+//! hold it up, it never sees a commit that is not durable, also not in the
+//! order of the entries, and it refuses once a commit failed.
 #![allow(
     clippy::panic,
     clippy::unwrap_used,
@@ -18,7 +18,7 @@ use std::{
 };
 
 use myko_entry::Sequence;
-use myko_journal::{Journal as _, Shelf};
+use myko_journal::{Journal as _, Ordered, Position, Shelf};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
 
 const LIMIT: Duration = Duration::from_mins(1);
@@ -132,4 +132,59 @@ fn a_reader_goes_on_during_a_commit_and_sees_it_once_it_is_durable() {
     let failed = journal.commit(vec![chain.record(&third, Shelf::Accepted)]);
     assert!(failed.is_err());
     assert!(reader.top(&id).is_err(), "it answers after a failed commit");
+}
+
+/// A reader has the order from memory that it shares with the handle that
+/// writes, so nothing but the rule below keeps a commit that the disk holds
+/// up out of what it reads.
+#[test]
+fn a_reader_has_the_position_of_an_entry_once_its_commit_is_durable_and_not_before() {
+    let chain = common::Chain::new(6);
+    let id = chain.founding.header().chain();
+    let second = chain.after(&chain.founding, 1);
+    let disk = Slow {
+        bytes: common::Memory::of(Vec::new()),
+        state: Arc::default(),
+    };
+    let journal = RedbJournal::open_backend(disk.clone(), Options::default()).unwrap();
+    let mut journal = Ordered::new(journal);
+    journal.start().unwrap();
+    journal
+        .commit(vec![chain.record(&chain.founding, Shelf::Accepted)])
+        .unwrap();
+    let reader = journal.reader().expect("redb has readers");
+    let two = Position::new(2).unwrap();
+    let number = Sequence::new(2).unwrap();
+    disk.set(|state| state.holds = true);
+    let record = chain.record(&second, Shelf::Accepted);
+    let commits = std::thread::spawn(move || {
+        let committed = journal.commit(vec![record]);
+        (journal, committed)
+    });
+    disk.until_held();
+    let (told, found) = mpsc::channel();
+    let reads = std::thread::spawn(move || {
+        let has = |position| reader.at_position(position).map(|record| record.is_some());
+        let during = (
+            reader.end(),
+            has(Position::FIRST),
+            has(two),
+            reader.position_at(&id, number),
+        );
+        told.send(during).unwrap();
+        reader
+    });
+    let during = found.recv_timeout(LIMIT).expect("a read waited");
+    assert_eq!(
+        during,
+        (Ok(Some(Position::FIRST)), Ok(true), Ok(false), Ok(None))
+    );
+    let reader = reads.join().unwrap();
+    disk.set(|state| state.holds = false);
+    let (_journal, committed) = commits.join().unwrap();
+    assert_eq!(committed, Ok(()));
+    assert_eq!(reader.end(), Ok(Some(two)));
+    assert_eq!(reader.position_at(&id, number), Ok(Some(two)));
+    let stored = reader.at_position(two).unwrap().expect("the entry");
+    assert_eq!(stored.header().id(), second.header().id());
 }
