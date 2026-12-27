@@ -1847,7 +1847,7 @@ impl Partitions {
         // A store hands its rows over in an order of its own, and an edge is
         // refused where a row it ends at is not there yet.
         let is_edge = |row: &Item| {
-            inventory::iter::<EdgeRegistration>
+            inventory::iter::<crate::graph::EdgeRegistration>
                 .into_iter()
                 .any(|edge| edge.edge_type == row.entity_type())
         };
