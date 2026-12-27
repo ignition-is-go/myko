@@ -2185,13 +2185,13 @@ fn replaying_the_log_rebuilds_what_live_execution_built() {
         .expect("routed write in late");
     root.set(&reading("late", "late-reading", 6))
         .expect("keyed write in late");
-    // A partition that closes and opens again: its keyed rows went with it,
-    // its routed rows were held and came back.
+    // A partition that closes and opens again: its rows waited outside all
+    // partitions and are back.
     root.set(&runtime_row("again")).expect("open again");
     assign(root, "returns", "again");
     root.set(&sample("returns", 7))
         .expect("routed write in again");
-    root.set(&reading("again", "lost", 8))
+    root.set(&reading("again", "back", 8))
         .expect("keyed write in again");
     root.del(&runtime_row("again")).expect("close again");
     root.set(&runtime_row("again")).expect("reopen again");
@@ -2494,15 +2494,12 @@ fn bulk_delete_preserves_explicit_partition_and_shared_contexts() {
 
     let _serial = SERIAL.lock();
     let fixture = fixture();
-    for runtime in ["a", "b"] {
-        fixture
-            .root
-            .set(&reading(runtime, "same-id", 1))
-            .expect("reading");
+    for (runtime, id) in [("a", "in-a"), ("b", "in-b")] {
+        fixture.root.set(&reading(runtime, id, 1)).expect("reading");
     }
     fixture.root.settle();
     let result = reading::DeletePrReadings {
-        ids: vec!["same-id".into()],
+        ids: vec!["in-a".into(), "in-b".into()],
     }
     .execute(CommandContext::new(
         "DeletePrReadings".into(),
@@ -2651,8 +2648,10 @@ fn bulk_delete_reports_partial_failure_and_continues_other_partitions() {
     );
 }
 
+/// An id names one row, wherever that is. Set in another partition, it moves
+/// there, so an id alone always says which row is meant.
 #[test]
-fn ambiguous_bulk_ids_fail_preflight_without_deleting() {
+fn an_id_that_is_set_in_two_partitions_is_one_row() {
     use myko::command::{CommandContext, CommandHandler};
 
     let _serial = SERIAL.lock();
@@ -2660,40 +2659,34 @@ fn ambiguous_bulk_ids_fail_preflight_without_deleting() {
     for runtime in ["a", "b"] {
         fixture
             .root
-            .set(&reading(runtime, "duplicate", 1))
+            .set(&reading(runtime, "moves", 1))
             .expect("reading");
     }
     fixture
         .root
-        .set(&reading("a", "otherwise-valid", 1))
+        .set(&reading("a", "stays", 1))
         .expect("reading");
     fixture.root.settle();
-    let error = reading::DeletePrReadings {
-        ids: vec!["otherwise-valid".into(), "duplicate".into()],
+    let ids = |ctx: &MykoServerContext| -> Vec<String> {
+        ctx.query_snapshot(GetAllPrReadings {}, request(ctx))
+            .iter()
+            .map(|row| row.id().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&fixture.a), ["stays"]);
+    assert_eq!(ids(&fixture.b), ["moves"]);
+    let deleted = reading::DeletePrReadings {
+        ids: vec!["stays".into(), "moves".into()],
     }
     .execute(CommandContext::new(
         "DeletePrReadings".into(),
         fixture.root.new_server_transaction(),
         Arc::new(fixture.root.clone()),
     ))
-    .expect_err("ambiguous placement");
-    assert!(error.message.contains("ambiguous"));
-    assert!(error.partition_outcomes.is_empty());
+    .expect("both are found");
+    assert_eq!(deleted.deleted_count, 2);
     fixture.root.settle();
-    assert_eq!(
-        fixture
-            .a
-            .query_snapshot(GetAllPrReadings {}, request(&fixture.a))
-            .len(),
-        2
-    );
-    assert_eq!(
-        fixture
-            .b
-            .query_snapshot(GetAllPrReadings {}, request(&fixture.b))
-            .len(),
-        1
-    );
+    assert!(ids(&fixture.a).is_empty() && ids(&fixture.b).is_empty());
 }
 
 #[test]

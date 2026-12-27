@@ -12,6 +12,19 @@
 //! - **At-least-once**: A saga may see the same change more than once; its
 //!   commands must tolerate repeats (see [`SagaContext`])
 //!
+//! # What a saga hears
+//!
+//! - It hears of each write that memory showed. A write that is stored and
+//!   that a later write of the row passed on its way to a partition was never
+//!   shown, and it does not hear of that one.
+//! - It hears of the last write of a row.
+//! - It hears the writes of one row in the order of the store when they were
+//!   made one after the other. Two threads that write one row at the same
+//!   moment can be heard in either order. A saga that needs what the row is now
+//!   reads the row.
+//!
+//! A saga that catches up from a log hears what the log has, in its order.
+//!
 //! # Example
 //!
 //! ```rust,no_run

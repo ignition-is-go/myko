@@ -501,7 +501,6 @@ fn a_field_that_was_changed_in_its_room_can_be_put_back() {
 }
 
 #[test]
-#[ignore = "known fault: a row that is set into another partition stays in the memory of the first one until a start"]
 fn a_row_that_is_set_into_another_room_leaves_the_first_one() {
     let run = Run::new("moved");
     let mut row = page("p", 1, 1);
@@ -512,7 +511,6 @@ fn a_row_that_is_set_into_another_room_leaves_the_first_one() {
 }
 
 #[test]
-#[ignore = "known fault: a partition that closed and opens again has no keyed rows until a start"]
 fn a_room_that_opens_again_has_its_rows() {
     let run = Run::new("reopened");
     run.server.set(&page("p", 1, 1)).unwrap();
@@ -522,7 +520,6 @@ fn a_room_that_opens_again_has_its_rows() {
 }
 
 #[test]
-#[ignore = "known fault: a removal does not reach what belongs to it in a partition that closed and opened again"]
 fn a_removal_reaches_the_rows_of_a_room_that_opened_again() {
     let run = Run::new("reopened-cascade");
     let whole = tag("whole", 1);
@@ -540,7 +537,6 @@ fn a_removal_reaches_the_rows_of_a_room_that_opened_again() {
 }
 
 #[test]
-#[ignore = "known fault: a routed row that was removed by id in its partition is back in memory when its home moves"]
 fn a_row_that_was_removed_in_its_room_does_not_move() {
     let run = Run::new("removed-moves");
     place(&run.server, "s");
@@ -554,7 +550,6 @@ fn a_row_that_was_removed_in_its_room_does_not_move() {
 /// Two threads make a sample and its home at the same moment, both for the
 /// first time.
 #[test]
-#[ignore = "known fault: a routed row that is made at the same moment as the row that routes it can be in no partition until a start"]
 fn a_row_that_is_made_together_with_its_home_is_in_its_room() {
     let pairs = 500;
     let mut missing = 0;

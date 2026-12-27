@@ -9,10 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{
-    Arc, BTreeMap, EdgeApplyMode, Item, MEventType, Mutex, Opened, Ordering, Origin, Partition,
-    Partitions, Placement, Route,
-};
+use super::{Arc, Mutex, Opened, Ordering, Partition, Partitions, Placement, Shelf};
 
 const MAX_ATTEMPTS: u32 = 3;
 const POLL: Duration = Duration::from_millis(50);
@@ -32,7 +29,8 @@ pub struct PartitionRecovery {
 }
 
 pub(super) struct Recovery {
-    rows: Mutex<BTreeMap<(&'static str, Arc<str>), Item>>,
+    /// The keyed rows of the partition. They outlast it.
+    shelf: Arc<Shelf>,
     state: Mutex<RetryState>,
     running: AtomicBool,
 }
@@ -43,11 +41,15 @@ struct RetryState {
     healthy_since: Instant,
 }
 
-impl Default for Recovery {
-    fn default() -> Self {
+impl Recovery {
+    pub(super) const fn shelf(&self) -> &Arc<Shelf> {
+        &self.shelf
+    }
+
+    pub(super) fn new(shelf: Arc<Shelf>) -> Self {
         let now = Instant::now();
         Self {
-            rows: Mutex::new(BTreeMap::new()),
+            shelf,
             state: Mutex::new(RetryState {
                 attempts: 0,
                 next: now,
@@ -59,27 +61,6 @@ impl Default for Recovery {
 }
 
 impl Partition {
-    pub(crate) fn remember(&self, item: &Item, change: MEventType) {
-        if !self.ctx.partitions().is_some_and(|p| {
-            matches!(
-                p.schema.routes.get(item.entity_type()),
-                Some(Route::Keyed(_))
-            )
-        }) {
-            return;
-        }
-        let key = (item.entity_type(), item.id());
-        let mut rows = self.recovery.rows.lock();
-        match change {
-            MEventType::SET => {
-                rows.insert(key, Arc::clone(item));
-            }
-            MEventType::DEL => {
-                rows.remove(&key);
-            }
-        }
-    }
-
     pub(crate) fn recovery_status(&self) -> PartitionRecovery {
         let state = self.recovery.state.lock();
         PartitionRecovery {
@@ -116,6 +97,7 @@ impl Partitions {
                     let Some(partitions) = weak.upgrade() else {
                         break;
                     };
+                    partitions.drop_failed_closing();
                     for partition in partitions.all() {
                         partitions.consider_recovery(&partition);
                     }
@@ -123,6 +105,23 @@ impl Partitions {
             })
         {
             tracing::error!(%error, "could not start partition recovery supervisor");
+        }
+    }
+
+    /// A partition that failed while it closed applies nothing more. Its rows
+    /// are known without it.
+    fn drop_failed_closing(&self) {
+        let failed: Vec<_> = {
+            let mut closing = self.closing.lock();
+            let keys: Vec<_> = closing
+                .iter()
+                .filter(|(_, partition)| partition.domain.failure().is_some())
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.iter().filter_map(|key| closing.remove(key)).collect()
+        };
+        for partition in failed {
+            crate::core::off_wave::off_wave(move || drop(partition));
         }
     }
 
@@ -223,7 +222,7 @@ impl Partitions {
             state.attempts
         };
         let fresh = Partition::with_recovery(self, old.key.clone(), Arc::clone(&old.recovery));
-        let mut rows: Vec<Item> = old.recovery.rows.lock().values().cloned().collect();
+        let (mut rows, departed) = old.recovery.shelf.rows();
         for placements in self.placements.values() {
             for placement in &placements.rows {
                 if placement.value().key() == Some(&old.key)
@@ -233,15 +232,8 @@ impl Partitions {
                 }
             }
         }
-        let restored = fresh.domain.enter(|| {
-            fresh.ctx.submit_local(
-                rows,
-                MEventType::SET,
-                Origin::Replay,
-                EdgeApplyMode::Authoritative,
-            )
-        });
-        if let Err(error) = restored {
+        fresh.restore(self, &rows, false);
+        if let Some(error) = fresh.domain.failure() {
             fresh.domain.close();
             tracing::error!(partition = %old.key, attempt, %error, "partition recovery failed");
             return;
@@ -266,6 +258,7 @@ impl Partitions {
             alive.push(Arc::downgrade(&fresh));
         }
         self.open.insert(old.key.clone(), Arc::clone(&fresh));
+        self.take_out_departed(&fresh, &rows, departed);
         old.recovery.state.lock().healthy_since = Instant::now();
         drop(admitting);
         drop(stripes);

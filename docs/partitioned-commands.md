@@ -8,9 +8,11 @@ commands are not automatically split: they can opt into
 
 An explicit command partition remains authoritative. Shared entity types keep
 executing in their original context. Bulk delete ignores missing IDs and counts
-unique rows actually deleted, as before. An ID present in multiple open
-partitions is ambiguous and rejected before execution; select an explicit
-partition to address such a row. Item destinations must resolve and be open
+unique rows actually deleted, as before. An ID names one row of its type. A
+row that is set with the key of another partition moves there, so it is in one
+partition at most. While another thread moves it, both can show it for a
+moment, and the command is then rejected as ambiguous before execution. Item
+destinations must resolve and be open
 before any group executes. This routing preflight is not a transaction or a
 promise that later mutation validation will succeed.
 

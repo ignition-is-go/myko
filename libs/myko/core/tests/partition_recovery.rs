@@ -264,7 +264,7 @@ fn repeated_startup_crashes_exhaust_the_budget_then_allow_manual_retry() {
 }
 
 #[test]
-fn a_close_does_not_resurrect_a_crashed_partition() {
+fn a_crashed_partition_stays_closed_and_has_its_rows_when_it_opens_again() {
     let (root, _) = fixture();
     let key = PartitionKey::new("a");
     let old = root.partition(&key).expect("a");
@@ -274,7 +274,7 @@ fn a_close_does_not_resurrect_a_crashed_partition() {
     thread::sleep(Duration::from_millis(200));
     assert!(root.partition(&key).is_none());
     let reopened = root.open_partition(key.clone()).expect("reopen");
-    assert_eq!(level(&reopened, "old"), None, "close discards keyed rows");
+    assert_eq!(level(&reopened, "old"), Some(31));
     assert_eq!(root.partition_recovery(&key).expect("status").attempts, 0);
 }
 

@@ -437,10 +437,11 @@ fn opened(root: &MykoServerContext) -> MykoServerContext {
     root.partition(&PartitionKey::new("a")).unwrap()
 }
 
-/// A later write came to memory first. The one that is passed over is stored
-/// all the same, and a saga that acts on each write hears of it.
+/// A later write came to memory first. The one that is passed over is stored,
+/// and memory never shows it. A saga hears what memory showed, so it does not
+/// hear an old value after the new one.
 #[test]
-fn a_saga_hears_of_a_write_that_a_later_one_passed_in_memory() {
+fn a_saga_does_not_hear_of_a_write_that_a_later_one_passed_in_memory() {
     let nothing: [Arc<dyn AnyItem>; 0] = [];
     // One row and several take different paths.
     for ids in [&["u1"][..], &["u1", "u2"]] {
@@ -465,10 +466,7 @@ fn a_saga_hears_of_a_write_that_a_later_one_passed_in_memory() {
             })
             .collect();
         heard.sort_unstable();
-        let expected: Vec<_> = ids
-            .iter()
-            .flat_map(|id| [((*id).to_owned(), 1), ((*id).to_owned(), 2)])
-            .collect();
+        let expected: Vec<_> = ids.iter().map(|id| ((*id).to_owned(), 2)).collect();
         assert_eq!(heard, expected);
         for id in ids {
             assert_eq!(looks.shown("PsCursor", id).unwrap()["x"], 2, "{id}");
