@@ -14,6 +14,9 @@ pub enum Place {
     ReadRow,
     /// An index of places has read a row and has not kept it yet.
     RowRead,
+    /// The policy revision of a caller's access is read, and its rights are
+    /// not resolved yet.
+    RevisionRead,
     /// An index of places has taken a delivered change down and has told no
     /// answer of it yet.
     Noted,

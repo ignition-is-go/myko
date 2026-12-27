@@ -24,7 +24,7 @@ use std::{
 };
 
 use myko::{
-    hyphae::{Gettable as _, scheduler::Domain},
+    hyphae::{Gettable as _, MapDiff, scheduler::Domain},
     item::AnyItem,
     prelude::{GraphQuerying as _, Querying as _, Reporting as _, Searching as _, ToValue},
     relationship::{AncestryIndex, Moved},
@@ -411,7 +411,8 @@ fn an_answer_opened_while_a_step_is_delivered_comes_to_rest() {
     }
 }
 
-/// A reader may read a doc before and after a step that changes it. A look
+/// A reader may read a doc before and after a step that changes it and puts
+/// it into another dir. A look
 /// between the store and the delivery of that step finds another row in the
 /// stores than the answer holds. It takes nothing away, so the reader gets
 /// the new row and no delete before it.
@@ -419,6 +420,7 @@ fn an_answer_opened_while_a_step_is_delivered_comes_to_rest() {
 fn a_row_that_stays_readable_is_never_taken_back() {
     let _alone = alone();
     let (_server, ctx) = world("t", "a");
+    ctx.set(&dir("d2", "t")).expect("step");
     let tap = Tap::new(reader(&ctx, "r").query_map_untyped(GetAllVrDocs {}));
     Domain::root().flush();
     assert_eq!(tap.taken(), [upsert("x", &doc("x", "d", "a"))]);
@@ -426,18 +428,49 @@ fn a_row_that_stays_readable_is_never_taken_back() {
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
             stop.me();
-            ctx.set(&doc("x", "d", "b")).expect("step");
+            ctx.set(&doc("x", "d2", "b")).expect("step");
         });
         stop.reached();
-        // A change of another team makes the answer look at every doc.
+        // A change of another team makes the answer look at the docs that
+        // sit somewhere else now.
         ctx.set(&team("t9", "o")).expect("step");
         Domain::root().flush();
         assert_eq!(tap.taken(), []);
         stop.go();
         writer.join().unwrap();
         Domain::root().flush();
-        assert_eq!(tap.taken(), [upsert("x", &doc("x", "d", "b"))]);
+        assert_eq!(tap.taken(), [upsert("x", &doc("x", "d2", "b"))]);
     });
+}
+
+/// A step puts a doc and its dir into the stores, and no batch is open
+/// around it. Whoever is told of the doc finds the dir in the stores. A step
+/// tells nothing before it is whole.
+#[test]
+fn a_step_tells_nothing_before_it_is_whole() {
+    let _alone = alone();
+    let (_server, ctx) = world("t", "a");
+    let registry = &ctx.registry;
+    let (docs, dirs) = (
+        registry.get_or_create("VrDoc"),
+        registry.get_or_create("VrDir"),
+    );
+    let whole = Arc::new(Mutex::new(Vec::new()));
+    let (told, there) = (whole.clone(), dirs.clone());
+    let _guard = docs.subscribe_diffs(move |diff| {
+        if !matches!(diff, MapDiff::Initial { .. }) {
+            let dir = there.get_value(&Arc::from("d2"));
+            told.lock().unwrap().push(dir.is_some());
+        }
+    });
+    let new_doc: Arc<dyn AnyItem> = Arc::new(doc("y", "d2", "b"));
+    let new_dir: Arc<dyn AnyItem> = Arc::new(dir("d2", "t"));
+    registry.step(["VrDoc", "VrDir"], || {
+        drop(docs.insert(new_doc.id(), new_doc.clone()));
+        drop(dirs.insert(new_dir.id(), new_dir.clone()));
+    });
+    Domain::root().flush();
+    assert_eq!(*whole.lock().unwrap(), [true]);
 }
 
 /// A step changes a doc and gives the right to read it. A look between the

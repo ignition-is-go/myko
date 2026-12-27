@@ -314,3 +314,65 @@ fn a_read_before_the_delivery_of_a_step_has_the_policy_of_that_step() -> TestRes
     assert_eq!(shown, 2);
     Ok(())
 }
+
+/// The access of a caller is being resolved, and its revision is read. Then
+/// a step takes the grant away and writes the row. The access does not pass
+/// for one of the policy after the step with the rights from before it.
+#[test]
+fn an_access_resolved_across_a_step_is_not_one_of_the_policy_after_it() -> TestResult {
+    let World {
+        _server,
+        ctx,
+        authorizer,
+        step,
+    } = world()?;
+    let alice = session("alice", &authorizer)?;
+    // Whether the reader is at the place, and whether it may go on.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let reader = Arc::new(Mutex::new(None));
+    let (at, who) = (gate.clone(), reader.clone());
+    let _hooked = hooks::set(move |place| {
+        let here = Some(std::thread::current().id());
+        if place != Place::RevisionRead
+            || *who.lock().unwrap_or_else(PoisonError::into_inner) != here
+        {
+            return;
+        }
+        let mut state = at.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 = true;
+        at.1.notify_all();
+        drop(
+            at.1.wait_timeout_while(state, Duration::from_secs(20), |state| !state.1)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    });
+    let told = std::thread::scope(|scope| -> TestResult<bool> {
+        let read = scope.spawn(|| {
+            *reader.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(std::thread::current().id());
+            let mut read = ReadAccess::of(Some(&alice));
+            readable_id(OrderBook::ENTITY_NAME_STATIC, "1", &mut read, &ctx.registry).is_some()
+        });
+        let late = {
+            let state = gate.0.lock().map_err(|_| "poisoned")?;
+            gate.1
+                .wait_timeout_while(state, Duration::from_secs(20), |state| !state.0)
+                .map_err(|_| "poisoned")?
+                .1
+        };
+        let shown = ctx
+            .peer_rows()
+            .show(&step, |_, _| false)
+            .map(|rows| rows.shown);
+        gate.0.lock().map_err(|_| "poisoned")?.1 = true;
+        gate.1.notify_all();
+        assert!(!late.timed_out(), "the revision was not read");
+        assert_eq!(shown?, 2);
+        Ok(read.join().map_err(|_| "the reader panicked")?)
+    })?;
+    assert!(
+        !told,
+        "the row was told under the rights from before the step"
+    );
+    Ok(())
+}

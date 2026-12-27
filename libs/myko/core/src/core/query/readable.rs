@@ -102,19 +102,12 @@ impl ReadAccess {
         let Some(auth) = auth.filter(|_| tree.protects_anything()) else {
             return Self::unrestricted();
         };
-        // The access of one revision: the revision is the same before and
-        // after the policy was read. When the policy never rests, the value
-        // is told from a current one by `is_current`.
-        let mut revision = auth.policy_revision();
-        let mut rights = Self::rights(tree, auth, revision);
-        for _ in 0..TRIES {
-            let now = auth.policy_revision();
-            if now == revision {
-                break;
-            }
-            revision = now;
-            rights = Self::rights(tree, auth, revision);
-        }
+        // The revision first. The rights are then of that revision or of a
+        // later one, and `is_current` tells which. Read the other way round,
+        // rights from before a step could pass for the rights after it.
+        let revision = auth.policy_revision();
+        crate::store::hooks::reach(crate::store::hooks::Place::RevisionRead);
+        let rights = Self::rights(tree, auth, revision);
         Self {
             rights,
             from: Some(Resolved {
