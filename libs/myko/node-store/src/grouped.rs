@@ -20,6 +20,9 @@ pub struct Grouped<J> {
     /// `None` while a journal that failed is closed and did not open again.
     /// It is shared with the readers of [`Grouped::stored`].
     inner: Arc<Mutex<Option<J>>>,
+    /// The journal's own reader, when it has one. A commit holds `inner` for
+    /// as long as the disk takes, and those readers must not wait for it.
+    reader: Arc<Mutex<Option<J>>>,
     waiting: RefCell<Waiting>,
     /// Records on the disk that [`Grouped::flush_records`] has not returned.
     untold: RefCell<Vec<Record>>,
@@ -33,34 +36,44 @@ pub type Reopen<J> = Box<dyn FnMut() -> Result<J, JournalError> + Send>;
 
 /// What is on the disk of a [`Grouped`] journal, for a reader on any thread.
 /// It never sees a record that waits.
-pub struct Stored<J>(Arc<Mutex<Option<J>>>);
+pub struct Stored<J> {
+    inner: Arc<Mutex<Option<J>>>,
+    reader: Arc<Mutex<Option<J>>>,
+}
 
 impl<J: Journal> Stored<J> {
     /// The record with this number in `chain`. `None` when there is none, or
     /// more than one.
     pub fn at(&self, chain: &ChainId, number: Sequence) -> Result<Option<Record>, JournalError> {
-        let mut records = lock(&self.0)
-            .as_ref()
-            .ok_or_else(closed)?
-            .at(chain, number)?;
+        let mut records = self.read(|journal| journal.at(chain, number))?;
         Ok(records.pop().filter(|_| records.is_empty()))
     }
 
     pub fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
-        lock(&self.0).as_ref().ok_or_else(closed)?.chains()
+        self.read(J::chains)
+    }
+
+    fn read<T>(&self, call: impl FnOnce(&J) -> Result<T, JournalError>) -> Result<T, JournalError> {
+        if let Some(reader) = lock(&self.reader).as_ref() {
+            return call(reader);
+        }
+        lock(&self.inner)
+            .as_ref()
+            .map_or_else(|| Err(closed()), call)
     }
 
     /// Lets go of the journal, so its file is free.
     pub fn close(&self) {
-        drop(lock(&self.0).take());
+        drop(lock(&self.reader).take());
+        drop(lock(&self.inner).take());
     }
 }
 
 #[cfg(test)]
 impl<J> Stored<J> {
     /// Keeps the journal in use, as a call that hangs in the disk does.
-    pub fn hold(&self) -> impl Drop + '_ {
-        lock(&self.0)
+    pub fn hold(&self) -> (MutexGuard<'_, Option<J>>, MutexGuard<'_, Option<J>>) {
+        (lock(&self.reader), lock(&self.inner))
     }
 }
 
@@ -83,6 +96,7 @@ struct Waiting {
 impl<J: Journal> Grouped<J> {
     pub fn new(inner: J) -> Self {
         Self {
+            reader: Arc::new(Mutex::new(inner.reader())),
             inner: Arc::new(Mutex::new(Some(inner))),
             waiting: RefCell::default(),
             untold: RefCell::default(),
@@ -113,6 +127,7 @@ impl<J: Journal> Grouped<J> {
             return Ok(());
         };
         // Dropped first, because the open journal holds its own lock.
+        drop(lock(&self.reader).take());
         drop(lock(&self.inner).take());
         let journal = (reopen.borrow_mut())()?;
         if let Some(newest) = newest
@@ -122,6 +137,7 @@ impl<J: Journal> Grouped<J> {
                 "the journal opened again without the entry {newest}, which it held"
             )));
         }
+        *lock(&self.reader) = journal.reader();
         *lock(&self.inner) = Some(journal);
         Ok(())
     }
@@ -135,24 +151,6 @@ impl<J: Journal> Grouped<J> {
     /// How many records wait for a flush.
     pub fn waiting(&self) -> usize {
         self.waiting.borrow().batch.len()
-    }
-
-    /// Takes back every record after the first `count` that wait, so none of
-    /// them reaches the disk. They must have been in no flush, not in one that
-    /// failed either, because its records can be stored all the same.
-    ///
-    /// A node that wrote them has them in its state, so its owner opens
-    /// another one.
-    ///
-    /// NOTE(ts): no reply of a walk may be taken in between the count and this.
-    /// It writes notes, and those take all that waits to the disk with them.
-    pub(crate) fn take_back(&self, count: usize) -> Result<(), JournalError> {
-        let mut batch = std::mem::take(&mut *self.waiting.borrow_mut()).batch;
-        batch.truncate(count);
-        let mut index = MemoryJournal::default();
-        index.commit(batch.clone())?;
-        *self.waiting.borrow_mut() = Waiting { batch, index };
-        Ok(())
     }
 
     /// The place of the newest record that waits for a flush. It is not on
@@ -202,7 +200,10 @@ impl<J: Journal> Grouped<J> {
 
     /// What is on the disk, for a reader on any thread.
     pub(crate) fn stored(&self) -> Stored<J> {
-        Stored(Arc::clone(&self.inner))
+        Stored {
+            inner: Arc::clone(&self.inner),
+            reader: Arc::clone(&self.reader),
+        }
     }
 
     fn count_start(&self) -> Result<Starts, JournalError> {

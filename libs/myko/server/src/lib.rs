@@ -389,6 +389,7 @@ impl MykoServerBuilder {
     /// Build the server.
     #[must_use]
     pub fn build(self) -> MykoServer {
+        myko::server::set_step_aside(blocking_work::step_aside);
         let bind_addr = self
             .bind_addr
             .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 5155)));
@@ -930,7 +931,10 @@ impl MykoServer {
                     let cmd_ctx =
                         CommandContext::new(Arc::from(command_name), req, server_ctx.clone());
 
-                    if let Err(err) = command.execute_boxed(cmd_ctx) {
+                    // Nobody waits for an answer. It is an operation all the
+                    // same, so a store keeps what it writes together.
+                    let (executed, _) = Operation::run(move || command.execute_boxed(cmd_ctx));
+                    if let Err(err) = executed {
                         tracing::error!(
                             "Saga {} command {} failed: {}",
                             saga_name,
@@ -1075,6 +1079,14 @@ impl MykoServer {
         if *loaded {
             return Ok(());
         }
+        let mut entity_types: Vec<&str> = self
+            .handler_registry
+            .entity_types()
+            .map(std::convert::AsRef::as_ref)
+            .collect();
+        entity_types.sort_unstable();
+        self.persisters.check_types(&entity_types)?;
+        self.persisters.check_one_journal()?;
         let mut loading = self.ctx().load_log();
         start.store.load(&mut loading)?;
         let summary = loading.finish().map_err(|error| error.to_string())?;
@@ -1342,10 +1354,12 @@ impl MykoServer {
         // once the gateway is actually available to serve requests, not just
         // listening.
         let listener = TcpListener::bind(&self.config.bind_addr).await?;
-        tracing::info!("MykoServer listening on {}", self.config.bind_addr);
+        // With port 0 the system picks one, which only the listener knows.
+        let bound = listener.local_addr()?;
+        tracing::info!("MykoServer listening on {bound}");
         tracing::info!(
             "Myko gateway: ws://{}{} | MCP: {} (POST + WS + SSE)",
-            self.config.bind_addr,
+            bound,
             self.websocket_path,
             self.mcp_path
         );
@@ -1369,10 +1383,12 @@ impl MykoServer {
         AllowedOrigins::from_env()?;
         self.validate_endpoint_paths()?;
         let listener = TcpListener::bind(&self.config.bind_addr).await?;
-        tracing::info!("MykoServer listening on {}", self.config.bind_addr);
+        // With port 0 the system picks one, which only the listener knows.
+        let bound = listener.local_addr()?;
+        tracing::info!("MykoServer listening on {bound}");
         tracing::info!(
             "Myko gateway: ws://{}{} | MCP: {} (POST + WS + SSE)",
-            self.config.bind_addr,
+            bound,
             self.websocket_path,
             self.mcp_path
         );

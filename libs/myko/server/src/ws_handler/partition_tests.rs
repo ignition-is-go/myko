@@ -368,7 +368,7 @@ fn run_command(
         ctx,
         &deferred_tx,
         &mpsc::channel(4).0,
-        &DropLogger::new("client".into(), watch::channel(false).0),
+        &Arc::new(DropLogger::new("client".into(), watch::channel(false).0)),
         "client".into(),
         CommandJob {
             auth: None,

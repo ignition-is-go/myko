@@ -9,12 +9,12 @@ use std::{
 };
 
 use myko_entry::{
-    ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    Edit, EntityRef, Entry, EntryId, FieldEdit, FieldEdits, Finish, FinishedTransactions,
-    FoundPrincipal, FoundThing, Group, Link, ListVersion, Majors, Mark, MigrationId, NodeId,
-    NodeList, Opens, Origin, Part, Payload, Place, Placed, PrincipalId, PublicKey, Receipt,
-    RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer, StartId, Starts,
-    Statement, Subject, ThingId, TypeName, Unsigned, Unverified, WallTime,
+    ActsBy, Authority, Began, CONTROL, ChainHead, ChainId, Change, Commands, Content, Control,
+    Delivery, Durable, Edit, EntityRef, Entry, EntryId, FieldEdit, FieldEdits, Finish,
+    FinishedTransactions, FoundPrincipal, FoundThing, Group, Link, ListVersion, Majors, Mark,
+    MigrationId, NodeId, NodeList, Opens, Origin, Part, Payload, Place, Placed, PrincipalId,
+    PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
+    StartId, Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified, WallTime,
 };
 use myko_journal::{Journal, JournalError, NoteEdit, Record, Shelf};
 
@@ -110,6 +110,8 @@ pub struct Node<J, S> {
     journal: J,
     env: Env,
     starts: Starts,
+    /// Whether an entry of its own was checked since it was opened.
+    signs_as_named: bool,
     /// How every entry in the journal stands. The shelves in the journal
     /// are a durable copy of this answer, and it is made again from the
     /// journal at open.
@@ -244,6 +246,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             journal,
             env,
             starts,
+            signs_as_named: false,
             engine,
             state: State::default(),
             build,
@@ -529,7 +532,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns an error if this node would not accept the entry from another,
     /// or could not make it durable. Nothing is written then.
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
-        self.write_from(root, draft, None)
+        self.write_from(root, draft, None, None)
     }
 
     fn write_from(
@@ -537,11 +540,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         root: Root,
         draft: Draft,
         origin: Option<Origin>,
+        group: Option<Group>,
     ) -> Result<Entry, WriteError> {
         self.running()?;
         self.at_level(&root, &draft.ty)?;
         let acting = self.for_owner(&root)?;
-        let group = self.group();
+        let group = group.unwrap_or_else(|| self.group());
         self.change(root, acting, draft, group, origin)
     }
 
@@ -706,11 +710,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// As [`Node::write`].
     pub fn write_seen(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
-        self.write_seen_from(root, draft, None)
+        self.write_seen_from(root, draft, None, None)
     }
 
     /// As [`Node::write_seen`], for a change that is part of the transaction
-    /// `origin` names. The node signs for what it says there.
+    /// `origin` names and of the command `group`. The node signs for what it
+    /// says there. `None` makes the change a command of its own.
     ///
     /// # Errors
     ///
@@ -720,10 +725,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         root: Root,
         draft: Draft,
         origin: Option<Origin>,
+        group: Option<Group>,
     ) -> Result<Entry, WriteError> {
         self.running()?;
         let draft = self.naming_seen(root, draft);
-        self.write_from(root, draft, origin)
+        self.write_from(root, draft, origin, group)
     }
 
     fn naming_seen(&self, root: Root, mut draft: Draft) -> Draft {
@@ -765,6 +771,26 @@ impl<J: Journal, S: Signer> Node<J, S> {
             &Target::Under(root),
             &Content::FinishedTransactions(finished),
         )
+    }
+
+    /// States under `root` which commands of this node are stored in part,
+    /// which of those are at their end, and which an operator has seen.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`], and when no command is named, or one is named
+    /// twice.
+    pub fn state_commands(
+        &mut self,
+        root: Root,
+        began: Vec<Began>,
+        ended: Vec<Group>,
+        seen: Vec<Group>,
+    ) -> Result<Entry, WriteError> {
+        let commands = Commands::new(self.identity.node, began, ended, seen).ok_or(
+            WriteError::Unbuildable("a statement names each command once"),
+        )?;
+        self.append(&Target::Under(root), &Content::Commands(commands))
     }
 
     /// What this node shows for one field of one subject under `root`, at
@@ -1620,11 +1646,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
         };
         let mut salt = [0; 32];
         self.env.entropy.fill(&mut salt);
-        let entry = Unsigned::new(RuleSet::CURRENT, self.starts, place, content, Salt(salt))
-            .sign(&self.identity.key);
-        let verified = Unverified::from(Delivery::Full(entry.clone()))
-            .verify(&key)
-            .map_err(|_| WriteError::Unbuildable("the node's key did not sign its own entry"))?;
+        let unsigned = Unsigned::new(RuleSet::CURRENT, self.starts, place, content, Salt(salt));
+        // NOTE(ts): the first entry since the node was opened shows that the
+        // signer signs with the key it names. The check costs more than all
+        // the rest of a write, so the entries after it go without.
+        let verified = if self.signs_as_named {
+            unsigned.sign_own(&self.identity.key)
+        } else {
+            let entry = unsigned.sign(&self.identity.key);
+            Unverified::from(Delivery::Full(entry))
+                .verify(&key)
+                .map_err(|_| WriteError::Unbuildable("the node's key did not sign its own entry"))?
+        };
+        self.signs_as_named = true;
+        let Delivery::Full(entry) = verified.delivery().clone() else {
+            return Err(WriteError::Unbuildable(
+                "a node's own write has its content",
+            ));
+        };
         let Placed::Durable(durable) = verified.placed() else {
             return Err(WriteError::Unbuildable("a node's own write is numbered"));
         };
