@@ -105,14 +105,14 @@ impl<'a> Planned<'a> {
 
     /// Whether the row that `row` names is there for it.
     fn has(&self, row: &Item, named: &EntityRef) -> bool {
-        match self.changes.get(&key_of(named)) {
-            Some(change) => change.after.is_some(),
-            None => {
+        self.changes.get(&key_of(named)).map_or_else(
+            || {
                 let (kind, id) = (&named.entity_type, &named.id);
                 self.live.server().exists_unloaded(kind, id)
                     || self.live.beside(row, kind, id).is_some()
-            }
-        }
+            },
+            |change| change.after.is_some(),
+        )
     }
 }
 
@@ -132,10 +132,11 @@ impl Rows for Planned<'_> {
     }
 
     fn owned(&self, owner: &Item, kind: &'static str, id: &Arc<str>) -> Option<Item> {
-        match self.changes.get(&HistoryEntityKey::new(kind, id.clone())) {
-            Some(change) => change.after.clone(),
-            None => self.live.beside(owner, kind, id),
-        }
+        let change = self.changes.get(&HistoryEntityKey::new(kind, id.clone()));
+        change.map_or_else(
+            || self.live.beside(owner, kind, id),
+            |change| change.after.clone(),
+        )
     }
 }
 

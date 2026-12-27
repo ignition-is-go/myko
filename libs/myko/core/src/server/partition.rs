@@ -2762,9 +2762,9 @@ pub(crate) mod testing {
             pub room: Arc<str>,
         }
     }
-    pub(crate) use roomed::Roomed;
+    pub use roomed::Roomed;
 
-    pub(crate) fn roomed(id: &str, room: &str) -> Arc<dyn AnyItem> {
+    pub fn roomed(id: &str, room: &str) -> Arc<dyn AnyItem> {
         Arc::new(Roomed {
             id: id.into(),
             room: room.into(),
@@ -2772,7 +2772,7 @@ pub(crate) mod testing {
     }
 
     /// A server with the partitions `a` and `b`, which keep the roomed rows.
-    pub(crate) fn rooms() -> MykoServerContext {
+    pub fn rooms() -> MykoServerContext {
         let schema = PartitionSchema::new()
             .partition_by::<Roomed>(|row| PartitionKey::new(row.room.clone()));
         let root = MykoServerContext::new(

@@ -99,6 +99,10 @@ pub struct EnsuredRow {
 
 /// One change of a row, as [`Life`] looks at it.
 #[derive(Clone, Copy, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is one fact that the log holds of a change"
+)]
 pub struct RowChange<'a> {
     pub revision: i64,
     /// The transaction that it is a part of. `None` for what came after the

@@ -125,7 +125,7 @@ enum Names {
 
 /// What the rows of `kind` name of the rows of `target`, through one field.
 #[derive(Clone)]
-pub(crate) struct Link {
+pub struct Link {
     id: u64,
     pub(crate) kind: &'static str,
     /// Empty when the rows name their targets with a type.
@@ -184,7 +184,7 @@ impl Link {
 
 /// Where to look for the rows that go with a deleted one. A deletion looks in
 /// the stores of its context, and an undo in the rows as it would leave them.
-pub(crate) trait Rows {
+pub trait Rows {
     /// Whether rows of `kind` are kept here.
     fn keeps(&self, kind: &str) -> bool;
     /// The rows that name one of `targets` through `link`, each once.
@@ -200,7 +200,7 @@ pub(crate) trait Rows {
 }
 
 /// What `rows` are named by.
-pub(crate) fn named(rows: &[Arc<dyn AnyItem>]) -> HashSet<EntityRef> {
+pub fn named(rows: &[Arc<dyn AnyItem>]) -> HashSet<EntityRef> {
     let named = rows.iter();
     named
         .map(|row| EntityRef::new(row.entity_type(), row.id()))
@@ -208,7 +208,7 @@ pub(crate) fn named(rows: &[Arc<dyn AnyItem>]) -> HashSet<EntityRef> {
 }
 
 /// The rows in the stores of one context.
-pub(crate) struct Stored<'a>(pub(crate) &'a MykoServerContext);
+pub struct Stored<'a>(pub(crate) &'a MykoServerContext);
 
 impl Rows for Stored<'_> {
     fn keeps(&self, kind: &str) -> bool {
@@ -783,7 +783,7 @@ impl RelationshipManager {
         item: Arc<dyn AnyItem>,
         ctx: &MykoServerContext,
     ) -> Result<(), PersistError> {
-        self.forward_del_batch(std::slice::from_ref(&item), ctx)
+        self.forward_del_batch(&[item], ctx)
     }
 
     /// Forward a batch of DEL events for relationship processing.

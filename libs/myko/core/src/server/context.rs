@@ -7434,6 +7434,7 @@ mod tests {
     /// for the row elsewhere has to keep it out. So it looks once more when it
     /// holds the row.
     #[test]
+    #[allow(clippy::expect_used, reason = "the partition was opened just before")]
     fn a_write_whose_row_went_before_it_held_the_row_is_an_arrival() {
         use crate::server::{
             PartitionKey,
@@ -7441,13 +7442,23 @@ mod tests {
         };
         let root = rooms();
         let a = root.partition(&PartitionKey::new("a")).expect("it is open");
+        // An undo keeps the arrivals, so it waits for a write that holds them.
+        let waits = |held: super::Held<'_>| {
+            std::thread::scope(|scope| {
+                let undo = scope.spawn(|| drop(root.registry.keep_arrivals()));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let waits = !undo.is_finished();
+                drop(held);
+                waits
+            })
+        };
         // As with a store that takes a write first: a write holds its rows.
         a.registry.share_with_peers();
         let row = roomed("x", "a");
         let store = a.registry.get_or_create(row.entity_type());
         store.insert_many(vec![(row.id(), Arc::clone(&row))]);
         let update = std::slice::from_ref(&row);
-        assert!(a.hold_replacement(update, &[])._arrival.is_none());
+        assert!(!waits(a.hold_replacement(update, &[])));
 
         let (holds, is_held) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
@@ -7459,7 +7470,7 @@ mod tests {
                 drop(held);
             });
             assert!(is_held.recv().is_ok());
-            assert!(a.hold_replacement(update, &[])._arrival.is_some());
+            assert!(waits(a.hold_replacement(update, &[])));
         });
     }
 }

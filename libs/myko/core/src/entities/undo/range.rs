@@ -174,13 +174,16 @@ fn extend(
     Ok(count)
 }
 
+/// Each transaction, and how many rows its reversal changes.
+pub(super) type Receipts = Vec<(Arc<str>, usize)>;
+
 /// What a reversal of `histories`, the newest first, does with each row, and
 /// how many rows the reversal of each changes.
 pub(super) fn changes_of(
     ctx: &impl UndoReadContext,
     live: &LiveRows<'_>,
     histories: &[&TransactionHistory],
-) -> Result<(Changes, Vec<(Arc<str>, usize)>), CommandError> {
+) -> Result<(Changes, Receipts), CommandError> {
     let mut changes = Changes::new();
     let mut receipts = Vec::new();
     for history in histories {

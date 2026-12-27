@@ -204,10 +204,10 @@ impl<'a> LiveRows<'a> {
             self.reads.borrow_mut().every = true;
             return partitions.all();
         }
-        let home = match partitions.key_of(target) {
-            Some(key) => self.partition(partitions, &key),
-            None => self.home(partitions, target),
-        };
+        let home = partitions.key_of(target).map_or_else(
+            || self.home(partitions, target),
+            |key| self.partition(partitions, &key),
+        );
         home.into_iter().collect()
     }
 
@@ -380,7 +380,7 @@ fn cascading(server: &MykoServerContext, end: &EntityRef) -> Result<Vec<Item>, S
 ///
 /// # Errors
 /// Returns the refusal of an edge that keeps its end.
-pub(crate) fn is_taken(
+pub fn is_taken(
     registration: &EdgeRegistration,
     edge: &Item,
     end: &EntityRef,

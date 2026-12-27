@@ -21,8 +21,8 @@ pub use preview::*;
 mod list;
 pub use list::*;
 mod range;
-use range::changes_of;
 pub use range::*;
+use range::{Receipts, changes_of};
 
 /// An immutable log receipt. Removing its live row does not remove the receipt
 /// from history or make the original transaction eligible a second time.
@@ -323,8 +323,7 @@ impl Around {
 /// A reversal of some transactions, the newest first, that the rule allows.
 struct Reversal {
     plan: ReversalPlan,
-    /// Each transaction, and how many rows its reversal changes.
-    receipts: Vec<(Arc<str>, usize)>,
+    receipts: Receipts,
     /// How many rows it writes.
     rows: usize,
     lost: Vec<crate::graph::EntityRef>,

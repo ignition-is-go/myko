@@ -168,9 +168,10 @@ impl Went {
             if taken.is_empty() {
                 break;
             }
-            let history = match &history {
-                Some(history) => history,
-                None => {
+            let history =
+                if let Some(history) = &history {
+                    history
+                } else {
                     if Domain::propagating().is_none() {
                         server.settle();
                         fresh::settle(ctx)?;
@@ -179,8 +180,7 @@ impl Went {
                     history.insert(provider.ok_or_else(|| {
                         failure(ctx, "durable transaction history is unavailable")
                     })?)
-                }
-            };
+                };
             let mut found_now = HashMap::new();
             for (kind, taken) in taken {
                 let rows = history
@@ -240,8 +240,10 @@ impl Went {
             .lives(&ensured, &[])
             .map_err(|error| failure(ctx, error))?;
         for (row, life) in ensured.into_iter().zip(lives) {
-            if life.without(&[]) != (Stands::Server { as_made: true }) {
-                went.add(went_for.get(&row.key).unwrap_or(&HashSet::new()), &row.key);
+            if life.without(&[]) != (Stands::Server { as_made: true })
+                && let Some(parents) = went_for.get(&row.key)
+            {
+                went.add(parents, &row.key);
             }
         }
         Ok(went)

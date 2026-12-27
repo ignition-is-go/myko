@@ -1642,10 +1642,7 @@ pub fn what_only_the_server_wrote_later_goes_and_is_named() -> anyhow::Result<()
     // No person wrote it, so it goes. It is not as it was made, so the undo
     // says that it went.
     let undone = rooms.undone("alice", "light")?;
-    let lost = [EntityRef::new(
-        UndoSetting::ENTITY_NAME_STATIC,
-        made.id.0.clone(),
-    )];
+    let lost = [EntityRef::new(UndoSetting::ENTITY_NAME_STATIC, made.id.0)];
     anyhow::ensure!(undone.lost == lost, "{:?}", undone.lost);
     rooms.settled()?;
     anyhow::ensure!(rooms.settings_of("light").is_empty());
