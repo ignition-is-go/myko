@@ -57,7 +57,7 @@ use myko::{
 use myko_entry::{
     ChainId, Change, Edit, Operation, Origin, PublicKey, Root, Sequence, Subject, TypeName,
 };
-use myko_journal::{Journal, Position, Record, Shelf};
+use myko_journal::{Journal, Position, Record};
 use myko_node::{Build, Shown, shown_by};
 use serde_json::{Map, Value};
 
@@ -69,6 +69,7 @@ pub use self::{
     provider::Provider,
 };
 use crate::{
+    counts,
     forms::Forms,
     grouped::{Grouped, Stored},
     moves,
@@ -98,8 +99,9 @@ trait Entries: Send + Sync {
     fn at(&self, position: u64) -> Result<Record, String>;
     /// The position of the entry that came first to a number of a chain.
     fn position(&self, chain: &ChainId, number: u64) -> Result<u64, String>;
-    /// The key that writes a chain, and the root it sits under.
-    fn opening(&self, chain: &ChainId) -> Result<(PublicKey, Root), String>;
+    /// The key that writes a chain, and the root it sits under. `None` when the
+    /// journal has no first entry of it.
+    fn opening(&self, chain: &ChainId) -> Result<Option<(PublicKey, Root)>, String>;
     fn close(&self);
 }
 
@@ -127,19 +129,19 @@ impl<J: Journal + Send> Entries for OnDisk<J> {
             .ok_or_else(|| format!("the journal has no position for entry {number} of {chain}"))
     }
 
-    fn opening(&self, chain: &ChainId) -> Result<(PublicKey, Root), String> {
+    fn opening(&self, chain: &ChainId) -> Result<Option<(PublicKey, Root)>, String> {
         let mut openings = self.openings.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(opening) = openings.get(chain) {
-            return Ok(*opening);
+            return Ok(Some(*opening));
         }
         let first = self
             .journal
             .first_of(chain)
             .map_err(|error| error.to_string())?;
-        let opening = first
-            .and_then(|first| first.header().opening())
-            .ok_or_else(|| format!("the journal does not give the first entry of {chain}"))?;
-        openings.insert(*chain, opening);
+        let opening = first.and_then(|first| first.header().opening());
+        if let Some(opening) = opening {
+            openings.insert(*chain, opening);
+        }
         drop(openings);
         Ok(opening)
     }
@@ -167,6 +169,7 @@ pub struct History {
     packages: BTreeMap<&'static str, u32>,
     forms: Forms,
     host: Arc<str>,
+    counts: counts::Shared,
     state: Mutex<State>,
     interrupted: Interrupted,
     /// Woken when more is in the index, and when the store closes.
@@ -199,6 +202,7 @@ pub struct Opening {
     pub packages: BTreeMap<&'static str, u32>,
     pub forms: Forms,
     pub host: Arc<str>,
+    pub counts: counts::Shared,
 }
 
 impl Opening {
@@ -241,6 +245,7 @@ impl History {
             packages: opening.packages,
             forms: opening.forms,
             host: opening.host,
+            counts: opening.counts,
             state: Mutex::new(State {
                 head,
                 ..State::default()
@@ -290,6 +295,15 @@ impl History {
             }
         }
         while self.step(&mut index, head)? {}
+        // A crash can come after the journal got the content of an entry and
+        // before the index did.
+        for step in index.withheld()?.chunks(STEP) {
+            let records = step
+                .iter()
+                .map(|at| Ok((*at, self.record(*at)?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            self.fill(&mut index, &records)?;
+        }
         Ok(index)
     }
 
@@ -324,26 +338,57 @@ impl History {
 
     /// Puts `records` into `index`, each with its position.
     fn take(&self, index: &mut Index, records: &[(u64, Record)]) -> Result<(), String> {
-        let taken = records
-            .iter()
-            .map(|(at, record)| {
-                let (key, root) = self.entries.opening(&record.header().chain())?;
-                Ok(Taken {
-                    at: *at,
-                    root,
-                    is_own: key == self.key,
-                    record,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        index.take(&self.id, &taken, &|chain, number| {
+        index.take(&self.id, &self.taken(records)?, &|chain, number| {
             self.entries.position(chain, number)
         })
     }
 
+    /// Puts the content of `records` into `index`, which has them without it.
+    fn fill(&self, index: &mut Index, records: &[(u64, Record)]) -> Result<(), String> {
+        index.fill(&self.taken(records)?, &|chain, number| {
+            self.entries.position(chain, number)
+        })
+    }
+
+    fn taken<'r>(&self, records: &'r [(u64, Record)]) -> Result<Vec<Taken<'r>>, String> {
+        records
+            .iter()
+            .map(|(at, record)| {
+                let opening = self.entries.opening(&record.header().chain())?;
+                Ok(Taken {
+                    at: *at,
+                    // The node writes no chain without a first entry.
+                    root: opening.map_or(self.counts.read().private(), |(_, root)| root),
+                    is_own: opening.is_some_and(|(key, _)| key == self.key),
+                    record,
+                })
+            })
+            .collect()
+    }
+
     /// The root that the chain of `record` sits under.
     fn root_of(&self, record: &Record) -> Result<Root, String> {
-        Ok(self.entries.opening(&record.header().chain())?.1)
+        let chain = record.header().chain();
+        let opening = self.entries.opening(&chain)?;
+        opening
+            .map(|(_, root)| root)
+            .ok_or_else(|| format!("the journal does not give the first entry of {chain}"))
+    }
+
+    fn private(&self) -> Root {
+        self.counts.read().private()
+    }
+
+    /// The root that a row is under. `name` is the name of its type outside the
+    /// index.
+    fn home_of(&self, name: &str, id: &str) -> Root {
+        let earlier = name
+            .split_once('/')
+            .and_then(|(package, name)| moves::now(package, name));
+        let now = earlier.map_or(name, |(_, now)| now);
+        let counts = self.counts.read();
+        let home = counts.home(&(now.into(), id.into()));
+        home.unwrap_or_else(|| counts.private())
     }
 
     /// Has the index made again on a thread of its own, unless one does. Every
@@ -486,21 +531,20 @@ impl History {
     /// Takes in `records`, which the journal has just stored, each with its
     /// position. When the index cannot, it is made again.
     ///
-    /// A commit can hold an entry once more that has its position from
-    /// before, on another shelf. The index has that one.
+    /// A commit can hold an entry twice, and one that has its position from
+    /// before, on another shelf or with the content that it came without.
     pub(crate) fn stored(self: &Arc<Self>, records: Vec<(Position, Record)>) {
         let next = {
             let state = self.lock();
             state.head.saturating_add(1)
         };
-        let records: Vec<(u64, Record)> = records
+        let records: BTreeMap<u64, Record> = records
             .into_iter()
             .map(|(at, record)| (at.get(), record))
-            .filter(|(at, _)| *at >= next)
             .collect();
-        let Some(head) = records.last().map(|(at, _)| *at) else {
-            return;
-        };
+        let (records, again): (Vec<_>, Vec<_>) =
+            records.into_iter().partition(|(at, _)| *at >= next);
+        let head = records.last().map_or(next.saturating_sub(1), |(at, _)| *at);
         let covered = {
             let mut state = self.lock();
             state.head = head;
@@ -515,7 +559,9 @@ impl History {
                 return Err(index::fault(format!("it ends at entry {covered}")));
             }
             let mut index = self.index_mut();
-            self.take(index.as_mut().ok_or(CLOSED)?, &records)
+            let index = index.as_mut().ok_or(CLOSED)?;
+            self.fill(index, &again)?;
+            self.take(index, &records)
         });
         match taken {
             Ok(()) => self.lock().covered = head,
@@ -581,7 +627,8 @@ impl History {
         if let Some(failure) = &self.lock().failure {
             return Err(format!("history is not available: {failure}"));
         }
-        self.index().as_ref().ok_or(CLOSED)?.view()
+        let index = self.index();
+        index.as_ref().ok_or(CLOSED)?.view(&self.counts)
     }
 
     /// One consistent read of the history. Use it inside [`Self::checked`].
@@ -642,8 +689,8 @@ impl Reading<'_> {
         Ok(change)
     }
 
-    /// The type `name` at the level its rows are at.
-    fn ty(&self, name: &str) -> Result<TypeName, String> {
+    /// The type `name` at the level that the row `id` of it is at.
+    fn ty(&self, name: &str, id: &str) -> Result<TypeName, String> {
         let origin = item_origin(name).ok_or_else(|| {
             let now = name
                 .split_once('/')
@@ -658,7 +705,8 @@ impl Reading<'_> {
                 },
             )
         })?;
-        let level = self.view.majors(origin.package)?.pop_last();
+        let root = self.history.home_of(name, id);
+        let level = self.view.majors(&root, origin.package)?.pop_last();
         let reads = self.history.packages.get(origin.package).copied();
         match (level, reads) {
             (Some((level, _)), Some(reads)) if level != reads => Err(format!(
@@ -702,7 +750,11 @@ impl Reading<'_> {
     /// and the major it is in. `ty` is at the level of its package there.
     fn values(&mut self, ty: &TypeName, id: &str, until: u64) -> Result<Vec<Written>, String> {
         let mut values = Vec::new();
-        match self.view.source(&ty.package, &ty.name, id, until)? {
+        let root = self.history.home_of(&name_of(ty), id);
+        let source = self
+            .view
+            .source(&root, (&ty.package, &ty.name), id, until)?;
+        match source {
             Source::Fields(fields) => {
                 for (field, number) in fields {
                     let change = self.change(number)?;
@@ -719,18 +771,12 @@ impl Reading<'_> {
                 }
             }
             Source::All(numbers) => {
-                let mut records = numbers
+                let records = numbers
                     .into_iter()
                     .map(|number| self.record(number))
                     .collect::<Result<Vec<_>, _>>()?;
-                // An entry of another node that is set aside changes no row.
-                records.retain(|record| record.shelf == Shelf::Accepted);
-                let Some(first) = records.first() else {
-                    return Ok(values);
-                };
-                let root = self.history.root_of(first)?;
                 let subject = Subject::Entity(id.into());
-                let majors = self.view.majors(&ty.package)?.into_keys().collect();
+                let majors = self.view.majors(&root, &ty.package)?.into_keys().collect();
                 for (field, shown) in shown_by(root, ty, &subject, &records, ty.major, &majors) {
                     let (value, major) = match shown {
                         Shown::Value(value) => (value, ty.major),
@@ -773,7 +819,8 @@ impl Reading<'_> {
                 writers.push((number, migrated));
                 Ok(migrated)
             })?;
-        let majors = self.view.majors(package)?;
+        let root = self.history.home_of(&name_of(ty), id);
+        let majors = self.view.majors(&root, package)?;
         let mut last = None;
         for (number, migrated) in writers {
             let major = self.change(number)?.ty.major;
@@ -810,7 +857,7 @@ impl Reading<'_> {
         let ty = match (ty, earlier) {
             (Some(ty), _) => ty.clone(),
             (None, Some((package, plain))) if self.history.forms.has_others(package, plain) => {
-                self.earlier_type(package, plain, until)?
+                self.earlier_type((name, id), (package, plain), until)?
             }
             _ => return Ok(false),
         };
@@ -821,9 +868,16 @@ impl Reading<'_> {
         Ok(self.misread(&ty, id, until, &values)?.is_some())
     }
 
-    /// The type `package` and `plain` at the level it had at entry `until`.
-    fn earlier_type(&self, package: &str, plain: &str, until: u64) -> Result<TypeName, String> {
-        let majors = self.view.majors(package)?;
+    /// The type `package` and `plain` at the level that a row of it had at entry
+    /// `until`.
+    fn earlier_type(
+        &self,
+        (name, id): (&str, &str),
+        (package, plain): (&str, &str),
+        until: u64,
+    ) -> Result<TypeName, String> {
+        let root = self.history.home_of(name, id);
+        let majors = self.view.majors(&root, package)?;
         let level = majors
             .iter()
             .filter(|(_, by)| **by <= until)
@@ -873,7 +927,7 @@ impl Reading<'_> {
         else {
             return Ok(None);
         };
-        let ty = self.earlier_type(package, plain, until)?;
+        let ty = self.earlier_type((name, id), (package, plain), until)?;
         let mut row = Map::new();
         let values = self.values(&ty, id, until)?;
         if let Some(why) = self.misread(&ty, id, until, &values)? {
@@ -939,29 +993,27 @@ impl Reading<'_> {
         })
     }
 
-    /// For each package some of whose changes this build cannot read: the last
-    /// entry that they come before.
+    /// When this build cannot read some changes of `package` under `root`: the
+    /// last entry that they come before.
     ///
     /// A level's rewrite leaves the older values in the chain, and only their
     /// reader brings them to the new major. A build that no longer has the
     /// reader offers no undo of what came before the rewrite.
-    fn unread(&self) -> Result<BTreeMap<&'static str, u64>, String> {
-        let mut unread = BTreeMap::new();
-        for (package, reads) in &self.history.packages {
-            let majors = self.view.majors(package)?;
-            let Some(level) = majors.keys().next_back().copied() else {
-                continue;
-            };
-            if level != *reads {
-                unread.insert(*package, u64::MAX);
-                continue;
-            }
-            for (from, to) in majors.keys().zip(majors.keys().skip(1)) {
-                if (*from..*to).any(|major| !self.history.build.upgrades(package, major))
-                    && let Some(number) = majors.get(to)
-                {
-                    unread.insert(*package, *number);
-                }
+    fn unread(&self, root: &Root, package: &str) -> Result<Option<u64>, String> {
+        let majors = self.view.majors(root, package)?;
+        let (Some(level), Some(reads)) = (
+            majors.keys().next_back(),
+            self.history.packages.get(package),
+        ) else {
+            return Ok(None);
+        };
+        if level != reads {
+            return Ok(Some(u64::MAX));
+        }
+        let mut unread = None;
+        for (from, to) in majors.keys().zip(majors.keys().skip(1)) {
+            if (*from..*to).any(|major| !self.history.build.upgrades(package, major)) {
+                unread = majors.get(to).copied();
             }
         }
         Ok(unread)
@@ -975,19 +1027,31 @@ impl Reading<'_> {
         before: u64,
         mut each: impl FnMut(u64, Whose<'_>) -> Result<bool, String>,
     ) -> Result<(), String> {
-        let unread = self.unread()?;
+        let mut unread: HashMap<(Root, &str), Option<u64>> = HashMap::new();
         self.view.open(user, before, |first, transaction| {
             let whose = Whose { transaction, user };
             let mut of_other_forms = Vec::new();
-            for (number, ty, id) in self.view.parts(whose)? {
-                let package = item_origin(&ty).map(|origin| origin.package);
-                let reads = package.is_some_and(|package| {
-                    unread.get(package).is_none_or(|before| first > *before)
-                });
-                if !reads {
+            let parts = self.view.parts(whose)?;
+            if parts.is_empty() {
+                // Nothing of it changes a row here any more.
+                return Ok(true);
+            }
+            for (number, ty, id) in parts {
+                let Some(package) = item_origin(&ty).map(|origin| origin.package) else {
+                    return Ok(true);
+                };
+                let root = self.history.home_of(&ty, &id);
+                let before = match unread.get(&(root, package)) {
+                    Some(before) => *before,
+                    None => {
+                        let before = self.unread(&root, package)?;
+                        *unread.entry((root, package)).or_insert(before)
+                    }
+                };
+                if before.is_some_and(|before| first <= before) {
                     return Ok(true);
                 }
-                if package.is_some_and(|package| self.history.forms.has_others(package, &ty)) {
+                if self.history.forms.has_others(package, &ty) {
                     of_other_forms.push((number, ty, id));
                 }
             }
@@ -1002,7 +1066,7 @@ impl Reading<'_> {
     /// the change and after it. What it does not read, an undo cannot put back.
     fn reads(&mut self, changes: Vec<(u64, String, String)>) -> Result<bool, String> {
         for (number, name, id) in changes {
-            let ty = self.ty(&name)?;
+            let ty = self.ty(&name, &id)?;
             for until in [number.saturating_sub(1), number] {
                 let values = self.values(&ty, &id, until)?;
                 if self.misread(&ty, &id, until, &values)?.is_some() {

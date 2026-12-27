@@ -50,7 +50,7 @@ use serde_json::{Map, Value};
 use crate::{
     folder::StartError,
     grouped::Shared,
-    levels::{HeldPackages, stopped},
+    levels::{Held, stopped},
     moves,
     rows::Row,
 };
@@ -163,9 +163,11 @@ const BUILD: &str = concat!("myko-node-store ", env!("CARGO_PKG_VERSION"));
 /// Returns [`StartError::LaterBuild`] then, or an error if the journal fails.
 pub fn is_known<J: Journal>(journal: &Shared<J>) -> Result<(), StartError> {
     match opened_by(journal)? {
-        Some((format, build)) if format > FORMAT => {
-            Err(StartError::LaterBuild { build, here: BUILD })
-        }
+        Some((format, build)) if format > FORMAT => Err(StartError::LaterBuild {
+            build,
+            format,
+            reads: FORMAT,
+        }),
         _ => Ok(()),
     }
 }
@@ -193,6 +195,10 @@ pub struct Forms {
     /// The types some of whose rows can be in a form that this build does not
     /// have.
     mixed: BTreeSet<PlainType>,
+    /// The format and the build that the note of the last open names.
+    opened: Option<(u32, String)>,
+    /// Whether [`Forms::begin`] was called for one root.
+    has_begun: bool,
     /// Whether the notes on the disk count from numbers in one chain. What
     /// is here counts from positions, and the next [`Forms::begin`] stores it.
     is_translated: bool,
@@ -258,7 +264,8 @@ impl Forms {
     ///
     /// Returns an error if the journal fails or a note does not read.
     pub fn load<J: Journal>(journal: &Shared<J>, own: &ChainId) -> Result<Self, StartError> {
-        let counts_in_chain = opened_by(journal)?.is_some_and(|(format, _)| format < 2);
+        let opened = opened_by(journal)?;
+        let counts_in_chain = opened.as_ref().is_some_and(|(format, _)| *format < 2);
         // An era that began after the last entry begins with the next one.
         let position = |from: u64| -> Result<u64, StartError> {
             if !counts_in_chain || from == FIRST {
@@ -321,6 +328,8 @@ impl Forms {
             lost,
             seen,
             mixed: BTreeSet::new(),
+            opened,
+            has_begun: false,
             is_translated: counts_in_chain,
         })
     }
@@ -404,8 +413,9 @@ impl Forms {
             ..Kept::default()
         };
         // A row is under one root, so what is kept of each adds up.
+        let has_others = others(node)?;
         for root in roots {
-            self.judged(node, *root, &mut kept)?;
+            self.judged(node, *root, has_others, &mut kept)?;
         }
         node.know_forms(myko_node::Forms {
             left: kept.subjects(),
@@ -418,10 +428,10 @@ impl Forms {
         &self,
         node: &Node<Shared<J>, S>,
         root: Root,
+        has_others: bool,
         kept: &mut Kept,
     ) -> Result<(), StartError> {
         let chain = ChainId::of(&node.key(), &root);
-        let has_others = others(node)?;
         let mut levels: BTreeMap<Arc<str>, Option<u32>> = BTreeMap::new();
         let mut suspects: BTreeMap<PlainType, Option<Suspect<'_>>> = BTreeMap::new();
         for (ty, subject) in node.subjects(root)? {
@@ -547,14 +557,10 @@ impl Forms {
         &mut self,
         node: &mut Node<Shared<J>, S>,
         root: Root,
-        (packages, held): (&BTreeMap<&'static str, u32>, &HeldPackages),
+        (packages, held): (&BTreeMap<&'static str, u32>, &Held),
         next: u64,
         kept: &Kept,
     ) -> Result<(), StartError> {
-        let mut told = myko_node::Forms {
-            left: kept.subjects(),
-            ..myko_node::Forms::default()
-        };
         let mut there: BTreeSet<PlainType> = BTreeSet::new();
         for (ty, _) in node.subjects(root)? {
             let is_known = there.contains(&plain(ty));
@@ -562,6 +568,19 @@ impl Forms {
                 there.insert(plain(ty));
             }
         }
+        // The notes are of types and not of roots. So a root that has no row to
+        // migrate adds nothing to what the first one noted.
+        let is_behind = packages.iter().any(|(package, writes)| {
+            matches!(node.level(&root, package), LevelReading::At(level) if level < *writes)
+        });
+        if self.has_begun && !is_behind && there.iter().all(|ty| self.noted.contains_key(ty)) {
+            return Ok(());
+        }
+        self.has_begun = true;
+        let mut told = myko_node::Forms {
+            left: kept.subjects(),
+            ..myko_node::Forms::default()
+        };
         let mut noted: BTreeSet<PlainType> = BTreeSet::new();
         for (package, writes) in packages {
             let Some(linked) = stored::linked().get(package) else {
@@ -631,7 +650,7 @@ impl Forms {
             }
         }
         let opened = (FORMAT, BUILD.to_owned());
-        if opened_by(node.journal())?.as_ref() != Some(&opened) {
+        if self.opened.as_ref() != Some(&opened) {
             edits.push((named(OPENED), serde_json::to_vec(&opened)));
         }
         let edits = edits
@@ -654,6 +673,7 @@ impl Forms {
         if !edits.is_empty() {
             node.journal().note(edits)?;
         }
+        self.opened = Some(opened);
         Ok(())
     }
 }

@@ -75,11 +75,14 @@ impl History {
                     continue;
                 }
                 for number in reading.view.entries_of(command.command)? {
+                    if !reading.view.counted(number) {
+                        continue;
+                    }
                     let change = reading.change(number)?;
                     if let (Edit::Remove(_), Subject::Entity(id)) = (&change.edit, &change.subject)
                     {
                         let name = name_of(&change.ty);
-                        let ty = reading.ty(&name);
+                        let ty = reading.ty(&name, id);
                         match ty.and_then(|ty| reading.event(&ty, id, number)) {
                             Ok(event) => deletes.push(InterruptedDelete {
                                 id: id_of(&command),

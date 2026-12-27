@@ -177,6 +177,47 @@
 //! # fn main() {}
 //! ```
 //!
+//! An edge that goes with its end, which can be on this node only:
+//!
+//! ```compile_fail,E0080
+//! # pub use myko::*;
+//! mod plan {
+//!     use myko::prelude::*;
+//!
+//!     #[myko_item(shared(root))]
+//!     pub struct Plan {}
+//! }
+//! mod folder {
+//!     use myko::prelude::*;
+//!
+//!     #[myko_item(local)]
+//!     pub struct Folder {}
+//! }
+//! mod link {
+//!     use super::{
+//!         folder::{Folder, FolderId},
+//!         plan::{Plan, PlanId},
+//!     };
+//!     use myko::{graph::*, prelude::*};
+//!
+//!     #[myko_item(shared(below = from))]
+//!     pub struct Link {
+//!         #[belongs_to(Plan)]
+//!         pub from: PlanId,
+//!         pub to: FolderId,
+//!     }
+//!
+//!     #[myko_edge]
+//!     impl GraphEdge for Link {
+//!         type Ends = Directed<ConcreteEndpoint<Plan>, ConcreteEndpoint<Folder>>;
+//!         fn ends(&self) -> <Self::Ends as EdgeEnds>::Values {
+//!             (self.from.clone(), self.to.clone())
+//!         }
+//!     }
+//! }
+//! # fn main() {}
+//! ```
+//!
 //! ```compile_fail,E0080
 //! # pub use myko::*;
 //! mod cursor {
@@ -199,7 +240,19 @@
 //! # fn main() {}
 //! ```
 //!
+//! The same is asked of `#[ensure_for(..)]` and of an end of an edge that
+//! takes the edge along, which it does by default. An end with
+//! [`RetainDangling`](crate::graph::EndpointDeletePolicy::RetainDangling) can
+//! name a row anywhere.
+//!
 //! A type that says nothing is checked when a program starts.
+//!
+//! # What a store refuses
+//!
+//! Two roots of one type have rows of the same types under them. So only the
+//! rows can tell whether a row and one that it goes with are under one root. A
+//! store that keeps roots asks [`goes_with`] and refuses the write when they
+//! are not.
 //!
 //! # What is checked when a program starts
 //!
@@ -215,10 +268,15 @@ use std::{
     sync::OnceLock,
 };
 
-use super::traits::registered_entity_types;
+use serde_json::Value;
+
+use super::traits::{AnyItem, lookup_item_registration, registered_entity_types};
 use crate::{
-    graph::{EdgeRegistration, PairPolicy},
-    relationship::{Relation, iter_relations},
+    graph::{
+        EdgeRegistration, EndpointDeletePolicy, EndpointRequirement, EntityRef, PairPolicy,
+        requirement_names,
+    },
+    relationship::{ArrayExtractor, FkExtractor, Relation, iter_relations},
 };
 
 /// Which rows of a type leave the node, see the [module](self).
@@ -312,12 +370,24 @@ impl Kinds {
         let mut faults = Vec::new();
         for Removal { child, parent, how } in removals {
             if child == parent {
+                if self.stated(child) == Some(ROOT) {
+                    faults.push(format!(
+                        "each `{child}` is a root of its own, and one that {how} another \
+                         `{parent}` would go with a row under another root"
+                    ));
+                }
                 continue;
             }
             let (of_child, of_parent) = (self.stated(child), self.stated(parent));
             if matches!(of_child, Some(TypeKind::Shared(_))) {
                 let roots = (self.root(child), self.root(parent));
                 let same = matches!(&roots, (Ok(one), Ok(other)) if one == other);
+                if same && of_child == Some(ROOT) {
+                    faults.push(format!(
+                        "each `{child}` is a root of its own, and one that {how} `{parent}` \
+                         would go with a row under another root"
+                    ));
+                }
                 // A shared type without a root is said by itself.
                 if !same && roots.0.is_ok() {
                     faults.push(format!(
@@ -363,9 +433,16 @@ impl Kinds {
     }
 }
 
+const ROOT: TypeKind = TypeKind::Shared(SharedAt::Root);
+
+/// What stands for the parent of an edge whose end can be any item.
+const ANY_ITEM: &str = "any item";
+
 /// A relation whose parent takes the child along when it is removed.
+#[derive(Clone, Copy)]
 struct Removal {
     child: &'static str,
+    /// [`ANY_ITEM`] when it can be of any type.
     parent: &'static str,
     /// How the child stands to the parent, as a sentence has it.
     how: &'static str,
@@ -373,27 +450,203 @@ struct Removal {
 
 impl Removal {
     fn linked() -> impl Iterator<Item = Self> {
-        iter_relations().filter_map(|registration| match registration.relation {
+        let relations = iter_relations().flat_map(|registration| match registration.relation {
             Relation::BelongsTo {
                 local_type,
                 foreign_type,
                 ..
-            } => Some(Self {
+            } => vec![Self {
                 child: local_type,
                 parent: foreign_type,
                 how: "belongs to",
-            }),
+            }],
             Relation::OwnsMany {
                 local_type,
                 foreign_type,
                 ..
-            } => Some(Self {
+            } => vec![Self {
                 child: foreign_type,
                 parent: local_type,
                 how: "is owned by",
-            }),
-            Relation::EnsureFor { .. } => None,
-        })
+            }],
+            Relation::EnsureFor {
+                local_type,
+                dependencies,
+                ..
+            } => dependencies
+                .iter()
+                .map(|dependency| Self {
+                    child: local_type,
+                    parent: dependency.foreign_type,
+                    how: "is made for",
+                })
+                // NOTE(ts): only a shared row can go with one that another
+                // node lacks. A local one is made again as this node needs it.
+                .filter(|removal| {
+                    matches!(stated_type_kind(removal.child), Some(TypeKind::Shared(_)))
+                })
+                .collect(),
+        });
+        let edges = inventory::iter::<EdgeRegistration>
+            .into_iter()
+            .filter(|edge| matches!(stated_type_kind(edge.edge_type), Some(TypeKind::Shared(_))))
+            .flat_map(|edge| {
+                cascading_ends(edge).flat_map(|end| {
+                    let names = requirement_names(&end);
+                    let names = names.unwrap_or_else(|| vec![ANY_ITEM]);
+                    names.into_iter().map(|parent| Self {
+                        child: edge.edge_type,
+                        parent,
+                        how: "is an edge that goes with an end that is",
+                    })
+                })
+            });
+        relations.chain(edges)
+    }
+}
+
+/// What can be at each end of an edge whose removal removes the edge.
+fn cascading_ends(edge: &EdgeRegistration) -> impl Iterator<Item = EndpointRequirement> {
+    edge.endpoints
+        .iter()
+        .zip([edge.a_delete, edge.b_delete])
+        .filter(|(_, policy)| *policy == EndpointDeletePolicy::CascadeEdge)
+        .map(|(end, _)| (end.requirement)())
+}
+
+/// One way in which a row of a shared type names rows that go with it, or that
+/// it goes with.
+#[derive(Clone, Copy)]
+enum Naming {
+    One(&'static str, FkExtractor),
+    Many(&'static str, ArrayExtractor),
+    Ends(&'static EdgeRegistration),
+}
+
+impl Naming {
+    /// Each naming of a shared type but the one that leads to its root.
+    fn linked() -> HashMap<&'static str, Vec<Self>> {
+        let mut found: HashMap<&'static str, Vec<Self>> = HashMap::new();
+        for registration in iter_relations() {
+            match &registration.relation {
+                Relation::BelongsTo {
+                    local_type,
+                    foreign_type,
+                    fk_field_json,
+                    extract_fk,
+                    ..
+                } => {
+                    let leads = matches!(
+                        stated_type_kind(local_type),
+                        Some(TypeKind::Shared(SharedAt::Below { field, .. })) if field == *fk_field_json
+                    );
+                    if !leads {
+                        let naming = Self::One(foreign_type, *extract_fk);
+                        found.entry(local_type).or_default().push(naming);
+                    }
+                }
+                Relation::OwnsMany {
+                    local_type,
+                    foreign_type,
+                    extract_ids,
+                    ..
+                } => {
+                    let naming = Self::Many(foreign_type, *extract_ids);
+                    found.entry(local_type).or_default().push(naming);
+                }
+                Relation::EnsureFor {
+                    local_type,
+                    dependencies,
+                    ..
+                } => {
+                    let namings = dependencies.iter().map(|dependency| {
+                        Self::One(dependency.foreign_type, dependency.extract_fk)
+                    });
+                    found.entry(local_type).or_default().extend(namings);
+                }
+            }
+        }
+        for edge in inventory::iter::<EdgeRegistration> {
+            if cascading_ends(edge).next().is_some() {
+                let namings = found.entry(edge.edge_type).or_default();
+                namings.push(Self::Ends(edge));
+            }
+        }
+        found.retain(|name, _| matches!(stated_type_kind(name), Some(TypeKind::Shared(_))));
+        found
+    }
+
+    fn rows(self, item: &dyn AnyItem) -> Vec<EntityRef> {
+        match self {
+            Self::One(ty, id) => id(item.as_any())
+                .map(|id| EntityRef::new(ty, id))
+                .into_iter()
+                .collect(),
+            Self::Many(ty, ids) => ids(item.as_any())
+                .into_iter()
+                .flatten()
+                .map(|id| EntityRef::new(ty, id))
+                .collect(),
+            Self::Ends(edge) => {
+                let Ok(ends) = (edge.extract)(item) else {
+                    return Vec::new();
+                };
+                [(ends.a, edge.a_delete), (ends.b, edge.b_delete)]
+                    .into_iter()
+                    .filter(|(_, policy)| *policy == EndpointDeletePolicy::CascadeEdge)
+                    .map(|(end, _)| end.entity)
+                    .collect()
+            }
+        }
+    }
+}
+
+fn namings(entity_type: &str) -> &'static [Naming] {
+    static LINKED: OnceLock<HashMap<&'static str, Vec<Naming>>> = OnceLock::new();
+    let linked = LINKED.get_or_init(Naming::linked);
+    linked.get(entity_type).map_or(&[], Vec::as_slice)
+}
+
+/// Whether [`goes_with`] can name a row for `entity_type`.
+#[must_use]
+pub fn goes_with_others(entity_type: &str) -> bool {
+    !namings(entity_type).is_empty()
+}
+
+/// The rows that a row of a shared type names in a relation that removes one
+/// with the other. All of them have to be under its root. The parent that
+/// leads to its root is not among them.
+///
+/// Nothing is named by a row that does not decode, since no relation reads it.
+#[must_use]
+pub fn goes_with(entity_type: &str, row: &Value) -> Vec<EntityRef> {
+    let namings = namings(entity_type);
+    if namings.is_empty() {
+        return Vec::new();
+    }
+    let item =
+        lookup_item_registration(entity_type).and_then(|item| (item.parse)(row.clone()).ok());
+    item.map_or_else(Vec::new, |item| {
+        namings
+            .iter()
+            .flat_map(|naming| naming.rows(&*item))
+            .collect()
+    })
+}
+
+/// Whether an edge can go with an end of the type that `end` tells of, see
+/// [`EndpointSpec::SHARED_ROOT`](crate::graph::EndpointSpec::SHARED_ROOT). For
+/// a check in a constant.
+#[doc(hidden)]
+#[must_use]
+pub const fn edge_goes_with(
+    edge: Option<&'static str>,
+    policy: EndpointDeletePolicy,
+    end: Option<Option<&'static str>>,
+) -> bool {
+    match (edge, policy, end) {
+        (Some(_), EndpointDeletePolicy::CascadeEdge, Some(end)) => same_root(edge, end),
+        _ => true,
     }
 }
 
@@ -495,9 +748,9 @@ fn refuse(faults: &[String]) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kinds, Removal, SharedAt, TypeKind, TypeKindRegistration, same_root};
-
-    const ROOT: TypeKind = TypeKind::Shared(SharedAt::Root);
+    use super::{
+        ANY_ITEM, Kinds, ROOT, Removal, SharedAt, TypeKind, TypeKindRegistration, same_root,
+    };
 
     const fn below(parent: &'static str) -> TypeKind {
         TypeKind::Shared(SharedAt::Below {
@@ -601,6 +854,7 @@ mod tests {
             removal("Draft", "belongs to", "Step"),
             removal("Draft", "is owned by", "Folder"),
             removal("Draft", "belongs to", "Silent"),
+            removal("Step", "belongs to", "Step"),
         ];
         assert_eq!(kinds.removal_faults(fine), Vec::<String>::new());
         for (broken, says) in [
@@ -619,6 +873,22 @@ mod tests {
             (
                 removal("Plan", "belongs to", "Board"),
                 "`Plan` is shared and belongs to `Board`",
+            ),
+            (
+                removal("Step", "is made for", "Folder"),
+                "`Step` is shared and is made for `Folder`",
+            ),
+            (
+                removal("Step", "goes with", ANY_ITEM),
+                "`Step` is shared and goes with `any item`",
+            ),
+            (
+                removal("Plan", "belongs to", "Plan"),
+                "each `Plan` is a root of its own",
+            ),
+            (
+                removal("Plan", "belongs to", "Step"),
+                "each `Plan` is a root of its own",
             ),
         ] {
             let faults = kinds.removal_faults([broken]);

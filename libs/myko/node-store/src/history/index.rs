@@ -33,9 +33,12 @@
 //! An entry of a chain that this node does not write is nobody's own change
 //! here either. It is in no transaction and in no command, so nobody undoes it
 //! through this node. It is a change of its row, and one that came after a
-//! transaction is in the way of its undo. Its row is read by the node's rule,
-//! which also knows whether the entry is accepted: the index has it from when
-//! it was stored, whatever its shelf.
+//! transaction is in the way of its undo. Its row is read by the node's rule.
+//!
+//! The index has every change that the journal holds, also one that changes no
+//! row here, see [`crate::counts`]. An entry can begin to count long after it
+//! was stored. So the index says what there is, and [`View`] asks what counts
+//! each time it reads.
 //!
 //! # Under which name a row is
 //!
@@ -76,6 +79,8 @@ use redb::{
     TableDefinition, Value, WriteTransaction, backends::FileBackend,
 };
 
+use crate::counts::Shared;
+
 /// Raised when what a table holds changes. A file of another form is made
 /// again.
 const FORM: u64 = 8;
@@ -94,6 +99,8 @@ type Triple = (&'static str, &'static str, &'static str);
 /// The first and the last entry of a transaction, whether it undoes one, and
 /// the entry that says it is at its end, or 0.
 type Bounds = (u64, u64, bool, u64);
+/// A root, a package, a major, and the entry that decided it.
+type Level = (&'static str, &'static str, u32, u64);
 type RowEntry = (&'static str, &'static str, u64);
 
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
@@ -118,9 +125,10 @@ const UNDID: TableDefinition<Triple, ()> = TableDefinition::new("undid");
 /// What each user can undo, by the number of its first entry.
 const OPEN: TableDefinition<(&str, u64), &str> = TableDefinition::new("open");
 const BOUNDARIES: TableDefinition<&str, u64> = TableDefinition::new("boundaries");
-/// Every major that a counted decision named for a package, and the entry
-/// that first did.
-const LEVELS: TableDefinition<(&str, u32), u64> = TableDefinition::new("levels");
+/// Every decision that named a major for a package, by the root it is under.
+const LEVELS: TableDefinition<Level, ()> = TableDefinition::new("levels");
+/// The entries that are held without their content.
+const WITHHELD: TableDefinition<u64, ()> = TableDefinition::new("withheld");
 
 /// Each command without an end: the entry that names it, whether an operator
 /// has seen it, its name, its transaction and its user, empty for none.
@@ -332,7 +340,7 @@ impl Index {
         if form != Some(FORM) {
             return Err(fault(format!("its form is {form:?}, and not {FORM}")));
         }
-        index.view()?.has_every_table()?;
+        has_every_table(&index.db.begin_read().map_err(fault)?)?;
         Ok(Some(index))
     }
 
@@ -398,9 +406,45 @@ impl Index {
         })
     }
 
-    pub fn view(&self) -> Result<View, Fault> {
+    pub fn view(&self, counts: &Shared) -> Result<View, Fault> {
         let txn = self.db.begin_read().map_err(fault)?;
-        Ok(View { txn })
+        Ok(View {
+            txn,
+            counts: counts.clone(),
+        })
+    }
+
+    /// The entries that were held without their content when they came.
+    pub fn withheld(&self) -> Result<Vec<u64>, Fault> {
+        let txn = self.db.begin_read().map_err(fault)?;
+        let withheld = txn.open_table(WITHHELD).map_err(fault)?;
+        withheld
+            .iter()
+            .map_err(fault)?
+            .map(|found| Ok(found.map_err(fault)?.0.value()))
+            .collect()
+    }
+
+    /// Takes in the content of entries that the index has without it. One that
+    /// it has with its content is passed over.
+    pub fn fill(&mut self, records: &[Taken<'_>], positions: Positions<'_>) -> Result<(), Fault> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let txn = self.write(false)?;
+        let mut tables = Tables::open(&txn)?;
+        for record in records {
+            if matches!(record.record.delivery(), Delivery::Full(_))
+                && tables.withheld.remove(record.at).map_err(fault)?.is_some()
+            {
+                tables.take(record, positions)?;
+            }
+        }
+        drop(tables);
+        txn.commit().map_err(fault)?;
+        // At least one, so that a close stores it.
+        self.unflushed = self.unflushed.saturating_add(1);
+        Ok(())
     }
 
     /// Takes in `records`, which are the next entries of the journal whose
@@ -462,7 +506,8 @@ struct Tables<'t> {
     undid: Table<'t, Triple, ()>,
     open: Table<'t, (&'static str, u64), &'static str>,
     boundaries: Table<'t, &'static str, u64>,
-    levels: Table<'t, (&'static str, u32), u64>,
+    levels: Table<'t, Level, ()>,
+    withheld: Table<'t, u64, ()>,
     commands: Table<'t, [u8; 16], (u64, bool, &'static str, &'static str, &'static str)>,
     command_entries: Table<'t, ([u8; 16], u64), u64>,
     /// The id of each entry, to check what a change names.
@@ -485,6 +530,7 @@ impl<'t> Tables<'t> {
             open: txn.open_table(OPEN).map_err(fault)?,
             boundaries: txn.open_table(BOUNDARIES).map_err(fault)?,
             levels: txn.open_table(LEVELS).map_err(fault)?,
+            withheld: txn.open_table(WITHHELD).map_err(fault)?,
             commands: txn.open_table(COMMANDS).map_err(fault)?,
             command_entries: txn.open_table(COMMAND_ENTRIES).map_err(fault)?,
             ids: txn.open_table(IDS).map_err(fault)?,
@@ -501,15 +547,21 @@ impl<'t> Tables<'t> {
         let (number, is_own) = (*number, *is_own);
         let Delivery::Full(entry) = record.delivery() else {
             // This node was refused what another node wrote.
-            return if is_own {
-                Err(fault(format!("entry {number} is held without its content")))
-            } else {
-                Ok(())
-            };
+            if is_own {
+                return Err(fault(format!("entry {number} is held without its content")));
+            }
+            self.withheld.insert(number, ()).map_err(fault)?;
+            return Ok(());
         };
-        match entry.open().map_err(fault)? {
+        let opened = match entry.open() {
+            Ok(opened) => opened,
+            Err(error) if is_own => return Err(fault(error)),
+            // The node keeps it, and says of it that it is refused.
+            Err(_) => return Ok(()),
+        };
+        match opened {
             Opened::Content(Content::Change(change)) if &*change.ty.package == CONTROL => {
-                self.level(number, &change)
+                self.level(root, number, &change)
             }
             Opened::Content(Content::Change(change)) => {
                 self.ids
@@ -602,15 +654,15 @@ impl<'t> Tables<'t> {
         Ok(())
     }
 
-    fn level(&mut self, number: u64, change: &Change) -> Result<(), Fault> {
+    fn level(&mut self, root: &Root, number: u64, change: &Change) -> Result<(), Fault> {
         if change.authority.decision().is_some()
             && let Ok(Some(Control::Levels(majors))) = Control::of(change)
         {
+            let root = root.to_string();
             for (package, major) in majors.get() {
-                let key = (&**package, *major);
-                if self.levels.get(key).map_err(fault)?.is_none() {
-                    self.levels.insert(key, number).map_err(fault)?;
-                }
+                self.levels
+                    .insert((&*root, &**package, *major, number), ())
+                    .map_err(fault)?;
             }
         }
         Ok(())
@@ -659,9 +711,12 @@ impl<'t> Tables<'t> {
         let count = count.saturating_add(u64::from(!migrated));
         // NOTE(ts): only the node's rule knows which decided version stands,
         // so a row with one is always read by that rule.
-        // An entry of another node can be set aside, which the rule knows too.
-        let tangled =
-            tangled || is_decided || !is_own || (!migrated && self.passes_over(ty, id, change)?);
+        // Of the entries of other nodes only some count, and which ones can
+        // change.
+        let tangled = tangled
+            || is_decided
+            || !is_own
+            || (!migrated && self.passes_over(root, ty, id, change)?);
         self.rows
             .insert((ty, id), (count, tangled))
             .map_err(fault)?;
@@ -785,11 +840,20 @@ impl<'t> Tables<'t> {
     /// Whether `change` leaves out the change that stands before it in a
     /// field it touches. A row all of whose changes name the one before is
     /// read by number alone.
-    fn passes_over(&self, ty: &str, id: &str, change: &Change) -> Result<bool, Fault> {
+    fn passes_over(&self, root: &Root, ty: &str, id: &str, change: &Change) -> Result<bool, Fault> {
         let last_removal = last(&self.removals, (ty, id, 0), (ty, id, u64::MAX))?;
+        let root = root.to_string();
+        let is_decided = |major: u32| -> Result<bool, Fault> {
+            let package = &*change.ty.package;
+            let mut found = self
+                .levels
+                .range((&*root, package, major, 0)..=(&*root, package, major, u64::MAX))
+                .map_err(fault)?;
+            Ok(found.next().transpose().map_err(fault)?.is_some())
+        };
         let stands = |field: &str| -> Result<Option<u64>, Fault> {
-            let write = standing(&self.writes, &self.levels, change, field)?;
-            Ok(write.max(last_removal))
+            let write = written(&self.writes, &is_decided, (ty, id), field, u64::MAX)?;
+            Ok(write.map(|(number, _)| number).max(last_removal))
         };
         let named = |number: u64, seen: &myko_entry::Seen| -> Result<bool, Fault> {
             let id = self.ids.get(number).map_err(fault)?;
@@ -872,28 +936,12 @@ fn fields(
     }
 }
 
-/// The last write of `field` that takes part in `change`'s row.
-fn standing(
-    writes: &impl ReadableTable<Writes, (u32, u8)>,
-    levels: &impl ReadableTable<(&'static str, u32), u64>,
-    change: &Change,
-    field: &str,
-) -> Result<Option<u64>, Fault> {
-    let Subject::Entity(id) = &change.subject else {
-        return Ok(None);
-    };
-    let kept = full(&change.ty);
-    let row = (&*kept, &**id);
-    Ok(written(writes, levels, &change.ty.package, row, field, u64::MAX)?.map(|found| found.0))
-}
-
 /// The last write of `field` up to `until` that takes part, and whether it
 /// deletes the field. What a migration wrote for a major that no decision
 /// named takes no part.
 fn written(
     writes: &impl ReadableTable<Writes, (u32, u8)>,
-    levels: &impl ReadableTable<(&'static str, u32), u64>,
-    package: &str,
+    is_decided: &impl Fn(u32) -> Result<bool, Fault>,
     (ty, id): (&str, &str),
     field: &str,
     until: u64,
@@ -904,7 +952,7 @@ fn written(
     for found in range.rev() {
         let (key, value) = found.map_err(fault)?;
         let (major, flags) = value.value();
-        if flags & MIGRATED != 0 && levels.get((package, major)).map_err(fault)?.is_none() {
+        if flags & MIGRATED != 0 && !is_decided(major)? {
             continue;
         }
         return Ok(Some((key.value().3, flags & REMOVED != 0)));
@@ -963,9 +1011,31 @@ fn is_undone(
     Ok(false)
 }
 
-/// The index as one commit left it.
+/// The index as one commit left it, and what counts now.
 pub struct View {
     txn: ReadTransaction,
+    counts: Shared,
+}
+
+fn has_every_table(txn: &ReadTransaction) -> Result<(), Fault> {
+    txn.open_table(META).map_err(fault)?;
+    txn.open_table(HEAD).map_err(fault)?;
+    txn.open_table(ROWS).map_err(fault)?;
+    txn.open_table(ENTRIES).map_err(fault)?;
+    txn.open_table(WRITES).map_err(fault)?;
+    txn.open_table(REMOVALS).map_err(fault)?;
+    txn.open_table(TRANSACTIONS).map_err(fault)?;
+    txn.open_table(PARTS).map_err(fault)?;
+    txn.open_table(RECEIPTS).map_err(fault)?;
+    txn.open_table(UNDID).map_err(fault)?;
+    txn.open_table(OPEN).map_err(fault)?;
+    txn.open_table(BOUNDARIES).map_err(fault)?;
+    txn.open_table(LEVELS).map_err(fault)?;
+    txn.open_table(WITHHELD).map_err(fault)?;
+    txn.open_table(IDS).map_err(fault)?;
+    txn.open_table(COMMANDS).map_err(fault)?;
+    txn.open_table(COMMAND_ENTRIES).map_err(fault)?;
+    Ok(())
 }
 
 type ReadOnly<K, V> = redb::ReadOnlyTable<K, V>;
@@ -987,24 +1057,18 @@ impl View {
             .map_or(0, |covered| covered.value()))
     }
 
-    fn has_every_table(&self) -> Result<(), Fault> {
-        self.table(META)?;
-        self.table(HEAD)?;
-        self.table(ROWS)?;
-        self.table(ENTRIES)?;
-        self.table(WRITES)?;
-        self.table(REMOVALS)?;
-        self.table(TRANSACTIONS)?;
-        self.table(PARTS)?;
-        self.table(RECEIPTS)?;
-        self.table(UNDID)?;
-        self.table(OPEN)?;
-        self.table(BOUNDARIES)?;
-        self.table(LEVELS)?;
-        self.table(IDS)?;
-        self.table(COMMANDS)?;
-        self.table(COMMAND_ENTRIES)?;
-        Ok(())
+    /// Whether the entry is a change of a row here.
+    // NOTE(ts): the lock is taken for each one. A caller of [`View::changes`]
+    // reads more of the index before the next.
+    pub fn counted(&self, number: u64) -> bool {
+        self.counts.read().counts(number)
+    }
+
+    /// Whether some change of the row does not count. `ty` is as the tables
+    /// have it.
+    fn has_uncounted(&self, ty: &str, id: &str) -> bool {
+        let name = ty.split_once('/');
+        name.is_some_and(|(package, name)| self.counts.read().leaves_out(package, name, id))
     }
 
     /// Every command without an end that an entry up to `until` names, the
@@ -1068,7 +1132,7 @@ impl View {
         Ok(users)
     }
 
-    /// Each entry of `whose`, with its row.
+    /// Each entry of `whose` that counts, with its row.
     pub fn parts(&self, whose: Whose<'_>) -> Result<Vec<(u64, String, String)>, Fault> {
         let (transaction, user) = whose.key();
         self.table(PARTS)?
@@ -1078,6 +1142,10 @@ impl View {
                 let (key, row) = part.map_err(fault)?;
                 let (ty, id) = row.value();
                 Ok((key.value().2, known_as(ty).to_owned(), id.to_owned()))
+            })
+            .filter(|part| {
+                part.as_ref()
+                    .map_or(true, |(number, ..)| self.counted(*number))
             })
             .collect()
     }
@@ -1172,12 +1240,18 @@ impl View {
 
     /// How many changes of the row are not a migration's.
     pub fn count(&self, ty: &str, id: &str) -> Result<u64, Fault> {
-        let ty = &*kept_as(ty);
-        Ok(self
-            .table(ROWS)?
-            .get((ty, id))
-            .map_err(fault)?
-            .map_or(0, |row| row.value().0))
+        let kept = &*kept_as(ty);
+        let row = self.table(ROWS)?.get((kept, id)).map_err(fault)?;
+        let (count, tangled) = row.map_or((0, false), |row| row.value());
+        if !tangled && !self.has_uncounted(kept, id) {
+            return Ok(count);
+        }
+        let mut count: u64 = 0;
+        self.changes(ty, id, 0, u64::MAX, |_| {
+            count = count.saturating_add(1);
+            Ok(true)
+        })?;
+        Ok(count)
     }
 
     /// The changes of the row above `after` and up to `until`, a migration's
@@ -1202,7 +1276,7 @@ impl View {
         {
             let (key, value) = found.map_err(fault)?;
             let (time, flags, transaction, user) = value.value();
-            if flags & MIGRATED != 0 {
+            if flags & MIGRATED != 0 || !self.counted(key.value().2) {
                 continue;
             }
             let place = Place {
@@ -1248,7 +1322,8 @@ impl View {
             .rev()
         {
             let (key, value) = found.map_err(fault)?;
-            if !each(key.value().2, value.value().1 & MIGRATED != 0)? {
+            let number = key.value().2;
+            if self.counted(number) && !each(number, value.value().1 & MIGRATED != 0)? {
                 break;
             }
         }
@@ -1265,15 +1340,22 @@ impl View {
         Ok(())
     }
 
-    /// Where the state of the row at entry `until` comes from.
-    pub fn source(&self, package: &str, ty: &str, id: &str, until: u64) -> Result<Source, Fault> {
+    /// Where the state of the row at entry `until` comes from. The row is under
+    /// `root`.
+    pub fn source(
+        &self,
+        root: &Root,
+        (package, ty): (&str, &str),
+        id: &str,
+        until: u64,
+    ) -> Result<Source, Fault> {
         let ty = &*format!("{package}/{ty}");
         let tangled = self
             .table(ROWS)?
             .get((ty, id))
             .map_err(fault)?
             .is_some_and(|row| row.value().1);
-        if tangled {
+        if tangled || self.has_uncounted(ty, id) {
             let mut all = Vec::new();
             for found in self
                 .table(ENTRIES)?
@@ -1281,14 +1363,18 @@ impl View {
                 .map_err(fault)?
                 .rev()
             {
-                all.push(found.map_err(fault)?.0.value().2);
+                let number = found.map_err(fault)?.0.value().2;
+                if self.counted(number) {
+                    all.push(number);
+                }
             }
             return Ok(Source::All(all));
         }
         let writes = self.table(WRITES)?;
+        let majors = self.majors(root, package)?;
         let mut sources = Vec::new();
         for field in fields(&writes, ty, id)? {
-            if let Some(number) = self.field(package, ty, id, &field, until)? {
+            if let Some(number) = self.field(&majors, (ty, id), &field, until)? {
                 sources.push((field, number));
             }
         }
@@ -1299,17 +1385,15 @@ impl View {
     /// right only for a row whose changes name each other.
     fn field(
         &self,
-        package: &str,
-        ty: &str,
-        id: &str,
+        majors: &BTreeMap<u32, u64>,
+        (ty, id): (&str, &str),
         field: &str,
         until: u64,
     ) -> Result<Option<u64>, Fault> {
         let removed = last(&self.table(REMOVALS)?, (ty, id, 0), (ty, id, until))?;
         let found = written(
             &self.table(WRITES)?,
-            &self.table(LEVELS)?,
-            package,
+            &|major| Ok(majors.contains_key(&major)),
             (ty, id),
             field,
             until,
@@ -1319,15 +1403,22 @@ impl View {
             .map(|(number, _)| number))
     }
 
-    /// Every major a decision named for `package`, and the entry that did.
-    pub fn majors(&self, package: &str) -> Result<BTreeMap<u32, u64>, Fault> {
-        self.table(LEVELS)?
-            .range((package, 0)..=(package, u32::MAX))
+    /// Every major that a decision under `root` named for `package`, and the
+    /// first entry that did.
+    pub fn majors(&self, root: &Root, package: &str) -> Result<BTreeMap<u32, u64>, Fault> {
+        let root = &*root.to_string();
+        let mut majors = BTreeMap::new();
+        for found in self
+            .table(LEVELS)?
+            .range((root, package, 0, 0)..=(root, package, u32::MAX, u64::MAX))
             .map_err(fault)?
-            .map(|found| {
-                let (key, number) = found.map_err(fault)?;
-                Ok((key.value().1, number.value()))
-            })
-            .collect()
+        {
+            let (key, ()) = found.map(|(key, _)| (key, ())).map_err(fault)?;
+            let (.., major, number) = key.value();
+            if self.counted(number) {
+                majors.entry(major).or_insert(number);
+            }
+        }
+        Ok(majors)
     }
 }

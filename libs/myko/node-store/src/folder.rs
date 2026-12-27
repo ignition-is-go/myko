@@ -124,12 +124,16 @@ pub enum StartError {
     )]
     OtherBuild { number: u64, kind: String },
     #[error(
-        "{build} opened this store last, and it keeps things there that this build, {here}, does \
-         not know. Nothing was written to it, and nothing is lost. Start {build} or a later one. To \
-         go back to this build, use the copy of the folder from before the later build first \
-         opened it, or a new folder."
+        "a newer build wrote this store. It says that it is {build}, its notes are of format \
+         {format}, and this build reads formats up to {reads}. Nothing was written to the store, and \
+         nothing is lost. Start the newer build. To go back to this one, use the copy of the folder \
+         from before the newer build first opened it, or a new folder."
     )]
-    LaterBuild { build: String, here: &'static str },
+    LaterBuild {
+        build: String,
+        format: u32,
+        reads: u32,
+    },
     #[error("the node could not write its first entry: {0}")]
     Founding(String),
     #[error("the node's chain cannot be read into rows: {0}")]

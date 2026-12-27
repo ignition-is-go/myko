@@ -173,8 +173,12 @@ impl Reading<'_> {
         };
         let mut records = Vec::new();
         let mut rows: BTreeMap<HistoryEntityKey, (u64, u64)> = BTreeMap::new();
-        for (number, ty, id) in self.view.parts(whose)? {
-            let named = self.ty(&ty)?;
+        let parts = self.view.parts(whose)?;
+        if parts.is_empty() {
+            return Err("no change of the transaction is one of a row here any more".into());
+        }
+        for (number, ty, id) in parts {
+            let named = self.ty(&ty, &id)?;
             let record = self.event(&named, &id, number)?.record;
             if *record.event.tx != *whose.transaction {
                 return Err(index::fault(format!(
@@ -234,7 +238,7 @@ impl Reading<'_> {
         key: HistoryEntityKey,
         (first, last): (u64, u64),
     ) -> Result<TransactionChange, String> {
-        let ty = self.ty(&key.item_type)?;
+        let ty = self.ty(&key.item_type, &key.item_id)?;
         let (name, id) = (&*key.item_type, &*key.item_id);
         let ended = self.event(&ty, id, last)?;
         // The row as it was when the transaction began, not as its last change
@@ -308,7 +312,7 @@ impl Reading<'_> {
             .skip(window.offset)
             .take(window.limit)
             .map(|(number, ty)| {
-                let ty = self.ty(&ty)?;
+                let ty = self.ty(&ty, &key.item_id)?;
                 self.event(&ty, &key.item_id, number).map(history_event)
             })
             .collect::<Result<_, String>>()?;
@@ -342,11 +346,7 @@ impl Reading<'_> {
             *rows = rows.saturating_add(1);
         };
         for (name, ids) in rows {
-            let ty = if parsers.contains_key(&name) {
-                Some(self.ty(&name)?)
-            } else {
-                None
-            };
+            let is_here = parsers.contains_key(&name);
             for id in ids {
                 let mut newest = None;
                 self.view.changes(&name, &id, 0, u64::MAX, |place| {
@@ -357,6 +357,18 @@ impl Reading<'_> {
                 self.forget();
                 let Some(place) = newest.filter(|place| !place.removal) else {
                     continue;
+                };
+                // One under a root whose rows this build does not read does not
+                // keep it from those under the others.
+                let ty = match is_here.then(|| self.ty(&name, &id)).transpose() {
+                    Ok(ty) => ty,
+                    Err(error) if self.history.home_of(&name, &id) == self.history.private() => {
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        count(&mut of_another_form, &name);
+                        continue;
+                    }
                 };
                 if self.is_of_another_form(ty.as_ref(), &name, &id, place.number)? {
                     count(&mut of_another_form, &name);
@@ -502,7 +514,7 @@ impl HistoryReplayProvider for Provider {
             let Some(place) = reading.view.newest(&key.item_type, &key.item_id, until)? else {
                 return Ok(None);
             };
-            let ty = reading.ty(&key.item_type)?;
+            let ty = reading.ty(&key.item_type, &key.item_id)?;
             let event = reading.event(&ty, &key.item_id, place.number)?;
             Ok(Some(event.record.event))
         })

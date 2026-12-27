@@ -746,7 +746,9 @@ impl RelationshipManager {
             .filter(|lookup| ctx.stores_here(lookup.local_type))
         {
             // Find children whose FK matches the deleted parent ID using extractor
-            let children = Self::find_children_by_fk(ctx, lookup, &parent_id);
+            let mut children = Self::find_children_by_fk(ctx, lookup, &parent_id);
+            let with = Some((item_type, &*parent_id));
+            children.retain(|child| ctx.goes_along(with, (lookup.local_type, &child.id())));
             if children.is_empty() {
                 continue;
             }
@@ -784,7 +786,11 @@ impl RelationshipManager {
         {
             let mut children_by_id: HashMap<Arc<str>, Arc<dyn AnyItem>> = HashMap::new();
             for parent_id in &parent_ids {
+                let with = Some((item_type, &**parent_id));
                 for child in Self::find_children_by_fk(ctx, lookup, parent_id) {
+                    if !ctx.goes_along(with, (lookup.local_type, &child.id())) {
+                        continue;
+                    }
                     children_by_id.entry(child.id()).or_insert(child);
                 }
             }
@@ -898,9 +904,12 @@ impl RelationshipManager {
             }
 
             let mut children = Vec::new();
+            let parent_id = item.id();
             for child_id in &child_ids {
-                if Self::get_by_id(ctx, lookup.foreign_type, child_id).is_some()
-                    && let Some(child) = Self::get_by_id(ctx, lookup.foreign_type, child_id)
+                if ctx.goes_along(
+                    Some((item_type, &parent_id)),
+                    (lookup.foreign_type, child_id),
+                ) && let Some(child) = Self::get_by_id(ctx, lookup.foreign_type, child_id)
                 {
                     children.push(child);
                 }
@@ -941,7 +950,11 @@ impl RelationshipManager {
             let mut child_ids = BTreeSet::new();
             for item in items {
                 if let Some(ids) = (lookup.extract_ids)(item.as_any()) {
-                    child_ids.extend(ids);
+                    let parent_id = item.id();
+                    let with = Some((item_type, &*parent_id));
+                    let ids = ids.into_iter();
+                    child_ids
+                        .extend(ids.filter(|id| ctx.goes_along(with, (lookup.foreign_type, id))));
                 }
             }
 
@@ -994,6 +1007,10 @@ impl RelationshipManager {
             let mut updates = Vec::new();
 
             for parent_item in parents {
+                let parent = (lookup.local_type, &*parent_item.id());
+                if !ctx.goes_along(Some((item_type, &child_id)), parent) {
+                    continue;
+                }
                 // Use the remove_id extractor to get updated parent as Value
                 if let Some(updated_parent) = (lookup.remove_id)(parent_item.as_any(), &child_id) {
                     trace!(
@@ -1072,8 +1089,9 @@ impl RelationshipManager {
             .is_some_and(|lookups| {
                 lookups.iter().any(|lookup| {
                     !ctx.stores_here(lookup.local_type)
-                        || !Self::missing_combinations(ctx, lookup, item.entity_type(), &written)
-                            .is_empty()
+                        || Self::missing_combinations(ctx, lookup, item.entity_type(), &written)
+                            .iter()
+                            .any(|combo| ctx.takes_ensured((lookup.make_entity)(combo).as_ref()))
                 })
             })
     }
@@ -1131,6 +1149,11 @@ impl RelationshipManager {
         // partition's, or root's.
         let entity = (lookup.make_entity)(combo);
         if !ctx.holds(entity.as_ref()) {
+            return Ok(false);
+        }
+        // A shared row goes with those that it names, and has to be under their
+        // root. The store says whether it can be.
+        if !ctx.takes_ensured(entity.as_ref()) {
             return Ok(false);
         }
         // Its id is a function of the combination, so a SET would replace the
@@ -1274,7 +1297,13 @@ impl RelationshipManager {
             .into_iter()
             .filter(|(_, item)| {
                 dependencies.iter().any(|dep| {
-                    (dep.extract_fk)(item.as_any()).is_some_and(|fk| dep_ids.contains(&fk))
+                    (dep.extract_fk)(item.as_any()).is_some_and(|fk| {
+                        dep_ids.contains(&fk)
+                            && ctx.goes_along(
+                                Some((dep.foreign_type, &fk)),
+                                (lookup.local_type, &item.id()),
+                            )
+                    })
                 })
             })
             .map(|(_, item)| item)
@@ -1347,7 +1376,7 @@ impl RelationshipManager {
                             || ctx.exists_unloaded(lookup.foreign_type, &fk_value)
                         {
                             valid_count = valid_count.saturating_add(1);
-                        } else {
+                        } else if ctx.goes_along(None, (child_type, &child.id())) {
                             debug!(
                                 "RelationshipManager: ORPHAN {} {} has FK '{}' but parent {} not found (have {} parent IDs)",
                                 child_type,
@@ -1453,7 +1482,9 @@ impl RelationshipManager {
 
                 for child in children {
                     let child_id = child.id();
-                    if referenced_ids.contains(&child_id) {
+                    if referenced_ids.contains(&child_id)
+                        || !ctx.goes_along(None, (lookup.foreign_type, &child_id))
+                    {
                         valid_count = valid_count.saturating_add(1);
                     } else {
                         debug!(

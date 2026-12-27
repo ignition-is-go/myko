@@ -11,7 +11,6 @@ use myko::server::{
     HistorySubscription, HistoryUpdate,
 };
 use myko_entry::{CONTROL, Subject};
-use myko_journal::Shelf;
 
 use super::{CLOSED, Event, Reading, index::change_of, name_of, provider::Reads, row_id, time};
 
@@ -56,11 +55,10 @@ impl Wanted {
         reading: &mut Reading<'_>,
         number: u64,
     ) -> Result<Option<HistoryFeedRow>, String> {
-        let record = reading.history.record(number)?;
-        // An entry of another node that is set aside changed no row.
-        if record.shelf != Shelf::Accepted {
+        if !reading.view.counted(number) {
             return Ok(None);
         }
+        let record = reading.history.record(number)?;
         let Some(change) = change_of(&record) else {
             return Ok(None);
         };
@@ -78,7 +76,7 @@ impl Wanted {
             return Ok(None);
         }
         let event = reading
-            .ty(&name_of(&change.ty))
+            .ty(&name_of(&change.ty), id)
             .and_then(|ty| reading.event(&ty, id, number))
             .map(history_event);
         Ok(Some(HistoryFeedRow {

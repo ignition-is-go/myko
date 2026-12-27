@@ -142,7 +142,42 @@ impl Kind {
         let is_transient = matches!(self, Self::Transient(_));
         let is_shared = matches!(self, Self::SharedRoot | Self::SharedBelow(_));
         let mut checks = Vec::new();
-        for parent in relations.belongs_to.iter().map(|it| &it.foreign_type) {
+        let belongs = relations.belongs_to.iter().map(|it| &it.foreign_type);
+        let ensures = relations
+            .ensure_for_fields
+            .iter()
+            .map(|it| &it.foreign_type);
+        if matches!(self, Self::SharedRoot)
+            && let Some(parent) = belongs.clone().chain(ensures.clone()).next()
+        {
+            let refusal = format!(
+                "each `{name}` is a root of its own, and one that goes with a `{parent}` would go \
+                 with a row under another root. Name it without the relation, or share `{name}` \
+                 below it"
+            );
+            return Error::new(name.span(), refusal).to_compile_error();
+        }
+        for parent in ensures {
+            if !is_shared || parent == &name.to_string() {
+                continue;
+            }
+            let ty = format_ident!("{parent}");
+            let refusal = format!(
+                "`{name}` is shared and is made for each `{parent}`, whose removal removes it. \
+                 `{parent}` is not shared under the same root, so a node could hold one without \
+                 the other. Share `{parent}` under that root, or make `{name}` local"
+            );
+            checks.push(quote! {
+                const _: () = assert!(
+                    #krate::item::same_root(
+                        <#name as #krate::item::Eventable>::SHARED_ROOT,
+                        <#ty as #krate::item::Eventable>::SHARED_ROOT,
+                    ),
+                    #refusal
+                );
+            });
+        }
+        for parent in belongs {
             if parent == &name.to_string() {
                 continue;
             }
@@ -278,6 +313,28 @@ pub fn refuse_shared_pair(edge_type: &syn::Type, krate: &Path) -> TokenStream {
     }
 }
 
+/// Refuses a shared edge that goes with an end that another node can lack.
+pub fn refuse_far_ends(edge_type: &syn::Type, krate: &Path) -> TokenStream {
+    let ends = [("A", "A_DELETE"), ("B", "B_DELETE")].map(|(end, policy)| {
+        let (end, policy) = (format_ident!("{end}"), format_ident!("{policy}"));
+        quote! {
+            const _: () = assert!(
+                #krate::item::edge_goes_with(
+                    <#edge_type as #krate::item::Eventable>::SHARED_ROOT,
+                    <#edge_type as #krate::graph::GraphEdge>::#policy,
+                    <<<#edge_type as #krate::graph::GraphEdge>::Ends
+                        as #krate::graph::TypedEdgeEnds>::#end
+                        as #krate::graph::EndpointSpec>::SHARED_ROOT,
+                ),
+                "a shared edge that goes with an end needs that end under the same root, or a \
+                 node could hold one without the other. Say `EndpointDeletePolicy::RetainDangling` \
+                 for the end, share its type under that root, or make the edge local"
+            );
+        }
+    });
+    quote!(#(#ends)*)
+}
+
 #[cfg(test)]
 mod tests {
     use quote::quote;
@@ -326,6 +383,7 @@ mod tests {
             (quote!(shared(below = both)), "names two parents"),
             (quote!(transient, undoable), "cannot be undoable"),
             (quote!(undoable, transient), "cannot be undoable"),
+            (quote!(shared(root)), "is a root of its own"),
         ] {
             let text = args.to_string();
             let said = expanded(args, step());

@@ -25,10 +25,24 @@ struct Said {
     /// What the start found.
     held_back: Option<String>,
     served: Served,
+    /// How many changes the node refused after the store had taken them, and
+    /// why it refused the first.
+    refused: Option<(u64, String)>,
     /// What the last load found.
     not_loaded: Vec<String>,
     /// Rows the last load left on purpose. Nothing is wrong with them.
     left: Option<String>,
+}
+
+impl Said {
+    fn refusal(&self) -> Option<String> {
+        self.refused.as_ref().map(|(count, why)| {
+            format!(
+                "{count} change(s) that the store had taken are not stored, because the node \
+                 refused them. The first: {why}. The server shows them until it starts again"
+            )
+        })
+    }
 }
 
 impl Limits {
@@ -42,6 +56,7 @@ impl Limits {
         let said = Said {
             held_back,
             served,
+            refused: None,
             not_loaded: Vec::new(),
             left: None,
         };
@@ -68,6 +83,20 @@ impl Limits {
         self.say();
     }
 
+    /// Notes a change that is not stored although the store took it.
+    pub fn refused(&self, why: String) {
+        let mut said = self.said();
+        let (count, _) = said.refused.get_or_insert((0, why));
+        *count = count.saturating_add(1);
+        drop(said);
+        self.say();
+    }
+
+    /// What was refused after the store had taken it.
+    pub fn refusal(&self) -> Option<String> {
+        self.said().refusal()
+    }
+
     /// See [`Served::marks`].
     ///
     /// # Errors
@@ -92,6 +121,7 @@ impl Limits {
             .held_back
             .iter()
             .cloned()
+            .chain(said.refusal())
             .chain(said.served.told_lost())
             .chain(said.not_loaded.iter().cloned())
             .chain(self.interrupted())

@@ -221,6 +221,10 @@ pub struct EndpointValue {
 pub trait EndpointSpec: Send + Sync + 'static {
     type Value: Clone + Debug + Serialize + DeserializeOwned + Send + Sync + 'static;
 
+    /// The root type that the items at this end are under. `None` when they can
+    /// be of several types, which a program checks when it starts.
+    const SHARED_ROOT: Option<Option<&'static str>> = None;
+
     fn requirement() -> EndpointRequirement;
     #[must_use]
     fn qualifier_type() -> Option<&'static str> {
@@ -246,6 +250,8 @@ where
     T::Id: Clone + Debug + Serialize + DeserializeOwned + Send + Sync + Into<Arc<str>> + 'static,
 {
     type Value = T::Id;
+
+    const SHARED_ROOT: Option<Option<&'static str>> = Some(T::SHARED_ROOT);
 
     fn requirement() -> EndpointRequirement {
         EndpointRequirement::Concrete(T::ENTITY_NAME_STATIC)
@@ -358,6 +364,8 @@ where
     Q: EndpointQualifier,
 {
     type Value = QualifiedAddress<T::Id, Q>;
+
+    const SHARED_ROOT: Option<Option<&'static str>> = Some(T::SHARED_ROOT);
 
     fn requirement() -> EndpointRequirement {
         EndpointRequirement::Concrete(T::ENTITY_NAME_STATIC)
@@ -1836,6 +1844,14 @@ impl EdgeIds {
         }
     }
 
+    fn iter(&self) -> impl Iterator<Item = &Arc<str>> {
+        let (one, many) = match self {
+            Self::One(id) => (Some(id), None),
+            Self::Many(ids) => (None, Some(ids)),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+
     fn ids(&self) -> Vec<Arc<str>> {
         match self {
             Self::One(id) => vec![id.clone()],
@@ -3102,8 +3118,18 @@ impl GraphIndex {
     }
 
     /// Enforce restrict/cascade policies for an authoritative endpoint DEL.
-    #[allow(clippy::too_many_lines)]
     pub fn endpoint_delete_plan(&self, endpoint: &EntityRef) -> Result<EndpointDeletePlan> {
+        self.endpoint_delete_plan_among(endpoint, &|_, _, _| true)
+    }
+
+    /// As [`Self::endpoint_delete_plan`], where an edge takes part only when
+    /// `takes_part` says so of its type, its id and the policy of its end.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn endpoint_delete_plan_among(
+        &self,
+        endpoint: &EntityRef,
+        takes_part: &dyn Fn(&str, &str, EndpointDeletePolicy) -> bool,
+    ) -> Result<EndpointDeletePlan> {
         let mut cascade = HashSet::new();
 
         // Eager projections already retain entity-level incidence. Resolve all
@@ -3140,7 +3166,8 @@ impl GraphIndex {
                     };
                     match policy {
                         EndpointDeletePolicy::RestrictEndpointDelete => {
-                            if let Some(id) = ids.first() {
+                            let mut ids = ids.iter();
+                            if let Some(id) = ids.find(|id| takes_part(edge_type, id, policy)) {
                                 bail!(
                                     "cannot delete {}:{}; {} edge {} is incident at {:?}",
                                     endpoint.entity_type,
@@ -3151,14 +3178,10 @@ impl GraphIndex {
                                 );
                             }
                         }
-                        EndpointDeletePolicy::CascadeEdge => match ids {
-                            EdgeIds::One(id) => {
-                                cascade.insert((*edge_type, id.clone()));
-                            }
-                            EdgeIds::Many(ids) => {
-                                cascade.extend(ids.iter().cloned().map(|id| (*edge_type, id)));
-                            }
-                        },
+                        EndpointDeletePolicy::CascadeEdge => {
+                            let ids = ids.iter().filter(|id| takes_part(edge_type, id, policy));
+                            cascade.extend(ids.cloned().map(|id| (*edge_type, id)));
+                        }
                         EndpointDeletePolicy::RetainDangling => {}
                     }
                 }
@@ -3192,6 +3215,7 @@ impl GraphIndex {
                     if self.projects_endpoint(edge_type, position)
                         || policy == EndpointDeletePolicy::RetainDangling
                         || &value.entity != endpoint
+                        || !takes_part(edge_type, &indexed.id, policy)
                     {
                         continue;
                     }

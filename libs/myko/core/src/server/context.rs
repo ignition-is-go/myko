@@ -853,6 +853,60 @@ impl MykoServerContext {
         }
     }
 
+    /// Whether a relation may remove or change `row` because of `with`, a type
+    /// and an id. The store of the row says so, see
+    /// [`Persister::goes_along`](super::Persister::goes_along).
+    pub(crate) fn goes_along(&self, with: Option<(&str, &str)>, row: (&str, &str)) -> bool {
+        self.persisters
+            .resolve(row.0)
+            .is_none_or(|backend| backend.goes_along(with, row))
+    }
+
+    /// Whether the store would take `item`, which nobody asked for. A type that
+    /// is not shared is always tried.
+    pub(crate) fn takes_ensured(&self, item: &dyn AnyItem) -> bool {
+        let kind = crate::item::type_kind(item.entity_type());
+        if !matches!(kind, crate::item::TypeKind::Shared(_)) {
+            return true;
+        }
+        let Some(backend) = self.persisters.resolve(item.entity_type()) else {
+            return true;
+        };
+        let row = MEvent::set_from_value(item.entity_type(), item.to_value(), &self.host_id_str);
+        let why = backend.takes_no(&row);
+        if let Some(why) = &why {
+            tracing::trace!(r#type = item.entity_type(), id = %item.id(), %why, "not ensured");
+        }
+        why.is_none()
+    }
+
+    /// The edges that go when `item` does.
+    ///
+    /// # Errors
+    ///
+    /// Refuses the removal when an edge that this server writes restricts it.
+    pub(crate) fn edges_deleted_with(
+        &self,
+        graph: &crate::graph::GraphIndex,
+        item: &dyn AnyItem,
+    ) -> Result<Vec<Arc<dyn AnyItem>>, PersistError> {
+        let (ty, id) = (item.entity_type(), item.id());
+        let takes_part = |edge: &str, edge_id: &str, policy| {
+            let edge = (edge, edge_id);
+            let with = if policy == crate::graph::EndpointDeletePolicy::CascadeEdge {
+                (ty, &*id)
+            } else {
+                edge
+            };
+            self.goes_along(Some(with), edge)
+        };
+        let endpoint = crate::graph::EntityRef::new(ty, Arc::clone(&id));
+        graph
+            .endpoint_delete_plan_among(&endpoint, &takes_part)
+            .map(|plan| plan.cascade_edges)
+            .map_err(|error| Self::graph_error(item, error))
+    }
+
     /// Delete this partition's edges whose policy cascades from deleting
     /// the shared endpoints `items`.
     fn cascade_edges_of(&self, items: &[Arc<dyn AnyItem>]) -> Result<(), PersistError> {
@@ -861,15 +915,7 @@ impl MykoServerContext {
         };
         let mut cascades = Vec::new();
         for item in items {
-            cascades.extend(
-                graph
-                    .endpoint_delete_plan(&crate::graph::EntityRef::new(
-                        item.entity_type(),
-                        item.id(),
-                    ))
-                    .map_err(|error| Self::graph_error(item.as_ref(), error))?
-                    .cascade_edges,
-            );
+            cascades.extend(self.edges_deleted_with(graph, item.as_ref())?);
         }
         self.submit_mutation(&CASCADE, cascades, MEventType::DEL, Origin::Cascade)
     }
@@ -3684,13 +3730,7 @@ impl MykoServerContext {
         let mut graph_cascades = Vec::new();
         if let Some(graph) = coordinated_graph {
             if change == MEventType::DEL {
-                graph_cascades = graph
-                    .endpoint_delete_plan(&crate::graph::EntityRef::new(
-                        item.entity_type(),
-                        item.id(),
-                    ))
-                    .map_err(|error| Self::graph_error(item.as_ref(), error))?
-                    .cascade_edges;
+                graph_cascades = self.edges_deleted_with(graph, item.as_ref())?;
             }
             let new = (change == MEventType::SET).then_some(item.as_ref());
             graph
@@ -3858,15 +3898,7 @@ impl MykoServerContext {
                 let old = self.canonical_item(item.as_ref());
                 if let Some(graph) = coordinated_graph {
                     if change == MEventType::DEL {
-                        graph_cascades.extend(
-                            graph
-                                .endpoint_delete_plan(&crate::graph::EntityRef::new(
-                                    item.entity_type(),
-                                    item.id(),
-                                ))
-                                .map_err(|error| Self::graph_error(item.as_ref(), error))?
-                                .cascade_edges,
-                        );
+                        graph_cascades.extend(self.edges_deleted_with(graph, item.as_ref())?);
                     }
                     let new = (change == MEventType::SET).then_some(item.as_ref());
                     graph
@@ -4091,15 +4123,7 @@ impl MykoServerContext {
                 continue;
             }
             if let Some(graph) = coordinated_graph.filter(|_| origin != Origin::Peer) {
-                graph_cascades.extend(
-                    graph
-                        .endpoint_delete_plan(&crate::graph::EntityRef::new(
-                            item.entity_type(),
-                            item.id(),
-                        ))
-                        .map_err(|error| Self::graph_error(item.as_ref(), error))?
-                        .cascade_edges,
-                );
+                graph_cascades.extend(self.edges_deleted_with(graph, item.as_ref())?);
             }
             old_by_key.insert((item.entity_type(), item.id()), old);
             effective_deletes.push(item.clone());

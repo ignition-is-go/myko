@@ -61,6 +61,8 @@ enum Job {
     Hydrate(Arc<str>),
     /// The index was made again.
     Remade,
+    /// What counts of the entries is not what it was.
+    ReadAgain,
 }
 
 pub struct Live {
@@ -113,6 +115,11 @@ impl Live {
         }
     }
 
+    /// Has every list read again.
+    pub(crate) fn read_again(&self) {
+        drop(self.jobs.send(Job::ReadAgain));
+    }
+
     pub fn committed(&self) -> Cell<Option<Arc<CommittedHistoryEvent>>, CellImmutable> {
         self.committed.clone().lock()
     }
@@ -136,6 +143,11 @@ impl Live {
                 }
                 // An outage is over once a commit is in the index again.
                 for user in failed.drain() {
+                    drop(self.jobs.send(Job::Hydrate(user)));
+                }
+            }
+            Job::ReadAgain => {
+                for user in self.engine().watched() {
                     drop(self.jobs.send(Job::Hydrate(user)));
                 }
             }
@@ -402,7 +414,7 @@ fn listed(
     let whose = whose_of(&listed);
     let again = !whose.transaction.is_empty() && !reading.view.is_part(whose, number)?;
     listed.transaction = listed_as(whose, again);
-    if labels && let Ok(ty) = reading.ty(ty) {
+    if labels && let Ok(ty) = reading.ty(ty, id) {
         let event = reading.event(&ty, id, number)?;
         listed.label = event
             .record
@@ -463,7 +475,7 @@ fn compare(
     let mut diffs = UndoPreviewAccumulator::default();
     let mut total = 0_usize;
     for key in rows.into_iter().take(UNDO_DIFF_ENTITIES) {
-        let ty = reading.ty(&key.item_type)?;
+        let ty = reading.ty(&key.item_type, &key.item_id)?;
         let mut numbers = parts
             .iter()
             .filter(|(_, ty, id)| **ty == *key.item_type && **id == *key.item_id)

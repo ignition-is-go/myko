@@ -18,7 +18,8 @@ use myko::{
     entities::undo::{UndoListChange, UndoPreviewInput},
     identity::UserId,
     item::{
-        TypeKind, item_origin, item_origin_conflicts, registered_entity_types, root_type, type_kind,
+        TypeKind, goes_with_others, item_origin, item_origin_conflicts, registered_entity_types,
+        root_type, type_kind,
     },
     server::{
         CheckedPersistError, DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider,
@@ -32,9 +33,9 @@ use myko_entry::{
     Authority, Began, CONTROL, ChainHead, ChainId, Content, Delivery, Edit, Entry, EntryId,
     FieldEdit, FieldEdits, Finish, FoundPrincipal, Group, Keypair, Member, Millis, NodeId,
     NodeList, Opened, Payload, PrincipalId, PublicKey, Roles, Root, Seen, Sequence, Signature,
-    Signer, Signs, Subject, ThingId, TypeName, WallTime,
+    Signer, Signs, Subject, ThingId, TypeName, Unverified, WallTime,
 };
-use myko_journal::{Journal, JournalError, Position, Record, Shelf};
+use myko_journal::{Journal, JournalError, Position, Record};
 use myko_journal_redb::RedbJournal;
 use myko_node::{
     Build, Clock, Draft, Entropy, Env, HeadReading, Identity, Node, Verdict, WriteError,
@@ -43,6 +44,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
+    counts::{self, Turned},
     folder::{Born, DataFolder, StartError},
     forms::{self, Forms, Kept, Mark},
     grouped::{Grouped, Reopen, Shared},
@@ -50,7 +52,7 @@ use crate::{
     levels::{self, HeldPackages, Readers},
     limits::Limits,
     moves,
-    places::{Places, Under},
+    places::{Placement, Places, Under},
     queue::{Backlog, Batch, By, Cut, Hole, Item, Queue, Request, RowName, Write},
     rows::{Collided, Row},
 };
@@ -267,6 +269,10 @@ pub struct Status {
     /// Rows that hold a collision, by type, as the last load found them.
     /// Empty until a server has loaded the rows.
     pub collisions: BTreeMap<String, u64>,
+    /// Entries that the store keeps and that change no row here, by the
+    /// reason. Most are of other nodes. Each is handed on as it is, and none is
+    /// in the way of an undo.
+    pub outside: BTreeMap<&'static str, u64>,
 }
 
 /// A server's durable store, kept as a node.
@@ -322,8 +328,17 @@ pub struct Status {
 /// A batch and an undo are never cut. An undo is its rows, its receipt and the
 /// end of its transaction.
 ///
-/// A write that the node refuses although the store took it stops the store,
-/// because others can have seen it. Nothing after it is stored or answered.
+/// A write is refused before the store takes it. If the node refuses one all the
+/// same, its command ends with the reason, the health names it, and the store
+/// goes on.
+///
+/// # What other nodes write
+///
+/// The store takes entries of other nodes with [`Self::receive`] and keeps
+/// what its node keeps. Such an entry changes a row of this server only when its
+/// type is shared, and only under the root of that row. No other one changes
+/// anything here, is in the way of an undo or keeps the store from opening.
+/// [`Status::outside`] counts them by their reasons.
 ///
 /// # When the disk fails
 ///
@@ -482,13 +497,14 @@ struct NodePersister {
     options: StoreOptions,
     gate: Arc<Gate>,
     /// Why each held package takes no write.
-    held: HeldPackages,
+    held: Arc<HeldPackages>,
     /// The rows that take none, by the name of their type.
     kept: BTreeMap<String, BTreeSet<Arc<str>>>,
     limits: Arc<Limits>,
-    /// Under which root each row sits. A write gets its root here, before it
-    /// has its place.
+    /// Under which root the rows are whose writes wait. A write gets its root
+    /// here, before it has its place.
     places: Arc<Mutex<Places>>,
+    counts: counts::Shared,
 }
 
 /// What the persister and the node's thread share about the disk. Its lock is
@@ -511,8 +527,6 @@ struct Gate {
     /// Whether a wait can end before the thread that watches wakes by itself.
     short: bool,
     lost: Lost,
-    /// Why the store stopped although its journal is good.
-    broken: OnceLock<String>,
 }
 
 /// Who waits for an operation to be on the disk.
@@ -567,6 +581,10 @@ struct GateState {
     /// The operations that wrote something and are not at their end, each with
     /// its name.
     running: HashMap<OperationId, Option<Arc<str>>>,
+    /// Why a write of each operation got no place, the first one of each.
+    turned_away: HashMap<OperationId, String>,
+    /// Why the node refused a write of each operation, the first one of each.
+    refused: HashMap<OperationId, String>,
     /// The operations that are at their end and not answered.
     waits: HashMap<OperationId, Waiting>,
     /// Whether the thread that watches the disk sleeps until something waits.
@@ -655,7 +673,6 @@ impl Gate {
             health,
             work: Condvar::new(),
             lost,
-            broken: OnceLock::new(),
             max_pending: options.max_pending,
             late_after: options.flush_limit.unwrap_or(FLUSH_LIMIT_DEFAULT),
             short: options
@@ -673,6 +690,8 @@ impl Gate {
                 waiting_since: None,
                 accepted: 0,
                 running: HashMap::new(),
+                turned_away: HashMap::new(),
+                refused: HashMap::new(),
                 waits: HashMap::new(),
                 asleep: false,
                 ended: false,
@@ -903,25 +922,6 @@ impl Gate {
         self.answer_all(None, &self.why_stopped());
     }
 
-    /// Takes nothing more in, for good, because a write that others can have
-    /// seen is not stored.
-    fn break_off(&self, why: &str) {
-        let why = self.broken.get_or_init(|| {
-            format!(
-                "the node store stopped, because it could not store a write that it had taken. \
-                 Nothing after that write is stored. Start again: {why}"
-            )
-        });
-        self.close(why);
-        self.health.record_error_no_dequeue(why.clone());
-        self.failed(why.clone());
-    }
-
-    /// Why the store takes nothing more in although nobody closed it.
-    fn is_down(&self) -> Option<String> {
-        self.broken.get().cloned().or_else(|| self.lost())
-    }
-
     /// Why the node stopped, when it did because its journal is lost.
     fn lost(&self) -> Option<String> {
         self.lost.get().map(|why| {
@@ -933,7 +933,7 @@ impl Gate {
     }
 
     fn why_stopped(&self) -> String {
-        self.is_down().unwrap_or_else(|| STOPPED.to_owned())
+        self.lost().unwrap_or_else(|| STOPPED.to_owned())
     }
 
     fn start_watch(gate: &Arc<Self>, limit: Option<Duration>) -> Result<(), StartError> {
@@ -1055,12 +1055,13 @@ impl Operations {
         let gate = &self.0;
         let mut state = gate.lock();
         let has_a_place = state.running.remove(&id).is_some();
+        let turned_away = state.turned_away.remove(&id);
         if gate.closing.load(Ordering::Acquire) {
             gate.moved.notify_all();
         }
         if wrote && !has_a_place {
             // It tried, and each of its writes was refused at the call.
-            let why = state.may_queue().err();
+            let why = state.may_queue().err().or(turned_away);
             drop(state);
             let why = why.unwrap_or_else(|| CLOSED.to_owned());
             then(Err(NotStored::Refused(why)));
@@ -1144,13 +1145,14 @@ struct Report {
     chain: ChainId,
     /// Whether the key file already records the chain.
     marked: bool,
-    held: HeldPackages,
+    held: Arc<HeldPackages>,
     kept: Arc<Kept>,
     rows: Vec<Found>,
     limits: Arc<Limits>,
     history: Arc<History>,
     live: Arc<Live>,
     places: Arc<Mutex<Places>>,
+    counts: counts::Shared,
 }
 
 /// One row as the node shows it.
@@ -1375,6 +1377,7 @@ impl NodeStore {
             kept: report.kept.refused(),
             limits: report.limits,
             places: report.places,
+            counts: report.counts,
         });
         for command in persister.interrupted().iter().filter(|it| !it.seen) {
             let first: Vec<_> = command.rows.iter().take(IDS_LOGGED).collect();
@@ -1416,8 +1419,8 @@ impl NodeStore {
         self.node
     }
 
-    /// The private root of the node, which every row sits under. No peer is
-    /// told of it.
+    /// The private root of the node, which every row of a local type sits
+    /// under. No peer is told of it.
     #[must_use]
     pub const fn owner(&self) -> PrincipalId {
         self.owner
@@ -1443,11 +1446,12 @@ impl NodeStore {
         let pending = state.pending;
         let (stored, failure) = (state.stored, state.failure.clone());
         drop(state);
-        let left = self
-            .left
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let left = locked(&self.left).clone();
+        let counts = self.persister.counts.read();
+        let outside = counts.reasons().iter().filter(|(_, count)| **count > 0);
+        let outside = outside.map(|(reason, count)| (reason.text(), *count));
+        let outside = outside.collect();
+        drop(counts);
         Status {
             head: stored.head,
             entries: stored.entries,
@@ -1462,10 +1466,12 @@ impl NodeStore {
             collisions: left.collisions,
             transient: left.transient,
             not_shared: left.not_shared,
+            outside,
         }
     }
 
     /// Waits until every write handed over before this call is on the disk.
+    /// One that the node refused is not. Its command and the health say so.
     ///
     /// # Errors
     ///
@@ -1481,9 +1487,13 @@ impl NodeStore {
     /// the order of the journal after every write that was handed over before
     /// this call. [`Self::flush`] waits for them.
     ///
-    /// The history shows a change of another node as a later edit of its row,
+    /// Whether one changes a row here is in [`Self`] under "What other nodes
+    /// write". The history shows such a change as a later edit of its row,
     /// which no undo of this store takes back. A server that has loaded the
     /// rows does not see the change before its next start.
+    ///
+    /// An entry that this store's own key signed and that the store does not
+    /// have is not taken. Only another copy of the folder can have written it.
     ///
     /// # Errors
     ///
@@ -1515,8 +1525,8 @@ impl NodeStore {
     /// # Errors
     ///
     /// Returns all that went wrong in one error: how many writes are not on the
-    /// disk, why the store or the disk stopped, and which file the disk hangs
-    /// in.
+    /// disk, why the store or the disk stopped, what the node refused of the
+    /// writes that the store had taken, and which file the disk hangs in.
     pub fn close(&self) -> Result<(), String> {
         let mut life = self.life.lock().unwrap_or_else(PoisonError::into_inner);
         let worker = match std::mem::replace(&mut *life, Life::Closed(Err(CLOSED.to_owned()))) {
@@ -1572,7 +1582,7 @@ impl NodeStore {
             ),
         };
         let lost = self.persister.gate.lock().pending;
-        let answer = went_wrong(lost, stored.err(), hangs);
+        let answer = went_wrong(lost, stored.err(), self.persister.limits.refusal(), hangs);
         *life = Life::Closed(answer.clone());
         drop(life);
         answer
@@ -1654,6 +1664,13 @@ impl DurableStore for NodeStore {
             if outcome.is_ok() && is_shared && *is_private {
                 one_more(&mut not_shared, ty);
             }
+            if let Ok(event) = row
+                && goes_with_others(&ty.name)
+            {
+                let row = (Arc::clone(&ty.name), Arc::clone(id));
+                let mut places = locked(&self.persister.places);
+                places.awaits(&self.persister.counts.read(), row, &event.item);
+            }
             match outcome {
                 // A load has a place for rows of partitioned types.
                 Ok(()) | Err(NotLoaded::Partitioned) => {}
@@ -1685,8 +1702,20 @@ impl DurableStore for NodeStore {
                 }
             }
         }
+        let private = Root::Principal(self.owner);
         for ty in registered_entity_types() {
-            if item_origin(ty).is_some_and(|here| self.persister.held.contains_key(here.package)) {
+            let Some(here) = item_origin(ty) else {
+                continue;
+            };
+            // A shared type is held under one root and not under another, and
+            // each of its rows is asked for, see [`Persister::takes_no`].
+            let is_shared = matches!(type_kind(ty), TypeKind::Shared(_));
+            let why = if is_shared {
+                self.persister.held.anywhere(here.package)
+            } else {
+                self.persister.held.under(&private, here.package)
+            };
+            if why.is_some() {
                 load.hold_type(ty);
             }
         }
@@ -1901,17 +1930,23 @@ fn not_stored(writes: u64, why: &str) -> String {
 }
 
 /// All that a close has to say: how many writes are `lost`, `why` the store
-/// did not reach its end, and what the disk hangs in.
-fn went_wrong(lost: u64, why: Option<String>, hangs: Option<String>) -> Answer {
+/// did not reach its end, what the node `refused`, and what the disk hangs in.
+fn went_wrong(
+    lost: u64,
+    why: Option<String>,
+    refused: Option<String>,
+    hangs: Option<String>,
+) -> Answer {
     let mut all = Vec::new();
     if lost > 0 {
         let why = why.as_deref().unwrap_or("the store gave no reason");
         all.push(not_stored(lost, why));
-    } else if why.is_none() && hangs.is_some() {
+    } else if why.is_none() && refused.is_none() && hangs.is_some() {
         all.push("every accepted write is on the disk".to_owned());
     } else {
         all.extend(why);
     }
+    all.extend(refused);
     all.extend(hangs);
     if all.is_empty() {
         return Ok(());
@@ -2120,15 +2155,23 @@ impl NodePersister {
         // Under the lock that gives the place, so two writers of a parent and
         // its child are placed in the order they are queued in.
         let events: Vec<&MEvent> = writes.iter().map(|write| &write.record.event).collect();
-        let placed = locked(&self.places).place(&events);
-        let placed = match placed {
-            Ok(placed) => placed,
+        let mut places = locked(&self.places);
+        let placement = match self.look(&places, &events) {
+            Ok(placement) => placement,
             Err((at, why)) => {
+                drop(places);
+                if let Some(by) = &by {
+                    let first = state.turned_away.entry(by.id);
+                    first.or_insert_with(|| why.clone());
+                }
                 drop(state);
                 let event = events.get(at).copied().unwrap_or(&first.record.event);
                 return Err(self.refuse(event, why));
             }
         };
+        let placed = placement.under.clone();
+        places.take(placement, state.queue.newest().saturating_add(1));
+        drop(places);
         let live = live.is_some();
         for (write, under) in writes.iter_mut().zip(placed) {
             write.under = under;
@@ -2161,35 +2204,55 @@ impl NodePersister {
         Ok(())
     }
 
+    /// Where the writes of a batch go, or which one has no place and why.
+    fn look(&self, places: &Places, events: &[&MEvent]) -> Result<Placement, (usize, String)> {
+        let placement = places.look(&self.counts.read(), events)?;
+        for (at, (event, under)) in events.iter().zip(&placement.under).enumerate() {
+            let Some(origin) = item_origin(&event.item_type) else {
+                continue;
+            };
+            let root = match under {
+                Under::Private => self.held.private(),
+                Under::Thing(thing) => Root::Thing(*thing),
+                Under::New(_) => continue,
+            };
+            if let Some(why) = self.held.under(&root, origin.package) {
+                return Err((at, why.clone()));
+            }
+        }
+        Ok(placement)
+    }
+
     /// Refuses a write that no entry can say.
     fn can_be_stored(&self, record: &EventRecord) -> Result<(), PersistError> {
-        let event = &record.event;
+        self.can_be_said(&record.event)
+            .and_then(|()| history::origin_of(record).map(drop))
+            .map_err(|why| self.refuse(&record.event, why))
+    }
+
+    /// Whether a change of this row can be an entry under some root.
+    fn can_be_said(&self, event: &MEvent) -> Result<(), String> {
         let Some(origin) = item_origin(&event.item_type) else {
-            return Err(self.refuse(event, NO_ORIGIN.to_owned()));
+            return Err(NO_ORIGIN.to_owned());
         };
         if type_kind(&event.item_type) == TypeKind::Transient {
-            return Err(self.refuse(event, TRANSIENT.to_owned()));
+            return Err(TRANSIENT.to_owned());
         }
-        if let Some(why) = self.held.get(origin.package) {
-            return Err(self.refuse(event, why.clone()));
+        if let Some(why) = self.held.anywhere(origin.package) {
+            return Err(why.clone());
         }
         let Some(id) = event.item.get("id").and_then(Value::as_str) else {
-            return Err(self.refuse(event, "the row has no text id".to_owned()));
+            return Err("the row has no text id".to_owned());
         };
         let kept = self.kept.get(&*event.item_type);
         if kept.is_some_and(|kept| kept.contains(id)) {
-            return Err(self.refuse(
-                event,
-                format!(
-                    "the store keeps a row {} {id} that this build does not read exactly, and \
-                     does not write over it. The health report says why",
-                    event.item_type
-                ),
+            return Err(format!(
+                "the store keeps a row {} {id} that this build does not read exactly, and \
+                 does not write over it. The health report says why",
+                event.item_type
             ));
         }
-        history::origin_of(record)
-            .map(drop)
-            .map_err(|why| self.refuse(event, why))
+        Ok(())
     }
 
     fn refuse(&self, event: &MEvent, message: String) -> PersistError {
@@ -2218,6 +2281,29 @@ impl Persister for NodePersister {
         item_origin(entity_type)
             .is_none()
             .then(|| NO_ORIGIN.to_owned())
+    }
+
+    fn takes_no(&self, row: &MEvent) -> Option<String> {
+        if let Err(why) = self.can_be_said(row) {
+            return Some(why);
+        }
+        self.look(&locked(&self.places), &[row])
+            .err()
+            .map(|(_, why)| why)
+    }
+
+    fn goes_along(&self, with: Option<(&str, &str)>, row: (&str, &str)) -> bool {
+        if !matches!(type_kind(row.0), TypeKind::Shared(_)) {
+            return true;
+        }
+        let places = locked(&self.places);
+        let counts = self.counts.read();
+        let home = |(ty, id): (&str, &str)| places.home(&counts, &(ty.into(), id.into()));
+        let Some(under) = home(row) else {
+            return true;
+        };
+        with.map_or(under == Under::Private, |with| home(with) == Some(under))
+            && !Places::is_closed(&counts, under)
     }
 
     fn persist(&self, event: MEvent) -> Result<(), PersistError> {
@@ -2585,13 +2671,13 @@ struct Worker<J> {
     /// Operations at their end whose entries wait for the disk.
     ended_with: Vec<OperationId>,
     /// Why each held package takes no write.
-    packages_held: HeldPackages,
+    packages_held: Arc<HeldPackages>,
     /// The major this build writes each package at.
     packages: BTreeMap<&'static str, u32>,
-    /// The roots whose rows the store shows: the private one first, then
-    /// each thing that the journal holds a chain under.
-    roots: Vec<Root>,
-    /// Under which root each row sits, as the persister places the writes.
+    counting: Counting,
+    /// Whether the undo lists have to be read again once what waits is on the
+    /// disk, because of what other nodes wrote.
+    changes_lists: bool,
     places: Arc<Mutex<Places>>,
     /// The roots that were new when a write got its place, and are founded.
     founded: HashMap<u64, ThingId>,
@@ -2733,35 +2819,35 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let (id, key) = (node.id(), node.key());
         let root = Root::Principal(owner);
         let roots = roots_of(&node, root)?;
+        let counts = counts::Shared::new(root);
         // The roots that this node decides the levels of and writes under.
         let mut own = Vec::new();
+        let mut things = HashMap::new();
         for root in &roots {
-            if node.owner_of(root)? == Some(owner) {
+            let is_ours = node.owner_of(root)? == Some(owner);
+            if is_ours {
                 own.push(*root);
             }
+            if let Root::Thing(thing) = root {
+                let ty = node.thing_type(root)?;
+                things.insert(*thing, ty.is_some());
+                counts.write().thing(*thing, ty, is_ours);
+            }
         }
+        // Before anything reads a row.
+        node.journal().take_fresh();
+        let turned = count_all(&node, &counts)?;
+        node.leave_out(turned)?;
         node.journal().spill_at(Some(GROUP));
         let mut forms = Forms::load(node.journal(), &chain)?;
         let kept = forms.judge(&mut node, &own)?;
         let every = options.raise_logged_every;
-        let mut held = HeldPackages::new();
-        for root in &own {
-            held.extend(levels::settle(
-                &mut node,
-                *root,
-                packages,
-                (&mut forms, &kept),
-                every,
-            )?);
-        }
+        let held = levels::settle(&mut node, &own, packages, (&mut forms, &kept), every)?;
+        let held = Arc::new(held);
         node.journal().spill_at(None);
-        let newest = head_of(&node, &chain)?;
-        for root in own.iter().skip(1) {
-            // What a chain under a thing lacks is refused as in the first.
-            head_of(&node, &ChainId::of(&key, root))?;
-        }
-        let rows = rows(&node, &roots, &held, &kept)?;
-        let places = Arc::new(Mutex::new(places_of(&node, &roots, &own)?));
+        let uncounted = node.journal().take_fresh().into();
+        let newest = heads_of(&node, &own)?;
+        let places = Arc::new(Mutex::new(Places::default()));
         let source: Arc<str> = host_id_of(&id).to_string().into();
         let opening = Opening {
             folder,
@@ -2771,8 +2857,18 @@ impl<J: Journal + Send + 'static> Worker<J> {
             packages: packages.clone(),
             forms,
             host: Arc::clone(&source),
+            counts: counts.clone(),
         };
+        let mut counting = Counting {
+            roots,
+            things,
+            uncounted,
+            owner,
+            counts: counts.clone(),
+        };
+        counting.count(&mut node)?;
         let history = opening.open(node.journal()).map_err(StartError::History)?;
+        let rows = rows(&node, &counting.roots, packages, &held, &kept)?;
         let left_out = left_out(&held, &kept, &rows);
         // In the health for as long as the store is open: the log line of a
         // start scrolls away, and the rows stay out of sight.
@@ -2813,9 +2909,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 seen_forms: Vec::new(),
                 relists: false,
                 ended_with: Vec::new(),
-                packages_held: held.clone(),
+                packages_held: Arc::clone(&held),
                 packages: packages.clone(),
-                roots,
+                counting,
+                changes_lists: false,
                 places: Arc::clone(&places),
                 founded: HashMap::new(),
                 kept: Arc::clone(&kept),
@@ -2852,6 +2949,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 history,
                 live,
                 places,
+                counts,
             },
         ))
     }
@@ -2876,8 +2974,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
         ) {
             // A root that was founded before a journal failed lacks them too.
             let waiting = self.node.journal().waiting();
-            let opened =
-                levels::open_root(&mut self.node, root, &self.packages, &self.packages_held);
+            let opened = levels::open_root(
+                &mut self.node,
+                root,
+                &self.packages,
+                self.packages_held.of(&root),
+            );
             self.count(waiting);
             if let Err(error) = opened {
                 return Err(self.node.failure().map_or_else(
@@ -2914,7 +3016,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         };
         if let Some(thing) = thing {
             self.founded.insert(new, thing);
-            self.roots.push(Root::Thing(thing));
+            self.counting.notice(&self.node, Root::Thing(thing))?;
             locked(&self.places).founded(new, thing);
         }
         match (written, thing) {
@@ -2972,7 +3074,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
             })
         {
             // A statement covers what is before it, and this comes after.
-            self.finish()?;
+            let finished = self.finish();
+            self.or_refused(finished, by)?;
         }
         let held = Row::of(self.node.fields(root, &ty, &subject)?, ty.major);
         let edit = match event.change_type {
@@ -3009,6 +3112,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
         };
         let (made, written) =
             self.append(|node| node.write_seen_from(root, draft, origin.clone(), group));
+        // A failure is the journal's, and what was not counted is counted once
+        // that is open again.
+        let counted = self.take_in();
         if let Some(made) = made {
             self.belongs(by, group, (root, made.number.get()), &write.record);
             self.bytes = self.bytes.saturating_add(bytes);
@@ -3028,10 +3134,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 .insert((Arc::clone(&ty.name), id.clone()), user);
             self.made.push((made.entry, self.listed(write)));
         }
-        written.map(drop).map_err(|error| match error {
+        written.map_err(|error| match error {
             WriteError::Journal(error) => error.into(),
             error => Fault::Refused(format!("{ty} {id}: {error}")),
-        })
+        })?;
+        Ok(counted?)
     }
 
     /// Whether `user` made the last change of the row, or nobody made one. No
@@ -3264,7 +3371,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 break;
             }
         }
-        if stated.is_ok() {
+        if matches!(stated, Err(Fault::Refused(_))) {
+            // It would be refused again, and nothing may wait behind it.
+            self.ends.clear();
+            self.seen.clear();
+        }
+        if !matches!(stated, Err(Fault::Journal(_))) {
             for begun in self.begun.values_mut() {
                 begun.in_parts = true;
                 begun.entries = Vec::new();
@@ -3283,24 +3395,55 @@ impl<J: Journal + Send + 'static> Worker<J> {
     fn receive(&mut self, entries: &[Vec<u8>]) -> Result<Vec<Verdict>, JournalError> {
         let mut verdicts = Vec::with_capacity(entries.len());
         for bytes in entries {
-            verdicts.push(self.node.receive(bytes)?);
+            verdicts.push(match self.forged(bytes)? {
+                Some(verdict) => verdict,
+                None => self.node.receive(bytes)?,
+            });
         }
-        for chain in self.node.journal().chains()? {
-            if let Some(root @ Root::Thing(_)) = self.node.root_of(&chain)?
-                && !self.roots.contains(&root)
-            {
-                self.roots.push(root);
-            }
-        }
+        self.take_in()?;
         Ok(verdicts)
+    }
+
+    /// See [`Counting::count`].
+    fn take_in(&mut self) -> Result<(), JournalError> {
+        let changed = self.counting.count(&mut self.node)?;
+        self.changes_lists |= changed;
+        Ok(())
+    }
+
+    /// The answer to an entry that has the key of this node and that the node
+    /// did not write in this journal. One such entry would fork the chain that
+    /// the node writes, for good.
+    fn forged(&self, bytes: &[u8]) -> Result<Option<Verdict>, JournalError> {
+        let Ok(unverified) = Unverified::decode(bytes) else {
+            return Ok(None);
+        };
+        let header = unverified.header();
+        let key = self.node.key();
+        let root = match header.opening() {
+            Some((by, root)) => (by == key).then_some(root),
+            None => self
+                .node
+                .root_of(&header.chain())?
+                .filter(|root| ChainId::of(&key, root) == header.chain()),
+        };
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        let held = self.node.journal().entry(&header.id())?;
+        Ok(held.is_none().then_some(Verdict::NotCopied(root)))
     }
 
     /// Opens another node on the journal when this one can go no further.
     fn reopen(&mut self) -> Result<(), JournalError> {
         if self.node.failure().is_some() {
             self.node = self.opener.open()?;
+            let left_out = self.counting.counts.read().left_out();
+            self.node.leave_out(left_out)?;
         }
-        Ok(())
+        // What the node made of its entries as it opened, and what was not
+        // counted before it failed.
+        self.take_in()
     }
 
     /// Reads from the disk, and opens a journal that fails again, also when
@@ -3342,7 +3485,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             self.gathering = started;
         }
         let outcome = match &mut item.request {
-            Request::Write(by, batch) => self.build_batch(by.as_ref(), batch),
+            Request::Write(by, batch) => self.build_batch(by.as_ref(), batch, item.place),
             Request::Finish(_, finish) => {
                 self.end(finish.clone());
                 Ok(())
@@ -3356,6 +3499,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 Ok(())
             }
             Request::End(id) => {
+                if self.begun.contains_key(id)
+                    && let Some(why) = self.gate.lock().refused.get_mut(id)
+                {
+                    why.push_str(". The rest of the command is stored");
+                }
                 self.wrote_all(*id);
                 self.ended_with.push(*id);
                 Ok(())
@@ -3372,7 +3520,13 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 Ok(())
             }
             Request::Rows(reply) => {
-                let rows = rows(&self.node, &self.roots, &self.packages_held, &self.kept);
+                let rows = rows(
+                    &self.node,
+                    &self.counting.roots,
+                    &self.packages,
+                    &self.packages_held,
+                    &self.kept,
+                );
                 drop(reply.send(rows.map_err(|error| error.to_string())));
                 Ok(())
             }
@@ -3394,15 +3548,40 @@ impl<J: Journal + Send + 'static> Worker<J> {
         Ok((cut, at))
     }
 
-    fn build_batch(&mut self, by: Option<&By>, batch: &Batch) -> Result<(), Fault> {
+    fn build_batch(&mut self, by: Option<&By>, batch: &Batch, place: u64) -> Result<(), Fault> {
         let group = batch.part_of.or_else(|| by.map(|by| self.group_of(by)));
         self.relists |= batch.part_of.is_some();
         for write in batch.writes.iter().skip(self.built) {
             self.gate.works();
-            self.write(write, by, group)?;
+            let written = self.write(write, by, group);
+            self.or_refused(written, by)?;
             self.built = self.built.saturating_add(1);
             self.taken = self.taken.saturating_add(1);
         }
+        // The rows are in the journal now, which says where they are.
+        locked(&self.places).release(place);
+        Ok(())
+    }
+
+    /// Goes on after the node refused something that the store took. The
+    /// command it is of ends with the reason, and the health keeps it.
+    fn or_refused(&self, done: Result<(), Fault>, by: Option<&By>) -> Result<(), Fault> {
+        let Err(Fault::Refused(why)) = done else {
+            return done;
+        };
+        tracing::error!(
+            %why,
+            command = by.and_then(|by| by.name.as_deref()),
+            "the node refused a change that the store had taken. It is not stored, and the store \
+             goes on"
+        );
+        if let Some(by) = by {
+            let mut state = self.gate.lock();
+            let first = state.refused.entry(by.id);
+            first.or_insert_with(|| why.clone());
+        }
+        self.health.record_error_no_dequeue(why.clone());
+        self.limits.refused(why);
         Ok(())
     }
 
@@ -3439,11 +3618,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 self.gate.recovered();
                 return Ok(());
             }
-            Err(Fault::Refused(why)) => {
-                self.gate.break_off(&why);
-                self.gate.why_stopped()
-            }
-            Err(Fault::Journal(why)) => {
+            // Each refusal is dealt with where it comes up.
+            Err(Fault::Refused(why) | Fault::Journal(why)) => {
                 self.stall(why.clone());
                 let lost = self.gate.lost();
                 if let Some(why) = &lost {
@@ -3453,7 +3629,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 lost.unwrap_or(why)
             }
         };
-        self.ended_with.clear();
+        for id in self.ended_with.drain(..) {
+            self.gate.lock().refused.remove(&id);
+        }
         // Who came after the try began waits for the next one.
         self.gate.answer_all(Some(began), &why);
         Err(why)
@@ -3486,43 +3664,25 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// Makes every entry that waits durable in one flush. The caller sees to
     /// it that the last item is one that a flush can end after.
     fn commit(&mut self) -> Result<(), Fault> {
-        self.finish()?;
-        self.state()?;
+        let finished = self.finish();
+        self.or_refused(finished, None)?;
+        let stated = self.state();
+        self.or_refused(stated, None)?;
         self.store()
-    }
-
-    /// Notes the root of each row that an entry of another node changes, so a
-    /// later write of the row here goes under the same root.
-    fn place_others(&self, records: &[(Position, Record)]) {
-        let key = self.node.key();
-        for (_, record) in records {
-            let chain = record.header().chain();
-            if record.shelf != Shelf::Accepted {
-                continue;
-            }
-            let Ok(Some(root @ Root::Thing(thing))) = self.node.root_of(&chain) else {
-                continue;
-            };
-            if ChainId::of(&key, &root) == chain {
-                continue;
-            }
-            let Delivery::Full(entry) = record.delivery() else {
-                continue;
-            };
-            if let Ok(Opened::Content(Content::Change(change))) = entry.open()
-                && let Subject::Entity(id) = &change.subject
-                && &*change.ty.package != CONTROL
-            {
-                locked(&self.places).found(&change.ty.name, id, Under::Thing(thing));
-            }
-        }
     }
 
     /// Makes the entries that wait durable.
     fn store(&mut self) -> Result<(), Fault> {
         let started = Instant::now();
         let notes = self.seen_forms.iter().map(Mark::note);
-        let notes = notes.collect::<Result<_, String>>()?;
+        let notes = match notes.collect::<Result<Vec<_>, String>>() {
+            Ok(notes) => notes,
+            Err(why) => {
+                self.seen_forms.clear();
+                self.or_refused(Err(Fault::Refused(why)), None)?;
+                Vec::new()
+            }
+        };
         let flushed = self.node.journal().flush_records(notes);
         self.committing = self.committing.saturating_add(started.elapsed());
         let records = flushed?;
@@ -3535,7 +3695,6 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 .map(|(position, record)| (record.header().id(), *position))
                 .collect();
             let head = records.iter().map(|(position, _)| position.get()).max();
-            self.place_others(&records);
             self.history.stored(records);
             let made = std::mem::take(&mut self.made).into_iter();
             let made = made.filter_map(|(entry, made)| {
@@ -3549,6 +3708,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 })
             });
             self.live.stored(head.unwrap_or_default(), made.collect());
+        }
+        if std::mem::take(&mut self.changes_lists) {
+            self.live.read_again();
         }
         self.transactions.clear();
         self.ended.clear();
@@ -3575,8 +3737,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
             self.limits.see(std::mem::take(&mut self.seen_forms));
         }
         let ended = std::mem::take(&mut self.ended_with);
-        if !ended.is_empty() {
-            self.gate.answer(ended, &Ok(()));
+        for id in ended {
+            let refused = self.gate.lock().refused.remove(&id);
+            let answer = refused.map_or(Ok(()), |why| Err(NotStored::Refused(why)));
+            self.gate.answer([id], &answer);
         }
         for settled in std::mem::take(&mut self.settled) {
             let replaced: Vec<_> = settled
@@ -3605,7 +3769,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             // A close that came while the store broke down waits for this.
             drop(self.gate.lock().stop.take());
         }
-        if let Some(why) = self.gate.is_down() {
+        if let Some(why) = self.gate.lost() {
             let writes = self.gate.lock().pending;
             tracing::error!(writes, %why, "accepted writes are lost");
             self.gate.failed(why.clone());
@@ -3617,7 +3781,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
 
     /// Stores what comes in, until the store closes or can go no further.
     fn serve(&mut self) -> Option<flume::Sender<Answer>> {
-        while self.gate.is_down().is_none() {
+        while self.gate.lost().is_none() {
             let fails = self.retry_at.is_some();
             let mut until = self.retry_at;
             if !fails {
@@ -3681,7 +3845,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         self.weigh();
         self.target = self.target.max(self.backlog.until(Cut::Through));
         let mut answer = self.settle();
-        while answer.is_err() && self.gate.is_down().is_none() && self.gate.rest(self.retry_delay) {
+        while answer.is_err() && self.gate.lost().is_none() && self.gate.rest(self.retry_delay) {
             answer = self.settle();
         }
         if answer.is_ok() && self.gate.lock().pending > 0 {
@@ -3720,39 +3884,116 @@ fn roots_of<J: Journal>(node: &StoreNode<J>, private: Root) -> Result<Vec<Root>,
     Ok(std::iter::once(private).chain(things).collect())
 }
 
-/// Under which root each row sits that a write has to find there: every row
-/// under a thing, and every row of a shared type under the private root.
-///
-/// A row of a shared type is under the private root when a build from before
-/// the roots wrote it. It stays there, and [`Status::not_shared`] counts it.
-fn places_of<J: Journal>(
-    node: &StoreNode<J>,
-    roots: &[Root],
-    own: &[Root],
-) -> Result<Places, StartError> {
-    let mut places = Places::default();
-    for root in roots {
-        let under = match root {
-            Root::Thing(thing) => {
-                if !own.contains(root) {
-                    places.close(*thing);
-                }
-                Under::Thing(*thing)
-            }
-            Root::Principal(_) => Under::Private,
+/// What the node holds and what of it changes a row here, as entries come.
+struct Counting {
+    /// The roots whose rows the store shows: the private one first, then
+    /// each thing that the journal holds a chain under.
+    roots: Vec<Root>,
+    /// Those that are things, and whether the type of each is known.
+    things: HashMap<ThingId, bool>,
+    /// Entries that the node has and `counts` does not.
+    uncounted: VecDeque<Record>,
+    owner: PrincipalId,
+    counts: counts::Shared,
+}
+
+impl Counting {
+    /// Notes a root, and whose it is.
+    fn notice<J: Journal>(&mut self, node: &StoreNode<J>, root: Root) -> Result<(), JournalError> {
+        let Root::Thing(thing) = root else {
+            return Ok(());
         };
-        for (ty, subject) in node.subjects(*root)? {
-            let Subject::Entity(id) = subject else {
-                continue;
-            };
-            let is_noted = &*ty.package != CONTROL
-                && (under != Under::Private || matches!(type_kind(&ty.name), TypeKind::Shared(_)));
-            if is_noted {
-                places.found(&ty.name, id, under);
-            }
+        let known = self.things.get(&thing);
+        if known == Some(&true) {
+            return Ok(());
         }
+        if known.is_none() {
+            self.roots.push(root);
+        }
+        let ty = node.thing_type(&root)?;
+        self.things.insert(thing, ty.is_some());
+        let is_ours = node.owner_of(&root)? == Some(self.owner);
+        self.counts.write().thing(thing, ty, is_ours);
+        Ok(())
     }
-    Ok(places)
+
+    /// Takes in every entry that the node took since the last call, and has it
+    /// leave out what does not count. When the journal fails, the next call
+    /// goes on from there.
+    ///
+    /// Returns whether an entry of another node is a change of a row here, or an
+    /// entry from before began or ceased to be one.
+    fn count<J: Journal>(&mut self, node: &mut StoreNode<J>) -> Result<bool, JournalError> {
+        self.uncounted.extend(node.journal().take_fresh());
+        let key = node.key();
+        let mut turned = Turned::new();
+        let mut taken = HashSet::new();
+        let mut changed = false;
+        while let Some(record) = self.uncounted.front() {
+            let (chain, id) = (record.header().chain(), record.header().id());
+            let (number, record) = (record.number(), record.clone());
+            if let Some(root) = node.root_of(&chain)? {
+                self.notice(node, root)?;
+                let position = node.journal().position_of(&chain, number, &id)?;
+                let position = position.ok_or_else(|| unplaced(&id))?.get();
+                let is_own = ChainId::of(&key, &root) == chain;
+                let mut counts = self.counts.write();
+                if let Some(said) = counts.of_record(&record, (position, root, is_own)) {
+                    counts.take(said, &mut turned);
+                    changed |= !is_own && counts.counts(position);
+                }
+            }
+            taken.insert(id);
+            self.uncounted.pop_front();
+        }
+        changed |= turned.iter().any(|(entry, _)| !taken.contains(entry));
+        node.leave_out(turned)?;
+        Ok(changed)
+    }
+}
+
+fn unplaced(id: &EntryId) -> JournalError {
+    JournalError(format!("the journal has no position for the entry {id}"))
+}
+
+/// Takes in everything that a node has as it opens, and gives what it has to
+/// leave out.
+fn count_all<J: Journal>(
+    node: &StoreNode<J>,
+    counts: &counts::Shared,
+) -> Result<Turned, JournalError> {
+    let key = node.key();
+    let mut own: HashMap<ChainId, bool> = HashMap::new();
+    let mut counts = counts.write();
+    let mut all = Vec::new();
+    for change in node.changes()? {
+        let ((chain, number), root) = (change.at(), change.root());
+        let is_own = own.entry(chain);
+        let is_own = *is_own.or_insert_with(|| ChainId::of(&key, &root) == chain);
+        if &*change.ty().package == CONTROL || counts.is_plain(&root, is_own, change.ty()) {
+            continue;
+        }
+        let position = node
+            .journal()
+            .position_of(&chain, number, &change.entry())?;
+        let position = position.ok_or_else(|| unplaced(&change.entry()))?.get();
+        all.push(counts.of_held(&change, position, is_own));
+    }
+    for record in node.journal().set_aside()? {
+        let (chain, id) = (record.header().chain(), record.header().id());
+        let position = node.journal().position_of(&chain, record.number(), &id)?;
+        let position = position.ok_or_else(|| unplaced(&id))?.get();
+        let root = node.root_of(&chain)?.unwrap_or_else(|| counts.private());
+        all.extend(counts.of_record(&record, (position, root, false)));
+    }
+    // Each row then gets its entries in their order.
+    all.sort_unstable_by_key(|said| said.at);
+    let mut turned = Turned::new();
+    for said in all {
+        counts.take(said, &mut turned);
+    }
+    drop(counts);
+    Ok(turned)
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -3764,12 +4005,13 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn rows<J: Journal>(
     node: &StoreNode<J>,
     roots: &[Root],
+    packages: &BTreeMap<&'static str, u32>,
     held: &HeldPackages,
     kept: &Kept,
 ) -> Result<Vec<Found>, StartError> {
     let mut rows = Vec::new();
     for root in roots {
-        rows_under(node, *root, held, kept, &mut rows)?;
+        rows_under(node, *root, packages, (held, kept), &mut rows)?;
     }
     Ok(rows)
 }
@@ -3777,10 +4019,11 @@ fn rows<J: Journal>(
 fn rows_under<J: Journal>(
     node: &StoreNode<J>,
     root: Root,
-    held: &HeldPackages,
-    kept: &Kept,
+    packages: &BTreeMap<&'static str, u32>,
+    (held, kept): (&HeldPackages, &Kept),
     rows: &mut Vec<Found>,
 ) -> Result<(), StartError> {
+    let is_ours = held.decides(&root);
     for (plain, subject) in node.subjects(root)? {
         let Subject::Entity(id) = subject else {
             continue;
@@ -3804,8 +4047,10 @@ fn rows_under<J: Journal>(
         let is_here = item_origin(&ty.name).is_some_and(|here| here.package == &*ty.package);
         let now = moves::now(&ty.package, &ty.name);
         let is_held = kept.has(&ty, id)
-            || held.contains_key(&*ty.package)
-            || now.is_some_and(|(package, _)| held.contains_key(package));
+            || held.under(&root, &ty.package).is_some()
+            || now.is_some_and(|(package, _)| held.under(&root, package).is_some())
+            // Only the owner of a root raises a level there.
+            || (!is_ours && packages.get(&*ty.package).is_some_and(|major| *major != ty.major));
         let row = shown.value().map(|row| {
             if is_held {
                 Err(NotLoaded::Held)
@@ -3848,7 +4093,7 @@ fn held_back(held: &HeldPackages, kept: &Kept, found: &[Found]) -> Option<String
              major cannot read these rows; see `myko::stored`"
         );
     }
-    let why: Vec<_> = held.values().map(String::as_str).collect();
+    let why = held.reasons();
     if why.is_empty() {
         return None;
     }
@@ -3880,7 +4125,7 @@ fn held_back(held: &HeldPackages, kept: &Kept, found: &[Found]) -> Option<String
         "the store holds rows back and refuses writes of their types: {}. Rows held: {rows}. They \
          are as they were stored. Start a build that has what is missing here: the reader, or the \
          newer major",
-        why.join("; ")
+        why.into_iter().collect::<Vec<_>>().join("; ")
     ))
 }
 
@@ -3982,6 +4227,36 @@ fn readable(record: &Record) -> Result<(), StartError> {
     Ok(())
 }
 
+/// Checks the chain of the node under each of its `own` roots, and gives the
+/// newest entry of the one under the first.
+fn heads_of<J: Journal>(
+    node: &StoreNode<J>,
+    own: &[Root],
+) -> Result<Option<ChainHead>, StartError> {
+    // Read once for all of them, because each reads every chain.
+    let mut forks = HashMap::new();
+    for (chain, number) in node.journal().forks()? {
+        forks.entry(chain).or_insert(number);
+    }
+    let mut aside: HashMap<ChainId, Vec<Record>> = HashMap::new();
+    for record in node.journal().set_aside()? {
+        aside
+            .entry(record.header().chain())
+            .or_default()
+            .push(record);
+    }
+    let mut first = None;
+    for (index, root) in own.iter().enumerate() {
+        let chain = ChainId::of(&node.key(), root);
+        let aside = aside.remove(&chain).unwrap_or_default();
+        let head = head_of(node, &chain, forks.get(&chain), aside)?;
+        if index == 0 {
+            first = head;
+        }
+    }
+    Ok(first)
+}
+
 /// The newest entry of the node's own `chain`, once the chain is whole and
 /// unforked and the node accepts every entry of it with its content.
 ///
@@ -3992,19 +4267,19 @@ fn readable(record: &Record) -> Result<(), StartError> {
 fn head_of<J: Journal>(
     node: &StoreNode<J>,
     chain: &ChainId,
+    fork: Option<&Sequence>,
+    mut aside: Vec<Record>,
 ) -> Result<Option<ChainHead>, StartError> {
     let broken = |number: Sequence, what: &str| {
         StartError::Chain(format!("entry {} of {chain} {what}", number.get()))
     };
     let journal = node.journal();
-    if let Some((_, number)) = journal.forks()?.iter().find(|(forked, _)| forked == chain) {
+    if let Some(number) = fork {
         return Err(broken(*number, "is forked"));
     }
     if let Some(number) = node.first_withheld(chain)? {
         return Err(broken(number, "is held without its content"));
     }
-    let mut aside = journal.set_aside()?;
-    aside.retain(|record| record.header().chain() == *chain);
     aside.sort_by_key(Record::number);
     let head = match node.head(chain)? {
         HeadReading::Current(head) => Some(head),
@@ -4044,8 +4319,6 @@ mod tests {
         clippy::string_slice
     )]
 
-    use std::sync::atomic::Ordering;
-
     use myko_entry::Signer as _;
     use myko_journal_redb::{Options, RedbJournal};
 
@@ -4079,6 +4352,7 @@ mod tests {
             writes,
             part_of: None,
         };
+        state.runs(operation.as_ref());
         state.queue.push(Request::Write(operation, batch));
         persister.gate.accepted(&mut state);
         persister.gate.queued(&mut state, true);
@@ -4091,54 +4365,41 @@ mod tests {
         store.persister.persist(event)
     }
 
-    /// Others can have seen the write, so nothing after it is stored, nobody
-    /// is told "done", and the store says why.
+    /// The command that wrote it is told, the health and the close say it, and
+    /// everything else goes on.
     #[test]
-    fn a_write_that_is_refused_after_it_has_its_place_stops_the_store() {
+    fn a_write_that_is_refused_after_it_has_its_place_ends_only_its_command() {
         let path = crate::test_folder("refused").unwrap();
         let store = NodeStore::open(&path).unwrap();
-        let (taken, stored) = Operation::run(|| write_with_an_id(&store, "a"));
+        let ((), stored) = Operation::run(|| write_without_an_id(&store));
+        let answer = stored.wait();
+        assert!(
+            matches!(&answer, Err(NotStored::Refused(why)) if why.contains("no text id")),
+            "{answer:?}"
+        );
+        // Of this one a part is stored, and it says so.
+        let (taken, stored) = Operation::run(|| {
+            write_without_an_id(&store);
+            write_with_an_id(&store, "a")
+        });
+        taken.unwrap();
+        stored.wait().unwrap_err();
+
+        let (taken, stored) = Operation::run(|| write_with_an_id(&store, "b"));
         taken.unwrap();
         stored.wait().unwrap();
-        let before = store.status().entries;
-
-        write_without_an_id(&store);
-        // The store can stop before this comes. It then takes nothing of it and
-        // says so at once. Otherwise the write has a place and is not stored.
-        let (taken, stored) = Operation::run(|| write_with_an_id(&store, "b"));
-        let answer = stored.wait();
-        match (&taken, &answer) {
-            (Ok(()), Err(NotStored::Unknown(_))) => {}
-            (Err(refused), Err(NotStored::Refused(why))) => {
-                assert!(refused.message.contains("no text id"), "{refused:?}");
-                assert!(why.contains("no text id"), "{why}");
-            }
-            _ => panic!("{taken:?}, {answer:?}"),
-        }
-        // Neither does one that wrote nothing, and nothing more is taken in.
-        let operations = store.persister.operations().unwrap();
-        let ((), read) = Operation::run(|| Operation::current().unwrap().rest_on(&operations));
-        let answer = read.wait();
-        assert!(matches!(answer, Err(NotStored::Before(_))), "{answer:?}");
-        let why = store.flush().unwrap_err();
-        assert!(why.contains("no text id"), "{why}");
-        let event = myko::wire::MEvent::set_from_value(
-            "Server",
-            serde_json::json!({ "id": "c", "version": "1" }),
-            "test",
-        );
-        assert!(store.persister.persist(event).is_err());
-        let status = store.status();
-        assert_eq!(status.entries, before);
-        assert!(status.failure.unwrap().contains("no text id"));
-        assert!(
-            store.persister.health().trouble().is_some() || {
-                let health = store.persister.health();
-                health.consecutive_errors.load(Ordering::Relaxed) > 0
-            }
-        );
+        store.flush().unwrap();
+        assert!(store.status().failure.is_none());
+        let said = store.persister.health().trouble();
+        let said = format!("{said:?}");
+        assert!(said.contains("2 change(s)"), "{said}");
         let why = store.close().unwrap_err();
         assert!(why.contains("no text id"), "{why}");
+        assert!(!why.contains("accepted write(s) are not on"), "{why}");
+        drop(store);
+        let store = NodeStore::open(&path).unwrap();
+        assert_eq!(store.persister.rows().unwrap().len(), 2);
+        store.close().unwrap();
         drop(store);
         std::fs::remove_dir_all(&path).unwrap();
     }

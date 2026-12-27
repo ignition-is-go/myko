@@ -212,6 +212,7 @@
 
 #![forbid(unsafe_code)]
 
+mod counts;
 mod folder;
 mod forms;
 mod grouped;

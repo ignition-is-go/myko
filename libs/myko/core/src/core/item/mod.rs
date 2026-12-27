@@ -9,8 +9,8 @@ pub use cell_map_cast::{
     typed_map_from_any_item, typed_map_from_any_item_with_typed_id,
 };
 pub use kind::{
-    SharedAt, TypeKind, TypeKindRegistration, root_type, same_root, stated_type_kind, type_kind,
-    validate_kinds_stated, validate_type_kinds,
+    SharedAt, TypeKind, TypeKindRegistration, edge_goes_with, goes_with, goes_with_others,
+    root_type, same_root, stated_type_kind, type_kind, validate_kinds_stated, validate_type_kinds,
 };
 pub(crate) use traits::assert_unique_items;
 #[doc(inline)]

@@ -25,7 +25,11 @@
 //! to another, so no other holder can be left behind by a raise. A level
 //! never goes down.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use myko::stored::{self, Linked, Unread};
 use myko_entry::{Motion, Root, Signer, TypeName};
@@ -147,8 +151,53 @@ pub fn packages() -> Result<BTreeMap<&'static str, u32>, StartError> {
         .collect()
 }
 
-/// Why each held package is held.
-pub type HeldPackages = BTreeMap<&'static str, String>;
+/// Why each held package is held under one root.
+pub type Held = BTreeMap<&'static str, String>;
+
+/// Why each held package is held, under each root whose levels this node
+/// decides.
+pub struct HeldPackages {
+    private: Root,
+    /// What this build writes no row of, whatever the store has.
+    unfit: Held,
+    /// Roots that hold something more.
+    roots: HashMap<Root, Held>,
+    decided: HashSet<Root>,
+}
+
+impl HeldPackages {
+    pub const fn private(&self) -> Root {
+        self.private
+    }
+
+    /// Why the package is held under every root.
+    pub fn anywhere(&self, package: &str) -> Option<&String> {
+        self.unfit.get(package)
+    }
+
+    pub fn under(&self, root: &Root, package: &str) -> Option<&String> {
+        self.of(root).get(package)
+    }
+
+    /// All that is held under the root.
+    pub fn of(&self, root: &Root) -> &Held {
+        self.roots.get(root).unwrap_or(&self.unfit)
+    }
+
+    /// Whether this node decided the levels of the root as it opened.
+    pub fn decides(&self, root: &Root) -> bool {
+        self.decided.contains(root)
+    }
+
+    /// Each reason once.
+    pub fn reasons(&self) -> BTreeSet<&str> {
+        let all = self
+            .unfit
+            .values()
+            .chain(self.roots.values().flat_map(BTreeMap::values));
+        all.map(String::as_str).collect()
+    }
+}
 
 /// Why this build writes no row of `package`, whatever the store has.
 fn unfit(package: &str) -> Option<String> {
@@ -161,27 +210,88 @@ fn unfit(package: &str) -> Option<String> {
     })
 }
 
-/// Brings the level of each package to the major this build writes it at,
-/// where it can, and returns why each other package is held. The rows that are
-/// `kept` stay at the major they have.
-///
-/// What it wrote is durable when it returns. It can be stopped at any point:
-/// the next open goes on from there, and nothing of a rewrite shows before
-/// the decision that raises the level.
-///
-/// A raise says how many rows are ahead, how far it is each time that
-/// `logged_every` has passed, and when it is done.
+/// A level that was raised: the package, its majors before and now, and how
+/// many changes that took.
+type Raised = (&'static str, u32, u32, usize);
+
+/// Settles the levels under each of `roots`, the private one first, and stores
+/// what that writes. See [`settle_one`].
 ///
 /// # Errors
 ///
-/// Returns an error if the journal fails or the decision is not accepted.
+/// Returns an error if the journal fails or a decision is not accepted.
 pub fn settle<J: Journal, S: Signer>(
     node: &mut Node<Shared<J>, S>,
-    root: Root,
+    roots: &[Root],
     packages: &BTreeMap<&'static str, u32>,
     (forms, kept): (&mut Forms, &Kept),
     logged_every: Option<Duration>,
 ) -> Result<HeldPackages, StartError> {
+    let private = roots.first();
+    let private = *private.ok_or_else(|| StartError::Level("the store has no root".to_owned()))?;
+    let unfit: Held = packages
+        .keys()
+        .filter_map(|package| Some((*package, unfit(package)?)))
+        .collect();
+    let mut held = HeldPackages {
+        private,
+        unfit,
+        roots: HashMap::new(),
+        decided: roots.iter().copied().collect(),
+    };
+    let progress = Progress::start(logged_every)?;
+    let mut raised = Vec::new();
+    for root in roots {
+        let of_root = settle_one(node, *root, packages, (forms, kept), &progress, &mut raised)?;
+        if of_root != held.unfit {
+            held.roots.insert(*root, of_root);
+        }
+    }
+    progress.then("storing the rows and the levels");
+    node.journal().flush()?;
+    progress.pause();
+    // Said only now that it is on the disk.
+    let mut told: BTreeMap<(&str, u32, u32), (usize, usize)> = BTreeMap::new();
+    for (package, from, to, changes) in raised {
+        let (roots, all) = told.entry((package, from, to)).or_default();
+        *roots = roots.saturating_add(1);
+        *all = all.saturating_add(changes);
+    }
+    for ((package, from, to), (roots, changes)) in told {
+        tracing::warn!(
+            package,
+            from,
+            to,
+            roots,
+            changes,
+            "raised the package's level"
+        );
+    }
+    Ok(held)
+}
+
+/// Brings the level of each package to the major this build writes it at,
+/// where it can, and returns why each other package is held. The rows that are
+/// `kept` stay at the major they have.
+///
+/// What it wrote waits for a flush. It can be stopped at any point: the next
+/// open goes on from there, and nothing of a rewrite shows before
+/// the decision that raises the level.
+///
+/// A raise says how many rows are ahead and how far it is, and adds itself to
+/// `raised`.
+///
+/// # Errors
+///
+/// Returns an error if the journal fails or the decision is not accepted.
+fn settle_one<J: Journal, S: Signer>(
+    node: &mut Node<Shared<J>, S>,
+    root: Root,
+    packages: &BTreeMap<&'static str, u32>,
+    (forms, kept): (&mut Forms, &Kept),
+    progress: &Progress,
+    raised: &mut Vec<Raised>,
+) -> Result<Held, StartError> {
     let mut held = in_the_way(node, root, packages)?;
     // Found out before anything is written, so that a package whose rows
     // cannot all come along keeps the level it has.
@@ -189,9 +299,7 @@ pub fn settle<J: Journal, S: Signer>(
     let next = node.journal().next_position()?.get();
     forms.begin(node, root, (packages, &held), next, kept)?;
 
-    let progress = Progress::start(logged_every)?;
     let mut raises = BTreeMap::new();
-    let mut done = Vec::new();
     for (package, writes) in packages
         .iter()
         .filter(|(package, _)| !held.contains_key(*package))
@@ -222,7 +330,7 @@ pub fn settle<J: Journal, S: Signer>(
                     let migration = node
                         .migrate_telling(root, package, *writes, tell)
                         .map_err(|error| failed(&error))?;
-                    done.push((*package, level, *writes, migration.values.len()));
+                    raised.push((*package, level, *writes, migration.values.len()));
                 } else if matches!(node.left_to_migrate(root, package, *writes), Ok(1..)) {
                     // A value that no reader takes stays as it is, and its row
                     // is one that does not decode.
@@ -254,21 +362,11 @@ pub fn settle<J: Journal, S: Signer>(
         );
         raises.insert(Arc::from(package), until);
     }
-    progress.then("storing the rows and the level");
     if !raises.is_empty() {
         raise(node, root, &raises)?;
     }
-    node.journal().flush()?;
-    progress.pause();
-    // Said only now that it is on the disk.
-    for (package, from, to, changes) in done {
-        tracing::warn!(package, from, to, changes, "raised the package's level");
-    }
-
     let found = moves::find(node, root, packages, &mut held, kept)?;
-    moves::write(node, root, packages, found, &progress)?;
-    progress.then("storing the rows under the new names");
-    node.journal().flush()?;
+    moves::write(node, root, packages, found, progress)?;
     Ok(held)
 }
 
@@ -287,7 +385,7 @@ pub fn open_root<J: Journal, S: Signer>(
     node: &mut Node<Shared<J>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
-    held: &HeldPackages,
+    held: &Held,
 ) -> Result<(), StartError> {
     let mut raises = BTreeMap::new();
     for (package, writes) in packages {
@@ -341,7 +439,7 @@ fn in_the_way<J: Journal, S: Signer>(
     node: &Node<Shared<J>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
-) -> Result<HeldPackages, StartError> {
+) -> Result<Held, StartError> {
     let mut held = BTreeMap::new();
     for (package, writes) in packages {
         if let Some(why) = unfit(package) {

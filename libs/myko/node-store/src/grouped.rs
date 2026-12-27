@@ -2,6 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     ops::Deref,
     rc::Rc,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -29,6 +30,11 @@ pub struct Grouped<J> {
     /// as long as the disk takes, and those readers must not wait for it.
     reader: Arc<Mutex<Option<Ordered<J>>>>,
     waiting: RefCell<Waiting>,
+    /// The position of each record that waits, as far as somebody asked.
+    staged: RefCell<Staged>,
+    /// What was handed over since [`Grouped::take_fresh`] was last called.
+    /// `None` until it is.
+    fresh: RefCell<Option<Vec<Record>>>,
     /// Records on the disk that [`Grouped::flush_records`] has not returned.
     untold: RefCell<Vec<(Position, Record)>>,
     /// How many records may wait before a commit flushes them by itself.
@@ -52,10 +58,12 @@ impl<J: Journal> Stored<J> {
         self.read(|journal| journal.at_position(position))
     }
 
-    /// The first record of `chain`, which says what the chain sits under.
+    /// A first record of `chain`, which says what the chain sits under. A
+    /// chain is of one key under one root, so when it has several first
+    /// entries, each of them says the same.
     pub fn first_of(&self, chain: &ChainId) -> Result<Option<Record>, JournalError> {
-        let mut records = self.read(|journal| journal.at(chain, Sequence::FIRST))?;
-        Ok(records.pop().filter(|_| records.is_empty()))
+        let records = self.read(|journal| journal.at(chain, Sequence::FIRST))?;
+        Ok(records.into_iter().next())
     }
 
     /// The position of the record that was stored first at a place.
@@ -108,6 +116,13 @@ fn closed() -> JournalError {
     JournalError("it is closed after a failure and has not opened again".to_owned())
 }
 
+/// The positions of the first `count` records that wait.
+#[derive(Default)]
+struct Staged {
+    count: usize,
+    at: HashMap<EntryId, Position>,
+}
+
 #[derive(Default)]
 struct Waiting {
     /// What the next flush commits, in the order it was written.
@@ -123,6 +138,8 @@ impl<J: Journal> Grouped<J> {
             reader: Arc::new(Mutex::new(inner.reader())),
             inner: Arc::new(Mutex::new(Some(inner))),
             waiting: RefCell::default(),
+            staged: RefCell::default(),
+            fresh: RefCell::default(),
             untold: RefCell::default(),
             spill: Cell::new(None),
             reopen: None,
@@ -167,6 +184,7 @@ impl<J: Journal> Grouped<J> {
         journal.load()?;
         *lock(&self.reader) = journal.reader();
         *lock(&self.inner) = Some(journal);
+        self.staged.replace(Staged::default());
         Ok(())
     }
 
@@ -195,11 +213,23 @@ impl<J: Journal> Grouped<J> {
     /// The position that the next entry gets which is written now. Those
     /// that wait have theirs before it.
     pub(crate) fn next_position(&self) -> Result<Position, JournalError> {
+        self.stage()?;
+        self.read(Ordered::next)
+    }
+
+    /// Gives each record that waits its position. One that has it is not
+    /// looked at again.
+    fn stage(&self) -> Result<(), JournalError> {
         let waiting = self.waiting.borrow();
-        self.written(|journal| {
-            journal.stage(&waiting.batch)?;
-            journal.next()
-        })
+        let mut staged = self.staged.borrow_mut();
+        let more = waiting.batch.get(staged.count..).unwrap_or_default();
+        // A journal that has not read its order yet does so here.
+        let positions = self.written(|journal| journal.stage(more))?;
+        staged.count = waiting.batch.len();
+        let ids = more.iter().map(|record| record.header().id());
+        staged.at.extend(ids.zip(positions));
+        drop((staged, waiting));
+        Ok(())
     }
 
     /// The position of the entry that came first to a place, on the disk or
@@ -209,19 +239,35 @@ impl<J: Journal> Grouped<J> {
         chain: &ChainId,
         number: Sequence,
     ) -> Result<Option<Position>, JournalError> {
-        let waiting = self.waiting.borrow();
-        let found = waiting.index.at(chain, number)?;
-        let batch = &waiting.batch;
-        self.written(|journal| {
-            if found.is_empty() {
-                return journal.position_at(chain, number);
-            }
-            let positions = journal.stage(batch)?;
-            let mut waits = batch.iter().zip(positions);
-            Ok(waits
-                .find(|(record, _)| record.header().chain() == *chain && record.number() == number)
-                .map(|(_, position)| position))
-        })
+        self.stage()?;
+        let found = self.waiting.borrow().index.at(chain, number)?;
+        let staged = self.staged.borrow();
+        let waits = found
+            .iter()
+            .filter_map(|record| staged.at.get(&record.header().id()).copied());
+        let stored = self.read(|journal| journal.position_at(chain, number))?;
+        Ok(waits.chain(stored).min())
+    }
+
+    /// The position of the entry `id`, on the disk or waiting.
+    pub(crate) fn position_of(
+        &self,
+        chain: &ChainId,
+        number: Sequence,
+        id: &EntryId,
+    ) -> Result<Option<Position>, JournalError> {
+        self.stage()?;
+        if let Some(at) = self.staged.borrow().at.get(id) {
+            return Ok(Some(*at));
+        }
+        self.read(|journal| journal.position_of(chain, number, id))
+    }
+
+    /// The records that were handed over since the last call, also those that
+    /// came once more on another shelf. The first call begins to keep them, and
+    /// gives none.
+    pub(crate) fn take_fresh(&self) -> Vec<Record> {
+        self.fresh.replace(Some(Vec::new())).unwrap_or_default()
     }
 
     /// Runs `call` on the handle that writes.
@@ -282,6 +328,7 @@ impl<J: Journal> Grouped<J> {
         journal.commit_noted(batch, notes)?;
         drop(inner);
         let stored = std::mem::take(&mut *self.waiting.borrow_mut()).batch;
+        self.staged.replace(Staged::default());
         self.untold
             .borrow_mut()
             .extend(places.into_iter().zip(stored));
@@ -309,6 +356,9 @@ impl<J: Journal> Grouped<J> {
     fn take_in(&self, batch: Vec<Record>, notes: Vec<NoteEdit>) -> Result<(), JournalError> {
         let mut waiting = self.waiting.borrow_mut();
         waiting.index.commit(batch.clone())?;
+        if let Some(fresh) = &mut *self.fresh.borrow_mut() {
+            fresh.extend(batch.iter().cloned());
+        }
         waiting.batch.extend(batch);
         let count = waiting.batch.len();
         drop(waiting);

@@ -498,6 +498,25 @@ pub trait Persister: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Why this backend would refuse a SET of `row` now. The server asks before
+    /// it makes a row that nobody asked for, and makes none then. So no command
+    /// fails for a row that it did not write.
+    fn takes_no(&self, _row: &MEvent) -> Option<String> {
+        None
+    }
+
+    /// Whether a relation of this server may remove `row`, or change it,
+    /// because of what became of the row `with`. Each is a type and an id.
+    /// `with` is `None` when the relation finds no row where there should be
+    /// one. A row goes along with itself when this backend writes it at all.
+    ///
+    /// A store that shares some of its rows says no for one that goes with
+    /// rows that it does not share in the same way, and for one that is not
+    /// its own to write.
+    fn goes_along(&self, _with: Option<(&str, &str)>, _row: (&str, &str)) -> bool {
+        true
+    }
+
     /// Write `records` together, durably, only if `guard` still holds in the
     /// shared log, and return once they are committed.
     ///

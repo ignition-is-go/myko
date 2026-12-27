@@ -23,6 +23,11 @@ pub(super) fn validate(
         for registration in crate::relationship::iter_references() {
             if let Some(store) = ctx.__server_ctx().registry.get(registration.local_type) {
                 for (id, item) in store.snapshot() {
+                    // One that this server does not write keeps nothing here.
+                    let row = (registration.local_type, &*id);
+                    if !ctx.__server_ctx().goes_along(Some(row), row) {
+                        continue;
+                    }
                     if (registration.extract_refs)(item.as_any())
                         .iter()
                         .any(|target| {
@@ -37,6 +42,9 @@ pub(super) fn validate(
         }
         for registration in iter_relations() {
             for (kind, id) in related_children(ctx, parent.as_ref(), &registration.relation) {
+                if !goes_along(ctx, parent.as_ref(), (kind, &id)) {
+                    continue;
+                }
                 require_planned(ctx, &planned, kind, &id)?;
             }
             // Removing an owned child also rewrites its owning parent's ID array.
@@ -50,7 +58,9 @@ pub(super) fn validate(
                 && let Some(store) = ctx.__server_ctx().registry.get(local_type)
             {
                 for (id, owner) in store.snapshot() {
-                    if extract_ids(owner.as_any()).is_some_and(|ids| ids.contains(&parent.id())) {
+                    if extract_ids(owner.as_any()).is_some_and(|ids| ids.contains(&parent.id()))
+                        && goes_along(ctx, parent.as_ref(), (local_type, &id))
+                    {
                         require_planned(ctx, &planned, local_type, &id)?;
                     }
                 }
@@ -61,19 +71,22 @@ pub(super) fn validate(
             .graph_index()
             .filter(|graph| graph.coordinates(parent.as_ref(), MEventType::DEL))
         {
-            let edges = graph
-                .endpoint_delete_plan(&crate::graph::EntityRef::new(
-                    parent.entity_type(),
-                    parent.id(),
-                ))
-                .map_err(|error| failure(ctx, error))?
-                .cascade_edges;
+            let edges = ctx
+                .__server_ctx()
+                .edges_deleted_with(graph, parent.as_ref())
+                .map_err(|error| failure(ctx, error))?;
             for edge in edges {
                 require_planned(ctx, &planned, edge.entity_type(), &edge.id())?;
             }
         }
     }
     validate_final_state(ctx, upserts, deletes)
+}
+
+/// Whether the removal of `parent` can take `row` along.
+fn goes_along(ctx: &impl UndoReadContext, parent: &dyn AnyItem, row: (&str, &str)) -> bool {
+    let with = (parent.entity_type(), &*parent.id());
+    ctx.__server_ctx().goes_along(Some(with), row)
 }
 
 fn require_planned(

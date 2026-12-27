@@ -2090,10 +2090,12 @@ pub fn edge(mut input: ItemImpl) -> TokenStream {
         });
 
     let refuse_shared_pair = crate::kind::refuse_shared_pair(&edge_type, krate);
+    let refuse_far_ends = crate::kind::refuse_far_ends(&edge_type, krate);
 
     quote! {
         #input
         #refuse_shared_pair
+        #refuse_far_ends
 
         #address_aliases
         #graph_queries

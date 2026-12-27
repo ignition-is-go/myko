@@ -1,4 +1,4 @@
-//! Under which root each row sits.
+//! Under which root a write goes.
 //!
 //! A store keeps private rows under the root of its owner. A row of a shared
 //! type sits under the root that it belongs to: a row of a `shared(root)` type
@@ -12,12 +12,27 @@
 //! | a row below a parent | under the root of the parent |
 //! | a row that has a root | under that root |
 //! | a row below a parent that the store does not have | nowhere: it is refused |
+//! | a new row below a parent that was removed | nowhere: it is refused |
 //! | a row that has a root, to a parent under another root | nowhere: it is refused |
+//! | a row that goes with one under another root | nowhere: it is refused |
 //! | a row under a root that another principal owns | nowhere: it is refused |
 //!
-//! A row keeps its root for good, also when it is removed and when its type
-//! says another kind later. A write is refused before it has a place in the
-//! queue, so nothing waits behind one that cannot be written.
+//! A row keeps its root for good, also when it is removed. A write is refused
+//! before it has a place in the queue, so one that was taken is not refused
+//! later.
+//!
+//! # Where a row is
+//!
+//! [`crate::counts`] says it of every row that is in the journal. The writes
+//! that have a place in the queue and no entry yet are here, until they have
+//! one.
+//!
+//! # Rows that go together
+//!
+//! A relation can remove one row with another, see [`myko::item::goes_with`].
+//! Both are under one root then, because a node that holds a root holds all
+//! of it. A row can name one that is not there yet. That one has to come under
+//! the same root.
 //!
 //! # Rows from before
 //!
@@ -27,16 +42,18 @@
 //! there are.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
 };
 
 use myko::{
-    item::{SharedAt, TypeKind, type_kind},
+    item::{SharedAt, TypeKind, goes_with, goes_with_others, type_kind},
     wire::{MEvent, MEventType},
 };
-use myko_entry::ThingId;
+use myko_entry::{Root, ThingId};
 use serde_json::Value;
+
+use crate::counts::{Counts, RowKey};
 
 /// The root a row sits under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,38 +65,67 @@ pub enum Under {
     New(u64),
 }
 
-/// The root of each row that is not under the private root, and of each row
-/// of a shared type that is.
+impl From<Root> for Under {
+    fn from(root: Root) -> Self {
+        match root {
+            Root::Principal(_) => Self::Private,
+            Root::Thing(thing) => Self::Thing(thing),
+        }
+    }
+}
+
+/// A row as the writes that have a place leave it.
+#[derive(Debug, Clone)]
+struct Waits {
+    under: Under,
+    removed: bool,
+    parent: Option<Arc<str>>,
+    /// The place of the last of them.
+    last: u64,
+}
+
+/// The rows of shared types that writes in the queue change.
 #[derive(Default)]
 pub struct Places {
-    /// By the name of the type, then by the id.
-    rows: HashMap<Arc<str>, HashMap<Arc<str>, Under>>,
+    waiting: HashMap<RowKey, Waits>,
+    /// The place of each of those writes, with its row.
+    order: VecDeque<(u64, RowKey)>,
     /// The roots that were new and are founded.
     founded: HashMap<u64, ThingId>,
-    /// The roots that another principal owns. The store reads them and writes
-    /// nothing under them.
-    closed: HashSet<ThingId>,
+    next: u64,
+    /// Each row that is not here and that others go with, with those and their
+    /// root.
+    awaited: HashMap<RowKey, HashMap<RowKey, Under>>,
+    /// The same the other way around.
+    awaits: HashMap<RowKey, Vec<RowKey>>,
+}
+
+/// Where the events of one batch go. Nothing is noted of it yet.
+pub struct Placement {
+    /// The root of each event, in their order.
+    pub under: Vec<Under>,
+    rows: HashMap<RowKey, Waits>,
+    /// The rows of the batch that go with others, and those of the others
+    /// that are not here.
+    names: Vec<(RowKey, Under, Vec<RowKey>)>,
     next: u64,
 }
 
-/// The rows that a batch places, before the batch has its place.
-type Batch<'a> = HashMap<(&'a str, &'a str), Under>;
+/// What is looked at to place a batch.
+struct Looks<'a> {
+    places: &'a Places,
+    counts: &'a Counts,
+    events: &'a [&'a MEvent],
+    /// Every event of each row of a shared type, by its index.
+    of_row: HashMap<RowKey, Vec<usize>>,
+    rows: HashMap<RowKey, Waits>,
+    next: u64,
+}
 
 impl Places {
-    /// Notes a row that the journal holds under a root.
-    pub fn found(&mut self, ty: &Arc<str>, id: &Arc<str>, under: Under) {
-        let rows = self.rows.entry(Arc::clone(ty)).or_default();
-        rows.insert(Arc::clone(id), under);
-    }
-
     /// Notes that a root that was new has its entry.
     pub fn founded(&mut self, new: u64, thing: ThingId) {
         self.founded.insert(new, thing);
-    }
-
-    /// Notes that the store writes nothing under `thing`.
-    pub fn close(&mut self, thing: ThingId) {
-        self.closed.insert(thing);
     }
 
     fn known(&self, under: Under) -> Under {
@@ -89,14 +135,66 @@ impl Places {
         }
     }
 
-    fn of(&self, batch: &Batch<'_>, ty: &str, id: &str) -> Option<Under> {
-        let noted = || self.rows.get(ty)?.get(id);
-        let under = batch.get(&(ty, id)).or_else(noted)?;
-        Some(self.known(*under))
+    /// Lets go of every write up to `place`. The journal has them now, or the
+    /// node refused them.
+    pub fn release(&mut self, place: u64) {
+        while self.order.front().is_some_and(|(at, _)| *at <= place) {
+            if let Some((_, row)) = self.order.pop_front()
+                && self.waiting.get(&row).is_some_and(|row| row.last <= place)
+            {
+                self.waiting.remove(&row);
+            }
+        }
     }
 
-    /// The root that each of `events` goes under, in their order. All of them
-    /// have a root, or none is noted.
+    /// Notes the rows that a stored row goes with and that are not here.
+    pub fn awaits(&mut self, counts: &Counts, row: RowKey, value: &Value) {
+        let Some(under) = counts.home(&row).map(Under::from) else {
+            return;
+        };
+        let names = goes_with(&row.0, value).into_iter();
+        let names = names.map(|named| (named.entity_type, named.id));
+        let missing: Vec<RowKey> = names.filter(|named| counts.home(named).is_none()).collect();
+        self.name(row, under, missing);
+    }
+
+    /// Where a row is, as the queue and the journal have it.
+    pub fn home(&self, counts: &Counts, row: &RowKey) -> Option<Under> {
+        self.waiting.get(row).map_or_else(
+            || counts.home(row).map(Under::from),
+            |waits| Some(self.known(waits.under)),
+        )
+    }
+
+    /// Whether another principal owns the root.
+    pub fn is_closed(counts: &Counts, under: Under) -> bool {
+        matches!(under, Under::Thing(thing) if !counts.writes_under(&Root::Thing(thing)))
+    }
+
+    fn name(&mut self, row: RowKey, under: Under, missing: Vec<RowKey>) {
+        self.forget_names(&row);
+        for named in &missing {
+            let by = self.awaited.entry(named.clone()).or_default();
+            by.insert(row.clone(), under);
+        }
+        if !missing.is_empty() {
+            self.awaits.insert(row, missing);
+        }
+    }
+
+    fn forget_names(&mut self, row: &RowKey) {
+        for named in self.awaits.remove(row).into_iter().flatten() {
+            if let Some(by) = self.awaited.get_mut(&named) {
+                by.remove(row);
+                if by.is_empty() {
+                    self.awaited.remove(&named);
+                }
+            }
+        }
+    }
+
+    /// The root that each of `events` goes under. All of them have one, or
+    /// this is an error.
     ///
     /// A batch can name a parent after its child, so it is looked through
     /// until nothing more finds its parent.
@@ -104,10 +202,55 @@ impl Places {
     /// # Errors
     ///
     /// Returns which event has no root first, and why.
-    pub fn place(&mut self, events: &[&MEvent]) -> Result<Vec<Under>, (usize, String)> {
+    pub fn look(&self, counts: &Counts, events: &[&MEvent]) -> Result<Placement, (usize, String)> {
+        let mut looks = Looks {
+            places: self,
+            counts,
+            events,
+            of_row: HashMap::new(),
+            rows: HashMap::new(),
+            next: self.next,
+        };
+        for (at, event) in events.iter().enumerate() {
+            if let Some(row) = shared_row(event) {
+                looks.of_row.entry(row).or_default().push(at);
+            }
+        }
+        let under = looks.place()?;
+        let names = looks.names(&under)?;
+        Ok(Placement {
+            under,
+            rows: looks.rows,
+            names,
+            next: looks.next,
+        })
+    }
+
+    /// Notes what [`Self::look`] found, for a batch that is queued at `place`.
+    pub fn take(&mut self, placement: Placement, place: u64) {
+        let Placement {
+            rows, names, next, ..
+        } = placement;
+        self.next = next;
+        for (row, mut waits) in rows {
+            waits.last = place;
+            self.awaited.remove(&row);
+            if waits.removed {
+                self.forget_names(&row);
+            }
+            self.order.push_back((place, row.clone()));
+            self.waiting.insert(row, waits);
+        }
+        for (row, under, missing) in names {
+            self.name(row, under, missing);
+        }
+    }
+}
+
+impl Looks<'_> {
+    fn place(&mut self) -> Result<Vec<Under>, (usize, String)> {
+        let events = self.events;
         let mut placed: Vec<Option<Under>> = vec![None; events.len()];
-        let mut batch = Batch::new();
-        let mut next = self.next;
         let mut refused: BTreeMap<usize, String> = BTreeMap::new();
         loop {
             let mut moved = false;
@@ -116,14 +259,8 @@ impl Places {
                 if place.is_some() {
                     continue;
                 }
-                match self.one(&batch, event, next) {
-                    Ok((under, is_noted)) => {
-                        if under == Under::New(next) {
-                            next = next.saturating_add(1);
-                        }
-                        if is_noted && let Some(id) = id_of(event) {
-                            batch.insert((&*event.item_type, id), under);
-                        }
+                match self.one(at, event) {
+                    Ok(under) => {
                         *place = Some(under);
                         moved = true;
                     }
@@ -133,78 +270,195 @@ impl Places {
                 }
             }
             if refused.is_empty() {
-                break;
+                return Ok(placed.into_iter().flatten().collect());
             }
             if !moved && let Some(first) = refused.pop_first() {
                 return Err(first);
             }
         }
-        for ((ty, id), under) in batch {
-            if !self.rows.contains_key(ty) {
-                self.rows.insert(Arc::from(ty), HashMap::new());
-            }
-            if let Some(rows) = self.rows.get_mut(ty) {
-                rows.insert(Arc::from(id), under);
-            }
-        }
-        self.next = next;
-        Ok(placed.into_iter().flatten().collect())
     }
 
-    /// The root for one event, and whether the row is noted under it.
-    fn one(&self, batch: &Batch<'_>, event: &MEvent, next: u64) -> Result<(Under, bool), String> {
-        let ty = &event.item_type;
-        // One without an id is refused for that.
-        let Some(id) = id_of(event) else {
-            return Ok((Under::Private, false));
+    /// Where the row is, as the batch, the queue and the journal have it.
+    fn home(&self, row: &RowKey) -> Option<Under> {
+        self.rows.get(row).map_or_else(
+            || self.places.home(self.counts, row),
+            |noted| Some(self.places.known(noted.under)),
+        )
+    }
+
+    /// Whether the event at `at` finds the row removed, or not there.
+    fn is_gone(&self, row: &RowKey, at: usize) -> bool {
+        let in_batch = self.of_row.get(row).into_iter().flatten();
+        let before = in_batch.take_while(|index| **index < at).last();
+        if let Some(event) = before.and_then(|index| self.events.get(*index)) {
+            return event.change_type == MEventType::DEL;
+        }
+        match self.places.waiting.get(row) {
+            Some(waits) => waits.removed,
+            None => self.counts.home(row).is_none() || self.counts.is_removed(row),
+        }
+    }
+
+    /// Whether the batch writes the row after `at`.
+    fn comes_later(&self, row: &RowKey, at: usize) -> bool {
+        let mut in_batch = self.of_row.get(row).into_iter().flatten();
+        in_batch.any(|index| {
+            let event = self.events.get(*index);
+            *index > at && event.is_some_and(|event| event.change_type == MEventType::SET)
+        })
+    }
+
+    fn parent_of(&self, row: &RowKey) -> Option<Arc<str>> {
+        let noted = self.rows.get(row).or_else(|| self.places.waiting.get(row));
+        let parent = noted.and_then(|noted| noted.parent.clone());
+        parent.or_else(|| self.counts.parent_of(row))
+    }
+
+    fn is_closed(&self, under: Under) -> bool {
+        Places::is_closed(self.counts, under)
+    }
+
+    fn note(&mut self, row: RowKey, under: Under, event: &MEvent, parent: Option<Arc<str>>) {
+        let waits = Waits {
+            under,
+            removed: event.change_type == MEventType::DEL,
+            parent,
+            last: 0,
         };
-        let held = self.of(batch, ty, id);
-        if let Some(Under::Thing(thing)) = held
-            && self.closed.contains(&thing)
-        {
+        self.rows.insert(row, waits);
+    }
+
+    /// The root for one event.
+    fn one(&mut self, at: usize, event: &MEvent) -> Result<Under, String> {
+        // One without an id is refused for that.
+        let Some(row) = shared_row(event) else {
+            return Ok(Under::Private);
+        };
+        let (ty, id) = &row;
+        let TypeKind::Shared(kind) = type_kind(ty) else {
+            return Ok(Under::Private);
+        };
+        let held = self.home(&row);
+        if held.is_some_and(|held| self.is_closed(held)) {
             return Err(format!(
                 "{ty} {id} is under a root that another principal owns, and this store does not \
                  write under it"
             ));
         }
-        let at = match type_kind(ty) {
-            TypeKind::Shared(at) if event.change_type != MEventType::DEL => at,
+        if event.change_type == MEventType::DEL {
             // A row that is not there has no root, and its removal says so
             // under the private one.
-            _ => return Ok((held.unwrap_or(Under::Private), false)),
-        };
-        let SharedAt::Below { parent, field } = at else {
-            return Ok((held.unwrap_or(Under::New(next)), true));
+            let Some(held) = held else {
+                return Ok(Under::Private);
+            };
+            let parent = self.parent_of(&row);
+            self.note(row, held, event, parent);
+            return Ok(held);
+        }
+        let SharedAt::Below { parent, field } = kind else {
+            let under = held.unwrap_or(Under::New(self.next));
+            if under == Under::New(self.next) {
+                self.next = self.next.saturating_add(1);
+            }
+            self.note(row, under, event, None);
+            return Ok(under);
         };
         let Some(parent_id) = event.item.get(field).and_then(Value::as_str) else {
             return Err(format!(
                 "{ty} {id} is shared below a {parent}, and names none in `{field}`"
             ));
         };
-        let Some(above) = self.of(batch, parent, parent_id) else {
+        let above_row: RowKey = (parent.into(), parent_id.into());
+        let Some(above) = self.home(&above_row) else {
             return Err(format!(
                 "{ty} {id} is shared below {parent} {parent_id}, and the store has no such row. \
                  A row is under the root of its parent, so the parent is written first"
             ));
         };
-        if let Under::Thing(thing) = above
-            && self.closed.contains(&thing)
-        {
+        if self.is_closed(above) {
             return Err(format!(
                 "{ty} {id} would be under the root of {parent} {parent_id}, which another \
                  principal owns, and this store does not write under it"
             ));
         }
-        match held {
-            Some(held) if held != above => Err(format!(
+        if held.is_some_and(|held| held != above) {
+            return Err(format!(
                 "{ty} {id} would move to {parent} {parent_id}, which is under another root. A \
                  row keeps its root. Remove the row and write a new one"
-            )),
-            _ => Ok((above, true)),
+            ));
         }
+        // NOTE(ts): a removal takes the rows below along one after the other,
+        // and can change one of them before it comes to it. So a row that is
+        // there already can be written.
+        let stays = !self.is_gone(&row, at)
+            && self
+                .parent_of(&row)
+                .is_none_or(|before| *before == *parent_id);
+        if !stays && self.is_gone(&above_row, at) && !self.comes_later(&above_row, at) {
+            return Err(format!(
+                "{ty} {id} would be below {parent} {parent_id}, which was removed"
+            ));
+        }
+        self.note(row, above, event, Some(parent_id.into()));
+        Ok(above)
+    }
+
+    /// Checks that each row is under one root with those that it goes with.
+    #[allow(clippy::type_complexity, reason = "the names of a placement, once")]
+    fn names(&self, under: &[Under]) -> Result<Vec<(RowKey, Under, Vec<RowKey>)>, (usize, String)> {
+        let mut names = Vec::new();
+        for (at, (event, under)) in self.events.iter().zip(under).enumerate() {
+            if event.change_type == MEventType::DEL {
+                continue;
+            }
+            let Some(row) = shared_row(event) else {
+                continue;
+            };
+            let (ty, id) = &row;
+            let awaited = self.places.awaited.get(&row).into_iter().flatten();
+            for ((by, by_id), root) in awaited {
+                if self.places.known(*root) != *under
+                    && !self.rows.contains_key(&(by.clone(), by_id.clone()))
+                {
+                    return Err((
+                        at,
+                        format!(
+                            "{by} {by_id} goes with {ty} {id}, and is under another root. Rows \
+                             that are removed together are under one root"
+                        ),
+                    ));
+                }
+            }
+            if !goes_with_others(ty) {
+                continue;
+            }
+            let mut missing = Vec::new();
+            for named in goes_with(ty, &event.item) {
+                let named: RowKey = (named.entity_type, named.id);
+                match self.home(&named) {
+                    None => missing.push(named),
+                    Some(root) if root != *under => {
+                        return Err((
+                            at,
+                            format!(
+                                "{ty} {id} goes with {} {}, which is under another root. Rows \
+                                 that are removed together are under one root",
+                                named.0, named.1
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            names.push((row, *under, missing));
+        }
+        Ok(names)
     }
 }
 
-fn id_of(event: &MEvent) -> Option<&str> {
-    event.item.get("id").and_then(Value::as_str)
+/// The row of an event, when its type is shared and it has an id.
+fn shared_row(event: &MEvent) -> Option<RowKey> {
+    let is_shared = matches!(type_kind(&event.item_type), TypeKind::Shared(_));
+    let id = event.item.get("id").and_then(Value::as_str)?;
+    is_shared.then(|| (Arc::clone(&event.item_type), id.into()))
 }

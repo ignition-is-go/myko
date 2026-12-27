@@ -27,7 +27,7 @@ use crate::{
     folder::StartError,
     forms::Kept,
     grouped::Shared,
-    levels::{HeldPackages, at_level, failed, stopped},
+    levels::{Held, at_level, failed, stopped},
     progress::Progress,
     rows::Row,
 };
@@ -75,7 +75,7 @@ pub fn find<J: Journal, S: Signer>(
     node: &Node<Shared<J>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
-    held: &mut HeldPackages,
+    held: &mut Held,
     kept: &Kept,
 ) -> Result<Vec<Moved>, StartError> {
     let earlier: BTreeMap<_, _> = sources()
@@ -202,7 +202,7 @@ pub fn to_leave<J: Journal, S: Signer>(
     node: &Node<Shared<J>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
-    held: &HeldPackages,
+    held: &Held,
 ) -> Result<Vec<(&'static str, u32)>, StartError> {
     let mut raises = Vec::new();
     for (package, until) in left_behind(packages) {

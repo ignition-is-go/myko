@@ -318,7 +318,7 @@ fn a_disk_that_hangs_in_the_journal_ends_the_close_after_one_limit() {
 }
 
 /// What a write says that the node refused after it had its place.
-const REFUSED: &str = "it could not store a write that it had taken";
+const REFUSED: &str = "change(s) that the store had taken are not stored";
 
 /// Every combination of what can go wrong is in the one error, and nothing
 /// else is.
@@ -327,17 +327,15 @@ fn a_close_says_all_that_went_wrong() {
     const HANGS: &str = "the disk did not let go of the history index for 5s";
     for (away, refused, hangs) in (0..8).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0)) {
         let opened = open_with("ending-all", if hangs || away { LIMIT } else { PATIENCE });
-        // First, because a store that a refusal stops closes its files at once.
-        let index = hangs.then(|| hold_index(&opened.store));
         let mut lost = 0;
         if refused {
             opened.accept_what_is_refused();
-            lost += 1;
+            opened.store.flush().unwrap();
         }
+        let index = hangs.then(|| hold_index(&opened.store));
         if away {
             // The journal is gone and does not open again.
             opened.journal.close();
-            // A store that a refusal stopped takes nothing more in.
             lost += u64::from(opened.store.persister.persist(note("n2")).is_ok());
         }
         let (closed, _) = opened.close();
@@ -346,14 +344,16 @@ fn a_close_says_all_that_went_wrong() {
         let said = closed.err().unwrap_or_default();
         let count = format!("{lost} accepted write(s) are not on the disk: ");
         assert_eq!(said.contains(&count), lost > 0, "{case}");
-        // The refusal comes first in the order, and nothing after it is tried.
-        let is_away = away && !refused;
-        assert_eq!(said.contains("the disk is away"), is_away, "{case}");
+        assert_eq!(said.contains("the disk is away"), away, "{case}");
         assert_eq!(said.contains(REFUSED), refused, "{case}");
         assert_eq!(said.contains(HANGS), hangs, "{case}");
         // What is there is not said to be lost, and the other way round.
         let whole = "every accepted write is on the disk; ";
-        assert_eq!(said.contains(whole), hangs && lost == 0, "{case}");
+        assert_eq!(
+            said.contains(whole),
+            hangs && lost == 0 && !refused,
+            "{case}"
+        );
         drop(index);
         opened.end();
     }
@@ -376,13 +376,12 @@ fn a_close_says_what_was_refused_after_a_flush_gave_up() {
             journal.ends_after(LIMIT / 10);
         } else {
             drop(journal);
-            opened.until("the store did not stop", |store| {
-                store.persister.gate.is_down().is_some()
+            opened.until("nothing was refused", |store| {
+                store.persister.limits.refusal().is_some()
             });
         }
         let (closed, _) = opened.close();
         let error = closed.unwrap_err();
-        assert!(error.contains("1 accepted write(s) are not on"), "{error}");
         assert!(error.contains(REFUSED), "{error}");
         opened.end();
     }
