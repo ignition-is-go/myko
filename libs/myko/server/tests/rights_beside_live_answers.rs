@@ -2,6 +2,7 @@
 //! hold ids and rows that no live query judges for them.
 #![allow(clippy::expect_used, clippy::panic, clippy::panic_in_result_fn)]
 
+use futures_util::StreamExt as _;
 use myko::{
     graph::{Direction, GraphClientQueries, GraphClientTraversals, TraversalReportOptions},
     hyphae::{Gettable, MapQuery, MapValuesExt as _, scheduler::Domain},
@@ -11,12 +12,25 @@ use myko::{
     request::RequestContext,
     search::EntitySearch,
     server::MykoServerContext,
+    wire::{
+        CancelSubscription, MykoMessage,
+        query::{QueryWindow, WrappedQuery},
+    },
 };
 use myko_auth::AuthSession;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 mod row_access_fixture;
-use row_access_fixture::{Policy, RlScene, RlSceneLink, TestResult, fixture, identity};
+use row_access_fixture::{
+    Policy, RlScene, RlSceneLink, TestResult, connect, fixture, identity, send,
+};
 
 fn request(ctx: &MykoServerContext, who: &str) -> TestResult<Arc<RequestContext>> {
     Ok(Arc::new(
@@ -168,5 +182,54 @@ async fn a_one_shot_read_of_a_graph_query_follows_the_readable_edges() -> TestRe
     assert_eq!(read("alice")?, ids(["a1-a2"]));
     assert_eq!(read("dana")?, ids(["a1-a2", "a1-b1"]));
     assert_eq!(read("bob")?, ids::<&str>([]));
+    Ok(())
+}
+
+/// A row can leave reach with new content while a page of linked rows is
+/// opened. The page does not have it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_of_linked_rows_never_has_what_a_row_left_reach_with() -> TestResult {
+    const PAGES: usize = 1000;
+    let f = fixture().await?;
+    let mut socket = connect(&f, "alice").await?;
+    let ctx = f.server.ctx();
+    let done = Arc::new(AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let done = done.clone();
+        move || {
+            while !done.load(Ordering::Relaxed) {
+                let _ = ctx.set(&scene("a2", "b", "hidden"));
+                let _ = ctx.set(&scene("a2", "a", "shown"));
+            }
+        }
+    });
+    for page in 0..PAGES {
+        let query = WrappedQuery {
+            query: serde_json::json!({ "tx": format!("page-{page}"), "endpoint": "a1" }),
+            query_id: "RlSceneLinkGraphTargetsFrom".into(),
+            query_item_type: "RlScene".into(),
+            window: Some(QueryWindow {
+                offset: 0,
+                limit: 10,
+            }),
+        };
+        send(&mut socket, &MykoMessage::Query(query)).await?;
+        let first = format!("page-{page}");
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(60), socket.next())
+                .await?
+                .ok_or("socket closed")??;
+            let data = message.into_data();
+            let holds = |text: &str| data.windows(text.len()).any(|part| part == text.as_bytes());
+            assert!(!holds("hidden"), "in page {page}");
+            if holds(&first) {
+                break;
+            }
+        }
+        let cancel = MykoMessage::QueryCancel(CancelSubscription { tx: first });
+        send(&mut socket, &cancel).await?;
+    }
+    done.store(true, Ordering::Relaxed);
+    writer.join().map_err(|_| "the writer panicked")?;
     Ok(())
 }

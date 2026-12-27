@@ -719,6 +719,15 @@ where
     let query: crate::query::QueryRequest<Q> =
         crate::common::downcast::downcast_request(any_ref, "graph related window payload")?;
     let endpoint = endpoint(&query.query).map_err(|error| error.to_string())?;
+    if request
+        .read_access()
+        .filtering(T::Entity::ENTITY_NAME_STATIC)
+        .is_some()
+    {
+        // This page follows the edges and judges no row. So the page of a
+        // restricted caller is taken from the whole answer, which is judged.
+        return Ok(None);
+    }
     let query_context = std::sync::Arc::new(crate::query::QueryContext { req: request });
     let related = crate::query::QueryBuildContext::new(query_context, registry, Some(server))
         .graph_related_at::<E, T>(positions.0, &endpoint, positions.1)?;
@@ -748,6 +757,15 @@ where
     let query: crate::query::QueryRequest<Q> =
         crate::common::downcast::downcast_request(any_ref, "graph neighbor window payload")?;
     let endpoint = endpoint(&query.query).map_err(|error| error.to_string())?;
+    if request
+        .read_access()
+        .filtering(T::Entity::ENTITY_NAME_STATIC)
+        .is_some()
+    {
+        // This page follows the edges and judges no row. So the page of a
+        // restricted caller is taken from the whole answer, which is judged.
+        return Ok(None);
+    }
     let query_context = std::sync::Arc::new(crate::query::QueryContext { req: request });
     let neighbors = crate::query::QueryBuildContext::new(query_context, registry, Some(server))
         .graph_neighbors_at::<E, T>(&endpoint)?;
