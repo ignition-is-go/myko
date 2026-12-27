@@ -185,4 +185,9 @@ mod tests {
     fn the_memory_journal_keeps_the_journal_contract() -> Result<(), String> {
         crate::conformance(MemoryJournal::new, |journal| journal)
     }
+
+    #[test]
+    fn the_memory_journal_keeps_the_order_of_its_entries() -> Result<(), String> {
+        crate::order_conformance(MemoryJournal::new, |journal| journal)
+    }
 }

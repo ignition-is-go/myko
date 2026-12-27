@@ -37,9 +37,7 @@ use checks::Arrived;
 pub use deciding::{Outcome, Step, Waiting};
 use walk::{Answer, Gap, Walks};
 
-/// The first byte in the name of a note that is not the node's own. Whoever
-/// holds the node keeps such notes in its journal, and the node reads none.
-pub const OWNER_NOTE: u8 = 0xff;
+pub use myko_journal::OWNER_NOTE;
 
 /// Who a node is: its id and the key it signs with now.
 ///

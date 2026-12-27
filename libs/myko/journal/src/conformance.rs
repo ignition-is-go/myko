@@ -7,7 +7,7 @@ use myko_entry::{
     Unverified, WallTime,
 };
 
-use crate::{Journal, Note, NoteEdit, Record, Shelf};
+use crate::{Journal, Note, NoteEdit, Ordered, Position, Record, Shelf};
 
 fn entry(key: &Keypair, place: Place, content: &Content, salt: u8) -> Entry {
     Unsigned::new(
@@ -37,7 +37,11 @@ fn change(writer: NodeId, owner: PrincipalId) -> Content {
 }
 
 fn record(delivery: Delivery, shelf: Shelf) -> Result<Record, String> {
-    let key = Keypair::from_seed(&[7; 32]).public();
+    record_of(7, delivery, shelf)
+}
+
+fn record_of(seed: u8, delivery: Delivery, shelf: Shelf) -> Result<Record, String> {
+    let key = Keypair::from_seed(&[seed; 32]).public();
     match Unverified::from(delivery)
         .verify(&key)
         .map_err(|unsound| unsound.to_string())?
@@ -61,10 +65,17 @@ struct Fixture {
     second: Entry,
     /// A second entry with the number of `second`.
     branch: Entry,
+    /// The entry after `second`.
+    third: Entry,
 }
 
 fn fixture() -> Result<Fixture, String> {
-    let key = Keypair::from_seed(&[7; 32]);
+    fixture_of(7)
+}
+
+/// The first entries of the chain that the key of `seed` founds.
+fn fixture_of(seed: u8) -> Result<Fixture, String> {
+    let key = Keypair::from_seed(&[seed; 32]);
     let node = NodeId::of_first_key(&key.public());
     let nodes = NodeList::new(vec![Member {
         node,
@@ -94,8 +105,15 @@ fn fixture() -> Result<Fixture, String> {
         return Err("a principal founding did not found a principal".to_owned());
     };
     let link = Link::after(&head).ok_or("the chain has no second number")?;
+    let second = entry(&key, Place::Next(link), &change(node, owner), 2);
+    let after = second
+        .header()
+        .head()
+        .and_then(|head| Link::after(&head))
+        .ok_or("the chain has no third number")?;
     Ok(Fixture {
-        second: entry(&key, Place::Next(link), &change(node, owner), 2),
+        third: entry(&key, Place::Next(after), &change(node, owner), 4),
+        second,
         branch: entry(&key, Place::Next(link), &change(node, owner), 3),
         founding,
     })
@@ -161,6 +179,7 @@ pub fn conformance<J: Journal>(
         founding,
         second,
         branch,
+        ..
     } = fixture()?;
     let chain = founding.header().chain();
     let two = second
@@ -257,5 +276,201 @@ pub fn conformance<J: Journal>(
     expect(
         aside == both,
         "the entries off the accepted shelf are not listed, ordered by id",
+    )
+}
+
+/// The first `count` entries of the chain that the key of `seed` founds, each
+/// as a record, and a second entry for each number above 1.
+#[cfg(test)]
+pub fn chain_of(seed: u8, count: usize) -> Result<Vec<(Record, Option<Record>)>, String> {
+    let key = Keypair::from_seed(&[seed; 32]);
+    let Fixture { founding, .. } = fixture_of(seed)?;
+    let (Some(mut head), Some(Root::Principal(owner))) =
+        (founding.header().head(), founding.header().founds())
+    else {
+        return Err("a principal founding did not found a principal".to_owned());
+    };
+    let node = NodeId::of_first_key(&key.public());
+    let full = |entry: Entry| record_of(seed, Delivery::Full(entry), Shelf::Accepted);
+    let mut chain = vec![(full(founding)?, None)];
+    while chain.len() < count {
+        let link = Link::after(&head).ok_or("the chain is full")?;
+        let next = entry(&key, Place::Next(link), &change(node, owner), 2);
+        let twin = entry(&key, Place::Next(link), &change(node, owner), 3);
+        head = next.header().head().ok_or("an entry has no place")?;
+        chain.push((full(next)?, Some(full(twin)?)));
+    }
+    Ok(chain)
+}
+
+fn position(at: u64) -> Result<Position, String> {
+    Position::new(at).ok_or_else(|| "position 0".to_owned())
+}
+
+/// What `journal` gives for the positions from 1 on, as entry ids.
+fn stored_order<J: Journal>(journal: &Ordered<J>) -> Result<Vec<String>, String> {
+    let fail = |error: crate::JournalError| error.to_string();
+    let mut found = Vec::new();
+    for at in 1_u64.. {
+        let Some(record) = journal.at_position(position(at)?).map_err(fail)? else {
+            break;
+        };
+        let header = record.header();
+        let back = journal
+            .position_of(&header.chain(), record.number(), &header.id())
+            .map_err(fail)?;
+        expect(
+            back == Some(position(at)?),
+            "an entry does not have the position that gives it",
+        )?;
+        found.push(header.id().to_string());
+    }
+    let end = journal.end().map_err(fail)?.map_or(0, Position::get);
+    expect(
+        usize::try_from(end) == Ok(found.len()),
+        "the end is not the last position that gives an entry",
+    )?;
+    Ok(found)
+}
+
+/// Checks that [`Ordered`] over a journal keeps the order in which entries
+/// were stored, for every journal to run in its tests.
+///
+/// `open` makes an empty journal. `reopen` closes the journal it is given and
+/// opens the same storage again.
+///
+/// # Errors
+///
+/// Returns the first part of the contract that does not hold.
+#[allow(clippy::too_many_lines, reason = "one journal goes through all of it")]
+pub fn order_conformance<J: Journal>(
+    open: impl FnOnce() -> J,
+    reopen: impl Fn(J) -> J,
+) -> Result<(), String> {
+    let fail = |error: crate::JournalError| error.to_string();
+    let one = fixture_of(7)?;
+    let two = fixture_of(8)?;
+    let ids = |entries: &[&Entry]| -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| entry.header().id().to_string())
+            .collect()
+    };
+
+    // Stored before the order was kept: the chains by their ids.
+    let mut plain = open();
+    plain.start().map_err(fail)?;
+    plain
+        .commit(vec![
+            record_of(8, Delivery::Full(two.founding.clone()), Shelf::Accepted)?,
+            record_of(7, Delivery::Full(one.founding.clone()), Shelf::Accepted)?,
+        ])
+        .map_err(fail)?;
+    let mut before = [&one.founding, &two.founding];
+    before.sort_by_key(|entry| entry.header().chain());
+    let mut expected = ids(&before);
+
+    let mut journal = Ordered::new(reopen(plain));
+    journal.start().map_err(fail)?;
+    expect(
+        stored_order(&journal)? == expected,
+        "entries from before the order was kept are not in the order of their chains",
+    )?;
+
+    // A position is told before the commit, and holds after it.
+    let second = record_of(7, Delivery::Full(one.second.clone()), Shelf::Accepted)?;
+    let staged = journal.stage(std::slice::from_ref(&second)).map_err(fail)?;
+    expect(
+        staged == [position(3)?] && journal.end().map_err(fail)? == Position::new(2),
+        "a waiting entry is not told the next position, or has it before its commit",
+    )?;
+    journal.commit(vec![second]).map_err(fail)?;
+    expected.extend(ids(&[&one.second]));
+    expect(
+        stored_order(&journal)? == expected,
+        "a committed entry does not have the position it was told",
+    )?;
+
+    // Two chains in one commit, in the order of the batch.
+    journal
+        .commit_noted(
+            vec![
+                record_of(
+                    8,
+                    Delivery::Withheld(two.second.header().clone()),
+                    Shelf::Quarantined,
+                )?,
+                record_of(7, Delivery::Full(one.third.clone()), Shelf::Accepted)?,
+            ],
+            vec![note(b"kept", b"beside").into()],
+        )
+        .map_err(fail)?;
+    expected.extend(ids(&[&two.second, &one.third]));
+    expect(
+        stored_order(&journal)? == expected,
+        "the entries of one commit are not in the order of its batch",
+    )?;
+
+    // Content for a header, and another shelf, keep the position.
+    journal
+        .commit(vec![
+            record_of(8, Delivery::Full(two.second.clone()), Shelf::Accepted)?,
+            record_of(7, Delivery::Full(one.founding.clone()), Shelf::Held)?,
+        ])
+        .map_err(fail)?;
+    expect(
+        stored_order(&journal)? == expected,
+        "a second commit of an entry gave it another position",
+    )?;
+
+    // A second entry at one place has a position of its own.
+    journal
+        .commit(vec![record_of(
+            7,
+            Delivery::Full(one.branch.clone()),
+            Shelf::Held,
+        )?])
+        .map_err(fail)?;
+    expected.extend(ids(&[&one.branch]));
+    expect(
+        stored_order(&journal)? == expected,
+        "the second entry of a fork has no position of its own",
+    )?;
+
+    if let Some(reader) = journal.reader() {
+        expect(
+            stored_order(&reader)? == expected,
+            "a handle that reads does not see the order that is stored",
+        )?;
+    }
+
+    let mut journal = Ordered::new(reopen(journal.into_inner()));
+    journal.start().map_err(fail)?;
+    expect(
+        stored_order(&journal)? == expected,
+        "the order did not survive a reopen",
+    )?;
+    expect(
+        journal
+            .notes()
+            .map_err(fail)?
+            .contains(&note(b"kept", b"beside")),
+        "a note that was committed with entries is gone",
+    )?;
+
+    // A commit of notes alone changes nothing of it.
+    journal
+        .commit_noted(Vec::new(), vec![note(b"more", b"notes").into()])
+        .map_err(fail)?;
+    let journal = Ordered::new(reopen(journal.into_inner()));
+    expect(
+        journal.end().is_err(),
+        "an order that was not read gives an answer",
+    )?;
+    let mut journal = journal;
+    journal.start().map_err(fail)?;
+    expect(
+        stored_order(&journal)? == expected,
+        "a commit of notes changed the order",
     )
 }
