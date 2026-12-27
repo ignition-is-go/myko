@@ -67,6 +67,7 @@ When a row goes that another lists by `owns_many`, the server writes the list ag
 
 - An undo that sets back a shared row can change where a routed row of another person lives, when the route of that row reads the shared one. The row is then kept outside every partition and shown nowhere, as after an ordinary edit of the shared row. It is not removed, and it shows again when a partition takes it. The undo does not see this, because a route may read anything.
 - A range that undoes both the deletion and the creation of a shared row names nothing in `lost` for it, because the row is gone at the end.
+- A row of one partition can refer to a row of another. An undo that brings the first back looks for the second in every partition. An undo that removes the second does not look for the first, and leaves the reference without its row, as an ordinary deletion does.
 - The rows of a closed partition stay in the journal. When the row that opened it is made again under the same id, a restart brings them back. Undo neither causes nor mends that.
 
 ## Rows of other nodes
@@ -91,6 +92,7 @@ It holds shared data, so no shared row is written and no partition opens or clos
 - An undo that puts back a row of a partition also keeps rows from arriving in the other ones. A write of a row that is there already goes on. When the undo opens a partition, the rows that waited for it still arrive.
 - An undo that removes a shared row on which rows of partitions can depend holds every open partition. A row can depend on another through `belongs_to`, `ensure_for`, `owns_many`, a registered reference or an edge.
 - An undo that removes a row of a partition looks for what goes with it in that partition and in shared data, as a deletion does, and holds no other partition for it.
+- An undo that brings back a row which refers to a row of another partition holds that partition too.
 - For a routed type it holds the rows of that type, wherever they are.
 
 Everybody who writes there waits for that moment. It lasts as long as the check over the rows in memory and the change in memory. The undo has read the history before it, and waits for the disk after it. A rule of the application that is checked for an undo runs in this moment too, so it must be short and must not wait for another write.
