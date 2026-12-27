@@ -219,8 +219,10 @@ impl StoreRegistry {
     /// `read` can run more than once, and all but its last run can have seen
     /// half a step, so it returns what it found and changes nothing. It runs
     /// a few times beside the writers. Then it keeps them out for one run,
-    /// which is how it ends under writers that never stop. It reads store
-    /// maps and calls nothing that writes a row or waits for a delivery.
+    /// which is how it ends under writers that never stop. A read that finds
+    /// a step half stored waits for it at the lock, since that is where the
+    /// step ends. It reads store maps and calls nothing that writes a row or
+    /// waits for a delivery.
     pub fn whole<R>(&self, mut read: impl FnMut(&Whole<'_>) -> R) -> R {
         let steps = self.steps();
         #[cfg(debug_assertions)]
@@ -232,8 +234,7 @@ impl StoreRegistry {
         for _ in 0..TRIES {
             let before = steps.state.load(Ordering::SeqCst);
             if before & STORING != 0 {
-                std::thread::yield_now();
-                continue;
+                break;
             }
             let found = read(&Whole {
                 registry: self,
