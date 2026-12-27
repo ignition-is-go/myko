@@ -401,14 +401,15 @@ mod tests {
             id: "b".into(),
             shelf_id: "s".into(),
         });
-        assert_eq!(shelves(&registry, &[book.clone()], &[]), Some(0));
+        let alone = std::slice::from_ref(&book);
+        assert_eq!(shelves(&registry, alone, &[]), Some(0));
         let both = [shelf.clone(), book.clone()];
         assert_eq!(shelves(&registry, &both, &[]), Some(1));
         let store = registry.get_or_create("WaShelf");
         registry.step(["WaShelf"], || {
-            drop(store.insert(shelf.id(), shelf.clone()))
+            drop(store.insert(shelf.id(), shelf.clone()));
         });
-        assert_eq!(shelves(&registry, &[book.clone()], &[]), Some(1));
-        assert_eq!(shelves(&registry, &[book], &[shelf]), Some(0));
+        assert_eq!(shelves(&registry, alone, &[]), Some(1));
+        assert_eq!(shelves(&registry, alone, &[shelf]), Some(0));
     }
 }

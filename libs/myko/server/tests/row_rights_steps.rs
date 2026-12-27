@@ -675,10 +675,7 @@ fn rows_under_a_store_that_loses_all_its_rows_are_taken_back() {
     ctx.batch_del_dyn(&pins).unwrap();
     Domain::root().flush();
     assert_eq!(notes.taken(), [Frame::Delete("n".into())]);
-    assert!(
-        ctx.query_snapshot(GetAllVrNotes {}, reader.req.clone())
-            .is_empty()
-    );
+    assert!(ctx.query_snapshot(GetAllVrNotes {}, reader.req).is_empty());
 
     // Both docs go the same way.
     let all: Vec<Arc<dyn AnyItem>> = vec![
@@ -755,9 +752,12 @@ fn a_row_read_before_a_change_was_taken_up_is_read_again() {
         Domain::root().flush();
         index.commit(&ctx.registry);
         stop.go();
-        assert!(read.join().unwrap() == stored_place(&ctx));
+        assert_eq!(read.join().unwrap(), stored_place(&ctx));
     });
-    assert!(index.current(&ctx.registry, &x).expect("x").content == stored_place(&ctx));
+    assert_eq!(
+        index.current(&ctx.registry, &x).expect("x").content,
+        stored_place(&ctx)
+    );
 }
 
 /// Two threads read one row, one before a step and one after it. The one
@@ -777,11 +777,14 @@ fn an_older_read_does_not_replace_a_newer_one() {
         // No answer is open, so nobody takes the change up.
         ctx.set(&dir("d", "t2")).unwrap();
         let newer = index.current(&ctx.registry, &x).expect("x").content;
-        assert!(newer == stored_place(&ctx));
+        assert_eq!(newer, stored_place(&ctx));
         stop.go();
-        assert!(read.join().unwrap() == newer);
+        assert_eq!(read.join().unwrap(), newer);
     });
-    assert!(index.current(&ctx.registry, &x).expect("x").content == stored_place(&ctx));
+    assert_eq!(
+        index.current(&ctx.registry, &x).expect("x").content,
+        stored_place(&ctx)
+    );
 }
 
 /// A row whose parent is of a type that the server has no row of. Nobody
