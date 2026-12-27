@@ -46,11 +46,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, Ask, Authority, ChainHead, ChainId, Change, Content, Delivery, Edit,
-    Entry, EntryId, FieldEdit, FieldEdits, Finished, Grant, Holder, Lending, LendingAccepted,
-    Message, Motion, NodeId, Opened, Part, Payload, Placing, PrincipalId, RecordId, RecordVersion,
-    Removal, Removed, Reply, Roles, Root, Scope, Seen, Sequence, Statement, Subject, TypeName,
-    Unverified, WallTime,
+    Access, ActsBy, ActsFor, Ask, Authority, ChainHead, ChainId, Change, Content, Delivery,
+    Durable, Edit, Entry, EntryId, FieldEdit, FieldEdits, Finished, Grant, Holder, Lending,
+    LendingAccepted, Message, Motion, NodeId, Opened, Part, Payload, Place, Placing, PrincipalId,
+    RecordId, RecordVersion, Removal, Removed, Reply, Roles, Root, Scope, Seen, Sequence,
+    Statement, Subject, TypeName, Unverified, WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{
@@ -1457,8 +1457,8 @@ impl History {
     }
 
     /// Whether `entry` would not be in force at `who` if it were held whole, since
-    /// the right of its signer was removed or ended. The rules of standing say so, of
-    /// all that `who` holds.
+    /// the right of its signer was removed or ended, whether or not its chain
+    /// forked. The rules of standing say so, of all that `who` holds.
     fn is_lost(&self, who: Who, entry: &Entry) -> Outcome<bool> {
         let id = entry.header().id();
         let mut set = BTreeMap::new();
@@ -1474,9 +1474,33 @@ impl History {
             set.entry(record.header().id())
                 .or_insert_with(|| record.durable().clone());
         }
-        let stands = standing(set.values(), self.w.mesh.now());
+        let now = self.w.mesh.now();
+        let verdict = |set: &BTreeMap<EntryId, Durable>| {
+            let mut stands = standing(set.values(), now);
+            stands.remove(&id).map(|stands| stands.verdict)
+        };
+        let mut said = verdict(&set);
+        if let Some(Verdict::Forked(fork)) = said {
+            // NOTE(ts): an answer gives one reason, and a fork comes before a
+            // right that is lost. So the other branches are taken away.
+            let mut branch = BTreeSet::new();
+            let mut next = Some(id);
+            while let Some(at) = next.filter(|at| branch.insert(*at)) {
+                next = match set.get(&at).map(|held| &held.header().fields().place) {
+                    Some(Place::Next(link)) => Some(link.previous()),
+                    _ => None,
+                };
+            }
+            set.retain(|at, held| {
+                let header = held.header();
+                header.chain() != fork.chain
+                    || header.number() < Some(fork.number)
+                    || branch.contains(at)
+            });
+            said = verdict(&set);
+        }
         Ok(matches!(
-            stands.get(&id).map(|stands| &stands.verdict),
+            said,
             Some(Verdict::NotInForce(
                 Lapse::Removed { .. } | Lapse::Expired { .. }
             ))
@@ -1521,8 +1545,11 @@ impl History {
                 let entry = self.made_as(id)?;
                 if part_has(&part, change, &|start| self.ever_under(&seen, start))
                     && self.counts(who, entry)?
-                    && !self.is_lost(who, entry)?
                 {
+                    let left = node.list(project, &part)?.left_out;
+                    if self.is_lost(who, entry)? && left.contains(&entry.header().chain()) {
+                        continue;
+                    }
                     return Err(format!("{who:?} calls {part:?} complete and lacks {id}").into());
                 }
             }
