@@ -4850,7 +4850,9 @@ impl MykoServerContext {
             backend.persist_batch(writes)?;
             // Not before: a watch made in between would lack them, and the
             // store as well.
-            noted.into_iter().for_each(|noted| transactions.note(noted));
+            for noted in &noted {
+                transactions.note(noted);
+            }
         }
         for (item, change, _) in rows {
             self.remember_partition_row(item, *change);

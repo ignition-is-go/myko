@@ -15,7 +15,7 @@ use myko::{
     wire::MEvent,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     sync::{
         Mutex,
@@ -196,13 +196,17 @@ impl Moment {
 thread_local! {
     /// Reached when this thread next waits for the disk, once it holds no lock.
     static WAITS: RefCell<Option<Moment>> = const { RefCell::new(None) };
+    /// Whether this thread said that it can wait for the disk.
+    static IS_ASIDE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn wait_aside(work: &mut dyn FnMut()) {
     if let Some(waits) = WAITS.take() {
         waits.reach();
     }
+    let was_aside = IS_ASIDE.replace(true);
     work();
+    IS_ASIDE.set(was_aside);
 }
 
 /// The history of a store. An undo has read what it undoes at `read`, where
@@ -1049,6 +1053,26 @@ pub fn an_edit_that_gets_its_place_while_the_undo_reads_is_seen() -> anyhow::Res
     anyhow::ensure!(is_conflict(&undone), "{undone:?}");
     let left = rooms.row::<UndoNote>("red", "n").map(|note| note.title);
     anyhow::ensure!(left.as_deref() == Some("hers"), "{left:?}");
+    Ok(())
+}
+
+/// A read can take as long as the disk does, and a server has few threads.
+pub fn an_undo_steps_aside_to_read() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.set_value("alice", "warmer", "red", 7)?;
+    let (tell, is_aside) = mpsc::channel();
+    let reads = |tell: mpsc::Sender<bool>| {
+        rooms.read.set(move || {
+            let _ = tell.send(IS_ASIDE.get());
+        });
+    };
+    reads(tell.clone());
+    rooms.list("alice")?;
+    anyhow::ensure!(is_aside.recv_timeout(LIMIT)?);
+    reads(tell);
+    let undone = rooms.undo("alice", "warmer");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    anyhow::ensure!(is_aside.recv_timeout(LIMIT)?);
     Ok(())
 }
 

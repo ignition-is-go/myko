@@ -1,6 +1,10 @@
 //! A crash cuts the delete of a shared row that rows in partitions belong to.
 //! The next start ends it, and an undo then finds what it finds without a crash.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 mod common;
 

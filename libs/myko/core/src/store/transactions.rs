@@ -254,7 +254,7 @@ impl TransactionCoordinator {
     /// Call it with the gate held.
     pub(crate) fn shown(&self, event: &crate::wire::MEvent) {
         if self.is_watched() {
-            self.note(Noted::of(event, None));
+            self.note(&Noted::of(event, None));
         }
     }
 
@@ -263,7 +263,7 @@ impl TransactionCoordinator {
     }
 
     /// Notes a write that its store has.
-    pub(crate) fn note(&self, noted: Noted) {
+    pub(crate) fn note(&self, noted: &Noted) {
         if !self.is_watched() {
             return;
         }
@@ -342,7 +342,7 @@ impl TransactionCoordinator {
         backend: Arc<dyn crate::server::Persister>,
     ) {
         if self.is_watched() {
-            self.note(Noted::of(&record.event, record.provenance.as_ref()));
+            self.note(&Noted::of(&record.event, record.provenance.as_ref()));
         }
         self.completed_by(record, backend);
     }

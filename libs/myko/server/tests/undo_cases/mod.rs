@@ -1569,6 +1569,7 @@ macro_rules! for_each_undo_case {
             an_edit_that_arrives_while_the_undo_reads_is_kept
             an_edit_that_arrives_while_the_undo_writes_comes_after_it
             an_edit_that_gets_its_place_while_the_undo_reads_is_seen
+            an_undo_steps_aside_to_read
             an_undo_whose_id_is_taken_while_it_reads_is_refused
             an_edit_queued_behind_others_comes_after_the_undo_too
             an_undo_that_waits_for_the_disk_keeps_no_partition_waiting
