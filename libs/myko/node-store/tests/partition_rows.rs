@@ -775,7 +775,9 @@ fn a_shared_write_from_the_domain_of_a_room_ends() {
     });
     let (server, room) = (Arc::clone(server), run.room());
     held::spawn(move || {
-        for n in 0..2000 {
+        // A hang takes two rows with the same one of 256 locks. So many writes
+        // find such a pair as good as always.
+        for n in 0..12_000 {
             let one = tag(&format!("t{n}"), n);
             match n % 3 {
                 0 => room.in_domain(|| server.set(&one)).unwrap(),
