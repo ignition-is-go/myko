@@ -684,3 +684,29 @@ fn open_rooms(rooms: u64) {
     drop((started, server));
     held::close(store, &path);
 }
+
+/// A removal by id finds a row that has its place and is not in memory yet.
+#[test]
+fn a_removal_by_id_removes_a_row_that_is_on_its_way() {
+    let options = options(0);
+    let (store, control, path) = held::open("partition-order-on-its-way", options);
+    let (started, server) = serve(&store);
+    server.set(&Room { id: "r".into() }).unwrap();
+    let room = server.partition(&PartitionKey::new("r")).unwrap();
+    let id = ReadingId::from("a");
+    // Nothing is delivered to the room before the batch ends.
+    myko::hyphae::batch(|| {
+        server
+            .set_batch_any([arc(tag("t", 1)), arc(reading("r", "a", 1))])
+            .unwrap();
+        assert!(room.entity_snapshot::<Reading>(&id).is_none());
+        room.del_by_id(Reading::ENTITY_NAME_STATIC, "a").unwrap();
+    });
+    server.settle();
+    assert!(room.entity_snapshot::<Reading>(&id).is_none());
+    store.flush().unwrap();
+    let last = changes(&control, control.committed()).pop();
+    assert_eq!(last, Some(("Reading a".to_owned(), None)));
+    drop((room, started, server));
+    held::close(store, &path);
+}

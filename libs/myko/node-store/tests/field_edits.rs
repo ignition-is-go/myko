@@ -360,9 +360,9 @@ const WAYS: &[Way] = &[
         "behind a shared row",
         |to, id| {
             to.set_batch_any([beside(id), arc(page(id, 5))]).unwrap();
-            to.set_batch_any([beside(id), arc(page(id, 2))]).unwrap();
+            to.set_batch_any([beside(id), arc(page(id, 1))]).unwrap();
         },
-        BOTH_OF_TWO,
+        Some((1, THEIRS, None)),
     ),
     way(
         "Page",
