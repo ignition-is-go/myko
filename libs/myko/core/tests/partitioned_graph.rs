@@ -445,6 +445,35 @@ fn root_reads_the_shared_edges_a_replayed_log_holds() {
 }
 
 #[test]
+fn an_edge_that_is_stored_before_the_row_it_ends_at_is_loaded() {
+    use myko::wire::{MEvent, MEventType};
+    let _serial = SERIAL.lock();
+    let root = root(schema());
+    let mut loading = root.load_log();
+    for event in [
+        MEvent::from_item(&labelling("a"), MEventType::SET, "log"),
+        MEvent::from_item(&PgBoard { id: "a".into() }, MEventType::SET, "log"),
+        MEvent::from_item(&PgLabel { id: "l".into() }, MEventType::SET, "log"),
+        MEvent::from_item(
+            &PgCard {
+                id: "card-a".into(),
+                board: "a".into(),
+            },
+            MEventType::SET,
+            "log",
+        ),
+    ] {
+        loading.push(&event);
+    }
+    loading
+        .finish()
+        .expect("a store hands its rows over in any order");
+    root.settle();
+    let a = root.partition(&PartitionKey::new("a")).expect("board a");
+    assert_eq!(labelled(&a), [Arc::<str>::from("labelling-a")]);
+}
+
+#[test]
 fn root_reads_the_shared_edges_a_loaded_snapshot_holds() {
     use myko::wire::{MEvent, MEventType};
     let _serial = SERIAL.lock();

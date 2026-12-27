@@ -1844,7 +1844,15 @@ impl Partitions {
         for row in opening {
             land(row)?;
         }
-        for row in partitioned {
+        // A store hands its rows over in an order of its own, and an edge is
+        // refused where a row it ends at is not there yet.
+        let is_edge = |row: &Item| {
+            inventory::iter::<EdgeRegistration>
+                .into_iter()
+                .any(|edge| edge.edge_type == row.entity_type())
+        };
+        let (edges, others): (Vec<_>, Vec<_>) = partitioned.into_iter().partition(is_edge);
+        for row in others.into_iter().chain(edges) {
             if let Some(Route::Keyed(key_of)) = self.schema.routes.get(row.entity_type()) {
                 let key = key_of(row.as_ref());
                 if key.as_ref().is_none_or(|key| !self.open.contains_key(key)) {
