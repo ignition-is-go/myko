@@ -28,6 +28,7 @@ use std::{
 };
 
 use binder::Binder;
+use common::held;
 use home::Home;
 use memo::Memo;
 use myko::{
@@ -35,6 +36,7 @@ use myko::{
     item::AnyItem,
     prelude::*,
     server::{MykoServerContext, PartitionKey, PartitionSchema},
+    wire::{MEvent, MEventType},
 };
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::MykoServer;
@@ -230,6 +232,10 @@ impl Run {
     /// A start, up to where the rows are loaded.
     fn at(path: PathBuf) -> Self {
         let store = Arc::new(NodeStore::open_with(&path, options()).unwrap());
+        Self::on(store, path)
+    }
+
+    fn on(store: Arc<NodeStore>, path: PathBuf) -> Self {
         let started = MykoServer::builder()
             .with_store(store.clone())
             .with_partitions(schema())
@@ -551,7 +557,6 @@ fn what_belongs_to_a_room_is_gone_when_the_room_comes_back_at_once() {
 /// gone, and took nothing along.
 #[test]
 fn what_belongs_to_a_room_that_is_closed_goes_with_it() {
-    use myko::wire::{MEvent, MEventType};
     let run = Run::new("room-closed");
     let server = &run.server;
     server.set(&room("r")).unwrap();
@@ -567,13 +572,134 @@ fn what_belongs_to_a_room_that_is_closed_goes_with_it() {
     run.ends_with(&["page"]);
 }
 
+/// The room still makes a tally for a new tag after its row was removed. The
+/// tally belongs to the room as well.
+#[test]
+fn what_a_room_still_makes_as_it_closes_goes_with_it() {
+    let run = Run::new("closing-makes");
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    server.set(&page("page")).unwrap();
+    let (release, released) = mpsc::channel::<()>();
+    server
+        .partition(&PartitionKey::new("r"))
+        .unwrap()
+        .domain()
+        .hand_off(move || released.recv_timeout(LIMIT).unwrap());
+    let (_, unstored) = server.operate(|| server.set(&tag("new")));
+    server.del(&room("r")).unwrap();
+    release.send(()).unwrap();
+    unstored.wait().unwrap();
+    closes_for_good();
+    // A log opens the room with what waits for it, and checks and makes
+    // nothing.
+    server
+        .replay([MEvent::from_item(&room("r"), MEventType::SET, "log")])
+        .unwrap();
+    assert_eq!(tallies(server), Vec::<String>::new());
+    assert_eq!(shown(server, "r"), ["page"]);
+    std::fs::remove_dir_all(run.stop()).unwrap();
+}
+
+/// The process ends somewhere in the removal of a room. The next start does
+/// the rest: whatever belongs to a room that is gone is gone too.
+#[test]
+fn a_crash_in_the_removal_of_a_room_leaves_nothing_that_belongs_to_it() {
+    let quick = StoreOptions {
+        gap: Duration::ZERO,
+        ..options()
+    };
+    let (store, control, path) = held::open("partition-openings-cut", quick);
+    let run = Run::on(store, path);
+    let server = &run.server;
+    server.set(&room("r")).unwrap();
+    server.set(&tag("t")).unwrap();
+    server.set(&memo("memo")).unwrap();
+    server.set(&page("page")).unwrap();
+    server.settle();
+    run.store.flush().unwrap();
+    let begun = control.committed();
+    let (removed, unstored) = server.operate(|| server.del(&room("r")));
+    removed.unwrap();
+    unstored.wait().unwrap();
+    server.settle();
+    run.store.flush().unwrap();
+    let ended = control.committed();
+    assert!(ended > begun);
+    // A crash leaves whole commits. With no gap between them, one can end
+    // inside the removal.
+    for end in control.ends().into_iter().filter(|end| *end >= begun) {
+        let (control, path) = held::cut(
+            &control,
+            &run.path,
+            end,
+            &format!("partition-openings-cut-{end}"),
+        );
+        let store = held::open_again(&control, &path, options());
+        let run = Run::on(store, path);
+        run.started.establish_relations();
+        let server = &run.server;
+        if end == begun {
+            assert_eq!(shown(server, "r"), ["memo", "page"]);
+            assert_eq!(tallies(server), ["t"]);
+        } else {
+            server
+                .replay([MEvent::from_item(&room("r"), MEventType::SET, "log")])
+                .unwrap();
+            assert_eq!(shown(server, "r"), ["page"], "a crash at {end} of {ended}");
+            assert_eq!(tallies(server), Vec::<String>::new(), "a crash at {end}");
+        }
+        std::fs::remove_dir_all(run.stop()).unwrap();
+    }
+    std::fs::remove_dir_all(run.stop()).unwrap();
+}
+
+// Two writes of one shared row.
+
+/// Somebody who hears of a write of a tag writes the tag again, before the
+/// first write is derived in the rooms. So the later write is derived first.
+#[test]
+fn a_room_has_a_tally_for_the_tags_that_are_there_whatever_is_derived_first() {
+    for (last, expected) in [
+        (MEventType::DEL, vec!["kept"]),
+        (MEventType::SET, vec!["kept", "t"]),
+    ] {
+        let run = Run::new(&format!("derived-first-{last:?}"));
+        let server = &run.server;
+        server.set(&room("r")).unwrap();
+        server.set(&tag("kept")).unwrap();
+        if last == MEventType::SET {
+            server.set(&tag("t")).unwrap();
+        }
+        server.settle();
+        let armed = AtomicBool::new(true);
+        let writes = Arc::clone(server);
+        let tags = server.registry.get_or_create("Tag");
+        let hears = tags.subscribe_diffs(move |diff| {
+            if matches!(diff, MapDiff::Initial { .. }) || !armed.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            match last {
+                MEventType::DEL => writes.del(&tag("t")).unwrap(),
+                MEventType::SET => writes.set(&tag("t")).unwrap(),
+            }
+        });
+        match last {
+            MEventType::DEL => server.set(&tag("t")).unwrap(),
+            MEventType::SET => server.del(&tag("t")).unwrap(),
+        }
+        assert_eq!(tallies(server), expected);
+        drop(hears);
+        run.ends_with(&[]);
+    }
+}
+
 // A room that crashed.
 
 /// A log removes the last row of a room that is closing, so nothing is kept
 /// for it any more. The room opens again as it was.
 #[test]
 fn a_room_that_opened_again_has_its_rows_after_a_crash() {
-    use myko::wire::{MEvent, MEventType};
     let run = Run::new("crash-rows");
     let server = &run.server;
     server.set(&room("r")).unwrap();
