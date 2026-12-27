@@ -603,6 +603,14 @@ pub trait PeerAccess: ServerScoped {
 /// This capability deliberately does not require [`ServerScoped`], so query
 /// builders can read history without gaining access to command or event
 /// publishing facilities on the full server context.
+///
+/// The history has rows as they were, and rows that are gone, and nothing
+/// judges them for the caller. So a query build that reads it can pick stored
+/// rows of a protected type, and it cannot change them or make up its own.
+/// Such a row goes out only while the caller may read the stored row and the
+/// two are equal. A build that has to give other rows reads through
+/// [`QueryBuildContext::registry`](crate::query::QueryBuildContext::registry),
+/// or gives rows of a type that nothing protects. Those go out as they are.
 pub trait HistoryReading: sealed::Sealed {
     #[doc(hidden)]
     fn __history_replay(&self) -> Option<&Arc<dyn crate::server::HistoryReplayProvider>>;

@@ -444,8 +444,34 @@ and a traversal does not pass through an unreadable node. Callers whose
 access makes the same decisions share one filtered graph. A caller who can
 read every row of a type shares the unfiltered one.
 
-`ctx.registry()` on a request context is deprecated. The registry holds every
-row, so reads through it bypass row filtering.
+`ctx.registry()` on a command, report or view context is deprecated. The
+registry holds every row, so reads through it bypass row filtering. In a query
+build it is the way to read rows. `ctx.query_context.registry()` in
+`build_view` or `build_window` gives the rows that the caller may read.
+
+#### Queries that build their own answer
+
+What `build_view` returns is judged too, when the item type of the query is
+protected. What goes out depends on what the build read.
+
+| the build read | the stores have the id | no store has the id |
+| --- | --- | --- |
+| only `registry()` and other queries | goes out as the build made it, while the caller may read the stored row | goes out as it is, unless the stores had the row while the build held it |
+| also a report or the history | goes out while the caller may read the stored row and the two are equal | hidden |
+
+This follows later moves, deletes and policy changes, also for a build that
+keeps its rows. What a build reads after it returned counts from then on.
+
+A report can read as the system, and the history has rows as they were and
+rows that are gone. Nothing tells the server for whom such content was
+readable. So a build over a report or the history may pick stored rows of a
+protected type, and it may not change them or make up its own, such as a row
+that holds a count. A build that has to give other rows has two ways:
+
+- Read through `registry()`.
+- Give rows of a type that nothing protects. They go out as they are, with
+  whatever the report or the history told. Whoever writes the report and the
+  query decides that.
 
 #### When rights change
 

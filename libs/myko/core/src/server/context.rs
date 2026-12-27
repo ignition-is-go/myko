@@ -5498,7 +5498,8 @@ impl MykoServerContext {
                 query_context.clone(),
                 self.registry.clone(),
                 Some(Arc::new(self.clone())),
-            ),
+            )
+            .giving(&query_item_type),
             &query_item_type,
             query.as_ref(),
         );

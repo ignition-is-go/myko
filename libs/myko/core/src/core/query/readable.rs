@@ -13,10 +13,13 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use hyphae::{CellMap, MapDiff, Watchable};
+use hyphae::{CellMap, MapDiff, Materialize, Signal, Watchable};
 use myko_auth::{Access, AuthSession, Content, EntityAction};
 
 use super::FilteredCellMap;
@@ -259,11 +262,44 @@ pub(super) fn readable_rows(
     let watched = Watched {
         index: rows.index.clone(),
         own: true,
+        store: None,
     };
     let outside = rows.outside;
     gate(source, registry, vec![watched], outside, move |id, row| {
         rows.judge(id, row)
     })
+}
+
+/// What a build made, without the rows that its caller may not have.
+///
+/// While everything that the build read was judged for the caller, a row
+/// whose id the stores have goes out when the caller may read the stored row,
+/// with whatever content the build gave it. A row whose id no store has goes
+/// out as it is, unless the stores had it while the build held it.
+///
+/// `marks` says when the build was given anything else. From then on its rows
+/// are judged as [`readable`] judges them, so only rows that the stores have
+/// go out.
+pub(super) fn readable_output(
+    built: FilteredCellMap,
+    entity_type: &str,
+    read: &ReadAccess,
+    registry: &Arc<StoreRegistry>,
+    marks: Arc<Marks>,
+) -> FilteredCellMap {
+    let Some(rows) = ReadableRows::new(entity_type, read, registry) else {
+        return built;
+    };
+    let watched = Watched {
+        index: rows.index.clone(),
+        own: true,
+        store: Some(registry.get_or_create(entity_type)),
+    };
+    let outside = rows.outside;
+    gate(&built, registry, vec![watched], outside, move |id, row| {
+        rows.judge_made(id, row, &marks)
+    })
+    .lock()
 }
 
 /// The rows of one protected type, judged for one caller.
@@ -303,7 +339,24 @@ impl ReadableRows {
 
     /// Whether the caller may have `held`, which a map holds for `id`.
     pub(super) fn judge(&self, id: &Arc<str>, held: &Arc<dyn AnyItem>) -> Verdict {
-        let verdict = self.judge_stored(id, held);
+        self.under_this_policy(self.judge_stored(id, held, self.outside))
+    }
+
+    /// Whether the caller may have `held`, which a build made for `id`.
+    fn judge_made(&self, id: &Arc<str>, held: &Arc<dyn AnyItem>, marks: &Marks) -> Verdict {
+        self.under_this_policy(if marks.any() {
+            self.judge_stored(id, held, self.outside && !marks.told())
+        } else {
+            match self.index.current(&self.registry, id) {
+                Some(stored) if self.allows(&stored) => Verdict::Shown,
+                Some(_) => Verdict::Hidden,
+                None => Verdict::Made,
+            }
+        })
+    }
+
+    /// `verdict`, if the policy that gave this access is still in force.
+    fn under_this_policy(&self, verdict: Verdict) -> Verdict {
         // Asked after the row was read. The revision only goes up, so when
         // it is still the one of this access, the row was read under the
         // policy that gave the access.
@@ -314,8 +367,8 @@ impl ReadableRows {
         }
     }
 
-    fn judge_stored(&self, id: &Arc<str>, held: &Arc<dyn AnyItem>) -> Verdict {
-        if self.outside {
+    fn judge_stored(&self, id: &Arc<str>, held: &Arc<dyn AnyItem>, outside: bool) -> Verdict {
+        if outside {
             // Judged by its own parents, since no store has the row.
             let content = self
                 .registry
@@ -354,6 +407,43 @@ pub(super) enum Verdict {
     /// holds, which the map brings when its change is delivered. Or the
     /// policy moved, and this access is not the caller's any more.
     Later,
+    /// No store has a row with this id, and all that made the row was judged
+    /// for the caller. It goes out unless the stores had one while the map
+    /// held the row.
+    Made,
+}
+
+/// What a build was given that nobody judged for its caller. It can be given
+/// more after it returned, so this is read when a row is judged.
+#[derive(Default)]
+pub(super) struct Marks {
+    /// Every row of the stores.
+    stored: AtomicBool,
+    /// Content of a report or of the history, which can be of any row, also
+    /// of one that is gone or as it was before.
+    told: AtomicBool,
+}
+
+impl Marks {
+    pub(super) fn give_stored(&self) {
+        self.stored.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn tell(&self) {
+        self.told.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn stored(&self) -> bool {
+        self.stored.load(Ordering::SeqCst)
+    }
+
+    fn told(&self) -> bool {
+        self.told.load(Ordering::SeqCst)
+    }
+
+    fn any(&self) -> bool {
+        self.stored() || self.told()
+    }
 }
 
 /// An index a judge reads.
@@ -362,6 +452,9 @@ pub(super) struct Watched {
     /// Whether the index is about the judged rows themselves. A change of
     /// any other index can change the verdict on every row.
     pub(super) own: bool,
+    /// The store of the judged rows, when the source does not bring every
+    /// change of a stored row that it holds.
+    pub(super) store: Option<Arc<EntityStore>>,
 }
 
 #[derive(Default)]
@@ -370,6 +463,9 @@ struct GateState {
     rows: HashMap<Arc<str>, Arc<dyn AnyItem>>,
     /// Rows the source changed since they were last judged.
     changed: Vec<Arc<str>>,
+    /// The ids in `rows` that the stores had when they were judged. Kept only
+    /// where a row that no store has can go out.
+    once_stored: HashSet<Arc<str>>,
     /// What was last seen of each watched index.
     seen: Vec<u64>,
 }
@@ -382,6 +478,8 @@ impl GateState {
                 self.changed
                     .extend(entries.iter().map(|(id, _)| id.clone()));
                 self.rows.extend(entries.iter().cloned());
+                let rows = &self.rows;
+                self.once_stored.retain(|id| rows.contains_key(id));
             }
             MapDiff::Insert { key, value }
             | MapDiff::Update {
@@ -394,9 +492,25 @@ impl GateState {
             }
             MapDiff::Remove { key, .. } => {
                 self.rows.remove(key);
+                self.once_stored.remove(key);
                 self.changed.push(key.clone());
             }
             MapDiff::Batch { changes } => changes.iter().for_each(|change| self.take(change)),
+        }
+    }
+
+    /// Have the rows judged again that `diff`, a change of their store, names.
+    fn stored(&mut self, diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>) {
+        match diff {
+            MapDiff::Initial { .. } => self.changed.extend(self.rows.keys().cloned()),
+            MapDiff::Insert { key, .. }
+            | MapDiff::Update { key, .. }
+            | MapDiff::Remove { key, .. } => {
+                if self.rows.contains_key(key) {
+                    self.changed.push(key.clone());
+                }
+            }
+            MapDiff::Batch { changes } => changes.iter().for_each(|change| self.stored(change)),
         }
     }
 }
@@ -408,6 +522,8 @@ struct Gate<J> {
     /// Judge every row at every look. For rows that no store has, so that no
     /// index can say which of them moved.
     every_time: bool,
+    /// Keep [`GateState::once_stored`].
+    remembers: bool,
     judge: J,
 }
 
@@ -454,13 +570,20 @@ impl<J: Fn(&Arc<str>, &Arc<dyn AnyItem>) -> Verdict> Gate<J> {
             let mut diffs = Vec::new();
             for id in ids {
                 let before = out.get_value(&id);
-                let row = match state.rows.get(&id) {
+                let row = match state.rows.get(&id).cloned() {
                     None => None,
-                    Some(held) => match (self.judge)(&id, held) {
-                        Verdict::Shown => Some(held.clone()),
-                        Verdict::Hidden => None,
-                        Verdict::Later => continue,
-                    },
+                    Some(held) => {
+                        let verdict = (self.judge)(&id, &held);
+                        if self.remembers && matches!(verdict, Verdict::Shown | Verdict::Hidden) {
+                            state.once_stored.insert(id.clone());
+                        }
+                        match verdict {
+                            Verdict::Shown => Some(held),
+                            Verdict::Hidden => None,
+                            Verdict::Later => continue,
+                            Verdict::Made => (!state.once_stored.contains(&id)).then_some(held),
+                        }
+                    }
                 };
                 match (before, row) {
                     (None, None) => {}
@@ -512,6 +635,7 @@ pub(super) fn gate(
             ..GateState::default()
         }),
         registry: registry.clone(),
+        remembers: watched.iter().any(|watched| watched.store.is_some()),
         watched,
         every_time,
         judge,
@@ -523,6 +647,17 @@ pub(super) fn gate(
                 looker.look(&out);
             }
         }));
+        if let Some(store) = &watched.store {
+            let (looker, to) = (gate.clone(), out.downgrade());
+            // Without the rows of now: none is held yet.
+            out.own(store.diffs().materialize().subscribe(move |signal| {
+                let Signal::Value(diff) = signal else { return };
+                looker.lock().stored(diff);
+                if let Some(out) = to.upgrade() {
+                    looker.look(&out);
+                }
+            }));
+        }
     }
     // The first look is the one that the start of this subscription sets off.
     let (looker, to) = (gate, out.downgrade());

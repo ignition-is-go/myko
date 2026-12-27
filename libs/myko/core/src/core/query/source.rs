@@ -28,8 +28,9 @@ pub fn registered_entity_source(
     }
     // It reads every row, and what it makes is judged by its own content.
     drop(ctx.__stored());
+    let ctx = ctx.for_source();
     inventory::iter::<EntityQuerySourceRegistration>
         .into_iter()
         .filter(|source| source.entity_type == entity_type)
-        .find_map(|source| (source.build)(ctx, query))
+        .find_map(|source| (source.build)(&ctx, query))
 }

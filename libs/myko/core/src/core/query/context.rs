@@ -1,14 +1,12 @@
 //! Minimal server context for query handlers.
 
-use std::sync::{
-    Arc, Mutex, PoisonError,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hyphae::{Cell, CellImmutable, CellMap};
 
 use super::{
-    cell::FilteredCellMap, registration::QueryFactory, request::QueryRequest, traits::AnyQuery,
+    cell::FilteredCellMap, readable::Marks, registration::QueryFactory, request::QueryRequest,
+    traits::AnyQuery,
 };
 use crate::{
     core::report::{ReportFactory, ReportHandler, ReportOutputType},
@@ -45,9 +43,12 @@ pub struct QueryBuildContext {
     pub query_context: Arc<QueryContext>,
     registry: Arc<StoreRegistry>,
     server_ctx: Option<Arc<MykoServerContext>>,
-    /// The build was given rows that nobody judged for the caller, so what
-    /// it makes of them has to be judged. Shared by every clone.
-    unjudged: Arc<AtomicBool>,
+    /// What the build was given that nobody judged for the caller. Shared by
+    /// every clone.
+    marks: Arc<Marks>,
+    /// Whether the rows that come out of the build are judged row by row
+    /// when it was given unjudged ones.
+    output_judged: bool,
     /// The stores that were made for this build. A build that watches single
     /// rows of one does not hold it, so its answer does.
     judged: Arc<Mutex<Vec<Arc<EntityStore>>>>,
@@ -67,8 +68,9 @@ impl QueryStores {
         let Self(ctx) = self;
         let store = ctx.registry.get_or_create(entity_type);
         let read = ctx.query_context.req.read_access();
-        // What a build makes of unjudged rows is judged after it.
-        if ctx.gave_unjudged() || read.filtering(entity_type).is_none() {
+        // What a build makes of unjudged rows is judged after it, if the type
+        // of its rows is one that is judged.
+        if (ctx.output_judged && ctx.marks.stored()) || read.filtering(entity_type).is_none() {
             return store;
         }
         let judged = Arc::new(super::readable::readable_rows(
@@ -96,15 +98,32 @@ impl QueryBuildContext {
             query_context,
             registry,
             server_ctx,
-            unjudged: Arc::default(),
+            marks: Arc::default(),
+            output_judged: false,
             judged: Arc::default(),
         }
     }
 
+    /// This build, which gives rows of `entity_type`.
+    pub(crate) fn giving(mut self, entity_type: &str) -> Self {
+        self.output_judged = self
+            .query_context
+            .req
+            .read_access()
+            .filtering(entity_type)
+            .is_some();
+        self
+    }
+
+    /// The stores that were made for this build so far. Whoever keeps what
+    /// it built keeps them too.
+    pub(super) fn take_stores(&self) -> Vec<Arc<EntityStore>> {
+        std::mem::take(&mut *self.judged.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// `built`, which lives with the stores that were made for its build.
-    pub(super) fn with_its_stores(&self, built: FilteredCellMap) -> FilteredCellMap {
-        let stores =
-            std::mem::take(&mut *self.judged.lock().unwrap_or_else(PoisonError::into_inner));
+    pub(crate) fn with_its_stores(&self, built: FilteredCellMap) -> FilteredCellMap {
+        let stores = self.take_stores();
         if stores.is_empty() {
             return built;
         }
@@ -119,8 +138,20 @@ impl QueryBuildContext {
         out.lock()
     }
 
-    pub(super) fn gave_unjudged(&self) -> bool {
-        self.unjudged.load(Ordering::Relaxed)
+    pub(super) const fn marks(&self) -> &Arc<Marks> {
+        &self.marks
+    }
+
+    /// This build as a registered source of rows sees it. The rows of such a
+    /// source are judged by their own content, whatever it made them of, so
+    /// what it is told does not mark the build that asks it.
+    pub(super) fn for_source(&self) -> Self {
+        let marks = Arc::<Marks>::default();
+        marks.give_stored();
+        Self {
+            marks,
+            ..self.clone()
+        }
     }
 
     /// Build a reactive `CellMap` for another query using the same request context.
@@ -162,6 +193,17 @@ impl QueryBuildContext {
 
     /// Build a reactive cell for a report using the same request context.
     ///
+    /// A report can read [as the system](crate::report::ReportContext::as_system),
+    /// and nothing here tells whether it did. So a build that asks for a
+    /// report can pick stored rows of a protected type, and it cannot change
+    /// them or make up its own. Such a row goes out only while the caller may
+    /// read the stored row and the two are equal.
+    ///
+    /// A build that has to give other rows reads through [`Self::registry`],
+    /// or gives rows of a type that nothing protects. Those go out as they
+    /// are, with whatever the report told. Who writes the report and the
+    /// query decides that.
+    ///
     /// # Errors
     ///
     /// Returns an error when the requested operation cannot be completed.
@@ -178,6 +220,7 @@ impl QueryBuildContext {
             return Err("QueryBuildContext.report requires server context".to_string());
         };
 
+        self.marks.tell();
         Ok(server_ctx.report(report, self.query_context.req.clone()))
     }
 
@@ -193,7 +236,7 @@ impl QueryBuildContext {
     #[doc(hidden)]
     #[must_use]
     pub fn __stored(&self) -> Arc<StoreRegistry> {
-        self.unjudged.store(true, Ordering::Relaxed);
+        self.marks.give_stored();
         self.registry.clone()
     }
 
@@ -477,7 +520,10 @@ impl crate::core::capability::RequestScoped for QueryBuildContext {
     }
 }
 impl crate::core::capability::HistoryReading for QueryBuildContext {
+    /// The history has rows as they were and rows that are gone. It marks the
+    /// build as [`QueryBuildContext::report`] does.
     fn __history_replay(&self) -> Option<&Arc<dyn crate::server::HistoryReplayProvider>> {
+        self.marks.tell();
         self.server_ctx
             .as_ref()
             .and_then(|server| server.history_replay())

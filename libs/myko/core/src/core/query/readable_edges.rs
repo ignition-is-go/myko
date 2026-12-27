@@ -147,6 +147,7 @@ impl EdgeGate {
             .map(|rows| Watched {
                 index: rows.index,
                 own: false,
+                store: None,
             })
             .collect();
         gate(&edges, &inner.registry, watched, false, move |id, edge| {
