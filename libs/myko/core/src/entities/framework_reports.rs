@@ -363,6 +363,11 @@ pub struct PersistHealthStatus {
     /// Whether the persister is currently healthy: no consecutive errors, and
     /// no writes that wait for longer than its limit with none stored.
     pub healthy: bool,
+    /// What nobody can tell of the rows it has. The persister is not
+    /// unhealthy for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub not_known: Option<String>,
     /// Writes per second over a sliding window.
     pub writes_per_second: f64,
 }
@@ -400,6 +405,7 @@ impl ReportHandler for GetPersistHealth {
                     consecutive_errors,
                     last_error: last_error.or(trouble),
                     healthy,
+                    not_known: health.not_known(),
                     writes_per_second,
                 })
             })
@@ -419,6 +425,7 @@ impl ReportHandler for GetPersistHealth {
             consecutive_errors: 0,
             last_error: None,
             healthy: true,
+            not_known: None,
             writes_per_second: 0.0,
         }))
         .lock()
@@ -454,6 +461,7 @@ impl ReportHandler for GetInterruptedCommands {
 /// Says that an operator has dealt with interrupted commands. The health is no
 /// longer bad for them. Nothing that they wrote changes.
 #[myko_macros::myko_command(usize)]
+#[myko_scope(crate::entities::server::Server, write)]
 pub struct SeeInterruptedCommands {
     pub ids: Vec<Arc<str>>,
 }
@@ -467,6 +475,36 @@ impl crate::command::CommandHandler for SeeInterruptedCommands {
         ctx.__server_ctx()
             .see_interrupted(&self.ids)
             .map(|()| self.ids.len())
+            .map_err(|why| {
+                crate::command::CommandError::new(ctx.tx().to_owned(), &*ctx.command_id, why)
+            })
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Forms of stored rows
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Says that an operator has seen what the health says of the form that rows of
+/// these types were stored in.
+///
+/// Each type is named as it is there. The store keeps its notes and its rows as
+/// they are. The health says it again once there is more of it.
+#[myko_macros::myko_command(usize)]
+#[myko_scope(crate::entities::server::Server, write)]
+pub struct SeeFormNotes {
+    pub types: Vec<Arc<str>>,
+}
+
+impl crate::command::CommandHandler for SeeFormNotes {
+    fn execute(
+        self,
+        ctx: crate::command::CommandContext,
+    ) -> Result<usize, crate::command::CommandError> {
+        use crate::core::capability::{RequestScoped as _, ServerScoped as _};
+        ctx.__server_ctx()
+            .see_form_notes(&self.types)
+            .map(|()| self.types.len())
             .map_err(|why| {
                 crate::command::CommandError::new(ctx.tx().to_owned(), &*ctx.command_id, why)
             })

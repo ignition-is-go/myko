@@ -4,7 +4,7 @@
 //! descendant entities into a flat `EntityTreeExport` structure.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 
@@ -54,6 +54,61 @@ pub struct EntityTreeExport {
     pub exported_at: String,
     /// All entities in the tree, flattened.
     pub entities: Vec<ExportedEntity>,
+    /// The package that defines each entity type here, and the major its rows
+    /// are at. Empty in an export of a build that did not say.
+    #[serde(default)]
+    pub written_at: BTreeMap<Arc<str>, WrittenAt>,
+}
+
+/// A package, and the major its rows are written at.
+#[myko_report_output]
+#[derive(Eq)]
+pub struct WrittenAt {
+    pub package: Arc<str>,
+    pub major: u32,
+}
+
+impl EntityTreeExport {
+    /// The entities as this build defines their types, through the readers
+    /// that a store uses. An importer takes them from here.
+    ///
+    /// # Errors
+    ///
+    /// Names the first entity that nothing here reads.
+    pub fn read(self) -> Result<Vec<ExportedEntity>, String> {
+        let written_at = self.written_at;
+        self.entities
+            .into_iter()
+            .map(|entity| {
+                let written = written_at
+                    .get(&entity.entity_type)
+                    .map(|at| (&*at.package, at.major));
+                let Value::Object(row) = entity.data else {
+                    return Err(format!("a {} is not an object", entity.entity_type));
+                };
+                let (now, row) = crate::stored::read_row(written, &entity.entity_type, row)?;
+                Ok(ExportedEntity {
+                    entity_type: now.into(),
+                    data: Value::Object(row),
+                })
+            })
+            .collect()
+    }
+
+    fn origins(entities: &[ExportedEntity]) -> BTreeMap<Arc<str>, WrittenAt> {
+        let types: HashSet<_> = entities.iter().map(|entity| &entity.entity_type).collect();
+        types
+            .into_iter()
+            .filter_map(|name| {
+                let origin = crate::item::item_origin(name)?;
+                let at = WrittenAt {
+                    package: origin.package.into(),
+                    major: origin.major,
+                };
+                Some((Arc::clone(name), at))
+            })
+            .collect()
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -398,6 +453,7 @@ impl crate::report::ReportHandler for ExportEntityTree {
             root_type: self.root_type.clone(),
             root_id: self.root_id.clone(),
             exported_at: Utc::now().to_rfc3339(),
+            written_at: EntityTreeExport::origins(&entities),
             entities,
         }))
         .lock()

@@ -1,0 +1,39 @@
+# The stored types of this crate, for each major at which one changed.
+# After a change run:  MYKO_STORED_TYPES=write cargo test --test stored_types
+# A major that was released is never edited.
+
+major 2
+
+at 2
+released in 2.0.0, sealed 4c47af66-25d1-5cc2-acaa-e28f0085d139
+stored Draft
+  body: string
+  id: string
+  pinned: bool?
+stored Ranked
+  id: string
+  note: string
+  rank: string
+
+at 1
+released before this file, sealed f114c124-e5ed-5171-a566-1864cd962536
+stored Draft
+  body: string
+  id: string
+stored Dropped
+  id: string
+  text: string
+stored Plain
+  id: string
+  place: @Place
+  title: string
+stored Ranked
+  id: string
+  note: string
+  rank: i64
+stored Tag
+  id: string
+  label: string
+type Place
+  x: i64
+  y: i64?

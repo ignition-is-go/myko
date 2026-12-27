@@ -17,7 +17,7 @@ use myko::{
 };
 use myko_entry::{Finish, Group};
 
-use crate::store::Found;
+use crate::{forms::Mark, store::Found};
 
 /// A row's type and its id.
 pub type RowName = (Arc<str>, Arc<str>);
@@ -42,6 +42,8 @@ pub enum Request {
     End(OperationId),
     /// An operator has seen these interrupted commands.
     Seen(Vec<Group>),
+    /// An operator has seen what is said of these types.
+    SeenForms(Vec<Mark>),
     /// The rows as they are at this place.
     Rows(flume::Sender<Result<Vec<Found>, String>>),
     /// A reader could not read the journal, so the node's thread tries it too.

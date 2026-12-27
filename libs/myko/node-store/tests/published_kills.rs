@@ -91,6 +91,7 @@ const OPTIONS: StoreOptions = StoreOptions {
     retry_delay: Duration::from_millis(5),
     flush_limit: Some(Duration::from_secs(120)),
     stall_limit: None,
+    raise_logged_every: None,
     gap: Duration::ZERO,
 };
 

@@ -8,6 +8,7 @@ in a data folder, and no database is needed. The crate documentation in
 | --- | --- | --- |
 | `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS` | 10 | A flush or a close gives up when no write reached the disk for this long. Set it above the slowest commit of the disk: a longer one looks the same as a disk that hangs. A close then gives the history index and the journal the same time each to be closed. 0 never gives up. |
 | `MYKO_NODE_STORE_STALL_TIMEOUT_SECS` | 10 | The health report turns unhealthy when writes wait and none was stored for this long, or when one write waited this long while others were stored. 0 never reports it. |
+| `MYKO_NODE_STORE_RAISE_LOG_SECS` | 10 | How often a start that raises rows to a new major logs how many are done. 0 never does. |
 | `MYKO_NODE_STORE_RETRY_DELAY_MS` | 1000 | The wait between tries to reach a disk that failed. |
 | `MYKO_NODE_STORE_MAX_PENDING` | no limit | Writes that may wait for the disk before the store keeps only the last value of each row that nobody waits for and no user made. It does that without this number too, once writes wait and none was stored for `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS`, or for 10 seconds when that is 0. No write blocks. |
 | `MYKO_NODE_STORE_GAP_MS` | 5 | How long a flush looks for a moment at which no command runs. A command that is shorter is then whole after a crash, unless others overlap with it for all that time. It is the same when many writes wait for the disk. 0 does not look. An answer comes later by up to this much while others have a command open. |
@@ -17,8 +18,13 @@ A supervisor must give the process longer to stop than the store needs to
 write what waits. One that kills it sooner loses those writes. The log says
 how many are left while the store closes.
 
-A store that another build wrote, in a form this one does not read, is refused
-and left as it was. Nothing was released with an older form.
+A store whose files another build wrote in a format this one does not read is
+refused and left as it was. Nothing was released with an older format.
+
+The store notes in which form it first wrote each type at each major. A build
+that has another form of the same major gets the rows that it reads exactly. The
+others stay as they are, and the health report names them. `docs/stored-types.md`
+says when that happens and what to do.
 
 Each try to reach a disk that failed opens the journal again, and an open reads
 the whole file to check it for damage. That took 0.5 to 0.6 seconds for a file
@@ -87,7 +93,15 @@ called, such as one of a thread of the server, has no history to undo it from.
 
 A delete that was cut is finished by the start. What belonged to the row, by a
 relation or as an edge of a graph, is removed as a part of the same command, so
-one undo brings all of it back.
+one undo brings all of it back. When the row is there again, also as one that
+this build does not load, nothing of it is removed.
+
+A removed row that this build does not read as it was is left out, with a line
+in the log that names it. The start then removes what belonged to it as it does
+for any row that is not there, and not as a part of the command. So an undo with
+a later build brings back the row alone. What belonged to it is still in the
+journal, and somebody has to look for it there. The same is so for every removed
+row while the journal has changes of another node.
 
 A change that comes from no command and can write more than one row is such a
 command too. It is called `DEL` or `SET` and the type, such as `DEL Machine`.
@@ -105,7 +119,17 @@ live values, of which only the last is kept when the disk is late. A crash can
 leave the first of them.
 
 The command `SeeInterruptedCommands` says that an operator has dealt with it.
-The health report is good again, and the list keeps it with `seen` set.
+It needs the right to write `Server`. The health report is good again, and the list keeps it with `seen` set.
+
+## What the health says of rows that it serves
+
+The health report names what is wrong, and is not good then. What is only not
+known is in its field `notKnown`, and changes nothing else. That is so for rows
+whose form nothing says. `docs/stored-types.md` has both.
+
+The command `SeeFormNotes` says that an operator saw what is said of a type. It
+needs the right to write `Server`. The notes stay in the store, and the health
+says it again once there is more of it.
 
 ## A checked batch
 
