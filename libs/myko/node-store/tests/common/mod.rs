@@ -19,11 +19,12 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, CONTROL, Content, Delivery, Edit, FieldEdit, FieldEdits, FoundPrincipal, Keypair,
-    Member, Millis, Motion, NodeList, Opened, Payload, RecordVersion, Roles, Root, Seen, Sequence,
-    Signs, Subject, TypeName, WallTime,
+    Access, Authority, CONTROL, ChainId, Content, Delivery, Edit, FieldEdit, FieldEdits,
+    FoundPrincipal, Grant, Holder, Keypair, Member, Millis, Motion, NodeId, NodeList, Opened,
+    Payload, RecordVersion, Roles, Root, Scope, Seen, Sequence, Signer as _, Signs, Statement,
+    Subject, TypeName, WallTime,
 };
-use myko_journal::Journal;
+use myko_journal::{Journal, MemoryJournal};
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node::{
     Build, Clock, Draft, Entropy, Env, Identity, LevelReading, Node, Outcome, Shown, WriteError,
@@ -615,6 +616,56 @@ fn write_draft<T>(
         },
     )
     .unwrap();
+}
+
+/// Another node writes these rows of `ty`, each with its id, and the closed
+/// store in `folder` has them. It is another one for each major.
+pub fn others_write(folder: &Path, ty: &TypeName, rows: &[(&str, &[(&str, &str)])]) {
+    let key = Keypair::from_seed(&[u8::try_from(ty.major).unwrap() + 7; 32]);
+    let build = || Build::opaque().reading(&ty.package, ty.major);
+    let (mut mine, root) = node_of(folder, build());
+    let grant = mine
+        .state(
+            root,
+            Statement::Grant(Grant {
+                holder: Holder::Node(NodeId::of_first_key(&key.public())),
+                access: Access::Write,
+                scope: Scope::Root,
+                not_before: None,
+                not_after: None,
+            }),
+        )
+        .unwrap();
+    let journal = MemoryJournal::new();
+    let mut other = Node::open(Identity::first(key), journal, build(), fixed_env()).unwrap();
+    other.want(root, []).unwrap();
+    let chain = ChainId::of(&mine.key(), &root);
+    let top = mine.journal().top(&chain).unwrap();
+    let mut at = Some(Sequence::FIRST);
+    while let Some(number) = at.filter(|at| Some(*at) <= top) {
+        for record in mine.journal().at(&chain, number).unwrap() {
+            other.receive(&record.delivery().encode()).unwrap();
+        }
+        at = number.next();
+    }
+    for (id, more) in rows {
+        let id_text = format!("\"{id}\"");
+        let fields = std::iter::once(("id", &*id_text)).chain(more.iter().copied());
+        let edits = fields.map(|(field, value)| FieldEdit {
+            field: field.into(),
+            value: Some(Payload::new(value.as_bytes().to_vec())),
+            seen: Seen::default(),
+        });
+        let draft = Draft {
+            ty: ty.clone(),
+            subject: Subject::Entity((*id).into()),
+            edit: Edit::Fields(FieldEdits::new(edits.collect()).unwrap()),
+            authority: Authority::Relaxed,
+        };
+        let written = other.write_under(root, grant.header().id(), draft).unwrap();
+        mine.receive(&Delivery::Full(written).encode()).unwrap();
+    }
+    assert_eq!(mine.held(&root).unwrap(), Vec::new());
 }
 
 /// A disk that holds its commits, or refuses them.

@@ -1225,6 +1225,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }))
     }
 
+    /// Whose changes the values were from that this node's newest removal of
+    /// the subject took away.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed, as for
+    /// [`Node::fields`].
+    pub fn removed_sources(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+    ) -> Result<Sources, JournalError> {
+        self.running()?;
+        let own = ChainId::of(&self.key(), &root);
+        Ok(self.state.removed_sources(root, ty, subject, &own))
+    }
+
     /// The changes a migration has left to write, each with its id. One change
     /// holds one value for each field of a subject. A field with several
     /// concurrent values takes several.

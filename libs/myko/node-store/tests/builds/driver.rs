@@ -27,7 +27,7 @@ use fixture_unread as _;
 use myko::{
     command::{CommandContext, CommandHandler as _},
     common::to_value::ToValue as _,
-    entities::undo::UndoTransaction,
+    entities::{framework_reports::SeeFormNotes, undo::UndoTransaction},
     event::{MEvent, MEventType},
     prelude::EventPublishing as _,
     report::EntityTreeExport,
@@ -240,6 +240,14 @@ fn answer(open_store: &mut Option<Open>, line: &str) -> Result<Value, String> {
             };
             undo.execute(command_of(&opened()?.server, text("by")))
                 .map(|_| Value::Null)
+                .map_err(|error| error.message)
+        }
+        // An operator saw what the health says of the form of a type.
+        "see" => {
+            let types = vec![text("type").into()];
+            SeeFormNotes { types }
+                .execute(command_of(&opened()?.server, "see"))
+                .map(|seen| json!(seen))
                 .map_err(|error| error.message)
         }
         "offered" => {

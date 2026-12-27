@@ -428,7 +428,7 @@ impl Forms {
                 ..ty.clone()
             };
             // One that is kept is told of as that, and nothing more.
-            let unknown = suspect.unknown(node.sources(root, &at, subject)?, linked, &key);
+            let unknown = suspect.unknown(sources(node, root, &at, subject)?, linked);
             let changed = node.changed(root, &at, subject)?;
             let of_another_form = changed.own.and_then(|(number, major)| {
                 let era = self.at(&key, number.get(), major)?;
@@ -441,6 +441,7 @@ impl Forms {
             }
             let shown = Row::of(node.fields(root, &at, subject)?, level);
             if shown.is_empty() {
+                kept.served.not_known(&key, unknown);
                 continue;
             }
             let mut majors = BTreeSet::new();
@@ -610,6 +611,24 @@ const SEE_NOTES: &str = "SeeFormNotes says that this was seen";
 /// How many rows the log names for each type.
 const IDS_LOGGED: usize = 5;
 
+/// Whose changes the values of a row are from. One that a start wrote under the
+/// new name of its type has them from what was removed under `ty`.
+fn sources<J: Journal, S: Signer>(
+    node: &Node<Shared<J>, S>,
+    root: Root,
+    ty: &TypeName,
+    subject: &Subject,
+) -> Result<Sources, StartError> {
+    let here = node.sources(root, ty, subject)?;
+    let now = moves::now(&ty.package, &ty.name).filter(|_| here == Sources::default());
+    if let Some((package, name)) = now
+        && node.sources(root, &TypeName::new(package, name, 0), subject)? != here
+    {
+        return Ok(node.removed_sources(root, ty, subject)?);
+    }
+    Ok(here)
+}
+
 /// Why this build does not read `row` exactly, a row in the form of `era`.
 /// `here` is the form that this build has of that major.
 fn misread(
@@ -660,17 +679,13 @@ impl KeptType {
 
 impl Suspect<'_> {
     /// Why nothing says the form of a row whose values are from `sources`.
-    fn unknown(&self, sources: Sources, linked: &Linked, (package, name): &PlainType) -> Unknown {
+    fn unknown(&self, sources: Sources, linked: &Linked) -> Unknown {
         let mut others = sources.others;
         // Two builds that write one major are two builds of one release, or
         // of what becomes one.
         others.retain(|major| Some(*major) != linked.major());
-        // The rows of a type that moved are under its new name, and are not
-        // told from new ones there. So it is not known when the last is gone.
-        let moved = moves::now(package, name).is_some_and(|now| now != (&**package, &**name));
         Unknown {
-            is_older: (moved && self.known_from > FIRST)
-                || sources.own.is_some_and(|own| own.get() < self.known_from),
+            is_older: sources.own.is_some_and(|own| own.get() < self.known_from),
             others,
         }
     }

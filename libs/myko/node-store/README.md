@@ -92,7 +92,15 @@ called, such as one of a thread of the server, has no history to undo it from.
 
 A delete that was cut is finished by the start. What belonged to the row, by a
 relation or as an edge of a graph, is removed as a part of the same command, so
-one undo brings all of it back.
+one undo brings all of it back. When the row is there again, also as one that
+this build does not load, nothing of it is removed.
+
+A removed row that this build does not read as it was is left out, with a line
+in the log that names it. The start then removes what belonged to it as it does
+for any row that is not there, and not as a part of the command. So an undo with
+a later build brings back the row alone. What belonged to it is still in the
+journal, and somebody has to look for it there. The same is so for every removed
+row while the journal has changes of another node.
 
 A change that comes from no command and can write more than one row is such a
 command too. It is called `DEL` or `SET` and the type, such as `DEL Machine`.
@@ -110,7 +118,7 @@ live values, of which only the last is kept when the disk is late. A crash can
 leave the first of them.
 
 The command `SeeInterruptedCommands` says that an operator has dealt with it.
-The health report is good again, and the list keeps it with `seen` set.
+It needs the right to write `Server`. The health report is good again, and the list keeps it with `seen` set.
 
 ## What the health says of rows that it serves
 

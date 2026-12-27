@@ -874,29 +874,67 @@ impl State {
         };
         for field in state.fields.keys() {
             let shown = state.current(field, at).into_iter();
-            let mut left: Vec<_> = shown
-                .filter(|alternate| alternate.value.is_some())
-                .map(|alternate| alternate.entry)
-                .collect();
-            let mut looked_at = BTreeSet::new();
-            while let Some(entry) = left.pop() {
-                let Some(by) = self.by_entry.get(&entry) else {
-                    continue;
-                };
-                if !looked_at.insert(entry) {
-                    continue;
-                }
-                if by.migrated {
-                    left.extend(by.names_in(field));
-                } else if by.at.0 == *own {
-                    let oldest = sources.own.map_or(by.at.1, |oldest| oldest.min(by.at.1));
-                    sources.own = Some(oldest);
-                } else {
-                    sources.others.insert(by.major);
-                }
-            }
+            let shown = shown.filter(|alternate| alternate.value.is_some());
+            let left = shown.map(|alternate| alternate.entry).collect();
+            self.trace(field, left, own, &mut sources);
         }
         sources
+    }
+
+    /// Whose changes the values of a subject were from that the newest removal
+    /// of `own` took away.
+    pub fn removed_sources(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+        own: &ChainId,
+    ) -> Sources {
+        let mut sources = Sources::default();
+        let Some(state) = self.subjects.get(&SubjectKey::new(root, ty, subject)) else {
+            return sources;
+        };
+        let removals = state.removals.keys();
+        let removals = removals.filter_map(|entry| self.by_entry.get(entry));
+        let Some(removal) = removals
+            .filter(|by| by.at.0 == *own)
+            .max_by_key(|by| by.at.1)
+        else {
+            return sources;
+        };
+        for (field, held) in &state.fields {
+            let named = removal.names.iter().map(|(named, _)| *named);
+            let left = named
+                .filter(|named| {
+                    let write = held.writes.get(named);
+                    write.is_some_and(|write| write.value.is_some())
+                })
+                .collect();
+            self.trace(field, left, own, &mut sources);
+        }
+        sources
+    }
+
+    /// Adds to `sources` whose changes the entries `left` have their value of
+    /// `field` from.
+    fn trace(&self, field: &str, mut left: Vec<EntryId>, own: &ChainId, sources: &mut Sources) {
+        let mut looked_at = BTreeSet::new();
+        while let Some(entry) = left.pop() {
+            let Some(by) = self.by_entry.get(&entry) else {
+                continue;
+            };
+            if !looked_at.insert(entry) {
+                continue;
+            }
+            if by.migrated {
+                left.extend(by.names_in(field));
+            } else if by.at.0 == *own {
+                let oldest = sources.own.map_or(by.at.1, |oldest| oldest.min(by.at.1));
+                sources.own = Some(oldest);
+            } else {
+                sources.others.insert(by.major);
+            }
+        }
     }
 
     /// The names of the fields this node holds of a subject.

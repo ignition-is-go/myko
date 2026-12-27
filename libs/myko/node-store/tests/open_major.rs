@@ -32,13 +32,10 @@ use myko::{
     stored::{StoredTypes, as_is},
     wire::{MEvent, MEventType, QueryWindow},
 };
-use myko_entry::{
-    Access, Authority, Delivery, Edit, FieldEdit, FieldEdits, Grant, Holder, Keypair, NodeId,
-    Payload, Scope, Seen, Sequence, Signer as _, Statement, Subject, TypeName,
-};
-use myko_journal::{Journal as _, MemoryJournal, Note, NoteEdit};
+use myko_entry::{Authority, Began, Edit, Group, Origin, Seen, Subject, TypeName};
+use myko_journal::{Journal as _, Note, NoteEdit};
 use myko_journal_redb::{Options, RedbJournal};
-use myko_node::{Build, Draft, Identity, Node, OWNER_NOTE};
+use myko_node::{Build, Draft, OWNER_NOTE};
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::MykoServer;
 use serde_json::json;
@@ -51,6 +48,18 @@ const UNKNOWN: &str = "nothing says in which form rows of these types were store
 #[myko_item(reads(1 = as_is))]
 pub struct Task {
     pub title: Option<String>,
+}
+
+pub mod step {
+    use myko::prelude::*;
+
+    use super::{Task, TaskId};
+
+    #[myko_item]
+    pub struct TaskStep {
+        #[belongs_to(Task)]
+        pub task_id: TaskId,
+    }
 }
 
 myko::submit! {
@@ -68,6 +77,9 @@ stored EditedRow
 stored Task
   id: string
   title: string?
+stored TaskStep
+  id: string
+  taskId: string
 
 at 1
 released before this file, sealed dcf04eda-52de-5096-b260-b83039882265
@@ -185,62 +197,6 @@ fn a_raise_that_another_form_began_is_written_again() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-fn row_of(id: &str, more: &[(&str, &str)]) -> Edit {
-    let id = format!("\"{id}\"");
-    let edits = std::iter::once(("id", &*id)).chain(more.iter().copied());
-    let edits = edits.map(|(field, value)| FieldEdit {
-        field: field.into(),
-        value: Some(Payload::new(value.as_bytes().to_vec())),
-        seen: Seen::default(),
-    });
-    Edit::Fields(FieldEdits::new(edits.collect()).unwrap())
-}
-
-/// Another node writes these rows of `Task` at `major`, and the closed store
-/// in `folder` has them.
-fn others_write(folder: &Path, major: u32, rows: &[(&str, &[(&str, &str)])]) {
-    let key = Keypair::from_seed(&[8; 32]);
-    let build = || Build::opaque().reading(PACKAGE, major);
-    let (mut mine, root) = common::node_of(folder, build());
-    let grant = mine
-        .state(
-            root,
-            Statement::Grant(Grant {
-                holder: Holder::Node(NodeId::of_first_key(&key.public())),
-                access: Access::Write,
-                scope: Scope::Root,
-                not_before: None,
-                not_after: None,
-            }),
-        )
-        .unwrap();
-    let env = common::fixed_env();
-    let mut other = Node::open(Identity::first(key), MemoryJournal::new(), build(), env).unwrap();
-    other.want(root, []).unwrap();
-    let chain = *mine.journal().chains().unwrap().first().unwrap();
-    let mut at = Some(Sequence::FIRST);
-    while let Some(number) = at {
-        for record in mine.journal().at(&chain, number).unwrap() {
-            other.receive(&record.delivery().encode()).unwrap();
-            at = number.next();
-        }
-        if mine.journal().top(&chain).unwrap() == Some(number) {
-            break;
-        }
-    }
-    for (id, more) in rows {
-        let draft = Draft {
-            ty: TypeName::new(PACKAGE, "Task", major),
-            subject: Subject::Entity((*id).into()),
-            edit: row_of(id, more),
-            authority: Authority::Relaxed,
-        };
-        let written = other.write_under(root, grant.header().id(), draft).unwrap();
-        mine.receive(&Delivery::Full(written).encode()).unwrap();
-    }
-    assert_eq!(mine.held(&root).unwrap(), Vec::new());
-}
-
 /// Nothing says which form the rows of another node have. One with a value
 /// that this build does not read is kept, and the others are served. They have
 /// the major that this build writes, so nothing more is said of them.
@@ -250,9 +206,9 @@ fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
     common::write_key(&folder);
     start(&folder, "mine");
     let title = ("title", "\"t\"");
-    others_write(
+    common::others_write(
         &folder,
-        2,
+        &TypeName::new(PACKAGE, "Task", 2),
         &[
             ("whole", &[title]),
             ("empty", &[title, ("color", "null")]),
@@ -285,13 +241,31 @@ fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A row that is kept is told of as that. It is not one of those that are
+/// served and of whose form nothing is known.
+#[test]
+fn a_kept_row_of_another_node_is_not_told_of_as_served() {
+    let folder = common::founded_at("other-kept", 1);
+    let ty = TypeName::new(PACKAGE, "Task", 1);
+    common::others_write(&folder, &ty, &[("strange", &[("color", "\"red\"")])]);
+    for _ in 0..2 {
+        let found = start(&folder, "mine");
+        assert!(!found.rows.contains(&"strange".to_owned()));
+        let told = found.health.unwrap();
+        assert!(told.contains("1 of myko-node-store/Task"), "{told}");
+        assert_eq!(found.not_known, None);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// Another node wrote its row at an older major. Nothing says in which form,
 /// also not once this node brought the value to the new major. That is said for
 /// as long as the row is there.
 #[test]
 fn a_row_that_another_node_wrote_at_an_older_major_is_told_until_it_is_gone() {
     let folder = common::founded_at("other-older", 1);
-    others_write(&folder, 1, &[("theirs", &[])]);
+    let ty = TypeName::new(PACKAGE, "Task", 1);
+    common::others_write(&folder, &ty, &[("theirs", &[])]);
     // Its row at the new major adds nothing to that.
     for id in ["mine", "other"] {
         let found = start(&folder, id);
@@ -824,5 +798,116 @@ fn a_replay_counts_what_it_leaves_out() {
     }
     store.close().unwrap();
     drop((history, store));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Has a server start from `folder` as it does when it runs, and gives the ids
+/// of the tasks and of their steps. It then puts `rows`.
+fn relate(folder: &Path, rows: &[(&str, serde_json::Value)]) -> [Vec<String>; 2] {
+    let store = Arc::new(NodeStore::open_with(folder, StoreOptions::default()).unwrap());
+    let server = MykoServer::builder().with_store(store.clone()).build();
+    server.load_store().unwrap();
+    server.establish_relations();
+    let ids = ["Task", "TaskStep"].map(|ty| {
+        let rows = server.ctx().registry.get(ty);
+        let rows = rows.into_iter().flat_map(|all| all.snapshot());
+        let mut ids: Vec<_> = rows.map(|(id, _)| id.to_string()).collect();
+        ids.sort();
+        ids
+    });
+    for (ty, row) in rows {
+        let event = MEvent::set_from_value(ty, row.clone(), &store.host_id().to_string());
+        store.persister().persist(event).unwrap();
+    }
+    drop(server);
+    store.close().unwrap();
+    ids
+}
+
+fn task(id: &str) -> (&'static str, serde_json::Value) {
+    ("Task", json!({ "id": id, "title": "t" }))
+}
+
+fn step(id: &str, task: &str) -> (&'static str, serde_json::Value) {
+    ("TaskStep", json!({ "id": id, "taskId": task }))
+}
+
+/// A folder with the task `p` and its step `old`, where a crash cut a command
+/// once it had removed `p`.
+fn cut_delete(name: &str) -> std::path::PathBuf {
+    let folder = common::folder(name);
+    common::write_key(&folder);
+    relate(&folder, &[task("p"), step("old", "p")]);
+    let (mut node, root) = common::node_of(&folder, Build::opaque().reading(PACKAGE, 2));
+    let command = Group([7; 16]);
+    let draft = Draft {
+        ty: TypeName::new(PACKAGE, "Task", 2),
+        subject: Subject::Entity("p".into()),
+        edit: Edit::Remove(Seen::default()),
+        authority: Authority::Relaxed,
+    };
+    let origin = Origin {
+        transaction: "cut".into(),
+        operation: None,
+    };
+    let entry = node
+        .write_seen_from(root, draft, Some(origin), Some(command))
+        .unwrap();
+    let number = entry.header().head().unwrap().number.get();
+    let began = Began {
+        command,
+        name: "Cut".into(),
+        transaction: "cut".into(),
+        user: None,
+        entries: vec![(number, number)],
+    };
+    node.state_commands(root, vec![began], Vec::new(), Vec::new())
+        .unwrap();
+    folder
+}
+
+const NOBODY: [String; 0] = [];
+
+/// The row was made again after an interrupted delete, and a newer build gave
+/// it a form that this one does not read. It is there, and so is its step.
+#[test]
+fn a_start_after_an_interrupted_delete_keeps_the_children_of_a_kept_row() {
+    let form = "stored Task\n  id: string\n  title: string?\n";
+    let folder = cut_delete("cut-kept");
+    assert_eq!(relate(&folder, &[]), [NOBODY, NOBODY]);
+    let next = {
+        let (node, _) = common::node_of(&folder, Build::opaque().reading(PACKAGE, 2));
+        let chain = *node.journal().chains().unwrap().first().unwrap();
+        node.journal().top(&chain).unwrap().unwrap().get() + 1
+    };
+    relate(&folder, &[task("p"), step("new", "p")]);
+    let other = "stored Task\n  id: string\n  title: i64\n";
+    note_forms(&folder, &[(2, 2, form), (next, 2, other)]);
+    assert_eq!(relate(&folder, &[]), [vec![], vec!["new".to_owned()]]);
+    // The build that reads the row has both.
+    note_forms(&folder, &[(2, 2, form)]);
+    assert_eq!(relate(&folder, &[]), [["p"], ["new"]]);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_start_after_an_interrupted_delete_keeps_the_children_of_a_row_that_does_not_decode() {
+    let folder = cut_delete("cut-undecodable");
+    assert_eq!(relate(&folder, &[]), [NOBODY, NOBODY]);
+    let ty = TypeName::new(PACKAGE, "Task", 2);
+    common::write_over_row(&folder, &ty, "p", &[("id", "\"p\""), ("title", "7")]);
+    relate(&folder, &[step("new", "p")]);
+    assert_eq!(relate(&folder, &[]), [vec![], vec!["new".to_owned()]]);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// What an interrupted command removed is not looked up then. The start goes
+/// on, and removes what belongs to no row.
+#[test]
+fn an_interrupted_delete_beside_rows_of_another_node_stops_nothing_of_a_start() {
+    let folder = cut_delete("cut-others");
+    let ty = TypeName::new(PACKAGE, "Task", 2);
+    common::others_write(&folder, &ty, &[("theirs", &[("title", "\"t\"")])]);
+    assert_eq!(relate(&folder, &[]), [vec!["theirs".to_owned()], vec![]]);
     std::fs::remove_dir_all(&folder).unwrap();
 }

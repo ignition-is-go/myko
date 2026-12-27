@@ -851,8 +851,8 @@ struct Model {
     by_hand: BTreeSet<String>,
 }
 
-/// The rows are under the new name, and are not told from new ones there. So
-/// the line of the old name stays.
+/// The rows are under the new name. The line names the old one for as long as
+/// one of them is there.
 #[test]
 fn rows_without_a_note_whose_type_got_another_name_are_told_of() {
     let folder = folder("renamed-without-notes");
@@ -874,6 +874,104 @@ fn rows_without_a_note_whose_type_got_another_name_are_told_of() {
         );
         three.close();
     }
+    let mut three = Running::start(Build::Three);
+    three.open(&folder);
+    three.del("Tag", "a").unwrap();
+    three
+        .set("Tag", &json!({ "id": "b", "label": "l" }))
+        .unwrap();
+    three.close();
+    assert_eq!(without_form(&three.open(&folder)), ["fixture-notes/Draft"]);
+    three.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// This node wrote the row of another one under the new name of its type. It
+/// is still that of the other, until it is removed.
+#[test]
+fn a_row_of_another_node_whose_type_got_another_name_is_told_until_it_is_gone() {
+    let folder = folder("renamed-of-others");
+    let mut two = Running::start(Build::Two);
+    two.open(&folder);
+    two.set("Tag", &json!({ "id": "a", "label": "l" })).unwrap();
+    two.close();
+    let ty = TypeName::new("fixture-notes", "Tag", 2);
+    common::others_write(&folder, &ty, &[("x", &[("label", "\"l\"")])]);
+    let mut three = Running::start(Build::Three);
+    for _ in 0..3 {
+        let found = three.open(&folder);
+        assert_eq!(found["rows"]["Tag"]["x"]["label"], "l");
+        assert_eq!(without_form(&found), ["fixture-notes/Tag"]);
+        three.close();
+    }
+    three.open(&folder);
+    three.del("Tag", "x").unwrap();
+    three.close();
+    let found = three.open(&folder);
+    assert_eq!(found["rows"]["Tag"].as_object().unwrap().len(), 1);
+    assert_eq!(found["not_known"], Value::Null, "{found}");
+    three.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A server knows the type of a kept row by its name now, and a write under
+/// that name would go over the row.
+#[test]
+fn a_kept_row_whose_type_got_another_name_takes_no_write() {
+    let folder = folder("renamed-kept");
+    let mut two = Running::start(Build::Two);
+    two.open(&folder);
+    two.close();
+    let ty = TypeName::new("fixture-notes", "Tag", 2);
+    let fields = [("label", "\"l\""), ("color", "\"red\"")];
+    common::others_write(&folder, &ty, &[("x", &fields)]);
+    let mut three = Running::start(Build::Three);
+    for _ in 0..2 {
+        let found = three.open(&folder);
+        assert_eq!(found["rows"]["Tag"], Value::Null);
+        let health = found["health"].as_str().unwrap();
+        assert!(health.contains("1 of fixture-notes/Tag ("), "{health}");
+        let row = json!({ "id": "x", "label": "mine" });
+        assert!(three.set("Tag", &row).is_err());
+        three.close();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Rows of two older majors came from other nodes, and an operator saw what is
+/// said of those of the first.
+#[test]
+fn rows_of_another_older_major_are_told_of_after_the_first_were_seen() {
+    let folder = folder("seen-other-major");
+    let mut one = Running::start(Build::One);
+    one.open(&folder);
+    one.close();
+    let theirs = |major: u32, id: &str| {
+        let ty = TypeName::new("fixture-notes", "Plain", major);
+        let place = "{\"x\":1,\"y\":null}";
+        common::others_write(
+            &folder,
+            &ty,
+            &[(id, &[("title", "\"t\""), ("place", place)])],
+        );
+    };
+    theirs(1, "x");
+    let mut two = Running::start(Build::Two);
+    assert_eq!(without_form(&two.open(&folder)), ["fixture-notes/Plain"]);
+    let see = json!({ "do": "see", "type": "fixture-notes/Plain" });
+    two.ask(&see).unwrap();
+    two.close();
+    assert_eq!(two.open(&folder)["not_known"], Value::Null);
+    two.close();
+    theirs(2, "y");
+    // They are of the major that this build writes.
+    assert_eq!(two.open(&folder)["not_known"], Value::Null);
+    two.close();
+    let mut three = Running::start(Build::Three);
+    let found = three.open(&folder);
+    assert_eq!(found["rows"]["Plain"].as_object().unwrap().len(), 2);
+    assert_eq!(without_form(&found), ["fixture-notes/Plain"]);
+    three.close();
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
