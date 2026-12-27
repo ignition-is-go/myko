@@ -432,3 +432,46 @@ fn a_partition_that_opens_or_closes_tells_no_hidden_row() {
     }
     assert_eq!(seen, 300);
 }
+
+/// A step of a partition puts two notes into its store, and no batch is
+/// open around it. Whoever is told of the first note finds the second one
+/// there. A step tells nothing before it is whole, in a partition too.
+#[test]
+fn a_step_of_a_partition_tells_nothing_before_it_is_whole() {
+    let schema = PartitionSchema::new().lifecycle::<RpRoom>();
+    let server = MykoServer::builder().with_partitions(schema).build();
+    let ctx = server.ctx();
+    ctx.set(&RpRoom { id: "room".into() }).expect("room");
+    ctx.settle();
+    let partition = ctx
+        .partition(&PartitionKey::new("room"))
+        .expect("partition");
+    let notes = partition.registry.get_or_create("RpNote");
+    let whole = Arc::new(Mutex::new(Vec::new()));
+    let (told, there) = (whole.clone(), notes.clone());
+    let _guard = notes.subscribe_diffs(move |diff| {
+        if !matches!(diff, MapDiff::Initial { .. }) {
+            let second = there.get_value(&Arc::from("n1"));
+            told.lock().expect("told").push(second.is_some());
+        }
+    });
+    let note = |id: &str| -> Arc<dyn AnyItem> {
+        Arc::new(RpNote {
+            id: id.into(),
+            room: "room".into(),
+            folder_id: "f0".into(),
+            text: id.into(),
+        })
+    };
+    let (first, second) = (note("n0"), note("n1"));
+    partition.registry.step(["RpNote"], || {
+        drop(notes.insert(first.id(), first.clone()));
+        drop(notes.insert(second.id(), second.clone()));
+    });
+    ctx.settle();
+    let told = whole.lock().expect("told").clone();
+    assert!(
+        !told.is_empty() && told.iter().all(|whole| *whole),
+        "{told:?}"
+    );
+}
