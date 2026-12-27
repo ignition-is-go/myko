@@ -176,6 +176,8 @@ struct Tally {
     cut_walks: u64,
     /// Walks that said they were through of a pass that another one began.
     resumed: u64,
+    /// Walks that went on where another one was and were broken off.
+    broken_off: u64,
     replies: u64,
     restarts: u64,
     rescoped: u64,
@@ -223,6 +225,7 @@ impl Tally {
             (&mut self.walks, other.walks),
             (&mut self.cut_walks, other.cut_walks),
             (&mut self.resumed, other.resumed),
+            (&mut self.broken_off, other.broken_off),
             (&mut self.replies, other.replies),
             (&mut self.restarts, other.restarts),
             (&mut self.rescoped, other.rescoped),
@@ -2107,6 +2110,26 @@ impl History {
 
     /// One walk, cut after `most` replies.
     fn walk(&mut self, from: Who, to: Who, most: usize, room: usize, tally: &mut Tally) -> Outcome {
+        if self.walk_once(from, to, most, room, tally)? && most == WHOLE {
+            // It went on behind the chain of what it was given and cannot
+            // take. The next one begins at the start, so it brings all.
+            tally.broken_off = tally.broken_off.saturating_add(1);
+            if self.walk_once(from, to, most, room, tally)? {
+                return Err(format!("{to:?} is broken off twice by {from:?}").into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Answers whether it went on where an earlier one was and was broken off.
+    fn walk_once(
+        &mut self,
+        from: Who,
+        to: Who,
+        most: usize,
+        room: usize,
+        tally: &mut Tally,
+    ) -> Outcome<bool> {
         let project = self.w.project;
         let source = self.w.mesh.node(from)?.key();
         // With none at all a walk may end without all of it, and not with a fault.
@@ -2138,18 +2161,18 @@ impl History {
         };
         let outcome = self.walk_on(&mut walk, &trip, tally);
         if self.reopened(to, outcome, tally)? {
-            return Ok(());
+            return Ok(false);
         }
         no_fault(&walk, from, to)?;
         if walk.end() == Some(End::Through) && walk.is_resumed() && most == WHOLE {
             // It says so of the time when an earlier walk began its pass.
             tally.resumed = tally.resumed.saturating_add(1);
-            return self.walk(from, to, most, room, tally);
+            return self.walk_once(from, to, most, room, tally);
         }
         if !walk.is_done() {
             tally.cut_walks = tally.cut_walks.saturating_add(1);
         }
-        Ok(())
+        Ok(walk.is_resumed() && walk.end() == Some(End::BrokenOff))
     }
 
     /// One walk from a source that lies, to its end.
