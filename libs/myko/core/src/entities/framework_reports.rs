@@ -461,6 +461,7 @@ impl ReportHandler for GetInterruptedCommands {
 /// Says that an operator has dealt with interrupted commands. The health is no
 /// longer bad for them. Nothing that they wrote changes.
 #[myko_macros::myko_command(usize)]
+#[myko_scope(crate::entities::server::Server, write)]
 pub struct SeeInterruptedCommands {
     pub ids: Vec<Arc<str>>,
 }

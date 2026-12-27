@@ -336,8 +336,20 @@ fn macros_register_scopes_and_exact_generated_and_custom_operation_bindings() {
 
 /// Who may write the server's own row administers it.
 #[tokio::test]
-async fn only_who_may_write_the_server_can_say_that_its_notes_were_seen() -> TestResult {
-    for permitted in [false, true] {
+async fn only_who_may_write_the_server_can_say_that_something_was_seen() -> TestResult {
+    // This server has no store, and only who gets there hears of it.
+    let form_notes = ("SeeFormNotes", "types", "there is no store");
+    let interrupted = (
+        "SeeInterruptedCommands",
+        "ids",
+        "no store lists interrupted commands",
+    );
+    for (permitted, (command, field, reached)) in [
+        (false, form_notes),
+        (true, form_notes),
+        (false, interrupted),
+        (true, interrupted),
+    ] {
         let other = (
             scope("ScopeProject", EntityAction::Write),
             ScopeDecision::Allow,
@@ -347,14 +359,13 @@ async fn only_who_may_write_the_server_can_say_that_its_notes_were_seen() -> Tes
         let fixture = fixture(grants).await?;
         let mut socket = connect(&fixture).await?;
         let see = MykoMessage::Command(WrappedCommand {
-            command_id: "SeeFormNotes".into(),
-            command: json!({"types":["a/Note"], "tx":"see"}),
+            command_id: command.into(),
+            command: json!({field:["a/Note"], "tx":"see"}),
         });
         send(&mut socket, &see, false).await?;
         let answer = next(&mut socket).await?;
-        // This server has no store, and only who gets there hears of it.
         let expected = if permitted {
-            "there is no store"
+            reached
         } else {
             "permission denied"
         };
