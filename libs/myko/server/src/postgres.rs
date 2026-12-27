@@ -314,7 +314,8 @@ impl PostgresHistoryReplayProvider {
         Self {
             undo_list,
             config,
-            committed: Cell::new(None),
+            // Each value is an event of its own, for another row.
+            committed: Cell::new(None).no_coalesce(),
         }
     }
 
@@ -1985,6 +1986,34 @@ mod tests {
             committed.get(),
             Some(Arc::new(CommittedHistoryEvent { key, row_id: 42 }))
         );
+    }
+
+    #[test]
+    fn rows_that_were_committed_together_are_each_told() {
+        use myko::hyphae::{Signal, Watchable as _};
+
+        let provider = PostgresHistoryReplayProvider::new(PostgresConfig {
+            url: "postgres://test".to_string(),
+            table: "events".to_string(),
+            channel: "events_notify".to_string(),
+        });
+        let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = told.clone();
+        let _guard = provider.committed_history_event().subscribe(move |signal| {
+            if let Signal::Value(value) = signal
+                && let Some(event) = value.as_ref()
+                && let Ok(mut told) = into.lock()
+            {
+                told.push(event.row_id);
+            }
+        });
+        myko::hyphae::batch(|| {
+            for id in 1..=3 {
+                let row = format!("item-{id}");
+                provider.observe_committed(HistoryEntityKey::new("TestItem", row), id);
+            }
+        });
+        assert_eq!(told.lock().ok().as_deref(), Some(&vec![1, 2, 3]));
     }
 
     #[test]

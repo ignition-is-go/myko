@@ -24,7 +24,7 @@ impl Default for MemoryHistory {
     fn default() -> Self {
         Self {
             events: Mutex::default(),
-            committed: Cell::new(None),
+            committed: Cell::new(None).no_coalesce(),
         }
     }
 }
