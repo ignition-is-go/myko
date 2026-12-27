@@ -922,21 +922,17 @@ fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
     for content in [
         Content::Change(Box::new(change.clone())),
         Content::Statement(Box::new(grant)),
-        Content::Statement(Box::new(offer)),
     ] {
         let entry = w.mesh.forge_content(reader, w.project, &content)?;
         w.mesh.deliver(b, &entry)?;
         rests.push(entry.header().id());
     }
-    let offer = *rests.last().ok_or("the offer")?;
-    for named in [offer, stated.header().id()] {
-        change.by = ActsBy::Statement(named);
-        change.made_for = w.owner;
-        let content = Content::Change(Box::new(change.clone()));
-        let entry = w.mesh.forge_content(reader, w.project, &content)?;
-        w.mesh.deliver(b, &entry)?;
-        rests.push(entry.header().id());
-    }
+    change.by = ActsBy::Statement(stated.header().id());
+    change.made_for = w.owner;
+    let content = Content::Change(Box::new(change.clone()));
+    let entry = w.mesh.forge_content(reader, w.project, &content)?;
+    w.mesh.deliver(b, &entry)?;
+    rests.push(entry.header().id());
     // A sign-in that is stated under the other root, and names as its keys a
     // grant of this one. What it names is given to nobody who did not know it.
     let known = w.mesh.grant(a, w.project, reader, "b")?.header().id();
@@ -960,6 +956,23 @@ fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
         w.project,
         &Content::Change(Box::new(change.clone())),
     )?;
+    w.mesh.deliver(b, &entry)?;
+    rests.push(entry.header().id());
+    // A source gives nothing for what is not in its chain, and that would hide
+    // whatever this looks for.
+    for id in &rests {
+        let stands = w.mesh.node(b)?.standing_of(id)?;
+        assert!(stands.is_some_and(|stands| stands.in_chain), "{id}");
+    }
+    // The node keeps no such offer, so what follows it waits.
+    let offer = w
+        .mesh
+        .forge_content(reader, w.project, &Content::Statement(Box::new(offer)))?;
+    w.mesh.deliver(b, &offer)?;
+    rests.push(offer.header().id());
+    change.by = ActsBy::Statement(offer.header().id());
+    let content = Content::Change(Box::new(change.clone()));
+    let entry = w.mesh.forge_content(reader, w.project, &content)?;
     w.mesh.deliver(b, &entry)?;
     rests.push(entry.header().id());
     w.mesh.walk(a, b, w.project)?;
@@ -998,6 +1011,51 @@ fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
             assert_eq!(here, there);
         }
     }
+    Ok(())
+}
+
+/// A grant names a person, and their node writes under it. Who asks what the
+/// write rests on is given the grant and the founding together.
+#[test]
+fn a_source_gives_the_founding_of_whom_a_grant_names_with_what_they_wrote() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let (writer, person, founding) = person(&mut w)?;
+    assert_eq!(w.mesh.deliver(a, &founding)?, Verdict::Accepted);
+    let grant = Statement::Grant(Grant {
+        holder: Holder::Principal(person),
+        access: Access::Write,
+        scope: Scope::Root,
+        not_before: None,
+        not_after: None,
+    });
+    let grant = w.mesh.node_mut(a)?.state(w.project, grant)?;
+    let mut change = w
+        .mesh
+        .change(writer, person, relaxed("a", "title", b"x")?)?;
+    change.by = ActsBy::Grant {
+        grant: grant.header().id(),
+        list: ListVersion::FIRST,
+    };
+    let change = Content::Change(Box::new(change));
+    let written = w.mesh.forge_content(writer, w.project, &change)?;
+    assert_eq!(w.mesh.deliver(a, &written)?, Verdict::Accepted);
+
+    let key = w.mesh.node(b)?.key();
+    let ask = Ask::Named {
+        root: w.project,
+        parts: vec![Part::All],
+        places: false,
+        runs: Vec::new(),
+        lacks: Vec::new(),
+        rests: vec![written.header().id()],
+    };
+    let reply = w.mesh.node_mut(a)?.serve(&key, &ask.encode(), ROOM)?;
+    let Reply::Named { entries, .. } = Reply::decode(&reply)? else {
+        return Err("an answer about what was named".into());
+    };
+    let given: BTreeSet<_> = entries.into_iter().collect();
+    let rests = [grant, founding].map(|entry| Delivery::Full(entry).encode());
+    assert_eq!(given, BTreeSet::from(rests));
     Ok(())
 }
 

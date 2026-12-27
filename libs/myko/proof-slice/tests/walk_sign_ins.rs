@@ -40,6 +40,16 @@ fn is_whole(w: &World, who: Who, id: &EntryId) -> Outcome<bool> {
     Ok(record.is_some_and(|record| matches!(record.delivery(), Delivery::Full(_))))
 }
 
+/// Every entry that `who` holds whole, in the order in which it came.
+fn whole_of(w: &World, who: Who) -> Outcome<Vec<Entry>> {
+    let records = w.mesh.node(who)?.journal().records();
+    let whole = records.filter_map(|record| match record.delivery() {
+        Delivery::Full(entry) => Some(entry.clone()),
+        Delivery::Withheld(_) => None,
+    });
+    Ok(whole.collect())
+}
+
 /// The person of the browser signs out in it.
 fn sign_out(w: &World, session: &Session, home: Root) -> Outcome<Entry> {
     let id = session.statement.header().id();
@@ -601,6 +611,40 @@ fn a_header_in_a_chain_that_only_a_receipt_names_is_asked_about() -> Outcome {
     Ok(())
 }
 
+/// The node holds a sign-in and a header that its browser signed. The header is
+/// a gap while the sign-in stands. Once a voter ended that, no write of the
+/// browser counts that no receipt dates, so the chain is left out.
+#[test]
+fn a_header_of_a_browser_that_is_signed_out_is_left_out() -> Outcome {
+    for is_over in [false, true] {
+        let (mut w, [a, _, c]) = world()?;
+        let home = Root::Principal(w.owner);
+        let part = wants_one_note(&mut w, [a, c])?;
+        let session = w.mesh.session(a, w.owner, &[(home, note())])?;
+        let draft = relaxed("n", "title", b"t")?;
+        let written = w.mesh.session_write(&session, home, &draft)?;
+        assert_eq!(w.mesh.deliver(a, &written)?, Verdict::Accepted);
+        if is_over {
+            let id = session.statement.header().id();
+            let end = Removal::new(Removed::Statement(id), Vec::new()).ok_or("an end")?;
+            w.mesh.node_mut(a)?.state(home, Statement::Removal(end))?;
+        }
+        for entry in whole_of(&w, a)? {
+            if entry == written {
+                w.mesh.deliver_header(c, &entry)?;
+            } else {
+                w.mesh.deliver(c, &entry)?;
+            }
+        }
+        let list = w.mesh.node(c)?.list(home, &part)?;
+        let chain = written.header().chain();
+        let is_gap = |gap: &Gap| matches!(gap, Gap::Withheld { chain: of, .. } if *of == chain);
+        assert_eq!(list.gaps.iter().any(is_gap), !is_over, "{list:?}");
+        assert_eq!(list.left_out.contains(&chain), is_over, "{list:?}");
+    }
+    Ok(())
+}
+
 /// The same without a receipt. One browser wrote nothing that the node wants, so
 /// no source tells of its chain. The node was handed its header and its sign-in,
 /// and the keys of the provider as a header. A walk gives those keys last, for
@@ -613,16 +657,7 @@ fn a_header_of_a_browser_that_counts_at_the_end_of_a_walk_is_asked_about() -> Ou
     let part = wants_one_note(&mut w, [a, c])?;
     let other = write_in_a_browser(&mut w, a, "n")?;
     let wanted = write_in_a_browser(&mut w, a, "m")?;
-    let held: Vec<Entry> = w
-        .mesh
-        .node(a)?
-        .journal()
-        .records()
-        .filter_map(|record| match record.delivery() {
-            Delivery::Full(entry) => Some(entry.clone()),
-            Delivery::Withheld(_) => None,
-        })
-        .collect();
+    let held = whole_of(&w, a)?;
     for entry in &held {
         let is_keys = matches!(entry.open()?, Opened::Content(Content::Statement(statement))
             if matches!(*statement, Statement::IssuerKeys(_)));

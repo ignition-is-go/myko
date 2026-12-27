@@ -132,7 +132,7 @@ fn a_journal_that_is_gone_is_not_replaced_by_an_empty_one() {
 #[test]
 fn a_journal_of_an_older_layout_is_refused_by_name_and_left_as_it_was() {
     let folder = written("older-layout");
-    for older in 1..myko_journal_redb::LAYOUT {
+    for older in 1..=7 {
         let says = format!(
             "layout version {older}, and this build knows only {}",
             myko_journal_redb::LAYOUT

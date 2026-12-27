@@ -2098,6 +2098,9 @@ Rows S588 to S617 came when walks and sign-ins were joined. All 30 rules were br
 | S619 | myko-node | A source gives nothing for a sign-in that lies under another root than the entry | `a_source_does_not_tell_whom_it_knows_from_elsewhere` (`tests/walk_tells.rs`) |
 | S620 | myko-node | Only the node itself says which of its commands are stored in part | `a_browser_says_nothing_of_the_commands_of_a_node` (`tests/sessions.rs`) |
 | S621 | myko-node-store | A start passes over a removed row of another package | `a_start_goes_on_when_a_command_removed_a_row_of_another_package` (`node-store/tests/history.rs`) |
+| S622 | myko-node | A source gives the founding of a principal that a grant names, with a write made for it | `a_source_gives_the_founding_of_whom_a_grant_names_with_what_they_wrote` (`tests/walk_tells.rs`) |
+| S623 | myko-node | A header of a browser whose sign-in ended is left out, and is a gap before | `a_header_of_a_browser_that_is_signed_out_is_left_out` (`tests/walk_sign_ins.rs`) |
+| S624 | myko-journal-redb | A journal from before browser sign-in is refused by name | `a_journal_of_an_older_layout_is_refused_by_name_and_left_as_it_was` (`node-store/tests/refused_files.rs`) |
 
 These 34 rules were broken alone against the code after that, and each made a rule test in `tests/sessions.rs` fail (measured). Eight passed at first, and a test was added for each. The last row was found by a random history and not by a test.
 
