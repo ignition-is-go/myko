@@ -893,22 +893,23 @@ fn a_row_of_another_node_whose_type_got_another_name_is_told_until_it_is_gone() 
     let folder = folder("renamed-of-others");
     let mut two = Running::start(Build::Two);
     two.open(&folder);
-    two.set("Tag", &json!({ "id": "a", "label": "l" })).unwrap();
+    two.set("Sheet", &json!({ "id": "a", "body": "b" }))
+        .unwrap();
     two.close();
-    let ty = TypeName::new("fixture-notes", "Tag", 2);
-    common::others_write(&folder, &ty, &[("x", &[("label", "\"l\"")])]);
+    let ty = TypeName::new("fixture-notes", "Sheet", 2);
+    common::others_write(&folder, &ty, &[("x", &[("body", "\"b\"")])]);
     let mut three = Running::start(Build::Three);
     for _ in 0..3 {
         let found = three.open(&folder);
-        assert_eq!(found["rows"]["Tag"]["x"]["label"], "l");
-        assert_eq!(without_form(&found), ["fixture-notes/Tag"]);
+        assert_eq!(found["rows"]["Leaflet"]["x"]["body"], "b");
+        assert_eq!(without_form(&found), ["fixture-notes/Sheet"]);
         three.close();
     }
     three.open(&folder);
-    three.del("Tag", "x").unwrap();
+    three.del("Leaflet", "x").unwrap();
     three.close();
     let found = three.open(&folder);
-    assert_eq!(found["rows"]["Tag"].as_object().unwrap().len(), 1);
+    assert_eq!(found["rows"]["Leaflet"].as_object().unwrap().len(), 1);
     assert_eq!(found["not_known"], Value::Null, "{found}");
     three.close();
     std::fs::remove_dir_all(&folder).unwrap();
@@ -922,20 +923,20 @@ fn a_kept_row_whose_type_got_another_name_takes_no_write() {
     let mut two = Running::start(Build::Two);
     two.open(&folder);
     two.close();
-    let ty = TypeName::new("fixture-notes", "Draft", 2);
+    let ty = TypeName::new("fixture-notes", "Sheet", 2);
     let fields = [("body", "\"b\""), ("color", "\"red\"")];
     common::others_write(&folder, &ty, &[("x", &fields)]);
     let mut three = Running::start(Build::Three);
     for _ in 0..2 {
         let found = three.open(&folder);
-        assert_eq!(found["rows"]["Page"]["x"], Value::Null);
+        assert_eq!(found["rows"]["Leaflet"]["x"], Value::Null);
         let health = found["health"].as_str().unwrap();
-        assert!(health.contains("1 of fixture-notes/Draft ("), "{health}");
+        assert!(health.contains("1 of fixture-notes/Sheet ("), "{health}");
         let row = json!({ "id": "x", "body": "mine" });
-        let why = three.set("Page", &row).unwrap_err();
+        let why = three.set("Leaflet", &row).unwrap_err();
         assert!(why.contains("does not read exactly"), "{why}");
         let other = json!({ "id": "y", "body": "mine" });
-        three.set("Page", &other).unwrap();
+        three.set("Leaflet", &other).unwrap();
         three.close();
     }
     std::fs::remove_dir_all(&folder).unwrap();
@@ -950,18 +951,13 @@ fn rows_of_another_older_major_are_told_of_after_the_first_were_seen() {
     one.open(&folder);
     one.close();
     let theirs = |major: u32, id: &str| {
-        let ty = TypeName::new("fixture-notes", "Plain", major);
-        let place = "{\"x\":1,\"y\":null}";
-        common::others_write(
-            &folder,
-            &ty,
-            &[(id, &[("title", "\"t\""), ("place", place)])],
-        );
+        let ty = TypeName::new("fixture-notes", "Sheet", major);
+        common::others_write(&folder, &ty, &[(id, &[("body", "\"b\"")])]);
     };
     theirs(1, "x");
     let mut two = Running::start(Build::Two);
-    assert_eq!(without_form(&two.open(&folder)), ["fixture-notes/Plain"]);
-    let see = json!({ "do": "see", "type": "fixture-notes/Plain" });
+    assert_eq!(without_form(&two.open(&folder)), ["fixture-notes/Sheet"]);
+    let see = json!({ "do": "see", "type": "fixture-notes/Sheet" });
     two.ask(&see).unwrap();
     two.close();
     assert_eq!(two.open(&folder)["not_known"], Value::Null);
@@ -972,8 +968,8 @@ fn rows_of_another_older_major_are_told_of_after_the_first_were_seen() {
     two.close();
     let mut three = Running::start(Build::Three);
     let found = three.open(&folder);
-    assert_eq!(found["rows"]["Plain"].as_object().unwrap().len(), 2);
-    assert_eq!(without_form(&found), ["fixture-notes/Plain"]);
+    assert_eq!(found["rows"]["Leaflet"].as_object().unwrap().len(), 2);
+    assert_eq!(without_form(&found), ["fixture-notes/Sheet"]);
     three.close();
     std::fs::remove_dir_all(&folder).unwrap();
 }

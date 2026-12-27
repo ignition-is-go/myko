@@ -628,11 +628,19 @@ fn write_draft<T>(
 }
 
 /// Another node writes these rows of `ty`, each with its id, and the closed
-/// store in `folder` has them. It is another one for each major.
+/// store in `folder` has them. It is another one for each major. They are under
+/// a thing of the store's owner, so `ty` is of a root type.
 pub fn others_write(folder: &Path, ty: &TypeName, rows: &[(&str, &[(&str, &str)])]) {
     let key = Keypair::from_seed(&[u8::try_from(ty.major).unwrap() + 7; 32]);
     let build = || Build::opaque().reading(&ty.package, ty.major);
-    let (mut mine, root) = node_of(folder, build());
+    let (mut mine, private) = node_of(folder, build());
+    let Root::Principal(owner) = private else {
+        panic!("the private root is a principal");
+    };
+    let root = Root::Thing(mine.found_thing(owner, ty.clone()).unwrap().0);
+    if mine.level(&root, &ty.package) == LevelReading::Unrecorded {
+        raise(&mut mine, root, &ty.package, ty.major);
+    }
     let grant = mine
         .state(
             root,
@@ -647,15 +655,18 @@ pub fn others_write(folder: &Path, ty: &TypeName, rows: &[(&str, &[(&str, &str)]
         .unwrap();
     let journal = MemoryJournal::new();
     let mut other = Node::open(Identity::first(key), journal, build(), fixed_env()).unwrap();
-    other.want(root, []).unwrap();
-    let chain = ChainId::of(&mine.key(), &root);
-    let top = mine.journal().top(&chain).unwrap();
-    let mut at = Some(Sequence::FIRST);
-    while let Some(number) = at.filter(|at| Some(*at) <= top) {
-        for record in mine.journal().at(&chain, number).unwrap() {
-            other.receive(&record.delivery().encode()).unwrap();
+    // A thing is founded for a principal, so that one's root comes first.
+    for from in [private, root] {
+        other.want(from, []).unwrap();
+        let chain = ChainId::of(&mine.key(), &from);
+        let top = mine.journal().top(&chain).unwrap();
+        let mut at = Some(Sequence::FIRST);
+        while let Some(number) = at.filter(|at| Some(*at) <= top) {
+            for record in mine.journal().at(&chain, number).unwrap() {
+                other.receive(&record.delivery().encode()).unwrap();
+            }
+            at = number.next();
         }
-        at = number.next();
     }
     for (id, more) in rows {
         let id_text = format!("\"{id}\"");

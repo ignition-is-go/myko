@@ -53,7 +53,7 @@ use myko_auth::{
     AuthError, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Authorizer, Principal,
     PrincipalKind,
 };
-use myko_entry::{Content, Delivery, Opened, Subject, TypeName};
+use myko_entry::{Content, Delivery, NodeId, Opened, Signer as _, Subject, TypeName};
 use myko_journal::Journal as _;
 use myko_node::{Build, Verdict};
 use myko_node_store::{NodeStore, StoreOptions};
@@ -441,6 +441,8 @@ struct Life {
     /// The second node, and how many of its entries the store took.
     other: Other,
     others: u64,
+    /// How many of its entries change nothing here.
+    left_out: usize,
 }
 
 fn options() -> StoreOptions {
@@ -496,6 +498,7 @@ impl Life {
             kills: 0,
             other: Other::new(build()),
             others: 0,
+            left_out: 0,
         };
         life.open();
         life
@@ -644,15 +647,20 @@ impl Life {
         let entry = self.other.write(root, &ty, &id, &[("name", &quoted, seen)]);
         let verdicts = self.store().receive(vec![entry]).unwrap();
         assert!(matches!(verdicts[..], [Verdict::Accepted]), "{verdicts:?}");
-        after["name"] = Value::String(name);
-        self.diary.write(Written {
-            key,
-            after: Some(after),
-            tx: None,
-            user: None,
-            undo: false,
-        });
-        self.others += 1;
+        if key.0 == SharedRow::ENTITY_NAME_STATIC {
+            after["name"] = Value::String(name);
+            self.diary.write(Written {
+                key,
+                after: Some(after),
+                tx: None,
+                user: None,
+                undo: false,
+            });
+            self.others += 1;
+        } else {
+            // A local row has nothing from outside.
+            self.left_out += 1;
+        }
         self.flush();
         self.let_go(true);
         self.stored = self.diary.log.len();
@@ -849,7 +857,8 @@ impl Life {
         let closed = store.close();
         assert!(closed.is_ok() || !close, "{closed:?}");
         if closed.is_ok() {
-            assert_eq!(self.control.ids().len(), self.diary.log.len());
+            let stored = self.diary.log.len() + self.left_out;
+            assert_eq!(self.control.ids().len(), stored);
         }
         drop(store);
     }
@@ -946,6 +955,8 @@ impl Life {
         let journal = self.control.records();
         let mut changes: Vec<(String, String, String)> = Vec::new();
         let mut ends: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let own = NodeId::of_first_key(&common::key_of(&self.folder).public());
+        let shared: Arc<str> = SharedRow::ENTITY_NAME_STATIC.into();
         for (at, record) in other::in_order(&journal).iter().enumerate() {
             let Delivery::Full(entry) = record.delivery() else {
                 panic!("a whole entry");
@@ -954,6 +965,7 @@ impl Life {
                 Opened::Content(Content::Change(change)) => {
                     if let Subject::Entity(id) = &change.subject
                         && &*change.ty.package != myko_entry::CONTROL
+                        && (change.writer == own || change.ty.name == shared)
                     {
                         let user = change
                             .origin

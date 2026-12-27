@@ -50,6 +50,16 @@ pub struct Task {
     pub title: Option<String>,
 }
 
+/// As [`Task`], and shared, so another node can write rows of it.
+pub mod job {
+    use myko::{prelude::*, stored::as_is};
+
+    #[myko_item(shared(root), reads(1 = as_is))]
+    pub struct Job {
+        pub title: Option<String>,
+    }
+}
+
 pub mod step {
     use myko::prelude::*;
 
@@ -74,6 +84,9 @@ not released
 stored EditedRow
   id: string
   value: i64
+stored Job
+  id: string
+  title: string?
 stored Task
   id: string
   title: string?
@@ -82,7 +95,9 @@ stored TaskStep
   taskId: string
 
 at 1
-released before this file, sealed dcf04eda-52de-5096-b260-b83039882265
+released before this file, sealed 9a7a1e45-6d3c-59e2-9ffc-ad99940a9b53
+stored Job
+  id: string
 stored StoreNote
   body: string
   id: string
@@ -103,10 +118,15 @@ stored Task
 /// it. What the start logs is in `raise_logged.rs`. It then
 /// writes the row `id`.
 fn start(folder: &Path, id: &str) -> Start {
+    start_of(folder, "Task", id)
+}
+
+/// As [`start`], with the rows of `ty`.
+fn start_of(folder: &Path, ty: &str, id: &str) -> Start {
     let store = Arc::new(NodeStore::open_with(folder, StoreOptions::default()).unwrap());
     let server = MykoServer::builder().with_store(store.clone()).build();
     server.load_store().unwrap();
-    let rows = server.ctx().registry.get("Task");
+    let rows = server.ctx().registry.get(ty);
     let mut rows: Vec<_> = rows
         .into_iter()
         .flat_map(|all| all.snapshot())
@@ -116,7 +136,7 @@ fn start(folder: &Path, id: &str) -> Start {
     let health = store.persister().health().trouble();
     let not_known = store.persister().health().not_known();
     let row = json!({ "id": id, "title": "t" });
-    let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
+    let event = MEvent::set_from_value(ty, row, &store.host_id().to_string());
     store.persister().persist(event).unwrap();
     drop(server);
     store.close().unwrap();
@@ -204,11 +224,11 @@ fn a_raise_that_another_form_began_is_written_again() {
 fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
     let folder = common::folder("other-node");
     common::write_key(&folder);
-    start(&folder, "mine");
+    start_of(&folder, "Job", "mine");
     let title = ("title", "\"t\"");
     common::others_write(
         &folder,
-        &TypeName::new(PACKAGE, "Task", 2),
+        &TypeName::new(PACKAGE, "Job", 2),
         &[
             ("whole", &[title]),
             ("empty", &[title, ("color", "null")]),
@@ -219,22 +239,22 @@ fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
     let server = MykoServer::builder().with_store(store.clone()).build();
     // The load then asks for the rows again.
     let row = json!({ "id": "newer", "title": "mine" });
-    let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
+    let event = MEvent::set_from_value("Job", row, &store.host_id().to_string());
     store.persister().persist(event).unwrap();
     server.load_store().unwrap();
-    let rows = server.ctx().registry.get("Task").unwrap().snapshot();
+    let rows = server.ctx().registry.get("Job").unwrap().snapshot();
     let mut ids: Vec<_> = rows.into_iter().map(|(id, _)| id.to_string()).collect();
     ids.sort();
     assert_eq!(ids, ["empty", "mine", "newer", "whole"]);
     let told = store.persister().health().trouble().unwrap();
     // Which commands a crash interrupted is in the node's own chain.
     assert!(!told.contains("interrupted"), "{told}");
-    assert!(told.contains("1 of myko-node-store/Task"), "{told}");
+    assert!(told.contains("1 of myko-node-store/Job"), "{told}");
     assert!(told.contains("another node wrote it"), "{told}");
     assert!(told.contains("color"), "{told}");
     assert_eq!(store.persister().health().not_known(), None);
     let row = json!({ "id": "strange", "title": "mine" });
-    let event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
+    let event = MEvent::set_from_value("Job", row, &store.host_id().to_string());
     assert!(store.persister().persist(event).is_err());
     drop(server);
     store.close().unwrap();
@@ -246,13 +266,13 @@ fn a_row_of_another_node_that_would_lose_a_value_is_kept() {
 #[test]
 fn a_kept_row_of_another_node_is_not_told_of_as_served() {
     let folder = common::founded_at("other-kept", 1);
-    let ty = TypeName::new(PACKAGE, "Task", 1);
+    let ty = TypeName::new(PACKAGE, "Job", 1);
     common::others_write(&folder, &ty, &[("strange", &[("color", "\"red\"")])]);
     for _ in 0..2 {
-        let found = start(&folder, "mine");
+        let found = start_of(&folder, "Job", "mine");
         assert!(!found.rows.contains(&"strange".to_owned()));
         let told = found.health.unwrap();
-        assert!(told.contains("1 of myko-node-store/Task"), "{told}");
+        assert!(told.contains("1 of myko-node-store/Job"), "{told}");
         assert_eq!(found.not_known, None);
     }
     std::fs::remove_dir_all(&folder).unwrap();
@@ -264,27 +284,27 @@ fn a_kept_row_of_another_node_is_not_told_of_as_served() {
 #[test]
 fn a_row_that_another_node_wrote_at_an_older_major_is_told_until_it_is_gone() {
     let folder = common::founded_at("other-older", 1);
-    let ty = TypeName::new(PACKAGE, "Task", 1);
+    let ty = TypeName::new(PACKAGE, "Job", 1);
     common::others_write(&folder, &ty, &[("theirs", &[])]);
     // Its row at the new major adds nothing to that.
     for id in ["mine", "other"] {
-        let found = start(&folder, id);
+        let found = start_of(&folder, "Job", id);
         assert_eq!(found.health, None);
         let told = found.not_known.unwrap();
-        assert!(told.contains("wrote them: myko-node-store/Task."), "{told}");
+        assert!(told.contains("wrote them: myko-node-store/Job."), "{told}");
     }
     assert_eq!(level(&folder), myko_node::LevelReading::At(2));
-    remove(&folder, "theirs");
-    let found = start(&folder, "mine");
+    remove(&folder, "Job", "theirs");
+    let found = start_of(&folder, "Job", "mine");
     assert_eq!(found.rows, ["mine", "other"]);
     assert_eq!((found.health, found.not_known), (None, None));
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-fn remove(folder: &Path, id: &str) {
+fn remove(folder: &Path, ty: &str, id: &str) {
     let store = NodeStore::open_with(folder, StoreOptions::default()).unwrap();
     let row = json!({ "id": id });
-    let mut event = MEvent::set_from_value("Task", row, &store.host_id().to_string());
+    let mut event = MEvent::set_from_value(ty, row, &store.host_id().to_string());
     event.change_type = MEventType::DEL;
     store.persister().persist(event).unwrap();
     store.close().unwrap();
@@ -301,9 +321,9 @@ fn what_is_not_known_is_told_until_the_last_such_row_is_gone() {
             common::write_row(&folder, &ty, id, &[("id", &format!("\"{id}\""))]);
         }
         assert!(start(&folder, "new").not_known.is_some());
-        remove(&folder, "old");
+        remove(&folder, "Task", "old");
         assert!(start(&folder, "new").not_known.is_some(), "one is left");
-        remove(&folder, "older");
+        remove(&folder, "Task", "older");
         for _ in 0..2 {
             let found = start(&folder, "new");
             assert_eq!((found.rows, found.not_known), (vec!["new".into()], None));
@@ -501,12 +521,15 @@ fn a_store_that_a_later_build_changed_is_refused_in_plain_words() {
     };
     let why = why.to_string();
     for part in [
-        "myko-node-store 99.0.0 opened",
+        "a newer build wrote this store",
+        "it is myko-node-store 99.0.0",
+        "format 3",
         "nothing is lost",
         "the copy of the folder",
     ] {
         assert!(why.contains(part), "{part}: {why}");
     }
+    assert_eq!(why.matches("99.0.0").count(), 1, "{why}");
     assert_eq!(notes_of(&folder), before);
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -983,8 +1006,8 @@ fn a_start_after_an_interrupted_delete_keeps_the_children_of_a_row_that_does_not
 #[test]
 fn an_interrupted_delete_beside_rows_of_another_node_stops_nothing_of_a_start() {
     let folder = cut_delete("cut-others");
-    let ty = TypeName::new(PACKAGE, "Task", 2);
+    let ty = TypeName::new(PACKAGE, "Job", 2);
     common::others_write(&folder, &ty, &[("theirs", &[("title", "\"t\"")])]);
-    assert_eq!(relate(&folder, &[]), [vec!["theirs".to_owned()], vec![]]);
+    assert_eq!(relate(&folder, &[]), [NOBODY, NOBODY]);
     std::fs::remove_dir_all(&folder).unwrap();
 }

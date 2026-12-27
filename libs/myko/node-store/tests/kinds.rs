@@ -16,7 +16,7 @@ mod common;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::Duration,
 };
 
@@ -622,6 +622,11 @@ fn name_of_draft(ctx: &MykoServerContext, id: &str) -> Option<String> {
     row.map(|row| row.name.clone())
 }
 
+fn name_of_step(ctx: &MykoServerContext, id: &str) -> Option<String> {
+    let row = ctx.entity_snapshot::<Step>(&StepId::from(id));
+    row.map(|row| row.name.clone())
+}
+
 fn name_of_plan(ctx: &MykoServerContext, id: &str) -> Option<String> {
     let row = ctx.entity_snapshot::<Plan>(&PlanId::from(id));
     row.map(|row| row.name.clone())
@@ -635,6 +640,64 @@ fn run(ctx: &Arc<MykoServerContext>, tx: &str, work: impl FnOnce(&CommandContext
     unstored.wait().unwrap();
 }
 
+const NO_WAIT: StoreOptions = StoreOptions {
+    max_pending: None,
+    retry_delay: Duration::from_millis(5),
+    flush_limit: Some(Duration::from_secs(60)),
+    stall_limit: None,
+    raise_logged_every: None,
+    gap: Duration::ZERO,
+};
+
+/// Commands that a crash cut are told in the order in which they began. One
+/// that went on under another root later did not begin there.
+#[test]
+fn a_cut_command_is_told_from_its_first_statement() {
+    let (store, disk, path) = held::open("kinds-cut-order", NO_WAIT);
+    let server = MykoServer::builder().with_store(store.clone()).build();
+    server.load_store().unwrap();
+    let ctx = Arc::new(server.ctx());
+    let mut cut = None;
+    run(&ctx, "first", |one| {
+        one.emit_set(&draft("a", "n")).unwrap();
+        store.flush().unwrap();
+        let (is_stored, stored) = mpsc::channel();
+        let (go_on, waits) = mpsc::channel::<()>();
+        let (server, held) = (&ctx, &store);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                run(server, "second", |two| {
+                    two.emit_set(&draft("b", "n")).unwrap();
+                    held.flush().unwrap();
+                    is_stored.send(()).unwrap();
+                    waits.recv().unwrap();
+                });
+            });
+            stored.recv().unwrap();
+            one.emit_set(&plan("p", "n")).unwrap();
+            store.flush().unwrap();
+            cut = Some(disk.records());
+            go_on.send(()).unwrap();
+        });
+    });
+    drop((ctx, server));
+    store.close().unwrap();
+    drop(store);
+    disk.put_journal(cut.unwrap());
+    std::fs::remove_file(path.join("history.redb")).unwrap();
+    let store = held::open_again(&disk, &path, NO_WAIT);
+    let server = MykoServer::builder().with_store(store.clone()).build();
+    server.load_store().unwrap();
+    let listed = server.ctx().interrupted_commands();
+    let listed: Vec<_> = listed
+        .iter()
+        .map(|command| (&*command.transaction_id, command.rows.len()))
+        .collect();
+    assert_eq!(listed, [("first", 2), ("second", 1)]);
+    drop(server);
+    held::close(store, &path);
+}
+
 /// A command wrote under the private root and under a thing, and a crash cut
 /// it. It is one interrupted command with its rows of both roots, and one
 /// undo takes all of it back. An entry of another node that came between its
@@ -642,14 +705,6 @@ fn run(ctx: &Arc<MykoServerContext>, tx: &str, work: impl FnOnce(&CommandContext
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
-    const NO_WAIT: StoreOptions = StoreOptions {
-        max_pending: None,
-        retry_delay: Duration::from_millis(5),
-        flush_limit: Some(Duration::from_secs(60)),
-        stall_limit: None,
-        raise_logged_every: None,
-        gap: Duration::ZERO,
-    };
     let serve = |store: &Arc<NodeStore>| {
         let server = MykoServer::builder().with_store(store.clone()).build();
         server.load_store().unwrap();
@@ -664,7 +719,7 @@ fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
     run(&ctx, "t0", |run| {
         run.emit_set(&plan("p", "one")).unwrap();
         run.emit_set(&draft("d", "one")).unwrap();
-        run.emit_set(&draft("e", "one")).unwrap();
+        run.emit_set(&step("e", "p", "one")).unwrap();
     });
     drop((ctx, server));
     store.close().unwrap();
@@ -677,7 +732,9 @@ fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
     let store = held::open_again(&disk, &path, NO_WAIT);
     let (server, ctx) = serve(&store);
     // A transaction of its own, which the other node writes over.
-    run(&ctx, "te", |run| run.emit_set(&draft("e", "mine")).unwrap());
+    run(&ctx, "te", |run| {
+        run.emit_set(&step("e", "p", "mine")).unwrap();
+    });
     let mut cut = None;
     run(&ctx, "t1", |run| {
         // Both are stored before the store says that the command began, so
@@ -689,12 +746,12 @@ fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
         let records = disk.records();
         second.hear(&records);
         let ordered = other::in_order(&records);
-        let root = other::root_of(&records, &ordered, "Draft", "e").unwrap();
-        let seen = other::current(&ordered, "Draft", "e", "name");
+        let root = other::root_of(&records, &ordered, "Step", "e").unwrap();
+        let seen = other::current(&ordered, "Step", "e", "name");
         // The value that the row has, so that only the place of the entry
         // in the order says that it came later.
         let fields = [("name", "\"mine\"", seen)];
-        let entry = second.write(root, &type_here("Draft"), "e", &fields);
+        let entry = second.write(root, &type_here("Step"), "e", &fields);
         let verdicts = store.receive(vec![entry]).unwrap();
         assert!(matches!(verdicts[..], [Verdict::Accepted]), "{verdicts:?}");
         store.flush().unwrap();
@@ -712,7 +769,7 @@ fn a_command_over_two_roots_that_a_crash_cuts_is_one_command_and_one_undo() {
         [
             name_of_draft(ctx, "d"),
             name_of_plan(ctx, "p"),
-            name_of_draft(ctx, "e"),
+            name_of_step(ctx, "e"),
         ]
     };
     let some = |names: [&str; 3]| names.map(|name| Some(name.to_owned()));

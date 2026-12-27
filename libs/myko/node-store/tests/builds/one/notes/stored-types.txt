@@ -5,7 +5,7 @@
 major 1
 
 at 1
-released before this file, sealed f114c124-e5ed-5171-a566-1864cd962536
+released before this file, sealed 730122b7-068d-53a6-9c61-1ca60eb4f54a
 stored Draft
   body: string
   id: string
@@ -20,6 +20,9 @@ stored Ranked
   id: string
   note: string
   rank: i64
+stored Sheet
+  body: string
+  id: string
 stored Tag
   id: string
   label: string

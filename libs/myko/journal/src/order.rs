@@ -927,6 +927,40 @@ mod tests {
         }
     }
 
+    /// Another node's entries can come in any order of their numbers.
+    #[test]
+    fn entries_in_any_order_of_their_numbers_keep_the_order_they_came_in() {
+        const EACH: usize = 40;
+        let chains = [1, 2].map(|seed| chain_of(seed, EACH).unwrap());
+        // Backwards, then the even before the odd ones, then with the least
+        // number in the middle.
+        let orders: [Vec<usize>; 3] = [
+            (0..EACH).rev().collect(),
+            (0..EACH).step_by(2).chain((1..EACH).step_by(2)).collect(),
+            (EACH / 2..EACH).chain(0..EACH / 2).collect(),
+        ];
+        for numbers in orders {
+            for size in [1, 7, EACH * 2] {
+                let records: Vec<Record> = numbers
+                    .iter()
+                    .flat_map(|at| chains.iter().map(|chain| chain[*at].0.clone()))
+                    .map(|mut record| {
+                        record.shelf = Shelf::Quarantined;
+                        record
+                    })
+                    .collect();
+                let expected: Vec<_> = records.iter().map(|it| it.header().id()).collect();
+                let mut journal = opened(MemoryJournal::new());
+                for batch in records.chunks(size) {
+                    journal.commit(batch.to_vec()).unwrap();
+                }
+                assert_eq!(order(&journal), expected);
+                let again = opened(journal.into_inner());
+                assert_eq!(order(&again), expected);
+            }
+        }
+    }
+
     #[test]
     fn a_journal_that_is_opened_again_after_a_failed_commit_gives_the_same_positions() {
         for failure in [Failure::Nothing, Failure::Everything] {

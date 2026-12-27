@@ -56,3 +56,13 @@ pub mod tag {
         pub label: String,
     }
 }
+
+/// It is shared, so another node can write rows of it.
+pub mod sheet {
+    use super::*;
+
+    #[myko_item(shared(root), undoable)]
+    pub struct Sheet {
+        pub body: String,
+    }
+}

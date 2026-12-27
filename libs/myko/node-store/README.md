@@ -59,7 +59,39 @@ A row keeps its root for good, also once it is removed. So:
 - A row of a shared type that an earlier build stored under the private root
   stays there, and so does what is written below it. `Status::not_shared`
   counts these rows.
+- A write below a parent that is removed is refused. Write the parent again
+  first.
+- Every row whose removal can remove a shared row is shared and under the same
+  root. The build refuses a relation that leads elsewhere by its types. Where
+  only the rows can tell, the write is refused. An edge can name any row with an
+  end that retains or restricts.
+- `ensure_for` makes a shared row for each combination that is under one root,
+  where this node may write. A local row is made for every combination.
 - The store writes nothing under a root that another principal owns.
+
+### What other nodes wrote
+
+The store keeps every entry that the node takes, and hands it on as it is. Which
+ones are a change of a row here is one rule, in `counts.rs`. An entry counts when
+all of this holds:
+
+- The node accepted it.
+- It is under a shared root, or this node wrote it.
+- Its type is shared, and its root is one that the type may live under.
+- It gives the row the id that it is written under.
+- The parent that it names is under the same root.
+- That root is the home of the row, which is the root of the first change of the
+  row that passes the lines above, in the order in which this node stored them.
+
+Rows, history, undo and the feed show what counts and nothing else.
+`Status::outside` counts the rest by its reason. So nothing that another node
+sends changes a local row, among them every permission, or is in the way of its
+undo. Nothing that is received can stop a start either.
+
+An entry can come to count long after it was stored, when its evidence arrives.
+A server shows such a change after its next start. The home of a row can move
+then to a root with an earlier change. What was written here under the later root
+stays in the journal and does not count.
 
 A command that writes under several roots is one command. Its entries reach the
 disk in one commit, a crash shows it as one interrupted command, and one undo
@@ -193,8 +225,9 @@ when it came after the last one.
 "After" is the order in which this node stored its entries, of every root and
 of every node. The journal keeps that order with the entries, so an index that
 is made again says the same. An undo takes back what its person wrote through
-this node. What another node wrote is in nobody's history here, and is in the
-way of an undo when this node stored it later, also when the value is the same.
+this node. What another node wrote is nobody's transaction here. When it counts and this
+node stored it later, it is in the way of an undo, also when the value is the
+same.
 
 When the right that a change was written under is withdrawn, the change is no
 part of the history. It is in the way of no undo, and no undo puts its value

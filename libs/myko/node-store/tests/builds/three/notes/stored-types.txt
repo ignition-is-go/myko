@@ -5,9 +5,13 @@
 major 3
 
 at 3
-released in 3.0.0, sealed de5803ae-e62e-55aa-9134-156394718099
+released in 3.0.0, sealed 78a8971d-bac7-52af-8f80-f2fc0c491aa6
 gone Dropped
 gone Tag
+stored Leaflet
+  was Sheet
+  body: string
+  id: string
 stored Page
   was Draft
   body: string
@@ -24,7 +28,7 @@ type Unit enum
   Steps: nothing
 
 at 2
-released in 2.0.0, sealed 4c47af66-25d1-5cc2-acaa-e28f0085d139
+released in 2.0.0, sealed 5faa626f-ac1c-5249-8af6-f3a51bfb0f90
 stored Draft
   body: string
   id: string
@@ -35,7 +39,7 @@ stored Ranked
   rank: string
 
 at 1
-released before this file, sealed f114c124-e5ed-5171-a566-1864cd962536
+released before this file, sealed 730122b7-068d-53a6-9c61-1ca60eb4f54a
 stored Draft
   body: string
   id: string
@@ -50,6 +54,9 @@ stored Ranked
   id: string
   note: string
   rank: i64
+stored Sheet
+  body: string
+  id: string
 stored Tag
   id: string
   label: string

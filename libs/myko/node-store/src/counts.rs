@@ -11,6 +11,7 @@
 //! | It is under a thing, or this node wrote it. | [`Reason::Private`] |
 //! | This build has its type, under the name it has now or an earlier one. | [`Reason::NoType`] |
 //! | The type is shared. | [`Reason::NotShared`] |
+//! | It gives the row the id that it is written under. | [`Reason::OtherId`] |
 //! | The thing is of the root type that the type is under. | [`Reason::OtherThing`] |
 //! | The parent that it names is under the same root. | [`Reason::Parent`] |
 //! | Its root is the home of the row. | [`Reason::Elsewhere`] |
@@ -41,6 +42,7 @@
 //! home of a row before a write has its place.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
@@ -61,6 +63,7 @@ pub enum Reason {
     Private,
     NoType,
     NotShared,
+    OtherId,
     OtherThing,
     Parent,
     Elsewhere,
@@ -74,6 +77,7 @@ impl Reason {
             Self::Private => "another node wrote it under the private root",
             Self::NoType => "this build does not have its type",
             Self::NotShared => "its type is not shared",
+            Self::OtherId => "it gives the row the id of another",
             Self::OtherThing => "its root is of another type",
             Self::Parent => "the parent that it names is not under its root",
             Self::Elsewhere => "the row is under another root",
@@ -106,6 +110,9 @@ pub struct Said {
     pub ty: TypeName,
     /// `None` for an edge, which is no row of a server.
     pub id: Option<Arc<str>>,
+    /// Whether it sets the field with the id to anything else than the id. The
+    /// server would show it as the row with that id.
+    pub names_another: bool,
     pub parent: Parent,
 }
 
@@ -385,6 +392,9 @@ impl Counts {
         let Some(shared) = known.shared else {
             return Some(Reason::NotShared);
         };
+        if said.names_another {
+            return Some(Reason::OtherId);
+        }
         let ty = thing.and_then(|thing| thing.ty.as_deref());
         if ty != Some(shared.root) {
             return Some(Reason::OtherThing);
@@ -580,6 +590,9 @@ impl Counts {
             is_accepted: true,
             removes: change.removes(),
             ty: ty.clone(),
+            names_another: change
+                .sets(ID)
+                .is_some_and(|value| is_other(value, change.subject())),
             id: id_of(change.subject()),
             parent: field
                 .and_then(|field| change.sets(field))
@@ -601,16 +614,16 @@ impl Counts {
             return None;
         };
         let field = self.parent_field(&change.ty);
-        let parent = match (&change.edit, field) {
-            (Edit::Fields(edits), Some(field)) => edits
+        let sets = |field: &str| match &change.edit {
+            Edit::Fields(edits) => edits
                 .edits()
                 .iter()
                 .find(|edit| *edit.field == *field)
-                .map_or(Parent::Unsaid, |edit| {
-                    parent_in(edit.value.as_ref().map(myko_entry::Payload::as_bytes))
-                }),
-            _ => Parent::Unsaid,
+                .map(|edit| edit.value.as_ref().map(myko_entry::Payload::as_bytes)),
+            Edit::Remove(_) => None,
         };
+        let parent = field.and_then(sets).map_or(Parent::Unsaid, parent_in);
+        let names_another = sets(ID).is_some_and(|value| is_other(value, &change.subject));
         Some(Said {
             entry: record.header().id(),
             at,
@@ -619,6 +632,7 @@ impl Counts {
             is_accepted: record.shelf == Shelf::Accepted,
             removes: matches!(change.edit, Edit::Remove(_)),
             id: id_of(&change.subject),
+            names_another,
             ty: change.ty,
             parent,
         })
@@ -638,6 +652,19 @@ fn reason(passes: bool, home: Option<u32>, root: u32) -> Option<Reason> {
     } else {
         None
     }
+}
+
+/// The field that holds the id of a row.
+const ID: &str = "id";
+
+/// Whether `value` is not the id of `subject`.
+fn is_other(value: Option<&[u8]>, subject: &Subject) -> bool {
+    let Subject::Entity(id) = subject else {
+        return false;
+    };
+    value
+        .and_then(|value| serde_json::from_slice::<Cow<'_, str>>(value).ok())
+        .is_none_or(|named| *named != **id)
 }
 
 fn id_of(subject: &Subject) -> Option<Arc<str>> {

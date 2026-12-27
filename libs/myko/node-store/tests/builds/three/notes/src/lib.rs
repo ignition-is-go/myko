@@ -1,5 +1,5 @@
-//! `Ranked` holds types of its own, `Dropped` is gone, `Draft` is `Page`, and
-//! another crate has `Tag`.
+//! `Ranked` holds types of its own, `Dropped` is gone, `Draft` is `Page`,
+//! `Sheet` is `Leaflet`, and another crate has `Tag`.
 
 use myko::{myko_subtype, prelude::*, stored::as_is};
 use serde_json::{Value, json};
@@ -87,5 +87,15 @@ fn pinned_or_not(field: &str, value: Value) -> Option<Value> {
     match field {
         "pinned" => Some(value.as_bool().unwrap_or_default().into()),
         _ => Some(value),
+    }
+}
+
+/// It is shared, so another node can write rows of it.
+pub mod leaflet {
+    use super::*;
+
+    #[myko_item(shared(root), undoable, was("Sheet"))]
+    pub struct Leaflet {
+        pub body: String,
     }
 }
