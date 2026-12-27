@@ -1754,7 +1754,7 @@ where
             }
             let stores = query_cell_ctx.take_stores();
             return Ok(super::readable::readable_output(
-                built,
+                &built,
                 entity_type,
                 &read,
                 &registry,

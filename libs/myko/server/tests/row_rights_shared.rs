@@ -7,14 +7,17 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
-    clippy::significant_drop_tightening
+    clippy::significant_drop_tightening,
+    clippy::arithmetic_side_effects,
+    clippy::string_slice
 )]
 
 mod row_rights_model;
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Barrier, Weak},
+    sync::{Arc, Barrier, Condvar, Mutex, Weak, mpsc},
+    time::Duration,
 };
 
 use myko::{
@@ -26,7 +29,7 @@ use myko::{
     report::ReportContext,
     server::MykoServerContext,
 };
-use myko_auth::Access;
+use myko_auth::{Access, Capability, EntityAction, EntityScope, ResourceRef, SubjectRef, Who};
 use myko_server::MykoServer;
 use row_rights_model::{
     doc::{GetAllVrDocs, GetVrDocsByIds, GetVrDocsByQuery, VrDocId, VrDocQuery},
@@ -226,7 +229,7 @@ fn what_is_shared_is_never_older_than_the_policy_the_parent_and_the_row() {
                 together.wait();
                 for step in 0..6 {
                     let text = format!("{round}.{step}");
-                    let rows: Vec<_> = (0..1 + rng.below(DOCS))
+                    let rows: Vec<_> = (0..=rng.below(DOCS))
                         .map(|n| doc(n, rng.below(DIRS), rng.below(3) == 0, &text))
                         .collect();
                     if step % 3 == 2 {
@@ -309,4 +312,106 @@ fn a_deleted_row_is_not_kept_for_its_verdict() {
     Domain::root().flush();
     check(&ctx, &held, "r", &grants, "at rest");
     assert!(row.upgrade().is_none(), "the row is still held");
+}
+
+mod slip {
+    use super::row_rights_model::dir::{VrDir, VrDirId};
+    use myko::prelude::*;
+    /// A row whose rule can take as long as a test wants.
+    #[myko_item(row_rule = super::slip_rule)]
+    pub struct ShSlip {
+        #[belongs_to(VrDir)]
+        pub dir_id: VrDirId,
+        pub text: String,
+    }
+}
+use slip::{GetShSlipsByIds, ShSlip};
+
+const SLOW: &str = "slow";
+
+/// Whether the rule of [`SLOW`] is at the slip `a`, and whether it may end.
+static AT: (Mutex<(bool, bool)>, Condvar) = (Mutex::new((false, false)), Condvar::new());
+
+fn slip_rule(row: &ShSlip, _: EntityAction, who: &Who) -> bool {
+    if &*who.principal == SLOW && row.text == "wait" {
+        let mut at = AT.0.lock().unwrap();
+        at.0 = true;
+        AT.1.notify_all();
+        let _at = AT.1.wait_while(at, |at| !at.1).unwrap();
+    }
+    true
+}
+
+fn slip(id: &str, text: &str) -> ShSlip {
+    ShSlip {
+        id: id.into(),
+        dir_id: "d0".into(),
+        text: text.into(),
+    }
+}
+
+fn reads_slips(ctx: &MykoServerContext, who: &str) -> ReportContext {
+    let read = Capability::new(vec![EntityScope {
+        entity_type: "ShSlip",
+        action: EntityAction::Read,
+    }]);
+    let team = ResourceRef {
+        entity_type: "VrTeam",
+        id: "t0".into(),
+    };
+    let access = Access::compile(
+        Who {
+            principal: who.to_owned().into(),
+            roles: Arc::from([]),
+        },
+        [],
+        [(team, SubjectRef::Principal(who.to_owned().into()), read)],
+    );
+    context_under(ctx, who, Arc::new(Moving::new(access)))
+}
+
+/// The rule of one reader runs and does not end. No lock that others need is
+/// held for it: another reader opens the same row, the same reader opens
+/// another one, and a write of that one reaches both.
+#[test]
+fn a_rule_that_takes_long_holds_up_nobody_else() {
+    let _alone = alone();
+    let (_server, ctx) = world();
+    ctx.set(&slip("a", "wait")).unwrap();
+    ctx.set(&slip("b", "0")).unwrap();
+    Domain::root().flush();
+    let by_id = |id: &str| GetShSlipsByIds {
+        ids: vec![id.into()],
+    };
+    let texts = |map: &FilteredCellMap| -> Vec<serde_json::Value> {
+        let rows = map.snapshot();
+        rows.iter()
+            .map(|(_, row)| row.to_value()["text"].clone())
+            .collect()
+    };
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| texts(&reads_slips(&ctx, SLOW).query_map_untyped(by_id("a"))));
+        let at = AT.0.lock().unwrap();
+        drop(AT.1.wait_while(at, |at| !at.0).unwrap());
+        let (done, others) = mpsc::channel();
+        scope.spawn(|| {
+            let done = done;
+            let other = reads_slips(&ctx, "other");
+            let (a, b) = (
+                other.query_map_untyped(by_id("a")),
+                other.query_map_untyped(by_id("b")),
+            );
+            let same = reads_slips(&ctx, SLOW).query_map_untyped(by_id("b"));
+            ctx.set(&slip("b", "1")).unwrap();
+            let _ = done.send([texts(&a), texts(&b), texts(&same)]);
+        });
+        let got = others.recv_timeout(Duration::from_secs(20));
+        AT.0.lock().unwrap().1 = true;
+        AT.1.notify_all();
+        assert_eq!(
+            got.expect("they waited for the rule"),
+            [["wait"], ["1"], ["1"]]
+        );
+        assert_eq!(waits.join().unwrap(), ["wait"]);
+    });
 }

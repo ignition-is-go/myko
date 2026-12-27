@@ -295,7 +295,7 @@ pub(super) fn readable_store(
 ///
 /// The answer keeps `stores`, which were made for the build.
 pub(super) fn readable_output(
-    built: FilteredCellMap,
+    built: &FilteredCellMap,
     entity_type: &str,
     read: &ReadAccess,
     registry: &Arc<StoreRegistry>,
@@ -310,7 +310,7 @@ pub(super) fn readable_output(
         told: Told::Changes,
         every_time: rows.outside,
     };
-    let out = gate(&built, follows, move |id, row| {
+    let out = gate(built, follows, move |id, row| {
         rows.judge_made(id, row, &marks)
     });
     if !stores.is_empty() {

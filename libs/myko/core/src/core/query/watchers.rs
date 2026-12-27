@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
-use hyphae::{CellMap, MapDiff, Materialize, Signal, SubscriptionGuard, Watchable, WeakCellMap};
+use hyphae::{MapDiff, Materialize, Signal, SubscriptionGuard, Watchable, WeakCellMap};
 use myko_auth::{Access, EntityAction};
 
 use super::{ReadAccess, ReadPartition};
@@ -127,6 +127,27 @@ struct Held {
     last: u64,
 }
 
+/// An answer to tell, and the rows to tell it of.
+type ToldOf = (Arc<dyn Answer>, Vec<Arc<str>>);
+
+impl Held {
+    /// The answers that hold one of `rows` and are told when it changed, or
+    /// when it `moved`, each with those that it holds.
+    fn to_tell(&self, rows: &[Arc<str>], moved: bool) -> Vec<ToldOf> {
+        let mut of = HashMap::<AnswerId, Vec<Arc<str>>, ahash::RandomState>::default();
+        for row in rows {
+            if let Some(holders) = self.by_row.get(row) {
+                holders.for_each_told(moved, |answer| {
+                    of.entry(answer).or_default().push(row.clone());
+                });
+            }
+        }
+        of.into_iter()
+            .filter_map(|(answer, rows)| Some((self.answers.get(&answer)?.1.upgrade()?, rows)))
+            .collect()
+    }
+}
+
 /// The rows of one entity type and the answers of one registry that hold
 /// them.
 pub(super) struct Watchers {
@@ -208,38 +229,8 @@ impl Watchers {
     /// Have the answers that hold one of `rows` look at it. No lock is held
     /// while they look.
     fn tell(&self, rows: &[Arc<str>], moved: bool) {
-        if let [row] = rows {
-            let told: Vec<_> = {
-                let held = lock(&self.held);
-                let Some(holders) = held.by_row.get(row) else {
-                    return;
-                };
-                let mut told = Vec::new();
-                holders.for_each_told(moved, |answer| {
-                    told.extend(held.answers.get(&answer).and_then(|(_, to)| to.upgrade()));
-                });
-                told
-            };
-            for answer in told {
-                answer.look_at(rows);
-            }
-            return;
-        }
-        let mut of = HashMap::<AnswerId, Vec<Arc<str>>, ahash::RandomState>::default();
-        let told: Vec<_> = {
-            let held = lock(&self.held);
-            for row in rows {
-                let Some(holders) = held.by_row.get(row) else {
-                    continue;
-                };
-                holders.for_each_told(moved, |answer| {
-                    of.entry(answer).or_default().push(row.clone());
-                });
-            }
-            of.into_iter()
-                .filter_map(|(answer, rows)| Some((held.answers.get(&answer)?.1.upgrade()?, rows)))
-                .collect()
-        };
+        // Its own statement, so that the lock is let go before the first look.
+        let told = lock(&self.held).to_tell(rows, moved);
         for (answer, rows) in told {
             answer.look_at(&rows);
         }
@@ -360,8 +351,10 @@ pub(super) struct Reader {
     access: Arc<Access>,
     verdicts: Mutex<Verdicts>,
     /// The rows that the caller may read, while a build uses them.
-    store: Mutex<Option<WeakCellMap<Arc<str>, Arc<dyn AnyItem>>>>,
+    store: Mutex<Option<WeakStore>>,
 }
+
+type WeakStore = WeakCellMap<Arc<str>, Arc<dyn AnyItem>>;
 
 /// What was decided since the stores last changed.
 #[derive(Default)]
@@ -372,6 +365,24 @@ struct Verdicts {
     /// Each with the very row and place that it is about, and good for no
     /// other.
     by_id: HashMap<Arc<str>, (Placed, bool), ahash::RandomState>,
+}
+
+impl Verdicts {
+    /// Keep `verdict` on row `id`, from a read at `stamp`, unless later ones
+    /// are kept. Returns those from before it.
+    fn keep(&mut self, id: &Arc<str>, verdict: (Placed, bool), stamp: u64) -> Self {
+        let mut old = Self::default();
+        if self.stamp < stamp {
+            old.stamp = stamp;
+            std::mem::swap(self, &mut old);
+        }
+        if self.stamp == stamp
+            && let Some(replaced) = self.by_id.insert(id.clone(), verdict)
+        {
+            old.by_id.insert(id.clone(), replaced);
+        }
+        old
+    }
 }
 
 impl Reader {
@@ -395,16 +406,8 @@ impl Reader {
             placed.row.as_ref(),
             &placed.content,
         );
-        let mut verdicts = lock(&self.verdicts);
-        let old = (verdicts.stamp < stamp).then(|| std::mem::take(&mut *verdicts));
-        if old.is_some() {
-            verdicts.stamp = stamp;
-        }
-        if verdicts.stamp == stamp {
-            verdicts.by_id.insert(id.clone(), (placed.clone(), allowed));
-        }
-        drop(verdicts);
-        // It can hold the last of a row.
+        let old = lock(&self.verdicts).keep(id, (placed.clone(), allowed), stamp);
+        // It can hold the last of a row, which goes without the lock.
         drop(old);
         Some((placed, allowed))
     }
@@ -414,24 +417,22 @@ impl Reader {
     }
 
     /// The rows that the caller may read. One map for all builds that use it
-    /// at a time, made by `make`.
-    pub(super) fn store(&self, make: impl FnOnce() -> EntityStore) -> EntityStore {
-        let kept =
-            |store: &Option<WeakCellMap<_, _>>| store.as_ref().and_then(WeakCellMap::upgrade);
-        let found = kept(&lock(&self.store));
-        if let Some(store) = found {
-            return store;
+    /// at a time, made by `judged`.
+    pub(super) fn store(&self, judged: impl FnOnce() -> EntityStore) -> EntityStore {
+        let found = lock(&self.store).as_ref().and_then(WeakStore::upgrade);
+        if let Some(found) = found {
+            return found;
         }
         // Without the lock, since it judges every row.
-        let made: EntityStore = make();
-        let mut store = lock(&self.store);
-        if let Some(earlier) = kept(&store) {
-            drop(store);
-            return earlier;
+        let made = judged();
+        let mut kept = lock(&self.store);
+        // Another thread can have made one meanwhile.
+        let earlier = kept.as_ref().and_then(WeakStore::upgrade);
+        if earlier.is_none() {
+            *kept = Some(made.downgrade());
         }
-        *store = Some(CellMap::downgrade(&made));
-        drop(store);
-        made
+        drop(kept);
+        earlier.unwrap_or(made)
     }
 }
 
