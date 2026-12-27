@@ -377,11 +377,7 @@ struct Verdicts {
 impl Reader {
     /// Row `id` as the stores of `registry` have it between steps, and
     /// whether the caller may read it there.
-    pub(super) fn stored(
-        &self,
-        registry: &StoreRegistry,
-        id: &Arc<str>,
-    ) -> Option<(Placed, bool)> {
+    pub(super) fn stored(&self, registry: &StoreRegistry, id: &Arc<str>) -> Option<(Placed, bool)> {
         let (placed, stamp) = self.watchers.index.current_at(registry, id);
         let placed = placed?;
         let kept = lock(&self.verdicts)
@@ -405,9 +401,7 @@ impl Reader {
             verdicts.stamp = stamp;
         }
         if verdicts.stamp == stamp {
-            verdicts
-                .by_id
-                .insert(id.clone(), (placed.clone(), allowed));
+            verdicts.by_id.insert(id.clone(), (placed.clone(), allowed));
         }
         drop(verdicts);
         // It can hold the last of a row.
@@ -422,7 +416,8 @@ impl Reader {
     /// The rows that the caller may read. One map for all builds that use it
     /// at a time, made by `make`.
     pub(super) fn store(&self, make: impl FnOnce() -> EntityStore) -> EntityStore {
-        let kept = |store: &Option<WeakCellMap<_, _>>| store.as_ref().and_then(WeakCellMap::upgrade);
+        let kept =
+            |store: &Option<WeakCellMap<_, _>>| store.as_ref().and_then(WeakCellMap::upgrade);
         let found = kept(&lock(&self.store));
         if let Some(store) = found {
             return store;

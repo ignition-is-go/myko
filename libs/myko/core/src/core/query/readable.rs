@@ -389,8 +389,12 @@ impl ReadableRows {
             let content = self
                 .registry
                 .whole(|whole| content_of(held.as_ref(), whole));
-            let allowed =
-                row_allows_under(self.reader.access(), EntityAction::Read, held.as_ref(), &content);
+            let allowed = row_allows_under(
+                self.reader.access(),
+                EntityAction::Read,
+                held.as_ref(),
+                &content,
+            );
             return if allowed {
                 Verdict::Shown
             } else {
@@ -637,49 +641,50 @@ impl<J: Fn(&Arc<str>, &Arc<dyn AnyItem>) -> Verdict> Gate<J> {
         if ids.is_empty() {
             return;
         }
-        // Holds back who reads the answer until the state is let go.
-        hyphae::batch(|| {
-            let mut diffs = Vec::new();
-            for id in ids {
-                let before = out.get_value(&id);
-                let row = match state.rows.get(&id).cloned() {
-                    None => None,
-                    Some(held) => {
-                        let verdict = (self.judge)(&id, &held);
-                        if remembers && matches!(verdict, Verdict::Shown | Verdict::Hidden) {
-                            state.once_stored.insert(id.clone());
-                        }
-                        match verdict {
-                            Verdict::Shown => Some(held),
-                            Verdict::Hidden => None,
-                            Verdict::Later => continue,
-                            Verdict::Made => (!state.once_stored.contains(&id)).then_some(held),
-                        }
+        let mut diffs = Vec::new();
+        for id in ids {
+            let before = out.get_value(&id);
+            let row = match state.rows.get(&id).cloned() {
+                None => None,
+                Some(held) => {
+                    let verdict = (self.judge)(&id, &held);
+                    if remembers && matches!(verdict, Verdict::Shown | Verdict::Hidden) {
+                        state.once_stored.insert(id.clone());
                     }
-                };
-                match (before, row) {
-                    (None, None) => {}
-                    (None, Some(value)) => diffs.push(MapDiff::Insert { key: id, value }),
-                    (Some(old_value), None) => {
-                        diffs.push(MapDiff::Remove { key: id, old_value });
+                    match verdict {
+                        Verdict::Shown => Some(held),
+                        Verdict::Hidden => None,
+                        Verdict::Later => continue,
+                        Verdict::Made => (!state.once_stored.contains(&id)).then_some(held),
                     }
-                    (Some(old_value), Some(new_value)) => {
-                        if !Arc::ptr_eq(&old_value, &new_value) {
-                            diffs.push(MapDiff::Update {
-                                key: id,
-                                old_value,
-                                new_value,
-                            });
-                        }
+                }
+            };
+            match (before, row) {
+                (None, None) => {}
+                (None, Some(value)) => diffs.push(MapDiff::Insert { key: id, value }),
+                (Some(old_value), None) => diffs.push(MapDiff::Remove { key: id, old_value }),
+                (Some(old_value), Some(new_value)) => {
+                    if !Arc::ptr_eq(&old_value, &new_value) {
+                        diffs.push(MapDiff::Update {
+                            key: id,
+                            old_value,
+                            new_value,
+                        });
                     }
                 }
             }
-            if diffs.len() == 1
-                && let Some(change) = diffs.pop()
-            {
-                out.apply_diff_owned(change);
-            } else if !diffs.is_empty() {
-                out.apply_batch(diffs);
+        }
+        if diffs.is_empty() {
+            return;
+        }
+        // Holds back who reads the answer until the state is let go.
+        hyphae::batch(|| {
+            match diffs.pop() {
+                Some(change) if diffs.is_empty() => out.apply_diff_owned(change),
+                last => {
+                    diffs.extend(last);
+                    out.apply_batch(diffs);
+                }
             }
             drop(state);
         });

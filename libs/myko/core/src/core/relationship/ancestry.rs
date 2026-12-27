@@ -508,10 +508,10 @@ struct Pairs {
     taken_up: u64,
     /// Counts the rows found somewhere else than before, or gone.
     version: u64,
-    /// Those of them that were found since the last commit began, each with
-    /// the version that it made.
+    /// Those of them that were found since the last commit that had rows to
+    /// read began, each with the version that it made.
     moved: VecDeque<(u64, Arc<str>)>,
-    /// The version when the last commit ended.
+    /// The version when that commit ended.
     committed: u64,
     /// Counts the delivered changes after which a row of this type can read
     /// differently for a row of another type that names it: the row changed,
@@ -679,8 +679,8 @@ impl AncestryIndex {
     /// Read again the rows that the delivered changes can have moved, from
     /// `registry`, the one this index was made for. Safe on any thread and at
     /// any time. What it finds moved is told by [`Self::moved_since`], until
-    /// the commit after it begins. So whoever asks after each commit is told
-    /// of every row.
+    /// the next commit that has rows to read begins. So whoever asks after
+    /// each commit is told of every row.
     pub fn commit(&self, registry: &StoreRegistry) {
         // Before the look at what is pending: whoever was woken by a change
         // that another thread has taken up waits here until that thread has
@@ -692,14 +692,13 @@ impl AncestryIndex {
             .unwrap_or_else(PoisonError::into_inner);
         let ids: Vec<Arc<str>> = {
             let mut state = self.lock();
+            let pending = std::mem::take(&mut state.pending);
+            if matches!(pending, Pending::Nothing) {
+                return;
+            }
             let committed = state.committed;
             while state.moved.front().is_some_and(|(at, _)| *at <= committed) {
                 state.moved.pop_front();
-            }
-            let pending = std::mem::take(&mut state.pending);
-            if matches!(pending, Pending::Nothing) {
-                state.committed = state.version;
-                return;
             }
             // With the rows to read in one hold of the state: a pair that is
             // kept after this is from a read that is not older.
