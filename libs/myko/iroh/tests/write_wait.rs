@@ -35,7 +35,8 @@ async fn beside(
     work: impl Future<Output = Outcome<String>>,
 ) -> Outcome {
     let begun = Instant::now();
-    drop(one.handle.load());
+    // What was there before is not of this.
+    let _before = one.handle.load();
     let mut work = Box::pin(work);
     let mut took = Vec::new();
     let said = loop {

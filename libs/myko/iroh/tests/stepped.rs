@@ -24,8 +24,9 @@ use myko_proof_slice::relaxed;
 const MOST: Duration = Duration::from_secs(30);
 
 /// A thread that sleeps too long answers nobody, so each test has an end.
-async fn ends(test: impl Future<Output = Outcome>) -> Outcome {
-    tokio::time::timeout(MOST.saturating_mul(3), test).await?
+fn ends(test: impl Future<Output = Outcome>) -> impl Future<Output = Outcome> {
+    let test = tokio::time::timeout(MOST.saturating_mul(3), Box::pin(test));
+    async move { test.await? }
 }
 
 async fn connect(from: &Station, to: &Station) -> Outcome {

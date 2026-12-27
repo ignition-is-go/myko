@@ -536,7 +536,6 @@ fn a_source_that_copies_something_else_from_a_slice_on_says_nothing_wrong() -> O
 /// gives the entry or says that it is outside.
 #[test]
 fn a_chain_that_is_forked_between_two_slices_is_spoken_of_to_the_fork() -> Outcome {
-    let mut cut = 0;
     for after in 1..200_u8 {
         let (mut w, [writer, source]) = World::pair()?;
         w.mesh.unaudited = true;
@@ -596,10 +595,9 @@ fn a_chain_that_is_forked_between_two_slices_is_spoken_of_to_the_fork() -> Outco
         assert!(right.starts_with(&said), "after {after}: {said:?}");
         if !is_forked {
             assert_eq!(said, right);
-            assert!(cut > 10, "{cut}");
+            assert!(after > 10, "{after}");
             return Ok(());
         }
-        cut += 1;
     }
     Err("the answer takes too many slices".into())
 }

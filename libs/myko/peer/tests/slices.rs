@@ -240,7 +240,7 @@ fn reader(net: &mut Net, project: Root, scope: Scope) -> Outcome<(Hand, Entry)> 
 fn a_right_that_ends_meanwhile_is_heeded() -> Outcome {
     for turns in [0, 1, 5, 20, 40] {
         let (mut net, project, _, ask) = source(few())?;
-        let (mut hand, grant) = reader(&mut net, project, Scope::Root)?;
+        let (hand, grant) = reader(&mut net, project, Scope::Root)?;
         let hub = net.hub(0)?;
         let mut given = answers(&hand.give(hub, &asking(1, kind::RUN, &ask)));
         for _ in 0..turns {
@@ -332,7 +332,7 @@ fn what_a_node_becomes_sure_of_between_two_turns_is_told() -> Outcome {
         };
         let from = net.key(0)?;
         let ask = long(&walk_of(&net, 1, project, from)?)?;
-        let (mut hand, _) = reader(&mut net, project, one)?;
+        let (hand, _) = reader(&mut net, project, one)?;
         let hub = net.hub(0)?;
         // The peer was answered when the node lacked nothing, and once more now.
         let mut waiting = asks(&hand.give(hub, &asking(1, kind::WALK, &ask)));
