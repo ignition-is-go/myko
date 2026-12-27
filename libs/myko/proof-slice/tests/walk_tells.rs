@@ -750,12 +750,13 @@ fn a_browser_that_names_an_entry_of_another_root_learns_nothing_of_it() -> Outco
             w.mesh.walk(a, b, root)?;
         }
         let (twin, all) = twins(&mut w, b, a)?;
-        let mut named = all.last().ok_or("a last one")?.header().id();
-        if is_statement {
+        let named = if is_statement {
             let grant = w.mesh.grant(a, named_root(&all)?, person, "a")?;
             assert_eq!(w.mesh.deliver(b, &grant)?, Verdict::Accepted);
-            named = grant.header().id();
-        }
+            grant.header().id()
+        } else {
+            all.last().ok_or("a last one")?.header().id()
+        };
         let began = session.statement.header().id();
         let content = if matches!(at, Names::Session | Names::Grant) {
             let mut change = w.mesh.change(a, w.owner, relaxed("a", "title", b"x")?)?;
@@ -785,10 +786,7 @@ fn a_browser_that_names_an_entry_of_another_root_learns_nothing_of_it() -> Outco
         let given = Delivery::Full(given).encode();
         let answer = |count: usize, ask: &Ask| match ask {
             Ask::Entries { .. } => page(
-                Some(given.clone())
-                    .filter(|_| count == 0)
-                    .into_iter()
-                    .collect(),
+                (count == 0).then(|| given.clone()).into_iter().collect(),
                 Vec::new(),
                 count == 0,
             ),
@@ -881,6 +879,44 @@ fn a_link_into_another_root_is_taken_as_one_to_nothing() -> Outcome {
     Ok(())
 }
 
+/// A sign-in that `a` stated under `root` and not under the owner, with `keys`.
+fn sign_in_under(w: &mut World, a: Who, root: Root, keys: EntryId) -> Outcome<Entry> {
+    let real = w.mesh.session(a, w.owner, &[(w.project, note())])?;
+    let Opened::Content(Content::Statement(real)) = real.statement.open()? else {
+        return Err("a statement".into());
+    };
+    let Statement::Session(mut signed_in) = *real else {
+        return Err("a sign-in".into());
+    };
+    signed_in.keys = keys;
+    let signed_in = Content::Statement(Box::new(Statement::Session(signed_in)));
+    w.mesh.forge_content(a, root, &signed_in)
+}
+
+/// Asks two nodes with one key what each of `rests` rests on. They say the same.
+fn answer_alike(w: &mut World, askers: [Who; 2], twins: [Who; 2], rests: &[EntryId]) -> Outcome {
+    for asker in askers {
+        let key = w.mesh.node(asker)?.key();
+        for id in rests {
+            let ask = Ask::Named {
+                root: w.project,
+                parts: vec![Part::Evidence, Part::Mine, Part::All, Part::Of(Scope::Root)],
+                places: false,
+                runs: Vec::new(),
+                lacks: Vec::new(),
+                rests: vec![*id],
+            };
+            let ask = ask.encode();
+            let [here, there] = twins;
+            let here = w.mesh.node_mut(here)?.serve(&key, &ask, ROOM)?;
+            let there = w.mesh.node_mut(there)?.serve(&key, &ask, ROOM)?;
+            assert_ne!(Reply::decode(&here)?, Reply::Nothing);
+            assert_eq!(here, there);
+        }
+    }
+    Ok(())
+}
+
 /// An entry under this root names a person or a statement, and nothing that
 /// counts here does. A source that knows it by another root does not say so.
 #[test]
@@ -933,19 +969,10 @@ fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
     let entry = w.mesh.forge_content(reader, w.project, &content)?;
     w.mesh.deliver(b, &entry)?;
     rests.push(entry.header().id());
-    // A sign-in that is stated under the other root, and names as its keys a
-    // grant of this one. What it names is given to nobody who did not know it.
+    // A sign-in that is stated under the other root names a grant of this one
+    // as its keys. Nobody who did not know that grant is given it.
     let known = w.mesh.grant(a, w.project, reader, "b")?.header().id();
-    let real = w.mesh.session(a, w.owner, &[(w.project, note())])?;
-    let Opened::Content(Content::Statement(real)) = real.statement.open()? else {
-        return Err("a statement".into());
-    };
-    let Statement::Session(mut signed_in) = *real else {
-        return Err("a sign-in".into());
-    };
-    signed_in.keys = known;
-    let signed_in = Content::Statement(Box::new(Statement::Session(signed_in)));
-    let signed_in = w.mesh.forge_content(a, other, &signed_in)?;
+    let signed_in = sign_in_under(&mut w, a, other, known)?;
     change.by = ActsBy::Session {
         session: signed_in.header().id(),
         grant: None,
@@ -971,7 +998,7 @@ fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
     w.mesh.deliver(b, &offer)?;
     rests.push(offer.header().id());
     change.by = ActsBy::Statement(offer.header().id());
-    let content = Content::Change(Box::new(change.clone()));
+    let content = Content::Change(Box::new(change));
     let entry = w.mesh.forge_content(reader, w.project, &content)?;
     w.mesh.deliver(b, &entry)?;
     rests.push(entry.header().id());
@@ -993,25 +1020,7 @@ fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
             .standing_of(&signed_in.header().id())?
             .is_some()
     );
-    for asker in [reader, a] {
-        let key = w.mesh.node(asker)?.key();
-        for id in &rests {
-            let ask = Ask::Named {
-                root: w.project,
-                parts: vec![Part::Evidence, Part::Mine, Part::All, Part::Of(Scope::Root)],
-                places: false,
-                runs: Vec::new(),
-                lacks: Vec::new(),
-                rests: vec![*id],
-            };
-            let ask = ask.encode();
-            let here = w.mesh.node_mut(b)?.serve(&key, &ask, ROOM)?;
-            let there = w.mesh.node_mut(twin)?.serve(&key, &ask, ROOM)?;
-            assert_ne!(Reply::decode(&here)?, Reply::Nothing);
-            assert_eq!(here, there);
-        }
-    }
-    Ok(())
+    answer_alike(&mut w, [reader, a], [b, twin], &rests)
 }
 
 /// A grant names a person, and their node writes under it. Who asks what the

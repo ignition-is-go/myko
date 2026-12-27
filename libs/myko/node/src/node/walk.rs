@@ -1033,6 +1033,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
         })
     }
 
+    /// Adds what is lacking of browser sign-ins to `gaps`: what those rest on
+    /// that the gaps so far wait for, ends that are named and not held, and
+    /// what another root may say of them.
+    fn add_sign_in_gaps(&self, root: &Root, gaps: &mut BTreeSet<Gap>) {
+        let lacks = |gap: &Gap| match gap {
+            Gap::Unjudged(id) => self.engine.lacks_of_sign_in(self.engine.kept(id)?),
+            _ => None,
+        };
+        let sign_ins: Vec<_> = gaps.iter().filter_map(lacks).collect();
+        gaps.extend(sign_ins.into_iter().map(Gap::SignIn));
+        gaps.extend(self.engine.unheld_ends(root).into_iter().map(Gap::SignIn));
+        if let Some(home) = self.engine.sessions_home(root)
+            && !self.gap_set(&home, &Part::Evidence).0.is_empty()
+        {
+            gaps.insert(Gap::SignIns(home));
+        }
+    }
+
     fn gap_set(&self, root: &Root, part: &Part) -> (BTreeSet<Gap>, BTreeSet<ChainId>) {
         static NONE: BTreeSet<EntityRef> = BTreeSet::new();
         let mut left_out = BTreeSet::new();
@@ -1091,18 +1109,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     .map(|id| Gap::Unjudged(*id)),
             );
         }
-        let lacks = |gap: &Gap| match gap {
-            Gap::Unjudged(id) => self.engine.lacks_of_sign_in(self.engine.kept(id)?),
-            _ => None,
-        };
-        let sign_ins: Vec<_> = gaps.iter().filter_map(lacks).collect();
-        gaps.extend(sign_ins.into_iter().map(Gap::SignIn));
-        gaps.extend(self.engine.unheld_ends(root).into_iter().map(Gap::SignIn));
-        if let Some(home) = self.engine.sessions_home(root)
-            && !self.gap_set(&home, &Part::Evidence).0.is_empty()
-        {
-            gaps.insert(Gap::SignIns(home));
-        }
+        self.add_sign_in_gaps(root, &mut gaps);
         for (entity, (chain, number, id)) in self.lacking_of(&facts) {
             let kept = self.engine.kept(&id);
             if kept.is_some_and(|kept| self.says_nothing(kept)) {
