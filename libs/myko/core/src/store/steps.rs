@@ -10,7 +10,7 @@
 //!
 //! # Lock order
 //!
-//! [`StoreRegistry::in_order`] has the order of all locks. The step is the
+//! [`StoreRegistry::hold_rows`] has the order of all locks. The step is the
 //! last and innermost of a write. A writer takes it after every gate and row
 //! hold of the write path, around its calls to the store maps and around
 //! nothing else. A reader takes it holding only locks that no writer takes:

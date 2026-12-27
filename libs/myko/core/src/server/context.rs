@@ -29,7 +29,7 @@ use uuid::Uuid;
 use super::{
     HandlerRegistry, RelationshipManager, WriteAuthority, WriterScope,
     partition::{
-        PartitionError, PartitionKey, PartitionSchema, Partitions, QueryPlacement,
+        Arrival, Leaves, PartitionError, PartitionKey, PartitionSchema, Partitions, QueryPlacement,
         SubscriptionWatch,
     },
     persister::{CheckedPersistError, PersistError, PersistHealth, PersisterRouter, RevisionGuard},
@@ -442,13 +442,6 @@ impl MapCacheEntry {
     }
 }
 
-/// A row that changes, how, and what it was before.
-type RowChange<'a> = (
-    &'a Arc<dyn AnyItem>,
-    MEventType,
-    Option<&'a Arc<dyn AnyItem>>,
-);
-
 /// Context providing capabilities to server modules.
 ///
 /// This is the cell-based equivalent of `MykoServerContext`, providing:
@@ -531,9 +524,21 @@ enum OneShot {
     NoRows,
 }
 
-struct PartitionHome {
-    key: PartitionKey,
-    domain: Domain,
+/// The partition that a context is of.
+pub struct PartitionHome {
+    pub key: PartitionKey,
+    pub domain: Domain,
+    /// The writes that are on their way to it.
+    pub transit: Arc<super::partition::Transit>,
+}
+
+/// A write for a store that gets it before anybody sees it. It has no place
+/// yet.
+struct Made {
+    item: Arc<dyn AnyItem>,
+    change: MEventType,
+    backend: Arc<dyn crate::server::Persister>,
+    record: super::EventRecord,
 }
 
 /// Whether a peer's row is shown, asked with its change and the row that
@@ -664,8 +669,7 @@ impl MykoServerContext {
         &self,
         registry: Arc<StoreRegistry>,
         search_index: Arc<SearchIndex>,
-        key: PartitionKey,
-        domain: Domain,
+        home: PartitionHome,
         is_partitioned: &dyn Fn(&str) -> bool,
     ) -> Self {
         let mut partition = self.clone();
@@ -679,7 +683,7 @@ impl MykoServerContext {
         partition.refused_builds = Arc::new(DashMap::with_hasher(ahash::RandomState::new()));
         partition.ingest_buffers = Arc::new(DashMap::with_hasher(ahash::RandomState::new()));
         partition.causal_counters = Arc::new(CausalCounters::default());
-        partition.home = Some(Arc::new(PartitionHome { key, domain }));
+        partition.home = Some(Arc::new(home));
         partition
     }
 
@@ -1786,19 +1790,28 @@ impl MykoServerContext {
         // Observers run when the batch closes, so none of them runs, and
         // writes, while the row is held.
         let existing = hyphae::batch(|| {
-            let _held = self.registry.hold_row(entity_type, &id_arc);
-            let existing = self
-                .registry
-                .get(entity_type)
-                .and_then(|store| store.get_value(&id_arc));
-            let first = existing
-                .as_ref()
-                .filter(|_| origin.should_persist() && self.hands_over_first(entity_type));
-            let rows: Vec<_> = first
-                .iter()
-                .map(|item| (*item, MEventType::DEL, Some(*item)))
-                .collect();
-            let order = self.hand_over_first(&rows)?;
+            let hands_over_first = self.hands_over_first(entity_type);
+            let held = (hands_over_first || self.registry.shares_with_peers())
+                .then(|| self.registry.hold_row(entity_type, &id_arc));
+            let existing = self.registry.one_row(entity_type, &id_arc);
+            // A write of the row can be on its way.
+            let persists = origin.should_persist();
+            let existing = match &existing {
+                None if persists => self
+                    .leaves_in_transit(entity_type, &id_arc)
+                    .and_then(Leaves::into_row),
+                _ => existing,
+            };
+            let first = existing.as_ref().filter(|_| persists && hands_over_first);
+            if let Some(item) = first {
+                let handed = self.make_first(std::iter::once((item, MEventType::DEL)));
+                self.hand_over_first(handed, |item| self.row_before(item, existing.as_ref()))?;
+            }
+            if persists && let Some(item) = &existing {
+                self.overtake(std::iter::once(item));
+                // The write on its way was to say so, and changes nothing now.
+                self.registry.unloaded().written(entity_type, &id_arc);
+            }
 
             crate::server::entity_set_stats::record_del(entity_type);
 
@@ -1807,7 +1820,7 @@ impl MykoServerContext {
             self.registry.step([entity_type], || {
                 store.remove(&id_arc);
             });
-            drop(order);
+            drop(held);
 
             // Search: remove from index
             self.search_index.remove_entity(entity_type, id);
@@ -3192,7 +3205,10 @@ impl MykoServerContext {
     /// applying it cannot fail and its events are in admission order.
     /// `before` gives each row's value as of this admission.
     ///
-    /// Returns the origin to apply it with.
+    /// `queue` is called with the origin to apply it with, while the rows are
+    /// held. It puts the write where it waits, so that two writes of a row are
+    /// applied in the order of their events. It calls nothing else. The origin
+    /// is returned too.
     pub(crate) fn admit(
         &self,
         items: &[Arc<dyn AnyItem>],
@@ -3200,6 +3216,7 @@ impl MykoServerContext {
         origin: Origin,
         mode: EdgeApplyMode,
         before: impl Fn(&Arc<dyn AnyItem>) -> Option<Arc<dyn AnyItem>>,
+        queue: impl FnOnce(Origin),
     ) -> Result<Origin, PersistError> {
         if origin.should_prepare()
             && matches!(mode, EdgeApplyMode::Authoritative | EdgeApplyMode::Import)
@@ -3226,21 +3243,26 @@ impl MykoServerContext {
             };
             self.validate_plan_over(upserts, deletes, Some(&before))?;
         }
+        let handed = if origin.should_persist() {
+            self.make_first(items.iter().map(|item| (item, change)))
+        } else {
+            Vec::new()
+        };
+        let _held = self.hold_rows(items.iter());
         if origin.should_persist() {
-            let old: Vec<_> = items.iter().map(before).collect();
-            let rows = items.iter().zip(&old);
-            let rows = rows.map(|(item, old)| (item, change, old.as_ref()));
-            let (first, after): (Vec<_>, Vec<_>) =
-                rows.partition(|(item, ..)| self.hands_over_first(item.entity_type()));
-            drop(self.hand_over_first(&first)?);
-            for (item, change, old) in after {
-                self.persist_mutation(item, change, old)?;
+            self.hand_over_first(handed, &before)?;
+            for item in items {
+                if !self.hands_over_first(item.entity_type()) {
+                    self.persist_mutation(item, change, before(item).as_ref())?;
+                }
             }
         }
-        Ok(match origin {
+        let admitted = match origin {
             Origin::Local | Origin::Cascade => Origin::Admitted,
             other => other,
-        })
+        };
+        queue(admitted);
+        Ok(admitted)
     }
 
     fn prepare_mutation(
@@ -3652,7 +3674,18 @@ impl MykoServerContext {
             .as_ref()
             .filter(|graph| graph.coordinates(item.as_ref(), change));
         let _authority = coordinated_graph.map(|graph| graph.lock_authority());
-        let held = self.registry.hold_rows(std::iter::once(&item));
+        let handed = if origin.should_persist() {
+            self.make_first(std::iter::once((&item, change)))
+        } else {
+            Vec::new()
+        };
+        let held = self.hold_rows(std::iter::once(&item));
+        let arrival = self.arrives(&item, origin);
+        if arrival == Arrival::Late {
+            drop(held);
+            self.tell_sagas_of_late(std::slice::from_ref(&item), change, origin);
+            return Ok(());
+        }
         let old = self.canonical_item(item.as_ref());
         let mut graph_cascades = Vec::new();
         if let Some(graph) = coordinated_graph {
@@ -3672,13 +3705,17 @@ impl MykoServerContext {
         }
 
         hyphae::batch(|| -> Result<(), PersistError> {
-            let first = origin.should_persist() && self.hands_over_first(item.entity_type());
-            if first {
-                let _order = self.hand_over_first(&[(&item, change, old.as_ref())])?;
-                self.reduce_one(&item, change);
+            let first = !handed.is_empty();
+            let replaced = if origin.should_persist() {
+                self.row_before(&item, old.as_ref())
             } else {
-                self.reduce_one(&item, change);
+                None
+            };
+            self.hand_over_first(handed, |_| replaced.clone())?;
+            if origin.should_persist() {
+                self.overtake(std::iter::once(&item));
             }
+            self.reduce_one(&item, change);
             if let Some(graph) = coordinated_graph {
                 let new = (change == MEventType::SET).then_some(item.as_ref());
                 graph
@@ -3688,9 +3725,9 @@ impl MykoServerContext {
             let persist_result = if first {
                 Ok(())
             } else if origin.should_persist() {
-                self.persist_mutation(&item, change, old.as_ref())
+                self.persist_mutation(&item, change, replaced.as_ref())
             } else {
-                if !matches!(origin, Origin::Admitted) {
+                if !matches!(origin, Origin::Admitted) && arrival == Arrival::Direct {
                     self.remember_partition_row(&item, change);
                 }
                 Ok(())
@@ -3800,7 +3837,30 @@ impl MykoServerContext {
                 .map_err(|error| Self::graph_error(first_item.as_ref(), error))?;
         }
 
-        let held = self.registry.hold_rows(items.iter());
+        let handed = if origin.should_persist() {
+            self.make_first(by_type.values().flatten().map(|item| (item, change)))
+        } else {
+            Vec::new()
+        };
+        let held = self.hold_rows(items.iter());
+        let mut late = Vec::new();
+        let mut in_time = HashSet::new();
+        if self.home.is_some() && !origin.should_persist() {
+            for group in by_type.values_mut() {
+                group.retain(|item| match self.arrives(item, origin) {
+                    Arrival::Direct => true,
+                    Arrival::InTime => {
+                        in_time.insert((item.entity_type(), item.id()));
+                        true
+                    }
+                    Arrival::Late => {
+                        late.push(Arc::clone(item));
+                        false
+                    }
+                });
+            }
+            by_type.retain(|_, group| !group.is_empty());
+        }
         let mut old_by_key = HashMap::new();
         let mut graph_cascades = Vec::new();
         for group in by_type.values() {
@@ -3866,16 +3926,22 @@ impl MykoServerContext {
             let first = |item: &Arc<dyn AnyItem>| {
                 origin.should_persist() && self.hands_over_first(item.entity_type())
             };
-            let rows: Vec<_> = by_type
-                .values()
-                .flatten()
-                .filter(|item| first(item))
-                .map(|item| {
-                    let old = old_by_key.get(&(item.entity_type(), item.id()));
-                    (item, change, old.and_then(Option::as_ref))
-                })
-                .collect();
-            let order = self.hand_over_first(&rows)?;
+            let replaced = |item: &Arc<dyn AnyItem>| {
+                let old = old_by_key.get(&(item.entity_type(), item.id()));
+                self.row_before(item, old.and_then(Option::as_ref))
+            };
+            self.hand_over_first(handed, replaced)?;
+            let others: HashMap<_, _> = if origin.should_persist() && self.home.is_some() {
+                let items = by_type.values().flatten();
+                let others = items.clone().filter(|item| !first(item));
+                let others = others
+                    .map(|item| ((item.entity_type(), item.id()), replaced(item)))
+                    .collect();
+                self.overtake(items);
+                others
+            } else {
+                HashMap::new()
+            };
             // Made ready first, so that the step holds only the calls to the
             // stores.
             let (mut sets, mut dels) = (Vec::new(), Vec::new());
@@ -3915,7 +3981,6 @@ impl MykoServerContext {
                     crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
                 }
             });
-            drop(order);
 
             // Canonical state is now locally visible inside the closed batch.
             // Keep projection and durability enqueue ahead of reactive drain.
@@ -3935,14 +4000,12 @@ impl MykoServerContext {
                             continue;
                         }
                         if origin.should_persist() {
-                            self.persist_mutation(
-                                item,
-                                change,
-                                old_by_key
-                                    .get(&(item.entity_type(), item.id()))
-                                    .and_then(Option::as_ref),
-                            )?;
-                        } else if !matches!(origin, Origin::Admitted) {
+                            let key = (item.entity_type(), item.id());
+                            let old = others.get(&key).or_else(|| old_by_key.get(&key));
+                            self.persist_mutation(item, change, old.and_then(Option::as_ref))?;
+                        } else if !matches!(origin, Origin::Admitted)
+                            && !in_time.contains(&(item.entity_type(), item.id()))
+                        {
                             self.remember_partition_row(item, change);
                         }
                     }
@@ -3967,6 +4030,7 @@ impl MykoServerContext {
         for group in by_type.values() {
             self.apply_effects(group, change, origin, true)?;
         }
+        self.tell_sagas_of_late(&late, change, origin);
         self.submit_mutation(&CASCADE, graph_cascades, MEventType::DEL, Origin::Cascade)
     }
 
@@ -4010,7 +4074,14 @@ impl MykoServerContext {
         {
             return Ok(false);
         }
-        let held = self.registry.hold_rows(deletes.iter().chain(upserts));
+        let mut handed = if origin.should_persist() {
+            let deletes = deletes.iter().map(|item| (item, MEventType::DEL));
+            let upserts = upserts.iter().map(|item| (item, MEventType::SET));
+            self.make_first(deletes.chain(upserts))
+        } else {
+            Vec::new()
+        };
+        let held = self.hold_rows(deletes.iter().chain(upserts));
         let kept = shows.map(|shows| {
             let mut keep = |items: &[Arc<dyn AnyItem>], change| -> Vec<_> {
                 items
@@ -4030,11 +4101,16 @@ impl MykoServerContext {
                 (upserts.as_slice(), deletes.as_slice())
             });
         let mut old_by_key = HashMap::new();
+        let mut absent = HashSet::new();
         let mut effective_deletes = Vec::with_capacity(deletes.len());
         let mut graph_cascades = Vec::new();
         for item in deletes {
             let old = self.canonical_item(item.as_ref());
-            if old.is_none() {
+            // A write of the row can be on its way.
+            let is_there =
+                old.is_some() || origin.should_persist() && self.row_before(item, None).is_some();
+            if !is_there {
+                absent.insert((item.entity_type(), item.id()));
                 old_by_key.insert((item.entity_type(), item.id()), None);
                 continue;
             }
@@ -4052,6 +4128,7 @@ impl MykoServerContext {
             old_by_key.insert((item.entity_type(), item.id()), old);
             effective_deletes.push(item.clone());
         }
+        handed.retain(|handed| !absent.contains(&(handed.item.entity_type(), handed.item.id())));
         for item in upserts {
             old_by_key.insert(
                 (item.entity_type(), item.id()),
@@ -4129,17 +4206,16 @@ impl MykoServerContext {
                     && origin.should_persist()
                     && self.hands_over_first(item.entity_type())
             };
-            let rows: Vec<_> = effective_deletes
-                .iter()
-                .map(|item| (item, MEventType::DEL))
-                .chain(upserts.iter().map(|item| (item, MEventType::SET)))
-                .filter(|(item, _)| first(item))
-                .map(|(item, change)| {
-                    let old = old_by_key.get(&(item.entity_type(), item.id()));
-                    (item, change, old.and_then(Option::as_ref))
-                })
-                .collect();
-            let order = self.hand_over_first(&rows)?;
+            let replaced = |item: &Arc<dyn AnyItem>| {
+                let old = old_by_key.get(&(item.entity_type(), item.id()));
+                self.row_before(item, old.and_then(Option::as_ref))
+            };
+            if !prepersisted {
+                self.hand_over_first(handed, replaced)?;
+            }
+            if origin.should_persist() {
+                self.overtake(effective_deletes.iter().chain(upserts));
+            }
             // Made ready first, so that the step holds only the calls to the
             // stores.
             let mut ready = Vec::with_capacity(by_type.len());
@@ -4194,13 +4270,12 @@ impl MykoServerContext {
                     crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
                 }
             });
-            drop(order);
 
             for item in &effective_deletes {
-                if let Some(graph) = coordinated_graph {
-                    let old = old_by_key
-                        .get(&(item.entity_type(), item.id()))
-                        .and_then(Option::as_deref);
+                let old = old_by_key
+                    .get(&(item.entity_type(), item.id()))
+                    .and_then(Option::as_deref);
+                if let Some(graph) = coordinated_graph.filter(|_| old.is_some()) {
                     graph
                         .apply(old, None)
                         .map_err(|error| Self::graph_error(item.as_ref(), error))?;
@@ -4727,14 +4802,28 @@ impl MykoServerContext {
         change: MEventType,
         old: Option<&Arc<dyn AnyItem>>,
     ) -> super::GroupedWrite {
-        let event = match change {
+        let record = self.record_of(item, change);
+        let preview = Self::preview_of(backend, item, change, &record, old);
+        super::GroupedWrite { record, preview }
+    }
+
+    fn record_of(&self, item: &Arc<dyn AnyItem>, change: MEventType) -> super::EventRecord {
+        self.event_record(match change {
             MEventType::SET => {
                 MEvent::set_from_value(item.entity_type(), item.to_value(), &self.host_id_str)
             }
             MEventType::DEL => MEvent::del_from_any(item, &self.host_id_str),
-        };
-        let record = self.event_record(event);
-        let preview = (backend.wants_undo_preview()
+        })
+    }
+
+    fn preview_of(
+        backend: &dyn crate::server::Persister,
+        item: &Arc<dyn AnyItem>,
+        change: MEventType,
+        record: &super::EventRecord,
+        old: Option<&Arc<dyn AnyItem>>,
+    ) -> Option<Arc<crate::entities::undo::UndoPreviewInput>> {
+        (backend.wants_undo_preview()
             && crate::item::is_undoable_entity(item.entity_type())
             && record
                 .provenance
@@ -4748,8 +4837,7 @@ impl MykoServerContext {
                 before.as_ref(),
                 after,
             ))
-        });
-        super::GroupedWrite { record, preview }
+        })
     }
 
     /// Whether the store of `entity_type` gets a write before anybody sees it.
@@ -4765,23 +4853,116 @@ impl MykoServerContext {
             .is_some_and(|backend| backend.operations().is_some())
     }
 
-    /// Gives `rows`, each with its change and its value before, their place in
-    /// the order of the store as one item. When it is refused, none of them
-    /// has a place and memory stays as it is.
+    /// Holds `rows` when others can write them at the same time and the order
+    /// counts: when their store gets a write first, or when peers write here.
+    fn hold_rows<'a>(
+        &self,
+        rows: impl Iterator<Item = &'a Arc<dyn AnyItem>> + Clone,
+    ) -> Option<crate::store::RowsHeld<'_>> {
+        let is_ordered = self.registry.shares_with_peers()
+            || rows
+                .clone()
+                .any(|item| self.hands_over_first(item.entity_type()));
+        is_ordered.then(|| self.registry.hold_rows(rows))
+    }
+
+    /// The row before a write of `item`, given what memory shows. In a
+    /// partition a write that has its place already can be on its way, and
+    /// that one is newer. The preview of an undo says this. The store does not
+    /// ask for it, since it compares a write with what it holds. The row is
+    /// held.
+    fn row_before(
+        &self,
+        item: &Arc<dyn AnyItem>,
+        stored: Option<&Arc<dyn AnyItem>>,
+    ) -> Option<Arc<dyn AnyItem>> {
+        self.leaves_in_transit(item.entity_type(), &item.id())
+            .map_or_else(|| stored.cloned(), Leaves::into_row)
+    }
+
+    /// What the newest write on its way here leaves of a row.
+    fn leaves_in_transit(&self, entity_type: &str, id: &Arc<str>) -> Option<Leaves> {
+        self.home.as_ref()?.transit.leaves(entity_type, id)
+    }
+
+    /// Says that a write of each of `rows` has its place and changes memory
+    /// now, ahead of older ones that are on their way. The rows are held.
+    fn overtake<'a>(&self, rows: impl Iterator<Item = &'a Arc<dyn AnyItem>>) {
+        if let Some(home) = &self.home {
+            for item in rows {
+                home.transit.overtaken(item.entity_type(), &item.id());
+            }
+        }
+    }
+
+    /// Whether a write that was admitted before still changes memory. The row
+    /// is held.
+    fn arrives(&self, item: &Arc<dyn AnyItem>, origin: Origin) -> Arrival {
+        self.home
+            .as_ref()
+            .filter(|_| !origin.should_persist())
+            .map_or(Arrival::Direct, |home| home.transit.arrives(item))
+    }
+
+    /// A write that came late to memory was made and is stored all the same,
+    /// so the sagas hear of it. What it would have set off, the later write of
+    /// the row does or has undone.
+    fn tell_sagas_of_late(&self, items: &[Arc<dyn AnyItem>], change: MEventType, origin: Origin) {
+        if !origin.should_produce() {
+            return;
+        }
+        for item in items {
+            match change {
+                MEventType::SET => self.send_set_to_sink(item),
+                MEventType::DEL => self.send_del_to_sink(item),
+            }
+        }
+    }
+
+    /// The records of those `rows` whose store gets them first. They are made
+    /// before the rows are held, so that others wait less.
+    fn make_first<'a>(
+        &self,
+        rows: impl Iterator<Item = (&'a Arc<dyn AnyItem>, MEventType)>,
+    ) -> Vec<Made> {
+        rows.filter_map(|(item, change)| {
+            let backend = self.persisters.resolve(item.entity_type())?;
+            backend.operations()?;
+            Some(Made {
+                record: self.record_of(item, change),
+                item: Arc::clone(item),
+                change,
+                backend,
+            })
+        })
+        .collect()
+    }
+
+    /// Gives `handed` its place in the order of the store as one item.
+    /// `replaced` says what each row was before. When it is refused, none of
+    /// them has a place and memory stays as it is.
     ///
-    /// Nobody else writes these rows until the guards are dropped, so memory
-    /// has the writes of a row in the order of the store. The caller changes
-    /// memory meanwhile, and calls nothing that can write.
+    /// The caller holds the rows until memory has the change too. So nobody
+    /// else writes these rows meanwhile, and memory has the writes of a row in
+    /// the order of the store.
     fn hand_over_first(
         &self,
-        rows: &[RowChange<'_>],
-    ) -> Result<Vec<std::sync::MutexGuard<'_, ()>>, PersistError> {
+        handed: Vec<Made>,
+        replaced: impl Fn(&Arc<dyn AnyItem>) -> Option<Arc<dyn AnyItem>>,
+    ) -> Result<(), PersistError> {
         let mut batches: Vec<(Arc<dyn crate::server::Persister>, Vec<_>)> = Vec::new();
-        for (item, change, old) in rows {
-            let Some(backend) = self.persisters.resolve(item.entity_type()) else {
-                continue;
-            };
-            let write = self.write_of(backend.as_ref(), item, *change, *old);
+        let mut rows = Vec::with_capacity(handed.len());
+        for Made {
+            item,
+            change,
+            backend,
+            record,
+        } in handed
+        {
+            let old = replaced(&item);
+            let preview = Self::preview_of(backend.as_ref(), &item, change, &record, old.as_ref());
+            let write = super::GroupedWrite { record, preview };
+            rows.push((item, change));
             match batches
                 .iter_mut()
                 .find(|(held, _)| Arc::ptr_eq(held, &backend))
@@ -4790,7 +4971,6 @@ impl MykoServerContext {
                 None => batches.push((backend, vec![write])),
             }
         }
-        let order = self.registry.in_order(rows.iter().map(|(item, ..)| *item));
         for (backend, writes) in batches {
             for write in &writes {
                 let transactions = &self.registry.transactions;
@@ -4798,10 +4978,10 @@ impl MykoServerContext {
             }
             backend.persist_batch(writes)?;
         }
-        for (item, change, _) in rows {
+        for (item, change) in &rows {
             self.remember_partition_row(item, *change);
         }
-        Ok(order)
+        Ok(())
     }
 
     /// Write a replacement's rows to the log before any of it is applied

@@ -307,3 +307,19 @@ fn a_close_whose_thread_breaks_says_so_without_a_limit() {
     drop(store);
     std::fs::remove_dir_all(&path).unwrap();
 }
+
+/// A write that comes after a close never had a place, so its answer does not
+/// say that it may still be stored.
+#[test]
+fn a_write_after_a_close_is_answered_as_refused() {
+    let (store, _control, path) = open("close-behind-refused", StoreOptions::default());
+    let persister = store.persister();
+    let ((), stored) = Operation::run(|| persister.persist(note("before")).unwrap());
+    stored.wait().unwrap();
+    store.close().unwrap();
+    let (refused, late) = Operation::run(|| persister.persist(note("late")));
+    assert!(refused.is_err());
+    assert_eq!(late.wait(), Err(NotStored::Refused(CLOSED.to_owned())));
+    drop((persister, store));
+    std::fs::remove_dir_all(path).unwrap();
+}
