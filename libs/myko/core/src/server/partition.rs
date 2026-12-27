@@ -1887,6 +1887,26 @@ impl Partitions {
 
     pub(crate) fn open(self: &Arc<Self>, key: PartitionKey) -> Arc<Partition> {
         let _topology = self.topology.lock();
+        self.open_held(key)
+    }
+
+    /// Opens or closes the partition of a lifecycle row, as root has the row
+    /// now. Two writes of the row can come here in the other order than they
+    /// had in memory, and whoever comes last sees what both left.
+    fn follow_lifecycle(self: &Arc<Self>, row: &Item) {
+        let _topology = self.topology.lock();
+        let (registry, id) = (&self.root.registry, row.id());
+        let is_there = registry.one_row(row.entity_type(), &id).is_some();
+        let key = PartitionKey(id);
+        if is_there {
+            drop(self.open_held(key));
+        } else {
+            self.close_held(&key);
+        }
+    }
+
+    /// [`Self::open`] for a caller that holds the topology.
+    fn open_held(self: &Arc<Self>, key: PartitionKey) -> Arc<Partition> {
         if let Some(partition) = self.get(&key) {
             return partition;
         }
@@ -1988,6 +2008,11 @@ impl Partitions {
 
     pub(crate) fn close(&self, key: &PartitionKey) {
         let _topology = self.topology.lock();
+        self.close_held(key);
+    }
+
+    /// [`Self::close`] for a caller that holds the topology.
+    fn close_held(&self, key: &PartitionKey) {
         let Some((_, partition)) = self.open.remove(key) else {
             return;
         };
@@ -2585,15 +2610,10 @@ impl Partitions {
         if self.schema.lifecycle == Some(entity_type) {
             for item in items {
                 let key = PartitionKey(item.id());
-                match change {
-                    MEventType::SET => {
-                        if self.get(&key).is_none() {
-                            opened.insert(key.clone());
-                        }
-                        drop(self.open(key));
-                    }
-                    MEventType::DEL => self.close(&key),
+                if change == MEventType::SET && self.get(&key).is_none() {
+                    opened.insert(key);
                 }
+                self.follow_lifecycle(item);
             }
         }
         let partitioned = |entity_type: &str| self.is_partitioned(entity_type);

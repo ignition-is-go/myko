@@ -710,3 +710,45 @@ fn a_removal_by_id_removes_a_row_that_is_on_its_way() {
     drop((room, started, server));
     held::close(store, &path);
 }
+
+/// Writes of one room from two threads leave its partition open when its row
+/// is there and closed when it is not, as a start would.
+#[test]
+fn a_room_is_open_when_its_row_is_there() {
+    ends(open_and_close, number("MYKO_NODE_STORE_RACE_PAIRS", 4000));
+}
+
+fn open_and_close(pairs: u64) {
+    let (store, _control, path) = held::open("partition-order-lifecycle", options(0));
+    let (started, server) = serve(&store);
+    let meet = Barrier::new(2);
+    let wrong = AtomicU64::new(0);
+    let room = Room { id: "r".into() };
+    let key = PartitionKey::new("r");
+    std::thread::scope(|scope| {
+        for opens in [true, false] {
+            let (server, meet, wrong, room, key) = (&server, &meet, &wrong, &room, &key);
+            scope.spawn(move || {
+                for _ in 0..pairs {
+                    meet.wait();
+                    if opens {
+                        server.set(room).unwrap();
+                    } else {
+                        server.del(room).unwrap();
+                    }
+                    meet.wait();
+                    if opens {
+                        let is_there = server.entity_snapshot::<Room>(&room.id).is_some();
+                        if server.partition(key).is_some() != is_there {
+                            wrong.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    meet.wait();
+                }
+            });
+        }
+    });
+    assert_eq!(wrong.into_inner(), 0, "of {pairs}");
+    drop((started, server));
+    held::close(store, &path);
+}
