@@ -1600,6 +1600,12 @@ macro_rules! for_each_undo_case {
             what_a_person_writes_in_a_room_while_its_undo_reads_is_kept
             a_write_in_a_room_that_an_undo_is_closing_is_refused
             a_removal_of_what_a_creation_made_is_a_later_change
+            an_undo_that_the_store_takes_in_part_says_so
+            what_an_undo_wrote_before_a_refusal_is_in_memory_too
+            a_row_that_an_undo_took_out_of_a_room_stays_out_after_a_crash
+            an_undo_in_a_room_that_failed_is_refused
+            a_history_that_begins_while_an_undo_reads_counts
+            a_transaction_that_left_nothing_is_undone_once
             an_undo_leaves_what_another_node_wrote
             a_row_of_another_node_that_comes_while_an_undo_reads_stays
             a_row_that_is_gone_is_found_once

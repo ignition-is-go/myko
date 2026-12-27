@@ -291,10 +291,14 @@ impl HistoryReplayProvider for Watched {
 
 /// A store that counts how the records of each transaction reach it. It gives a
 /// write its place after `place`. An undo waits for the disk at `wait`. While `is_older`, the settings that it stores
-/// lack the fields that a later version of the type makes a value for.
+/// lack the fields that a later version of the type makes a value for. It takes
+/// no write of the row `refuses`, once. While `is_rowwise`, it takes no group
+/// of writes as one.
 struct Counted {
     inner: Arc<dyn Persister>,
     is_older: Arc<AtomicBool>,
+    is_rowwise: Arc<AtomicBool>,
+    refuses: Arc<Mutex<Option<Arc<str>>>>,
     place: Moment,
     wait: Moment,
     alone: Arc<Mutex<Vec<Arc<str>>>>,
@@ -303,6 +307,26 @@ struct Counted {
     open: Mutex<Option<Vec<Arc<str>>>>,
 }
 impl Counted {
+    fn accepts<'a>(
+        &self,
+        mut records: impl Iterator<Item = &'a EventRecord>,
+    ) -> Result<(), PersistError> {
+        let Ok(mut refuses) = self.refuses.lock() else {
+            return Ok(());
+        };
+        let refused = records.find(|record| {
+            let id = record.event.item.get("id").and_then(|id| id.as_str());
+            id.is_some() && id == refuses.as_deref()
+        });
+        let Some(refused) = refused else {
+            return Ok(());
+        };
+        *refuses = None;
+        Err(PersistError {
+            entity_type: refused.event.item_type.clone(),
+            message: "the store takes no more".into(),
+        })
+    }
     fn as_written(&self, record: &mut EventRecord) {
         if self.is_older.load(Ordering::SeqCst)
             && &*record.event.item_type == UndoSetting::ENTITY_NAME_STATIC
@@ -328,6 +352,7 @@ impl Persister for Counted {
         self.inner.persist(event)
     }
     fn persist_record(&self, mut record: EventRecord) -> Result<(), PersistError> {
+        self.accepts(std::iter::once(&record))?;
         self.takes(&mut record);
         self.place.reach();
         self.inner.persist_record(record)
@@ -337,6 +362,7 @@ impl Persister for Counted {
         mut record: EventRecord,
         preview: Option<Arc<myko::entities::undo::UndoPreviewInput>>,
     ) -> Result<(), PersistError> {
+        self.accepts(std::iter::once(&record))?;
         self.takes(&mut record);
         self.place.reach();
         self.inner.persist_record_with_preview(record, preview)
@@ -357,6 +383,7 @@ impl Persister for Counted {
         self.inner.flush()
     }
     fn persist_batch(&self, mut writes: Vec<GroupedWrite>) -> Result<(), PersistError> {
+        self.accepts(writes.iter().map(|write| &write.record))?;
         for write in &mut writes {
             self.takes(&mut write.record);
         }
@@ -378,6 +405,9 @@ impl Persister for Counted {
         self.inner.end_whole(finished)
     }
     fn operations(&self) -> Option<Arc<dyn StoresOperations>> {
+        if self.is_rowwise.load(Ordering::SeqCst) {
+            return None;
+        }
         self.inner.operations()
     }
 }
@@ -392,6 +422,8 @@ struct Rooms {
     place: Moment,
     wait: Moment,
     is_older: Arc<AtomicBool>,
+    is_rowwise: Arc<AtomicBool>,
+    refuses: Arc<Mutex<Option<Arc<str>>>>,
     alone: Arc<Mutex<Vec<Arc<str>>>>,
     whole: Arc<Mutex<Vec<Vec<Arc<str>>>>>,
     store: Box<dyn Store>,
@@ -425,10 +457,14 @@ impl Rooms {
         let (origin, writers) = (Moment::default(), Moment::default());
         let asked = Arc::<AtomicUsize>::default();
         let is_older = Arc::<AtomicBool>::default();
+        let is_rowwise = Arc::<AtomicBool>::default();
+        let refuses = Arc::<Mutex<Option<Arc<str>>>>::default();
         let (alone, whole) = (Arc::default(), Arc::default());
         let backend: Arc<dyn Persister> = Arc::new(Counted {
             inner: store.persister(),
             is_older: Arc::clone(&is_older),
+            is_rowwise: Arc::clone(&is_rowwise),
+            refuses: Arc::clone(&refuses),
             place: place.clone(),
             wait: wait.clone(),
             alone: Arc::clone(&alone),
@@ -467,6 +503,8 @@ impl Rooms {
             place,
             wait,
             is_older,
+            is_rowwise,
+            refuses,
             alone,
             whole,
             store,
@@ -2327,5 +2365,197 @@ pub fn a_removal_of_what_a_creation_made_is_a_later_change() -> anyhow::Result<(
     anyhow::ensure!(undone == Ok(1), "{undone:?}");
     rooms.settled()?;
     anyhow::ensure!(rooms.settings_of("light").is_empty());
+    Ok(())
+}
+
+/// The next write of the row `id` is refused.
+fn refuse(rooms: &Rooms, id: &str) {
+    if let Ok(mut refuses) = rooms.refuses.lock() {
+        *refuses = Some(id.into());
+    }
+}
+
+/// A store that takes a group of writes as one takes all of an undo in a room
+/// or none. Another one can take some. Memory has what the store has, and the
+/// refusal names it.
+pub fn an_undo_that_the_store_takes_in_part_says_so() -> anyhow::Result<()> {
+    const NOTES: [&str; 3] = ["a", "b", "c"];
+    let left = |rooms: &Rooms| {
+        let mut left = NOTES.to_vec();
+        left.retain(|id| rooms.row::<UndoNote>("red", id).is_some());
+        left
+    };
+    for is_rowwise in [false, true] {
+        for refused in NOTES {
+            let rooms = Rooms::new()?;
+            rooms.is_rowwise.store(is_rowwise, Ordering::SeqCst);
+            let takes_groups = rooms.backend.operations().is_some();
+            let ctx = rooms.command("alice", "three", Some("red"))?;
+            for id in NOTES {
+                ctx.emit_set(&note(id, "red", id)).map_err(command_error)?;
+            }
+            drop(ctx);
+            rooms.settled()?;
+            refuse(&rooms, refused);
+            let why = match rooms.undo("alice", "three") {
+                Err(why) => why,
+                Ok(undone) => anyhow::bail!("{refused} was refused, and {undone} undone"),
+            };
+            rooms.settled()?;
+            let in_memory = left(&rooms);
+            anyhow::ensure!(in_memory.contains(&refused));
+            anyhow::ensure!(!takes_groups || in_memory == NOTES, "{in_memory:?}");
+            for id in NOTES {
+                let is_named = why.contains(&format!("UndoNote:{id}"));
+                anyhow::ensure!(is_named != in_memory.contains(&id), "{in_memory:?}: {why}");
+            }
+            let rooms = rooms.restart()?;
+            anyhow::ensure!(
+                left(&rooms) == in_memory,
+                "{:?} {in_memory:?}",
+                left(&rooms)
+            );
+            if takes_groups {
+                let undone = rooms.undo("alice", "three");
+                anyhow::ensure!(undone == Ok(3), "{undone:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The rows in rooms have their place when the shared one is refused.
+pub fn what_an_undo_wrote_before_a_refusal_is_in_memory_too() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.everywhere("alice", "all", 5)?;
+    refuse(&rooms, "desk");
+    let undone = rooms.undo("alice", "all");
+    rooms.settled()?;
+    let is_named =
+        |why: &String| why.contains("is stored: UndoSetting:") && !why.contains("UndoDesk:desk");
+    anyhow::ensure!(undone.as_ref().is_err_and(is_named), "{undone:?}");
+    let values = |rooms: &Rooms| -> anyhow::Result<_> {
+        Ok([rooms.setting("red")?.value, rooms.setting("blue")?.value])
+    };
+    let in_memory = values(&rooms)?;
+    anyhow::ensure!(in_memory == [None, None], "{in_memory:?}");
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(values(&rooms)? == in_memory);
+    let desk = rooms.server.entity_snapshot::<UndoDesk>(&"desk".into());
+    anyhow::ensure!(desk.is_some());
+    Ok(())
+}
+
+/// The propagation of a room panics.
+fn crash(rooms: &Rooms, room: &str) -> anyhow::Result<()> {
+    let room = rooms.server.partition(&key(room));
+    let room = room.ok_or_else(|| anyhow::anyhow!("the room is not open"))?;
+    #[allow(clippy::panic, reason = "this is what the test is about")]
+    room.domain()
+        .hand_off(|| panic!("a crash that a test wants"));
+    room.domain().flush();
+    anyhow::ensure!(room.domain().failure().is_some());
+    Ok(())
+}
+
+fn until(mut is_so: impl FnMut() -> bool) -> anyhow::Result<()> {
+    let began = std::time::Instant::now();
+    while !is_so() {
+        anyhow::ensure!(began.elapsed() < LIMIT, "it did not come");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+fn runs(rooms: &Rooms, room: &str) -> bool {
+    let room = rooms.server.partition(&key(room));
+    room.is_some_and(|room| room.domain().failure().is_none())
+}
+
+/// A room that is built again after a crash has what was remembered of it.
+pub fn a_row_that_an_undo_took_out_of_a_room_stays_out_after_a_crash() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "hello"))?;
+    rooms.edit("alice", "keep", Some("blue"), &note("k", "blue", "kept"))?;
+    rooms.edit("alice", "carry", None, &note("n", "blue", "hello"))?;
+    let undone = rooms.undo("alice", "carry");
+    anyhow::ensure!(undone == Ok(1), "{undone:?}");
+    crash(&rooms, "blue")?;
+    until(|| runs(&rooms, "blue"))?;
+    anyhow::ensure!(rooms.row::<UndoNote>("blue", "k").is_some());
+    anyhow::ensure!(rooms.row::<UndoNote>("blue", "n").is_none());
+    anyhow::ensure!(rooms.row::<UndoNote>("red", "n").is_some());
+    Ok(())
+}
+
+pub fn an_undo_in_a_room_that_failed_is_refused() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "hello"))?;
+    // It is built again after each crash, until it had too many.
+    let is_over = || {
+        let room = rooms.server.partition_recovery(&key("red"));
+        room.is_some_and(|recovery| recovery.exhausted)
+    };
+    until(|| {
+        if !is_over() && runs(&rooms, "red") {
+            drop(crash(&rooms, "red"));
+        }
+        is_over()
+    })?;
+    let undone = rooms.undo("alice", "write");
+    let says_so = |why: &String| why.contains("partition red failed");
+    anyhow::ensure!(undone.as_ref().is_err_and(says_so), "{undone:?}");
+    let rooms = rooms.restart()?;
+    anyhow::ensure!(rooms.row::<UndoNote>("red", "n").is_some());
+    Ok(())
+}
+
+pub fn a_history_that_begins_while_an_undo_reads_counts() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "hello"))?;
+    let server = rooms.server.clone();
+    rooms.read.set(move || {
+        ends(move || {
+            let begins = myko::entities::undo::begin_undo_history(&server, "later");
+            anyhow::ensure!(begins == Ok(true), "{begins:?}");
+            Ok(())
+        });
+    });
+    let undone = rooms.undo("alice", "write");
+    anyhow::ensure!(undone.is_err(), "{undone:?}");
+    anyhow::ensure!(rooms.row::<UndoNote>("red", "n").is_some());
+    Ok(())
+}
+
+/// Nothing is left of the transaction, so only the receipt says that it was
+/// undone.
+pub fn a_transaction_that_left_nothing_is_undone_once() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let ctx = rooms.command("alice", "blink", Some("red"))?;
+    ctx.emit_set(&note("n", "red", "hello"))
+        .map_err(command_error)?;
+    ctx.emit_del(&note("n", "red", "hello"))
+        .map_err(command_error)?;
+    drop(ctx);
+    rooms.settled()?;
+    let (server, first) = (rooms.server.clone(), Arc::<Mutex<Option<bool>>>::default());
+    let tell = Arc::clone(&first);
+    rooms.read.set(move || {
+        let is_undone = ends(move || {
+            let transaction_id = "blink".into();
+            let ctx = command_on(&server, "alice", "undo-first", None)?;
+            let undone = UndoTransaction { transaction_id }
+                .execute(ctx)
+                .map_err(command_error)?;
+            anyhow::ensure!(undone.events_applied == 0);
+            Ok(())
+        });
+        if let Ok(mut first) = tell.lock() {
+            *first = Some(is_undone);
+        }
+    });
+    let undone = rooms.undo("alice", "blink");
+    anyhow::ensure!(first.lock().is_ok_and(|first| *first == Some(true)));
+    anyhow::ensure!(undone.is_err(), "{undone:?}");
     Ok(())
 }
