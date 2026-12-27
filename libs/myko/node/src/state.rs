@@ -130,6 +130,10 @@ struct SubjectKey {
 }
 
 impl SubjectKey {
+    fn plain(&self) -> PlainType {
+        (Arc::clone(&self.ty.package), Arc::clone(&self.ty.name))
+    }
+
     /// The subject whatever major a change names it at. An edge names its
     /// ends with their types, so their majors are left out too.
     fn new(root: Root, ty: &TypeName, subject: &Subject) -> Self {
@@ -443,6 +447,42 @@ impl Contribution {
             .filter(move |(_, scope)| matches!(scope, Scope::Field(named) if &**named == field))
             .map(|(named, _)| *named)
     }
+}
+
+/// The package and the name of a type, whatever its major.
+pub type PlainType = (Arc<str>, Arc<str>);
+
+/// What a program knows of the forms of values that their majors do not say.
+/// Two builds can give one major two forms until a release has it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Forms {
+    /// The subjects that no migration writes again. Their values stay at the
+    /// major they were written at, also when the level rises past it.
+    pub left: BTreeMap<PlainType, BTreeSet<Subject>>,
+    /// The number from which on the node's own chain has migrated values in
+    /// the form that this program gives them. One before it is of a migration
+    /// that stopped, and is written again.
+    pub migrated_from: BTreeMap<PlainType, Sequence>,
+}
+
+/// Who changed a subject.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Changed {
+    /// The newest change that the node itself wrote at or below the major it
+    /// was asked for: its number and its major.
+    pub own: Option<(Sequence, u32)>,
+    /// Whether another node wrote one.
+    pub has_others: bool,
+}
+
+/// Whose changes the values are from that a subject shows. A value that a
+/// migration wrote is from the changes it was made from.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Sources {
+    /// The oldest change of the node itself.
+    pub own: Option<Sequence>,
+    /// The majors of those of other nodes.
+    pub others: BTreeSet<u32>,
 }
 
 /// The merged state of every subject a node holds accepted changes of.
@@ -778,6 +818,16 @@ impl State {
             })
     }
 
+    /// The newest major at which a change removed the subject.
+    pub fn removed_at(&self, root: Root, ty: &TypeName, subject: &Subject) -> Option<u32> {
+        self.subjects
+            .get(&SubjectKey::new(root, ty, subject))?
+            .removals
+            .values()
+            .map(|removal| removal.major)
+            .max()
+    }
+
     /// Every subject the node holds an accepted change of under `root`,
     /// removed ones included, ordered by type. The major in a type is 0.
     pub fn subjects(&self, root: Root) -> impl Iterator<Item = (&TypeName, &Subject)> {
@@ -785,6 +835,106 @@ impl State {
             .iter()
             .filter(move |(key, state)| key.root == root && !state.is_empty())
             .map(|(key, _)| (&key.ty, &key.subject))
+    }
+
+    /// Who wrote the accepted changes of a subject up to the major in `ty`.
+    /// Those that others replaced play no part.
+    pub fn changed(&self, root: Root, ty: &TypeName, subject: &Subject, own: &ChainId) -> Changed {
+        let mut changed = Changed::default();
+        let Some(state) = self.subjects.get(&SubjectKey::new(root, ty, subject)) else {
+            return changed;
+        };
+        let writes = state.fields.values().flat_map(|held| held.writes.keys());
+        for by in writes
+            .chain(state.removals.keys())
+            .filter_map(|entry| self.by_entry.get(entry))
+            .filter(|by| by.major <= ty.major)
+        {
+            if by.at.0 == *own {
+                changed.own = changed.own.max(Some((by.at.1, by.major)));
+            } else {
+                changed.has_others = true;
+            }
+        }
+        changed
+    }
+
+    /// Whose changes the values of a subject at `at` are from.
+    pub fn sources(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+        at: At<'_>,
+        own: &ChainId,
+    ) -> Sources {
+        let mut sources = Sources::default();
+        let Some(state) = self.known(root, ty, subject, at) else {
+            return sources;
+        };
+        for field in state.fields.keys() {
+            let shown = state.current(field, at).into_iter();
+            let shown = shown.filter(|alternate| alternate.value.is_some());
+            let left = shown.map(|alternate| alternate.entry).collect();
+            self.trace(field, left, own, &mut sources);
+        }
+        sources
+    }
+
+    /// Whose changes the values of a subject were from that the newest removal
+    /// of `own` took away.
+    pub fn removed_sources(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+        own: &ChainId,
+    ) -> Sources {
+        let mut sources = Sources::default();
+        let Some(state) = self.subjects.get(&SubjectKey::new(root, ty, subject)) else {
+            return sources;
+        };
+        let removals = state.removals.keys();
+        let removals = removals.filter_map(|entry| self.by_entry.get(entry));
+        let Some(removal) = removals
+            .filter(|by| by.at.0 == *own)
+            .max_by_key(|by| by.at.1)
+        else {
+            return sources;
+        };
+        for (field, held) in &state.fields {
+            let named = removal.names.iter().map(|(named, _)| *named);
+            let left = named
+                .filter(|named| {
+                    let write = held.writes.get(named);
+                    write.is_some_and(|write| write.value.is_some())
+                })
+                .collect();
+            self.trace(field, left, own, &mut sources);
+        }
+        sources
+    }
+
+    /// Adds to `sources` whose changes the entries `left` have their value of
+    /// `field` from.
+    fn trace(&self, field: &str, mut left: Vec<EntryId>, own: &ChainId, sources: &mut Sources) {
+        let mut looked_at = BTreeSet::new();
+        while let Some(entry) = left.pop() {
+            let Some(by) = self.by_entry.get(&entry) else {
+                continue;
+            };
+            if !looked_at.insert(entry) {
+                continue;
+            }
+            if by.migrated {
+                left.extend(by.names_in(field));
+            } else if by.at.0 == *own {
+                let oldest = sources.own.map_or(by.at.1, |oldest| oldest.min(by.at.1));
+                sources.own = Some(oldest);
+            } else {
+                sources.others.insert(by.major);
+            }
+        }
     }
 
     /// The names of the fields this node holds of a subject.
@@ -836,21 +986,30 @@ impl State {
     ///
     /// When `to` is the level itself, what is left is each value in an older
     /// shape in a field that has none in the shape of the level.
+    ///
+    /// What `forms` says stays as it is has nothing left, and a migrated value
+    /// of `own` that it calls older than this program's form is outdated.
     pub fn unmigrated(
         &self,
-        root: Root,
-        package: &str,
+        (root, package): (Root, &str),
         at: At<'_>,
         to: u32,
+        (forms, own): (&Forms, &ChainId),
     ) -> Vec<(TypeName, Subject, Vec<Rewrite>)> {
         self.subjects
             .iter()
             .filter(|(key, _)| key.root == root && &*key.ty.package == package)
+            .filter(|(key, _)| {
+                let left = forms.left.get(&key.plain());
+                left.is_none_or(|left| !left.contains(&key.subject))
+            })
             .map(|(key, state)| {
+                let from = forms.migrated_from.get(&key.plain());
+                let from = from.map(|from| (own, *from));
                 let rewrites = state
                     .fields
                     .keys()
-                    .flat_map(|field| self.unmigrated_in(key, state, field, at, to))
+                    .flat_map(|field| self.unmigrated_in(key, state, field, (at, to), from))
                     .collect::<Vec<_>>();
                 (key.ty.clone(), key.subject.clone(), rewrites)
             })
@@ -863,8 +1022,8 @@ impl State {
         key: &SubjectKey,
         state: &SubjectState,
         field: &str,
-        at: At<'_>,
-        to: u32,
+        (at, to): (At<'_>, u32),
+        from: Option<(&ChainId, Sequence)>,
     ) -> Vec<Rewrite> {
         // NOTE(ts): only the voters replace what they decided. It is shown as
         // it was written, and holds no level back.
@@ -888,10 +1047,12 @@ impl State {
             else {
                 continue;
             };
+            let is_of_another_form =
+                from.is_some_and(|(own, from)| by.at.0 == *own && by.at.1 < from);
             let mut is_current = false;
             let mut is_known = false;
             for named in by.names_in(field) {
-                if sources.iter().any(|source| source.entry == named) {
+                if !is_of_another_form && sources.iter().any(|source| source.entry == named) {
                     is_current = true;
                     migrated.insert(named);
                 }

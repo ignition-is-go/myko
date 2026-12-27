@@ -1,0 +1,35 @@
+[workspace]
+
+[workspace.dependencies]
+myko = { path = "../../../../core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[package]
+name = "fixture-build-two"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "fixture-build-two"
+path = "../driver.rs"
+
+[dependencies]
+fixture-early = { path = "early" }
+fixture-first = { path = "first" }
+fixture-notes = { path = "notes" }
+fixture-unread = { path = "unread" }
+myko.workspace = true
+myko-auth = { path = "../../../../auth" }
+myko-node-store = { path = "../../.." }
+myko-server = { path = "../../../../server", default-features = false }
+serde_json.workspace = true
+
+[features]
+default = ["early", "first"]
+early = []
+first = []
+forms = []
+mixed = []
+split = []

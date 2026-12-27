@@ -1,15 +1,22 @@
 //! The level of each package under the store's root.
 //!
 //! A level is the major of a package that rows are written at. The node keeps
-//! it, and this module decides what the store does about it when it opens:
+//! it. The major a build writes and what it reads of older ones come from the
+//! package's `stored-types.txt`, by way of [`myko::stored`]. This module
+//! decides what the store does about a level when it opens:
 //!
 //! | The root's level | The store |
 //! | --- | --- |
-//! | none | records the major this build defines the package at |
-//! | that major | does nothing |
-//! | below that major | rewrites the rows with this build's [`Readers`] and raises the level, in one decision |
+//! | none | records the major this build writes the package at |
+//! | that major | rewrites what arrived in an older shape, where it can |
+//! | below that major | rewrites the rows and raises the level, in one decision |
 //! | below it, and a reader is missing or refuses a value | holds the package |
 //! | above that major | holds the package |
+//!
+//! It also holds a package whose file does not describe its types as they
+//! are, since the rows it would write name a major they are not of. Whether a
+//! release has the major plays no part. What two builds can disagree on then
+//! is in [`crate::forms`].
 //!
 //! To hold a package is to keep its rows in the journal, hand none of them to
 //! the server, and refuse every write of its types. Other packages go on.
@@ -18,23 +25,56 @@
 //! to another, so no other holder can be left behind by a raise. A level
 //! never goes down.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use myko_entry::{Motion, Root, Signer, TypeName};
+use myko::stored::{self, Linked, Unread};
+use myko_entry::{ChainId, Motion, Root, Signer, TypeName};
 use myko_journal::Journal;
 pub use myko_node::Upgrade;
-use myko_node::{Build, LevelReading, Node, Outcome, WriteError};
+use myko_node::{Build, LevelReading, LevelRefused, Lift, Node, Outcome, WriteError};
 
-use crate::{folder::StartError, grouped::Shared};
+use crate::{
+    folder::StartError,
+    forms::{Forms, Kept},
+    grouped::Shared,
+    moves,
+    progress::Progress,
+};
 
-/// What reads the values of an older major: for each package and major, the
-/// function that gives a value as the next major has it.
+/// What reads the values of an older major, for a package that has no
+/// `stored-types.txt`: for each package and major, the function that gives a
+/// value as the next major has it.
 ///
-/// An application that takes a new major of a package whose rows it stores
-/// states one for each major on the way. Where a type did not change, the
-/// function returns its value as it is.
+/// A package with that file brings its own readers, and one stated here takes
+/// their place.
 #[derive(Clone, Default)]
 pub struct Readers(Vec<(String, u32, Upgrade)>);
+
+/// A build that states the major it reads of each of `packages`, and the first
+/// major of each package that types left. `left` has the packages that take
+/// those types.
+///
+/// Whoever decides on a level believes what is stated here. So nothing is
+/// stated of a package that this build would hold.
+fn stating(
+    packages: &BTreeMap<&'static str, u32>,
+    left: Vec<(&'static str, u32, Vec<&'static str>)>,
+    has_problems: impl Fn(&str) -> bool,
+) -> Build {
+    let written = packages
+        .iter()
+        .filter(|(package, _)| !has_problems(package))
+        .map(|(package, major)| (*package, *major));
+    let left = left
+        .into_iter()
+        .filter(|(_, _, takers)| !takers.iter().any(|taker| has_problems(taker)))
+        .map(|(package, until, _)| (package, until));
+    written
+        .chain(left)
+        .fold(Build::opaque(), |build, (package, major)| {
+            build.reading(package, major)
+        })
+}
 
 impl Readers {
     /// These readers, and one for the values of `package` at `major`.
@@ -46,12 +86,25 @@ impl Readers {
 
     /// What this program reads. The node hands values out as bytes, and the
     /// store reads them, so the store checks each level itself.
+    ///
+    /// A package with problems is not stated, so this node signs no level of
+    /// it and tells nobody that it reads one.
     pub(crate) fn build(self, packages: &BTreeMap<&'static str, u32>) -> Build {
-        let build = packages
-            .iter()
-            .fold(Build::opaque(), |build, (package, major)| {
-                build.reading(package, *major)
+        let has_problems = |package: &str| unfit(package).is_some();
+        let left = moves::left_behind(packages)
+            .into_iter()
+            .map(|(package, until)| {
+                let takers = stored::sources().filter(|(_, source)| source.package == package);
+                (package, until, takers.map(|(to, _)| to).collect())
             });
+        let mut build = stating(packages, left.collect(), has_problems);
+        for package in packages.keys().filter(|package| !has_problems(package)) {
+            if let Some(linked) = stored::linked().get(package) {
+                for older in linked.older() {
+                    build = build.lifting(package, older, lift(linked));
+                }
+            }
+        }
         self.0
             .into_iter()
             .fold(build, |build, (package, major, upgrade)| {
@@ -60,7 +113,19 @@ impl Readers {
     }
 }
 
-/// Every package that defines a type here, and its major.
+fn lift(linked: &'static Linked) -> Lift {
+    Arc::new(move |ty, field, value| {
+        linked
+            .read(&ty.name, ty.major, field, value)
+            .map_err(|Unread| LevelRefused::Unreadable {
+                ty: ty.clone(),
+                field: field.to_owned(),
+            })
+    })
+}
+
+/// Every package that defines a type here, and the major its rows are written
+/// at.
 ///
 /// # Errors
 ///
@@ -82,12 +147,30 @@ pub fn packages() -> Result<BTreeMap<&'static str, u32>, StartError> {
         .collect()
 }
 
-/// Brings the level of each package to the major this build defines it at,
-/// where it can, and returns why each other package is held.
+/// Why each held package is held.
+pub type HeldPackages = BTreeMap<&'static str, String>;
+
+/// Why this build writes no row of `package`, whatever the store has.
+fn unfit(package: &str) -> Option<String> {
+    let problems = stored::linked().get(package)?.problems();
+    (!problems.is_empty()).then(|| {
+        format!(
+            "this build's stored-types.txt of {package} does not say how to write its rows: {}",
+            problems.join("; ")
+        )
+    })
+}
+
+/// Brings the level of each package to the major this build writes it at,
+/// where it can, and returns why each other package is held. The rows that are
+/// `kept` stay at the major they have.
 ///
 /// What it wrote is durable when it returns. It can be stopped at any point:
 /// the next open goes on from there, and nothing of a rewrite shows before
 /// the decision that raises the level.
+///
+/// A raise says how many rows are ahead, how far it is each time that
+/// `logged_every` has passed, and when it is done.
 ///
 /// # Errors
 ///
@@ -96,99 +179,190 @@ pub fn settle<J: Journal, S: Signer>(
     node: &mut Node<Shared<J>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
-) -> Result<BTreeMap<&'static str, String>, StartError> {
-    let failed = |error: WriteError| StartError::Level(error.to_string());
+    (forms, kept): (&mut Forms, &Kept),
+    logged_every: Option<Duration>,
+) -> Result<HeldPackages, StartError> {
+    let mut held = in_the_way(node, root, packages)?;
+    // Found out before anything is written, so that a package whose rows
+    // cannot all come along keeps the level it has.
+    moves::find(node, root, packages, &mut held, kept)?;
+    let top = node.journal().top(&ChainId::of(&node.key(), &root))?;
+    let next = top.map_or(1, |top| top.get().saturating_add(1));
+    forms.begin(node, root, (packages, &held), next, kept)?;
+
+    let progress = Progress::start(logged_every)?;
     let mut raises = BTreeMap::new();
-    let mut moved = Vec::new();
-    let mut held = BTreeMap::new();
-    for (package, reads) in packages {
-        let level = node.level(&root, package);
-        if let LevelReading::At(from) = level
-            && from < *reads
-        {
-            // Said before anything is written, so that whoever finds a level
-            // raised by a process that died finds the reason too.
-            tracing::warn!(
-                package,
-                from,
-                to = reads,
-                "raising the package's level if every row can be read; this cannot be undone, \
-                 and a build of the older major holds the package's rows from then on"
-            );
-        }
-        match level {
+    let mut done = Vec::new();
+    for (package, writes) in packages
+        .iter()
+        .filter(|(package, _)| !held.contains_key(*package))
+    {
+        match node.level(&root, package) {
             LevelReading::Unrecorded => {
-                raises.insert(Arc::from(*package), *reads);
+                raises.insert(Arc::from(*package), *writes);
             }
-            LevelReading::At(level) if level < *reads => {
-                match node.migrate(root, package, *reads) {
-                    Ok(migration) => {
-                        moved.push((*package, level, *reads, migration.values.len()));
-                        raises.insert(Arc::from(*package), *reads);
-                    }
+            LevelReading::At(level) => {
+                if level < *writes {
+                    raises.insert(Arc::from(*package), *writes);
+                    let tell = |done, rows| {
+                        if done == 0 {
+                            // Said before anything is written, so that whoever
+                            // finds a level raised by a process that died finds
+                            // the reason too.
+                            tracing::warn!(
+                                package,
+                                from = level,
+                                to = writes,
+                                rows,
+                                "raising the package's level; this cannot be undone, and a build \
+                                 of the older major holds the package's rows from then on"
+                            );
+                        }
+                        progress.at(package, "writing the rows", (done, rows));
+                    };
+                    let migration = node
+                        .migrate_telling(root, package, *writes, tell)
+                        .map_err(|error| failed(&error))?;
+                    done.push((*package, level, *writes, migration.values.len()));
+                } else if matches!(node.left_to_migrate(root, package, *writes), Ok(1..)) {
+                    // A value that no reader takes stays as it is, and its row
+                    // is one that does not decode.
+                    let tell = |done, rows| {
+                        if done == 0 {
+                            tracing::warn!(
+                                package,
+                                to = writes,
+                                rows,
+                                "writing rows of an older major that came after the package's \
+                                 level was raised"
+                            );
+                        }
+                        progress.at(package, "writing the rows that came after", (done, rows));
+                    };
+                    node.migrate_telling(root, package, *writes, tell)
+                        .map_err(|error| failed(&error))?;
+                }
+            }
+            LevelReading::Stopped => return Err(stopped(node)),
+            LevelReading::Held { .. } | LevelReading::NotLinked { .. } => {}
+        }
+    }
+    for (package, until) in moves::to_leave(node, root, packages, &held)? {
+        tracing::warn!(
+            package,
+            to = until,
+            "raising the level of a package whose types another one has now; this cannot be undone"
+        );
+        raises.insert(Arc::from(package), until);
+    }
+    progress.then("storing the rows and the level");
+    if !raises.is_empty() {
+        raise(node, root, &raises)?;
+    }
+    node.journal().flush()?;
+    progress.pause();
+    // Said only now that it is on the disk.
+    for (package, from, to, changes) in done {
+        tracing::warn!(package, from, to, changes, "raised the package's level");
+    }
+
+    let found = moves::find(node, root, packages, &mut held, kept)?;
+    moves::write(node, root, packages, found, &progress)?;
+    progress.then("storing the rows under the new names");
+    node.journal().flush()?;
+    Ok(held)
+}
+
+/// Decides one change that raises each of these packages.
+///
+/// The node signs that this build reads each new major, and decides nothing
+/// without that. So a package this build does not state, as one that is held,
+/// cannot be raised from here, whoever asks.
+fn raise<J: Journal, S: Signer>(
+    node: &mut Node<Shared<J>, S>,
+    root: Root,
+    raises: &BTreeMap<Arc<str>, u32>,
+) -> Result<(), StartError> {
+    let (draft, version) = node
+        .draft_levels(root, raises)
+        .map_err(|error| failed(&error.into()))?;
+    let motion = Motion::from(&draft);
+    let wanted = motion.hash();
+    // A store's node is the only voter of its owner, so this is decided when
+    // it returns.
+    let step = node
+        .decide(root, motion, version)
+        .map_err(|error| failed(&error))?;
+    match step.outcome {
+        Some(Outcome::Decided {
+            finished,
+            entry: Some(_),
+        }) if finished.motion.hash() == wanted => Ok(()),
+        other => Err(StartError::Level(format!(
+            "the store's node did not decide the level alone: {other:?}"
+        ))),
+    }
+}
+
+/// Why each package that this build cannot write is held.
+fn in_the_way<J: Journal, S: Signer>(
+    node: &Node<Shared<J>, S>,
+    root: Root,
+    packages: &BTreeMap<&'static str, u32>,
+) -> Result<HeldPackages, StartError> {
+    let mut held = BTreeMap::new();
+    for (package, writes) in packages {
+        if let Some(why) = unfit(package) {
+            held.insert(*package, why);
+            continue;
+        }
+        match node.level(&root, package) {
+            LevelReading::At(level) if level < *writes => {
+                tracing::info!(
+                    package,
+                    from = level,
+                    to = writes,
+                    "looking whether this build reads every row of an older major"
+                );
+                match node.left_to_migrate(root, package, *writes) {
+                    Ok(_) => {}
                     Err(WriteError::Level(why)) => {
                         held.insert(
                             *package,
                             format!(
                                 "the store's rows of {package} are at major {level}, and this \
-                                 build defines it at {reads} and cannot bring them there: {why}"
+                                 build writes it at {writes} and cannot bring them there: {why}"
                             ),
                         );
                     }
-                    Err(error) => return Err(failed(error)),
+                    Err(error) => return Err(failed(&error)),
                 }
             }
-            LevelReading::At(level) if level > *reads => {
+            LevelReading::At(level) if level > *writes => {
                 held.insert(
                     *package,
                     format!(
                         "the store's rows of {package} are at major {level}, and this build \
-                         defines it at {reads}. It needs a newer build"
+                         writes it at {writes}. It needs a newer build"
                     ),
                 );
             }
             LevelReading::Stopped => return Err(stopped(node)),
-            LevelReading::At(_) | LevelReading::Held { .. } | LevelReading::NotLinked { .. } => {}
+            LevelReading::Unrecorded
+            | LevelReading::At(_)
+            | LevelReading::Held { .. }
+            | LevelReading::NotLinked { .. } => {}
         }
-    }
-    if !raises.is_empty() {
-        let (draft, version) = node
-            .draft_levels(root, &raises)
-            .map_err(|error| failed(error.into()))?;
-        let motion = Motion::from(&draft);
-        let wanted = motion.hash();
-        // A store's node is the only voter of its owner, so this is decided
-        // when it returns.
-        let step = node.decide(root, motion, version).map_err(failed)?;
-        match step.outcome {
-            Some(Outcome::Decided {
-                finished,
-                entry: Some(_),
-            }) if finished.motion.hash() == wanted => {}
-            other => {
-                return Err(StartError::Level(format!(
-                    "the store's node did not decide the level alone: {other:?}"
-                )));
-            }
-        }
-    }
-    node.journal().flush()?;
-    // Said only now that it is on the disk.
-    for (package, from, to, changes) in moved {
-        tracing::warn!(package, from, to, changes, "raised the package's level");
-    }
-    for why in held.values() {
-        tracing::error!(
-            %why,
-            "holding a package: its rows stay in the journal, the server does not get them, and \
-             writes of its types are refused"
-        );
     }
     Ok(held)
 }
 
+pub fn failed(error: &WriteError) -> StartError {
+    StartError::Level(error.to_string())
+}
+
 /// Why a node that answers [`LevelReading::Stopped`] is stopped.
-fn stopped<J: Journal, S: Signer>(node: &Node<Shared<J>, S>) -> StartError {
+pub fn stopped<J: Journal, S: Signer>(node: &Node<Shared<J>, S>) -> StartError {
     let why = node.failure().map(ToString::to_string).unwrap_or_default();
     StartError::Level(format!("the node is stopped: {why}"))
 }
@@ -212,5 +386,27 @@ pub fn at_level<J: Journal, S: Signer>(
         LevelReading::Unrecorded | LevelReading::Held { .. } | LevelReading::NotLinked { .. } => {
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::stating;
+
+    #[test]
+    fn a_build_states_nothing_of_a_package_it_would_hold() {
+        let packages = BTreeMap::from([("whole", 3), ("broken", 2)]);
+        let left = vec![
+            ("left", 5, vec!["whole"]),
+            ("left-to-broken", 6, vec!["whole", "broken"]),
+        ];
+        let build = stating(&packages, left, |package| package == "broken");
+        let stated = format!("{build:?}");
+        assert!(
+            stated.contains(r#"packages: {"left": 5, "whole": 3}"#),
+            "{stated}"
+        );
     }
 }

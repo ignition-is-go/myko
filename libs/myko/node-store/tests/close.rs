@@ -400,7 +400,8 @@ fn a_close_after_a_long_idle_time_waits_for_its_whole_limit() {
 fn a_disk_that_only_opens_again_is_given_up() {
     let options = StoreOptions {
         retry_delay: Duration::from_millis(20),
-        flush_limit: Some(Duration::from_millis(500)),
+        // The first write needs the disk that this test runs on.
+        flush_limit: Some(Duration::from_secs(2)),
         ..StoreOptions::default()
     };
     let (store, control, path) = open("close-reopens", options);

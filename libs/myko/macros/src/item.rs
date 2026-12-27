@@ -16,6 +16,10 @@ pub struct ItemArgs {
     pub post_deserialize: Option<ExprPath>,
     pub securable: bool,
     pub row_rule: Option<ExprPath>,
+    /// Readers of the shapes the type had before.
+    pub reads: Vec<crate::stored::Reads>,
+    /// The names its rows were under before.
+    pub was: Vec<crate::stored::Was>,
 }
 
 impl Parse for ItemArgs {
@@ -38,6 +42,17 @@ impl Parse for ItemArgs {
                 } else {
                     true
                 };
+                if !input.is_empty() {
+                    input.parse::<Token![,]>()?;
+                }
+                continue;
+            }
+            if ident == "reads" || ident == "was" {
+                if ident == "reads" {
+                    args.reads.extend(crate::stored::parse_reads(input)?);
+                } else {
+                    args.was.push(input.parse()?);
+                }
                 if !input.is_empty() {
                     input.parse::<Token![,]>()?;
                 }
@@ -663,7 +678,7 @@ fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> syn::Result<Pr
         .map_or_else(|| quote!(#serde_path::Deserialize,), |_| quote!());
     let default = (!relationships.ensure_for_fields.is_empty()).then(|| quote!(Default,));
     let derives = quote! {
-        #[derive(#default Clone, #serde_path::Serialize, #deserialize Debug, #krate::TS)]
+        #[derive(#default Clone, #serde_path::Serialize, #deserialize Debug, #krate::TS, #krate::Stored)]
         #[ts(crate = "myko::ts_rs")]
         #serde_attr
     };
@@ -786,7 +801,7 @@ fn generate_id_type(name: &syn::Ident, id: &syn::Ident, ctx: &DeriveCtx) -> Toke
     let krate = &ctx.krate;
     let serde_path = &ctx.serde_path;
     quote! {
-        #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, #serde_path::Serialize, #serde_path::Deserialize, Debug, #krate::TS)]
+        #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, #serde_path::Serialize, #serde_path::Deserialize, Debug, #krate::TS, #krate::Stored)]
         #[ts(crate = "myko::ts_rs")]
         #[ts(type = "string")]
         pub struct #id(pub std::sync::Arc<str>);
@@ -958,6 +973,7 @@ fn required_belongs_to(
 }
 
 pub fn myko_item_impl(args: &ItemArgs, mut input_struct: ItemStruct) -> TokenStream {
+    let name = input_struct.ident.clone();
     let external_events =
         match crate::client_events::take_declaration(&mut input_struct, &DeriveCtx::new().krate) {
             Ok(registration) => registration,
@@ -995,7 +1011,8 @@ pub fn myko_item_impl(args: &ItemArgs, mut input_struct: ItemStruct) -> TokenStr
             |err| err.to_compile_error(),
             |(prepared, indexes)| expand_prepared_item(prepared, &indexes),
         );
-    quote!(#expanded #registration #queries #external_events #access)
+    let stored = crate::stored::item(&name, &args.reads, &args.was, &krate);
+    quote!(#expanded #stored #registration #queries #external_events #access)
 }
 
 #[allow(clippy::too_many_lines)]

@@ -4,17 +4,21 @@
 
 #![allow(clippy::panic_in_result_fn)]
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use myko_entry::{
     Authority, CONTROL, Change, Content, Control, Edit, EntityRef, Entry, FieldEdit, FieldEdits,
-    Majors, MigrationId, Opened, Payload, RecordVersion, Seen, Subject, TypeName,
+    Majors, MigrationId, Opened, Payload, RecordVersion, Root, Seen, Subject, TypeName,
 };
 use myko_journal::{Journal as _, MemoryJournal, Shelf};
 use myko_node::{
-    Build, Draft, LevelReading, LevelRefused, Migration, Readiness, Refusal, Verdict, WriteError,
+    Build, Draft, LevelReading, LevelRefused, Migration, Readiness, Refusal, Sources, Verdict,
+    WriteError,
 };
-use myko_proof_slice::{Outcome, Shown, TestNode, Who, World, head_of, note, removal};
+use myko_proof_slice::{Outcome, Shown, TestNode, Who, World, head_of, note, relaxed, removal};
 
 const LAMPS: &str = "proof-slice-lamps";
 
@@ -1933,6 +1937,49 @@ fn a_value_migrated_in_one_field_is_still_left_in_another() -> Outcome {
             members(&title(&w, a, id)?)?,
             [(Some(b"ONE".as_slice()), 2), (Some(b"TWO"), 2)]
         );
+    }
+    Ok(())
+}
+
+/// A browser signs with a key of its own, so what it wrote is from somebody
+/// else than the node it signed in at. A holder that asks whose changes a value
+/// is from is told so, also of a value that the node migrated since.
+#[test]
+fn what_a_browser_wrote_is_not_from_the_node_it_signed_in_at() -> Outcome {
+    let (mut w, [a, _]) = World::pair()?;
+    w.mesh.state_quietly();
+    let home = Root::Principal(w.owner);
+    let ty = note();
+    let package = &*ty.package;
+    w.mesh.raise(a, home, &[(package, 1)])?;
+    let own = w.mesh.write(a, home, "own", "title", b"1")?;
+    let session = w.mesh.session(a, w.owner, &[(home, note())])?;
+    let draft = relaxed("other", "title", b"1")?;
+    let other = w.mesh.session_write(&session, home, &draft)?;
+    assert_eq!(w.mesh.deliver(a, &other)?, Verdict::Accepted);
+
+    let from_node = Sources {
+        own: own.header().number(),
+        others: BTreeSet::new(),
+    };
+    let from_browser = Sources {
+        own: None,
+        others: BTreeSet::from([1]),
+    };
+    for level in [1, 2] {
+        if level == 2 {
+            let grow = |value: &[u8]| [value, b"+"].concat();
+            let migration = w.mesh.migrate_values(a, home, &ty, level, grow)?;
+            w.mesh.publish_level(a, &migration)?;
+        }
+        let node = w.mesh.node(a)?;
+        assert_eq!(node.level(&home, package), LevelReading::At(level));
+        let ty = at(&ty, level);
+        assert_eq!(node.sources(home, &ty, &entity("own"))?, from_node);
+        assert_eq!(node.sources(home, &ty, &entity("other"))?, from_browser);
+        let changed = node.changed(home, &ty, &entity("other"))?;
+        assert!(changed.has_others);
+        assert_eq!(changed.own.is_some(), level == 2);
     }
     Ok(())
 }

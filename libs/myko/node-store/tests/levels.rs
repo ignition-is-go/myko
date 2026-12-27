@@ -100,6 +100,11 @@ fn start(folder: &Path, readers: Readers) -> (Arc<NodeStore>, MykoServer, Vec<St
         (store, server)
     });
     assert!(server.is_ready());
+    // The types of these tests are in no file, which is said at each start.
+    let lines = lines
+        .into_iter()
+        .filter(|line| !line.contains("has no stored-types.txt"))
+        .collect();
     (store, server, lines)
 }
 
@@ -163,7 +168,8 @@ fn rows_of_the_major_before_are_rewritten_once_and_the_level_is_raised() {
     let (store, server, lines) = start(&folder, readers(&calls));
     assert_eq!(read(&server, "a"), Some(note("a", "one", 7)));
     assert_eq!(read(&server, "b"), Some(note("b", "two", -3)));
-    assert_eq!(calls.load(Ordering::SeqCst), 8, "one call for each value");
+    // Once to know that every value can be read, and once to write it.
+    assert_eq!(calls.load(Ordering::SeqCst), 16);
     assert_eq!(lines, Vec::<String>::new());
     assert!(store.status().held.is_empty());
     server.ctx().set(&note("a", "changed", 8)).unwrap();
@@ -251,7 +257,7 @@ fn is_held(folder: &Path, readers: Readers, at: u32, rows: u64, why: &str) {
     assert!(
         lines
             .iter()
-            .any(|line| line.contains("ERROR") && line.contains("package is held")),
+            .any(|line| line.contains("ERROR") && line.contains("rows are held")),
         "{why}: {lines:#?}"
     );
     let status = store.status();

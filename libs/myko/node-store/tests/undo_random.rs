@@ -361,6 +361,7 @@ const fn options() -> StoreOptions {
         // The index is on a real disk, and one flush of it can take long.
         flush_limit: Some(Duration::from_secs(2)),
         stall_limit: None,
+        raise_logged_every: None,
         gap: Duration::from_millis(20),
     }
 }

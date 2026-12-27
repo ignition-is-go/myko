@@ -25,6 +25,7 @@ mod report;
 mod saga;
 mod securable;
 mod setter;
+mod stored;
 mod view;
 
 /// Permit explicitly selected raw client entity events: SET, DEL, or both.
@@ -181,6 +182,40 @@ fn take_marker_attr(input_struct: &mut syn::ItemStruct, attr_name: &str) -> bool
         !matches
     });
     found
+}
+
+/// Takes the stored form of a type from its definition, as serde writes it.
+///
+/// `#[myko_item]` and `#[myko_subtype]` derive it. Derive it for any other
+/// type inside a stored one that derives serde.
+///
+/// `#[stored_as("...", sample = value)]` on a field, a variant or the type
+/// states the form of a part whose serde is written by hand, and
+/// `#[stored_default("...")]` says what a default is that is another value each
+/// time. See `myko::stored`.
+#[proc_macro_derive(Stored, attributes(stored_as, stored_default))]
+pub fn derive_stored(input: TokenStream) -> TokenStream {
+    stored::derive(&parse_macro_input!(input as syn::DeriveInput), &myko_path())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Puts the crate's `stored-types.txt` in the program. Call it once, at the
+/// crate root.
+///
+/// `gone("Name")` names a type the crate defined and does not
+/// define any more, with `reads(...)` for the shapes it had. `optional("Name")`
+/// names one that only some builds define, as with a feature. Write the file
+/// in a build that has all of them.
+///
+/// A published crate whose newest major no release closed does not build. See
+/// `myko::stored`.
+#[proc_macro]
+pub fn stored_types(input: TokenStream) -> TokenStream {
+    let undefined = parse_macro_input!(input as stored::Undefined);
+    stored::types(&undefined, &myko_path())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 /// Noop replacement for `ts_rs::TS` derive — emits no trait impls and
@@ -1129,6 +1164,9 @@ fn myko_subtype_expand(args: SubtypeArgs, mut item: syn::Item) -> proc_macro2::T
     } else {
         quote!(, #serde_path::Serialize, #serde_path::Deserialize)
     };
+    // The form of a type whose serde is written by hand is for its author to
+    // state, with `myko::stored_as!`.
+    let stored_derive_tokens = (!manual_serde).then(|| quote!(, #krate::Stored));
     let has_export_override = export_as.is_some();
     let ts_derive_tokens = if has_export_override {
         quote!()
@@ -1180,7 +1218,7 @@ fn myko_subtype_expand(args: SubtypeArgs, mut item: syn::Item) -> proc_macro2::T
     // unconditionally — no consumer-side feature gate. Concrete declarations
     // register with the active backend; opaque inline mappings do not create files.
     quote! {
-        #[derive(Debug, Clone, PartialEq #serde_derive_tokens #ts_derive_tokens #extra_derive_tokens)]
+        #[derive(Debug, Clone, PartialEq #serde_derive_tokens #ts_derive_tokens #stored_derive_tokens #extra_derive_tokens)]
         #ts_export_attr
         #serde_rename_attr
         #item
