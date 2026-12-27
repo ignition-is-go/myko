@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod asked;
 mod bytes;
 mod content;
 mod entry;
@@ -27,6 +28,7 @@ mod strict;
 mod subject;
 mod walk;
 
+pub use asked::{AskCursor, AskDigest, AskHead, AskItem};
 pub use bytes::{Listed, Malformed, Reader, Writer};
 pub use content::{
     ActsBy, Authority, Began, Change, Commands, Content, Edit, FieldEdit, FieldEdits, Finish,

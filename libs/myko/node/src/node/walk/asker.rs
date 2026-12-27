@@ -205,6 +205,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 held.entry(part.clone()).or_insert_with(|| extent.clone());
             }
         }
+        let is_same = held.keys().eq(&was);
         let mut notes = vec![keep(note_key(&root, WANTS, None), Part::encode_all(&wants))];
         for part in was.iter().filter(|part| !held.contains_key(*part)) {
             notes.push(NoteEdit::Remove(note_key(&root, EXTENT, Some(part))));
@@ -223,6 +224,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
             let by_chain = node.walks.told.entry(root).or_default();
             by_chain.extend(told.into_iter().map(|told| (told.head.chain, told)));
             node.walks.wants.insert(root, wants);
+            // NOTE(ts): an answer that is worked on begins anew with a turn. So one
+            // of a program that says the same again and again would have no end.
+            if !is_same {
+                node.walks.turn = node.walks.turn.wrapping_add(1);
+            }
             node.walks.held.insert(root, held);
             node.keep_labels(root, &labels);
         })
@@ -278,6 +284,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.note(notes, |node| {
             node.walks.wants.remove(&root);
             node.walks.held.remove(&root);
+            node.walks.turn = node.walks.turn.wrapping_add(1);
             node.walks.given.remove(&root);
             node.walks.told.remove(&root);
             node.walks.labels.remove(&root);
@@ -1640,7 +1647,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .map(|(part, extent)| keep(note_key(&root, EXTENT, Some(part)), extent.encode()))
             .collect();
         self.note(notes, |node| {
-            node.walks.held.entry(root).or_default().extend(changed);
+            let held = node.walks.held.entry(root).or_default();
+            if changed.keys().any(|part| !held.contains_key(part)) {
+                node.walks.turn = node.walks.turn.wrapping_add(1);
+            }
+            held.extend(changed);
         })
     }
 

@@ -209,6 +209,12 @@ fn a_run_holds_what_it_goes_on_with_and_not_the_whole_ask() -> Outcome {
                 for released in in_parts(&mut net, 0, &whole)? {
                     assert_eq!(closed(&released), []);
                 }
+                // It is read in slices.
+                let hub = net.hub(0)?;
+                while hub.goes_on(LINK) {
+                    hub.go_on_with(LINK, 1);
+                    drop(hub.release(1));
+                }
             }
             Ok(())
         });
@@ -216,6 +222,12 @@ fn a_run_holds_what_it_goes_on_with_and_not_the_whole_ask() -> Outcome {
         held.push(left);
         let hub = net.hub(0)?;
         let (mut turns, mut spent) = (0_u32, Duration::ZERO);
+        for channel in Channel::ALL {
+            for _ in 0..100 {
+                hub.sent(LINK, channel);
+                drop(hub.release(2));
+            }
+        }
         for id in first..first + RUNS {
             let took = Frame::Took {
                 ask: id,
@@ -324,5 +336,59 @@ fn an_ask_names_a_part_once() -> Outcome {
     let (read, most, _) = held_by(|| Ask::decode(&bytes));
     assert!(read.is_err());
     assert!(most < MIB, "{most} bytes");
+    Ok(())
+}
+
+/// A peer goes away while its long ask is worked on, or is let go, or the node
+/// stops. All of the ask goes with it.
+#[test]
+fn an_ask_that_is_dropped_half_way_leaves_nothing() -> Outcome {
+    for how in ["closed", "forgotten", "stopped"] {
+        let options = Options {
+            serve_work: 100,
+            ..Options::default()
+        };
+        let (mut net, project) = alone(options)?;
+        let from = net.key(0)?;
+        let long = ask_of(&walk_of(&net, 1, project, from)?, 5_000, None)?;
+        let hand = Hand::new("server 1");
+        let hub = net.hub(0)?;
+        hand.enter(hub);
+        hand.give(hub, &Frame::Terms(all_kinds()));
+        let size = long.len();
+        let (ended, _, left) = held_by(|| -> Outcome {
+            let kind = kind::RUN.into();
+            let whole = Frame::Ask {
+                id: 1,
+                kind,
+                body: long.clone(),
+            }
+            .encode();
+            let (begun, _, held) = held_by(|| in_parts(&mut net, 0, &whole).map(drop));
+            begun?;
+            assert!(held > size, "it holds the ask");
+            let disk = net.seat(0)?.disk.clone();
+            let hub = net.hub(0)?;
+            for _ in 0..10 {
+                assert!(hub.goes_on(LINK));
+                hub.go_on_with(LINK, 1);
+                drop(hub.release(1));
+            }
+            match how {
+                "closed" => hub.closed(LINK, 1),
+                "forgotten" => hub.forget(&hand.keys.public()),
+                _ => {
+                    disk.0.borrow_mut().left = Some(0);
+                    let draft = myko_proof_slice::relaxed("b", "title", b"")?;
+                    assert!(hub.local(|node| node.write_seen(project, draft)).is_err());
+                }
+            }
+            drop(hub.release(1));
+            assert!(!hub.goes_on(LINK));
+            Ok(())
+        });
+        ended?;
+        assert!(left < size / 10, "{how}: {left} of {size} are left");
+    }
     Ok(())
 }
