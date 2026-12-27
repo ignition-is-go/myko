@@ -161,7 +161,8 @@
 //! the rows whose partition changed. A move and a write of the same row
 //! exclude each other, so a move carries the latest write. A row that is made
 //! at the same moment as the row that routes it is noted before its route is
-//! asked, so one of the two finds the other.
+//! asked, so one of the two finds the other. A write whose row was removed by
+//! its id while the route was asked asks once more.
 
 use std::{
     cell::Cell as ThreadCell,
