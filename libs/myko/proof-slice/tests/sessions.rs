@@ -11,12 +11,12 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use myko_entry::{
-    Access, ActsBy, CONTROL, ChainId, Content, Delivery, Durable, Edit, Entry, EntryId, FieldEdit,
-    FieldEdits, Finish, FinishedTransactions, Grant, Holder, IssuerKeys, Keypair, ListVersion,
-    Login, Message, Millis, Motion, NodeId, Opened, Payload, Place, Placed, PrincipalId,
-    ProofAccepted, Receipt, RecordVersion, Removal, Removed, Right, Roles, Root, Scope, Seen,
-    Session, SessionTerms, SignIn, SignInPage, Signer as _, Signs, SignsInFor, Statement, Through,
-    TypeName, Unverified, WallTime,
+    Access, ActsBy, Began, CONTROL, ChainId, Commands, Content, Delivery, Durable, Edit, Entry,
+    EntryId, FieldEdit, FieldEdits, Finish, FinishedTransactions, Grant, Group, Holder, IssuerKeys,
+    Keypair, ListVersion, Login, Message, Millis, Motion, NodeId, Opened, Payload, Place, Placed,
+    PrincipalId, ProofAccepted, Receipt, RecordVersion, Removal, Removed, Right, Roles, Root,
+    Scope, Seen, Session, SessionTerms, SignIn, SignInPage, Signer as _, Signs, SignsInFor,
+    Statement, Through, TypeName, Unverified, WallTime,
 };
 use myko_journal::Journal as _;
 use myko_node::{
@@ -1181,6 +1181,48 @@ fn a_person_says_in_a_session_only_what_is_theirs_to_say() -> Outcome {
     Ok(())
 }
 
+/// Which commands of a node are stored in part, and which of its transactions
+/// are at their end, only that node says. A browser that says it in the name of
+/// the node is refused.
+#[test]
+fn a_browser_says_nothing_of_the_commands_of_a_node() -> Outcome {
+    let mut desk = Desk::new()?;
+    desk.session("tab")?;
+    let (project, [a, ..]) = (desk.w.project, desk.voters);
+    let node = desk.w.mesh.node(a)?.id();
+    let command = Group([7; 16]);
+    let began = Began {
+        command,
+        name: "Write".into(),
+        transaction: "t".into(),
+        user: None,
+        entries: Vec::new(),
+    };
+    let of_commands = |began, ended, seen| -> Outcome<Content> {
+        let commands = Commands::new(node, began, ended, seen);
+        Ok(Content::Commands(commands.ok_or("one command")?))
+    };
+    let finish = Finish {
+        transaction: "t".into(),
+        user: "ann".into(),
+    };
+    let finished = FinishedTransactions::new(node, vec![finish]).ok_or("one transaction")?;
+    let said = [
+        of_commands(vec![began], Vec::new(), Vec::new())?,
+        of_commands(Vec::new(), vec![command], Vec::new())?,
+        of_commands(Vec::new(), Vec::new(), vec![command])?,
+        Content::FinishedTransactions(finished),
+    ];
+    for content in said {
+        let entry = desk.said_by("tab", project, None, &content)?;
+        assert_eq!(
+            desk.w.mesh.deliver(a, &entry)?,
+            Verdict::Refused(Refusal::NotDesignated)
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a_control_change_needs_a_proof_though_the_person_owns_the_root() -> Outcome {
     let mut desk = Desk::new()?;
@@ -1870,7 +1912,27 @@ fn an_owner_does_not_speak_for_another_principal() -> Outcome {
     });
     let entry = desk.through(("tab", session), (home, None), lending, |_, _| {})?;
     let [a, ..] = desk.voters;
-    assert_eq!(desk.w.mesh.deliver(a, &entry)?, REFUSED_STATEMENT);
+    // No voter of the lender signed it, so a node does not even keep it.
+    let lender = Root::Principal(desk.person);
+    assert_eq!(desk.w.mesh.deliver(a, &entry)?, Verdict::NotCopied(lender));
+    // One that a walk gave it to refuses it.
+    let mut set: Vec<_> = desk
+        .w
+        .mesh
+        .node(a)?
+        .journal()
+        .records()
+        .map(|record| record.durable().clone())
+        .collect();
+    let whole = Unverified::from(Delivery::Full(entry.clone()));
+    let whole = whole.verify(&browser("tab").public());
+    let Placed::Durable(whole) = whole.map_err(|bad| format!("{bad:?}"))?.placed() else {
+        return Err("an entry in a chain".into());
+    };
+    set.push(whole);
+    let said = standing(&set, desk.w.mesh.now());
+    let said = said.get(&entry.header().id()).ok_or("the entry")?;
+    assert_eq!(said.verdict, REFUSED_STATEMENT);
     Ok(())
 }
 

@@ -2334,6 +2334,7 @@ fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec
     };
     let mut held = None;
     for pass in 0_u32.. {
+        let mut is_turned_away = false;
         dice.shuffle(&mut entries);
         for entry in &entries {
             if dice.chance(5) {
@@ -2343,9 +2344,8 @@ fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec
             *locked(&storage.fails_in) = fails.then(|| dice.below(12));
             let taken = node.receive(&Delivery::Full(entry.clone()).encode());
             *locked(&storage.fails_in) = None;
-            if matches!(taken, Ok(Verdict::NotCopied(_))) {
-                return Err("the node on redb takes nothing of a root".into());
-            }
+            // An offer is taken once the founding of the lender is here.
+            is_turned_away |= matches!(taken, Ok(Verdict::NotCopied(_)));
             if taken.is_err() {
                 if sessions.iter().any(|id| node.session(id).is_ok())
                     || node.sign_ins(&history.w.owner).is_ok()
@@ -2361,6 +2361,9 @@ fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec
         node.expire()?;
         let now_held = compare(&node, clock.get())?;
         if pass > 0 && held == Some(now_held) {
+            if is_turned_away {
+                return Err("the node on redb takes nothing of a root".into());
+            }
             break;
         }
         held = Some(now_held);
@@ -2844,12 +2847,67 @@ fn lose_one(history: &mut History, dice: &mut Dice) {
     }
 }
 
+/// Takes the offers out of the history that no voter of the lender signed. A
+/// node refuses such an offer from everybody but a node of the owner in a walk,
+/// and what follows it in its chain waits. Before that the rules judge the set
+/// with them, since a walk can bring them.
+fn refuse_offers(history: &mut History, tally: &mut Tally) -> Outcome<Vec<String>> {
+    let lenders = history.key(DEVICE)?.public();
+    let is_refused = |made: &Made| {
+        let statement = match made.entry.open() {
+            Ok(Opened::Content(Content::Statement(statement))) => *statement,
+            Ok(Opened::Content(Content::Through(through))) => through.statement,
+            _ => return false,
+        };
+        matches!(statement, Statement::Lending(_)) && made.key != lenders
+    };
+    let mut refused = Vec::new();
+    let mut kept = Vec::new();
+    for made in &history.made {
+        let to = if is_refused(made) {
+            &mut refused
+        } else {
+            &mut kept
+        };
+        to.push(made.clone());
+    }
+    if refused.is_empty() {
+        return Ok(Vec::new());
+    }
+    let at = *history.receivers.first().ok_or("a node")?;
+    let (set, _) = everything(history, at)?;
+    let now = history.w.mesh.now();
+    let function = standing(&set, now);
+    let mut failures = Vec::new();
+    for (id, plainly) in plain_with(&set, now, &history.providers) {
+        let said = function.get(&id);
+        if said.map(Plain::of) != Some(plainly) {
+            failures.push(format!(
+                "with every offer, {id}: plainly {plainly:?}, the function {said:?}"
+            ));
+        }
+    }
+    let lender = Root::Principal(history.person);
+    for made in &refused {
+        let said = history.w.mesh.deliver(at, &made.entry)?;
+        // The first entry of its chain may be on its way.
+        let is_early = matches!(said, Verdict::Refused(Refusal::UnknownChain(_)));
+        if said != Verdict::NotCopied(lender) && !is_early {
+            failures.push(format!("{}: a node answers {said:?}", made.name));
+        }
+        tally.count("an offer that no voter of the lender signed");
+    }
+    history.made = kept;
+    Ok(failures)
+}
+
 fn run(seed: u64, size: usize, has_times: bool, tally: &mut Tally) -> Outcome {
     let mut dice = Dice(seed);
     let mut history = History::new()?;
     history.times = has_times.then_some(Dice(!seed));
     history.grow(&mut dice, size)?;
     lose_one(&mut history, &mut dice);
+    let mut failures = refuse_offers(&mut history, tally)?;
     let [one, two, three, partial, late] = *history.receivers.as_slice() else {
         return Err("five receivers".into());
     };
@@ -2861,7 +2919,6 @@ fn run(seed: u64, size: usize, has_times: bool, tally: &mut Tally) -> Outcome {
         .map(|made| made.entry.header().id())
         .collect();
     let none = BTreeSet::new();
-    let mut failures = Vec::new();
     for (at, headers) in [
         (one, &none),
         (two, &none),

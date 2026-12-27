@@ -10,9 +10,9 @@ use std::collections::BTreeSet;
 
 use myko_entry::{
     Access, ActsBy, Ask, ChainHead, ChainId, Content, Counts, Delivery, EntityRef, Entry, EntryId,
-    FoundThing, Grant, Holder, Keypair, Lending, Link, ListVersion, NodeId, Opens, Part, Place,
-    Placing, PrincipalId, Receipt, Removal, Removed, Reply, Root, Scope, Sequence, Signer as _,
-    Statement, Subject, Through, WallTime,
+    FoundThing, Grant, Holder, Keypair, Lending, Link, ListVersion, NodeId, Opened, Opens, Part,
+    Place, Placing, PrincipalId, Receipt, Removal, Removed, Reply, Root, Scope, Sequence,
+    Signer as _, Statement, Subject, Through, WallTime,
 };
 use myko_node::{Awaiting, End, Gap, Limits, Verdict};
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
@@ -740,6 +740,7 @@ fn a_browser_that_names_an_entry_of_another_root_learns_nothing_of_it() -> Outco
     ];
     for (at, is_statement) in places.into_iter().flat_map(|at| [(at, false), (at, true)]) {
         let (mut w, [a, b]) = World::pair()?;
+        w.mesh.state_quietly();
         let liar = guest(&mut w, a, "liar")?;
         let person = w.mesh.start("writer")?;
         let session = w.mesh.session(a, w.owner, &[(w.project, note())])?;
@@ -936,6 +937,34 @@ fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
         w.mesh.deliver(b, &entry)?;
         rests.push(entry.header().id());
     }
+    // A sign-in that is stated under the other root, and names as its keys a
+    // grant of this one. What it names is given to nobody who did not know it.
+    let known = w.mesh.grant(a, w.project, reader, "b")?.header().id();
+    let real = w.mesh.session(a, w.owner, &[(w.project, note())])?;
+    let Opened::Content(Content::Statement(real)) = real.statement.open()? else {
+        return Err("a statement".into());
+    };
+    let Statement::Session(mut signed_in) = *real else {
+        return Err("a sign-in".into());
+    };
+    signed_in.keys = known;
+    let signed_in = Content::Statement(Box::new(Statement::Session(signed_in)));
+    let signed_in = w.mesh.forge_content(a, other, &signed_in)?;
+    change.by = ActsBy::Session {
+        session: signed_in.header().id(),
+        grant: None,
+        proof: None,
+    };
+    let entry = w.mesh.forge_content(
+        reader,
+        w.project,
+        &Content::Change(Box::new(change.clone())),
+    )?;
+    w.mesh.deliver(b, &entry)?;
+    rests.push(entry.header().id());
+    w.mesh.walk(a, b, w.project)?;
+    assert!(w.mesh.node(b)?.standing_of(&known)?.is_some());
+
     let disk = w.mesh.snapshot(b)?;
     let twin = w.mesh.blank_twin(b)?;
     w.mesh.roll_back(twin, disk)?;
@@ -944,6 +973,13 @@ fn a_source_does_not_tell_whom_it_knows_from_elsewhere() -> Outcome {
     for entry in all.iter().chain([&stated]) {
         assert_eq!(w.mesh.deliver(b, entry)?, Verdict::Accepted);
     }
+    w.mesh.deliver(b, &signed_in)?;
+    assert!(
+        w.mesh
+            .node(b)?
+            .standing_of(&signed_in.header().id())?
+            .is_some()
+    );
     for asker in [reader, a] {
         let key = w.mesh.node(asker)?.key();
         for id in &rests {
