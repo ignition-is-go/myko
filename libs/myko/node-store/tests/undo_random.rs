@@ -15,6 +15,7 @@
 //!
 //! `MYKO_NODE_STORE_UNDO_HISTORIES` sets how many histories are played, and
 //! `MYKO_NODE_STORE_UNDO_SEED` the first seed. A failure names its seed.
+//! `MYKO_NODE_STORE_UNDO_FLUSH_LIMIT_MS` sets how long a flush may take.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -442,12 +443,16 @@ struct Life {
     others: u64,
 }
 
-const fn options() -> StoreOptions {
+fn options() -> StoreOptions {
+    // A kill waits this long for a store that cannot close, which is most of
+    // the time of a history. A long run on a fast disk sets less.
+    let limit = std::env::var("MYKO_NODE_STORE_UNDO_FLUSH_LIMIT_MS");
+    let limit = limit.map_or(2000, |limit| limit.parse().expect("milliseconds"));
     StoreOptions {
         max_pending: None,
         retry_delay: Duration::from_millis(1),
         // The index is on a real disk, and one flush of it can take long.
-        flush_limit: Some(Duration::from_secs(2)),
+        flush_limit: Some(Duration::from_millis(limit)),
         stall_limit: None,
         raise_logged_every: None,
         gap: Duration::from_millis(20),

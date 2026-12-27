@@ -511,6 +511,69 @@ fn a_store_that_a_later_build_changed_is_refused_in_plain_words() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A store of format 1 counted the eras of its forms in its one chain. The
+/// journal now keeps the order of all its entries, and an era counts from a
+/// place in that order. With entries of another node in the journal the two
+/// differ, and a start turns one into the other once.
+#[test]
+fn eras_that_were_counted_in_the_chain_are_counted_in_the_order_after_a_start() {
+    let folder = common::founded_at("eras-counted", 1);
+    let old = TypeName::new(PACKAGE, "Task", 1);
+    common::write_row(&folder, &old, "old", &[("id", "\"old\"")]);
+    common::others_write(&folder, &old, &[("theirs", &[]), ("more", &[])]);
+    let (own, next) = {
+        let (mut node, root) = common::node_of(&folder, Build::opaque().reading(PACKAGE, 2));
+        let own = myko_entry::ChainId::of(&node.key(), &root);
+        // More chains, so that some come before the private one by their ids.
+        let myko_entry::Root::Principal(owner) = root else {
+            panic!("the private root is a principal");
+        };
+        for _ in 0..4 {
+            node.found_thing(owner, TypeName::new(PACKAGE, "Task", 2))
+                .unwrap();
+        }
+        common::raise(&mut node, root, PACKAGE, 2);
+        (own, node.journal().top(&own).unwrap().unwrap().get() + 1)
+    };
+    let new = TypeName::new(PACKAGE, "Task", 2);
+    common::write_row(&folder, &new, "new", &[("id", "\"new\""), ("title", "\"t\"")]);
+    let first = (1, 1, "stored Task\n  id: string\n");
+    let second = "stored Task\n  id: string\n  title: string?\n";
+    note_forms(&folder, &[first, (next, 2, second)]);
+    // As the rule for a journal without the order says: the chains by their
+    // ids, and each chain by its numbers.
+    let expected = {
+        let mut journal =
+            RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+        let mut name = vec![OWNER_NOTE];
+        name.extend_from_slice(b"opened");
+        let value = b"[1,\"myko-node-store 8.0.0\"]".to_vec();
+        let opened = NoteEdit::Keep(Note { name, value });
+        journal.commit_noted(Vec::new(), vec![opened]).unwrap();
+        let mut chains = journal.chains().unwrap();
+        chains.sort();
+        let before = chains.iter().take_while(|chain| **chain != own);
+        let before: u64 = before
+            .map(|chain| journal.top(chain).unwrap().unwrap().get())
+            .sum();
+        before + next
+    };
+    assert_ne!(expected, next, "the chain of the other node is to come first");
+    start(&folder, "mine");
+    let notes = notes_of(&folder);
+    let form = format!("form/{PACKAGE}/Task");
+    let (_, eras) = notes.iter().find(|(name, _)| *name == form).unwrap();
+    let eras: Vec<(u64, u32, String)> = serde_json::from_str(eras).unwrap();
+    let eras: Vec<_> = eras.iter().map(|(from, major, _)| (*from, *major)).collect();
+    assert_eq!(eras, [(1, 1), (expected, 2)]);
+    let (_, opened) = notes.iter().find(|(name, _)| name == "opened").unwrap();
+    assert!(opened.starts_with("[2,"), "{opened}");
+    // The next start reads them as they are.
+    start(&folder, "again");
+    assert_eq!(notes_of(&folder), notes);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// A raise that stopped can leave a row with some values of each major. No
 /// form describes such a row.
 #[test]

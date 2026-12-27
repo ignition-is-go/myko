@@ -537,6 +537,76 @@ fn rows_of_shared_types_from_before_stay_under_the_private_root_and_are_counted(
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A store that holds what another node wrote under roots of another
+/// principal. It serves the shared rows. The transactions are of the people
+/// of the other node, so nobody here has them to undo, and this store writes
+/// nothing under a root of the other principal.
+#[test]
+fn what_another_node_wrote_is_served_and_nobody_here_undoes_it() {
+    let theirs = common::folder("kinds-of-another");
+    let (store, server, _) = start(&theirs);
+    let ctx = Arc::new(server.ctx());
+    let run = command(&ctx, "ann", "t0");
+    run.emit_set_any_batch([item("Plan", "p", "one"), item("Draft", "d", "one")])
+        .unwrap();
+    drop(run);
+    store.flush().unwrap();
+    assert!(store.history().unwrap().transaction_exists("t0").unwrap());
+    drop(ctx);
+    close(store, server);
+
+    let folder = common::folder("kinds-holds-another");
+    let (store, server, _) = start(&folder);
+    close(store, server);
+    {
+        // As a transport would bring them: the root of the other principal
+        // first, which says whose the thing is.
+        let from = RedbJournal::open(theirs.join("journal.redb"), Options::default()).unwrap();
+        let (mut node, _) = common::node_of(&folder, build());
+        let mut chains: Vec<_> = from.chains().unwrap();
+        let root_of = |chain: &myko_entry::ChainId| {
+            let first = from.at(chain, myko_entry::Sequence::FIRST).unwrap();
+            first[0].header().opening().unwrap().1
+        };
+        chains.sort_by_key(|chain| matches!(root_of(chain), Root::Thing(_)));
+        assert_eq!(chains.len(), 2);
+        for chain in &chains {
+            node.want(root_of(chain), []).unwrap();
+            let top = from.top(chain).unwrap().unwrap().get();
+            for number in 1..=top {
+                let number = myko_entry::Sequence::new(number).unwrap();
+                for record in from.at(chain, number).unwrap() {
+                    let verdict = node.receive(&record.delivery().encode()).unwrap();
+                    assert!(matches!(verdict, Verdict::Accepted), "{verdict:?}");
+                }
+            }
+        }
+    }
+    let (store, server, _) = start(&folder);
+    let ctx = Arc::new(server.ctx());
+    assert!(has::<Plan>(&ctx.registry, "p"));
+    // The draft is under the private root of the other principal.
+    assert!(!has::<Draft>(&ctx.registry, "d"));
+    assert!(!store.history().unwrap().transaction_exists("t0").unwrap());
+    let last = UndoLastTransaction {}.execute(command(&ctx, "ann", "u0"));
+    assert!(last.unwrap().is_none());
+    let undo = UndoTransaction {
+        transaction_id: "t0".into(),
+    };
+    assert!(undo.execute(command(&ctx, "ann", "u1")).is_err());
+    assert!(has::<Plan>(&ctx.registry, "p"));
+    let event = myko::wire::MEvent::from_item(&plan("p", "two"), myko::wire::MEventType::SET, "h");
+    let refused = store.persister().persist(event).unwrap_err();
+    assert!(
+        refused.message.contains("another principal owns"),
+        "{refused}"
+    );
+    drop(ctx);
+    close(store, server);
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::fs::remove_dir_all(&theirs).unwrap();
+}
+
 /// What the nodes that open the journal of the store read.
 fn build() -> Build {
     Build::opaque().reading(env!("CARGO_PKG_NAME"), type_here("Plan").major)

@@ -1,8 +1,8 @@
 //! What the journal says of one command that writes rows under two roots.
 //!
 //! An entry has one root, so such a command is several entries in two chains.
-//! This is about the node and its journal. A store keeps every row under one
-//! root for now.
+//! This is about the node and its journal. What a store does with rows under
+//! several roots is in `kinds.rs` and `roots_kill.rs`.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::arithmetic_side_effects)]
 
 mod common;
