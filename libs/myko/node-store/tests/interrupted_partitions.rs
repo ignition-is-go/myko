@@ -75,6 +75,7 @@ const NO_WAIT: StoreOptions = StoreOptions {
     flush_limit: Some(Duration::from_secs(60)),
     stall_limit: None,
     gap: Duration::ZERO,
+    raise_logged_every: None,
 };
 
 const HALLS: [&str; 2] = ["a", "b"];
