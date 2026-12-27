@@ -8,7 +8,10 @@
 //! as it is stored and in the newest state that the history knows. What
 //! cannot be judged is answered like the history of a row that never was.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 use super::{
     HandlerRegistry, HistoryEntityKey, HistoryPage, HistoryReplayProvider, MykoServerContext,
@@ -19,7 +22,7 @@ use crate::{
     query::{ReadAccess, has_entity_source},
     relationship::{AncestryIndex, Placed, content_of},
     store::{StoreRegistry, Whole},
-    wire::{MEventType, QueryWindow},
+    wire::{MEvent, MEventType, QueryWindow},
 };
 
 /// Reads the history of one row for one caller.
@@ -50,10 +53,79 @@ enum Newest {
     },
 }
 
+/// Events of many rows, each for who may have the history of its row.
+pub(crate) struct EventsByRow {
+    events: Vec<(MEvent, Option<HistoryEntityKey>)>,
+    rows: HashMap<HistoryEntityKey, (HistoryReader, Loaded)>,
+}
+
+const NEWEST: QueryWindow = QueryWindow {
+    offset: 0,
+    limit: 1,
+};
+
 const NO_EVENTS: HistoryPage = HistoryPage {
     events: Vec::new(),
     total_count: 0,
 };
+
+impl EventsByRow {
+    /// Reads from the history of `server` what it takes to judge `events`.
+    pub(crate) fn new(server: &MykoServerContext, events: Vec<MEvent>, read: &ReadAccess) -> Self {
+        let events: Vec<_> = events
+            .into_iter()
+            .map(|event| {
+                let id = event.item.get("id").and_then(serde_json::Value::as_str);
+                let key = id.map(|id| HistoryEntityKey::new(event.item_type.clone(), id));
+                (event, key)
+            })
+            .collect();
+        let mut rows = HashMap::new();
+        for key in events.iter().filter_map(|(_, key)| key.as_ref()) {
+            if rows.contains_key(key) {
+                continue;
+            }
+            let row = HistoryReader::new(Some(server), server.registry.clone(), key.clone(), read)
+                .and_then(|reader| {
+                    let loaded = reader.load(&NEWEST, &mut read.clone())?;
+                    Ok((reader, loaded))
+                });
+            match row {
+                Ok(row) => {
+                    rows.insert(key.clone(), row);
+                }
+                Err(error) => tracing::warn!(%error, "could not judge the events of a row"),
+            }
+        }
+        Self { events, rows }
+    }
+
+    /// The types whose rows decide who may have the events.
+    pub(crate) fn judged_types(&self, read: &ReadAccess) -> Vec<String> {
+        let types: BTreeSet<_> = self
+            .rows
+            .values()
+            .flat_map(|(reader, _)| reader.kinds())
+            .filter(|kind| read.filtering(kind).is_some())
+            .cloned()
+            .collect();
+        types.into_iter().collect()
+    }
+
+    pub(crate) fn readable(&self, read: &mut ReadAccess) -> Vec<MEvent> {
+        let allowed: HashSet<_> = self
+            .rows
+            .iter()
+            .filter(|(_, (reader, loaded))| reader.allows(loaded, read))
+            .map(|(key, _)| key)
+            .collect();
+        self.events
+            .iter()
+            .filter(|(_, key)| key.as_ref().is_some_and(|key| allowed.contains(key)))
+            .map(|(event, _)| event.clone())
+            .collect()
+    }
+}
 
 impl HistoryReader {
     /// The history of `key` as `server` has it, judged by the stores of
@@ -224,11 +296,7 @@ impl HistoryReader {
         if let Some(allowed) = self.stored_in_reach(read) {
             return Ok(allowed);
         }
-        let newest = QueryWindow {
-            offset: 0,
-            limit: 1,
-        };
-        let loaded = self.load(&newest, read)?;
+        let loaded = self.load(&NEWEST, read)?;
         Ok(loaded.page.total_count > 0 && self.allows(&loaded, read))
     }
 

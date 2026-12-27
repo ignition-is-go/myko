@@ -34,6 +34,11 @@ impl MemoryHistory {
         self.record_value(T::ENTITY_NAME_STATIC, row.to_value(), change)
     }
 
+    pub fn events(&self) -> Vec<MEvent> {
+        let events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        events.iter().map(|event| event.event.clone()).collect()
+    }
+
     /// Append one event and tell it. The id is in `item`.
     pub fn record_value(
         &self,

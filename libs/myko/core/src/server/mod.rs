@@ -47,7 +47,7 @@ mod handler_registry;
 pub mod history_feed;
 pub mod history_replay;
 mod history_rights;
-pub(crate) use history_rights::HistoryReader;
+pub(crate) use history_rights::{EventsByRow, HistoryReader};
 mod log_load;
 pub use durable_store::DurableStore;
 pub use log_load::{LoadSummary, LogLoad, NotLoaded};

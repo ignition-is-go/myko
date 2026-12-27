@@ -454,6 +454,12 @@ the answer while the reader may not read its row. Rows that start to match
 later are not added. A traversal report walks again when an edge changes, and
 when an edge or a node can have come into the reader's reach or left it.
 
+Other built-in answers that name rows follow the same rule. The events of a
+transaction and the rows of an interrupted command are those that the reader
+may read. `Ensure` and `Sync` of an edge type return, count and delete only
+edges that their caller may read. A pair that is taken by an edge out of reach
+is refused, and the refusal does not name the edge.
+
 #### Queries that build their own answer
 
 What `build_view` returns is judged too, when the item type of the query is

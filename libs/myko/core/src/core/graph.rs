@@ -2751,11 +2751,13 @@ impl GraphIndex {
                     && let Some(existing_id) = existing_ids
                         .conflicting_id_ignoring(candidate.id().as_ref(), ignored_pair_ids)
                 {
-                    bail!(
-                        "{} pair is already occupied by edge {}",
-                        registration.edge_type,
-                        existing_id
+                    // Whoever writes may not be allowed to read that edge.
+                    tracing::debug!(
+                        edge_type = registration.edge_type,
+                        %existing_id,
+                        "refused an edge whose pair is occupied"
                     );
+                    bail!("{} pair is already occupied", registration.edge_type);
                 }
             }
             Ok(())
