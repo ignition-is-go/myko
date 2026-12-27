@@ -147,7 +147,9 @@ application operations and explicitly public anonymous operations; it is not a
 role-enforcing policy.
 
 This enforces persisted grants on operations whose registered requirements touch
-permission entities, and on raw events for those entities. All other requests
+permission entities, and on raw events for those entities. It also does so for
+`EntityHistory`, `EntitySearch` and `ExportEntityTree` when their arguments name
+a permission entity. All other requests
 are delegated to the supplied application authorizer, including anonymous public
 operations and command results. Anonymous callers cannot access administration
 even if the fallback is permissive. Changes to either policy's revision are
