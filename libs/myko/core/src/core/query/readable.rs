@@ -563,3 +563,45 @@ pub fn readable_id(
     read.allows(stored.row.as_ref(), &stored.content)
         .then_some(stored.row)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub mod thing {
+        #[allow(clippy::wildcard_imports)]
+        use crate::prelude::*;
+        #[myko_item]
+        pub struct GateThing {
+            pub text: String,
+        }
+    }
+    use thing::GateThing;
+
+    fn row(id: &str) -> Arc<dyn AnyItem> {
+        Arc::new(GateThing {
+            id: id.into(),
+            text: id.into(),
+        })
+    }
+
+    /// A source can replace all its rows in one change. The answer then
+    /// holds the rows of that change and none from before it.
+    #[test]
+    fn an_answer_follows_a_source_that_replaces_its_rows() {
+        let registry = Arc::new(StoreRegistry::new());
+        let source = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
+        drop(source.insert("a".into(), row("a")));
+        let shown = |_: &Arc<str>, _: &Arc<dyn AnyItem>| Verdict::Shown;
+        let out = gate(&source.clone().lock(), &registry, Vec::new(), true, shown);
+        assert!(out.get_value(&"a".into()).is_some());
+        source.apply_diff_owned(MapDiff::Initial {
+            entries: vec![("b".into(), row("b"))],
+        });
+        assert!(
+            out.get_value(&"a".into()).is_none(),
+            "a row from before is left"
+        );
+        assert!(out.get_value(&"b".into()).is_some());
+    }
+}
