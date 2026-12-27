@@ -66,7 +66,7 @@ impl Disk for MemoryJournal {
 }
 
 /// One node of a mesh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Who(usize);
 
 /// Every role a designated node can hold.

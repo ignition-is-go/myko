@@ -54,8 +54,8 @@ use myko_entry::{
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{
-    Draft, End, Gap, Lapse, Limits, Onward, Outcome as Learned, Serving, Shown, Slice, Step,
-    Verdict, Walk, WriteError, standing,
+    Awaiting, Draft, End, Gap, Lapse, Limits, Onward, Outcome as Learned, Serving, Shown, Slice,
+    Step, Verdict, Walk, WriteError, standing,
 };
 use myko_proof_slice::{EVERY_ROLE, Outcome, Way, Who, World, note};
 
@@ -277,6 +277,9 @@ struct History {
     stranger: Who,
     /// What the stranger signed. It counts for nothing.
     strays: BTreeSet<EntryId>,
+    /// What a node on the owner's list gave each node in a walk, whole or as a
+    /// header.
+    vouched: BTreeSet<(Who, EntryId)>,
     /// Every entry any node made, whole, with the root it sits under.
     made: BTreeMap<EntryId, Entry>,
     /// The messages between voters that are on their way.
@@ -414,6 +417,7 @@ impl History {
             lender: is_lending.then_some(Root::Principal(lender)),
             stranger,
             strays: BTreeSet::new(),
+            vouched: BTreeSet::new(),
             dice,
             servers: [a, b, c],
             phone,
@@ -795,6 +799,7 @@ impl History {
             return Err(format!("{who:?} lost content when it stopped copying").into());
         }
         tally.stopped = tally.stopped.saturating_add(1);
+        self.vouched.retain(|(to, _)| *to != who);
         self.check_claims(who)
     }
 
@@ -1458,7 +1463,10 @@ impl History {
 
     /// Whether `entry` would not be in force at `who` if it were held whole, since
     /// the right of its signer was removed or ended, whether or not its chain
-    /// forked. The rules of standing say so, of all that `who` holds.
+    /// forked, or since what names its signer is not in force yet. The rules of
+    /// standing say so, of all that `who` holds.
+    ///
+    /// The second is a gap once a node of the owner gave the entry.
     fn is_lost(&self, who: Who, entry: &Entry) -> Outcome<bool> {
         let id = entry.header().id();
         let mut set = BTreeMap::new();
@@ -1499,12 +1507,19 @@ impl History {
             });
             said = verdict(&set);
         }
-        Ok(matches!(
-            said,
-            Some(Verdict::NotInForce(
-                Lapse::Removed { .. } | Lapse::Expired { .. }
-            ))
-        ))
+        Ok(match said {
+            Some(Verdict::NotInForce(Lapse::Removed { .. } | Lapse::Expired { .. })) => true,
+            // NOTE(ts): an accepted lending waits for the founding of its lender,
+            // which can come some replies later.
+            Some(Verdict::Pending(Awaiting::Statement(by)))
+                if !self.vouched.contains(&(who, id)) =>
+            {
+                let mut stands = standing(set.values(), now);
+                let by = stands.remove(&by).map(|stands| stands.verdict);
+                matches!(by, Some(Verdict::Pending(_)))
+            }
+            _ => false,
+        })
     }
 
     /// Fails when `who` says an answer is complete and holds a header that
@@ -2035,6 +2050,9 @@ impl History {
                 Err(error) => Err(error.into()),
             };
             let is_new = self.reopened(to, outcome, tally)?;
+            if !is_new {
+                self.vouch(from, to, &Reply::decode(&reply)?)?;
+            }
             self.check_given(from, to, &had, &may)?;
             self.check_claims(to)?;
             self.check_decisions(to)?;
@@ -2143,6 +2161,20 @@ impl History {
             .map_err(|failure| format!("{failure}, going on: {ask:?}").into())
     }
 
+    /// Notes what `to` took of `from`, if that is on the owner's list.
+    fn vouch(&mut self, from: Who, to: Who, reply: &Reply) -> Outcome {
+        let (Reply::Entries { entries, .. } | Reply::Named { entries, .. }) = reply else {
+            return Ok(());
+        };
+        if self.is_listed(from) {
+            for bytes in entries {
+                let id = Unverified::decode(bytes)?.header().id();
+                self.vouched.insert((to, id));
+            }
+        }
+        Ok(())
+    }
+
     fn walk_on(&mut self, walk: &mut Walk, trip: &Trip, tally: &mut Tally) -> Outcome {
         let Trip {
             from,
@@ -2167,6 +2199,7 @@ impl History {
                 let taken = mesh.step_changed(walk, from, to, room, |_| (), read)?;
                 if let Some((ask, reply)) = said {
                     self.check_said(from, to, &ask, &reply, &may)?;
+                    self.vouch(from, to, &reply)?;
                 }
                 taken.map(|taken| taken.len())
             };
