@@ -22,7 +22,10 @@ use std::sync::Arc;
 use hyphae::{Cell, CellImmutable, CellMap, Gettable, MapDiff, Mutable};
 
 use super::super::item::AnyItem;
-use crate::wire::{QueryCursorWindow, QueryWindow};
+use crate::{
+    store::EntityStore,
+    wire::{QueryCursorWindow, QueryWindow},
+};
 
 /// Type alias for a filtered `CellMap` of entities.
 ///
@@ -50,6 +53,8 @@ pub struct WindowedQuerySource {
     snapshots: Cell<Arc<WindowedQuerySnapshot>, CellImmutable>,
     set_window: Arc<dyn Fn(Option<QueryWindow>) + Send + Sync>,
     set_cursor_window: Arc<dyn Fn(QueryCursorWindow) + Send + Sync>,
+    /// Stores that were made for this source and that nothing else holds.
+    stores: Arc<[Arc<EntityStore>]>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,6 +73,7 @@ impl WindowedQuerySource {
             snapshots,
             set_window: Arc::new(set_window),
             set_cursor_window: Arc::new(|_| {}),
+            stores: Arc::default(),
         }
     }
 
@@ -81,7 +87,14 @@ impl WindowedQuerySource {
             snapshots,
             set_window: Arc::new(set_window),
             set_cursor_window: Arc::new(set_cursor_window),
+            stores: Arc::default(),
         }
+    }
+
+    /// This source, which `stores` live as long as.
+    pub(super) fn holding(mut self, stores: Vec<Arc<EntityStore>>) -> Self {
+        self.stores = stores.into();
+        self
     }
 
     #[must_use]

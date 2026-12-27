@@ -215,10 +215,9 @@ impl LogLoad {
 
     fn store(&mut self, entity_type: &str, entries: Vec<Row>) {
         self.summary.loaded = self.summary.loaded.saturating_add(entries.len());
-        self.ctx
-            .registry
-            .get_or_create(entity_type)
-            .insert_many(entries);
+        let registry = &self.ctx.registry;
+        let store = registry.get_or_create(entity_type);
+        registry.step([entity_type], || store.insert_many(entries));
     }
 
     /// Land what is still gathered: the rest of the shared rows, then every

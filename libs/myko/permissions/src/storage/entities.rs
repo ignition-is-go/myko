@@ -11,9 +11,7 @@ use crate::{
         PermissionRoleBinding, PermissionRoleRule, PermissionSnapshot,
     },
 };
-use hyphae::{
-    CellImmutable, CellMap, Gettable, JoinExt, MapExt, Materialize, SubscriptionGuard, Watchable,
-};
+use hyphae::{CellImmutable, CellMap, JoinExt, MapExt, Materialize};
 use myko::{
     common::with_id::WithId,
     item::{AnyItem, Eventable},
@@ -22,10 +20,7 @@ use myko::{
 };
 use std::{
     collections::HashSet,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
 };
 
 type Rows<T> = CellMap<Arc<str>, Arc<T>, CellImmutable>;
@@ -40,15 +35,95 @@ struct Queries {
     overrides: Rows<PermissionOverride>,
     grants: Rows<PermissionGrant>,
     role_rules: Rows<PermissionRoleRule>,
+    /// The policy as the delivered rows make it. It tells that the policy
+    /// changed. Who decides by the policy reads [`Self::policy`].
     snapshot: PolicyCell,
-    _subscriptions: Vec<SubscriptionGuard>,
+    /// The policy that [`Self::policy`] last made, with the policy step of
+    /// the stores that it was made from.
+    kept: Mutex<Option<(u64, Policy)>>,
+}
+
+type Policy = PermissionResult<Option<Arc<PermissionSnapshot>>>;
+
+/// The types whose rows the policy is made of.
+const POLICY_TYPES: [&str; 9] = [
+    PermissionAuthority::ENTITY_NAME_STATIC,
+    PermissionPrincipal::ENTITY_NAME_STATIC,
+    PermissionGroup::ENTITY_NAME_STATIC,
+    PermissionMembership::ENTITY_NAME_STATIC,
+    PermissionRole::ENTITY_NAME_STATIC,
+    PermissionRoleBinding::ENTITY_NAME_STATIC,
+    PermissionOverride::ENTITY_NAME_STATIC,
+    PermissionGrant::ENTITY_NAME_STATIC,
+    PermissionRoleRule::ENTITY_NAME_STATIC,
+];
+
+impl Queries {
+    /// The policy that the stored rows make, between steps.
+    ///
+    /// A step can store a row and the row that takes the right to read it
+    /// away. Its rows are in the stores before any of them is delivered, so
+    /// a policy that follows the delivery is behind for a while, and a read
+    /// on another thread would judge the new row by the old policy. This one
+    /// is never behind the stores.
+    fn policy(&self) -> Policy {
+        let registry = &self.context.registry;
+        let step = registry.policy_step();
+        if let Some((at, kept)) = self.kept.lock().map_err(storage_error)?.as_ref()
+            && *at == step
+        {
+            return kept.clone();
+        }
+        // The lock on what is kept is not held over the read, which can wait
+        // for a writer.
+        let (stored, at) = registry.whole(|whole| {
+            let of = |entity_type| whole.rows(entity_type);
+            (POLICY_TYPES.map(of), registry.policy_step())
+        });
+        let [
+            authorities,
+            principals,
+            groups,
+            memberships,
+            roles,
+            bindings,
+            overrides,
+            grants,
+            role_rules,
+        ] = stored;
+        let authority = typed::<PermissionAuthority>(&authorities)
+            .into_iter()
+            .find(|authority| authority.id().as_ref() == AUTHORITY_ID);
+        let policy = accepted(
+            authority.as_ref(),
+            PermissionDocument {
+                principals: typed(&principals),
+                groups: typed(&groups),
+                memberships: typed(&memberships),
+                roles: typed(&roles),
+                bindings: typed(&bindings),
+                overrides: typed(&overrides),
+                grants: typed(&grants),
+                role_rules: typed(&role_rules),
+            },
+        );
+        let mut kept = self.kept.lock().map_err(storage_error)?;
+        match kept.as_ref() {
+            // Another thread read later than this one.
+            Some((newer, _)) if *newer > at => {}
+            _ => *kept = Some((at, policy.clone())),
+        }
+        drop(kept);
+        policy
+    }
 }
 
 #[derive(Default)]
 pub struct EntityPermissionStorage {
     queries: Mutex<Option<Arc<Queries>>>,
     commit: Mutex<()>,
-    revision: Arc<AtomicU64>,
+    /// Set by `attach`, and read for every revision without a lock.
+    registry: OnceLock<Arc<myko::store::StoreRegistry>>,
 }
 fn rows<T: Clone + WithId>(entries: &[(Arc<str>, Arc<T>)]) -> Vec<T> {
     let mut values = entries
@@ -59,15 +134,22 @@ fn rows<T: Clone + WithId>(entries: &[(Arc<str>, Arc<T>)]) -> Vec<T> {
     values
 }
 
+/// The rows of `stored` that are of type `T`, by id.
+fn typed<T: Clone + WithId + 'static>(stored: &[Arc<dyn AnyItem>]) -> Vec<T> {
+    let mut values = stored
+        .iter()
+        .filter_map(|row| row.as_any().downcast_ref::<T>().cloned())
+        .collect::<Vec<_>>();
+    values.sort_by_key(WithId::id);
+    values
+}
+
 /// The accepted snapshot for the current entity rows, or none before bootstrap.
 fn accepted(
-    authorities: &[(Arc<str>, Arc<PermissionAuthority>)],
+    authority: Option<&PermissionAuthority>,
     mut document: PermissionDocument,
 ) -> PermissionResult<Option<Arc<PermissionSnapshot>>> {
-    let Some((_, authority)) = authorities
-        .iter()
-        .find(|(id, _)| id.as_ref() == AUTHORITY_ID)
-    else {
+    let Some(authority) = authority else {
         if document.principals.is_empty()
             && document.groups.is_empty()
             && document.memberships.is_empty()
@@ -88,7 +170,7 @@ fn accepted(
     crate::engine::fold_duplicate_principals(&mut document);
     crate::engine::validate(&document, false)?;
     Ok(Some(Arc::new(PermissionSnapshot {
-        authority: authority.as_ref().clone(),
+        authority: authority.clone(),
         document,
     })))
 }
@@ -164,20 +246,21 @@ impl PermissionStorage for EntityPermissionStorage {
                         grants: rows(grants),
                         role_rules: rows(role_rules),
                     };
-                    accepted(authorities, document)
+                    let authority = authorities
+                        .iter()
+                        .find(|(id, _)| id.as_ref() == AUTHORITY_ID)
+                        .map(|(_, authority)| authority.as_ref());
+                    accepted(authority, document)
                 },
             )
             .materialize();
-        // The revision moves only once `snapshot` holds the changed policy. A
-        // caller that reads the new revision and then the policy must read the
-        // new policy, or it keeps the old answer under the new revision until
-        // the next change. The row maps' diffs arrive before the joined policy
-        // is rebuilt, so they cannot move it.
-        let revision = self.revision.clone();
-        let subscriptions = vec![snapshot.subscribe(move |_| {
-            revision.fetch_add(1, Ordering::AcqRel);
-        })];
+        // The revision is the count of the steps that stored a row of the
+        // policy. It moves when such a step starts, and whoever reads the
+        // policy after that reads it from the stores once the step is whole.
+        context.registry.policy_made_of(&POLICY_TYPES);
+        drop(self.registry.set(context.registry.clone()));
         *queries = Some(Arc::new(Queries {
+            kept: Mutex::new(None),
             context,
             _authorities: authorities,
             principals,
@@ -189,13 +272,16 @@ impl PermissionStorage for EntityPermissionStorage {
             grants,
             role_rules,
             snapshot,
-            _subscriptions: subscriptions,
         }));
         drop(queries);
         Ok(())
     }
     fn reactive_revision(&self) -> Option<u64> {
-        Some(self.revision.load(Ordering::Acquire))
+        Some(
+            self.registry
+                .get()
+                .map_or(0, |registry| registry.policy_step()),
+        )
     }
     fn watch(&self) -> Option<PolicyCell> {
         let queries = self.queries.lock().ok()?.clone()?;
@@ -212,7 +298,7 @@ impl PermissionStorage for EntityPermissionStorage {
             .map_err(storage_error)?
             .clone()
             .ok_or(PermissionError::Detached)?;
-        queries.snapshot.get()
+        queries.policy()
     }
     fn compare_and_swap(
         &self,
@@ -226,7 +312,7 @@ impl PermissionStorage for EntityPermissionStorage {
             .map_err(storage_error)?
             .clone()
             .ok_or(PermissionError::Detached)?;
-        let current = queries.snapshot.get()?;
+        let current = queries.policy()?;
         if current.as_deref() == Some(next) {
             return Ok(());
         }

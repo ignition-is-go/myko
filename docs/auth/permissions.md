@@ -70,6 +70,8 @@ into `MykoAuthProvider::with_live_permissions()` to keep connections across role
 and grant edits. The WebSocket transport rechecks subscriptions on policy changes
 and before delivering queued query, view, or report data. Subscriptions that lose
 access stop and receive a typed error; permitted subscriptions stay active.
+A permitted subscription is judged again. Its client receives only what differs
+from what it holds, which is nothing when its rights are as they were.
 New operations immediately use the latest grants. A denied subscription can be
 requested again with a fresh transaction after access is restored. Credential
 expiry, logout, and explicit session revocation still close the connection.
@@ -442,8 +444,59 @@ and a traversal does not pass through an unreadable node. Callers whose
 access makes the same decisions share one filtered graph. A caller who can
 read every row of a type shares the unfiltered one.
 
-`ctx.registry()` on a request context is deprecated. The registry holds every
-row, so reads through it bypass row filtering.
+`ctx.registry()` on a command, report or view context is deprecated. The
+registry holds every row, so reads through it bypass row filtering. In a query
+build it is the way to read rows. `ctx.query_context.registry()` in
+`build_view` or `build_window` gives the rows that the caller may read.
+
+#### Queries that build their own answer
+
+What `build_view` returns is judged too, when the item type of the query is
+protected. What goes out depends on what the build read.
+
+| the build read | the stores have the id | no store has the id |
+| --- | --- | --- |
+| only `registry()` and other queries | goes out as the build made it, while the caller may read the stored row | goes out as it is, unless the stores had the row while the build held it |
+| also a report or the history | goes out while the caller may read the stored row and the two are equal | hidden |
+
+This follows later moves, deletes and policy changes, also for a build that
+keeps its rows. What a build reads after it returned counts from then on.
+
+A report can read as the system, and the history has rows as they were and
+rows that are gone. Nothing tells the server for whom such content was
+readable. So a build over a report or the history may pick stored rows of a
+protected type, and it may not change them or make up its own, such as a row
+that holds a count. A build that has to give other rows has two ways:
+
+- Read through `registry()`.
+- Give rows of a type that nothing protects. They go out as they are, with
+  whatever the report or the history told. Whoever writes the report and the
+  query decides that.
+
+#### When rights change
+
+One write stores one step: one row, or the rows of a batch. A read that
+decides who may read a row sees whole steps only, rows stored and policy
+taken. So a reader never receives content of a row that it may not read after
+the step that changed the row, and once the writes stop it holds exactly the
+rows that it may read.
+
+- A live answer serves one revision of the policy. When the policy changes,
+  the answer stops telling its reader anything. The WebSocket connection then
+  opens the answer again under the policy in force and sends what differs
+  from what the client holds. Code that holds a live answer of its own has to
+  open it again when `ReadAccess::of(auth).partition()` differs from the
+  partition it opened the answer with.
+- A one-shot read does not miss a row that was readable before and after the
+  read. The first frame of a live answer can miss a row that changes twice
+  while the answer opens. The next frame has it.
+- A row that links two rows is readable by its own place. It can name the id
+  of a row that its reader may not read. The id is all that the reader gets.
+- In a partition, a right that is gained through a shared row can arrive in
+  two steps, the shared row first. The reader can then get the content from
+  before the second step, which it may read, and then the newer content.
+- `Authorizer::row_access` is called while a read keeps writers out for one
+  run. It must not wait for a write, nor take a lock that is held around one.
 
 ### Writes
 

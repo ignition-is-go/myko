@@ -47,15 +47,19 @@ impl ReportContext {
             }),
             self.store_registry.clone(),
             Some(self.server_ctx.clone()),
-        );
+        )
+        .giving(entity_type);
         let source = crate::query::registered_entity_source(&context, entity_type, query)
-            .unwrap_or_else(|| {
-                self.store_registry
-                    .get_or_create(entity_type)
-                    .as_ref()
-                    .clone()
-                    .lock()
-            });
+            .map_or_else(
+                || {
+                    self.store_registry
+                        .get_or_create(entity_type)
+                        .as_ref()
+                        .clone()
+                        .lock()
+                },
+                |source| context.with_its_stores(source),
+            );
         crate::query::readable(
             source,
             entity_type,

@@ -5022,22 +5022,25 @@ where
             .context("application has no graph registrations")
     }
 
-    fn materialize(&self, ids: Vec<Arc<str>>) -> Vec<Arc<E>> {
-        let Some(store) = self.context.registry.get(E::ENTITY_NAME_STATIC) else {
-            return Vec::new();
-        };
-        ids.into_iter()
-            .filter_map(|id| store.get_value(&id))
-            .filter_map(|item| crate::item::downcast_any_item_arc::<E>(&item, "EdgeQuery"))
+    fn materialize(&self, ids: &[Arc<str>]) -> Vec<Arc<E>> {
+        ids.iter()
+            .filter_map(|id| self.materialize_one(id))
             .collect()
     }
 
+    /// The row of edge `id`. For a restricted caller it is the row that was
+    /// judged visible, and not one read at another moment.
     fn materialize_one(&self, id: &Arc<str>) -> Option<Arc<E>> {
-        self.context
-            .registry
-            .get(E::ENTITY_NAME_STATIC)
-            .and_then(|store| store.get_value(id))
-            .and_then(|item| crate::item::downcast_any_item_arc::<E>(&item, "EdgeQuery"))
+        let item = self.gate.as_ref().map_or_else(
+            || {
+                self.context
+                    .registry
+                    .get(E::ENTITY_NAME_STATIC)
+                    .and_then(|store| store.get_value(id))
+            },
+            |gate| gate.stored(id),
+        )?;
+        crate::item::downcast_any_item_arc::<E>(&item, "EdgeQuery")
     }
 
     /// Edge IDs at endpoint A without loading or downcasting edge items.
@@ -5072,7 +5075,7 @@ where
         &self,
         value: &<<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::Value,
     ) -> Result<Vec<Arc<E>>> {
-        Ok(self.materialize(self.from_ids(value)?))
+        Ok(self.materialize(&self.from_ids(value)?))
     }
 
     /// Qualified-address spelling for [`Self::from`].
@@ -5088,7 +5091,7 @@ where
         &self,
         value: &<<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::Value,
     ) -> Result<Vec<Arc<E>>> {
-        Ok(self.materialize(self.to_ids(value)?))
+        Ok(self.materialize(&self.to_ids(value)?))
     }
 
     /// Edge IDs at endpoint B without loading or downcasting edge items.
@@ -5132,7 +5135,7 @@ where
         a: &<<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::Value,
         b: &<<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::Value,
     ) -> Result<Vec<Arc<E>>> {
-        Ok(self.materialize(self.between_ids(a, b)?))
+        Ok(self.materialize(&self.between_ids(a, b)?))
     }
 
     /// Exact A/B edge IDs without loading or downcasting edge items.
@@ -5218,7 +5221,7 @@ where
         a: &<<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::Value,
         b: &<<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::Value,
     ) -> Result<Vec<Arc<E>>> {
-        Ok(self.materialize(self.between_ids_in_scope(scope, a, b)?))
+        Ok(self.materialize(&self.between_ids_in_scope(scope, a, b)?))
     }
 
     /// Exact scoped A/B edge IDs without loading or downcasting edge items.
@@ -5471,7 +5474,7 @@ where
         ids.extend(graph.edge_ids_at(E::ENTITY_NAME_STATIC, EndPosition::B, &endpoint));
         ids.sort();
         ids.dedup();
-        Ok(self.materialize(self.visible(ids)))
+        Ok(self.materialize(&self.visible(ids)))
     }
 
     /// Reactive undirected-style lookup across both endpoint positions.

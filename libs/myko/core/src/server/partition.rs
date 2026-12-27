@@ -1307,7 +1307,9 @@ impl Partition {
     /// nothing is persisted and no relationship runs.
     fn take(&self, entity_type: &str, id: &Arc<str>) -> Option<Item> {
         let store = self.store(entity_type);
-        let row = self.domain.batch(|| store.remove(id));
+        // A row that leaves or comes is a step as any other write is. A row
+        // of another type can sit under it.
+        let row = self.ctx.registry.step([entity_type], || store.remove(id));
         if let Some(row) = &row {
             self.ctx
                 .track_relations(std::slice::from_ref(row), MEventType::DEL);
@@ -1334,9 +1336,11 @@ impl Partition {
         let store = self.store(entity_type);
         let rows = [row];
         self.domain.batch(|| {
-            for row in &rows {
-                drop(store.insert(row.id(), Arc::clone(row)));
-            }
+            self.ctx.registry.step([entity_type], || {
+                for row in &rows {
+                    drop(store.insert(row.id(), Arc::clone(row)));
+                }
+            });
         });
         self.ctx.track_relations(&rows, MEventType::SET);
         for row in &rows {

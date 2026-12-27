@@ -8,11 +8,11 @@
 
 use std::{
     any::Any,
-    collections::{BTreeSet, HashMap},
-    sync::{Arc, OnceLock, Weak},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
 };
 
-use hyphae::{CellImmutable, CellMap, MapDiff};
+use hyphae::{Cell, CellMutable, MapDiff, Mutable, SubscriptionGuard};
 use myko_auth::{Access, AncestryPath, Content, EntityAction, PermissionCatalog, ResourceRef, Who};
 
 use super::{FkExtractor, Relation, RelationRegistration};
@@ -82,6 +82,11 @@ pub struct AccessTree {
     securable: BTreeSet<&'static str>,
     edges: HashMap<&'static str, Vec<Edge>>,
     protected: BTreeSet<&'static str>,
+    /// Every type with a row that can change who may read a row: the
+    /// protected types and the joins that a `securable_via` reads.
+    affecting: HashSet<&'static str>,
+    /// Types with a row that can sit under another row of the same type.
+    recursive: BTreeSet<&'static str>,
     rules: HashMap<&'static str, Vec<RowRule>>,
 }
 
@@ -186,12 +191,44 @@ impl AccessTree {
                 .or_default()
                 .push(registration.rule);
         }
-        Self {
+        let affecting = protected
+            .iter()
+            .copied()
+            .chain(edges.values().flatten().filter_map(|edge| match edge {
+                Edge::Via { via_type, .. } => Some(*via_type),
+                Edge::BelongsTo { .. } => None,
+            }))
+            .collect();
+        let mut tree = Self {
             securable,
             edges,
             protected,
+            affecting,
+            recursive: BTreeSet::new(),
             rules: by_type,
-        }
+        };
+        tree.recursive = tree
+            .protected
+            .iter()
+            .copied()
+            .filter(|entity_type| {
+                tree.parent_types(entity_type)
+                    .any(|parent| tree.dependencies(parent).contains(entity_type))
+            })
+            .collect();
+        tree
+    }
+
+    /// The types that the edges of `entity_type` lead to.
+    fn parent_types(&self, entity_type: &str) -> impl Iterator<Item = &'static str> + '_ {
+        self.edges
+            .get(entity_type)
+            .into_iter()
+            .flatten()
+            .filter_map(|edge| match edge {
+                Edge::BelongsTo { parent, .. } => Some(*parent),
+                Edge::Via { parent, .. } => *parent,
+            })
     }
 
     /// Whether a securable type is at or above `entity_type`.
@@ -211,12 +248,7 @@ impl AccessTree {
     /// join a `securable_via` reads.
     #[must_use]
     pub fn affects_access(&self, entity_type: &str) -> bool {
-        self.is_protected(entity_type)
-            || self
-                .edges
-                .values()
-                .flatten()
-                .any(|edge| matches!(edge, Edge::Via { via_type, .. } if *via_type == entity_type))
+        self.affecting.contains(entity_type)
     }
 
     /// Whether any registered type is protected at all.
@@ -258,6 +290,35 @@ impl AccessTree {
             }
         }
         seen
+    }
+
+    /// Whether a row of `entity_type` can sit under another row of it.
+    fn has_own_ancestors(&self, entity_type: &'static str) -> bool {
+        self.recursive.contains(entity_type)
+    }
+
+    /// Whether `new` names the same rows as `old` wherever ancestry reads a
+    /// row of `entity_type`, so that putting it in place of `old` moves
+    /// nothing.
+    fn keeps_place(&self, entity_type: &str, old: &dyn AnyItem, new: &dyn AnyItem) -> bool {
+        let same = |fk: FkExtractor| fk(old.as_any()) == fk(new.as_any());
+        self.edges
+            .get(entity_type)
+            .into_iter()
+            .flatten()
+            .all(|edge| match edge {
+                Edge::BelongsTo { fk, .. } => same(*fk),
+                Edge::Via { .. } => true,
+            })
+            && self.edges.values().flatten().all(|edge| match edge {
+                Edge::Via {
+                    via_type,
+                    child_fk,
+                    parent_fk,
+                    ..
+                } if *via_type == entity_type => same(*child_fk) && same(*parent_fk),
+                _ => true,
+            })
     }
 
     /// See [`content_of`].
@@ -338,31 +399,20 @@ impl AccessTree {
     }
 }
 
+pub(crate) mod sealed {
+    /// Keeps [`RowLookup`](super::RowLookup) to this crate.
+    pub trait Sealed {}
+}
+
 /// How ancestry reads other rows.
-pub trait RowLookup {
+///
+/// Sealed. The stores are read through [`Whole`](crate::store::Whole), which
+/// [`StoreRegistry::whole`] gives, so that who walks the parents of a row
+/// sees every step whole. A registry is no `RowLookup` by itself.
+pub trait RowLookup: sealed::Sealed {
     fn row(&self, entity_type: &str, id: &str) -> Option<Arc<dyn AnyItem>>;
     /// Rows of `entity_type` whose `fk` names `id`.
     fn referencing(&self, entity_type: &str, fk: FkExtractor, id: &str) -> Vec<Arc<dyn AnyItem>>;
-}
-
-impl RowLookup for StoreRegistry {
-    fn row(&self, entity_type: &str, id: &str) -> Option<Arc<dyn AnyItem>> {
-        self.get(entity_type)?.get_value(&Arc::from(id))
-    }
-
-    fn referencing(&self, entity_type: &str, fk: FkExtractor, id: &str) -> Vec<Arc<dyn AnyItem>> {
-        // A scan. The join types this serves are small next to the rows they
-        // protect; an index is the next step if that stops being true.
-        self.get(entity_type)
-            .map(|store| {
-                store
-                    .items_snapshot()
-                    .into_iter()
-                    .filter(|join| fk(join.as_any()).is_some_and(|key| &*key == id))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
 }
 
 /// The single definition of where a row sits. Pure.
@@ -411,92 +461,331 @@ pub fn row_allows_under(
                 .all(|rule| rule(row.as_any(), action, access.who())))
 }
 
-/// Reactive [`content_of`], shared by every caller of one registry.
-///
-/// One map per protected entity type, keyed by row id. A change to any row the
-/// content can depend on (the type itself, its ancestors, its joins)
-/// re-derives the map, so moving a Scene re-derives the rows below it.
+/// A row and where it sits, both read from the stores between the same
+/// steps.
 #[derive(Clone)]
-pub struct AncestryIndex {
-    registry: Arc<StoreRegistry>,
+pub struct Placed {
+    pub row: Arc<dyn AnyItem>,
+    pub content: Arc<Content>,
 }
 
-struct AncestryMap {
-    map: CellMap<Arc<str>, Content>,
+/// Where the rows of one entity type sit, shared by every caller of one
+/// registry.
+///
+/// It keeps a [`Placed`] for each row that was asked for, read whole from the
+/// stores and kept with the stamp of that read. A delivered change only says
+/// that rows have to be read again. It never brings a row or a place itself:
+/// the stores can hold more than was delivered, and two writers can deliver
+/// in another order than they stored.
+pub struct AncestryIndex {
+    tree: &'static AccessTree,
+    entity_type: &'static str,
+    state: Mutex<Pairs>,
+    /// One caller reads the rows again and the others wait for it, so that
+    /// all of them see what it found.
+    committing: Mutex<()>,
+    /// Set when a delivered change says that a row can sit elsewhere.
+    noted: Cell<(), CellMutable>,
+    _guards: Vec<SubscriptionGuard>,
+}
+
+#[derive(Default)]
+struct Pairs {
+    by_id: HashMap<Arc<str>, (Placed, u64)>,
+    /// What the delivered changes said to read again.
+    pending: Pending,
+    /// The steps begun when the delivered changes were last taken up. A
+    /// read from before that can lack a step whose change is taken up
+    /// already, so nothing would tell that its row moved.
+    taken_up: u64,
+    /// Counts the rows found somewhere else than before, or gone.
+    version: u64,
+    /// The last of them, each with the version that it made.
+    moved: VecDeque<(u64, Arc<str>)>,
+    /// Counts the delivered changes after which a row of this type can read
+    /// differently for a row of another type that names it: the row changed,
+    /// or it can sit elsewhere.
+    turns: u64,
+}
+
+/// How many moved rows are remembered. Who missed more looks at every row.
+const REMEMBERED: usize = 1024;
+
+#[derive(Default)]
+enum Pending {
+    #[default]
+    Nothing,
+    /// Rows that were removed.
+    Rows(Vec<Arc<str>>),
+    /// Every row can sit elsewhere.
+    All,
+}
+
+/// What moved since a caller last asked.
+pub enum Moved {
+    None,
+    /// Rows that sit somewhere else now, or are gone.
+    Rows(Vec<Arc<str>>),
+    /// More than is remembered. Any row can be one of them.
+    Any,
+}
+
+/// What one delivered change means for an index.
+#[derive(Default)]
+struct Noted {
+    /// Every kept row can sit elsewhere.
+    all: bool,
+    /// A row of this type reads differently from another type.
+    turn: bool,
+    removed: Vec<Arc<str>>,
 }
 
 impl AncestryIndex {
+    /// The index over `entity_type` for `registry`, made on first use. `None`
+    /// for an unprotected type, which has nothing to filter by.
     #[must_use]
-    pub const fn new(registry: Arc<StoreRegistry>) -> Self {
-        Self { registry }
-    }
-
-    /// `None` for an unprotected type: there is nothing to filter by.
-    #[must_use]
-    pub fn contents(
-        &self,
-        entity_type: &'static str,
-    ) -> Option<CellMap<Arc<str>, Content, CellImmutable>> {
+    pub fn of(registry: &StoreRegistry, entity_type: &str) -> Option<Arc<Self>> {
         let tree = AccessTree::registered();
-        if !tree.is_protected(entity_type) {
-            return None;
-        }
-        let weak = Arc::downgrade(&self.registry);
-        let built = self
-            .registry
-            .index(entity_type, format!("ancestry:{entity_type}"), |_| {
-                Arc::new(Self::build(tree, entity_type, &weak))
-            });
-        Some(built.map.clone().lock())
+        let entity_type = tree.protected_name(entity_type)?;
+        Some(
+            registry.index(entity_type, format!("ancestry:{entity_type}"), |_| {
+                Self::build(tree, entity_type, registry)
+            }),
+        )
     }
 
     fn build(
         tree: &'static AccessTree,
         entity_type: &'static str,
-        registry: &Weak<StoreRegistry>,
-    ) -> AncestryMap {
-        let map = CellMap::new();
-        let Some(strong) = registry.upgrade() else {
-            return AncestryMap { map };
-        };
-        for dependency in tree.dependencies(entity_type) {
-            let (weak_map, registry) = (map.downgrade(), registry.clone());
-            let guard = strong.get_or_create(dependency).subscribe_diffs(
-                move |_: &MapDiff<Arc<str>, Arc<dyn AnyItem>>| {
-                    if let (Some(map), Some(registry)) = (weak_map.upgrade(), registry.upgrade()) {
-                        rederive(tree, entity_type, &registry, &map);
-                    }
-                },
-            );
-            map.own_guard(guard);
+        registry: &StoreRegistry,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|index: &Weak<Self>| {
+            // Nothing is copied here. A row is read when it is first asked
+            // for, so a step that is half stored now cannot be kept.
+            let guards = tree
+                .dependencies(entity_type)
+                .into_iter()
+                .map(|dependency| {
+                    let index = index.clone();
+                    let store = registry.get_or_create(dependency);
+                    store.subscribe_diffs(move |diff| {
+                        if let Some(index) = index.upgrade() {
+                            index.note(dependency, diff);
+                        }
+                    })
+                })
+                .collect();
+            Self {
+                tree,
+                entity_type,
+                state: Mutex::default(),
+                committing: Mutex::new(()),
+                noted: Cell::new(()),
+                _guards: guards,
+            }
+        })
+    }
+
+    /// Set each time a delivered change says that a row can sit elsewhere, or
+    /// reads differently from another type.
+    #[must_use]
+    pub const fn noted(&self) -> &Cell<(), CellMutable> {
+        &self.noted
+    }
+
+    fn note(&self, dependency: &'static str, diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>) {
+        let mut noted = Noted::default();
+        self.read(dependency, diff, &mut noted);
+        if !noted.all && !noted.turn && noted.removed.is_empty() {
+            return;
         }
-        AncestryMap { map }
+        let mut state = self.lock();
+        if noted.turn || noted.all {
+            state.turns = state.turns.wrapping_add(1);
+        }
+        if noted.all {
+            state.pending = Pending::All;
+        } else if !noted.removed.is_empty() {
+            match &mut state.pending {
+                Pending::All => {}
+                Pending::Rows(rows) => rows.append(&mut noted.removed),
+                Pending::Nothing => state.pending = Pending::Rows(noted.removed),
+            }
+        }
+        drop(state);
+        crate::store::hooks::reach(crate::store::hooks::Place::Noted);
+        self.noted.set(());
+    }
+
+    /// What `diff`, a delivered change of `dependency`, means here.
+    fn read(
+        &self,
+        dependency: &'static str,
+        diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>,
+        noted: &mut Noted,
+    ) {
+        let own = dependency == self.entity_type;
+        match diff {
+            // Every row of the store at once, as a store tells that it lost
+            // all its rows. No row is named, so every kept row can have
+            // moved. The one that starts the subscription comes before there
+            // is an index to tell.
+            MapDiff::Initial { .. } => {
+                noted.turn |= own;
+                noted.all = true;
+                return;
+            }
+            MapDiff::Batch { changes } => {
+                for change in changes {
+                    self.read(dependency, change, noted);
+                }
+                return;
+            }
+            MapDiff::Update {
+                old_value,
+                new_value,
+                ..
+            } if self
+                .tree
+                .keeps_place(dependency, old_value.as_ref(), new_value.as_ref()) =>
+            {
+                // No row sits elsewhere for it. A row rule can read any
+                // field of the row.
+                noted.turn |= own && !self.tree.rules(self.entity_type).is_empty();
+                return;
+            }
+            MapDiff::Remove { key, .. } if own => noted.removed.push(key.clone()),
+            MapDiff::Update { .. } | MapDiff::Insert { .. } | MapDiff::Remove { .. } => {}
+        }
+        noted.turn |= own;
+        // A changed row of this type moves another row of it only when a row
+        // can sit under one of its own kind. The change of the row itself
+        // comes to whoever holds it from the store.
+        noted.all |= !own || self.tree.has_own_ancestors(self.entity_type);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Pairs> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Read again the rows that the delivered changes can have moved, from
+    /// `registry`, the one this index was made for. Safe on any thread and at
+    /// any time. What it finds moved is told by [`Self::moved_since`].
+    pub fn commit(&self, registry: &StoreRegistry) {
+        // Before the look at what is pending: whoever was woken by a change
+        // that another thread has taken up waits here until that thread has
+        // read the rows again. Else it would find nothing moved, and nothing
+        // would wake it a second time.
+        let _one = self
+            .committing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ids: Vec<Arc<str>> = {
+            let mut state = self.lock();
+            let pending = std::mem::take(&mut state.pending);
+            if matches!(pending, Pending::Nothing) {
+                return;
+            }
+            // With the rows to read in one hold of the state: a pair that is
+            // kept after this is from a read that is not older.
+            state.taken_up = registry.begun();
+            match pending {
+                Pending::Nothing => return,
+                Pending::Rows(rows) => rows,
+                Pending::All => state.by_id.keys().cloned().collect(),
+            }
+        };
+        for id in ids {
+            let _ = self.current(registry, &id);
+        }
+    }
+
+    /// Row `id` and where it sits, as the stores of `registry` have it
+    /// between steps. `None` when there is no such row.
+    ///
+    /// What is kept is given again while no step has started since it was
+    /// read. Else the row is read again, so this is never behind the stores.
+    #[must_use]
+    pub fn current(&self, registry: &StoreRegistry, id: &Arc<str>) -> Option<Placed> {
+        let now = registry.stamp();
+        if let Some((kept, stamp)) = self.lock().by_id.get(id)
+            && *stamp == now
+        {
+            return Some(kept.clone());
+        }
+        let (found, stamp) = registry.placed(self.entity_type, id);
+        crate::store::hooks::reach(crate::store::hooks::Place::RowRead);
+        let mut state = self.lock();
+        let (found, stamp) = if stamp < state.taken_up {
+            // The delivered changes were taken up after this read began. With
+            // the state held nobody takes up more, so this read is the last.
+            registry.placed(self.entity_type, id)
+        } else {
+            (found, stamp)
+        };
+        let moved = match (state.by_id.get(id), &found) {
+            // Another thread read later than this one. Its pair is the one
+            // to act on: the next change is told against what is kept, so
+            // whoever acted on an older pair would never hear of the step
+            // between the two.
+            (Some((later, kept)), _) if *kept > stamp => return Some(later.clone()),
+            (Some((old, _)), Some(new)) => old.content != new.content,
+            (Some(_), None) => true,
+            // Nobody was told where it sat.
+            (None, _) => false,
+        };
+        match &found {
+            Some(found) => drop(state.by_id.insert(id.clone(), (found.clone(), stamp))),
+            None => drop(state.by_id.remove(id)),
+        }
+        if moved {
+            state.version = state.version.wrapping_add(1);
+            let version = state.version;
+            state.moved.push_back((version, id.clone()));
+            if state.moved.len() > REMEMBERED {
+                state.moved.pop_front();
+            }
+        }
+        drop(state);
+        found
+    }
+
+    /// The rows found moved since the version `seen`, which moves to the
+    /// present one.
+    #[must_use]
+    pub fn moved_since(&self, seen: &mut u64) -> Moved {
+        let state = self.lock();
+        let last = std::mem::replace(seen, state.version);
+        if last == state.version {
+            return Moved::None;
+        }
+        match state.moved.front() {
+            Some((oldest, _)) if *oldest <= last.wrapping_add(1) => Moved::Rows(
+                state
+                    .moved
+                    .iter()
+                    .filter(|(version, _)| *version > last)
+                    .map(|(_, id)| id.clone())
+                    .collect(),
+            ),
+            _ => Moved::Any,
+        }
+    }
+
+    /// Whether a change was delivered since the count `seen`, which moves to
+    /// the present one, after which a row of this type can read differently
+    /// for a row of another type.
+    #[must_use]
+    pub fn turned_since(&self, seen: &mut u64) -> bool {
+        let turns = self.lock().turns;
+        std::mem::replace(seen, turns) != turns
     }
 }
 
-fn rederive(
-    tree: &AccessTree,
-    entity_type: &'static str,
-    registry: &StoreRegistry,
-    map: &CellMap<Arc<str>, Content>,
-) {
-    let next: HashMap<Arc<str>, Content> = registry
-        .get(entity_type)
-        .map(|store| store.snapshot())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, row)| (id, tree.content_of(row.as_ref(), registry)))
-        .collect();
-    for id in map.keys_snapshot() {
-        if !next.contains_key(&id) {
-            map.remove(&id);
-        }
-    }
-    for (id, content) in next {
-        if map.get_value(&id).as_ref() != Some(&content) {
-            map.insert(id, content);
-        }
-    }
+/// Whether two rows are one row: the same allocation, or equal content.
+#[must_use]
+pub fn same(a: &Arc<dyn AnyItem>, b: &Arc<dyn AnyItem>) -> bool {
+    Arc::ptr_eq(a, b) || a == b
 }
 
 #[cfg(test)]
