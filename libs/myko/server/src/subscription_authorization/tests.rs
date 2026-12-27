@@ -306,4 +306,51 @@ mod revocation {
         assert_eq!((sent("rows"), sent("rows")), (Some(1), Some(0)));
         Ok(())
     }
+
+    /// A policy that moves each time a request is judged, this many times.
+    struct Moving(AtomicU64);
+    impl Authorizer for Moving {
+        fn authorize(
+            &self,
+            _: &AuthenticatedIdentity,
+            _: AuthorizationRequest<'_>,
+        ) -> Result<(), AuthError> {
+            let left = self.0.load(Ordering::Acquire);
+            self.0.store(left.saturating_sub(1), Ordering::Release);
+            Ok(())
+        }
+        fn revision(&self) -> u64 {
+            u64::MAX.saturating_sub(self.0.load(Ordering::Acquire))
+        }
+        fn row_access(&self, _: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+            RowPolicy(AtomicU64::new(0)).row_access(None)
+        }
+    }
+
+    /// Edits that come faster than a subscription is judged end nothing. The
+    /// frame is dropped and the subscription is bound again once they stop.
+    #[tokio::test]
+    async fn a_policy_that_moves_all_the_time_denies_nothing() -> Result<(), AuthError> {
+        let policy = Arc::new(Moving(AtomicU64::new(0)));
+        let session = MykoAuthProvider::new(Arc::new(Identity), policy.clone())
+            .with_live_permissions()
+            .authenticate(Credentials::default())
+            .await?;
+        let (cancel, _cancelled) = mpsc::unbounded_channel();
+        let subscriptions = SubscriptionAuthorization::new(cancel);
+        assert!(subscriptions.register(&request(OperationKind::Query, "rows"), &session));
+        policy.0.store(1000, Ordering::Release);
+        let queued = response(OperationKind::Query, "rows");
+        assert!(matches!(
+            subscriptions.delivery(&queued, SubscriptionEpoch::default(), &session),
+            Delivery::Drop
+        ));
+        let rechecked = subscriptions.recheck(&session);
+        assert!(rechecked.errors.is_empty() && rechecked.rebinds.is_empty());
+        policy.0.store(0, Ordering::Release);
+        let rechecked = subscriptions.recheck(&session);
+        assert!(rechecked.errors.is_empty());
+        assert_eq!(rechecked.rebinds.len(), 1);
+        Ok(())
+    }
 }

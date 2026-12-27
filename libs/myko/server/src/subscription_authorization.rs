@@ -41,11 +41,14 @@ impl Subscription {
         self.missed = false;
         (self.epoch, std::mem::take(&mut self.delivered))
     }
-    fn check(&mut self, auth: &AuthSession) -> Result<(), AuthError> {
+    /// Resolve the rights of the policy in force. `false` when the policy
+    /// moved in every try. That denies nothing. The next look decides, and it
+    /// comes, since the revision is not the one that was looked at before.
+    fn check(&mut self, auth: &AuthSession) -> Result<bool, AuthError> {
         for _ in 0..3 {
             let revision = auth.policy_revision();
             if self.revision == Some(revision) {
-                return Ok(());
+                return Ok(true);
             }
             let decision = auth.authorize(AuthorizationRequest::Execute {
                 kind: self.kind,
@@ -59,9 +62,9 @@ impl Subscription {
             decision?;
             self.revision = Some(revision);
             self.current = current;
-            return Ok(());
+            return Ok(true);
         }
-        Err(AuthError::Unavailable)
+        Ok(false)
     }
     fn tombstone(&mut self) {
         self.active = false;
@@ -166,11 +169,15 @@ impl SubscriptionAuthorization {
             if !subscription.active {
                 continue;
             }
-            if let Err(error) = subscription.check(auth) {
-                subscription.tombstone();
-                let _ = self.cancel.send(tx.clone());
-                rechecked.errors.push(subscription.error(tx, error));
-                continue;
+            match subscription.check(auth) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    subscription.tombstone();
+                    let _ = self.cancel.send(tx.clone());
+                    rechecked.errors.push(subscription.error(tx, error));
+                    continue;
+                }
             }
             if subscription.current == subscription.bound && !subscription.missed {
                 continue;
@@ -243,11 +250,15 @@ impl SubscriptionAuthorization {
             return Delivery::Drop;
         }
         let delivery = match subscription.check(auth) {
-            Ok(()) if subscription.missed || subscription.current != subscription.bound => {
+            Ok(settled)
+                if !settled
+                    || subscription.missed
+                    || subscription.current != subscription.bound =>
+            {
                 subscription.missed = true;
                 Delivery::Drop
             }
-            Ok(()) => {
+            Ok(_) => {
                 subscription.delivered = subscription.delivered.saturating_add(1);
                 Delivery::Allow
             }
