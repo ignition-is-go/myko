@@ -13,8 +13,8 @@ pub use myko::*;
 use myko::{
     prelude::{AnyItem, Eventable},
     server::{
-        HandlerRegistry, MykoServerContext, MykoServerRuntime, NotLoaded, PersistError,
-        RelationshipManager,
+        EventRecord, HandlerRegistry, InterruptedDelete, MykoServerContext, MykoServerRuntime,
+        NotLoaded, PersistError, RelationshipManager,
         persister::{Persister, PersisterRouter},
     },
     store::StoreRegistry,
@@ -139,9 +139,38 @@ impl Log {
     }
 }
 
+/// A store where a crash cut a command once it had removed the parent `p`.
+struct Cut(Log);
+
+impl Persister for Cut {
+    fn persist(&self, event: MEvent) -> Result<(), PersistError> {
+        self.0.persist(event)
+    }
+
+    fn supports_provenance(&self) -> bool {
+        true
+    }
+
+    fn interrupted_deletes(&self) -> Result<Vec<InterruptedDelete>, String> {
+        let mut event = logged(PARENT, json!({ "id": "p", "label": "" }));
+        event.change_type = MEventType::DEL;
+        Ok(vec![InterruptedDelete {
+            id: "cut".into(),
+            record: EventRecord {
+                event,
+                provenance: None,
+            },
+        }])
+    }
+}
+
 fn server(log: &Log) -> MykoServerContext {
+    server_on(Arc::new(log.clone()))
+}
+
+fn server_on(store: Arc<dyn Persister>) -> MykoServerContext {
     let mut persisters = PersisterRouter::default();
-    persisters.set_default(Some(Arc::new(log.clone())));
+    persisters.set_default(Some(store));
     MykoServerContext::new(
         Uuid::new_v4(),
         Arc::new(StoreRegistry::new()),
@@ -343,6 +372,26 @@ fn an_ensured_row_that_was_not_loaded_is_not_made_again() {
 
     let (ctx, _) = start(&[parent()]);
     assert!(has(&ctx, STATUS, &id));
+}
+
+/// Somebody made the row again after the interrupted command, and this server
+/// does not load it.
+#[test]
+fn a_start_after_an_interrupted_delete_keeps_the_children_of_a_row_that_was_not_loaded() {
+    let undecodable = NotLoaded::Undecodable("a number".into());
+    for why in [None, Some(NotLoaded::Held), Some(undecodable)] {
+        let log = Log::default();
+        let ctx = server_on(Arc::new(Cut(log.clone())));
+        let mut load = ctx.load_log();
+        if let Some(why) = &why {
+            load.leave(PARENT, "p", why);
+        }
+        load.push(&child("c", "p"));
+        load.finish().expect("load");
+        establish(&ctx);
+        assert_eq!(has(&ctx, CHILD, "c"), why.is_some(), "{why:?}");
+        assert_eq!(log.all().is_empty(), why.is_some(), "{why:?}");
+    }
 }
 
 /// A store that refuses writes of a type says so, and the write of a row that

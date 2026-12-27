@@ -4525,12 +4525,10 @@ impl MykoServerContext {
                 let Some(home) = contexts.iter().find(|ctx| ctx.holds(item.as_ref())) else {
                     continue;
                 };
-                // Somebody can have made the row again.
-                if home
-                    .registry
-                    .one_row(item.entity_type(), &item.id())
-                    .is_some()
-                {
+                // Somebody can have made the row again, also as one that this
+                // server does not load.
+                let (ty, id) = (item.entity_type(), item.id());
+                if home.registry.one_row(ty, &id).is_some() || home.exists_unloaded(ty, &id) {
                     continue;
                 }
                 // A shared row has children in every partition.
