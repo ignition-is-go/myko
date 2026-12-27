@@ -3876,32 +3876,42 @@ impl MykoServerContext {
                 })
                 .collect();
             let order = self.hand_over_first(&rows)?;
+            // Made ready first, so that the step holds only the calls to the
+            // stores.
+            let (mut sets, mut dels) = (Vec::new(), Vec::new());
+            for (entity_type, group) in &by_type {
+                let store = self.registry.get_or_create(entity_type);
+                for item in group {
+                    self.registry.unloaded().written(entity_type, &item.id());
+                }
+                match change {
+                    MEventType::SET => {
+                        let mut entries: Vec<(Arc<str>, Arc<dyn AnyItem>)> =
+                            Vec::with_capacity(group.len());
+                        for item in group {
+                            crate::server::entity_set_stats::record_set(entity_type);
+                            entries.push((item.id(), item.clone()));
+                        }
+                        sets.push((store, entries));
+                    }
+                    MEventType::DEL => {
+                        let mut ids: Vec<Arc<str>> = Vec::with_capacity(group.len());
+                        for item in group {
+                            crate::server::entity_set_stats::record_del(entity_type);
+                            ids.push(item.id());
+                        }
+                        dels.push((store, ids));
+                    }
+                }
+            }
             let types = by_type.keys().map(|entity_type| -> &str { entity_type });
             self.registry.step(types, || {
-                for (entity_type, group) in &by_type {
-                    let store = self.registry.get_or_create(entity_type);
-                    for item in group {
-                        self.registry.unloaded().written(entity_type, &item.id());
-                    }
-                    match change {
-                        MEventType::SET => {
-                            let mut entries: Vec<(Arc<str>, Arc<dyn AnyItem>)> =
-                                Vec::with_capacity(group.len());
-                            for item in group {
-                                crate::server::entity_set_stats::record_set(entity_type);
-                                entries.push((item.id(), item.clone()));
-                            }
-                            store.insert_many(entries);
-                        }
-                        MEventType::DEL => {
-                            let mut ids: Vec<Arc<str>> = Vec::with_capacity(group.len());
-                            for item in group {
-                                crate::server::entity_set_stats::record_del(entity_type);
-                                ids.push(item.id());
-                            }
-                            store.remove_many(ids);
-                        }
-                    }
+                for (store, entries) in sets {
+                    store.insert_many(entries);
+                    crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
+                }
+                for (store, ids) in dels {
+                    store.remove_many(ids);
                     crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
                 }
             });
@@ -4130,50 +4140,56 @@ impl MykoServerContext {
                 })
                 .collect();
             let order = self.hand_over_first(&rows)?;
-            let types = by_type.keys().map(|entity_type| -> &str { entity_type });
-            self.registry.step(types, || {
-                for (entity_type, (type_deletes, type_upserts)) in &by_type {
-                    let store = self.registry.get_or_create(entity_type);
-                    let mut changes =
-                        Vec::with_capacity(type_deletes.len().saturating_add(type_upserts.len()));
-                    for item in type_deletes.iter().chain(type_upserts) {
-                        self.registry.unloaded().written(entity_type, &item.id());
-                    }
-                    for item in type_deletes {
-                        let Some(old_value) = old_by_key
-                            .get(&(item.entity_type(), item.id()))
+            // Made ready first, so that the step holds only the calls to the
+            // stores.
+            let mut ready = Vec::with_capacity(by_type.len());
+            for (entity_type, (type_deletes, type_upserts)) in &by_type {
+                let store = self.registry.get_or_create(entity_type);
+                let mut changes =
+                    Vec::with_capacity(type_deletes.len().saturating_add(type_upserts.len()));
+                for item in type_deletes.iter().chain(type_upserts) {
+                    self.registry.unloaded().written(entity_type, &item.id());
+                }
+                for item in type_deletes {
+                    let Some(old_value) = old_by_key
+                        .get(&(item.entity_type(), item.id()))
+                        .cloned()
+                        .flatten()
+                    else {
+                        continue;
+                    };
+                    crate::server::entity_set_stats::record_del(entity_type);
+                    changes.push(MapDiff::Remove {
+                        key: item.id(),
+                        old_value,
+                    });
+                }
+                for item in type_upserts {
+                    crate::server::entity_set_stats::record_set(entity_type);
+                    let key = item.id();
+                    changes.push(
+                        old_by_key
+                            .get(&(item.entity_type(), key.clone()))
                             .cloned()
                             .flatten()
-                        else {
-                            continue;
-                        };
-                        crate::server::entity_set_stats::record_del(entity_type);
-                        changes.push(MapDiff::Remove {
-                            key: item.id(),
-                            old_value,
-                        });
-                    }
-                    for item in type_upserts {
-                        crate::server::entity_set_stats::record_set(entity_type);
-                        let key = item.id();
-                        changes.push(
-                            old_by_key
-                                .get(&(item.entity_type(), key.clone()))
-                                .cloned()
-                                .flatten()
-                                .map_or_else(
-                                    || MapDiff::Insert {
-                                        key: key.clone(),
-                                        value: item.clone(),
-                                    },
-                                    |old_value| MapDiff::Update {
-                                        key: key.clone(),
-                                        old_value,
-                                        new_value: item.clone(),
-                                    },
-                                ),
-                        );
-                    }
+                            .map_or_else(
+                                || MapDiff::Insert {
+                                    key: key.clone(),
+                                    value: item.clone(),
+                                },
+                                |old_value| MapDiff::Update {
+                                    key: key.clone(),
+                                    old_value,
+                                    new_value: item.clone(),
+                                },
+                            ),
+                    );
+                }
+                ready.push((store, changes));
+            }
+            let types = by_type.keys().map(|entity_type| -> &str { entity_type });
+            self.registry.step(types, || {
+                for (store, changes) in ready {
                     store.apply_batch(changes);
                     crate::store::hooks::reach(crate::store::hooks::Place::StoredType);
                 }
