@@ -150,10 +150,10 @@ const fn removed(name: &'static str, write: fn(&Server, &str), shows: Option<Fie
 
 const fn sheet_of(id: SheetId, (left, right, more): Fields) -> Sheet {
     Sheet {
-        id,
         left,
         right,
         more,
+        id,
     }
 }
 
@@ -466,7 +466,7 @@ fn node_of_the_store(control: &Control) -> Node<MemoryJournal, Keypair> {
 /// Every record of `node`, each after those that its chain has before it.
 fn records(node: &Node<MemoryJournal, Keypair>) -> Vec<Record> {
     let mut records: Vec<_> = node.journal().records().cloned().collect();
-    records.sort_by_key(|record| record.number());
+    records.sort_by_key(Record::number);
     records
 }
 

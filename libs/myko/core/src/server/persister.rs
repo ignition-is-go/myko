@@ -300,6 +300,15 @@ pub enum Replaces {
     Unknown,
 }
 
+impl Replaces {
+    pub(crate) fn into_row(self) -> Option<Arc<dyn crate::item::AnyItem>> {
+        match self {
+            Self::Row(row) => Some(row),
+            Self::Nothing | Self::Unknown => None,
+        }
+    }
+}
+
 /// One write of a batch that [`Persister::persist_batch`] takes.
 pub struct GroupedWrite {
     pub record: super::EventRecord,

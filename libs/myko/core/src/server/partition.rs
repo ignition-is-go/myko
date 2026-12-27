@@ -138,8 +138,11 @@ use hyphae::{Cell, CellMutable, Mutable, SubscriptionGuard, Watchable, scheduler
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use super::{
-    MykoServerContext, OperationProvenance, context::Origin, pending_writes as pending,
-    persister::PersistError, stored_answer::Operation,
+    MykoServerContext, OperationProvenance,
+    context::Origin,
+    pending_writes as pending,
+    persister::{PersistError, Replaces},
+    stored_answer::Operation,
 };
 use crate::{
     core::item::{AnyItem, Eventable},
@@ -1113,7 +1116,7 @@ impl Partition {
     /// its events are recorded here.
     fn write_following(
         self: &Arc<Self>,
-        items: Vec<Item>,
+        items: &[Item],
         change: MEventType,
         origin: Origin,
         mode: EdgeApplyMode,
@@ -1132,17 +1135,17 @@ impl Partition {
         // memory in the order in which they have their places in the store.
         let mut ticket = 0;
         self.ctx.admit(
-            &items,
+            items,
             change,
             origin,
             mode,
             |item| self.admitted(item),
             |origin| {
-                for item in &items {
+                for item in items {
                     self.transit.sent(item, change);
                 }
                 let partition = Arc::clone(self);
-                let items = items.clone();
+                let items = items.to_vec();
                 ticket = self.queue(Box::new(move || {
                     let _operation = partition.ctx.restore_operation(provenance);
                     partition.apply(items, change, origin, mode);
@@ -1159,7 +1162,10 @@ impl Partition {
     fn admitted(&self, item: &Item) -> Option<Item> {
         self.transit
             .leaves(item.entity_type(), &item.id())
-            .unwrap_or_else(|| self.store(item.entity_type()).get_value(&item.id()))
+            .map_or_else(
+                || self.store(item.entity_type()).get_value(&item.id()),
+                Replaces::into_row,
+            )
     }
 
     /// Queue `job` to run on this partition's worker after every delivery
@@ -1926,7 +1932,7 @@ impl Partitions {
             let (rows, change) = (vec![row], MEventType::SET);
             let (origin, mode) = (Origin::Replay, EdgeApplyMode::Authoritative);
             let landed = if follows_shared {
-                partition.write_following(rows, change, origin, mode, None)
+                partition.write_following(&rows, change, origin, mode, None)
             } else {
                 partition.write(rows, change, origin, mode)
             };
@@ -2110,7 +2116,7 @@ impl Partitions {
             let behind = pending::capturing() && partition.behind();
             if (follows_shared || behind) && Domain::current() != partition.domain {
                 partition.write_following(
-                    items,
+                    &items,
                     change,
                     origin,
                     mode,
@@ -2710,7 +2716,9 @@ mod tests {
         assert!(stops(&|| partition.follow(Box::new(|| ()))));
         assert!(stops(&|| drop(root.registry.hold_row("Row", &"b".into()))));
         // A job can be queued meanwhile.
-        assert!(!stops(&|| drop(partition.queue(Box::new(|| ())))));
+        assert!(!stops(&|| {
+            partition.queue(Box::new(|| ()));
+        }));
         partition.settle_all();
     }
 

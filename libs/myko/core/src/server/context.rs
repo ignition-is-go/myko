@@ -525,7 +525,7 @@ enum OneShot {
 }
 
 /// The partition that a context is of.
-pub(crate) struct PartitionHome {
+pub struct PartitionHome {
     pub key: PartitionKey,
     pub domain: Domain,
     /// The writes that are on their way to it.
@@ -1797,13 +1797,15 @@ impl MykoServerContext {
             // A write of the row can be on its way.
             let persists = origin.should_persist();
             let existing = match &existing {
-                None if persists => self.leaves_in_transit(entity_type, &id_arc).flatten(),
+                None if persists => self
+                    .leaves_in_transit(entity_type, &id_arc)
+                    .and_then(super::Replaces::into_row),
                 _ => existing,
             };
             let first = existing.as_ref().filter(|_| persists && hands_over_first);
             if let Some(item) = first {
-                let made = self.make_first(std::iter::once((item, MEventType::DEL)));
-                self.hand_over_first(made, |item| self.replaces(item, existing.as_ref()))?;
+                let handed = self.make_first(std::iter::once((item, MEventType::DEL)));
+                self.hand_over_first(handed, |item| self.replaces(item, existing.as_ref()))?;
             }
             if persists && let Some(item) = &existing {
                 self.overtake(std::iter::once(item));
@@ -3233,14 +3235,14 @@ impl MykoServerContext {
             };
             self.validate_plan_over(upserts, deletes, Some(&before))?;
         }
-        let made = if origin.should_persist() {
+        let handed = if origin.should_persist() {
             self.make_first(items.iter().map(|item| (item, change)))
         } else {
             Vec::new()
         };
         let _held = self.hold_rows(items.iter());
         if origin.should_persist() {
-            self.hand_over_first(made, &before)?;
+            self.hand_over_first(handed, &before)?;
             for item in items {
                 if !self.hands_over_first(item.entity_type()) {
                     self.persist_mutation(item, change, before(item).as_ref())?;
@@ -3664,7 +3666,7 @@ impl MykoServerContext {
             .as_ref()
             .filter(|graph| graph.coordinates(item.as_ref(), change));
         let _authority = coordinated_graph.map(|graph| graph.lock_authority());
-        let made = if origin.should_persist() {
+        let handed = if origin.should_persist() {
             self.make_first(std::iter::once((&item, change)))
         } else {
             Vec::new()
@@ -3695,13 +3697,13 @@ impl MykoServerContext {
         }
 
         hyphae::batch(|| -> Result<(), PersistError> {
-            let first = !made.is_empty();
+            let first = !handed.is_empty();
             let replaced = if origin.should_persist() {
                 self.replaces(&item, old.as_ref())
             } else {
                 None
             };
-            self.hand_over_first(made, |_| replaced.clone())?;
+            self.hand_over_first(handed, |_| replaced.clone())?;
             if origin.should_persist() {
                 self.overtake(std::iter::once(&item));
             }
@@ -3824,7 +3826,7 @@ impl MykoServerContext {
                 .map_err(|error| Self::graph_error(first_item.as_ref(), error))?;
         }
 
-        let made = if origin.should_persist() {
+        let handed = if origin.should_persist() {
             self.make_first(by_type.values().flatten().map(|item| (item, change)))
         } else {
             Vec::new()
@@ -3917,7 +3919,7 @@ impl MykoServerContext {
                 let old = old_by_key.get(&(item.entity_type(), item.id()));
                 self.replaces(item, old.and_then(Option::as_ref))
             };
-            self.hand_over_first(made, replaced)?;
+            self.hand_over_first(handed, replaced)?;
             let others: HashMap<_, _> = if origin.should_persist() && self.home.is_some() {
                 let items = by_type.values().flatten();
                 let others = items.clone().filter(|item| !first(item));
@@ -4049,7 +4051,7 @@ impl MykoServerContext {
         {
             return Ok(false);
         }
-        let mut made = if origin.should_persist() {
+        let mut handed = if origin.should_persist() {
             let deletes = deletes.iter().map(|item| (item, MEventType::DEL));
             let upserts = upserts.iter().map(|item| (item, MEventType::SET));
             self.make_first(deletes.chain(upserts))
@@ -4103,7 +4105,7 @@ impl MykoServerContext {
             old_by_key.insert((item.entity_type(), item.id()), old);
             effective_deletes.push(item.clone());
         }
-        made.retain(|made| !absent.contains(&(made.item.entity_type(), made.item.id())));
+        handed.retain(|handed| !absent.contains(&(handed.item.entity_type(), handed.item.id())));
         for item in upserts {
             old_by_key.insert(
                 (item.entity_type(), item.id()),
@@ -4186,7 +4188,7 @@ impl MykoServerContext {
                 self.replaces(item, old.and_then(Option::as_ref))
             };
             if !prepersisted {
-                self.hand_over_first(made, replaced)?;
+                self.hand_over_first(handed, replaced)?;
             }
             if origin.should_persist() {
                 self.overtake(effective_deletes.iter().chain(upserts));
@@ -4828,7 +4830,7 @@ impl MykoServerContext {
         stored: Option<&Arc<dyn AnyItem>>,
     ) -> Option<Arc<dyn AnyItem>> {
         self.leaves_in_transit(item.entity_type(), &item.id())
-            .unwrap_or_else(|| stored.cloned())
+            .map_or_else(|| stored.cloned(), super::Replaces::into_row)
     }
 
     /// What the store was last given of the row of `item`, when a write of it
@@ -4873,11 +4875,7 @@ impl MykoServerContext {
     }
 
     /// What the newest write on its way here leaves of a row.
-    fn leaves_in_transit(
-        &self,
-        entity_type: &str,
-        id: &Arc<str>,
-    ) -> Option<Option<Arc<dyn AnyItem>>> {
+    fn leaves_in_transit(&self, entity_type: &str, id: &Arc<str>) -> Option<super::Replaces> {
         self.home.as_ref()?.transit.leaves(entity_type, id)
     }
 
@@ -4934,7 +4932,7 @@ impl MykoServerContext {
         .collect()
     }
 
-    /// Gives `made` its place in the order of the store as one item.
+    /// Gives `handed` its place in the order of the store as one item.
     /// `replaced` says what each row was before. When it is refused, none of
     /// them has a place and memory stays as it is.
     ///
@@ -4943,19 +4941,19 @@ impl MykoServerContext {
     /// the order of the store.
     fn hand_over_first(
         &self,
-        made: Vec<Made>,
+        handed: Vec<Made>,
         replaced: impl Fn(&Arc<dyn AnyItem>) -> Option<Arc<dyn AnyItem>>,
     ) -> Result<(), PersistError> {
         let mut batches: Vec<(Arc<dyn crate::server::Persister>, Vec<_>)> = Vec::new();
-        let mut rows = Vec::with_capacity(made.len());
-        // A row that is in `made` twice replaces itself.
+        let mut rows = Vec::with_capacity(handed.len());
+        // A row that is in `handed` twice replaces itself.
         let mut earlier = HashMap::new();
         for Made {
             item,
             change,
             backend,
             record,
-        } in made
+        } in handed
         {
             let old = replaced(&item);
             let preview = Self::preview_of(backend.as_ref(), &item, change, &record, old.as_ref());
@@ -4963,12 +4961,12 @@ impl MykoServerContext {
                 MEventType::SET => super::Replaces::Row(Arc::clone(&item)),
                 MEventType::DEL => super::Replaces::Nothing,
             };
-            let replaces = earlier
+            let before = earlier
                 .insert((item.entity_type(), item.id()), leaves)
                 .unwrap_or_else(|| self.last_stored(&item, old));
             let write = super::GroupedWrite {
                 record,
-                replaces,
+                replaces: before,
                 preview,
             };
             rows.push((item, change));

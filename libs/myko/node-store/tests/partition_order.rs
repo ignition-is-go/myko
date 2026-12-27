@@ -283,8 +283,8 @@ fn watch(room: &MykoServerContext) -> (Seen, impl Sized) {
                 let row = AnyItem::as_any(row.as_ref()).downcast_ref::<Reading>();
                 row.unwrap().n
             });
-            let mut seen = seen.lock().unwrap();
-            seen.entry(format!("Reading {id}")).or_default().push(n);
+            let row = format!("Reading {id}");
+            seen.lock().unwrap().entry(row).or_default().push(n);
         };
         match diff {
             MapDiff::Initial { .. } => {}
@@ -517,7 +517,7 @@ fn race(rounds: u64) {
         let begun = control.committed();
         let room = server.partition(&PartitionKey::new("r")).unwrap();
         room.settle();
-        let (seen, watching) = watch(&room);
+        let (values, watching) = watch(&room);
         // Every second round has only two ways to write, which meet more.
         let draws = Draws::new(seed ^ (round << 16));
         let kinds: Vec<u64> = if round % 2 == 0 {
@@ -545,7 +545,10 @@ fn race(rounds: u64) {
                             tag: tag(&format!("t{thread}"), n),
                             draws: &draws,
                         };
-                        let kind = kinds[usize::try_from(draws.below(kinds.len() as u64)).unwrap()];
+                        let kind = kinds[usize::try_from(
+                            draws.below(u64::try_from(kinds.len()).unwrap()),
+                        )
+                        .unwrap()];
                         if let Err(error) = write.make(kind) {
                             failed.get_or_insert((kind, error));
                         }
@@ -562,14 +565,15 @@ fn race(rounds: u64) {
         for (row, n) in changes(&control, end) {
             on_disk.entry(row).or_default().push(n);
         }
-        for (row, seen) in seen.lock().unwrap().iter() {
+        for (row, seen) in values.lock().unwrap().iter() {
             let disk = on_disk.get(row).map_or(&[][..], Vec::as_slice);
             if !is_in_order(seen, disk) {
                 wrong.push(format!("round {round}: {row} was {seen:?} and is {disk:?}"));
             }
         }
         let entries = control.committed();
-        let crash = begun + usize::try_from(draws.below((entries - begun) as u64)).unwrap();
+        let crash =
+            begun + usize::try_from(draws.below(u64::try_from(entries - begun).unwrap())).unwrap();
         restarts_at(&control, &path, crash, round);
         drop((room, started, server));
         store.close().unwrap();

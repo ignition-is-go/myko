@@ -15,12 +15,12 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 
-use super::{Arc, Item, MEventType, Mutex};
+use super::{Arc, Item, MEventType, Mutex, Replaces};
 
 /// The writes on their way to one partition by the id of their row, oldest
 /// first. Rows of different types can share an id.
 #[derive(Default)]
-pub(crate) struct Transit(Mutex<HashMap<Arc<str>, Vec<Sent>>>);
+pub struct Transit(Mutex<HashMap<Arc<str>, Vec<Sent>>>);
 
 /// One write on its way.
 struct Sent {
@@ -32,7 +32,7 @@ struct Sent {
 
 /// What a write that is about to change memory finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Arrival {
+pub enum Arrival {
     /// It was not on its way. It is applied where it was made.
     Direct,
     /// Nothing newer is in memory.
@@ -44,14 +44,19 @@ pub(crate) enum Arrival {
 impl Transit {
     /// What the newest write on its way leaves of the row. `None` when memory
     /// has the newest one.
-    pub(crate) fn leaves(&self, entity_type: &str, id: &Arc<str>) -> Option<Option<Item>> {
+    pub(crate) fn leaves(&self, entity_type: &str, id: &Arc<str>) -> Option<Replaces> {
         let transit = self.0.lock();
         let newest = transit
             .get(id)?
             .iter()
             .rfind(|sent| sent.item.entity_type() == entity_type)
             .filter(|newest| !newest.is_late)?;
-        Some((newest.change == MEventType::SET).then(|| Arc::clone(&newest.item)))
+        let leaves = match newest.change {
+            MEventType::SET => Replaces::Row(Arc::clone(&newest.item)),
+            MEventType::DEL => Replaces::Nothing,
+        };
+        drop(transit);
+        Some(leaves)
     }
 
     /// `item` has its place and is on its way.
@@ -89,6 +94,7 @@ impl Transit {
         if row.get().is_empty() {
             row.remove();
         }
+        drop(transit);
         if sent.is_late {
             Arrival::Late
         } else {
