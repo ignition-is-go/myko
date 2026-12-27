@@ -32,11 +32,14 @@ use std::{
     time::Duration,
 };
 
+use book::Book;
 use common::{
     faults::Draws,
     held::{self, Control, LIMIT},
+    user::command,
 };
 use home::Home;
+use leaf::Leaf;
 use myko::{
     hyphae::MapDiff,
     item::AnyItem,
@@ -101,6 +104,36 @@ mod piece {
         pub room: Arc<str>,
         #[belongs_to(Tag)]
         pub tag_id: TagId,
+    }
+}
+
+mod book {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    /// Lives in the room that it names.
+    #[myko_item]
+    pub struct Book {
+        #[myko_partition_key]
+        pub room: Arc<str>,
+    }
+}
+
+mod leaf {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    use super::book::{Book, BookId};
+
+    /// Lives in a room, and goes with the book that it belongs to.
+    #[myko_item]
+    pub struct Leaf {
+        #[myko_partition_key]
+        pub room: Arc<str>,
+        #[belongs_to(Book)]
+        pub book_id: BookId,
     }
 }
 
@@ -580,6 +613,222 @@ fn a_row_that_is_made_together_with_its_home_is_in_its_room() {
         drop(run.ends());
     }
     assert_eq!(missing, 0, "of {pairs} pairs in each round");
+}
+
+/// A page is in one room, whichever way it comes to another one, and wherever
+/// the room that it leaves is at that moment.
+#[test]
+fn a_page_is_never_in_two_rooms() {
+    let run = Run::new("one-place");
+    let server = &run.server;
+    let to = |id: &str, name: &str| Page {
+        room: name.into(),
+        ..page(id, 2, 2)
+    };
+    let room_of = |name: &str| server.partition(&PartitionKey::new(name)).unwrap();
+    for id in ["set", "live", "behind", "replace", "closed", "waits"] {
+        server.set(&page(id, 1, 1)).unwrap();
+    }
+    server.set(&to("set", "q")).unwrap();
+    server.set_transient(&to("live", "q")).unwrap();
+    server.set(&to("live", "q")).unwrap();
+    server
+        .set_batch_any([arc(tag("t", 1)), arc(to("behind", "q"))])
+        .unwrap();
+    room_of("q")
+        .replace_batch_any([arc(to("replace", "q"))], NOTHING)
+        .unwrap();
+    // Out of a room that is closed, and into one that is.
+    server.set(&room("s")).unwrap();
+    server.set(&to("closed", "s")).unwrap();
+    server.set(&to("waits", "s")).unwrap();
+    server.del(&room("s")).unwrap();
+    server.set(&to("closed", "q")).unwrap();
+    server.set(&room("s")).unwrap();
+    server.settle();
+    let ids = |name: &str| -> BTreeSet<String> {
+        let pages = room_of(name).registry.get_or_create("Page").snapshot();
+        pages.into_iter().map(|(id, _)| id.to_string()).collect()
+    };
+    let named =
+        |ids: &[&str]| -> BTreeSet<String> { ids.iter().map(ToString::to_string).collect() };
+    assert_eq!(ids("r"), named(&[]));
+    assert_eq!(
+        ids("q"),
+        named(&["set", "live", "behind", "replace", "closed"])
+    );
+    assert_eq!(ids("s"), named(&["waits"]));
+    let refused = room_of("r").replace_batch_any([arc(to("set", "q"))], NOTHING);
+    assert!(refused.is_err(), "a replacement in r cannot write into q");
+    run.ends_as_shown();
+}
+
+/// Who watches the room that a page leaves is told that it is gone.
+#[test]
+fn a_reader_of_the_room_sees_a_page_leave() {
+    let run = Run::new("sees-leave");
+    run.server.set(&page("p", 1, 1)).unwrap();
+    let room = run.room();
+    let left = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&left);
+    let pages = room.registry.get_or_create(Page::ENTITY_NAME_STATIC);
+    let guard = room.in_domain(|| {
+        pages.subscribe_diffs(move |diff| {
+            if matches!(diff, MapDiff::Remove { .. }) {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    });
+    let mut moved = page("p", 1, 1);
+    moved.room = "q".into();
+    run.server.set(&moved).unwrap();
+    assert_eq!(left.load(Ordering::SeqCst), 1);
+    drop((guard, pages, room));
+    run.ends_as_shown();
+}
+
+/// A context that was taken before its room closed and opened again removes a
+/// row of the room as it is now.
+#[test]
+fn a_removal_through_an_old_context_reaches_the_room() {
+    let run = Run::new("old-context");
+    let old = run.room();
+    run.server.set(&page("p", 1, 1)).unwrap();
+    run.server.del(&room("r")).unwrap();
+    let refused = old.del_by_id(Page::ENTITY_NAME_STATIC, "p");
+    assert!(refused.is_err(), "the room is closed");
+    std::thread::sleep(Duration::from_millis(50));
+    run.server.set(&room("r")).unwrap();
+    assert!(shown(&run.server).contains_key("Page p in r"));
+    old.del_by_id(Page::ENTITY_NAME_STATIC, "p").unwrap();
+    assert_eq!(shown(&run.server), Rows::new());
+    drop(old);
+    run.ends_as_shown();
+}
+
+/// A routed write waits in the room behind others when its row is removed by
+/// its id. The write does not bring the row back, and neither does a move.
+#[test]
+fn a_routed_row_that_is_removed_on_its_way_stays_gone() {
+    let run = Run::new("removed-on-its-way");
+    let server = &run.server;
+    server.set(&home("s", "r")).unwrap();
+    myko::hyphae::batch(|| {
+        server
+            .set_batch_any([arc(tag("t", 1)), arc(sample("s", 1, 1))])
+            .unwrap();
+        run.room()
+            .del_by_id(Sample::ENTITY_NAME_STATIC, "s")
+            .unwrap();
+    });
+    assert_eq!(shown(server), Rows::new());
+    server.set(&home("s", "q")).unwrap();
+    assert_eq!(shown(server), Rows::new());
+    run.ends_as_shown();
+}
+
+/// Code in the domain of a room writes a shared row, and who hears of that
+/// writes a row that hashes to the same lock now and then. Nothing that a write
+/// sets off may run while the write holds its row.
+#[test]
+fn a_shared_write_from_the_domain_of_a_room_ends() {
+    let run = Run::new("from-domain");
+    let server = &run.server;
+    server.set(&page("p1", 1, 1)).unwrap();
+    let writer = Arc::clone(server);
+    let tags = server.registry.get_or_create(Tag::ENTITY_NAME_STATIC);
+    let guard = tags.subscribe_diffs(move |diff| {
+        if !matches!(diff, MapDiff::Initial { .. }) {
+            writer.set(&page("p1", 7, 1)).unwrap();
+        }
+    });
+    let (server, room) = (Arc::clone(server), run.room());
+    held::spawn(move || {
+        for n in 0..2000 {
+            let one = tag(&format!("t{n}"), n);
+            match n % 3 {
+                0 => room.in_domain(|| server.set(&one)).unwrap(),
+                1 => room
+                    .in_domain(|| server.replace_batch_any([arc(one)], NOTHING))
+                    .unwrap(),
+                _ => {
+                    let last = format!("t{}", n - 1);
+                    let removal = || server.del_by_id(Tag::ENTITY_NAME_STATIC, &last);
+                    room.in_domain(removal).unwrap();
+                }
+            }
+        }
+    })
+    .recv_timeout(LIMIT)
+    .expect("a write hung or failed");
+    drop((guard, tags));
+    run.ends_as_shown();
+}
+
+/// The command that was cut removed the book and made it again in another room.
+/// What belongs to it stays, also while that room is closed.
+#[test]
+fn a_start_removes_nothing_of_a_row_that_was_made_again_in_another_room() {
+    for to in ["q", "s"] {
+        let options = || StoreOptions {
+            gap: Duration::ZERO,
+            ..options()
+        };
+        let (store, control, path) = held::open(&format!("partition-rows-again-{to}"), options());
+        let (started, server) = serve(&store);
+        for name in ["r", "q", "s"] {
+            server.set(&room(name)).unwrap();
+        }
+        let book = |name: &str| Book {
+            id: "b".into(),
+            room: name.into(),
+        };
+        server.set(&book("r")).unwrap();
+        server.del(&room("s")).unwrap();
+        let ctx = command(&server, "ann", "again");
+        let (cut, folder) = {
+            let (cut, _unstored) = server.operate(|| {
+                ctx.emit_del(&book("r")).unwrap();
+                if to == "s" {
+                    ctx.emit_set(&room("s")).unwrap();
+                }
+                ctx.emit_set(&book(to)).unwrap();
+                if to == "s" {
+                    ctx.emit_del(&room("s")).unwrap();
+                }
+                let leaf = Leaf {
+                    id: "l".into(),
+                    room: "r".into(),
+                    book_id: "b".into(),
+                };
+                ctx.emit_set(&leaf).unwrap();
+                store.flush().unwrap();
+                let end = *control.ends().last().unwrap();
+                held::cut(
+                    &control,
+                    &path,
+                    end,
+                    &format!("partition-rows-again-cut-{to}"),
+                )
+            });
+            cut
+        };
+        drop((ctx, started, server));
+        held::close(store, &path);
+        let store = held::open_again(&cut, &folder, options());
+        let (started, server) = serve(&store);
+        assert_eq!(server.interrupted_commands().len(), 1);
+        started.establish_relations();
+        server.settle();
+        let leaves = server
+            .partition(&PartitionKey::new("r"))
+            .unwrap()
+            .registry
+            .get_or_create(Leaf::ENTITY_NAME_STATIC);
+        assert_eq!(leaves.snapshot().len(), 1, "the book is in {to}");
+        drop((leaves, started, server));
+        held::close(store, &folder);
+    }
 }
 
 // All of it at once.

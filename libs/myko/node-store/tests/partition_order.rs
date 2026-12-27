@@ -580,10 +580,7 @@ fn race(rounds: u64) {
         drop(store);
         let again = held::open_again(&control, &path, options);
         let (restarted, after) = serve(&again);
-        let mut disk = shown(&after);
-        // A room that closed keeps its rows on the disk, and has them again
-        // after a start only.
-        disk.retain(|row, _| !row.contains(" s") || memory.contains_key(row));
+        let disk = shown(&after);
         if disk != memory {
             wrong.push(format!("round {round}: memory {memory:?}, disk {disk:?}"));
         }

@@ -2772,10 +2772,12 @@ impl Partitions {
         queued: &mut Queued,
     ) {
         let previous = placements.rows.get(&id).map(|row| row.value().clone());
+        // Also one that closes and has not let go of the row yet. It can open
+        // again as it is.
         let from = previous
             .as_ref()
             .and_then(Placement::key)
-            .and_then(|key| self.get(key));
+            .and_then(|key| self.find(key));
         let mut pending = match previous {
             Some(Placement::Sent(_, pending)) => pending,
             _ => Vec::new(),
@@ -2932,7 +2934,7 @@ impl Partitions {
             closing
                 .filter(|closing| closing.key == *key)
                 .cloned()
-                .or_else(|| self.get(key))
+                .or_else(|| self.find(key))
         };
         let ids: Vec<Arc<str>> = only.unwrap_or_else(|| {
             placements
