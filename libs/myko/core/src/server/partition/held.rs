@@ -184,6 +184,35 @@ impl<'a> LiveRows<'a> {
     /// a shared row, or a row of the partition that `near` lives in. A
     /// deletion looks no further, and neither does a start.
     pub(crate) fn beside(&self, near: &Item, kind: &str, id: &Arc<str>) -> Option<Item> {
+        self.found(kind, id, |partitions| {
+            let around = self.around(partitions, near);
+            around.iter().find_map(|open| open.row(kind, id))
+        })
+    }
+
+    /// The row `id` of `kind` wherever it lives, with every admitted write. A
+    /// reference can name a row of another partition. That no partition has
+    /// the row is not held, so the caller refuses then.
+    pub(crate) fn anywhere(&self, kind: &str, id: &Arc<str>) -> Option<Item> {
+        self.found(kind, id, |partitions| {
+            let open = partitions.all();
+            let mut found = open
+                .iter()
+                .filter_map(|open| Some((open, open.row(kind, id)?)));
+            let (home, row) = found.next()?;
+            self.reads.borrow_mut().keys.insert(home.key.clone());
+            Some(row)
+        })
+    }
+
+    /// The row of a shared or a routed type, or what `keyed` finds in the
+    /// partitions.
+    fn found(
+        &self,
+        kind: &str,
+        id: &Arc<str>,
+        keyed: impl FnOnce(&Partitions) -> Option<Item>,
+    ) -> Option<Item> {
         let Some(partitions) = self.partitions_of(kind) else {
             let store = self.server.registry.get(kind)?;
             return store.get_value(id);
@@ -193,8 +222,7 @@ impl<'a> LiveRows<'a> {
             let placed = placements.rows.get(id)?;
             return placed.value().row().cloned();
         }
-        let around = self.around(partitions, near);
-        around.iter().find_map(|open| open.row(kind, id))
+        keyed(partitions)
     }
 
     /// The open partitions whose rows can name `target`: its own when it lives

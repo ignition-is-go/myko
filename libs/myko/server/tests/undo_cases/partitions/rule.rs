@@ -76,6 +76,25 @@ mod set {
 }
 pub use set::*;
 
+mod hint {
+    use super::{UndoItemId, UndoRoomId};
+    use myko::prelude::*;
+    /// It refers to an item, which can be in another room.
+    #[myko_item(undoable)]
+    pub struct UndoHint {
+        #[myko_partition_key]
+        pub room_id: UndoRoomId,
+        pub item_id: UndoItemId,
+    }
+}
+pub use hint::*;
+myko::submit! { myko::relationship::ReferenceRegistration {
+    local_type: UndoHint::ENTITY_NAME_STATIC,
+    extract_refs: |row| row.downcast_ref::<UndoHint>().map_or_else(Vec::new, |hint| {
+        vec![EntityRef::new(UndoItem::ENTITY_NAME_STATIC, hint.item_id.0.clone())]
+    }),
+} }
+
 fn item(id: &str, room: &str, name: &str) -> UndoItem {
     UndoItem {
         id: id.into(),
@@ -416,5 +435,33 @@ pub fn an_undo_looks_for_what_a_row_owns_where_a_deletion_does() -> anyhow::Resu
     anyhow::ensure!(rooms.row::<UndoSet>("red", "set").is_none());
     let left = rooms.row::<UndoItem>("blue", "i").map(|item| item.name);
     anyhow::ensure!(left.as_deref() == Some("his still"), "{left:?}");
+    Ok(())
+}
+
+/// A row can refer to a row of another room. An undo that brings it back
+/// finds what it refers to there. When that is gone, the undo is refused.
+pub fn a_row_that_refers_into_another_room_comes_back() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let hint = UndoHint {
+        id: "hint".into(),
+        room_id: "red".into(),
+        item_id: "i".into(),
+    };
+    rooms.edit("bob", "his", Some("blue"), &item("i", "blue", "his"))?;
+    rooms.edit("alice", "hers", Some("red"), &hint)?;
+    rooms.delete("alice", "drop", Some("red"), &hint)?;
+    let undone = rooms.lost("alice", "drop");
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    rooms.settled()?;
+    anyhow::ensure!(rooms.row::<UndoHint>("red", "hint").is_some());
+
+    rooms.delete("alice", "drop-2", Some("red"), &hint)?;
+    rooms.delete("bob", "gone", Some("blue"), &item("i", "blue", "his"))?;
+    let undone = rooms.lost("alice", "drop-2");
+    anyhow::ensure!(
+        matches!(&undone, Err(why) if why.contains("missing reference UndoItem:i")),
+        "{undone:?}"
+    );
+    anyhow::ensure!(rooms.row::<UndoHint>("red", "hint").is_none());
     Ok(())
 }

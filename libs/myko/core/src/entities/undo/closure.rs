@@ -103,13 +103,18 @@ impl<'a> Planned<'a> {
         self.left(found, set.filter(|row| self.live.is_in(owner, row)))
     }
 
-    /// Whether the row that `row` names is there for it.
-    fn has(&self, row: &Item, named: &EntityRef) -> bool {
+    /// Whether the row that `row` names is there for it. What it only refers
+    /// to can live in another partition.
+    fn has(&self, row: &Item, named: &EntityRef, only_refers: bool) -> bool {
         self.changes.get(&key_of(named)).map_or_else(
             || {
                 let (kind, id) = (&named.entity_type, &named.id);
-                self.live.server().exists_unloaded(kind, id)
-                    || self.live.beside(row, kind, id).is_some()
+                let found = if only_refers {
+                    self.live.anywhere(kind, id)
+                } else {
+                    self.live.beside(row, kind, id)
+                };
+                self.live.server().exists_unloaded(kind, id) || found.is_some()
             },
             |change| change.after.is_some(),
         )
@@ -262,8 +267,8 @@ impl Closure {
                 }
             }
         }
-        let stays = |row: &Item, named: &EntityRef| {
-            !self.0.contains_key(&key_of(named)) && planned.has(row, named)
+        let stays = |row: &Item, (named, only_refers): &(EntityRef, bool)| {
+            !self.0.contains_key(&key_of(named)) && planned.has(row, named, *only_refers)
         };
         let set = changes.iter().filter_map(|(key, change)| {
             let row = change.after.as_ref()?;
@@ -279,8 +284,7 @@ impl Closure {
                 let ends = (edge.extract)(row.as_ref()).map_err(|error| error.to_string())?;
                 stands_on.extend([(ends.a.entity, false), (ends.b.entity, false)]);
             }
-            if let Some((missing, only_refers)) =
-                stands_on.iter().find(|(named, _)| !stays(row, named))
+            if let Some((missing, only_refers)) = stands_on.iter().find(|named| !stays(row, named))
             {
                 let what = if *only_refers {
                     "reference"
