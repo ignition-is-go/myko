@@ -334,7 +334,7 @@ fn each_apart<T>(answers: Vec<T>, tell: impl Fn(T)) {
     let mut first = None;
     for answer in answers {
         let told = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tell(answer)));
-        first = first.or(told.err());
+        first = first.or_else(|| told.err());
     }
     if let Some(panic) = first {
         std::panic::resume_unwind(panic);
