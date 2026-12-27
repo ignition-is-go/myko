@@ -3443,8 +3443,8 @@ mod tests {
     use myko_journal_redb::{Options, RedbJournal};
 
     use super::{
-        Batch, EventRecord, Lost, NodeStore, NotStored, Operation, Persister as _, Readers,
-        Request, Step, StoreOptions, Write,
+        Batch, EventRecord, Lost, NodeStore, NotStored, Operation, PersistError, Persister as _,
+        Readers, Request, Step, StoreOptions, Write,
     };
     use crate::{folder::DataFolder, grouped::Grouped};
 
@@ -3478,10 +3478,10 @@ mod tests {
         drop(state);
     }
 
-    fn write_with_an_id(store: &NodeStore, id: &str) {
+    fn write_with_an_id(store: &NodeStore, id: &str) -> Result<(), PersistError> {
         let row = serde_json::json!({ "id": id, "version": "1" });
         let event = myko::wire::MEvent::set_from_value("Server", row, "test");
-        store.persister.persist(event).unwrap();
+        store.persister.persist(event)
     }
 
     /// Others can have seen the write, so nothing after it is stored, nobody
@@ -3490,14 +3490,24 @@ mod tests {
     fn a_write_that_is_refused_after_it_has_its_place_stops_the_store() {
         let path = crate::test_folder("refused").unwrap();
         let store = NodeStore::open(&path).unwrap();
-        let ((), stored) = Operation::run(|| write_with_an_id(&store, "a"));
+        let (taken, stored) = Operation::run(|| write_with_an_id(&store, "a"));
+        taken.unwrap();
         stored.wait().unwrap();
         let before = store.status().entries;
 
         write_without_an_id(&store);
-        let ((), stored) = Operation::run(|| write_with_an_id(&store, "b"));
+        // The store can stop before this comes. It then takes nothing of it and
+        // says so at once. Otherwise the write has a place and is not stored.
+        let (taken, stored) = Operation::run(|| write_with_an_id(&store, "b"));
         let answer = stored.wait();
-        assert!(matches!(answer, Err(NotStored::Unknown(_))), "{answer:?}");
+        match (&taken, &answer) {
+            (Ok(()), Err(NotStored::Unknown(_))) => {}
+            (Err(refused), Err(NotStored::Refused(why))) => {
+                assert!(refused.message.contains("no text id"), "{refused:?}");
+                assert!(why.contains("no text id"), "{why}");
+            }
+            _ => panic!("{taken:?}, {answer:?}"),
+        }
         // Neither does one that wrote nothing, and nothing more is taken in.
         let operations = store.persister.operations().unwrap();
         let ((), read) = Operation::run(|| Operation::current().unwrap().rest_on(&operations));
