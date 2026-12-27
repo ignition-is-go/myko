@@ -819,3 +819,96 @@ fn a_row_under_a_type_without_rows_is_hidden_until_its_parents_come() {
         ["open"]
     );
 }
+
+pub mod book {
+    use myko::prelude::*;
+    #[myko_item]
+    #[securable_via(super::mark::ShelfMark, book_id -> dir_id)]
+    pub struct ShelfBook {
+        pub text: String,
+    }
+}
+pub mod mark {
+    use super::{
+        book::ShelfBookId,
+        row_rights_model::dir::{VrDir, VrDirId},
+    };
+    use myko::prelude::*;
+    /// Places a book. Everybody may read its own rows.
+    #[myko_item]
+    pub struct ShelfMark {
+        pub book_id: ShelfBookId,
+        #[belongs_to(VrDir)]
+        #[exclude_from_tree]
+        pub dir_id: VrDirId,
+    }
+}
+
+/// Every way to store a row that decides who may read one is a step: a read
+/// that it crosses is made again. A row that nobody's rights depend on is
+/// none.
+#[test]
+fn every_way_to_store_a_row_that_decides_is_a_step() {
+    let _alone = alone();
+    let (_server, ctx) = world("t", "open");
+    let steps = |write: &dyn Fn()| {
+        let before = ctx.registry.begun();
+        write();
+        ctx.registry.begun() - before
+    };
+    let one = steps(&|| ctx.set(&team("t", "o")).expect("set"));
+    assert!(one > 0);
+
+    let mark = mark::ShelfMark {
+        id: "m".into(),
+        book_id: "book".into(),
+        dir_id: "d".into(),
+    };
+    assert_eq!(steps(&|| ctx.set(&mark).expect("set")), one, "a join row");
+    assert_eq!(steps(&|| ctx.del(&mark).expect("del")), one, "and its end");
+
+    let load = || {
+        let mut load = ctx.load_log();
+        load.push(&event(&doc("y", "d", "y"), MEventType::SET));
+        assert_eq!(load.finish().expect("load").loaded, 1);
+    };
+    assert_eq!(steps(&load), one, "rows of the log");
+
+    // Only its id is left of the row that the log says is gone.
+    let mut gone = event(&doc("y", "d", "y"), MEventType::DEL);
+    gone.item = serde_json::json!({ "id": "y" });
+    assert_eq!(steps(&|| ctx.apply_logged(&gone)), one, "a logged end");
+    assert!(ctx.registry.one_row("VrDoc", &"y".into()).is_none());
+
+    let mid = VrMid {
+        id: "mid".into(),
+        text: String::new(),
+    };
+    assert_eq!(steps(&|| ctx.set(&mid).expect("set")), 0);
+}
+
+/// The rule of a row can read any field of it. When such a field changes, an
+/// edge to the row is judged again, though the row sits where it sat.
+#[test]
+fn an_edge_follows_the_rule_of_its_end() {
+    let _alone = alone();
+    let (_server, ctx) = world("t", "x");
+    ctx.set(&dir("open", "t")).unwrap();
+    ctx.set(&doc("y", "open", "y")).unwrap();
+    ctx.set(&arc("a", "y", "x", "edge")).unwrap();
+    Domain::root().flush();
+    let reader = reader(&ctx, "r");
+    let edges = reader.edges::<VrArc>().watch_from(&"y".into()).unwrap();
+    Domain::root().flush();
+    let lock = |locked| {
+        let row = VrDoc {
+            locked,
+            ..doc("x", "d", "x")
+        };
+        ctx.set(&row).unwrap();
+        Domain::root().flush();
+        edges.contains_key(&"a".into())
+    };
+    assert!(!lock(true), "the end is locked and the edge is still told");
+    assert!(lock(false), "the end is open and the edge is not told");
+}

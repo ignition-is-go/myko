@@ -35,8 +35,7 @@ use myko::{
     },
 };
 use row_access_fixture::{
-    Fixture, LivePolicy, RlScene, Socket, TestResult, connect, live_fixture,
-    scene::GetAllRlScenes,
+    Fixture, LivePolicy, RlScene, Socket, TestResult, connect, live_fixture, scene::GetAllRlScenes,
 };
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
@@ -74,6 +73,23 @@ impl QueryHandler for RsMarkedScenes {
         }))
     }
 }
+
+/// The scenes `a1` and `a2`.
+#[myko::myko_query(RlScene)]
+pub struct RsTwoScenes {}
+impl QueryHandler for RsTwoScenes {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        let scenes = ctx.query_context.registry().get_or_create("RlScene");
+        let ids = TWO.map(Arc::from);
+        Some(myko::query::build_ids_source_map(&scenes, &ids))
+    }
+}
+const TWO: [&str; 2] = ["a1", "a2"];
 
 /// The scenes, after a while.
 #[myko::myko_query(RlScene)]
@@ -119,6 +135,9 @@ impl Held {
         for item in frame["upserts"].as_array().into_iter().flatten() {
             let text = |field: &str| item["item"][field].as_str().unwrap().to_owned();
             self.rows.insert(text("id"), text("name"));
+        }
+        if frame["window"].is_null() {
+            self.order = None;
         }
         self.total = frame["totalCount"].as_u64().map(|total| total as usize);
         for change in frame["changes"].as_array().into_iter().flatten() {
@@ -199,13 +218,13 @@ impl Client {
     }
 
     /// Every kind of answer, the pages at `page`.
-    async fn open(&mut self, page: &QueryWindow) {
+    async fn open(&mut self, page: Option<&QueryWindow>) {
         self.query("query", "GetAllRlScenes", None).await;
-        self.query("page", "GetAllRlScenes", Some(page.clone()))
-            .await;
+        self.query("page", "GetAllRlScenes", page.cloned()).await;
         self.query("marked", "RsMarkedScenes", None).await;
+        self.query("two", "RsTwoScenes", None).await;
         self.view("view", None, None).await;
-        self.view("view page", Some(page.clone()), None).await;
+        self.view("view page", page.cloned(), None).await;
         self.view("sampled", None, Some(30.0)).await;
         self.send(MykoMessage::Report(WrappedReport {
             report: json!({ "tx": "count" }),
@@ -214,15 +233,15 @@ impl Client {
         .await;
     }
 
-    async fn turn_to(&mut self, page: &QueryWindow) {
+    async fn turn_to(&mut self, page: Option<&QueryWindow>) {
         self.send(MykoMessage::QueryWindow(QueryWindowUpdate {
             tx: "page".into(),
-            window: Some(page.clone()),
+            window: page.cloned(),
         }))
         .await;
         self.send(MykoMessage::ViewWindow(ViewWindowUpdate {
             tx: "view page".into(),
-            window: Some(page.clone()),
+            window: page.cloned(),
         }))
         .await;
     }
@@ -274,24 +293,27 @@ fn scene(id: &str, project: &str, name: &str) -> RlScene {
 fn faults(
     client: &Client,
     readable: &BTreeMap<String, String>,
-    page: &QueryWindow,
+    page: Option<&QueryWindow>,
 ) -> Vec<String> {
     let mut faults = Vec::new();
     let held = client.held();
     let on_page: BTreeMap<_, _> = readable
         .iter()
-        .skip(page.offset)
-        .take(page.limit)
+        .skip(page.map_or(0, |page| page.offset))
+        .take(page.map_or(usize::MAX, |page| page.limit))
         .map(|(id, name)| (id.clone(), name.clone()))
         .collect();
     let marked: BTreeMap<_, _> = readable
         .iter()
         .map(|(id, name)| (id.clone(), format!("marked {name}")))
         .collect();
+    let mut two = readable.clone();
+    two.retain(|id, _| TWO.contains(&id.as_str()));
     for (tx, want) in [
         ("query", readable),
         ("page", &on_page),
         ("marked", &marked),
+        ("two", &two),
         ("view", readable),
         ("view page", &on_page),
         ("sampled", readable),
@@ -306,7 +328,12 @@ fn faults(
         if let Some(id) = held.rows.keys().find(|id| !readable.contains_key(*id)) {
             faults.push(format!("{tx} keeps {id}"));
         }
-        if held.total != Some(readable.len()) {
+        let total = if tx == "two" {
+            two.len()
+        } else {
+            readable.len()
+        };
+        if held.total != Some(total) {
             faults.push(format!("{tx} counts {:?}", held.total));
         }
         if !held.refused.is_empty() {
@@ -327,7 +354,7 @@ fn rows(rows: &[(&str, &str)]) -> BTreeMap<String, String> {
 async fn opened() -> (Fixture, Arc<LivePolicy>, Client) {
     let (f, policy) = live_fixture().await.unwrap();
     let mut alice = Client::connect(&f).await;
-    alice.open(&window(0, 2)).await;
+    alice.open(Some(&window(0, 2))).await;
     alice.rest().await;
     (f, policy, alice)
 }
@@ -338,7 +365,7 @@ async fn opened() -> (Fixture, Arc<LivePolicy>, Client) {
 async fn an_answer_goes_on_after_a_policy_change_that_changes_nothing() -> TestResult {
     let (f, policy, alice) = opened().await;
     let first = rows(&[("a1", "a1"), ("a2", "a2"), ("a3", "a3")]);
-    assert_eq!(faults(&alice, &first, &window(0, 2)), [""; 0]);
+    assert_eq!(faults(&alice, &first, Some(&window(0, 2))), [""; 0]);
     let before = alice.got.lock().unwrap().len();
     // Alice never had a right on `b`.
     policy.remove("alice", "b");
@@ -349,12 +376,12 @@ async fn an_answer_goes_on_after_a_policy_change_that_changes_nothing() -> TestR
     f.server.ctx().set(&scene("a2", "a", "renamed"))?;
     alice.rest().await;
     let renamed = rows(&[("a1", "a1"), ("a2", "renamed"), ("a3", "a3")]);
-    assert_eq!(faults(&alice, &renamed, &window(0, 2)), [""; 0]);
+    assert_eq!(faults(&alice, &renamed, Some(&window(0, 2))), [""; 0]);
 
     f.server.ctx().del(&scene("a1", "a", "a1"))?;
     alice.rest().await;
     let fewer = rows(&[("a2", "renamed"), ("a3", "a3")]);
-    assert_eq!(faults(&alice, &fewer, &window(0, 2)), [""; 0]);
+    assert_eq!(faults(&alice, &fewer, Some(&window(0, 2))), [""; 0]);
     Ok(())
 }
 
@@ -375,7 +402,7 @@ async fn a_dropped_frame_leaves_no_gap() -> TestResult {
     }
     alice.rest().await;
     let last = rows(&[("a1", "a1"), ("a2", "n149"), ("a3", "m149")]);
-    assert_eq!(faults(&alice, &last, &window(0, 2)), [""; 0]);
+    assert_eq!(faults(&alice, &last, Some(&window(0, 2))), [""; 0]);
     Ok(())
 }
 
@@ -389,11 +416,11 @@ async fn a_new_connection_starts_with_every_row() -> TestResult {
         drop(alice);
         Client::connect(&f).await
     };
-    alice.open(&window(1, 2)).await;
+    alice.open(Some(&window(1, 2))).await;
     policy.restore("alice", "b");
     alice.rest().await;
     let all = rows(&[("a1", "a1"), ("a2", "renamed"), ("a3", "a3")]);
-    assert_eq!(faults(&alice, &all, &window(1, 2)), [""; 0]);
+    assert_eq!(faults(&alice, &all, Some(&window(1, 2))), [""; 0]);
     Ok(())
 }
 
@@ -415,7 +442,9 @@ async fn a_window_asked_for_while_the_answer_is_built_is_kept() -> TestResult {
         assert_eq!(slow.shown(), rows(&[(id, id)]));
         assert_eq!(slow.refused, [""; 0]);
     };
-    alice.query("slow", "RsSlowScenes", Some(window(0, 1))).await;
+    alice
+        .query("slow", "RsSlowScenes", Some(window(0, 1)))
+        .await;
     alice.send(turn(1)).await;
     tokio::time::sleep(SLOW + LOOKED).await;
     alice.rest().await;
@@ -522,9 +551,8 @@ impl Model {
     }
 
     fn readable(&self) -> BTreeMap<String, String> {
-        let readable = |(_, (project, _)): &(&String, &(String, String))| {
-            self.granted && project == "a"
-        };
+        let readable =
+            |(_, (project, _)): &(&String, &(String, String))| self.granted && project == "a";
         let rows = self.rows.iter().filter(readable);
         rows.map(|(id, (_, name))| (id.clone(), name.clone()))
             .collect()
@@ -547,9 +575,9 @@ async fn histories_over_a_socket() -> TestResult {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let (f, policy) = live_fixture().await?;
         let ctx = f.server.ctx();
-        let mut page = window(0, 2);
+        let mut page = Some(window(0, 2));
         let mut alice = Client::connect(&f).await;
-        alice.open(&page).await;
+        alice.open(page.as_ref()).await;
         if rng.below(2) == 0 {
             alice.rest().await;
         }
@@ -607,15 +635,21 @@ async fn histories_over_a_socket() -> TestResult {
                     policy.restore("alice", project);
                 }
                 8 | 9 => {
-                    page = window(rng.below(3) as usize, 1 + rng.below(3) as usize);
-                    alice.turn_to(&page).await;
+                    page = (rng.below(4) != 0)
+                        .then(|| window(rng.below(3) as usize, 1 + rng.below(3) as usize));
+                    alice.turn_to(page.as_ref()).await;
                 }
                 10 if rng.below(3) == 0 => {
-                    alice.got.lock().unwrap().iter().for_each(|got| never(got, &mut found));
+                    alice
+                        .got
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .for_each(|got| never(got, &mut found));
                     frames += alice.got.lock().unwrap().len();
                     alice = Client::connect(&f).await;
                     connections += 1;
-                    alice.open(&page).await;
+                    alice.open(page.as_ref()).await;
                 }
                 _ => match rng.below(4) {
                     0 => tokio::time::sleep(Duration::from_millis(120)).await,
@@ -626,9 +660,14 @@ async fn histories_over_a_socket() -> TestResult {
             }
         }
         alice.rest().await;
-        alice.got.lock().unwrap().iter().for_each(|got| never(got, &mut found));
+        alice
+            .got
+            .lock()
+            .unwrap()
+            .iter()
+            .for_each(|got| never(got, &mut found));
         frames += alice.got.lock().unwrap().len();
-        let mut wrong = faults(&alice, &model.readable(), &page);
+        let mut wrong = faults(&alice, &model.readable(), page.as_ref());
         wrong.extend(found.iter().map(|row| format!("got {row}")));
         if !wrong.is_empty() {
             eprintln!("seed {seed}, page {page:?}: {wrong:#?}");

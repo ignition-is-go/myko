@@ -812,7 +812,8 @@ impl WsHandler {
     }
 
     /// Build the subscription `rebind.tx` again for the caller's current row
-    /// access. Its next frame replaces the rows the client holds.
+    /// access. The client is sent what differs from what it was sent before,
+    /// or all rows when it may lack some of that.
     fn rebind_subscription<W: WsWriter>(
         session: &mut ClientSession<W>,
         state: &ReadLoopState,

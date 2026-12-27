@@ -70,6 +70,8 @@ into `MykoAuthProvider::with_live_permissions()` to keep connections across role
 and grant edits. The WebSocket transport rechecks subscriptions on policy changes
 and before delivering queued query, view, or report data. Subscriptions that lose
 access stop and receive a typed error; permitted subscriptions stay active.
+A permitted subscription is judged again. Its client receives only what differs
+from what it holds, which is nothing when its rights are as they were.
 New operations immediately use the latest grants. A denied subscription can be
 requested again with a fresh transaction after access is restored. Credential
 expiry, logout, and explicit session revocation still close the connection.

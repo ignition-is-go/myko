@@ -896,10 +896,7 @@ impl<W: WsWriter> ClientSession<W> {
                     matches!(sub.kind, QuerySubscriptionKind::View),
                     tx,
                     None,
-                    |state| {
-                        state.window = None;
-                        state.apply_cursor_window_update(window, tx.clone())
-                    },
+                    |state| state.apply_cursor_window_update(window, tx.clone()),
                 );
             }
             QueryWindowControl::Pushed { source, .. } => {
@@ -1195,8 +1192,7 @@ impl QuerySubscriptionState {
             return None;
         }
 
-        let was_windowed = self.window.is_some() || self.cursor_window.is_some();
-        self.cursor_window = None;
+        let was_windowed = self.leave_window();
         self.window = window;
 
         // Leaving windowed mode must replace the client's partial page with
@@ -1217,6 +1213,17 @@ impl QuerySubscriptionState {
         )
     }
 
+    /// Leave the page, if there is one, and say whether there was. Without
+    /// one the client holds every row, so it is told which rows are not on
+    /// the page that comes: nothing more is said of them later.
+    fn leave_window(&mut self) -> bool {
+        let was_windowed = self.window.take().is_some() || self.cursor_window.take().is_some();
+        if !was_windowed {
+            self.visible_items.clone_from(&self.all_items);
+        }
+        was_windowed
+    }
+
     fn apply_cursor_window_update(
         &mut self,
         window: QueryCursorWindow,
@@ -1225,6 +1232,7 @@ impl QuerySubscriptionState {
         if self.cursor_window.as_ref() == Some(&window) {
             return None;
         }
+        self.leave_window();
         self.cursor_window = Some(window);
         self.compute_windowed_response(
             tx,
@@ -1886,7 +1894,7 @@ mod tests {
             ],
         };
 
-        let response = state.apply_source_diff_unwindowed(&diff, "tx".into(), false);
+        let response = state.apply_source_diff(&diff, "tx".into());
         assert!(response.is_some(), "expected a response");
         let Some(response) = response else {
             return;
@@ -1922,7 +1930,7 @@ mod tests {
             ],
         };
 
-        let response = state.apply_source_diff_unwindowed(&diff, "tx".into(), false);
+        let response = state.apply_source_diff(&diff, "tx".into());
         assert!(response.is_some(), "expected a response");
         let Some(response) = response else {
             return;
@@ -2135,14 +2143,12 @@ mod tests {
             return;
         };
         assert_eq!(response.sequence, 1);
-        assert_eq!(response.upserts.len(), 1);
-        assert!(
-            response
-                .upserts
-                .first()
-                .is_some_and(|item| item.item.id().as_ref() == "b")
-        );
-        assert!(response.deletes.is_empty());
+        // The client holds every row, so it is told which ones to let go and
+        // nothing of the one that stays.
+        assert!(response.upserts.is_empty());
+        let mut gone = response.deletes.clone();
+        gone.sort();
+        assert_eq!(gone, [Arc::<str>::from("a"), "c".into()]);
         assert!(matches!(
             response.window,
             Some(QueryWindow {
@@ -2351,6 +2357,52 @@ mod tests {
             frames(&mock).get(2),
             Some(&(2, vec!["d".to_owned()], Vec::new()))
         );
+    }
+
+    /// A page pushed by its source, bound again: whatever the client got of
+    /// the one before, the first frame replaces it.
+    #[test]
+    fn a_new_binding_of_a_pushed_page_replaces_the_rows() {
+        let _serial = scheduler_test_serial();
+        let rows = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
+        rows.insert("a".into(), make_entity("a", "Alice"));
+        let mock = Arc::new(MockWriter::new());
+        let mut session = ClientSession::new("client-1".into(), ArcMockWriter(mock.clone()));
+        let page = || {
+            let window = QueryWindow {
+                offset: 0,
+                limit: 5,
+            };
+            WindowedQuerySource::from_map(&rows.clone().lock(), window)
+        };
+        let whole = (0, vec!["a".to_owned()], Vec::new());
+        session.subscribe_windowed_query("tx-1".into(), "query-1".into(), page());
+        assert_eq!(frames(&mock).last(), Some(&whole));
+        session.rebind(&"tx-1".into(), SubscriptionEpoch::default().next(), 1);
+        session.subscribe_windowed_query("tx-1".into(), "query-1".into(), page());
+        assert_eq!(frames(&mock).len(), 2);
+        assert_eq!(frames(&mock).last(), Some(&whole));
+    }
+
+    /// A report bound again is sent when it differs from what the client
+    /// has, or when the client may not have it.
+    #[test]
+    fn a_new_binding_of_a_report_sends_an_output_that_the_client_lacks() {
+        let _serial = scheduler_test_serial();
+        let mock = Arc::new(MockWriter::new());
+        let mut session = ClientSession::new("client-1".into(), ArcMockWriter(mock.clone()));
+        let output = |n: usize| -> Arc<dyn AnyOutput> { Arc::new(n) };
+        let mut epoch = SubscriptionEpoch::default();
+        let mut sent = Vec::new();
+        for (n, delivered) in [(1, 0), (1, 1), (2, 0), (2, 0)] {
+            session.rebind(&"tx-1".into(), epoch, delivered);
+            let cell = Cell::new(output(n)).lock();
+            session.subscribe_report("tx-1".into(), "report-1".into(), cell);
+            sent.push(mock.message_count());
+            epoch = epoch.next();
+        }
+        // The last one was made once and never went out.
+        assert_eq!(sent, [1, 1, 2, 3]);
     }
 
     #[test]

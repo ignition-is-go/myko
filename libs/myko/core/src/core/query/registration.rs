@@ -1750,7 +1750,7 @@ where
             }
             // Made of rows that were judged before it, and not judged again:
             // a row that it changed is like none that is stored.
-            return Ok(built);
+            return Ok(query_cell_ctx.with_its_stores(built));
         }
 
         let store: crate::store::EntityStore =

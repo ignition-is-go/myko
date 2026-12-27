@@ -1,11 +1,11 @@
 //! Minimal server context for query handlers.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
 
-use hyphae::{Cell, CellImmutable};
+use hyphae::{Cell, CellImmutable, CellMap};
 
 use super::{
     cell::FilteredCellMap, registration::QueryFactory, request::QueryRequest, traits::AnyQuery,
@@ -48,6 +48,9 @@ pub struct QueryBuildContext {
     /// The build was given rows that nobody judged for the caller, so what
     /// it makes of them has to be judged. Shared by every clone.
     unjudged: Arc<AtomicBool>,
+    /// The stores that were made for this build. A build that watches single
+    /// rows of one does not hold it, so its answer does.
+    judged: Arc<Mutex<Vec<Arc<EntityStore>>>>,
 }
 
 /// The stores as the caller of one query sees them: each holds the rows that
@@ -67,12 +70,17 @@ impl QueryStores {
         if ctx.gave_unjudged() || read.filtering(entity_type).is_none() {
             return store;
         }
-        Arc::new(super::readable::readable_rows(
+        let judged = Arc::new(super::readable::readable_rows(
             &store.as_ref().clone().lock(),
             entity_type,
             &read,
             &ctx.registry,
-        ))
+        ));
+        ctx.judged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(judged.clone());
+        judged
     }
 }
 
@@ -88,7 +96,26 @@ impl QueryBuildContext {
             registry,
             server_ctx,
             unjudged: Arc::default(),
+            judged: Arc::default(),
         }
+    }
+
+    /// `built`, which lives with the stores that were made for its build.
+    pub(super) fn with_its_stores(&self, built: FilteredCellMap) -> FilteredCellMap {
+        let stores =
+            std::mem::take(&mut *self.judged.lock().unwrap_or_else(PoisonError::into_inner));
+        if stores.is_empty() {
+            return built;
+        }
+        let out = CellMap::new();
+        let to = out.downgrade();
+        out.own(built.subscribe_diffs(move |diff| {
+            let _held = &stores;
+            if let Some(out) = to.upgrade() {
+                out.apply_diff_owned(diff.clone());
+            }
+        }));
+        out.lock()
     }
 
     pub(super) fn gave_unjudged(&self) -> bool {

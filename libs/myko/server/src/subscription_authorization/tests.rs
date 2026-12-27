@@ -266,4 +266,44 @@ mod revocation {
         assert!(subscriptions.recheck(&session).rebinds.is_empty());
         Ok(())
     }
+
+    /// A frame is dropped while the right is away, and the right is back
+    /// before the read loop looks. The binding has lost a frame, so nothing
+    /// more of it goes out and the subscription is bound again.
+    #[tokio::test]
+    async fn a_binding_that_lost_a_frame_is_made_again() -> Result<(), AuthError> {
+        let policy = Arc::new(RowPolicy(AtomicU64::new(0)));
+        let session = MykoAuthProvider::new(Arc::new(Identity), policy.clone())
+            .with_live_permissions()
+            .authenticate(Credentials::default())
+            .await?;
+        let (cancel, _cancelled) = mpsc::unbounded_channel();
+        let subscriptions = SubscriptionAuthorization::new(cancel);
+        assert!(subscriptions.register(&request(OperationKind::Query, "rows"), &session));
+        let queued = response(OperationKind::Query, "rows");
+        let first = SubscriptionEpoch::default();
+        policy.0.store(1, Ordering::Release);
+        assert!(matches!(
+            subscriptions.delivery(&queued, first, &session),
+            Delivery::Drop
+        ));
+        policy.0.store(2, Ordering::Release);
+        assert!(matches!(
+            subscriptions.delivery(&queued, first, &session),
+            Delivery::Drop
+        ));
+        let rechecked = subscriptions.recheck(&session);
+        let [rebind] = rechecked.rebinds.as_slice() else {
+            return Err(AuthError::Unavailable);
+        };
+        assert!(matches!(
+            subscriptions.delivery(&queued, rebind.epoch, &session),
+            Delivery::Allow
+        ));
+        assert!(subscriptions.recheck(&session).rebinds.is_empty());
+        // What went out is counted for each binding by itself.
+        let sent = |tx: &str| subscriptions.next_binding(tx).map(|(_, sent)| sent);
+        assert_eq!((sent("rows"), sent("rows")), (Some(1), Some(0)));
+        Ok(())
+    }
 }

@@ -475,3 +475,48 @@ fn a_step_of_a_partition_tells_nothing_before_it_is_whole() {
         "{told:?}"
     );
 }
+
+/// A row that leaves one partition and comes to another is a step in each. A
+/// read that crosses one of them is made again.
+#[test]
+fn a_row_that_leaves_and_comes_is_a_step_in_each_partition() {
+    let schema = PartitionSchema::new()
+        .lifecycle::<RpRoom>()
+        .route::<RpNote>(&["RpSeat"], |root, note| {
+            let seat = root.registry.get("RpSeat")?.get_value(&note.room)?;
+            let seat = seat.as_any().downcast_ref::<RpSeat>()?;
+            Some(PartitionKey::new(seat.room.clone()))
+        });
+    let server = MykoServer::builder().with_partitions(schema).build();
+    let ctx = server.ctx();
+    for room in ["here", "there"] {
+        ctx.set(&RpRoom { id: room.into() }).expect("room");
+    }
+    let sit = |room: &str| {
+        ctx.set(&RpSeat {
+            id: "s".into(),
+            room: room.into(),
+        })
+        .expect("seat");
+        ctx.settle();
+    };
+    let steps = |write: &dyn Fn()| {
+        let before = ctx.registry.begun();
+        write();
+        ctx.settle();
+        ctx.registry.begun() - before
+    };
+    sit("here");
+    let one = steps(&|| {
+        ctx.set(&RpNote {
+            id: "n".into(),
+            room: "s".into(),
+            folder_id: "f0".into(),
+            text: "n".into(),
+        })
+        .expect("note");
+    });
+    assert!(one > 0);
+    // Nobody's rights depend on the seat itself.
+    assert_eq!(steps(&|| sit("there")), 2 * one);
+}

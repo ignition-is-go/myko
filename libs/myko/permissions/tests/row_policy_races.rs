@@ -42,10 +42,11 @@ use std::{
 
 use myko::{
     command::{CommandContext, CommandHandler},
-    hyphae::{MapDiff, scheduler::Domain},
+    hyphae::{Gettable as _, MapDiff, Materialize as _, scheduler::Domain},
     item::{AnyItem, Eventable},
     prelude::ToValue as _,
     query::ReadAccess,
+    report::{ReportContext, ReportHandler as _},
     request::RequestContext,
     server::MykoServerContext,
     wire::{MEvent, MEventType},
@@ -56,9 +57,11 @@ use myko_auth::{
 };
 use myko_permissions::{
     AUTHORITY_ID, ApplyPermissionChanges, ApplyPermissionGrantChanges, CredentialScopeMode,
-    MemoryPermissionStorage, OperatorPrincipal, PermissionChange, PermissionGrant,
-    PermissionGrantChange, PermissionGrantSubject, PermissionPrincipal, PermissionPrincipalKind,
-    PermissionResource, Permissions, bootstrap,
+    GetPermissionResources, MemoryPermissionStorage, OperatorPrincipal, PermissionChange,
+    PermissionEffect, PermissionGrant, PermissionGrantChange, PermissionGrantSubject,
+    PermissionGrantee, PermissionInspectionStatus, PermissionPrincipal, PermissionPrincipalKind,
+    PermissionResource, PermissionRole, PermissionRoleBinding, PermissionRule, Permissions,
+    bootstrap,
 };
 use myko_server::MykoServer;
 use serde_json::Value;
@@ -120,8 +123,25 @@ fn event(item: &dyn AnyItem, change: MEventType) -> MEvent {
     event
 }
 
-#[test]
-fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
+/// A server whose policy is rows, and `grant`, which lets alice read the
+/// shelf `a` and what is on it.
+struct World {
+    _server: MykoServer,
+    ctx: Arc<MykoServerContext>,
+    _permissions: Arc<Permissions>,
+    authorizer: Arc<ScopedAuthorizer>,
+    grant: Arc<dyn AnyItem>,
+}
+
+fn book(text: &str) -> OrderBook {
+    OrderBook {
+        id: "1".into(),
+        shelf_id: "a".into(),
+        text: text.into(),
+    }
+}
+
+fn world() -> TestResult<World> {
     let seed = MemoryPermissionStorage::new();
     bootstrap(
         &seed,
@@ -153,16 +173,39 @@ fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
     };
     ApplyPermissionChanges {
         expected_revision: revision()?,
-        changes: vec![PermissionChange::UpsertPrincipal(PermissionPrincipal {
-            email: None,
-            id: "alice".into(),
-            authority_id: AUTHORITY_ID.into(),
-            issuer: "fixture".into(),
-            subject: "alice".into(),
-            kind: PermissionPrincipalKind::User,
-            enabled: true,
-            name: "alice".into(),
-        })],
+        changes: vec![
+            PermissionChange::UpsertPrincipal(PermissionPrincipal {
+                email: None,
+                id: "alice".into(),
+                authority_id: AUTHORITY_ID.into(),
+                issuer: "fixture".into(),
+                subject: "alice".into(),
+                kind: PermissionPrincipalKind::User,
+                enabled: true,
+                name: "alice".into(),
+            }),
+            PermissionChange::UpsertRole(PermissionRole {
+                id: "inspector".into(),
+                authority_id: AUTHORITY_ID.into(),
+                name: "inspector".into(),
+                enabled: true,
+                rules: PermissionCatalog::registered()
+                    .scopes()
+                    .map(|scope| scope.to_string())
+                    .filter(|scope| !scope.contains("Order"))
+                    .map(|scope| PermissionRule {
+                        scope,
+                        effect: PermissionEffect::Allow,
+                    })
+                    .collect(),
+            }),
+            PermissionChange::UpsertRoleBinding(PermissionRoleBinding {
+                id: "alice-inspects".into(),
+                authority_id: AUTHORITY_ID.into(),
+                role_id: "inspector".into(),
+                grantee: PermissionGrantee::Principal("alice".into()),
+            }),
+        ],
         reason: "fixture".into(),
     }
     .execute(admin("ApplyPermissionChanges")?)
@@ -172,9 +215,12 @@ fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
         entity_type: OrderShelf::ENTITY_NAME_STATIC.into(),
         id: "a".into(),
     };
-    let read = EntityScope {
-        entity_type: OrderBook::ENTITY_NAME_STATIC,
-        action: EntityAction::Read,
+    let read = |entity_type| {
+        EntityScope {
+            entity_type,
+            action: EntityAction::Read,
+        }
+        .to_string()
     };
     let id = PermissionGrant::id_for(&shelf, &subject);
     ApplyPermissionGrantChanges {
@@ -184,18 +230,16 @@ fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
             authority_id: AUTHORITY_ID.into(),
             resource: shelf,
             subject,
-            allow: vec![read.to_string()],
+            allow: vec![
+                read(OrderBook::ENTITY_NAME_STATIC),
+                read(OrderShelf::ENTITY_NAME_STATIC),
+            ],
         })],
         reason: "fixture".into(),
     }
     .execute(admin("ApplyPermissionGrantChanges")?)
     .map_err(|error| error.message)?;
 
-    let book = |text: &str| OrderBook {
-        id: "1".into(),
-        shelf_id: "a".into(),
-        text: text.into(),
-    };
     ctx.set(&OrderShelf {
         id: "a".into(),
         name: "a".into(),
@@ -208,6 +252,64 @@ fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
         .get(PermissionGrant::ENTITY_NAME_STATIC)
         .and_then(|grants| grants.get_value(&id.0))
         .ok_or("no grant")?;
+    Ok(World {
+        _server: server,
+        ctx,
+        _permissions: permissions,
+        authorizer,
+        grant,
+    })
+}
+
+/// The list of rows that a grant can be given on has those that the caller
+/// may read.
+#[test]
+fn the_list_of_grant_targets_has_what_the_caller_may_read() -> TestResult {
+    let World {
+        ctx,
+        authorizer,
+        grant,
+        _server,
+        _permissions,
+    } = world()?;
+    let labels = || -> TestResult<Vec<String>> {
+        let request = request(&ctx, session("alice", &authorizer)?);
+        let list = GetPermissionResources {
+            entity_type: OrderShelf::ENTITY_NAME_STATIC.into(),
+            search: String::new(),
+        }
+        .compute(ReportContext::new(request, ctx.clone()))
+        .materialize()
+        .get();
+        assert_eq!(list.status, PermissionInspectionStatus::Ready, "{list:?}");
+        Ok(list.rows.iter().map(|row| row.label.clone()).collect())
+    };
+    assert_eq!(labels()?, ["a"]);
+    let step = [
+        event(
+            &OrderShelf {
+                id: "a".into(),
+                name: "SECRET".into(),
+            },
+            MEventType::SET,
+        ),
+        event(grant.as_ref(), MEventType::DEL),
+    ];
+    ctx.peer_rows().show(&step, |_, _| false)?;
+    Domain::root().flush();
+    assert_eq!(labels()?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn readers_on_other_threads_while_a_step_takes_a_grant_away() -> TestResult {
+    let World {
+        ctx,
+        authorizer,
+        grant,
+        _server,
+        _permissions,
+    } = world()?;
     let rounds: u64 = std::env::var("ROW_POLICY_ROUNDS_P")
         .ok()
         .and_then(|v| v.parse().ok())
