@@ -196,7 +196,6 @@ use recovery::Recovery;
 mod transit;
 pub(crate) use transit::{Arrival, Leaves, Transit};
 mod whereabouts;
-pub(crate) use whereabouts::Shelf;
 use whereabouts::{Moves, Whereabouts};
 
 type Item = Arc<dyn AnyItem>;
@@ -1036,8 +1035,7 @@ pub(crate) struct Partition {
 
 impl Partition {
     fn open(partitions: &Arc<Partitions>, key: PartitionKey) -> Arc<Self> {
-        let shelf = partitions.whereabouts.shelf(&Some(key.clone()));
-        Self::with_recovery(partitions, key, Arc::new(Recovery::new(shelf)))
+        Self::with_recovery(partitions, key, Arc::new(Recovery::new()))
     }
 
     fn with_recovery(
@@ -1066,7 +1064,6 @@ impl Partition {
                 key: key.clone(),
                 domain: domain.clone(),
                 transit: Arc::clone(&transit),
-                shelf: Arc::clone(recovery.shelf()),
             },
             is_partitioned.as_ref(),
         );
@@ -2085,13 +2082,19 @@ impl Partitions {
             .or_else(|| self.get(key))
     }
 
-    /// A write of `item` in the partition of `kept` has its place in the
-    /// store. The row is held. `is_routed` says that the caller places a routed
-    /// row itself.
-    pub(crate) fn wrote(&self, kept: &Shelf, item: &Item, change: MEventType, is_routed: bool) {
+    /// A write of `item` in the partition `named` has its place in the store.
+    /// The row is held. `is_routed` says that the caller places a routed row
+    /// itself.
+    pub(crate) fn wrote(
+        &self,
+        named: &Option<PartitionKey>,
+        item: &Item,
+        change: MEventType,
+        is_routed: bool,
+    ) {
         let (entity_type, id) = (item.entity_type(), item.id());
         let before = if let Some(placements) = self.placements.get(entity_type) {
-            let Some(key) = kept.key().filter(|_| !is_routed) else {
+            let Some(key) = named.as_ref().filter(|_| !is_routed) else {
                 return;
             };
             let before = match change {
@@ -2111,7 +2114,7 @@ impl Partitions {
                 .filter(|before| *before != key)
                 .cloned()
         } else {
-            self.whereabouts.wrote(kept, item, change)
+            self.whereabouts.wrote(named, item, change)
         };
         let Some(before) = before else {
             return;
@@ -2255,12 +2258,7 @@ impl Partitions {
         let mut ticket = None;
         {
             let _held = self.root.registry.hold_row(item.entity_type(), &item.id());
-            self.wrote(
-                &self.whereabouts.shelf(&named.cloned()),
-                &item,
-                change,
-                false,
-            );
+            self.wrote(&named.cloned(), &item, change, false);
             // It can open again as it is.
             if let Some(partition) = &closing {
                 partition.transit.sent(&item, change);
@@ -2392,18 +2390,18 @@ impl Partitions {
         // the partition and write one of them. They are older.
         let follows_shared =
             SharedWrite::active() || Domain::propagating().is_some_and(|wave| wave.is_root());
-        let (rows, departed) = self.whereabouts.shelf(&Some(key.clone())).rows();
+        let (rows, version) = self.whereabouts.rows(&Some(key.clone()));
         partition.restore(self, &rows, follows_shared);
         self.open.insert(key.clone(), Arc::clone(&partition));
-        self.take_out_departed(&partition, &rows, departed);
+        self.take_out_departed(&partition, &rows, version);
         partition
     }
 
     /// Take out those of `rows`, which `partition` started with, that somebody
-    /// moved elsewhere before it could be found. `departed` is the number of
-    /// its shelf from when they were read.
-    fn take_out_departed(&self, partition: &Partition, rows: &[Item], departed: u64) {
-        if partition.recovery.shelf().departed() == departed {
+    /// moved elsewhere before it could be found. `version` is that of its list
+    /// from when they were read.
+    fn take_out_departed(&self, partition: &Partition, rows: &[Item], version: u64) {
+        if self.whereabouts.version(&Some(partition.key.clone())) == version {
             return;
         }
         for row in rows {

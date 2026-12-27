@@ -19,55 +19,31 @@ use std::{
 
 use dashmap::DashMap;
 
-use super::{Arc, Item, MEventType, Mutex, PartitionKey, Partitions, Weak};
+use super::{
+    Arc, AtomicU64, Item, MEventType, Mutex, Ordering, PartitionKey, Partitions, Weak,
+};
 
 type RowKey = (&'static str, Arc<str>);
 
 /// The newest rows that name one partition, in memory or on their way there.
-pub struct Shelf {
-    named: Named,
-    shelved: Mutex<Shelved>,
-}
-
 #[derive(Default)]
-struct Shelved {
+struct Shelf {
     rows: BTreeMap<RowKey, Item>,
-    /// How many rows left for another partition.
-    departed: u64,
-    /// The list has another shelf for the partition now.
-    is_stale: bool,
+    /// Another number whenever a row left for another partition, see
+    /// [`Whereabouts::version`].
+    version: u64,
 }
 
 /// A partition, or none for a row that names none.
 type Named = Option<PartitionKey>;
 
-impl Shelf {
-    fn new(named: Named) -> Arc<Self> {
-        Arc::new(Self {
-            named,
-            shelved: Mutex::default(),
-        })
-    }
-
-    pub(super) const fn key(&self) -> Option<&PartitionKey> {
-        self.named.as_ref()
-    }
-
-    /// The rows, and a number that changes when one of them leaves.
-    pub(super) fn rows(&self) -> (Vec<Item>, u64) {
-        let shelved = self.shelved.lock();
-        (shelved.rows.values().cloned().collect(), shelved.departed)
-    }
-
-    pub(super) fn departed(&self) -> u64 {
-        self.shelved.lock().departed
-    }
-}
-
+/// Nobody keeps a shelf. It is looked up by its partition each time, and is
+/// used while it is looked at, so an empty one can go at any time.
 pub(super) struct Whereabouts {
-    shelves: DashMap<Named, Arc<Shelf>, ahash::RandomState>,
+    shelves: DashMap<Named, Mutex<Shelf>, ahash::RandomState>,
     /// The partition of each keyed row, by type and id.
     places: HashMap<&'static str, DashMap<Arc<str>, Named, ahash::RandomState>>,
+    versions: AtomicU64,
 }
 
 impl Whereabouts {
@@ -77,38 +53,51 @@ impl Whereabouts {
             places: keyed
                 .map(|ty| (ty, DashMap::with_hasher(ahash::RandomState::new())))
                 .collect(),
+            versions: AtomicU64::new(0),
         }
     }
 
-    pub(super) fn shelf(&self, named: &Named) -> Arc<Shelf> {
-        if let Some(kept) = self.shelves.get(named) {
-            return Arc::clone(&kept);
-        }
-        let entry = self.shelves.entry(named.clone());
-        Arc::clone(&entry.or_insert_with(|| Shelf::new(named.clone())))
+    fn next_version(&self) -> u64 {
+        self.versions.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
-    fn on_shelf<R>(&self, kept: &Shelf, change: impl FnOnce(&mut Shelved) -> R) -> R {
-        let mut shelved = kept.shelved.lock();
-        if !shelved.is_stale {
-            return change(&mut shelved);
+    fn on_shelf<R>(&self, named: &Named, change: impl FnOnce(&mut Shelf) -> R) -> R {
+        if let Some(shelf) = self.shelves.get(named) {
+            return change(&mut shelf.lock());
         }
-        drop(shelved);
-        loop {
-            let kept = self.shelf(&kept.named);
-            let mut shelved = kept.shelved.lock();
-            if !shelved.is_stale {
-                return change(&mut shelved);
-            }
-        }
+        let shelf = self.shelves.entry(named.clone()).or_insert_with(|| {
+            Mutex::new(Shelf {
+                version: self.next_version(),
+                ..Shelf::default()
+            })
+        });
+        change(&mut shelf.lock())
     }
 
-    /// A write of `item` in the partition of `kept` has its place in the store. The
-    /// row is held. Returns the partition that the row was in, when that is
+    /// The rows that name this partition, and the version of the list.
+    pub(super) fn rows(&self, named: &Named) -> (Vec<Item>, u64) {
+        self.shelves
+            .get(named)
+            .map_or_else(Default::default, |shelf| {
+                let shelf = shelf.lock();
+                (shelf.rows.values().cloned().collect(), shelf.version)
+            })
+    }
+
+    /// A number that is another one once a row of the partition left for
+    /// another, and once the list was dropped or made. 0 when there is none.
+    pub(super) fn version(&self, named: &Named) -> u64 {
+        self.shelves
+            .get(named)
+            .map_or(0, |shelf| shelf.lock().version)
+    }
+
+    /// A write of `item` in the partition `named` has its place in the store.
+    /// The row is held. Returns the partition that the row was in, when that is
     /// another one: it has a copy to take out.
     pub(super) fn wrote(
         &self,
-        kept: &Shelf,
+        named: &Named,
         item: &Item,
         change: MEventType,
     ) -> Option<PartitionKey> {
@@ -116,23 +105,23 @@ impl Whereabouts {
         let row = (item.entity_type(), item.id());
         let before = match change {
             MEventType::SET => {
-                let is_new = self.on_shelf(kept, |shelved| {
-                    shelved.rows.insert(row.clone(), Arc::clone(item)).is_none()
+                let is_new = self.on_shelf(named, |shelf| {
+                    shelf.rows.insert(row.clone(), Arc::clone(item)).is_none()
                 });
                 if !is_new {
                     return None;
                 }
-                places.insert(item.id(), kept.named.clone())
+                places.insert(item.id(), named.clone())
             }
             MEventType::DEL => {
-                self.on_shelf(kept, |shelved| shelved.rows.remove(&row));
+                self.on_shelf(named, |shelf| shelf.rows.remove(&row));
                 places.remove(&item.id()).map(|(_, before)| before)
             }
         };
-        let before = before.filter(|before| *before != kept.named)?;
-        self.on_shelf(&self.shelf(&before), |shelved| {
-            shelved.rows.remove(&row);
-            shelved.departed = shelved.departed.wrapping_add(1);
+        let before = before.filter(|before| before != named)?;
+        self.on_shelf(&before, |shelf| {
+            shelf.rows.remove(&row);
+            shelf.version = self.next_version();
         });
         before
     }
@@ -146,11 +135,8 @@ impl Whereabouts {
     /// Drop the shelf of `named` when nothing is on it, so that partitions
     /// that come and go leave nothing behind.
     pub(super) fn forget_empty(&self, named: &Named) {
-        drop(self.shelves.remove_if(named, |_, shelf| {
-            let mut shelved = shelf.shelved.lock();
-            shelved.is_stale = shelved.rows.is_empty();
-            shelved.is_stale
-        }));
+        self.shelves
+            .remove_if(named, |_, shelf| shelf.lock().rows.is_empty());
     }
 
     /// Every row that waits: its partition is not one of those `is_open` says
@@ -159,7 +145,7 @@ impl Whereabouts {
         self.shelves
             .iter()
             .filter(|shelf| shelf.key().as_ref().is_none_or(|key| !is_open(key)))
-            .flat_map(|shelf| shelf.value().rows().0)
+            .flat_map(|shelf| shelf.lock().rows.values().cloned().collect::<Vec<_>>())
             .collect()
     }
 }

@@ -530,8 +530,6 @@ pub struct PartitionHome {
     pub domain: Domain,
     /// The writes that are on their way to it.
     pub transit: Arc<super::partition::Transit>,
-    /// Its keyed rows, which outlast it.
-    pub shelf: Arc<super::partition::Shelf>,
 }
 
 /// A write for a store that gets it before anybody sees it. It has no place
@@ -783,7 +781,7 @@ impl MykoServerContext {
     /// is nothing to say.
     fn placed_here(&self, item: &Arc<dyn AnyItem>, change: MEventType, is_routed: bool) {
         if let (Some(home), Some(partitions)) = (&self.home, self.partitions()) {
-            partitions.wrote(&home.shelf, item, change, is_routed);
+            partitions.wrote(&Some(home.key.clone()), item, change, is_routed);
         }
     }
 

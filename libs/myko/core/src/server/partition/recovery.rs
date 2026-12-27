@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Arc, Mutex, Opened, Ordering, Partition, Partitions, Placement, Shelf};
+use super::{Arc, Mutex, Opened, Ordering, Partition, Partitions, Placement};
 
 const MAX_ATTEMPTS: u32 = 3;
 const POLL: Duration = Duration::from_millis(50);
@@ -29,8 +29,6 @@ pub struct PartitionRecovery {
 }
 
 pub(super) struct Recovery {
-    /// The keyed rows of the partition. They outlast it.
-    shelf: Arc<Shelf>,
     state: Mutex<RetryState>,
     running: AtomicBool,
 }
@@ -42,14 +40,9 @@ struct RetryState {
 }
 
 impl Recovery {
-    pub(super) const fn shelf(&self) -> &Arc<Shelf> {
-        &self.shelf
-    }
-
-    pub(super) fn new(shelf: Arc<Shelf>) -> Self {
+    pub(super) fn new() -> Self {
         let now = Instant::now();
         Self {
-            shelf,
             state: Mutex::new(RetryState {
                 attempts: 0,
                 next: now,
@@ -221,7 +214,7 @@ impl Partitions {
             state.attempts
         };
         let fresh = Partition::with_recovery(self, old.key.clone(), Arc::clone(&old.recovery));
-        let (mut rows, departed) = old.recovery.shelf.rows();
+        let (mut rows, version) = self.whereabouts.rows(&Some(old.key.clone()));
         for placements in self.placements.values() {
             for placement in &placements.rows {
                 if placement.value().key() == Some(&old.key)
@@ -257,7 +250,7 @@ impl Partitions {
             alive.push(Arc::downgrade(&fresh));
         }
         self.open.insert(old.key.clone(), Arc::clone(&fresh));
-        self.take_out_departed(&fresh, &rows, departed);
+        self.take_out_departed(&fresh, &rows, version);
         old.recovery.state.lock().healthy_since = Instant::now();
         drop(admitting);
         drop(stripes);
