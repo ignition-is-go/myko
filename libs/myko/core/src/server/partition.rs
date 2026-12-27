@@ -2604,6 +2604,8 @@ impl Partitions {
             if partition.failure().is_some() || partition.domain.is_closed() {
                 closing.remove(key);
                 drop(closing);
+                // Nobody else finds it from here on.
+                partition.end();
                 return None;
             }
             // From here on its close does nothing.
@@ -3799,6 +3801,38 @@ mod tests {
         });
         assert_eq!(old.queued.load(Ordering::Acquire), 0);
         assert_eq!(fresh.queued.load(Ordering::Acquire), 1);
+    }
+
+    /// A partition fails while it closes, and opens again before anybody saw
+    /// that. The jobs that wait in the old one are parts of operations.
+    #[test]
+    fn a_partition_that_failed_as_it_closed_lets_go_when_another_opens() {
+        let root = root();
+        let partitions = root.partitions().expect("it has partitions");
+        let key = PartitionKey::new("a");
+        let old = partitions.open(&key);
+        let (fails, fail) = std::sync::mpsc::channel::<()>();
+        old.domain.hand_off(move || {
+            assert!(fail.recv().is_err(), "it fails when nobody holds the end");
+            std::panic::resume_unwind(Box::new("a crash"));
+        });
+        let operation = Arc::new(());
+        let part = (Arc::clone(&old), Arc::clone(&operation));
+        old.sequence(move || drop(part));
+        partitions.close(&key);
+        drop(fails);
+        while old.domain.failure().is_none() {
+            std::thread::yield_now();
+        }
+        partitions.open(&key);
+        let started = std::time::Instant::now();
+        while Arc::strong_count(&operation) > 1 {
+            assert!(
+                started.elapsed().as_secs() < 10,
+                "nobody lets go of the job"
+            );
+            std::thread::yield_now();
+        }
     }
 
     /// A queued job runs on the thread of whoever comes next. What it writes

@@ -1117,20 +1117,33 @@ fn a_removal_that_meets_a_crashed_room_reaches_the_one_that_replaces_it() {
 /// had left to do, and the commands that did it end all the same.
 #[test]
 fn a_command_ends_when_its_crashed_room_is_closed() {
-    let run = Run::new("crash-close");
+    crashes_and_closes("crash-close", |_| ());
+}
+
+/// The same, and the room opens again at once.
+#[test]
+fn a_command_ends_when_its_crashed_room_is_closed_and_opened() {
+    crashes_and_closes("crash-close-open", |server| {
+        server.set(&room("r")).unwrap();
+    });
+}
+
+fn crashes_and_closes(name: &str, then: impl FnOnce(&Server)) {
+    let run = Run::new(name);
     let server = &run.server;
     fill(server);
     crash(server);
     let (_, first) = server.operate(|| server.del(&tag("goes")));
     let (closed, second) = server.operate(|| server.del(&room("r")));
     closed.unwrap();
+    then(server);
     let (tell, told) = mpsc::channel();
     for unstored in [first, second] {
         let tell = tell.clone();
         unstored.when_stored(move |stored| tell.send(stored).unwrap());
     }
     for _ in 0..2 {
-        told.recv_timeout(LIMIT)
+        told.recv_timeout(Duration::from_secs(10))
             .expect("a command never ends")
             .unwrap();
     }
