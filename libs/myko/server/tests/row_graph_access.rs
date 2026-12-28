@@ -4,7 +4,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::panic_in_result_fn)]
 
 use myko::{
-    hyphae::Gettable,
+    hyphae::{Gettable, scheduler::Domain},
     prelude::GraphQuerying,
     report::ReportContext,
     request::RequestContext,
@@ -115,7 +115,8 @@ async fn a_watch_tracks_endpoints_becoming_readable() -> TestResult {
         project_id: "a".into(),
         name: "b1".into(),
     })?;
-    ctx.settle();
+    // Another test's drain can be the one that delivers this.
+    Domain::root().flush();
     assert_eq!(ids(watched.keys_snapshot()), ids(["a1-a2", "a1-b1"]));
     assert_eq!(count.get(), 2);
     Ok(())
