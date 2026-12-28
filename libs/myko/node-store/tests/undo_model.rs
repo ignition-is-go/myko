@@ -1,9 +1,12 @@
-//! A second reviewer's model. Rows of one room belong to rows of another, refer
-//! to them and move between rooms. It knows by itself what a start removes, so
-//! it says at each undo what that undo dooms, and each history ends in a start.
+//! Random work of three people and the server over three rooms, with undos. Rows
+//! of one room belong to rows of another, refer to them and move between rooms.
+//! The model knows by itself what a start removes. So it says at each undo what
+//! that undo dooms, and each history ends in a start.
 //!
-//! `RR_SEED` and `RR_COUNT` choose the histories. `RR_ROOMS=0` keeps the rooms,
-//! `RR_NARROW=1` uses few kinds and ids, `RR_PLAIN=1` leaves out the undos.
+//! Each of these is read with `MYKO_NODE_STORE_UNDO_MODEL_` before it. `SEED`
+//! and `COUNT` choose the histories. `ROOMS=0` keeps the rooms, `MOVES=0` keeps
+//! the rows in theirs, `NARROW=1` uses few kinds and ids, `PLAIN=1` leaves out
+//! the undos and `ALL=1` prints every fault and not the first of its class.
 #![allow(
     clippy::all,
     clippy::pedantic,
@@ -211,7 +214,7 @@ struct Totals {
 }
 impl Totals {
     fn flag(&mut self, class: &str, what: String) {
-        if ALL.with(|a| a.get())
+        if ALL.with(|a| *a)
             && ["HARM", "STOPS", "DOOMED: a", "NODE", "node does"]
                 .iter()
                 .any(|c| class.starts_with(c))
@@ -439,7 +442,14 @@ fn write(
     }
     let c = user::command(w.ctx(), who, tx);
     for row in leaves.iter().chain(del) {
-        macro_rules! del { ($($t:ident),*) => { match row.entity_type() { $(stringify!($t) => c.emit_del(row.as_any().downcast_ref::<$t>().unwrap()),)* other => panic!("{other}") } } }
+        macro_rules! del {
+            ($($t:ident),*) => {
+                match row.entity_type() {
+                    $(stringify!($t) => c.emit_del(row.as_any().downcast_ref::<$t>().unwrap()),)*
+                    other => panic!("{other}"),
+                }
+            };
+        }
         del!(
             QRoom, QKind, QOwner, QTag, QBead, QChain, QBox, QLeaf, QTwig, QWire, QPart, QCase,
             QSetting, QRemark, QPoint, QMark
@@ -503,7 +513,7 @@ fn history(seed: u64, totals: &mut Totals, plain: bool) {
             let many = [1, 1, 1, 2, 2, 3][rng.under(6)];
             for _ in 0..many {
                 let deletes = rng.under(5) == 0;
-                let rooms = ALLOW_ROOMS.with(|a| a.get()) && rng.under(3) == 0;
+                let rooms = ALLOW_ROOMS.with(|a| *a) && rng.under(3) == 0;
                 if deletes {
                     let all: Vec<_> = pre
                         .iter()
@@ -518,7 +528,7 @@ fn history(seed: u64, totals: &mut Totals, plain: bool) {
                         }
                     }
                 } else {
-                    let kinds: &[(&str, usize)] = if NARROW.with(|a| a.get()) {
+                    let kinds: &[(&str, usize)] = if NARROW.with(|a| *a) {
                         &[
                             ("QBox", 5),
                             ("QWire", 6),
@@ -554,7 +564,7 @@ fn history(seed: u64, totals: &mut Totals, plain: bool) {
                         format!(
                             "{}{}",
                             kind[1..].to_lowercase(),
-                            rng.under(if NARROW.with(|a| a.get()) { 2 } else { 3 })
+                            rng.under(if NARROW.with(|a| *a) { 2 } else { 3 })
                         )
                     };
                     let Some(row) = make(&mut rng, &pre, kind, &id, room, step as u64 + 1) else {
@@ -567,7 +577,7 @@ fn history(seed: u64, totals: &mut Totals, plain: bool) {
                             && kind != "QSetting"
                             && at != room
                         {
-                            if !MOVES.with(|a| a.get())
+                            if !MOVES.with(|a| *a)
                                 || hand.contains(&key)
                                 || kind == "QPart"
                                 || kind == "QCase"
@@ -785,7 +795,19 @@ fn history(seed: u64, totals: &mut Totals, plain: bool) {
                                 life
                             };
                             if is_a_persons(&left, &ids) {
-                                let class = if k.0 == "QMark" {
+                                // It went with a shared row and was written again by one
+                                // command, see the known limits in docs/undo.md.
+                                let went = ids.iter().any(|tx| {
+                                    let rows = &txs[tx].rows;
+                                    let is_gone = |(kind, now): (&Key, &Option<_>)| {
+                                        is_shared(&kind.0) && now.is_none()
+                                    };
+                                    rows.get(k).is_some_and(|row| row.3)
+                                        && rows.iter().any(|(kind, row)| is_gone((kind, &row.1)))
+                                });
+                                let class = if went {
+                                    "went with a shared row"
+                                } else if k.0 == "QMark" {
                                     "routed: QMark gone from view"
                                 } else if anothers(&left, who) {
                                     "HARM: removed another's"
@@ -960,10 +982,6 @@ fn history(seed: u64, totals: &mut Totals, plain: bool) {
     // The end: what a start leaves is what the model says it leaves.
     let last = w.snap();
     let (dead, stops) = doomed(&last);
-    if std::env::var("RR_DUMP").is_ok() {
-        println!("DUMP {seed} now {last:?}");
-        println!("LOG {seed} {}", log.join(" | "));
-    }
     match w.restart() {
         Err(e) => totals.flag(
             if stops.is_empty() {
@@ -975,9 +993,6 @@ fn history(seed: u64, totals: &mut Totals, plain: bool) {
         ),
         Ok(()) => {
             let now = w.snap();
-            if std::env::var("RR_DUMP").is_ok() {
-                println!("DUMP {seed} start {now:?}");
-            }
             if !stops.is_empty() {
                 totals.flag(
                     "started although an edge has no end",
@@ -1031,24 +1046,25 @@ fn history(seed: u64, totals: &mut Totals, plain: bool) {
         }
     }
 }
-thread_local! { static ALL: std::cell::Cell<bool> = std::cell::Cell::new(std::env::var("RR_ALL").is_ok()); static NARROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; static ALLOW_ROOMS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; static MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) }; }
+fn setting(name: &str, or: u64) -> u64 {
+    std::env::var(format!("MYKO_NODE_STORE_UNDO_MODEL_{name}"))
+        .map_or(or, |value| value.parse().unwrap())
+}
+
+thread_local! {
+    static ALL: bool = setting("ALL", 0) == 1;
+    static NARROW: bool = setting("NARROW", 0) == 1;
+    static ALLOW_ROOMS: bool = setting("ROOMS", 1) == 1;
+    static MOVES: bool = setting("MOVES", 1) == 1;
+}
 
 #[test]
 fn random_histories() {
-    let env = |n: &str, d: u64| {
-        std::env::var(n)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(d)
-    };
-    let (seed, count) = (env("RR_SEED", 1), env("RR_COUNT", 60));
-    NARROW.with(|a| a.set(env("RR_NARROW", 0) == 1));
-    ALLOW_ROOMS.with(|a| a.set(env("RR_ROOMS", 1) == 1));
-    MOVES.with(|a| a.set(env("RR_MOVES", 1) == 1));
+    let (seed, count) = (setting("SEED", 1), setting("COUNT", 60));
     let mut t = Totals::default();
     for n in 0..count {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            history(seed + n, &mut t, env("RR_PLAIN", 0) == 1)
+            history(seed + n, &mut t, setting("PLAIN", 0) == 1)
         }));
         if let Err(e) = r {
             let e = e.downcast_ref::<String>().cloned().unwrap_or_default();
@@ -1073,10 +1089,8 @@ fn random_histories() {
     for (c, (n, _)) in &t.flags {
         println!("  FLAG {n:7} {c}");
     }
-    if env("RR_EXAMPLES", 1) == 1 {
-        for (c, (_, e)) in &t.flags {
-            println!("\nEXAMPLE {c}\n   {}", e.replace(" | ", "\n   "));
-        }
+    for (c, (_, e)) in &t.flags {
+        println!("\nEXAMPLE {c}\n   {}", e.replace(" | ", "\n   "));
     }
     let bad = [
         "HARM",

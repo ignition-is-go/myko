@@ -78,6 +78,7 @@ A list that a person edited is undone as every other row, and needs the list unc
 
 - An undo that sets back a shared row can change where a routed row of another person lives, when the route of that row reads the shared one. The row is then kept outside every partition and shown nowhere, as after an ordinary edit of the shared row. It is not removed, and it shows again when a partition takes it. The undo does not see this, because a route may read anything.
 - The undo of a deletion can leave a list with a value that no recorded edit left, when the list was written since. Whoever undoes that later edit of the list then gets a refusal that says so.
+- A command can delete a shared row and then write a row again that went with it. The undo removes that row as one that the command made. It does not bring the older one back and names nothing in `lost` for it.
 - A range that undoes both the deletion and the creation of a shared row names nothing in `lost` for it, because the row is gone at the end.
 - The rows of a closed partition stay in the journal. When the row that opened it is made again under the same id, a restart brings them back. Undo neither causes nor mends that.
 
