@@ -1,0 +1,22 @@
+¶ditem©dbodyyâ## What happens
+
+When an owned row is removed, the owner's list is shortened in memory and the shorter list is never stored. After a restart the owner lists a row that does not exist.
+
+Steps: an owner `b` with `#[owns_many]` lists `a1` and `a2`. Delete `a1`. Restart. `b` lists `a1` again.
+
+## Evidence
+
+- Reproduced on feat/federation at a2004b1b, on Postgres and on the journal store.
+- Not run on `main`. The cause is there (read from code at 3a8b76e8a).
+
+## Cause
+
+`Origin::should_produce` in `libs/myko/core/src/server/context.rs:152` is false for `RelationshipFixup`, since 2eb218016. `relationship_manager.rs:1639` writes the shortened list with that origin, so the store is never told.
+
+## Suggested fix
+
+A fixup that changes a stored row is stored. Then a start finds nothing to repair.
+
+## Done when
+
+The steps above are a test with a restart on Postgres, and the owner lists only `a2` after it.gcreatedx2026-12-28T20:00:27.248858ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx 009fe06a52b740c8b02a2400d6592092flabelsÅcbughprioritybP1iprojectIdx de9416570df4447d8687b0103b13ae27etitlexDowns_many: a removed row is back in its owner's list after a restartjchangeTypecSEThitemTypedTaskicreatedAtx2026-12-28T20:00:27.249000Zbtxx$dca2a647-3f9d-4fc2-a2c7-ced8e101a38ehsourceIdgmalcolm
