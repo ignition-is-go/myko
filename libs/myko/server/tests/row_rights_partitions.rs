@@ -520,3 +520,81 @@ fn a_row_that_leaves_and_comes_is_a_step_in_each_partition() {
     // Nobody's rights depend on the seat itself.
     assert_eq!(steps(&|| sit("there")), 2 * one);
 }
+
+/// The notes that `reader` is given of `partition` when it asks now.
+fn asked(partition: &MykoServerContext, reader: &ReportContext) -> Vec<String> {
+    partition.in_domain(|| {
+        let rows = reader.query_map_untyped(GetAllRpNotes {}).snapshot();
+        let mut ids: Vec<_> = rows.iter().map(|(id, _)| id.to_string()).collect();
+        ids.sort();
+        ids
+    })
+}
+
+/// The open answers of a partition are behind while it delivers something
+/// else, though nothing is on its way at the shared rows. Who asks for the
+/// same is not given one of them, from outside and from within the delivery.
+#[test]
+fn an_answer_of_a_partition_that_is_behind_is_given_to_nobody_else() {
+    let schema = PartitionSchema::new().lifecycle::<RpRoom>();
+    let server = MykoServer::builder().with_partitions(schema).build();
+    let ctx = server.ctx();
+    for n in 0..2 {
+        let id = format!("p{n}").into();
+        ctx.set(&RpProject { id }).expect("project");
+        ctx.set(&folder(n, n)).expect("folder");
+    }
+    ctx.set(&RpRoom { id: "room".into() }).expect("room");
+    ctx.settle();
+    let partition = ctx
+        .partition(&PartitionKey::new("room"))
+        .expect("partition");
+    let note = |id: &str, folder: usize| RpNote {
+        id: id.into(),
+        room: "room".into(),
+        folder_id: format!("f{folder}").into(),
+        text: String::new(),
+    };
+    for id in ["a", "b"] {
+        ctx.set(&note(id, 0)).expect("note");
+    }
+    ctx.settle();
+    let reader = context(&partition, "r", &BTreeSet::from(["p0".to_owned()]));
+    let held = partition.in_domain(|| reader.query_map_untyped(GetAllRpNotes {}));
+    assert_eq!(asked(&partition, &reader), ["a", "b"]);
+
+    // Comes to a note `busy`, asks within the delivery and stays there.
+    let (reached, at) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let (inside, who) = (partition.clone(), reader.clone());
+    let notes = partition.registry.get_or_create("RpNote");
+    let _busy = notes.subscribe_diffs(move |diff| {
+        if matches!(diff, MapDiff::Insert { key, .. } if &**key == "busy") {
+            let wait = wait.lock().expect("wait");
+            let _ = reached.send(Vec::new());
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(60));
+            let _ = reached.send(asked(&inside, &who));
+        }
+    });
+    let limit = std::time::Duration::from_secs(20);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            ctx.set(&note("busy", 1)).expect("note");
+            ctx.settle();
+        });
+        at.recv_timeout(limit).expect("the delivery");
+        let go = go;
+        ctx.set(&note("a", 1)).expect("note");
+        assert!(
+            held.contains_key(&Arc::from("a")),
+            "the change was delivered"
+        );
+        assert_eq!(asked(&partition, &reader), ["b"]);
+        go.send(()).expect("go");
+        assert_eq!(at.recv_timeout(limit).expect("the answer"), ["b"]);
+    });
+    ctx.settle();
+    assert!(!held.contains_key(&Arc::from("a")));
+    assert_eq!(asked(&partition, &reader), ["b"]);
+}

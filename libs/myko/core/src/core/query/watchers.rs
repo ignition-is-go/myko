@@ -451,3 +451,7 @@ impl Drop for Reader {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "watchers_tests.rs"]
+mod tests;

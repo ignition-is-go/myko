@@ -16,7 +16,11 @@ mod row_rights_model;
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Barrier, Condvar, Mutex, Weak, mpsc},
+    sync::{
+        Arc, Barrier, Condvar, Mutex, Weak,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -335,7 +339,14 @@ static AT: (Mutex<(bool, bool)>, Condvar) = (Mutex::new((false, false)), Condvar
 /// Its rule fails for a slip with the text `fail`.
 const FAILING: &str = "failing";
 
+/// How often the rule ran for the reader [`COUNTED`].
+static RAN: AtomicUsize = AtomicUsize::new(0);
+const COUNTED: &str = "counted";
+
 fn slip_rule(row: &ShSlip, _: EntityAction, who: &Who) -> bool {
+    if &*who.principal == COUNTED {
+        RAN.fetch_add(1, Ordering::SeqCst);
+    }
     assert!(
         &*who.principal != FAILING || row.text != "fail",
         "the rule failed"
@@ -563,4 +574,30 @@ fn an_answer_that_keeps_a_row_is_told_when_the_store_replaces_all() {
         !answer.contains_key(&id),
         "the row is locked and still told"
     );
+}
+
+/// Many answers of one reader hold the same row. Its rule runs once for a
+/// change of it, and not once for each.
+#[test]
+fn a_rule_runs_once_for_all_answers_of_a_reader() {
+    let _alone = alone();
+    let (_server, ctx) = world();
+    ctx.set(&slip("a", "0")).unwrap();
+    Domain::root().flush();
+    let reader = reads_slips(&ctx, COUNTED, &["t0"]);
+    let answers: Vec<_> = (0..10)
+        .map(|n| {
+            reader.query_map_untyped(GetShSlipsByIds {
+                ids: vec!["a".into(), format!("none-{n}").as_str().into()],
+            })
+        })
+        .collect();
+    Domain::root().flush();
+    RAN.store(0, Ordering::SeqCst);
+    ctx.set(&slip("a", "1")).unwrap();
+    Domain::root().flush();
+    for answer in &answers {
+        assert_eq!(answer.snapshot()[0].1.to_value()["text"], "1");
+    }
+    assert_eq!(RAN.load(Ordering::SeqCst), 1);
 }
