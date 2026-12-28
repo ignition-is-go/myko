@@ -26,6 +26,7 @@
 
 mod entity_store;
 pub mod hooks;
+pub mod order;
 mod registry;
 mod steps;
 pub(crate) mod transactions;

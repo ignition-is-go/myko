@@ -137,6 +137,7 @@ impl PendingWrites {
 
     /// Block until every write is applied.
     pub fn wait(&self) {
+        crate::store::order::wait(crate::store::order::Place::Room);
         for latch in &self.latches {
             let mut waiters = latch.waiters.lock();
             while waiters.is_some() {

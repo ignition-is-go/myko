@@ -627,7 +627,9 @@ impl MykoServerContext {
         };
         let held = self.registry.coordinate_exclusive(|| {
             // One who holds it can be waiting for a gate held here.
-            let _topology = partitions.topology.try_lock()?;
+            let _topology = partitions
+                .topology
+                .try_hold(parking_lot::ReentrantMutex::try_lock)?;
             let mut open: Vec<_> = if reads.every {
                 partitions.all()
             } else {
@@ -641,8 +643,7 @@ impl MykoServerContext {
                     .routed
                     .iter()
                     .filter_map(|kind| partitions.placements.get(kind))
-                    .flat_map(|placements| placements.stripes.iter())
-                    .map(parking_lot::ReentrantMutex::lock)
+                    .map(super::Placements::lock_all)
                     .collect();
                 // With every partition held, nothing can arrive in one.
                 let _arrivals =
@@ -651,7 +652,7 @@ impl MykoServerContext {
             }))
         });
         if held.is_none() {
-            drop(partitions.topology.lock());
+            drop(partitions.topology.take(parking_lot::ReentrantMutex::lock));
         }
         held
     }
@@ -674,7 +675,7 @@ mod tests {
         let (locks, is_locked) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let _topology = partitions.topology.lock();
+                let _topology = partitions.topology.take(parking_lot::ReentrantMutex::lock);
                 assert!(locks.send(()).is_ok());
                 std::thread::sleep(std::time::Duration::from_millis(100));
             });
@@ -682,7 +683,12 @@ mod tests {
             let ran = root.hold(&Reads::default(), || ());
             assert!(ran.is_none(), "it ran while a partition was changing");
             // It came back once that was over.
-            assert!(partitions.topology.try_lock().is_some());
+            assert!(
+                partitions
+                    .topology
+                    .try_hold(parking_lot::ReentrantMutex::try_lock)
+                    .is_some()
+            );
         });
         assert!(root.hold(&Reads::default(), || ()).is_some());
     }

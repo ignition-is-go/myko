@@ -11,7 +11,7 @@ use std::{
 
 use super::{
     Arc, BTreeMap, EdgeApplyMode, Item, MEventType, Mutex, Opened, Ordering, Origin, Partition,
-    PartitionKey, Partitions, Placement, Queued, Route,
+    PartitionKey, Partitions, Placement, Queued, ReentrantMutex, Route, RwLock,
 };
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -161,7 +161,7 @@ impl Partitions {
     }
 
     fn stop_failed_services(&self, old: &Arc<Partition>) -> bool {
-        let Some(topology) = self.topology.try_lock() else {
+        let Some(topology) = self.topology.try_hold(ReentrantMutex::try_lock) else {
             return false;
         };
         if !self
@@ -170,7 +170,7 @@ impl Partitions {
         {
             return false;
         }
-        let Some(admitting) = old.admitting.try_write() else {
+        let Some(admitting) = old.admitting.try_hold(RwLock::try_write) else {
             return false;
         };
         let services = std::mem::take(&mut *old.services.lock());
@@ -189,7 +189,7 @@ impl Partitions {
             return;
         }
 
-        let Some(topology) = self.topology.try_lock() else {
+        let Some(topology) = self.topology.try_hold(ReentrantMutex::try_lock) else {
             return;
         };
         if !self
@@ -200,14 +200,12 @@ impl Partitions {
         }
         let mut stripes = Vec::new();
         for placements in self.placements.values() {
-            for stripe in &placements.stripes {
-                let Some(guard) = stripe.try_lock() else {
-                    return;
-                };
-                stripes.push(guard);
-            }
+            let Some(held) = placements.try_lock_all() else {
+                return;
+            };
+            stripes.push(held);
         }
-        let Some(mut admitting) = old.admitting.try_write() else {
+        let Some(mut admitting) = old.admitting.try_hold(RwLock::try_write) else {
             return;
         };
         let attempt = {
@@ -279,8 +277,8 @@ impl Partitions {
         tracing::info!(partition = %old.key, attempt, "partition rebuilt after crash");
         let old = Arc::clone(old);
         crate::core::off_wave::off_wave(move || {
-            old.waiting.lock().clear();
-            old.sequencer.state.lock().queue.clear();
+            old.waiting.take(Mutex::lock).clear();
+            old.sequencer.state.take(Mutex::lock).queue.clear();
         });
     }
 

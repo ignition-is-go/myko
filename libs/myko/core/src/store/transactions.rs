@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use super::order::{self, Ordered, Place};
 use crate::server::{HistoryEntityKey, OperationProvenance};
 
 thread_local! {
@@ -18,9 +19,8 @@ thread_local! {
     static PUT_OFF: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
 }
 
-#[derive(Default)]
 pub struct TransactionCoordinator {
-    gate: RwLock<()>,
+    gate: Ordered<RwLock<()>>,
     history_enabled: Arc<AtomicBool>,
     active: Arc<Mutex<HashMap<Arc<str>, Activity>>>,
     watches: Arc<Watches>,
@@ -148,13 +148,16 @@ impl Drop for GateHeld {
 }
 
 /// Runs what a thread put off while it held an access gate, once its first
-/// hold has ended. A hold that ends by a panic runs none of it.
+/// hold has ended. It was admitted, so a hold that ends by a panic runs it
+/// too, and the first panic goes on.
 struct PutOff;
 impl Drop for PutOff {
     fn drop(&mut self) {
-        let put_off = PUT_OFF.take();
-        if !std::thread::panicking() {
-            for work in put_off {
+        let is_unwinding = std::thread::panicking();
+        for work in PUT_OFF.take() {
+            if is_unwinding {
+                drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
+            } else {
                 work();
             }
         }
@@ -177,11 +180,19 @@ impl Drop for PutOff {
 /// [`StoreRegistry::hold_rows`](super::StoreRegistry::hold_rows).
 ///
 /// So a wait comes before the gate is taken or after it is given back:
-/// [`Self::after`] keeps it until then. [`Self::assert_not_held`] stands
-/// where the server waits.
-#[derive(Default)]
+/// [`Self::after`] keeps it until then. Each wait has its place before the
+/// gate in the [order](super::order), which stops a debug build that waits
+/// under it.
 pub struct AccessGate {
-    gate: RwLock<()>,
+    gate: Ordered<RwLock<()>>,
+}
+
+impl Default for AccessGate {
+    fn default() -> Self {
+        Self {
+            gate: Ordered::new(Place::AccessGate, RwLock::default()),
+        }
+    }
 }
 
 impl AccessGate {
@@ -204,19 +215,17 @@ impl AccessGate {
         // Declared before the batch, so it runs what was put off once the
         // batch has closed.
         let _put_off = (!Self::held()).then_some(PutOff);
-        hyphae::batch(|| {
+        order::batch(|| {
             let _write;
             let _read;
             if exclusive {
                 _write = self
                     .gate
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .take(|gate| gate.write().unwrap_or_else(PoisonError::into_inner));
             } else {
                 _read = self
                     .gate
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .take(|gate| gate.read().unwrap_or_else(PoisonError::into_inner));
             }
             HELD.with(|held| held.borrow_mut().push(key));
             let _held = (Held(key), GateHeld::enter());
@@ -239,14 +248,16 @@ impl AccessGate {
             work();
         }
     }
+}
 
-    /// Stops a debug build that is about to do `what`, which waits for
-    /// another thread, while this thread holds an access gate.
-    pub(crate) fn assert_not_held(what: &str) {
-        debug_assert!(
-            !Self::held(),
-            "a thread that holds the access gate must not {what}"
-        );
+impl Default for TransactionCoordinator {
+    fn default() -> Self {
+        Self {
+            gate: Ordered::new(Place::Transactions, RwLock::default()),
+            history_enabled: Arc::default(),
+            active: Arc::default(),
+            watches: Arc::default(),
+        }
     }
 }
 
@@ -256,7 +267,7 @@ impl TransactionCoordinator {
     /// and in every partition, so all of them know the same commands.
     pub(crate) fn beside(root: &Self) -> Self {
         Self {
-            gate: RwLock::default(),
+            gate: Ordered::new(Place::PartitionTransactions, RwLock::default()),
             history_enabled: Arc::clone(&root.history_enabled),
             active: Arc::clone(&root.active),
             watches: Arc::clone(&root.watches),
@@ -287,20 +298,18 @@ impl TransactionCoordinator {
             return action();
         }
         // Release authority before the reactive batch drains callbacks.
-        hyphae::batch(|| {
+        order::batch(|| {
             if exclusive {
                 let _guard = self
                     .gate
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .take(|gate| gate.write().unwrap_or_else(PoisonError::into_inner));
                 HELD.with(|held| held.borrow_mut().push(key));
                 let _held = Held(key);
                 action()
             } else {
                 let _guard = self
                     .gate
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .take(|gate| gate.read().unwrap_or_else(PoisonError::into_inner));
                 HELD.with(|held| held.borrow_mut().push(key));
                 let _held = Held(key);
                 action()
@@ -315,17 +324,17 @@ impl TransactionCoordinator {
         action: impl FnOnce() -> T,
     ) -> T {
         // Release authority before the reactive batch drains callbacks.
-        hyphae::batch(|| {
+        order::batch(|| {
             let _gates: Vec<_> = coordinators
-                .filter_map(|coordinator| {
+                .enumerate()
+                .filter_map(|(nth, coordinator)| {
                     let key = std::ptr::from_ref(coordinator).addr();
                     if HELD.with(|held| held.borrow().contains(&key)) {
                         return None;
                     }
-                    let gate = coordinator
-                        .gate
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let gate = coordinator.gate.take_nth(nth.saturating_add(1), |gate| {
+                        gate.write().unwrap_or_else(PoisonError::into_inner)
+                    });
                     HELD.with(|held| held.borrow_mut().push(key));
                     Some((Held(key), gate))
                 })

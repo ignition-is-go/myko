@@ -22,7 +22,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use super::{StoreRegistry, hooks};
+use super::{
+    StoreRegistry, hooks,
+    order::{Kept, Ordered, Place},
+};
 use crate::{
     core::item::AnyItem,
     relationship::{AccessTree, FkExtractor, Placed, RowLookup},
@@ -36,15 +39,24 @@ const BEGUN: u64 = 1 << 20;
 const TRIES: usize = 4;
 
 /// The steps of one server. A partition's registry uses root's.
-#[derive(Default)]
 pub struct Steps {
     /// Shared by a writer while it stores, exclusive for a reader that has
     /// tried often enough.
-    lock: parking_lot::RwLock<()>,
+    lock: Ordered<parking_lot::RwLock<()>>,
     /// The count of steps begun, and of those being stored now.
     state: AtomicU64,
     /// Counts the changes of what a policy is made of.
     policy: AtomicU64,
+}
+
+impl Default for Steps {
+    fn default() -> Self {
+        Self {
+            lock: Ordered::new(Place::Step, parking_lot::RwLock::default()),
+            state: AtomicU64::default(),
+            policy: AtomicU64::default(),
+        }
+    }
 }
 
 impl Steps {
@@ -60,7 +72,7 @@ impl Steps {
 /// Held while the rows of one step go into the stores.
 struct Step<'a> {
     steps: &'a Steps,
-    _storing: parking_lot::RwLockReadGuard<'a, ()>,
+    _storing: Kept<parking_lot::RwLockReadGuard<'a, ()>>,
 }
 
 impl Drop for Step<'_> {
@@ -199,7 +211,7 @@ impl StoreRegistry {
             return None;
         }
         let steps = self.steps();
-        let storing = steps.lock.read();
+        let storing = steps.lock.take(parking_lot::RwLock::read);
         steps.state.fetch_add(BEGUN | 1, Ordering::SeqCst);
         #[cfg(debug_assertions)]
         STORING_HERE.with(|depth| depth.set(depth.get().saturating_add(1)));
@@ -251,7 +263,7 @@ impl StoreRegistry {
     /// once. Writers wait for it, so it is the last resort of a read.
     pub fn whole_alone<R>(&self, read: impl FnOnce(&Whole<'_>) -> R) -> R {
         let steps = self.steps();
-        let _between = steps.lock.write();
+        let _between = steps.lock.take(parking_lot::RwLock::write);
         read(&Whole {
             registry: self,
             stamp: steps.state.load(Ordering::SeqCst),

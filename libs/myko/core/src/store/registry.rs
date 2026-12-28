@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use dashmap::DashMap;
 
-use super::EntityStore;
+use super::{
+    EntityStore,
+    order::{Kept, Ordered, Place},
+};
 
 /// Central registry holding all entity stores.
 ///
@@ -50,9 +53,9 @@ pub struct StoreRegistry {
     /// The relationship index over the stores this registry owns.
     relations: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// Read through [`Self::hold_rows`]: a partition registry uses root's.
-    rows: Box<[std::sync::Mutex<()>]>,
+    rows: Box<[Ordered<std::sync::Mutex<()>>]>,
     /// Read through [`Self::arrival`]: a partition registry uses root's.
-    arrivals: parking_lot::RwLock<()>,
+    arrivals: Ordered<parking_lot::RwLock<()>>,
     /// Set on a root registry whose rows peers write too.
     peers_write: std::sync::atomic::AtomicBool,
     /// Read through [`Self::unloaded`]: a partition registry uses root's.
@@ -83,7 +86,7 @@ thread_local! {
 /// See [`StoreRegistry::keep_arrivals`].
 #[must_use = "rows arrive again when this is dropped"]
 pub struct ArrivalsKept<'a> {
-    _guard: parking_lot::RwLockWriteGuard<'a, ()>,
+    _guard: Kept<parking_lot::RwLockWriteGuard<'a, ()>>,
 }
 
 impl Drop for ArrivalsKept<'_> {
@@ -95,7 +98,7 @@ impl Drop for ArrivalsKept<'_> {
 /// Rows that nobody else changes meanwhile, see [`StoreRegistry::hold_rows`].
 #[must_use = "the rows are let go when this is dropped"]
 pub struct RowsHeld<'a> {
-    _guards: Vec<std::sync::MutexGuard<'a, ()>>,
+    _guards: Vec<Kept<std::sync::MutexGuard<'a, ()>>>,
 }
 
 impl Drop for RowsHeld<'_> {
@@ -186,8 +189,10 @@ impl StoreRegistry {
             stores: DashMap::with_hasher(ahash::RandomState::new()),
             indexes: DashMap::with_hasher(ahash::RandomState::new()),
             relations: std::sync::OnceLock::new(),
-            rows: (0..256).map(|_| std::sync::Mutex::default()).collect(),
-            arrivals: parking_lot::RwLock::default(),
+            rows: (0..256)
+                .map(|_| Ordered::new(Place::Rows, std::sync::Mutex::default()))
+                .collect(),
+            arrivals: Ordered::new(Place::Arrivals, parking_lot::RwLock::default()),
             peers_write: std::sync::atomic::AtomicBool::new(false),
             unloaded: Arc::default(),
         }
@@ -313,6 +318,11 @@ impl StoreRegistry {
             .map_or(&self.access, |partition| partition.root.access_gate())
     }
 
+    /// Whether this is the registry of one partition.
+    pub(crate) const fn is_of_partition(&self) -> bool {
+        self.partition.is_some()
+    }
+
     /// The root registry, on the registry of one partition.
     pub(super) fn root(&self) -> Option<&Arc<Self>> {
         self.partition.as_ref().map(|partition| &partition.root)
@@ -366,42 +376,32 @@ impl StoreRegistry {
     ///
     /// # The order of locks
     ///
-    /// This is the one list of them. A write takes them in this order and
-    /// never the other way round. One that it does not need is left out.
+    /// [`Place`] is the one list of them, and of the waits. A write takes them
+    /// in that order and never the other way round. One that it does not need
+    /// is left out.
     ///
-    /// 1. The access gate.
-    /// 2. The transaction gate of the registry.
-    /// 3. The graph authority.
-    /// 4. The topology of the partitions, when a shared write opens or closes
-    ///    one or moves rows between them.
-    /// 5. The stripes of routed rows, by rising index.
-    /// 6. The arrivals of [`Self::arrival`], when a row is new in a partition.
-    /// 7. The rows of this, by rising index. Every partition uses root's.
-    /// 8. What is short and calls nothing else: the writes on their way to a
-    ///    partition, its queue, and what the store locks to give a write its
-    ///    place. None of them waits for the disk.
-    /// 9. The step of [`Self::step`], shared, around the calls that change the
-    ///    stores and around nothing else. Only a write that stores a type which
-    ///    row rights or a policy depend on takes it.
+    /// A partition has a transaction gate and a graph authority of its own.
+    /// Whether it still admits writes is read anywhere before the rows. Only a
+    /// close waits for those readers, and it holds nothing after the topology.
     ///
-    /// A partition has a 2 and a 3 of its own. Whether it still admits writes
-    /// is read anywhere before 6. Only a close waits for those readers, and it
-    /// holds nothing after 4.
-    ///
-    /// An undo takes 1 and the 2 of root alone, tries 4, and then takes the 2
-    /// of each partition that it reads, by key, 5 and 6, see
+    /// An undo takes the access gate and the transaction gate of root alone,
+    /// tries the topology, and then takes the transaction gate of each
+    /// partition that it reads, by key, the stripes and the arrivals, see
     /// `partition/held.rs`. It holds them until it has written. Its writes take
-    /// 3, 7 and 9 after that, and no second 6. Nobody else can hold a 3 then and
-    /// wait for the undo, since whoever has a 3 has the 2 before it.
+    /// an authority, the rows and the step after that, and no second arrival.
+    /// Nobody else can hold an authority then and wait for the undo, since
+    /// whoever has one has the transaction gate before it.
     ///
-    /// A peer's row takes 1, 2, 3, 7 and 9. It has no place in the order of the
-    /// store. A write that comes late to a partition changes nothing there, so
-    /// it takes no 9 and is no step for a reader.
+    /// A peer's row takes the access gate, the transaction gate, the authority,
+    /// the rows and the step. It has no place in the order of the store. A
+    /// write that comes late to a partition changes nothing there, so it takes
+    /// no step and is no step for a reader.
     ///
-    /// A reader of whole steps ([`Self::whole`]) takes 9 alone and exclusive,
-    /// and only after it has tried without a lock. It holds at most the state
-    /// of one answer and one index of places, which no write takes. Under 9 it
-    /// reads the stores and calls nothing that waits for 1 to 8.
+    /// A reader of whole steps ([`Self::whole`]) takes the step alone and
+    /// exclusive, and only after it has tried without a lock. It holds at most
+    /// the state of one answer and one index of places, which no write takes.
+    /// Under the step it reads the stores and calls nothing that waits for a
+    /// place before it.
     pub(crate) fn hold_rows<'a>(
         &self,
         rows: impl Iterator<Item = &'a Arc<dyn crate::item::AnyItem>>,
@@ -437,10 +437,12 @@ impl StoreRegistry {
         Self::assert_none_held("hold more rows");
         let guards = locks
             .into_iter()
-            .filter_map(|index| self.rows.get(index))
-            .map(|lock| {
-                lock.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .filter_map(|index| Some((index, self.rows.get(index)?)))
+            .map(|(index, lock)| {
+                lock.take_nth(index, |lock| {
+                    lock.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                })
             })
             .collect();
         ROWS_HELD.set(true);
@@ -451,13 +453,13 @@ impl StoreRegistry {
     /// the store has the write and memory shows it. A row that moves from one
     /// partition to another comes this way. The thread that keeps the arrivals
     /// needs none: an undo can open a partition, and rows land there.
-    pub(crate) fn arrival(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+    pub(crate) fn arrival(&self) -> Option<Kept<parking_lot::RwLockReadGuard<'_, ()>>> {
         if let Some(partition) = &self.partition {
             return partition.root.arrival();
         }
         Self::assert_none_held("wait for an undo");
         let is_kept_here = KEEPS_ARRIVALS.get() == std::ptr::from_ref(self).addr();
-        (!is_kept_here).then(|| self.arrivals.read_recursive())
+        (!is_kept_here).then(|| self.arrivals.take(parking_lot::RwLock::read_recursive))
     }
 
     /// Keeps every row from arriving in a partition. An undo that puts a row
@@ -467,7 +469,7 @@ impl StoreRegistry {
         if let Some(partition) = &self.partition {
             return partition.root.keep_arrivals();
         }
-        let guard = self.arrivals.write();
+        let guard = self.arrivals.take(parking_lot::RwLock::write);
         KEEPS_ARRIVALS.set(std::ptr::from_ref(self).addr());
         ArrivalsKept { _guard: guard }
     }

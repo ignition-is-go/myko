@@ -545,7 +545,7 @@ struct Made {
 /// What a write holds, see [`MykoServerContext::hold_replacement`].
 struct Held<'a> {
     _rows: Option<crate::store::RowsHeld<'a>>,
-    _arrival: Option<parking_lot::RwLockReadGuard<'a, ()>>,
+    _arrival: Option<crate::store::order::Kept<parking_lot::RwLockReadGuard<'a, ()>>>,
 }
 
 /// Whether a peer's row is shown, asked with its change and the row that

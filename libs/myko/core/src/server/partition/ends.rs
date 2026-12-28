@@ -8,6 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use parking_lot::RwLock;
+
 use super::{
     Arc, Arrival, Domain, EdgeApplyMode, Item, LiveRows, MEventType, Origin, Partition,
     PartitionKey, Partitions, PersistError, Route,
@@ -152,7 +154,7 @@ impl Partition {
     /// written here since stays.
     fn depart(self: &Arc<Self>, row: Item) {
         let ticket = self.ctx.registry.with_mutation(|| {
-            let admitting = self.admitting.read_recursive();
+            let admitting = self.admitting.hold(RwLock::read_recursive);
             let _held = self.ctx.registry.hold_row(row.entity_type(), &row.id());
             let newest = self.admitted(&row);
             if !*admitting || newest.is_none_or(|newest| !Arc::ptr_eq(&newest, &row)) {
@@ -251,7 +253,7 @@ impl Partitions {
                 continue;
             }
             // Held while the job is queued: a close finds it queued.
-            let admitting = partition.admitting.read_recursive();
+            let admitting = partition.admitting.hold(RwLock::read_recursive);
             if !*admitting {
                 continue;
             }

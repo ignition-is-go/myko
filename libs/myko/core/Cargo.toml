@@ -151,6 +151,10 @@ codegen-ts = [
 # always-on and NOT gated by this feature, so external tooling can follow the
 # work without turning anything on.
 profiling = ["hyphae/profiling"]
+# Keeps the places that each thread holds and panics on one taken out of
+# order, in a release build too. A debug build always does. See
+# `store/order.rs`.
+order-check = []
 # Filterable support for ordered_float::OrderedFloat<f32>/<f64> entity fields.
 # The TypeScript adapter is enabled by `codegen-ts`, not this feature.
 ordered-float = ["dep:ordered-float"]

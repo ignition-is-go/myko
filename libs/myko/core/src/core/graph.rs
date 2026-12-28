@@ -26,7 +26,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::item::{AnyItem, Eventable};
-use crate::common::with_id::WithTypedId;
+use crate::{
+    common::with_id::WithTypedId,
+    store::order::{Kept, Ordered, Place},
+};
 
 /// A stable, serializable reference to any registered Myko item.
 #[derive(Clone, Debug, Hash, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize, crate::TS)]
@@ -2245,7 +2248,7 @@ pub struct GraphIndex {
     categories: HashMap<&'static str, HashSet<&'static str>>,
     registry: Arc<crate::store::StoreRegistry>,
     state: RwLock<GraphState>,
-    authority: Mutex<()>,
+    authority: Ordered<Mutex<()>>,
     watch_router: Arc<GraphWatchRouter>,
     plan_counters: HashMap<(&'static str, EndPosition), Arc<GraphPlanCounters>>,
 }
@@ -2320,6 +2323,11 @@ impl GraphIndex {
                 })
             })
             .collect();
+        let authority = if registry.is_of_partition() {
+            Place::PartitionAuthority
+        } else {
+            Place::Authority
+        };
         Some(Self {
             registrations,
             apply_modes: RwLock::new(HashMap::new()),
@@ -2327,16 +2335,19 @@ impl GraphIndex {
             categories,
             registry,
             state: RwLock::new(GraphState::default()),
-            authority: Mutex::new(()),
+            authority: Ordered::new(authority, Mutex::new(())),
             watch_router: Arc::new(GraphWatchRouter::default()),
             plan_counters,
         })
     }
 
-    pub(crate) fn lock_authority(&self) -> MutexGuard<'_, ()> {
-        self.authority
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    #[track_caller]
+    pub(crate) fn lock_authority(&self) -> Kept<MutexGuard<'_, ()>> {
+        self.authority.take(|authority| {
+            authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
     }
 
     #[must_use]

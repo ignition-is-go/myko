@@ -151,7 +151,11 @@ use crate::{
     core::item::{AnyItem, Eventable},
     graph::EdgeApplyMode,
     request::RequestContext,
-    store::{StoreRegistry, transactions::AccessGate},
+    store::{
+        StoreRegistry,
+        order::{self, Kept, Ordered, Place},
+        transactions::AccessGate,
+    },
     wire::MEventType,
 };
 
@@ -778,18 +782,24 @@ struct Placements {
     dependents: DashMap<Arc<str>, HashSet<Arc<str>>, ahash::RandomState>,
     /// A write of a row and a move of that row hold the row's stripe. A
     /// reversal holds all of them, and writes and moves rows meanwhile.
-    stripes: Vec<ReentrantMutex<()>>,
+    stripes: Vec<Ordered<ReentrantMutex<()>>>,
+    /// The number of the first stripe among those of all routed types, which
+    /// are taken by rising number.
+    first: usize,
     hasher: ahash::RandomState,
     rows: DashMap<Arc<str>, Placement, ahash::RandomState>,
 }
 
 impl Placements {
-    fn new(resolve: Resolve, dependencies: Option<Dependencies>) -> Self {
+    fn new(resolve: Resolve, dependencies: Option<Dependencies>, first: usize) -> Self {
         Self {
+            first,
             resolve,
             dependencies,
             dependents: DashMap::with_hasher(ahash::RandomState::new()),
-            stripes: (0..STRIPES).map(|_| ReentrantMutex::new(())).collect(),
+            stripes: (0..STRIPES)
+                .map(|_| Ordered::new(Place::Stripes, ReentrantMutex::new(())))
+                .collect(),
             hasher: ahash::RandomState::new(),
             rows: DashMap::with_hasher(ahash::RandomState::new()),
         }
@@ -799,15 +809,35 @@ impl Placements {
     fn lock<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a Arc<str>>,
-    ) -> Vec<ReentrantMutexGuard<'_, ()>> {
+    ) -> Vec<Kept<ReentrantMutexGuard<'_, ()>>> {
         let stripes: BTreeSet<usize> = ids
             .into_iter()
             .map(|id| usize::try_from(self.hasher.hash_one(id) % STRIPES).unwrap_or(0))
             .collect();
         stripes
             .into_iter()
-            .filter_map(|stripe| self.stripes.get(stripe))
-            .map(ReentrantMutex::lock)
+            .filter_map(|nth| Some((nth, self.stripes.get(nth)?)))
+            .map(|(nth, stripe)| {
+                stripe.take_nth(self.first.saturating_add(nth), ReentrantMutex::lock)
+            })
+            .collect()
+    }
+
+    /// Lock every stripe, as [`Self::lock`] does.
+    fn lock_all(&self) -> Vec<Kept<ReentrantMutexGuard<'_, ()>>> {
+        let stripes = self.stripes.iter().enumerate();
+        stripes
+            .map(|(nth, stripe)| {
+                stripe.take_nth(self.first.saturating_add(nth), ReentrantMutex::lock)
+            })
+            .collect()
+    }
+
+    /// [`Self::lock_all`] without waiting. `None` when one is held.
+    fn try_lock_all(&self) -> Option<Vec<Kept<ReentrantMutexGuard<'_, ()>>>> {
+        let stripes = self.stripes.iter();
+        stripes
+            .map(|stripe| stripe.try_hold(ReentrantMutex::try_lock))
             .collect()
     }
 }
@@ -818,10 +848,18 @@ type Job = Box<dyn FnOnce() + Send>;
 /// order they were admitted. A job is queued while its rows' stripes are
 /// held, and run after they are released, so a wave a job runs can write the
 /// same rows again.
-#[derive(Default)]
 struct Sequencer {
-    state: Mutex<Sequence>,
+    state: Ordered<Mutex<Sequence>>,
     turn: Condvar,
+}
+
+impl Default for Sequencer {
+    fn default() -> Self {
+        Self {
+            state: Ordered::new(Place::Short, Mutex::default()),
+            turn: Condvar::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -836,7 +874,7 @@ struct Sequence {
 impl Sequencer {
     /// Queue `job` behind every job queued before it. Returns its ticket.
     fn queue(&self, job: Job) -> u64 {
-        let mut sequence = self.state.lock();
+        let mut sequence = self.state.take(Mutex::lock);
         sequence.queue.push_back(job);
         sequence.queued = sequence.queued.wrapping_add(1);
         sequence.queued
@@ -851,20 +889,25 @@ impl Sequencer {
     )]
     fn run_until(&self, ticket: u64) {
         let me = std::thread::current().id();
-        let mut sequence = self.state.lock();
+        let mut sequence = self.state.take(Mutex::lock);
         loop {
             if sequence.applied >= ticket || sequence.runner == Some(me) {
                 return;
             }
             if sequence.runner.is_some() {
-                AccessGate::assert_not_held("wait for the turn of a partition's queue");
-                self.turn.wait(&mut sequence);
+                sequence.let_go(|sequence| {
+                    order::wait(Place::Turn);
+                    self.turn.wait(sequence);
+                });
                 continue;
             }
             sequence.runner = Some(me);
             while let Some(job) = sequence.queue.pop_front() {
-                let ran = MutexGuard::unlocked(&mut sequence, || {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                let ran = sequence.let_go(|sequence| {
+                    MutexGuard::unlocked(sequence, || {
+                        let _turn = order::take(Place::Turn);
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    })
                 });
                 sequence.applied = sequence.applied.wrapping_add(1);
                 self.turn.notify_all();
@@ -927,9 +970,9 @@ pub(crate) struct Partition {
     ctx: MykoServerContext,
     /// `true` while the partition takes writes. A write holds it shared; the
     /// close takes it exclusively, so it sees every admitted write.
-    admitting: RwLock<bool>,
+    admitting: Ordered<RwLock<bool>>,
     /// Writes that follow a shared write, until root hands them over.
-    waiting: Arc<Mutex<VecDeque<Job>>>,
+    waiting: Arc<Ordered<Mutex<VecDeque<Job>>>>,
     /// Rows such a write admitted and this partition has not applied yet.
     /// Its context has them too.
     transit: Arc<Transit>,
@@ -986,7 +1029,10 @@ impl Partition {
             },
             is_partitioned.as_ref(),
         );
-        let waiting: Arc<Mutex<VecDeque<Job>>> = Arc::default();
+        let waiting = Arc::new(Ordered::new(
+            Place::Short,
+            Mutex::new(VecDeque::<Job>::new()),
+        ));
         let (courier, relay) = Domain::root().enter(|| {
             let courier = Cell::new(0_u64);
             let waiting = Arc::clone(&waiting);
@@ -994,7 +1040,7 @@ impl Partition {
             let relay = courier.subscribe(move |_| {
                 // Handed over under the lock, so a close that takes it sees
                 // each write either handed over or still waiting.
-                let mut writes = waiting.lock();
+                let mut writes = waiting.take(Mutex::lock);
                 for write in writes.drain(..) {
                     domain.hand_off(write);
                 }
@@ -1005,7 +1051,7 @@ impl Partition {
             key,
             domain,
             ctx,
-            admitting: RwLock::new(true),
+            admitting: Ordered::new(Place::Admitting, RwLock::new(true)),
             waiting,
             transit,
             courier,
@@ -1073,7 +1119,7 @@ impl Partition {
             }
             self.ctx.submit_local_when(items, change, origin, mode, || {
                 // Held until the write is applied: a close waits for it.
-                let admitting = self.admitting.read_recursive();
+                let admitting = self.admitting.hold(RwLock::read_recursive);
                 if !*admitting && !is_derived {
                     return Err(self.closed(entity_type));
                 }
@@ -1099,7 +1145,7 @@ impl Partition {
     /// Wait until every write admitted here before the call is applied.
     pub(crate) fn settle_all(&self) {
         StoreRegistry::assert_none_held("wait for a partition");
-        AccessGate::assert_not_held("wait for a partition");
+        order::wait(Place::Room);
         let sent = self.sent.load(Ordering::Acquire);
         self.domain.flush();
         self.applied.fetch_max(sent, Ordering::AcqRel);
@@ -1209,7 +1255,7 @@ impl Partition {
         mode: EdgeApplyMode,
         provenance: Option<OperationProvenance>,
     ) -> Result<u64, PersistError> {
-        let admitting = self.admitting.read_recursive();
+        let admitting = self.admitting.hold(RwLock::read_recursive);
         let entity_type = items.first().map_or("mutation", |item| item.entity_type());
         if !*admitting {
             drop(admitting);
@@ -1275,7 +1321,7 @@ impl Partition {
             Operation::within(operation, job);
             drop(applied);
         });
-        let mut waiting = self.waiting.lock();
+        let mut waiting = self.waiting.take(Mutex::lock);
         waiting.push_back(job);
         let ticket = self.queued.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         drop(waiting);
@@ -1286,7 +1332,7 @@ impl Partition {
     /// meanwhile runs on this thread, and can write.
     fn dispatch(&self, ticket: u64) {
         StoreRegistry::assert_none_held("run what root delivers");
-        hyphae::batch(|| self.courier.set(ticket));
+        order::batch(|| self.courier.set(ticket));
         // After it was asked. Whoever reads the number and then waits for the
         // partition waits for these jobs too.
         self.sent.fetch_max(ticket, Ordering::AcqRel);
@@ -1306,7 +1352,12 @@ impl Partition {
             if items.is_empty() {
                 return Ok(());
             }
-            self.ctx.submit_local(items, change, origin, mode)
+            // What the write derives can want the access gate, which comes
+            // before the gate of this partition.
+            let reaches = super::reaches_access(items.iter());
+            self.ctx.registry.access_gate().hold(false, reaches, || {
+                self.ctx.submit_local(items, change, origin, mode)
+            })
         });
         if let Err(error) = result {
             self.fail(error);
@@ -1526,7 +1577,7 @@ pub(crate) struct Partitions {
     placements: HashMap<&'static str, Placements>,
     /// Serializes opening, closing and re-routing, see [`Self::rearrange`]. A
     /// reversal holds it, and can open and close partitions itself.
-    topology: ReentrantMutex<()>,
+    topology: Ordered<ReentrantMutex<()>>,
     /// What a reversal that is being applied does in each partition, until
     /// it is queued there.
     reversing: Mutex<BTreeMap<PartitionKey, Job>>,
@@ -1612,6 +1663,15 @@ impl Drop for SubscriptionWatch {
 
 impl Partitions {
     pub(crate) fn new(schema: PartitionSchema, root: &MykoServerContext) -> Arc<Self> {
+        let resolved = |route: &Route| matches!(route, Route::Resolved { .. });
+        // By name, as an undo takes them.
+        let routed: BTreeSet<&'static str> = schema
+            .routes
+            .iter()
+            .filter(|(_, route)| resolved(route))
+            .map(|(kind, _)| *kind)
+            .collect();
+        let stripes = usize::try_from(STRIPES).unwrap_or(usize::MAX);
         let placements = schema
             .routes
             .iter()
@@ -1620,10 +1680,13 @@ impl Partitions {
                     resolve,
                     dependencies,
                     ..
-                } => Some((
-                    *entity_type,
-                    Placements::new(Arc::clone(resolve), dependencies.clone()),
-                )),
+                } => {
+                    let before = routed.range(..*entity_type).count();
+                    let first = before.saturating_mul(stripes);
+                    let placements =
+                        Placements::new(Arc::clone(resolve), dependencies.clone(), first);
+                    Some((*entity_type, placements))
+                }
                 Route::Keyed(_) => None,
             })
             .collect();
@@ -1650,7 +1713,7 @@ impl Partitions {
             in_graphs,
             alive: Mutex::new(Vec::new()),
             placements,
-            topology: ReentrantMutex::new(()),
+            topology: Ordered::new(Place::Topology, ReentrantMutex::new(())),
             reversing: Mutex::default(),
             this: partitions.clone(),
             watches: Mutex::new(HashMap::new()),
@@ -2047,7 +2110,7 @@ impl Partitions {
     /// thread that this one waits for.
     fn rearrange<T>(&self, work: impl FnOnce(&mut Vec<Queued>) -> T) -> T {
         let mut queued = Vec::new();
-        let topology = self.topology.lock();
+        let topology = self.topology.take(ReentrantMutex::lock);
         let done = work(&mut queued);
         drop(topology);
         queued.into_iter().for_each(Queued::run);
@@ -2187,7 +2250,7 @@ impl Partitions {
         let Some((_, partition)) = self.open.remove(key) else {
             return;
         };
-        *partition.admitting.write() = false;
+        *partition.admitting.take(RwLock::write) = false;
         for entity_type in self.placements.keys() {
             queued.push(self.reroute_rows(entity_type, Some(&partition), None));
         }
@@ -2462,7 +2525,7 @@ impl Partitions {
         let gate = target.clone();
         let admitting = gate
             .as_ref()
-            .map(|target| target.admitting.read_recursive());
+            .map(|target| target.admitting.hold(RwLock::read_recursive));
         if let (Some(target), Some(admitting)) = (&target, &admitting)
             && !**admitting
         {
@@ -2792,7 +2855,7 @@ impl Partitions {
     ) {
         for partition in self.all() {
             // Held while the job is queued: a close finds it queued.
-            let admitting = partition.admitting.read_recursive();
+            let admitting = partition.admitting.hold(RwLock::read_recursive);
             if !*admitting {
                 continue;
             }
