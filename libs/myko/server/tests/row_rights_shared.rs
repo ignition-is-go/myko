@@ -21,7 +21,7 @@ use std::{
 };
 
 use myko::{
-    hyphae::{MapQuery, SelectExt as _, scheduler::Domain},
+    hyphae::{CellMap, MapDiff, MapQuery, SelectExt as _, scheduler::Domain},
     prelude::{
         AnyItem, QueryBuildArgs, QueryHandler, QueryTestContext, Querying as _, ToValue as _,
     },
@@ -482,4 +482,56 @@ fn a_rule_that_panics_keeps_no_change_from_the_others() {
     for answer in first.iter().chain(&last) {
         assert!(texts(answer).is_empty(), "a row was kept");
     }
+}
+
+type Rows = CellMap<Arc<str>, Arc<dyn AnyItem>>;
+/// The rows that [`ShGiven`] gives. A test changes them.
+static GIVEN: Mutex<Option<Rows>> = Mutex::new(None);
+
+#[myko::myko_query(VrDoc)]
+pub struct ShGiven {}
+impl QueryHandler for ShGiven {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        _: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        GIVEN.lock().unwrap().clone().map(CellMap::lock)
+    }
+}
+
+/// A source takes a row away and gives it again in one change. The answer
+/// still holds the row, so it is told when the stored one leaves its reach.
+#[test]
+fn a_row_that_goes_and_comes_in_one_change_is_still_followed() {
+    let _alone = alone();
+    let (_server, ctx) = world();
+    let id: Arc<str> = "x0".into();
+    let row: Arc<dyn AnyItem> = Arc::new(doc(0, 0, false, "0"));
+    let given = CellMap::new();
+    drop(given.insert(id.clone(), row.clone()));
+    *GIVEN.lock().unwrap() = Some(given.clone());
+    let reader = context(&ctx, "r", &on_teams(&[0]));
+    let answer = reader.query_map_untyped(ShGiven {});
+    Domain::root().flush();
+    assert!(answer.contains_key(&id));
+    given.apply_batch(vec![
+        MapDiff::Remove {
+            key: id.clone(),
+            old_value: row.clone(),
+        },
+        MapDiff::Insert {
+            key: id.clone(),
+            value: row,
+        },
+    ]);
+    Domain::root().flush();
+    assert!(answer.contains_key(&id));
+    ctx.set(&doc(0, 0, true, "0")).unwrap();
+    Domain::root().flush();
+    assert!(
+        !answer.contains_key(&id),
+        "the row is locked and still told"
+    );
 }
