@@ -17,7 +17,7 @@ use std::{
     any::Any,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -53,6 +53,9 @@ mod plain {
 }
 use plain::AlPlain;
 
+/// How often an answer to [`AlSame`] was built.
+static BUILT: AtomicUsize = AtomicUsize::new(0);
+
 /// The docs of the judged store as they are.
 #[myko::myko_query(VrDoc)]
 pub struct AlSame {
@@ -65,6 +68,7 @@ impl QueryHandler for AlSame {
     fn build_view(
         ctx: QueryBuildArgs<Self>,
     ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        BUILT.fetch_add(1, Ordering::SeqCst);
         let docs = ctx.query_context.registry().get_or_create("VrDoc");
         Some((*docs).clone().select(|_| true))
     }
@@ -446,4 +450,26 @@ fn a_new_answer_has_no_row_that_has_left_reach() {
 #[test]
 fn an_open_answer_that_is_behind_is_given_to_nobody_else() {
     asked_late(0);
+}
+
+/// With nothing on its way, all who ask the same have one answer. That holds
+/// after a change too.
+#[test]
+fn an_open_answer_is_shared_while_nothing_is_on_its_way() {
+    let _alone = alone();
+    let (_server, ctx) = world();
+    let grants: Grants = [("VrTeam", "mine".to_owned())].into_iter().collect();
+    let reader = context(&ctx, "r", &grants);
+    let open = || reader.query_map_untyped(AlSame { n: 0 });
+    BUILT.store(0, Ordering::SeqCst);
+    let first = open();
+    let second = open();
+    assert_eq!(BUILT.load(Ordering::SeqCst), 1);
+    ctx.set(&doc("a", "da", "new")).unwrap();
+    Domain::root().flush();
+    let third = open();
+    assert_eq!(BUILT.load(Ordering::SeqCst), 1);
+    for answer in [first, second, third] {
+        assert_eq!(answer.snapshot().len(), 2);
+    }
 }
