@@ -14,8 +14,6 @@ thread_local! {
     static HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     /// How many access gates this thread holds.
     static GATES_HELD: Cell<usize> = const { Cell::new(0) };
-    /// How many partitions have let a write of this thread in.
-    static LET_IN: Cell<usize> = const { Cell::new(0) };
     /// What this thread does once it holds no access gate.
     static PUT_OFF: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
 }
@@ -113,15 +111,6 @@ impl Drop for GateHeld {
     }
 }
 
-/// Says that a partition has let a write of this thread in, see
-/// [`AccessGate::let_in`].
-pub(crate) struct LetIn;
-impl Drop for LetIn {
-    fn drop(&mut self) {
-        LET_IN.set(LET_IN.get().saturating_sub(1));
-    }
-}
-
 /// Runs what a thread put off while it held an access gate, once its first
 /// hold has ended. A hold that ends by a panic runs none of it.
 struct PutOff;
@@ -152,13 +141,6 @@ impl Drop for PutOff {
 /// So a wait comes before the gate is taken or after it is given back:
 /// [`Self::after`] keeps it until then. [`Self::assert_not_held`] stands
 /// where the server waits.
-///
-/// # It is the first lock
-///
-/// Whoever holds the gate takes the transaction gates and closes partitions,
-/// which waits for the writes they let in. So a write takes the gate before
-/// either, also for a write that it only sets off, see
-/// [`AccessTree::reaches_access`](crate::relationship::AccessTree::reaches_access).
 #[derive(Default)]
 pub struct AccessGate {
     gate: RwLock<()>,
@@ -181,11 +163,6 @@ impl AccessGate {
         if HELD.with(|held| held.borrow().contains(&key)) {
             return action();
         }
-        debug_assert!(
-            Self::held() || (LET_IN.get() == 0 && HELD.with(|held| held.borrow().is_empty())),
-            "the access gate is the first lock of a write, and this thread holds a transaction \
-             gate or was let into a partition"
-        );
         // Declared before the batch, so it runs what was put off once the
         // batch has closed.
         let _put_off = (!Self::held()).then_some(PutOff);
@@ -207,15 +184,6 @@ impl AccessGate {
             let _held = (Held(key), GateHeld::enter());
             action()
         })
-    }
-
-    /// Marks, until the answer drops, that a partition has let a write of
-    /// the calling thread in. A close holds the gate while it waits for that
-    /// write, so the thread must not ask for the gate now. A debug build
-    /// stops one that does.
-    pub(crate) fn let_in() -> LetIn {
-        LET_IN.set(LET_IN.get().saturating_add(1));
-        LetIn
     }
 
     /// Whether the calling thread holds an access gate.

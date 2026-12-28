@@ -591,23 +591,6 @@ pub struct EdgeRegistration {
     pub validate: Option<ErasedEdgeValidator>,
 }
 
-impl EdgeRegistration {
-    /// Whether an edge of this type can go with an entity of `entity_type`
-    /// that is deleted, or keep it from being deleted.
-    pub(crate) fn goes_with(&self, entity_type: &str) -> bool {
-        [
-            (&self.endpoints[0], self.a_delete),
-            (&self.endpoints[1], self.b_delete),
-        ]
-        .into_iter()
-        .any(|(endpoint, policy)| {
-            policy != EndpointDeletePolicy::RetainDangling
-                && requirement_names(&(endpoint.requirement)())
-                    .is_none_or(|names| names.contains(&entity_type))
-        })
-    }
-}
-
 inventory::collect!(EdgeRegistration);
 
 /// Ordinary query-protocol registration generated for graph edge operations.

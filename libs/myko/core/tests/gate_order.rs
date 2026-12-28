@@ -23,9 +23,8 @@ use myko::{
     },
     prelude::{AnyItem, Eventable, MEventType},
     server::{
-        HandlerRegistry, MutationValidatorRegistration, MykoServerContext, MykoServerRuntime,
-        PartitionKey, PartitionSchema, PersistError, ProposedState, RelationshipManager,
-        WriteAuthority, persister::PersisterRouter,
+        HandlerRegistry, MykoServerContext, MykoServerRuntime, PartitionKey, PartitionSchema,
+        PersistError, RelationshipManager, WriteAuthority, persister::PersisterRouter,
     },
     store::StoreRegistry,
 };
@@ -95,28 +94,8 @@ pub mod cue {
         pub folder_id: GoFolderId,
     }
 }
-pub mod mark {
-    use std::sync::Arc;
-
-    use super::{
-        folder::{GoFolder, GoFolderId},
-        note::{GoNote, GoNoteId},
-    };
-    use myko::prelude::*;
-    /// In a room, on a note, and secured through its shared folder. Removing
-    /// the note removes it.
-    #[myko_item]
-    pub struct GoMark {
-        pub room: Arc<str>,
-        #[belongs_to(GoNote)]
-        pub note_id: GoNoteId,
-        #[belongs_to(GoFolder)]
-        pub folder_id: GoFolderId,
-    }
-}
 use cue::GoCue;
 use folder::GoFolder;
-use mark::GoMark;
 use note::GoNote;
 use project::GoProject;
 use room::GoRoom;
@@ -129,37 +108,9 @@ thread_local! {
     static ASKS: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
 }
 
-thread_local! {
-    /// Told when this thread checks the write of a note, which then waits to
-    /// be let go.
-    static CHECKS: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
-        const { RefCell::new(None) };
-}
-
-/// Stops the write of a note where it has been let into its room and has not
-/// derived anything yet.
-#[allow(clippy::unnecessary_wraps, reason = "the validator signature")]
-fn pause_in_check(_: &ProposedState<'_>, _: bool) -> Result<(), String> {
-    if let Some((checks, goes_on)) = CHECKS.with(|hook| hook.borrow_mut().take()) {
-        checks.send(()).expect("the test listens");
-        // Goes on when the test lets it, or when the test is gone.
-        let _gone = goes_on.recv();
-    }
-    Ok(())
-}
-
-myko::inventory::submit! {
-    MutationValidatorRegistration {
-        validate_reversal_deletes: false,
-        entity_types: &[GoNote::ENTITY_NAME_STATIC],
-        validate: pause_in_check,
-    }
-}
-
 fn tell(hook: &'static std::thread::LocalKey<RefCell<Option<mpsc::Sender<()>>>>) {
     if let Some(told) = hook.with(|hook| hook.borrow_mut().take()) {
-        // Not every test listens to every hook.
-        drop(told.send(()));
+        told.send(()).expect("the test listens");
     }
 }
 
@@ -183,7 +134,6 @@ impl Authorizer for Policy {
             GoRoom::ENTITY_NAME_STATIC,
             GoScene::ENTITY_NAME_STATIC,
             GoCue::ENTITY_NAME_STATIC,
-            GoMark::ENTITY_NAME_STATIC,
         ]
         .into_iter()
         .flat_map(|entity_type| {
@@ -251,7 +201,6 @@ fn root() -> MykoServerContext {
             tell(&ROUTES);
             PartitionKey::new(note.room.clone())
         })
-        .partition_by::<GoMark>(|mark| PartitionKey::new(mark.room.clone()))
         .route::<GoCue>(&[], |_, cue| {
             tell(&ROUTES);
             Some(PartitionKey::new(cue.room.clone()))
@@ -412,6 +361,31 @@ fn a_checked_write_of_a_routed_row_does_not_wait_for_the_room() {
     root.settle();
 }
 
+/// The queue of the room runs when the gate is given back, and that is before
+/// the write returns: the caller reads its own row at once.
+#[test]
+fn a_checked_write_of_a_routed_row_is_there_when_the_call_returns() {
+    let _serial = SERIAL.lock();
+    let Stopped { root, let_go } = stopped();
+    let_go.send(()).expect("the room's thread");
+    root.settle();
+    let cue = GoCue {
+        id: "c".into(),
+        room: "r".into(),
+        folder_id: "kept".into(),
+    };
+    checked(&root, MEventType::SET, Arc::new(cue)).expect("alice may write her cue");
+    let room = root
+        .partition(&PartitionKey::new("r"))
+        .expect("the room is open");
+    let written = room
+        .registry
+        .get_or_create(GoCue::ENTITY_NAME_STATIC)
+        .get_value(&Arc::from("c"));
+    assert!(written.is_some(), "the cue is in its room");
+    root.settle();
+}
+
 /// A write that changes what a check reads holds the gate shared. A holder
 /// that wants it alone then keeps every new shared holder out, the thread of
 /// the room too.
@@ -468,57 +442,5 @@ fn a_write_that_keeps_a_room_open_does_not_wait_for_the_room() {
     let_go.send(()).expect("the room's thread");
     // The note came first or the close did, so it is written or refused.
     drop(through(&written, "the write of the note"));
-    through(&closed, "the removal of the room").expect("alice may remove her room");
-}
-
-/// A write that no check reads can derive one that a check reads. It is let
-/// into its room first and wants the gate then, while a close holds the gate
-/// and waits for every write that the room let in.
-#[test]
-fn a_write_that_derives_a_guarded_one_and_a_close_do_not_wait_for_each_other() {
-    let _serial = SERIAL.lock();
-    let root = Arc::new(root());
-    root.set(&GoProject { id: "a".into() }).expect("project");
-    let room = GoRoom {
-        id: "r".into(),
-        project_id: "a".into(),
-    };
-    root.set(&room).expect("room");
-    let folder = GoFolder {
-        id: "kept".into(),
-        project_id: "a".into(),
-    };
-    root.set(&folder).expect("folder");
-    let note = GoNote {
-        id: "n".into(),
-        room: "r".into(),
-        text: "n".into(),
-    };
-    root.set(&note).expect("note");
-    let mark = GoMark {
-        id: "m".into(),
-        room: "r".into(),
-        note_id: "n".into(),
-        folder_id: "kept".into(),
-    };
-    root.set(&mark).expect("mark");
-    root.settle();
-
-    let (checks, checked_note) = mpsc::channel();
-    let (let_go, goes_on) = mpsc::channel();
-    let writer = Arc::clone(&root);
-    let (_, _, removed) = start(move || {
-        CHECKS.with(|hook| *hook.borrow_mut() = Some((checks, goes_on)));
-        writer.del(&note)
-    });
-    checked_note
-        .recv_timeout(limit())
-        .expect("the note is let in");
-    let closer = Arc::clone(&root);
-    let (_, asked, closed) = start(move || checked(&closer, MEventType::DEL, Arc::new(room)));
-    asked.recv_timeout(limit()).expect("alice removes the room");
-    std::thread::sleep(REACHES);
-    let_go.send(()).expect("the write of the note");
-    through(&removed, "the removal of the note").expect("the note goes");
     through(&closed, "the removal of the room").expect("alice may remove her room");
 }

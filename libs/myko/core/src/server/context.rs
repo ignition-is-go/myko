@@ -3107,7 +3107,7 @@ impl MykoServerContext {
         // Taken before anything a write locks, so a routed row's lock or a
         // transaction gate is never held waiting for it.
         let exclusive = writer.checks(items.iter());
-        let shared = super::reaches_access(items.iter());
+        let shared = super::affects_access(items.iter());
         let gate = self.registry.access_gate();
         let Some(partitions) = self.partitions() else {
             return gate.hold(exclusive, shared, || {
@@ -3465,7 +3465,7 @@ impl MykoServerContext {
     ) -> Result<bool, PersistError> {
         let _writer = WriterScope::enter(writer);
         let exclusive = writer.checks(upserts.iter().chain(&deletes));
-        let shared = super::reaches_access(upserts.iter().chain(&deletes));
+        let shared = super::affects_access(upserts.iter().chain(&deletes));
         self.registry.access_gate().hold(exclusive, shared, || {
             self.submit_replace_mutation_gated(
                 writer,
@@ -4502,8 +4502,7 @@ impl MykoServerContext {
         shows: &mut ShowsPeerRow<'_>,
     ) -> Result<(), PersistError> {
         let access = super::affects_access(upserts.iter().chain(deletes));
-        let reaches = super::reaches_access(upserts.iter().chain(deletes));
-        self.registry.access_gate().hold(false, reaches, || {
+        self.registry.access_gate().hold(false, access, || {
             self.registry
                 .transactions
                 .coordinate_guarded(false, access, || {

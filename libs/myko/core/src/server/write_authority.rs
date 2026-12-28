@@ -81,13 +81,6 @@ pub fn affects_access<'a>(mut items: impl Iterator<Item = &'a Arc<dyn AnyItem>>)
     tree.protects_anything() && items.any(|item| tree.affects_access(item.entity_type()))
 }
 
-/// Whether writing `items` can lead to a write for which [`affects_access`]
-/// holds. That one runs inside this one.
-pub fn reaches_access<'a>(mut items: impl Iterator<Item = &'a Arc<dyn AnyItem>>) -> bool {
-    let tree = AccessTree::registered();
-    tree.protects_anything() && items.any(|item| tree.reaches_access(item.entity_type()))
-}
-
 thread_local! {
     static WRITERS: RefCell<Vec<WriteAuthority>> = const { RefCell::new(Vec::new()) };
 }
