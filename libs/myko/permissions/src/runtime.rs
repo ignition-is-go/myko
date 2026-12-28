@@ -143,7 +143,7 @@ pub struct PermissionEdit {
 /// Runs `edit`, and lets go of `gate` before what it wrote is delivered. What
 /// is delivered can edit the policy too, here or on a thread that this one
 /// waits for.
-pub(crate) fn exclusively<T>(gate: MutexGuard<'_, ()>, edit: impl FnOnce() -> T) -> T {
+pub fn exclusively<T>(gate: MutexGuard<'_, ()>, edit: impl FnOnce() -> T) -> T {
     hyphae::batch(move || {
         let edited = edit();
         drop(gate);
@@ -424,6 +424,10 @@ impl Permissions {
     /// Attach after server initialization and before accepting connections.
     /// # Errors
     /// Returns an error for invalid storage or a different policy already attached to this registry.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "one attaches at a time, until the policy is read"
+    )]
     pub fn attach(&self, context: Arc<MykoServerContext>) -> PermissionResult<()> {
         let gate = self.0.gate.try_lock().map_err(|_| PermissionError::Busy)?;
         let mut attached = self

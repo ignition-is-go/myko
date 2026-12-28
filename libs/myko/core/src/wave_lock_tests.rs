@@ -12,7 +12,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Barrier,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -210,7 +210,7 @@ fn answers_of_the_far_ends_open_beside_writes_of_them() {
     alone("answers_of_the_far_ends_open_beside_writes_of_them", || {
         let ctx = linked();
         let stop = AtomicBool::new(false);
-        let written = AtomicUsize::new(0);
+        let written = AtomicU64::new(0);
         let open = || {
             ctx.query_map_untyped(
                 WlLinkGraphTargetsFrom::new(WlTagId::from("tag")),
@@ -230,7 +230,7 @@ fn answers_of_the_far_ends_open_beside_writes_of_them() {
                 threads.spawn(|| {
                     while !stop.load(Ordering::SeqCst) {
                         let text = written.fetch_add(1, Ordering::SeqCst);
-                        ctx.batch_set(&pages(text as u64)).expect("the pages");
+                        ctx.batch_set(&pages(text)).expect("the pages");
                     }
                 });
             }
@@ -273,7 +273,7 @@ fn a_window_that_moves_reaches_a_subscriber_that_writes_edges() {
                 .expect("a window");
             let moved = Arc::new(AtomicBool::new(false));
             let _guard = source.snapshots().subscribe({
-                let (ctx, moved) = (ctx.clone(), Arc::clone(&moved));
+                let moved = Arc::clone(&moved);
                 move |_| {
                     if moved.swap(false, Ordering::SeqCst) {
                         let ctx = ctx.clone();
@@ -331,11 +331,10 @@ fn an_edge_reaches_subscribers_that_write_edges() {
             .expect("two links");
         assert_eq!(late(), 9);
         armed.store(3, Ordering::SeqCst);
-        ctx.replace_batch_any(
-            [Arc::new(link("four", "page0")) as Arc<dyn AnyItem>],
-            [Arc::new(link("one", "page0")) as Arc<dyn AnyItem>],
-        )
-        .expect("one link for another");
+        let four: Arc<dyn AnyItem> = Arc::new(link("four", "page0"));
+        let one: Arc<dyn AnyItem> = Arc::new(link("one", "page0"));
+        ctx.replace_batch_any([four], [one])
+            .expect("one link for another");
         assert_eq!(late(), 13);
     });
 }
@@ -451,7 +450,7 @@ fn a_write_waits_for_a_delivery_that_closes_its_partition() {
             let key = || PartitionKey::new("one");
             let root = context()
                 .with_partitions(PartitionSchema::new().partition_by::<WlNote>(move |_| key()));
-            root.open_partition(key());
+            drop(root.open_partition(key()));
             let note = |at: &str| WlNote { id: at.into() };
             let trigger = Cell::new(false);
             let meet = Arc::new(Barrier::new(2));

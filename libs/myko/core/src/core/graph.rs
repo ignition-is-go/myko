@@ -3557,7 +3557,7 @@ impl GraphIndex {
         });
         let move_cursor_to = Arc::clone(&move_to);
         let set_window = move |next: Option<crate::wire::QueryWindow>| {
-            move_to(GraphWindowSelection::Offset(next))
+            move_to(GraphWindowSelection::Offset(next));
         };
         let set_cursor_window = move |next: crate::wire::QueryCursorWindow| {
             if next.validate().is_ok() {
