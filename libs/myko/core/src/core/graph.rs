@@ -4544,18 +4544,20 @@ impl GraphIndex {
                 .state
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(edges) = state.edge_types.get(edge_type) else {
-                return TraversalRun::empty_at(&request.start, request.target.as_ref());
-            };
+            // Before the first edge there is none of the type. An open
+            // traversal still has to say which node it waits at.
+            let edges = state.edge_types.get(edge_type);
             return run_bounded_traversal(request, gate, walking, |node, output| {
-                Self::projected_traversal_neighbors(
-                    registration,
-                    edges,
-                    node,
-                    request.direction,
-                    request.scope.as_ref(),
-                    output,
-                );
+                if let Some(edges) = edges {
+                    Self::projected_traversal_neighbors(
+                        registration,
+                        edges,
+                        node,
+                        request.direction,
+                        request.scope.as_ref(),
+                        output,
+                    );
+                }
             });
         }
 
