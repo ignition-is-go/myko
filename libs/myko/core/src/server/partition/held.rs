@@ -29,7 +29,7 @@ use std::{
 
 use super::{Item, Leaves, MykoServerContext, Partition, PartitionKey, Partitions, Route};
 use crate::{
-    graph::{EdgeRegistration, EndpointDeletePolicy, EntityRef},
+    graph::{EdgeRegistration, EndPosition, EndpointDeletePolicy, EntityRef},
     server::{
         reaches_access,
         relationship_manager::{Link, Rows, Stored, named},
@@ -175,8 +175,10 @@ impl<'a> LiveRows<'a> {
         let key = partitions
             .key_of(last)
             .ok_or_else(|| format!("{kind}:{id} cannot be read: it names no partition"))?;
+        // An edge without an end waits outside its partition.
+        let waiting = || partitions.waiting.get(kind, &id);
         self.partition(partitions, &key)
-            .map(|partition| partition.admitted(last))
+            .map(|partition| partition.admitted(last).or_else(waiting))
             .ok_or_else(|| format!("{kind}:{id} cannot be read: partition {key} is not open"))
     }
 
@@ -330,6 +332,28 @@ impl<'a> LiveRows<'a> {
         partitions.key_of(row) == Some(key)
     }
 
+    /// The partition of a row as it is, or as it would be written.
+    fn place(&self, row: &Item, is_written: bool) -> Option<PartitionKey> {
+        let partitions = self.partitions_of(row.entity_type())?;
+        self.note_routed(partitions, row.entity_type());
+        let placed = is_written.then(|| partitions.placement(row.entity_type(), &row.id()));
+        placed
+            .flatten()
+            .or_else(|| partitions.home_of(row.as_ref()))
+    }
+
+    /// Whether a write of `after` takes the row `now` to another partition.
+    pub(crate) fn moves(&self, now: &Item, after: &Item) -> bool {
+        self.place(now, true) != self.place(after, false)
+    }
+
+    /// Whether `other` is where `row` looks for what is beside it. Each says
+    /// whether the row is written, or how a write would leave it.
+    pub(crate) fn is_beside(&self, row: (&Item, bool), other: (&Item, bool)) -> bool {
+        self.partitions_of(other.0.entity_type()).is_none()
+            || self.place(row.0, row.1) == self.place(other.0, other.1)
+    }
+
     /// The row whose partition `row` is kept in by its own fields.
     pub(crate) fn room_of(&self, row: &Item) -> Option<EntityRef> {
         let partitions = self.partitions.as_deref()?;
@@ -343,7 +367,57 @@ impl<'a> LiveRows<'a> {
     /// Returns the refusal of an edge that keeps its end.
     pub(crate) fn edges_at(&self, end: &Item) -> Result<Vec<Item>, String> {
         let at = EntityRef::new(end.entity_type(), end.id());
-        let mut edges = cascading(self.server, &at)?;
+        let mut taken = Vec::new();
+        for (registration, edge) in self.incident(end)? {
+            if is_taken(registration, &edge, &at)? {
+                taken.push(edge);
+            }
+        }
+        Ok(taken)
+    }
+
+    /// The edges that can not be where they are without `end`, and which of
+    /// their ends it is.
+    pub(crate) fn needing(&self, end: &Item) -> Result<Vec<(Item, EndPosition)>, String> {
+        let at = EntityRef::new(end.entity_type(), end.id());
+        // The graph of a partition alone knows its edge types.
+        let position = |edge: &Item| {
+            let partitions = self.partitions_of(edge.entity_type());
+            let home = partitions.map(|partitions| {
+                let key = self.place(edge, true)?;
+                partitions.get(&key)
+            });
+            let needed = home.map_or_else(
+                || Some(self.server.graph_index()?.needed_ends(edge.as_ref())),
+                |home| Some(home?.ctx.graph_index()?.needed_ends(edge.as_ref())),
+            );
+            needed?.into_iter().find(|(_, end)| *end == at)
+        };
+        let edges = self.incident(end)?.into_iter();
+        Ok(edges
+            .filter_map(|(_, edge)| position(&edge).map(|(position, _)| (edge, position)))
+            .collect())
+    }
+
+    /// The edges beside `end` that a deletion of it takes or that refuse it.
+    fn incident(&self, end: &Item) -> Result<Vec<(&'static EdgeRegistration, Item)>, String> {
+        let at = EntityRef::new(end.entity_type(), end.id());
+        let is_at = |edge: &EdgeRegistration, row: &Item| -> Result<bool, String> {
+            let ends = edge.ends_of(row.as_ref());
+            let ends = ends.map_err(|error| error.to_string())?;
+            Ok(ends
+                .iter()
+                .any(|(_, end, outlives)| !outlives && *end == at))
+        };
+        let in_graph = |server: &MykoServerContext| -> Result<Vec<_>, String> {
+            let Some(graph) = server.graph_index() else {
+                return Ok(Vec::new());
+            };
+            let edges = graph.edges_at(&at).map_err(|error| error.to_string())?;
+            let registered = |edge: Item| Some((graph.registration(edge.entity_type())?, edge));
+            Ok(edges.into_iter().filter_map(registered).collect())
+        };
+        let mut edges = in_graph(self.server)?;
         let Some(partitions) = self.partitions.as_deref() else {
             return Ok(edges);
         };
@@ -363,9 +437,9 @@ impl<'a> LiveRows<'a> {
                 .flat_map(|placements| placements.rows.iter())
             {
                 if let Some(row) = placed.value().row()
-                    && is_taken(edge, row, &at)?
+                    && is_at(edge, row)?
                 {
-                    edges.push(Arc::clone(row));
+                    edges.push((edge, Arc::clone(row)));
                 }
             }
         }
@@ -379,15 +453,15 @@ impl<'a> LiveRows<'a> {
                 .iter()
                 .map(|edge| (*edge, open.transit.all_leave(edge.edge_type)))
                 .collect();
-            let mut found: BTreeMap<_, _> = cascading(&open.ctx, &at)?
+            let mut found: BTreeMap<_, _> = in_graph(&open.ctx)?
                 .into_iter()
-                .map(|row| ((row.entity_type(), row.id()), row))
+                .map(|(edge, row)| ((edge.edge_type, row.id()), (edge, row)))
                 .collect();
             for (edge, leave) in on_their_way {
                 for (id, leaves) in leave {
                     let place = (edge.edge_type, id);
                     match leaves.into_row() {
-                        Some(row) if is_taken(edge, &row, &at)? => drop(found.insert(place, row)),
+                        Some(row) if is_at(edge, &row)? => drop(found.insert(place, (edge, row))),
                         _ => drop(found.remove(&place)),
                     }
                 }
@@ -396,16 +470,6 @@ impl<'a> LiveRows<'a> {
         }
         Ok(edges)
     }
-}
-
-/// The edges in the graph of `server` that go with `end`.
-fn cascading(server: &MykoServerContext, end: &EntityRef) -> Result<Vec<Item>, String> {
-    let Some(graph) = server.graph_index() else {
-        return Ok(Vec::new());
-    };
-    let plan = graph.endpoint_delete_plan(end);
-    plan.map(|plan| plan.cascade_edges)
-        .map_err(|error| error.to_string())
 }
 
 /// Whether `edge` goes with `end`, by what its type says of an end that is

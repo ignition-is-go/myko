@@ -126,6 +126,10 @@ impl Part {
                 partition.take_sent(item);
             }
             let applied = partition.domain.enter(|| {
+                let rows = Replacement {
+                    upserts: partition.standing(rows.upserts),
+                    deletes: rows.deletes,
+                };
                 partition
                     .ctx
                     .apply_admitted_replacement(rows.upserts, rows.deletes)

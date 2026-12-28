@@ -31,3 +31,21 @@ callers can inspect `partitionOutcomes` structurally.
 
 Exact-endpoint graph sync commands retain their existing scoped semantics; they
 are not interpreted as arbitrary multi-partition batches.
+
+## Edges in partitions
+
+An edge finds its two ends in its own partition or among the shared rows. A partition has a graph of its own, so an end in another partition is no end.
+
+A write is refused, before anything of it is stored, when an edge would be without an end after it. The error names the edge. This is asked of one emission as a whole: one row, one batch or one replacement. Its rows can come in any order, and an end and its edge can be new in the same batch. It refuses
+
+- to set a row in another partition while an edge stays where the row was. Set the edge in the same batch, or remove it first.
+- to set an edge at a row that the same replacement deletes.
+- to set an edge at a row that is neither there nor in the batch.
+
+An end that the edge outlives, `EndpointDeletePolicy::RetainDangling`, has to be there only when the edge comes to name it. An edge type in `EdgeApplyMode::Observe` is not asked.
+
+A row that a write puts into another partition leaves the one that it was in.
+
+Two writes at one time can still part an edge from its end: one moves the end while the other writes the edge. The same is so when the route of a routed end changes, and when a shared end goes while an edge follows a shared write. All of that has its place in the log, so nothing refuses it any more. The edge is then **set aside**. It is in no store and in no query, a warning in the log names it and the end, and the count of rows that are held says so. It is there again as soon as its end is, also after a start. A start never fails for an edge without an end. A later write or removal of the edge replaces what was set aside.
+
+A routed edge is not set aside. It is shown without its end, with a warning.

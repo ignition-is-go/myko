@@ -56,7 +56,7 @@ use crate::{
         AnyItem, Eventable, IngestBufferPolicy, downcast_any_item_arc, typed_map_arc_from_any_item,
         typed_map_from_any_item_with_typed_id,
     },
-    graph::{EdgeApplyMode, GraphIndex},
+    graph::{Beside, EdgeApplyMode, GraphIndex},
     query::{
         FilteredCellMap, LiveFilterQuery, QueryContext, QueryFactory, QueryHandler, QueryParams,
         QueryRequest, QueryTestContext,
@@ -157,7 +157,7 @@ impl Origin {
 
     /// Whether a rewrite or validation still has to run when the mutation is
     /// applied.
-    const fn should_prepare(self) -> bool {
+    pub(super) const fn should_prepare(self) -> bool {
         !matches!(
             self,
             Self::Admitted | Self::Replay | Self::Logged | Self::Peer
@@ -788,6 +788,32 @@ impl MykoServerContext {
         self.partitions()
             .and_then(|partitions| partitions.get(key))
             .is_some_and(|partition| partition.retry_recovery())
+    }
+
+    /// A write of the row changes memory. What was held back of it is older.
+    fn row_written(&self, entity_type: &'static str, id: &Arc<str>) {
+        self.registry.unloaded().written(entity_type, id);
+        if self.home.is_some()
+            && let Some(partitions) = self.partitions()
+        {
+            partitions.row_written(entity_type, id);
+        }
+    }
+
+    /// Rows came to this partition, or to root. Edges can have waited for them.
+    pub(crate) fn ends_came(&self, rows: &[Arc<dyn AnyItem>]) {
+        if let (Some(home), Some(partitions)) = (&self.home, self.partitions()) {
+            partitions.ends_came(&home.key, rows);
+        }
+    }
+
+    /// Bring back the edges whose ends came to this partition.
+    fn bring_back_edges(&self) {
+        if let (Some(home), Some(partitions)) = (&self.home, self.partitions())
+            && let Some(partition) = partitions.get(&home.key)
+        {
+            partition.bring_back();
+        }
     }
 
     fn remember_partition_row(&self, item: &Arc<dyn AnyItem>, change: MEventType) {
@@ -1817,7 +1843,8 @@ impl MykoServerContext {
             let existing = match &existing {
                 None if persists => self
                     .leaves_in_transit(entity_type, &id_arc)
-                    .and_then(Leaves::into_row),
+                    .and_then(Leaves::into_row)
+                    .or_else(|| self.waiting_row(entity_type, &id_arc)),
                 _ => existing,
             };
             let first = existing.as_ref().filter(|_| persists && hands_over_first);
@@ -1828,7 +1855,7 @@ impl MykoServerContext {
             if persists && let Some(item) = &existing {
                 self.overtake(std::iter::once(item));
                 // The write on its way was to say so, and changes nothing now.
-                self.registry.unloaded().written(entity_type, &id_arc);
+                self.row_written(item.entity_type(), &id_arc);
             }
 
             crate::server::entity_set_stats::record_del(entity_type);
@@ -3217,6 +3244,7 @@ impl MykoServerContext {
                 self.submit_mutation_mode_coordinated(items, change, origin, mode)
             },
         )?;
+        self.bring_back_edges();
         if self.home.is_some()
             && let (Some(entity_type), Some(partitions)) = (entity_type, self.partitions())
             && partitions.places_by(entity_type)
@@ -3242,10 +3270,10 @@ impl MykoServerContext {
                     deletes,
                     Origin::Admitted,
                     None,
-                    EdgeApplyMode::Authoritative,
+                    EdgeApplyMode::Replay,
                 )
             })
-            .map(drop)
+            .map(|_| self.bring_back_edges())
     }
 
     /// Whether the graph projected here takes this replacement.
@@ -3552,7 +3580,14 @@ impl MykoServerContext {
                 expected_graph_generation,
             );
         }
-        self.registry.transactions.coordinate_guarded(
+        let partitions = self.partitions().filter(|_| self.home.is_some());
+        let leaving = match &partitions {
+            Some(partitions) if origin.should_prepare() => {
+                partitions.check_ends(&upserts, &deletes, EdgeApplyMode::Authoritative)?
+            }
+            _ => Vec::new(),
+        };
+        let applied = self.registry.transactions.coordinate_guarded(
             super::proposed_state::requires_authority(upserts.iter().chain(&deletes))
                 || writer.checks(upserts.iter().chain(&deletes)),
             super::affects_access(upserts.iter().chain(&deletes)),
@@ -3565,7 +3600,12 @@ impl MykoServerContext {
                     EdgeApplyMode::Authoritative,
                 )
             },
-        )
+        )?;
+        if let Some(partitions) = partitions.filter(|_| applied) {
+            self.bring_back_edges();
+            partitions.take_out(leaving);
+        }
+        Ok(applied)
     }
 
     fn submit_replace_mutation_inner_coordinated(
@@ -3725,6 +3765,12 @@ impl MykoServerContext {
         is_new && self.keyed_to(item).is_some()
     }
 
+    /// The row, when it has its place in the log and no partition shows it.
+    fn waiting_row(&self, entity_type: &str, id: &Arc<str>) -> Option<Arc<dyn AnyItem>> {
+        let partitions = self.partitions().filter(|_| self.home.is_some())?;
+        partitions.waiting_row(entity_type, id)
+    }
+
     fn canonical_item(&self, item: &dyn AnyItem) -> Option<Arc<dyn AnyItem>> {
         self.registry
             .get(item.entity_type())
@@ -3771,8 +3817,9 @@ impl MykoServerContext {
                     .cascade_edges;
             }
             let new = (change == MEventType::SET).then_some(item.as_ref());
+            let waiting = self.waiting_row(item.entity_type(), &item.id());
             graph
-                .preflight(old.as_deref(), new, mode)
+                .preflight(old.as_deref().or(waiting.as_deref()), new, mode)
                 .map_err(|error| Self::graph_error(item.as_ref(), error))?;
         }
 
@@ -3788,8 +3835,8 @@ impl MykoServerContext {
                 self.overtake(std::iter::once(&item));
             }
             self.reduce_one(&item, change);
-            if let Some(graph) = coordinated_graph {
-                let new = (change == MEventType::SET).then_some(item.as_ref());
+            let new = (change == MEventType::SET).then_some(item.as_ref());
+            if let Some(graph) = coordinated_graph.filter(|_| old.is_some() || new.is_some()) {
                 graph
                     .apply(old.as_deref(), new)
                     .map_err(|error| Self::graph_error(item.as_ref(), error))?;
@@ -3820,6 +3867,7 @@ impl MykoServerContext {
             watch_result
         })?;
 
+        self.index(std::slice::from_ref(&item), change);
         self.apply_effects(std::slice::from_ref(&item), change, origin, true)?;
         let result =
             self.submit_mutation(&CASCADE, graph_cascades, MEventType::DEL, Origin::Cascade);
@@ -3841,7 +3889,7 @@ impl MykoServerContext {
         // `hyphae.fanout` subtree nested under one legible typed zone
         // instead of an anonymous root.
         let _span = tracing::trace_span!("myko.reduce", ty = entity_type, op = ?change).entered();
-        self.registry.unloaded().written(entity_type, &item.id());
+        self.row_written(entity_type, &item.id());
         match change {
             MEventType::SET => {
                 crate::server::entity_set_stats::record_set(entity_type);
@@ -3904,6 +3952,10 @@ impl MykoServerContext {
                 .preflight_batch(items, mode)
                 .map_err(|error| Self::graph_error(first_item.as_ref(), error))?;
         }
+        // The rows of a batch are there for its edges.
+        let beside = coordinated_graph
+            .filter(|_| change == MEventType::SET)
+            .map_or_else(Beside::default, |_| Beside::after(items, &[]));
 
         let handed = if origin.should_persist() {
             self.make_first(by_type.values().flatten().map(|item| (item, change)))
@@ -3948,7 +4000,7 @@ impl MykoServerContext {
                     }
                     let new = (change == MEventType::SET).then_some(item.as_ref());
                     graph
-                        .preflight(old.as_deref(), new, mode)
+                        .preflight_beside(old.as_deref(), new, mode, &beside)
                         .map_err(|error| Self::graph_error(item.as_ref(), error))?;
                 }
                 old_by_key.insert((item.entity_type(), item.id()), old);
@@ -4013,7 +4065,7 @@ impl MykoServerContext {
             for (entity_type, group) in &by_type {
                 let store = self.registry.get_or_create(entity_type);
                 for item in group {
-                    self.registry.unloaded().written(entity_type, &item.id());
+                    self.row_written(entity_type, &item.id());
                 }
                 match change {
                     MEventType::SET => {
@@ -4082,6 +4134,7 @@ impl MykoServerContext {
 
         // Effects: search + cascade + produce, per same-type group.
         for group in by_type.values() {
+            self.index(group, change);
             self.apply_effects(group, change, origin, true)?;
         }
         self.tell_sagas_of_late(&late, change, origin);
@@ -4176,6 +4229,7 @@ impl MykoServerContext {
                 old.is_some() || origin.should_persist() && self.row_before(item, None).is_some();
             if !is_there {
                 absent.insert((item.entity_type(), item.id()));
+                self.row_written(item.entity_type(), &item.id());
                 old_by_key.insert((item.entity_type(), item.id()), None);
                 continue;
             }
@@ -4205,6 +4259,9 @@ impl MykoServerContext {
                 .preflight_replace_batch(upserts, &effective_deletes, mode)
                 .map_err(|error| Self::graph_error(first_item.as_ref(), error))?;
         }
+        // An edge that the replacement writes is where it says, and not at the
+        // end that it was at before.
+        graph_cascades.retain(|edge| !seen.contains(&(edge.entity_type(), edge.id())));
 
         let graph_watch_changes = coordinated_graph
             .filter(|graph| graph.has_watch_subscribers())
@@ -4286,7 +4343,7 @@ impl MykoServerContext {
                 let mut changes =
                     Vec::with_capacity(type_deletes.len().saturating_add(type_upserts.len()));
                 for item in type_deletes.iter().chain(type_upserts) {
-                    self.registry.unloaded().written(entity_type, &item.id());
+                    self.row_written(entity_type, &item.id());
                 }
                 for item in type_deletes {
                     let Some(old_value) = old_by_key
@@ -4375,7 +4432,7 @@ impl MykoServerContext {
             Ok(())
         })?;
 
-        // A cascade reads the relation indexes. They follow all of the
+        // A cascade reads the relation indexes. The indexes follow all of the
         // replacement before any of it cascades, so a row that it moved away
         // from a deleted one does not go with that one.
         for (type_deletes, type_upserts) in by_type.values() {
@@ -4383,11 +4440,7 @@ impl MykoServerContext {
                 (type_deletes, MEventType::DEL),
                 (type_upserts, MEventType::SET),
             ] {
-                if self.registry.shares_with_peers() {
-                    self.index_as_stored(items);
-                } else {
-                    self.relationship_manager.track(items, change, self);
-                }
+                self.index(items, change);
             }
         }
         for (type_deletes, type_upserts) in by_type.values() {
@@ -4401,8 +4454,8 @@ impl MykoServerContext {
         Ok(true)
     }
 
-    /// Shared post-reduce tail: search index, relationship cascade (gated by
-    /// `origin`), and produce (gated by `origin`).
+    /// Shared post-reduce tail: relationship cascade (gated by `origin`), and
+    /// produce (gated by `origin`). The indexes follow `items` before it.
     ///
     /// Operates on a slice of items **of the same entity type** whose store
     /// reduce has already run. Single-item callers pass `slice::from_ref(&item)`
@@ -4427,13 +4480,7 @@ impl MykoServerContext {
         )
         .entered();
 
-        // Search and relationships: keep the indexes current whatever the
-        // origin, and run cascades unless this origin must not descend.
-        if self.registry.shares_with_peers() {
-            self.index_as_stored(items);
-        } else {
-            self.index_rows(items, change);
-        }
+        // Run cascades unless this origin must not descend.
         if origin.should_cascade(change) {
             match change {
                 MEventType::SET => {
@@ -4468,6 +4515,9 @@ impl MykoServerContext {
             }
         }
 
+        if change == MEventType::SET {
+            self.ends_came(items);
+        }
         if self.home.is_none()
             && let Some(partitions) = self.partitions()
         {
@@ -4478,7 +4528,15 @@ impl MykoServerContext {
     }
 
     /// Bring the search index and the relationship indexes to a change of
-    /// `items`.
+    /// `items`, whatever its origin.
+    fn index(&self, items: &[Arc<dyn AnyItem>], change: MEventType) {
+        if self.registry.shares_with_peers() {
+            self.index_as_stored(items);
+        } else {
+            self.index_rows(items, change);
+        }
+    }
+
     fn index_rows(&self, items: &[Arc<dyn AnyItem>], change: MEventType) {
         for item in items {
             match change {
@@ -5045,6 +5103,7 @@ impl MykoServerContext {
     ) -> Option<Arc<dyn AnyItem>> {
         self.leaves_in_transit(item.entity_type(), &item.id())
             .map_or_else(|| stored.cloned(), Leaves::into_row)
+            .or_else(|| self.waiting_row(item.entity_type(), &item.id()))
     }
 
     /// What the newest write on its way here leaves of a row.

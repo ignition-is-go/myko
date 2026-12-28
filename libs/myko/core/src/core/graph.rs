@@ -591,7 +591,31 @@ pub struct EdgeRegistration {
     pub validate: Option<ErasedEdgeValidator>,
 }
 
+/// What to say of an edge without an end that has to be there.
+pub(crate) fn lacks_end(edge: &dyn AnyItem, position: EndPosition, end: &EntityRef) -> String {
+    format!(
+        "{}:{} endpoint {position:?} does not exist: {}:{}",
+        edge.entity_type(),
+        edge.id(),
+        end.entity_type,
+        end.id
+    )
+}
+
 impl EdgeRegistration {
+    /// The ends of `edge`, each with whether the edge outlives it.
+    pub(crate) fn ends_of(
+        &self,
+        edge: &dyn AnyItem,
+    ) -> Result<[(EndPosition, EntityRef, bool); 2]> {
+        let ends = (self.extract)(edge)?;
+        let outlives = |policy| policy == EndpointDeletePolicy::RetainDangling;
+        Ok([
+            (EndPosition::A, ends.a.entity, outlives(self.a_delete)),
+            (EndPosition::B, ends.b.entity, outlives(self.b_delete)),
+        ])
+    }
+
     /// Whether an edge of this type can go with an entity of `entity_type`
     /// that is deleted, or keep it from being deleted.
     pub(crate) fn goes_with(&self, entity_type: &str) -> bool {
@@ -1940,13 +1964,6 @@ impl EdgeIds {
         }
     }
 
-    fn first(&self) -> Option<&Arc<str>> {
-        match self {
-            Self::One(id) => Some(id),
-            Self::Many(ids) => ids.first(),
-        }
-    }
-
     fn conflicting_id_ignoring(
         &self,
         candidate: &str,
@@ -2152,6 +2169,34 @@ pub(crate) fn cascades_into(entity_type: &str, to: &dyn Fn(&str) -> bool) -> boo
                         .is_none_or(|names| names.contains(&entity_type))
             })
         })
+}
+
+/// What a batch changes of the rows that its edges can end at.
+#[derive(Default)]
+pub(crate) struct Beside {
+    set: HashSet<EntityRef>,
+    gone: HashSet<EntityRef>,
+}
+
+impl Beside {
+    pub(crate) fn after(upserts: &[Arc<dyn AnyItem>], deletes: &[Arc<dyn AnyItem>]) -> Self {
+        let named = |items: &[Arc<dyn AnyItem>]| {
+            let named = |item: &Arc<dyn AnyItem>| EntityRef::new(item.entity_type(), item.id());
+            items.iter().map(named).collect()
+        };
+        Self {
+            set: named(upserts),
+            gone: named(deletes),
+        }
+    }
+}
+
+/// An edge at a deleted end that goes with it, or that refuses the deletion.
+struct Incident {
+    edge_type: &'static str,
+    id: Arc<str>,
+    position: EndPosition,
+    restricts: bool,
 }
 
 /// Coherent in-memory projection over all registered edge item stores.
@@ -2689,7 +2734,45 @@ impl GraphIndex {
         new: Option<&dyn AnyItem>,
         mode: EdgeApplyMode,
     ) -> Result<()> {
-        self.preflight_ignoring(old, new, mode, &HashSet::new(), &HashSet::new())
+        self.preflight_ignoring(old, new, mode, &HashSet::new(), &Beside::default())
+    }
+
+    /// The registration of `edge_type`, when a write of such an edge is refused
+    /// for want of an end.
+    fn enforced(&self, edge_type: &str) -> Option<&'static EdgeRegistration> {
+        self.registration(edge_type).filter(|registration| {
+            let mode = EdgeApplyMode::Authoritative;
+            self.effective_apply_mode(registration.edge_type, mode) == mode
+        })
+    }
+
+    /// The ends without which `edge` can not be here. An edge that outlives an
+    /// end does without it.
+    pub(crate) fn needed_ends(&self, edge: &dyn AnyItem) -> Vec<(EndPosition, EntityRef)> {
+        let ends = self
+            .enforced(edge.entity_type())
+            .and_then(|registration| registration.ends_of(edge).ok());
+        ends.into_iter()
+            .flatten()
+            .filter(|(_, _, outlives)| !outlives)
+            .map(|(position, end, _)| (position, end))
+            .collect()
+    }
+
+    /// The edges here that a deletion of `end` takes or that refuse it.
+    pub(crate) fn edges_at(&self, end: &EntityRef) -> Result<Vec<Arc<dyn AnyItem>>> {
+        let incident = self.incident(end)?.into_iter();
+        let ids: BTreeSet<_> = incident.map(|edge| (edge.edge_type, edge.id)).collect();
+        Ok(self.edges(ids))
+    }
+
+    fn edges(
+        &self,
+        ids: impl IntoIterator<Item = (&'static str, Arc<str>)>,
+    ) -> Vec<Arc<dyn AnyItem>> {
+        ids.into_iter()
+            .filter_map(|(edge_type, id)| self.registry.get(edge_type)?.get_value(&id))
+            .collect()
     }
 
     fn preflight_ignoring(
@@ -2698,9 +2781,11 @@ impl GraphIndex {
         new: Option<&dyn AnyItem>,
         mode: EdgeApplyMode,
         ignored_pair_ids: &HashSet<Arc<str>>,
-        made_with_it: &HashSet<EntityRef>,
+        beside: &Beside,
     ) -> Result<()> {
-        let exists = |entity: &EntityRef| made_with_it.contains(entity) || self.exists(entity);
+        let exists = |entity: &EntityRef| {
+            beside.set.contains(entity) || !beside.gone.contains(entity) && self.exists(entity)
+        };
         let item = new
             .or(old)
             .context("graph mutation has no canonical item")?;
@@ -2711,9 +2796,28 @@ impl GraphIndex {
         let validate = || -> Result<()> {
             let candidate = new.context("edge deletion has no new value")?;
             let endpoints = (registration.extract)(candidate)?;
-            for (endpoint, specification) in [
-                (&endpoints.a, &registration.endpoints[0]),
-                (&endpoints.b, &registration.endpoints[1]),
+            // An edge that outlives an end goes on without it. The end has to
+            // be there only when the edge comes to name it.
+            let goes_on_without = |end: &EntityRef, policy| {
+                policy == EndpointDeletePolicy::RetainDangling
+                    && self
+                        .registry
+                        .get(registration.edge_type)
+                        .and_then(|store| store.get_value(&candidate.id()))
+                        .and_then(|before| registration.ends_of(before.as_ref()).ok())
+                        .is_some_and(|ends| ends.iter().any(|(_, named, _)| named == end))
+            };
+            for (endpoint, specification, policy) in [
+                (
+                    &endpoints.a,
+                    &registration.endpoints[0],
+                    registration.a_delete,
+                ),
+                (
+                    &endpoints.b,
+                    &registration.endpoints[1],
+                    registration.b_delete,
+                ),
             ] {
                 let requirement = (specification.requirement)();
                 if !self.requirement_accepts(&requirement, &endpoint.entity.entity_type) {
@@ -2724,14 +2828,12 @@ impl GraphIndex {
                         endpoint.entity.entity_type
                     );
                 }
-                if !exists(&endpoint.entity) {
-                    bail!(
-                        "{} endpoint {:?} does not exist: {}:{}",
-                        registration.edge_type,
+                if !exists(&endpoint.entity) && !goes_on_without(&endpoint.entity, policy) {
+                    bail!(lacks_end(
+                        candidate,
                         specification.position,
-                        endpoint.entity.entity_type,
-                        endpoint.entity.id
-                    );
+                        &endpoint.entity
+                    ));
                 }
             }
             if registration.self_loops == SelfLoopPolicy::Reject && endpoints.a == endpoints.b {
@@ -2788,7 +2890,8 @@ impl GraphIndex {
     /// Validate an atomic replacement against the final pair occupancy rather
     /// than rejecting desired edges whose conflicting predecessor is deleted
     /// by the same batch. An endpoint that the batch makes is there for its
-    /// edges, as when an undo brings a row back together with them.
+    /// edges, as when an undo brings a row back together with them. One that
+    /// the batch deletes is not.
     pub fn preflight_replace_batch(
         &self,
         upserts: &[Arc<dyn AnyItem>],
@@ -2810,16 +2913,27 @@ impl GraphIndex {
         let has_edges = upserts
             .iter()
             .any(|item| self.registration(item.entity_type()).is_some());
-        let with_it: HashSet<_> = upserts
-            .iter()
-            .filter(|_| has_edges)
-            .map(|item| EntityRef::new(item.entity_type(), item.id()))
-            .collect();
+        if !has_edges {
+            return Ok(());
+        }
+        let beside = Beside::after(upserts, deletes);
         for item in upserts {
             let ignored = ignored_by_type.get(item.entity_type()).unwrap_or(&empty);
-            self.preflight_ignoring(None, Some(item.as_ref()), mode, ignored, &with_it)?;
+            self.preflight_ignoring(None, Some(item.as_ref()), mode, ignored, &beside)?;
         }
         Ok(())
+    }
+
+    /// [`preflight`](Self::preflight) of a row of a batch, whose other rows
+    /// are there for it.
+    pub(crate) fn preflight_beside(
+        &self,
+        old: Option<&dyn AnyItem>,
+        new: Option<&dyn AnyItem>,
+        mode: EdgeApplyMode,
+        beside: &Beside,
+    ) -> Result<()> {
+        self.preflight_ignoring(old, new, mode, &HashSet::new(), beside)
     }
 
     /// Validate reservations that conflict only within one not-yet-reduced batch.
@@ -3118,16 +3232,27 @@ impl GraphIndex {
         telemetry
     }
 
-    /// Enforce restrict/cascade policies for an authoritative endpoint DEL.
-    #[allow(clippy::too_many_lines)]
-    pub fn endpoint_delete_plan(&self, endpoint: &EntityRef) -> Result<EndpointDeletePlan> {
-        let mut cascade = HashSet::new();
-
-        // Eager projections already retain entity-level incidence. Resolve all
-        // indexed policies while holding one coherent graph snapshot, then
-        // materialize only the incident canonical items after releasing it.
-        // Checking both roles before returning the cascade set is load-bearing
-        // for self-loops: Restrict must win over Cascade regardless of role.
+    /// The edges that a deletion of `endpoint` takes or that refuse it.
+    fn incident(&self, endpoint: &EntityRef) -> Result<Vec<Incident>> {
+        let ends = |registration: &EdgeRegistration| {
+            [
+                (EndPosition::B, registration.b_delete),
+                (EndPosition::A, registration.a_delete),
+            ]
+            .into_iter()
+            .filter(|(_, policy)| *policy != EndpointDeletePolicy::RetainDangling)
+        };
+        let mut found = Vec::new();
+        let mut add = |edge_type, id: &Arc<str>, position, policy| {
+            found.push(Incident {
+                edge_type,
+                id: Arc::clone(id),
+                position,
+                restricts: policy == EndpointDeletePolicy::RestrictEndpointDelete,
+            });
+        };
+        // Eager projections already retain entity-level incidence. All of them
+        // are read from one coherent look at the graph.
         {
             let state = self
                 .state
@@ -3137,46 +3262,20 @@ impl GraphIndex {
                 let Some(edges) = state.edge_types.get(edge_type) else {
                     continue;
                 };
-                for (position, ids, policy) in [
-                    (
-                        EndPosition::B,
-                        edges.b_entities.get(endpoint),
-                        registration.b_delete,
-                    ),
-                    (
-                        EndPosition::A,
-                        edges.a_entities.get(endpoint),
-                        registration.a_delete,
-                    ),
-                ] {
-                    if !self.projects_endpoint(edge_type, position) {
-                        continue;
-                    }
-                    let Some(ids) = ids else {
-                        continue;
+                for (position, policy) in ends(registration) {
+                    let entities = match position {
+                        _ if !self.projects_endpoint(edge_type, position) => continue,
+                        EndPosition::A => &edges.a_entities,
+                        EndPosition::B => &edges.b_entities,
                     };
-                    match policy {
-                        EndpointDeletePolicy::RestrictEndpointDelete => {
-                            if let Some(id) = ids.first() {
-                                bail!(
-                                    "cannot delete {}:{}; {} edge {} is incident at {:?}",
-                                    endpoint.entity_type,
-                                    endpoint.id,
-                                    edge_type,
-                                    id,
-                                    position
-                                );
+                    match entities.get(endpoint) {
+                        None => {}
+                        Some(EdgeIds::One(id)) => add(*edge_type, id, position, policy),
+                        Some(EdgeIds::Many(ids)) => {
+                            for id in ids {
+                                add(*edge_type, id, position, policy);
                             }
                         }
-                        EndpointDeletePolicy::CascadeEdge => match ids {
-                            EdgeIds::One(id) => {
-                                cascade.insert((*edge_type, id.clone()));
-                            }
-                            EdgeIds::Many(ids) => {
-                                cascade.extend(ids.iter().cloned().map(|id| (*edge_type, id)));
-                            }
-                        },
-                        EndpointDeletePolicy::RetainDangling => {}
                     }
                 }
             }
@@ -3186,58 +3285,50 @@ impl GraphIndex {
         // pay the canonical scan only when endpoint deletion needs a policy
         // decision; types that retain dangling edges at both roles need no work.
         for (edge_type, registration) in &self.registrations {
-            let a_needs_scan = !self.projects_endpoint(edge_type, EndPosition::A)
-                && registration.a_delete != EndpointDeletePolicy::RetainDangling;
-            let b_needs_scan = !self.projects_endpoint(edge_type, EndPosition::B)
-                && registration.b_delete != EndpointDeletePolicy::RetainDangling;
-            if !a_needs_scan && !b_needs_scan {
-                continue;
-            }
-            let Some(store) = self.registry.get(edge_type) else {
+            let scanned: Vec<_> = ends(registration)
+                .filter(|(position, _)| !self.projects_endpoint(edge_type, *position))
+                .collect();
+            let store = self.registry.get(edge_type);
+            let Some(store) = store.filter(|_| !scanned.is_empty()) else {
                 continue;
             };
             for (_, item) in store.snapshot() {
-                let indexed = IndexedEdge {
-                    id: item.id(),
-                    endpoints: (registration.extract)(item.as_ref())?,
-                    scope: (registration.extract_scope)(item.as_ref())?,
-                };
-                for (position, value, policy) in [
-                    (EndPosition::A, &indexed.endpoints.a, registration.a_delete),
-                    (EndPosition::B, &indexed.endpoints.b, registration.b_delete),
-                ] {
-                    if self.projects_endpoint(edge_type, position)
-                        || policy == EndpointDeletePolicy::RetainDangling
-                        || &value.entity != endpoint
-                    {
-                        continue;
-                    }
-                    match policy {
-                        EndpointDeletePolicy::RestrictEndpointDelete => bail!(
-                            "cannot delete {}:{}; {} edge {} is incident at {:?}",
-                            endpoint.entity_type,
-                            endpoint.id,
-                            edge_type,
-                            indexed.id,
-                            position
-                        ),
-                        EndpointDeletePolicy::CascadeEdge => {
-                            cascade.insert((*edge_type, indexed.id.clone()));
-                        }
-                        EndpointDeletePolicy::RetainDangling => {}
+                let named = registration.ends_of(item.as_ref())?;
+                for (position, policy) in &scanned {
+                    let is_at = |(at, end, _): &(EndPosition, EntityRef, bool)| {
+                        at == position && end == endpoint
+                    };
+                    if named.iter().any(is_at) {
+                        add(*edge_type, &item.id(), *position, *policy);
                     }
                 }
             }
         }
-        let cascade_edges = cascade
+        Ok(found)
+    }
+
+    /// Enforce restrict/cascade policies for an authoritative endpoint DEL.
+    pub fn endpoint_delete_plan(&self, endpoint: &EntityRef) -> Result<EndpointDeletePlan> {
+        let incident = self.incident(endpoint)?;
+        // Both roles are looked at before the cascade is returned. For a
+        // self-loop, Restrict must win over Cascade regardless of role.
+        if let Some(edge) = incident.iter().find(|edge| edge.restricts) {
+            bail!(
+                "cannot delete {}:{}; {} edge {} is incident at {:?}",
+                endpoint.entity_type,
+                endpoint.id,
+                edge.edge_type,
+                edge.id,
+                edge.position
+            );
+        }
+        let cascade: HashSet<_> = incident
             .into_iter()
-            .filter_map(|(edge_type, id)| {
-                self.registry
-                    .get(edge_type)
-                    .and_then(|store| store.get_value(&id))
-            })
+            .map(|edge| (edge.edge_type, edge.id))
             .collect();
-        Ok(EndpointDeletePlan { cascade_edges })
+        Ok(EndpointDeletePlan {
+            cascade_edges: self.edges(cascade),
+        })
     }
 
     #[must_use]

@@ -305,8 +305,14 @@ pub struct Status {
 /// back. The person who ran it can undo it, and the health is good again once
 /// an operator has seen it.
 ///
-/// A batch and an undo are never cut. An undo is its rows, its receipt and the
-/// end of its transaction.
+/// A batch is never cut within a partition or within the shared rows, and an
+/// undo is never cut at all. An undo is its rows, its receipt and the end of
+/// its transaction. A batch over several partitions is one write for each, and
+/// a crash can come between them. Inside
+/// [`Operation::run`](myko::server::Operation::run) the command is then named
+/// as interrupted. Every command of a server runs there. Code that writes on a
+/// bare context has no such place: a part of its batch can be left with nothing
+/// that says so, and an undo of it is refused for want of an end.
 ///
 /// A write that the node refuses although the store took it stops the store,
 /// because others can have seen it. Nothing after it is stored or answered.

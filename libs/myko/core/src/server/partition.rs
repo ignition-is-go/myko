@@ -155,6 +155,7 @@ use crate::{
     wire::MEventType,
 };
 
+mod ends;
 mod held;
 mod recovery;
 mod reversal;
@@ -163,7 +164,9 @@ pub use held::{LiveRows, Reads};
 pub use recovery::PartitionRecovery;
 use recovery::Recovery;
 pub use reversal::{Replacement, ReversalPlan};
+use waiting::Waiting;
 mod transit;
+mod waiting;
 pub(crate) use transit::{Arrival, Leaves, Transit};
 
 type Item = Arc<dyn AnyItem>;
@@ -1040,6 +1043,14 @@ impl Partition {
         // runs behind it.
         let is_derived = Domain::current() == self.domain;
         self.domain.enter(|| {
+            let items = if change == MEventType::SET && origin == Origin::Replay {
+                self.standing(items)
+            } else {
+                items
+            };
+            if items.is_empty() {
+                return Ok(());
+            }
             self.ctx.submit_local_when(items, change, origin, mode, || {
                 // Held until the write is applied: a close waits for it.
                 let admitting = self.admitting.read_recursive();
@@ -1238,11 +1249,21 @@ impl Partition {
     }
 
     /// Apply an admitted write here, whether or not the partition still
-    /// admits writes.
+    /// admits writes. It is in the log, so an edge that lost an end since waits
+    /// and is not refused.
     fn apply(&self, items: Vec<Item>, change: MEventType, origin: Origin, mode: EdgeApplyMode) {
-        let result = self
-            .domain
-            .enter(|| self.ctx.submit_local(items, change, origin, mode));
+        let result = self.domain.enter(|| {
+            let (items, mode) = match (origin, change) {
+                (Origin::Admitted | Origin::Replay, MEventType::SET) => {
+                    (self.standing(items), EdgeApplyMode::Replay)
+                }
+                _ => (items, mode),
+            };
+            if items.is_empty() {
+                return Ok(());
+            }
+            self.ctx.submit_local(items, change, origin, mode)
+        });
         if let Err(error) = result {
             self.fail(error);
         }
@@ -1358,6 +1379,7 @@ impl Partition {
             self.ctx
                 .track_relations(std::slice::from_ref(row), MEventType::DEL);
             self.ctx.search_index().remove_entity(entity_type, id);
+            self.left(row);
         }
         row
     }
@@ -1388,6 +1410,8 @@ impl Partition {
         for row in &rows {
             self.ctx.search_index().index_item(row);
         }
+        self.ctx.ends_came(&rows);
+        self.domain.enter(|| self.bring_back());
     }
 }
 
@@ -1437,10 +1461,11 @@ pub(crate) struct Partitions {
     /// The root context. It names these partitions weakly.
     root: MykoServerContext,
     open: DashMap<PartitionKey, Arc<Partition>, ahash::RandomState>,
-    /// Keyed rows a loaded log holds for a partition that is not open, by
-    /// the key they name, or under `None` when they name none. A partition
-    /// takes its rows when it opens.
-    held: Mutex<BTreeMap<Option<PartitionKey>, Vec<Item>>>,
+    /// Keyed rows for which something is not there yet: their partition, or an
+    /// end of an edge.
+    waiting: Waiting,
+    /// The partitioned types that are edges or can be the end of one.
+    in_graphs: HashSet<&'static str>,
     /// Every partition still alive, closing ones included, for a one-shot
     /// read on root made from inside one of their waves.
     alive: Mutex<Vec<Weak<Partition>>>,
@@ -1556,6 +1581,8 @@ impl Partitions {
             std::panic::panic_any(refused);
         }
         let schema = Arc::new(schema);
+        let kinds: Vec<_> = schema.routes.keys().copied().collect();
+        let in_graphs = ends::in_graphs(&kinds);
         let declared = Arc::clone(&schema);
         root.registry
             .declare_partitioned(Arc::new(move |entity_type| {
@@ -1565,7 +1592,8 @@ impl Partitions {
             schema,
             root: root.as_partition_member(partitions.clone()),
             open: DashMap::with_hasher(ahash::RandomState::new()),
-            held: Mutex::new(BTreeMap::new()),
+            waiting: Waiting::default(),
+            in_graphs,
             alive: Mutex::new(Vec::new()),
             placements,
             topology: ReentrantMutex::new(()),
@@ -1827,48 +1855,55 @@ impl Partitions {
     /// shared row is in root's stores: the rows that open partitions first,
     /// then each partitioned row in the partition that takes it. A keyed row
     /// whose partition is not open is held until it opens; a routed row
-    /// nothing takes is held by its placement.
+    /// nothing takes is held by its placement. The rows are in the log, so
+    /// none is refused for what an edge schema says of new ones.
     pub(crate) fn load(&self, rows: Vec<Item>) -> Result<(), PersistError> {
         let (opening, partitioned): (Vec<_>, Vec<_>) = rows
             .into_iter()
             .partition(|row| self.schema.lifecycle == Some(row.entity_type()));
-        let land = |row: Item| {
+        let land = |rows: Vec<Item>| {
             self.submit(
                 &self.root,
-                vec![row],
+                rows,
                 MEventType::SET,
                 Origin::Replay,
-                EdgeApplyMode::Authoritative,
+                EdgeApplyMode::Replay,
             )
         };
         for row in opening {
-            land(row)?;
+            land(vec![row])?;
         }
-        // A store hands its rows over in an order of its own, and an edge is
-        // refused where a row it ends at is not there yet.
+        // A store hands its rows over in an order of its own. The edges come
+        // last and together, since an edge can be the end of another.
         let is_edge = |row: &Item| {
             inventory::iter::<crate::graph::EdgeRegistration>
                 .into_iter()
                 .any(|edge| edge.edge_type == row.entity_type())
         };
-        let (edges, others): (Vec<_>, Vec<_>) = partitioned.into_iter().partition(is_edge);
-        for row in others.into_iter().chain(edges) {
-            if let Some(Route::Keyed(key_of)) = self.schema.routes.get(row.entity_type()) {
+        let (edges, others): (Vec<_>, Vec<_>) = partitioned
+            .into_iter()
+            .filter(|row| {
+                let Some(Route::Keyed(key_of)) = self.schema.routes.get(row.entity_type()) else {
+                    return true;
+                };
                 let key = key_of(row.as_ref());
-                if key.as_ref().is_none_or(|key| !self.open.contains_key(key)) {
-                    self.held.lock().entry(key).or_default().push(row);
-                    continue;
+                let is_open = key.as_ref().is_some_and(|key| self.open.contains_key(key));
+                if !is_open {
+                    self.waiting.put(key, row, Vec::new());
                 }
-            }
-            land(row)?;
+                is_open
+            })
+            .partition(is_edge);
+        for row in others {
+            land(vec![row])?;
         }
-        Ok(())
+        land(edges)
     }
 
-    /// Rows held outside every partition, by type.
+    /// Rows that no partition shows for want of something, by type.
     pub(crate) fn held_rows(&self) -> BTreeMap<Arc<str>, usize> {
         let mut held: BTreeMap<Arc<str>, usize> = BTreeMap::new();
-        for row in self.held.lock().values().flatten() {
+        for row in self.waiting.all() {
             let count = held.entry(Arc::from(row.entity_type())).or_default();
             *count = count.saturating_add(1);
         }
@@ -1886,16 +1921,11 @@ impl Partitions {
         held
     }
 
-    /// The rows of `entity_type` held outside every partition.
+    /// The rows of `entity_type` that no partition shows for want of
+    /// something.
     pub(crate) fn held_of(&self, entity_type: &str) -> Vec<Item> {
-        let mut held: Vec<Item> = self
-            .held
-            .lock()
-            .values()
-            .flatten()
-            .filter(|row| row.entity_type() == entity_type)
-            .cloned()
-            .collect();
+        let mut held = self.waiting.all();
+        held.retain(|row| row.entity_type() == entity_type);
         if let Some(placements) = self.placements.get(entity_type) {
             held.extend(
                 placements
@@ -1986,20 +2016,22 @@ impl Partitions {
         }
         // The rows that waited for it are on their way before anybody can find
         // the partition and write one of them. They are older.
-        let held = self.held.lock().remove(&Some(partition.key.clone()));
+        let held = self.waiting.take_all(&Some(partition.key.clone()));
         let follows_shared =
             SharedWrite::active() || Domain::propagating().is_some_and(|wave| wave.is_root());
-        for row in held.into_iter().flatten() {
-            partition.remember(&row, MEventType::SET);
-            let (rows, change) = (vec![row], MEventType::SET);
-            let (origin, mode) = (Origin::Replay, EdgeApplyMode::Authoritative);
+        for row in &held {
+            partition.remember(row, MEventType::SET);
+        }
+        if !held.is_empty() {
+            let change = MEventType::SET;
+            let (origin, mode) = (Origin::Replay, EdgeApplyMode::Replay);
             let landed = if follows_shared {
-                partition.write_following(&rows, change, origin, mode, None)
+                partition.write_following(&held, change, origin, mode, None)
             } else {
-                partition.write(rows, change, origin, mode)
+                partition.write(held, change, origin, mode)
             };
             if let Err(error) = landed {
-                tracing::error!(partition = %partition.key, %error, "a held row was refused");
+                tracing::error!(partition = %partition.key, %error, "the rows that waited were refused");
             }
         }
         self.open.insert(key, Arc::clone(&partition));
@@ -2141,6 +2173,19 @@ impl Partitions {
             }
         }
 
+        let leaving = if change == MEventType::SET && origin.should_prepare() {
+            let rows: Vec<_> = keyed
+                .values()
+                .flat_map(|(_, items)| items)
+                .chain(resolved.values().flatten())
+                .chain(&shared)
+                .cloned()
+                .collect();
+            self.check_ends(&rows, &[], mode)?
+        } else {
+            Vec::new()
+        };
+
         // Data flows from shared into partitions, never back. A partition's
         // wave writes only its own partition.
         let propagating = Domain::propagating();
@@ -2198,6 +2243,7 @@ impl Partitions {
             };
             self.submit_resolved(entity_type, items, &write, follows_shared)?;
         }
+        self.take_out(leaving);
         Ok(())
     }
 
@@ -2616,7 +2662,7 @@ impl Partitions {
                 vec![item],
                 change,
                 Origin::Replay,
-                EdgeApplyMode::Authoritative,
+                EdgeApplyMode::Replay,
             )
         };
         for (_, (item, change)) in shared {
@@ -2689,6 +2735,9 @@ impl Partitions {
                 }
                 self.follow_lifecycle(item);
             }
+        }
+        if change == MEventType::SET {
+            self.shared_ends_came(items);
         }
         let partitioned = |entity_type: &str| self.is_partitioned(entity_type);
         if !self.root.ensures_into(&partitioned) {

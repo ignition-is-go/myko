@@ -1,8 +1,11 @@
 //! What goes with a reversal, and whether it may.
 //!
 //! One rule. An undo is allowed when everything that goes with it is the work
-//! that it undoes or was written by the server alone, and when the rows that
-//! it leaves still have what they stand on.
+//! that it undoes or was written by the server alone, and when it takes from
+//! no row that stays what that row stands on: the ends of an edge, what a row
+//! belongs to and refers to, and the list of an owner that has it. A row that
+//! moves to another partition is gone from the one that it leaves. What a row
+//! lacked before the undo is not taken by it.
 //!
 //! What goes is found as a deletion finds it: by what the relationships say
 //! goes with a deleted row, by the edges at a deleted end and by the partition
@@ -17,11 +20,11 @@ use std::{
 use super::{UndoReadContext, failure};
 use crate::{
     command::CommandError,
-    graph::{EdgeRegistration, EntityRef},
+    graph::{EdgeRegistration, EntityRef, lacks_end},
     item::AnyItem,
     server::{
-        EnsuredRow, HistoryEntityKey, Link, LiveRows, Replacement, RowLife, Rows, Stands, aside,
-        is_taken, named,
+        EnsuredRow, HistoryEntityKey, Link, LiveRows, OwnsManyLookup, Replacement, RowLife, Rows,
+        Stands, aside, is_taken, named,
     },
     store::transactions::Written,
 };
@@ -120,8 +123,24 @@ impl<'a> Planned<'a> {
                 );
                 self.live.server().exists_unloaded(kind, id) || found.is_some()
             },
-            |change| change.after.is_some(),
+            |change| {
+                let after = change.after.as_ref();
+                after.is_some_and(|after| {
+                    edge.is_none_or(|edge| self.live.is_beside((edge, false), (after, false)))
+                })
+            },
         )
+    }
+
+    /// Whether an owner lists `row` when the reversal is done, as a start
+    /// looks for it.
+    fn is_listed(&self, list: &OwnsManyLookup, row: &Item) -> bool {
+        let is_written = |row: &Item| !self.changes.contains_key(&key(row));
+        let owners = self.naming(&list.link, std::slice::from_ref(row));
+        owners.iter().any(|owner| {
+            let places = ((row, is_written(row)), (owner, is_written(owner)));
+            self.live.is_beside(places.0, places.1)
+        })
     }
 }
 
@@ -149,8 +168,14 @@ impl Rows for Planned<'_> {
     }
 }
 
-/// Every row that goes with a reversal, as it is when it goes.
-pub(super) struct Closure(HashMap<HistoryEntityKey, Item>);
+/// What a reversal takes beyond what it says.
+pub(super) struct Closure {
+    /// Every row that goes with it, as it is when it goes.
+    going: HashMap<HistoryEntityKey, Item>,
+    /// The rows that stay and that no owner lists any more. The next start
+    /// removes them.
+    unlisted: Vec<Item>,
+}
 
 impl Closure {
     /// # Errors
@@ -194,11 +219,63 @@ impl Closure {
                 }
             }
         }
-        Ok(Self(rows))
+        let unlisted = Self::unlisted(live, changes, &planned, &rows);
+        Ok(Self {
+            going: rows,
+            unlisted,
+        })
     }
 
-    /// The rows that go and that the reversal did not make, for the journal
-    /// to say who wrote them. A row that nothing stores holds no edit.
+    /// The rows that no owner lists after the reversal though they stay: the
+    /// ones that one lists now, and the ones that come back.
+    fn unlisted(
+        live: &LiveRows<'_>,
+        changes: &Changes,
+        planned: &Planned<'_>,
+        going: &HashMap<HistoryEntityKey, Item>,
+    ) -> Vec<Item> {
+        let server = live.server();
+        let relations = server.relations();
+        let mut unlisted: HashMap<HistoryEntityKey, Item> = HashMap::new();
+        let mut look = |list: &OwnsManyLookup, row: Item| {
+            let key = key(&row);
+            let is_kept = going.contains_key(&key)
+                || !server.persists_durably(row.entity_type())
+                // An owner that this server did not load can list it.
+                || server.registry.unloaded().has_any(list.local_type);
+            if !is_kept && !planned.is_listed(list, &row) {
+                unlisted.insert(key, row);
+            }
+        };
+        for change in changes.values() {
+            for now in &change.now {
+                for list in relations.lists_of(now.entity_type()) {
+                    for id in (list.extract_ids)(now.as_any()).unwrap_or_default() {
+                        if let Some(row) = planned.owned(now, list.foreign_type, &id) {
+                            look(list, row);
+                        }
+                    }
+                }
+            }
+            // A row that comes back, or that goes from beside its owner.
+            for after in &change.after {
+                for list in relations.lists_with(after.entity_type()) {
+                    let comes = change.now.as_ref().is_none_or(|now| {
+                        let named = std::slice::from_ref(now);
+                        live.moves(now, after) && !live.naming(&list.link, named, false).is_empty()
+                    });
+                    if comes {
+                        look(list, Arc::clone(after));
+                    }
+                }
+            }
+        }
+        unlisted.into_values().collect()
+    }
+
+    /// The rows that go and that the reversal did not make, and the ones that
+    /// no list has any more, for the journal to say who wrote them. A row that
+    /// nothing stores holds no edit.
     pub(super) fn asked(&self, live: &LiveRows<'_>, changes: &Changes) -> Vec<EnsuredRow> {
         let server = live.server();
         let is_made_by_it = |key: &HistoryEntityKey| {
@@ -206,15 +283,17 @@ impl Closure {
                 .get(key)
                 .is_some_and(|change| change.after.is_none())
         };
-        let mut asked: Vec<_> = self
-            .0
-            .iter()
-            .filter(|(key, row)| !is_made_by_it(key) && server.persists_durably(row.entity_type()))
-            .map(|(key, row)| {
+        let going = self
+            .going
+            .values()
+            .filter(|row| !is_made_by_it(&key(row)) && server.persists_durably(row.entity_type()));
+        let mut asked: Vec<_> = going
+            .chain(&self.unlisted)
+            .map(|row| {
                 let ensured_for = server.relations().ensured_for(row.as_ref());
                 let parents = ensured_for.into_iter().flatten().chain(live.room_of(row));
                 EnsuredRow {
-                    key: key.clone(),
+                    key: key(row),
                     parents: parents.map(|parent| key_of(&parent)).collect(),
                     until: i64::MAX,
                 }
@@ -245,11 +324,21 @@ impl Closure {
                 key.item_type, key.item_id
             )
         };
+        let is_of_a_person = |key: &_| lives.stands(key, undone) == Stands::Person;
         for row in self.asked(live, changes) {
-            if lives.stands(&row.key, undone) == Stands::Person {
+            if self.going.contains_key(&row.key) && is_of_a_person(&row.key) {
                 return Err(newer(&row.key));
             }
         }
+        let mut unlisted: Vec<_> = self.unlisted.iter().map(key).collect();
+        unlisted.sort_by(|a, b| (&a.item_type, &a.item_id).cmp(&(&b.item_type, &b.item_id)));
+        if let Some(row) = unlisted.iter().find(|key| is_of_a_person(key)) {
+            return Err(format!(
+                "undo would leave {}:{} in the list of no owner",
+                row.item_type, row.item_id
+            ));
+        }
+        self.edges_left(live, changes)?;
         // What stays is looked for where a start looks, in every partition.
         let planned = Planned::new(live, changes, true);
         let relations = live.server().relations();
@@ -258,7 +347,7 @@ impl Closure {
         // A deletion does not take these along. It rewrites a list, it leaves
         // a reference as it is, and it does not look in another partition.
         let mut going: BTreeMap<_, Vec<Item>> = BTreeMap::new();
-        for (_, row) in self.0.iter().filter(|(key, _)| is_there(key)) {
+        for (_, row) in self.going.iter().filter(|(key, _)| is_there(key)) {
             going
                 .entry(row.entity_type())
                 .or_default()
@@ -267,34 +356,50 @@ impl Closure {
         for rows in going.values() {
             for leaning in relations.leaning_on(rows, &planned) {
                 let key = key(&leaning);
-                if !self.0.contains_key(&key) && live.server().persists_durably(&key.item_type) {
+                if !self.going.contains_key(&key) && live.server().persists_durably(&key.item_type)
+                {
                     return Err(newer(&key));
                 }
             }
         }
         let stays = |named: &EntityRef, edge: Option<&Item>| {
-            !self.0.contains_key(&key_of(named)) && planned.has(named, edge)
+            !self.going.contains_key(&key_of(named)) && planned.has(named, edge)
+        };
+        // What a row lacked before is not taken by the undo.
+        let takes = |named: &EntityRef| {
+            let key = key_of(named);
+            changes.get(&key).map_or_else(
+                || self.going.contains_key(&key),
+                |change| change.now.is_some(),
+            )
         };
         let set = changes.iter().filter_map(|(key, change)| {
             let row = change.after.as_ref()?;
-            (!self.0.contains_key(key)).then_some(row)
+            (!self.going.contains_key(key)).then_some((row, change.now.as_ref()))
         });
-        for row in set {
+        for (row, now) in set {
+            let stood_on = now.map(|now| relations.stands_on(now.as_ref()));
+            let stood_on = stood_on.unwrap_or_default();
+            let did_name = |named: &EntityRef| stood_on.iter().any(|(stood, _)| stood == named);
             let stands_on = relations.stands_on(row.as_ref()).into_iter();
             let mut missing = stands_on
                 .filter(|(named, _)| !stays(named, None))
+                .filter(|(named, _)| takes(named) || !did_name(named))
                 .collect::<Vec<_>>();
             for (edge, _) in planned
                 .edges
                 .iter()
                 .filter(|(_, edge)| Arc::ptr_eq(edge, row))
             {
-                let ends = (edge.extract)(row.as_ref()).map_err(|error| error.to_string())?;
-                let ends = [ends.a.entity, ends.b.entity].into_iter();
-                missing.extend(
-                    ends.filter(|end| !stays(end, Some(row)))
-                        .map(|end| (end, false)),
-                );
+                let ends = |row: &Item| edge.ends_of(row.as_ref()).map_err(|e| e.to_string());
+                let had = now.map(ends).transpose()?;
+                let had = |end: &EntityRef| had.iter().flatten().any(|(_, had, _)| had == end);
+                for (_, end, outlives) in ends(row)? {
+                    // It goes on without an end that it outlives.
+                    if !stays(&end, Some(row)) && !(outlives && had(&end)) {
+                        missing.push((end, false));
+                    }
+                }
             }
             if let Some((missing, only_refers)) = missing.first() {
                 let what = if *only_refers {
@@ -311,6 +416,27 @@ impl Closure {
         Ok(())
     }
 
+    /// Refuses a reversal that moves an end away from an edge that stays.
+    fn edges_left(&self, live: &LiveRows<'_>, changes: &Changes) -> Result<(), String> {
+        for change in changes.values() {
+            let (Some(now), Some(after)) = (&change.now, &change.after) else {
+                continue;
+            };
+            if !live.moves(now, after) {
+                continue;
+            }
+            for (edge, position) in live.needing(now)? {
+                let key = key(&edge);
+                if !changes.contains_key(&key) && !self.going.contains_key(&key) {
+                    let end = EntityRef::new(now.entity_type(), now.id());
+                    let lacks = lacks_end(edge.as_ref(), position, &end);
+                    return Err(format!("{lacks}, which the undo would move away"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// What the reversal writes: the rows that it sets and that stay, and the
     /// rows that it removes. A row that it would set and that goes is removed
     /// when it is there, because a deletion reads the row as it is and could
@@ -319,7 +445,7 @@ impl Closure {
         let mut replacement = Replacement::default();
         for (key, change) in changes {
             match (&change.after, &change.now) {
-                (Some(after), _) if !self.0.contains_key(key) => {
+                (Some(after), _) if !self.going.contains_key(key) => {
                     replacement.upserts.push(Arc::clone(after));
                 }
                 (_, Some(now)) => replacement.deletes.push(Arc::clone(now)),
@@ -345,7 +471,7 @@ impl Closure {
             .filter(|row| {
                 let as_made = lives.stands(&row.key, undone) == Stands::Server { as_made: true };
                 let ensured = self
-                    .0
+                    .going
                     .get(&row.key)
                     .map(|row| relations.ensured_for(row.as_ref()));
                 !(as_made && ensured.flatten().is_some())

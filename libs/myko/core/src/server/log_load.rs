@@ -44,7 +44,11 @@ impl std::fmt::Display for LoadSummary {
                 .join(", ")
         };
         if !self.held.is_empty() {
-            write!(f, "; held, waiting for a partition: {}", list(&self.held))?;
+            write!(
+                f,
+                "; held, waiting for a partition or for the end of an edge: {}",
+                list(&self.held)
+            )?;
         }
         if !self.unreadable.is_empty() {
             write!(

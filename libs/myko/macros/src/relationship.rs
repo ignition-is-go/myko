@@ -585,6 +585,19 @@ fn generate_owns_many_registrations(local_type: &str, info: &RelationshipInfo) -
                                 std::sync::Arc::new(updated) as std::sync::Arc<dyn #krate::item::AnyItem>
                             })
                         },
+                        give_ids: |item: &dyn std::any::Any, from: &dyn std::any::Any, ids: &[std::sync::Arc<str>]| -> Option<std::sync::Arc<dyn #krate::item::AnyItem>> {
+                            let item = item.downcast_ref::<#local_type_ident>()?;
+                            let from = from.downcast_ref::<#local_type_ident>()?;
+                            let mut updated = item.clone();
+                            updated.#field_ident = ids
+                                .iter()
+                                .filter_map(|id| {
+                                    item.#field_ident.iter().chain(from.#field_ident.iter()).find(|known| &***known == &**id)
+                                })
+                                .cloned()
+                                .collect();
+                            Some(std::sync::Arc::new(updated) as std::sync::Arc<dyn #krate::item::AnyItem>)
+                        },
                         exclude_from_tree: #exclude_from_tree,
                     }
                 }

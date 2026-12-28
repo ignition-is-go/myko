@@ -6,12 +6,14 @@
 //! wrote what it read, and makes its own changes in memory. If somebody did, it
 //! starts again.
 
-use super::{Around, TransactionUndo, UndoHistoryBoundary, UndoReadContext, failure};
+use super::{
+    Around, TransactionUndo, UndoHistoryBoundary, UndoReadContext, failure, listed::Taken,
+};
 use crate::{
     command::{CommandContext, CommandError, answer},
     identity::UserId,
     prelude::*,
-    server::{HistoryEntityKey, LiveRows, Reads, TransactionHistory, aside},
+    server::{HistoryEntityKey, LiveRows, MykoServerContext, Reads, TransactionHistory, aside},
     store::transactions::Written,
 };
 
@@ -53,10 +55,14 @@ pub(super) struct Relies<'a> {
 
 impl Relies<'_> {
     /// Whether `written` can change what was read.
-    fn is_outdated(&self, written: &Written) -> bool {
-        // A later change of a row stays, and the undo says so.
+    fn is_outdated(&self, server: &MykoServerContext, written: &Written) -> bool {
+        // A later change of a row stays, and the undo says so. One of a list
+        // that only lost ids does not refuse it.
         let conflicts = |history: &&TransactionHistory| {
-            history.changes.iter().any(|change| change.has_conflict)
+            history
+                .changes
+                .iter()
+                .any(|change| change.has_conflict && Taken::of(server, history, change).is_none())
         };
         if self.histories.iter().any(conflicts) {
             return false;
@@ -129,7 +135,7 @@ pub(super) fn act_on<H, P, T>(
         let is_outdated = || {
             let written = watch.written();
             // Reading looks whether another command has the id of this one.
-            written.transactions.contains(ctx.tx()) || relies(&found).is_outdated(&written)
+            written.transactions.contains(ctx.tx()) || relies(&found).is_outdated(server, &written)
         };
         let mut held = {
             let live = LiveRows::of(server);

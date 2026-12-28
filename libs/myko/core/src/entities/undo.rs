@@ -2,6 +2,7 @@
 use std::sync::Arc;
 mod closure;
 mod fresh;
+mod listed;
 mod lost;
 
 use crate::{
@@ -21,6 +22,7 @@ pub use preview::*;
 mod list;
 pub use list::*;
 mod range;
+use listed::Taken;
 pub use range::*;
 use range::{Receipts, changes_of};
 
@@ -588,7 +590,8 @@ fn prepare_changes_with(
             .require_undo_backend(&change.key.item_type)
             .map_err(|error| failure(ctx, error))?;
         let name = format!("{}:{}", change.key.item_type, change.key.item_id);
-        if change.has_conflict {
+        let taken = Taken::of(ctx.__server_ctx(), history, change);
+        if change.has_conflict && taken.is_none() {
             conflicts.push(name);
             continue;
         }
@@ -609,9 +612,15 @@ fn prepare_changes_with(
         let matches = current.as_ref().map_or(!is_set, |current| {
             is_set && is_as_recorded(current, last.as_ref(), &change.last.item)
         });
+        if let (false, Some(taken), Some(current)) = (matches, &taken, &current) {
+            upserts.push(taken.give_back(current));
+            continue;
+        }
         if !matches {
             // The history was read before this value was.
-            if watch.is_some_and(|watch| watch.written().rows.contains(&change.key)) {
+            if change.has_conflict
+                || watch.is_some_and(|watch| watch.written().rows.contains(&change.key))
+            {
                 conflicts.push(name);
             } else {
                 unexplained.push(name);

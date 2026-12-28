@@ -92,6 +92,11 @@ pub type ArrayExtractor = fn(&dyn std::any::Any) -> Option<Vec<Arc<str>>>;
 /// Type alias for a function that removes an ID from a parent's array and returns the updated entity
 pub type ArrayRemover = fn(&dyn std::any::Any, &str) -> Option<Arc<dyn AnyItem>>;
 
+/// Type alias for a function that returns a parent with exactly these IDs in its array, in this
+/// order. Each ID is one that the parent has, or that the second value of the same parent has.
+pub type ArrayGiver =
+    fn(&dyn std::any::Any, &dyn std::any::Any, &[Arc<str>]) -> Option<Arc<dyn AnyItem>>;
+
 /// The ID of the entity `ensure_for` creates for `local_type` and one
 /// combination of dependency IDs, in the attribute's declared order.
 ///
@@ -154,6 +159,8 @@ pub enum Relation {
         extract_ids: ArrayExtractor,
         /// Function to remove an ID from parent and return updated entity as Value
         remove_id: ArrayRemover,
+        /// Function to give a parent the IDs of its array, in order
+        give_ids: ArrayGiver,
         /// If true, exclude this child type from entity tree exports.
         exclude_from_tree: bool,
     },
@@ -394,6 +401,7 @@ mod tests {
             foreign_type: "BindingNode",
             extract_ids: dummy_array_extractor,
             remove_id: dummy_array_remover,
+            give_ids: |_, _, _| None,
             exclude_from_tree: false,
         };
 

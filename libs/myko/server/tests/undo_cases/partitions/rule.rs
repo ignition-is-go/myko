@@ -377,16 +377,17 @@ pub fn the_list_of_an_owner_without_a_row_that_went_is_stored() -> anyhow::Resul
     anyhow::ensure!(left == Some(vec!["p".into(), "q".into()]), "{left:?}");
     anyhow::ensure!(rooms.count::<UndoPiece>("red") == 2);
 
-    // A list that somebody wrote since is not written over.
+    // A list that somebody wrote since keeps that, and gets the row back.
     rooms.delete("bob", "drop-2", Some("red"), &piece("p"))?;
     rooms.edit("alice", "three", Some("red"), &piece("r"))?;
     rooms.edit("alice", "own-2", Some("red"), &set_of(&["q", "r"]))?;
     let undone = rooms.lost("bob", "drop-2");
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    let left = pieces(&rooms);
     anyhow::ensure!(
-        matches!(&undone, Err(why) if why.contains("conflicts with later edits")),
-        "{undone:?}"
+        left == Some(vec!["p".into(), "q".into(), "r".into()]),
+        "{left:?}"
     );
-    anyhow::ensure!(pieces(&rooms) == Some(vec!["q".into(), "r".into()]));
     Ok(())
 }
 

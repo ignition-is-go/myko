@@ -473,6 +473,113 @@ fn an_edge_that_is_stored_before_the_row_it_ends_at_is_loaded() {
     assert_eq!(labelled(&a), [Arc::<str>::from("labelling-a")]);
 }
 
+fn card(board: &str) -> PgCard {
+    PgCard {
+        id: format!("card-{board}").into(),
+        board: board.into(),
+    }
+}
+
+/// A node on a log that holds board `a`, an edge there and one of its ends.
+fn without_an_end(has_label: bool) -> (MykoServerContext, MykoServerContext) {
+    use myko::wire::{MEvent, MEventType::SET};
+    let root = root(schema());
+    let mut loading = root.load_log();
+    loading.push(&MEvent::from_item(&PgBoard { id: "a".into() }, SET, "log"));
+    loading.push(&MEvent::from_item(&labelling("a"), SET, "log"));
+    loading.push(&if has_label {
+        MEvent::from_item(&PgLabel { id: "l".into() }, SET, "log")
+    } else {
+        MEvent::from_item(&card("a"), SET, "log")
+    });
+    let summary = loading
+        .finish()
+        .expect("no edge keeps a node from starting");
+    assert_eq!(summary.held.get(PgLabelling::ENTITY_NAME_STATIC), Some(&1));
+    root.settle();
+    let a = root.partition(&PartitionKey::new("a")).expect("board a");
+    assert!(labelled(&a).is_empty(), "it is shown without an end");
+    (root, a)
+}
+
+#[test]
+fn an_edge_without_an_end_is_there_again_when_the_end_is() {
+    let _serial = SERIAL.lock();
+    for has_label in [true, false] {
+        let (root, a) = without_an_end(has_label);
+        if has_label {
+            root.set(&card("a")).expect("card");
+        } else {
+            root.set(&PgLabel { id: "l".into() }).expect("label");
+        }
+        root.settle();
+        assert_eq!(labelled(&a), [Arc::<str>::from("labelling-a")]);
+    }
+}
+
+#[test]
+fn an_edge_that_was_removed_while_it_waited_does_not_come_back() {
+    let _serial = SERIAL.lock();
+    let (root, a) = without_an_end(true);
+    a.del(&labelling("a"))
+        .expect("an edge that waits can be removed");
+    root.set(&card("a")).expect("card");
+    root.settle();
+    assert!(labelled(&a).is_empty());
+}
+
+#[test]
+fn a_later_write_of_an_edge_stays_and_not_the_one_that_waited() {
+    let _serial = SERIAL.lock();
+    let (root, a) = without_an_end(true);
+    let other = PgCard {
+        id: "other".into(),
+        board: "a".into(),
+    };
+    root.set(&other).expect("card");
+    let mut later = labelling("a");
+    later.card_id = other.id.clone();
+    root.set(&later).expect("its ends are there");
+    root.set(&card("a")).expect("card");
+    root.settle();
+    let edge = a
+        .entity_snapshot::<PgLabelling>(&later.id)
+        .expect("the edge");
+    assert_eq!(edge.card_id, other.id);
+}
+
+#[test]
+fn a_write_of_an_edge_without_an_end_is_refused_and_names_it() {
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    let mut edge = labelling("a");
+    edge.id = "stray".into();
+    edge.card_id = "card-b".into();
+    let refused = fixture.root.set(&edge).expect_err("its card is in b");
+    assert!(refused.message.contains("PgLabelling:stray"), "{refused}");
+    assert!(refused.message.contains("PgCard:card-b"), "{refused}");
+}
+
+#[test]
+fn a_row_leaves_the_partition_that_it_moves_from() {
+    let _serial = SERIAL.lock();
+    let Fixture { root, a, b } = fixture();
+    let moved = PgCard {
+        id: "card-a".into(),
+        board: "b".into(),
+    };
+    let refused = root.set(&moved).expect_err("an edge in a needs it");
+    assert!(
+        refused.message.contains("PgLabelling:labelling-a"),
+        "{refused}"
+    );
+    root.del(&labelling("a")).expect("the edge");
+    root.set(&moved).expect("nothing needs it");
+    root.settle();
+    assert!(a.entity_snapshot::<PgCard>(&moved.id).is_none());
+    assert!(b.entity_snapshot::<PgCard>(&moved.id).is_some());
+}
+
 #[test]
 fn root_reads_the_shared_edges_a_loaded_snapshot_holds() {
     use myko::wire::{MEvent, MEventType};

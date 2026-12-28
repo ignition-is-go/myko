@@ -94,7 +94,7 @@ pub use persister::{
 };
 pub use protocol::{message_to_cbor, message_to_json};
 pub use relationship_manager::RelationshipManager;
-pub(crate) use relationship_manager::{Link, Rows, named};
+pub(crate) use relationship_manager::{Link, OwnsManyLookup, Rows, named};
 
 mod proposed_state;
 mod transaction_history;

@@ -235,10 +235,10 @@ impl Partitions {
         }
         let restored = fresh.domain.enter(|| {
             fresh.ctx.submit_local(
-                rows,
+                fresh.standing(rows),
                 MEventType::SET,
                 Origin::Replay,
-                EdgeApplyMode::Authoritative,
+                EdgeApplyMode::Replay,
             )
         });
         if let Err(error) = restored {

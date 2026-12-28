@@ -103,7 +103,7 @@ use crate::{
     core::item::AnyItem,
     graph::EntityRef,
     relationship::{
-        ArrayExtractor, ArrayRemover, EnsureForDependency, EntityFactory, FkExtractor,
+        ArrayExtractor, ArrayGiver, ArrayRemover, EnsureForDependency, EntityFactory, FkExtractor,
         ReferenceExtractor, Relation, ensure_for_id, iter_references, iter_relations,
     },
     wire::MEventType,
@@ -248,13 +248,14 @@ impl Rows for Stored<'_> {
 
 /// Lookup info for `OwnsMany` cascades
 #[derive(Clone)]
-struct OwnsManyLookup {
-    local_type: &'static str,
-    foreign_type: &'static str,
-    extract_ids: ArrayExtractor,
-    remove_id: ArrayRemover,
+pub(crate) struct OwnsManyLookup {
+    pub(crate) local_type: &'static str,
+    pub(crate) foreign_type: &'static str,
+    pub(crate) extract_ids: ArrayExtractor,
+    pub(crate) remove_id: ArrayRemover,
+    pub(crate) give_ids: ArrayGiver,
     /// The owner names what it owns.
-    link: Link,
+    pub(crate) link: Link,
 }
 
 /// Lookup info for `EnsureFor` cascades
@@ -420,8 +421,19 @@ impl RelationshipTables {
                 foreign_type,
                 extract_ids,
                 remove_id,
+                give_ids,
                 ..
-            } => self.register_owns_many(local_type, foreign_type, *extract_ids, *remove_id),
+            } => {
+                let link = self.link(local_type, foreign_type, Names::Many(*extract_ids));
+                self.register_owns_many(OwnsManyLookup {
+                    local_type,
+                    foreign_type,
+                    extract_ids: *extract_ids,
+                    remove_id: *remove_id,
+                    give_ids: *give_ids,
+                    link,
+                });
+            }
             Relation::EnsureFor {
                 local_type,
                 dependencies,
@@ -498,21 +510,9 @@ impl RelationshipTables {
             .push(link);
     }
 
-    fn register_owns_many(
-        &mut self,
-        local_type: &'static str,
-        foreign_type: &'static str,
-        extract_ids: ArrayExtractor,
-        remove_id: ArrayRemover,
-    ) {
+    fn register_owns_many(&mut self, lookup: OwnsManyLookup) {
+        let (local_type, foreign_type) = (lookup.local_type, lookup.foreign_type);
         trace!("RelationshipManager: Registered OwnsMany {local_type} ->> {foreign_type}");
-        let lookup = OwnsManyLookup {
-            local_type,
-            foreign_type,
-            extract_ids,
-            remove_id,
-            link: self.link(local_type, foreign_type, Names::Many(extract_ids)),
-        };
         self.owns_many_by_local
             .entry(local_type)
             .or_default()
@@ -927,6 +927,16 @@ impl RelationshipManager {
             .chain(owned)
             .filter(|taken| !taken.is_empty())
             .map(|taken| taken.into_values().collect())
+    }
+
+    /// The lists of owned rows that a row of `kind` has.
+    pub(crate) fn lists_of(&self, kind: &str) -> impl Iterator<Item = &OwnsManyLookup> {
+        self.owns_many_by_local.get(kind).into_iter().flatten()
+    }
+
+    /// The lists that a row of `kind` can be owned by.
+    pub(crate) fn lists_with(&self, kind: &str) -> impl Iterator<Item = &OwnsManyLookup> {
+        self.owns_many_by_foreign.get(kind).into_iter().flatten()
     }
 
     /// The rows that list one of `items`, which are of one type, as owned,

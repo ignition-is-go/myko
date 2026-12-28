@@ -2,15 +2,17 @@
 use super::{
     Around, Reversal, UndoReadContext, check,
     closure::{Change, Changes, Closure, Lives},
-    contains_undoable_changes, failure, fresh, fresh_history, is_at_rest, placed,
-    prepare_changes_with, reversal, validate_target, write,
+    contains_undoable_changes, failure, fresh, fresh_history, is_at_rest,
+    listed::Taken,
+    placed, prepare_changes_with, reversal, validate_target, write,
 };
 use crate::{
     command::{CommandContext, CommandError, CommandHandler},
     item::AnyItem,
     prelude::*,
     server::{
-        HistoryEntityKey, HistoryReplayProvider, LiveRows, Replacement, TransactionHistory, aside,
+        HistoryEntityKey, HistoryReplayProvider, LiveRows, MykoServerContext, Replacement,
+        TransactionHistory, aside,
     },
     store::transactions::Watch,
 };
@@ -194,6 +196,7 @@ pub(super) fn changes_of(
 }
 
 fn log_entry(
+    server: &MykoServerContext,
     first_id: i64,
     history: &TransactionHistory,
     blocked_reason: Option<String>,
@@ -212,6 +215,7 @@ fn log_entry(
     let conflicts = history
         .changes
         .iter()
+        .filter(|change| Taken::of(server, history, change).is_none())
         .filter_map(|change| {
             let record = change.blocking_record.as_ref()?;
             Some(UndoConflict {
@@ -301,7 +305,7 @@ pub fn undo_log_matching(
                 .and_then(|plan| check(ctx, &plan, &live, None));
             allowed.err().map(|error| error.message)
         });
-        entries.push(log_entry(first_id, &history, reason));
+        entries.push(log_entry(&server, first_id, &history, reason));
     }
     Ok(UndoLogPage {
         entries,
