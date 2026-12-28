@@ -35,6 +35,7 @@ use row_access_fixture::{
     history::MemoryHistory,
     identity,
     link::{SyncRlSceneLinksFrom, SyncRlSceneLinksTo},
+    scene::DeleteRlScene,
 };
 
 pub mod pair {
@@ -56,6 +57,25 @@ pub mod pair {
     }
 }
 use pair::{EnsureRlPair, RlPair};
+
+pub mod hold {
+    use super::row_access_fixture::scene::{RlScene, RlSceneId};
+    use myko::prelude::*;
+    /// Keeps the scene that it starts at from being deleted.
+    #[myko_item]
+    pub struct RlHold {
+        pub from_id: RlSceneId,
+        pub to_id: RlSceneId,
+    }
+    #[myko_edge]
+    impl GraphEdge for RlHold {
+        type Ends = Directed<ConcreteEndpoint<RlScene>, ConcreteEndpoint<RlScene>>;
+        const A_DELETE: EndpointDeletePolicy = EndpointDeletePolicy::RestrictEndpointDelete;
+        fn ends(&self) -> (RlSceneId, RlSceneId) {
+            (self.from_id.clone(), self.to_id.clone())
+        }
+    }
+}
 
 fn request(ctx: &MykoServerContext, who: &str) -> Arc<RequestContext> {
     let mut identity = identity(who).unwrap();
@@ -108,6 +128,25 @@ async fn an_occupied_pair_does_not_name_an_edge_out_of_reach() -> TestResult {
     // Who reads both ends gets the edge that is there.
     let there = run(&f, "dana", ensure()).unwrap();
     assert_eq!((&*there.id.to_string(), there.created), ("taken", false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_delete_does_not_name_an_edge_out_of_reach() -> TestResult {
+    let f = fixture().await?;
+    f.server.ctx().set(&hold::RlHold {
+        id: "holding".into(),
+        from_id: "a1".into(),
+        to_id: "b1".into(),
+    })?;
+    let delete = DeleteRlScene { id: "a1".into() };
+    let refused = run(&f, "alice", delete).expect_err("an edge joins it");
+    assert!(
+        refused.message.contains("cannot delete"),
+        "{}",
+        refused.message
+    );
+    assert!(!refused.message.contains("holding"), "{}", refused.message);
     Ok(())
 }
 

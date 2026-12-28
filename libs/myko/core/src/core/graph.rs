@@ -2838,6 +2838,26 @@ impl GraphIndex {
         Ok(())
     }
 
+    /// The refusal to delete `endpoint` while `edge_id` joins it. It does not
+    /// name the edge, since whoever deletes may not be allowed to read it.
+    fn still_joined(
+        endpoint: &EntityRef,
+        edge_type: &str,
+        edge_id: &str,
+        position: EndPosition,
+    ) -> anyhow::Error {
+        tracing::debug!(
+            edge_type,
+            edge_id,
+            "refused to delete an endpoint of an edge"
+        );
+        anyhow::anyhow!(
+            "cannot delete {}:{}; a {edge_type} edge is incident at {position:?}",
+            endpoint.entity_type,
+            endpoint.id,
+        )
+    }
+
     /// Validate reservations that conflict only within one not-yet-reduced batch.
     pub fn preflight_batch(&self, items: &[Arc<dyn AnyItem>], mode: EdgeApplyMode) -> Result<()> {
         let mut reservations: HashMap<(&'static str, EdgePairKey), Arc<str>> = HashMap::new();
@@ -3174,14 +3194,7 @@ impl GraphIndex {
                     match policy {
                         EndpointDeletePolicy::RestrictEndpointDelete => {
                             if let Some(id) = ids.first() {
-                                bail!(
-                                    "cannot delete {}:{}; {} edge {} is incident at {:?}",
-                                    endpoint.entity_type,
-                                    endpoint.id,
-                                    edge_type,
-                                    id,
-                                    position
-                                );
+                                return Err(Self::still_joined(endpoint, edge_type, id, position));
                             }
                         }
                         EndpointDeletePolicy::CascadeEdge => match ids {
@@ -3229,14 +3242,14 @@ impl GraphIndex {
                         continue;
                     }
                     match policy {
-                        EndpointDeletePolicy::RestrictEndpointDelete => bail!(
-                            "cannot delete {}:{}; {} edge {} is incident at {:?}",
-                            endpoint.entity_type,
-                            endpoint.id,
-                            edge_type,
-                            indexed.id,
-                            position
-                        ),
+                        EndpointDeletePolicy::RestrictEndpointDelete => {
+                            return Err(Self::still_joined(
+                                endpoint,
+                                edge_type,
+                                &indexed.id,
+                                position,
+                            ));
+                        }
                         EndpointDeletePolicy::CascadeEdge => {
                             cascade.insert((*edge_type, indexed.id.clone()));
                         }
