@@ -29,7 +29,7 @@ use myko_entry::{
     RuleSet, Salt, Scope, Seen, Sequence, Signer as _, Signs, Starts, Statement, Subject, TypeName,
     Unsigned, WallTime,
 };
-use myko_journal::{Journal as _, MemoryJournal};
+use myko_journal::{Journal as _, MemoryJournal, Ordered};
 use myko_node::{Build, Clock, Draft as NodeDraft, Entropy, Env, Identity, Node, Verdict};
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::{DurableStore as _, MykoServer};
@@ -231,6 +231,9 @@ pub fn accepted(verdicts: &[Verdict]) {
     assert!(all, "{verdicts:?}");
 }
 
+/// The node of a store, on the journal of its disk.
+pub type SiteNode = Node<Ordered<MemoryJournal>, Keypair>;
+
 /// A server on a store.
 pub struct Site {
     pub disk: Arc<Control>,
@@ -386,12 +389,19 @@ impl Site {
     }
 
     /// Runs `work` on the node of the store, which is stopped for it.
-    pub fn as_node<T>(&mut self, work: impl FnOnce(&mut Node<MemoryJournal, Keypair>) -> T) -> T {
+    pub fn as_node<T>(&mut self, work: impl FnOnce(&mut SiteNode) -> T) -> T {
+        self.as_node_of(build(), work)
+    }
+
+    /// As [`Self::as_node`], with another build. The entries keep the order in
+    /// which the node writes them.
+    pub fn as_node_of<T>(&mut self, build: Build, work: impl FnOnce(&mut SiteNode) -> T) -> T {
         self.stop();
         let identity = Identity::first(common::key_of(&self.path));
-        let mut node = Node::open(identity, self.disk.swap_journal(), build(), env()).unwrap();
+        let journal = Ordered::new(self.disk.swap_journal());
+        let mut node = Node::open(identity, journal, build, env()).unwrap();
         let made = work(&mut node);
-        self.disk.put_journal(node.close());
+        self.disk.put_journal(node.close().into_inner());
         self.start();
         made
     }
@@ -561,6 +571,16 @@ impl Peer {
             authority: Authority::Relaxed,
         };
         self.put(root, draft)
+    }
+
+    /// The entries that this node shows of the row.
+    pub fn shown(&self, root: Root, ty: &str, id: &str) -> Vec<EntryId> {
+        let row = Subject::Entity(id.into());
+        let all = self.node.changes().unwrap();
+        all.filter(|change| change.root() == root && &*change.ty().name == ty)
+            .filter(|change| *change.subject() == row)
+            .map(|change| change.entry())
+            .collect()
     }
 
     pub fn write(&mut self, root: Root, ty: TypeName, id: &str, fields: Fields<'_>) -> Vec<u8> {

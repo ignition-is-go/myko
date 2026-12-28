@@ -20,16 +20,40 @@ use myko::{
     wire::MEventType,
 };
 use myko_entry::{
-    Began, Commands, Content, Finish, FinishedTransactions, Group, Motion, NodeId, Root,
-    Signer as _, TypeName,
+    Access, Began, Commands, Content, Delivery, Finish, FinishedTransactions, Grant, Group, Holder,
+    Motion, NodeId, Root, Scope, Signer as _, Statement, TypeName,
 };
-use myko_node::{Build, Verdict};
+use myko_node::{Build, LevelReading, Verdict};
 use myko_permissions as _;
 use myko_server::DurableStore as _;
 use outside::{
-    Peer, Site, Stranger, accepted, build, draft, here, part, plan, plan_of_another,
+    Peer, Site, Stranger, accepted, build, draft, here, part, plan, plan_of_another, row_draft,
     shared_with_a_peer, step,
 };
+
+/// A type of another package, below a root type of this one.
+mod remark {
+    use super::outside::plan::{Plan, PlanId};
+    use myko::prelude::*;
+
+    /// What the macro asks of the package that defines the type.
+    macro_rules! env {
+        ("CARGO_PKG_NAME") => {
+            "a-second-package"
+        };
+        ("CARGO_PKG_VERSION_MAJOR") => {
+            "3"
+        };
+    }
+
+    #[myko_item(shared(below = plan_id), undoable)]
+    pub struct Remark {
+        #[belongs_to(Plan)]
+        pub plan_id: PlanId,
+        pub name: String,
+    }
+}
+use remark::Remark;
 
 /// Restarts of both kinds, with what holds before them and after each.
 fn over_starts(site: &mut Site, holds: impl Fn(&Site, &str)) {
@@ -385,10 +409,100 @@ fn a_root_at_a_later_level_closes_its_own_rows_only() {
     });
     site.run("ann", "t4", |run| {
         run.emit_set(&plan("p", "four")).unwrap();
+        // The root of this one is new.
+        run.emit_set(&plan("new", "four")).unwrap();
     });
     let last = UndoLastTransaction {}.execute(common::user::command(&site.ctx(), "ann", "u2"));
     assert!(last.unwrap().is_some());
     assert_eq!(site.name("Plan", "p").as_deref(), Some("one"));
+}
+
+// ---- what stands may change later ----
+
+/// The first change of the plan came before the grant that it needs. It counts
+/// once that is here, and it is the first, so its root is the home of the plan.
+#[test]
+fn a_row_moves_when_an_earlier_change_of_it_begins_to_count() {
+    let mut site = Site::new("fo-moves");
+    let (mut other, root) = plan_of_another(&mut site, build(), here("Plan"));
+    let before = other.entries();
+    let mut late = Peer::new(33);
+    let holder = Holder::Node(NodeId::of_first_key(&late.key.public()));
+    let grant = Grant {
+        holder,
+        access: Access::Write,
+        scope: Scope::Root,
+        not_before: None,
+        not_after: None,
+    };
+    let grant = other.node.state(root, Statement::Grant(grant)).unwrap();
+    late.grants.insert(root, grant.header().id());
+    late.hear(other.node.journal());
+    let first = late.row(root, "Plan", "x", "theirs", &[]);
+    accepted(&site.receive(before));
+    site.receive(vec![first]);
+    site.run("ann", "t", |run| {
+        run.emit_set(&plan("x", "mine")).unwrap();
+    });
+    assert_eq!(site.history("Plan", "x"), ["mine"]);
+    let told = site.store().status().outside;
+    assert_eq!(told, [("the node did not accept it", 1)].into());
+    accepted(&site.receive(vec![Delivery::Full(grant).encode()]));
+    over_starts(&mut site, |site, when| {
+        assert_eq!(site.history("Plan", "x"), ["theirs"], "{when}");
+        let told = site.store().status().outside;
+        assert_eq!(
+            told,
+            [("the row is under another root", 1)].into(),
+            "{when}"
+        );
+    });
+    assert_eq!(site.name("Plan", "x").as_deref(), Some("theirs"));
+}
+
+/// A write of this server goes by the row that it shows. It says the value
+/// also when an entry that does not count said the same before.
+#[test]
+fn a_write_does_not_rely_on_what_does_not_count() {
+    for journal_fails in [false, true] {
+        let (mut site, mut peer, root) = shared_with_a_peer("fo-relies");
+        site.run("ann", "t1", |run| {
+            run.emit_set(&step("s", "p", "one")).unwrap();
+        });
+        peer.hear(&site.disk.records());
+        let shown = peer.shown(root, "Step", "s");
+        let fields = [("planId", "\"nobody\""), ("name", "\"theirs\"")];
+        accepted(&site.receive(vec![peer.write_seen(
+            root,
+            here("Step"),
+            "s",
+            &fields,
+            &shown,
+        )]));
+        if journal_fails {
+            let failures = site.disk.failures();
+            site.disk.set(|disk| disk.fail = true);
+            // The node decides the level of the second package under the new
+            // root, and stores that at once. So it is the node that fails.
+            let ctx = site.ctx();
+            let run = common::user::command(&ctx, "ann", "t-new");
+            let rows: Vec<Arc<dyn AnyItem>> =
+                vec![Arc::new(plan("new", "n")), Arc::new(remark("r", "new"))];
+            run.emit_set_any_batch(rows).unwrap();
+            drop((run, ctx));
+            site.disk.until_failures(failures + 1);
+            site.disk.set(|disk| disk.fail = false);
+            site.flush();
+        }
+        site.run("ann", "t2", |run| {
+            run.emit_set(&step("s", "p", "theirs")).unwrap();
+        });
+        over_starts(&mut site, |site, when| {
+            let name = site.name("Step", "s");
+            assert_eq!(name.as_deref(), Some("theirs"), "{when}, {journal_fails}");
+            assert_eq!(site.history("Step", "s"), ["theirs", "one"], "{when}");
+        });
+    }
 }
 
 // ---- places ----
@@ -467,22 +581,66 @@ fn a_row_that_came_live_is_a_parent_at_once() {
     assert!(site.has("Part", "mine"));
 }
 
+/// A root of this store is at a level that this build does not read.
+#[test]
+fn a_root_of_this_store_at_a_later_level_closes_its_own_rows_only() {
+    let (mut site, _, root) = shared_with_a_peer("fo-own-level");
+    site.run("ann", "t1", |run| {
+        run.emit_set(&plan("q", "one")).unwrap();
+    });
+    let ours = here("Plan");
+    let later = build().reading(&ours.package, ours.major + 1);
+    site.as_node_of(later, |node| {
+        common::raise(node, root, &ours.package, ours.major + 1);
+    });
+    let set = MEventType::SET;
+    site.persist(&plan("p", "two"), set).unwrap_err();
+    for name in ["two", "three"] {
+        site.persist(&plan("q", name), set).unwrap();
+        // The root of this one is new, the first time.
+        site.persist(&plan("new", name), set).unwrap();
+        site.flush();
+    }
+    site.restart();
+    for id in ["q", "new"] {
+        assert_eq!(site.name("Plan", id).as_deref(), Some("three"), "{id}");
+    }
+}
+
+fn remark(id: &str, plan: &str) -> Remark {
+    Remark {
+        id: id.into(),
+        plan_id: plan.into(),
+        name: "n".into(),
+    }
+}
+
 #[test]
 fn a_new_root_has_the_level_of_each_package_that_is_written_in_it() {
-    let mut site = Site::new("fo-levels");
-    site.run("ann", "t", |run| {
-        run.emit_set(&plan("p", "n")).unwrap();
-    });
-    let root = site.root_of("Plan", "p");
-    let ours = here("Plan");
-    let level = site.as_node(|node| node.level(&root, &ours.package));
-    assert!(
-        !matches!(level, myko_node::LevelReading::Unrecorded),
-        "{level:?}"
-    );
-    let private = Root::Principal(site.owner());
-    let of_private = site.as_node(|node| node.level(&private, &ours.package));
-    assert_eq!(level, of_private);
+    for both in [false, true] {
+        let mut site = Site::new("fo-levels");
+        site.run("ann", "t", |run| {
+            run.emit_set(&plan("p", "n")).unwrap();
+            if both {
+                run.emit_set(&remark("r", "p")).unwrap();
+            }
+        });
+        let root = site.root_of("Plan", "p");
+        let private = Root::Principal(site.owner());
+        // Before a start, which decides the levels that a root lacks.
+        site.as_node(|node| {
+            for (name, is_written) in [("Plan", true), ("Remark", both)] {
+                let package = here(name).package;
+                let level = node.level(&root, &package);
+                if is_written {
+                    assert_eq!(level, node.level(&private, &package), "{name}");
+                    assert!(matches!(level, LevelReading::At(_)), "{name}: {level:?}");
+                } else {
+                    assert_eq!(level, LevelReading::Unrecorded, "{name}");
+                }
+            }
+        });
+    }
 }
 
 // ---- history and the feed ----
@@ -554,5 +712,42 @@ fn what_another_node_says_of_its_commands_is_not_of_this_store() {
         assert!(site.ctx().interrupted_commands().is_empty(), "{when}");
         let history = site.store().history().unwrap();
         assert!(!history.transaction_exists("t-theirs").unwrap(), "{when}");
+    });
+}
+
+/// A command that a crash cut began at the first of its statements, under
+/// whichever root that is.
+#[test]
+fn a_command_over_two_roots_began_at_its_first_statement() {
+    let (mut site, _, root) = shared_with_a_peer("fo-began");
+    let private = Root::Principal(site.owner());
+    site.as_node(|node| {
+        let mut says = |under, ty, tx: &str, group| {
+            let group = Group([group; 16]);
+            let entry = node
+                .write_seen_from(under, row_draft(ty, tx, "n"), None, Some(group))
+                .unwrap();
+            let number = entry.header().number().unwrap().get();
+            let began = Began {
+                command: group,
+                name: "Cut".into(),
+                transaction: tx.into(),
+                user: Some("ann".into()),
+                entries: vec![(number, number)],
+            };
+            let said = node.state_commands(under, vec![began], vec![], vec![]);
+            said.unwrap();
+        };
+        says(private, "Draft", "t-first", 1);
+        says(private, "Draft", "t-second", 2);
+        says(root, "Plan", "t-first", 1);
+    });
+    over_starts(&mut site, |site, when| {
+        let listed = site.ctx().interrupted_commands();
+        let listed: Vec<_> = listed
+            .iter()
+            .map(|command| (&*command.transaction_id, command.rows.len()))
+            .collect();
+        assert_eq!(listed, [("t-first", 2), ("t-second", 1)], "{when}");
     });
 }

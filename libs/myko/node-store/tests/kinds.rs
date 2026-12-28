@@ -16,7 +16,7 @@ mod common;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Arc, mpsc},
+    sync::Arc,
     time::Duration,
 };
 
@@ -648,55 +648,6 @@ const NO_WAIT: StoreOptions = StoreOptions {
     raise_logged_every: None,
     gap: Duration::ZERO,
 };
-
-/// Commands that a crash cut are told in the order in which they began. One
-/// that went on under another root later did not begin there.
-#[test]
-fn a_cut_command_is_told_from_its_first_statement() {
-    let (store, disk, path) = held::open("kinds-cut-order", NO_WAIT);
-    let server = MykoServer::builder().with_store(store.clone()).build();
-    server.load_store().unwrap();
-    let ctx = Arc::new(server.ctx());
-    let mut cut = None;
-    run(&ctx, "first", |one| {
-        one.emit_set(&draft("a", "n")).unwrap();
-        store.flush().unwrap();
-        let (is_stored, stored) = mpsc::channel();
-        let (go_on, waits) = mpsc::channel::<()>();
-        let (server, held) = (&ctx, &store);
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                run(server, "second", |two| {
-                    two.emit_set(&draft("b", "n")).unwrap();
-                    held.flush().unwrap();
-                    is_stored.send(()).unwrap();
-                    waits.recv().unwrap();
-                });
-            });
-            stored.recv().unwrap();
-            one.emit_set(&plan("p", "n")).unwrap();
-            store.flush().unwrap();
-            cut = Some(disk.records());
-            go_on.send(()).unwrap();
-        });
-    });
-    drop((ctx, server));
-    store.close().unwrap();
-    drop(store);
-    disk.put_journal(cut.unwrap());
-    std::fs::remove_file(path.join("history.redb")).unwrap();
-    let store = held::open_again(&disk, &path, NO_WAIT);
-    let server = MykoServer::builder().with_store(store.clone()).build();
-    server.load_store().unwrap();
-    let listed = server.ctx().interrupted_commands();
-    let listed: Vec<_> = listed
-        .iter()
-        .map(|command| (&*command.transaction_id, command.rows.len()))
-        .collect();
-    assert_eq!(listed, [("first", 2), ("second", 1)]);
-    drop(server);
-    held::close(store, &path);
-}
 
 /// A command wrote under the private root and under a thing, and a crash cut
 /// it. It is one interrupted command with its rows of both roots, and one

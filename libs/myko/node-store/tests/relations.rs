@@ -278,6 +278,31 @@ fn a_row_that_would_go_with_one_of_another_root_is_refused() {
     });
 }
 
+/// The row that names comes first, and the one that it names under another
+/// root later.
+#[test]
+fn a_row_that_another_one_waits_for_comes_under_the_same_root() {
+    let mut site = two_plans("re-waits");
+    let tie = Tie {
+        id: "x".into(),
+        plan_id: "a".into(),
+        step_id: "late".into(),
+    };
+    assert_eq!(site.persist(&tie, SET), Ok(()));
+    let refused = |site: &Site| {
+        let told = site.persist(&step("late", "b", "n"), SET).unwrap_err();
+        assert!(told.contains("Tie x"), "{told}");
+    };
+    refused(&site);
+    site.flush();
+    site.restart();
+    refused(&site);
+    assert_eq!(site.persist(&step("late", "a", "n"), SET), Ok(()));
+    site.flush();
+    site.restart();
+    assert_eq!(pairs(&site, |tie: &Tie| tie.id.to_string()), ["x"]);
+}
+
 /// A peer can write what this store refuses. It is served, since its root is
 /// right, and no removal here goes over to another root because of it.
 #[test]

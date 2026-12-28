@@ -6,9 +6,10 @@ mod outside;
 
 use std::collections::BTreeMap;
 
+use myko_entry::TypeName;
 use myko_permissions as _;
 use myko_server::DurableStore as _;
-use outside::{Site, Stranger, build, here, plan_of_another, shared_with_a_peer};
+use outside::{Peer, Site, Stranger, build, here, plan_of_another, shared_with_a_peer};
 
 #[test]
 fn each_entry_that_does_not_count_is_counted_once_with_its_reason() {
@@ -32,9 +33,15 @@ fn each_entry_that_does_not_count_is_counted_once_with_its_reason() {
         peer.row(root, "Board", "b", "n", &[]),
         peer.row(root, "Step", "s", "n", &[("planId", "\"nobody\"")]),
         peer.write(root, here("Plan"), "q", &[("id", "\"p\"")]),
+        // No row has this as its parent.
+        peer.write(root, here("Step"), "r", &[("planId", "17")]),
         // This one counts.
         peer.row(root, "Step", "good", "n", &[("planId", "\"p\"")]),
     ];
+    let mut second = Peer::new(12);
+    second.is_let_in(&mut site, &[root]);
+    let unknown = TypeName::new("a-package-of-others", "Thing", 1);
+    entries.push(Stranger::granted(&second, root).change(root, owner, unknown, "u", &fields));
     entries.extend(other.entries());
     site.receive(entries);
     let expected = BTreeMap::from([
@@ -42,7 +49,8 @@ fn each_entry_that_does_not_count_is_counted_once_with_its_reason() {
         ("its type is not shared", 2),
         ("it gives the row the id of another", 1),
         ("its root is of another type", 1),
-        ("the parent that it names is not under its root", 1),
+        ("the parent that it names is not under its root", 2),
+        ("this build does not have its type", 1),
         ("the row is under another root", 1),
     ]);
     let told = |site: &Site| site.store().status().outside;

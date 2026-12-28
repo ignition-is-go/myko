@@ -4,8 +4,11 @@
 mod common;
 mod outside;
 
-use myko_entry::{Delivery, Root, Subject};
-use myko_node::Shown;
+use myko_entry::{
+    Access, Delivery, Grant, Holder, NodeId, Root, Scope, Signer as _, Statement, Subject,
+    Unverified,
+};
+use myko_node::{Shown, Verdict};
 use myko_permissions as _;
 use outside::{Peer, here, row_draft};
 
@@ -63,4 +66,37 @@ fn an_entry_that_is_left_out_shows_nothing_until_it_is_taken_in_again() {
         .leave_out([(second_id, false), (first_id, false)])
         .unwrap();
     assert_eq!(name(&peer, root), both);
+}
+
+/// An entry stands otherwise once more is known. The node still shows nothing
+/// of one that is left out.
+#[test]
+fn an_entry_that_is_left_out_stays_out_when_it_is_accepted_later() {
+    let mut owner = Peer::new(31);
+    let root = Root::Principal(owner.person());
+    let origin = here("Draft");
+    common::raise(&mut owner.node, root, &origin.package, origin.major);
+    let mut other = Peer::new(32);
+    let mut reader = Peer::new(33);
+    reader.hear(owner.node.journal());
+    let grant = Statement::Grant(Grant {
+        holder: Holder::Node(NodeId::of_first_key(&other.key.public())),
+        access: Access::Write,
+        scope: Scope::Root,
+        not_before: None,
+        not_after: None,
+    });
+    let grant = owner.node.state(root, grant).unwrap();
+    other.grants.insert(root, grant.header().id());
+    other.hear(owner.node.journal());
+    let entry = other.row(root, "Draft", "d", "n", &[]);
+    let id = Unverified::decode(&entry).unwrap().header().id();
+    let waits = reader.node.receive(&entry).unwrap();
+    assert!(matches!(waits, Verdict::Pending(_)), "{waits:?}");
+    reader.node.leave_out([(id, true)]).unwrap();
+    let grant = Delivery::Full(grant).encode();
+    assert_eq!(reader.node.receive(&grant).unwrap(), Verdict::Accepted);
+    assert_eq!(name(&reader, root), None);
+    reader.node.leave_out([(id, false)]).unwrap();
+    assert!(name(&reader, root).is_some());
 }
