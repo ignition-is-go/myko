@@ -2073,6 +2073,37 @@ impl Partitions {
         }
     }
 
+    /// A routed row as `key` has it once every admitted write of it is
+    /// applied. `None` when the type is not routed.
+    pub(crate) fn placed_in(
+        &self,
+        entity_type: &str,
+        key: &PartitionKey,
+        id: &Arc<str>,
+    ) -> Option<Option<Item>> {
+        let placements = self.placements.get(entity_type)?;
+        let placed = placements
+            .rows
+            .get(id)
+            .filter(|placed| placed.value().key() == Some(key))
+            .and_then(|placed| placed.value().row().cloned());
+        Some(placed)
+    }
+
+    /// The routed rows of a type as `key` has them once every admitted write
+    /// is applied. `None` when the type is not routed.
+    pub(crate) fn all_placed_in(&self, entity_type: &str, key: &PartitionKey) -> Option<Vec<Item>> {
+        let placements = self.placements.get(entity_type)?;
+        Some(
+            placements
+                .rows
+                .iter()
+                .filter(|placed| placed.value().key() == Some(key))
+                .filter_map(|placed| placed.value().row().cloned())
+                .collect(),
+        )
+    }
+
     /// The partition a routed row is in, if it is in one.
     pub(crate) fn placement(&self, entity_type: &str, id: &Arc<str>) -> Option<PartitionKey> {
         self.placements

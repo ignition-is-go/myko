@@ -159,12 +159,13 @@ mod held {
     }
 
     pub(super) fn pop(id: u64) {
-        drop(HELD.try_with(|held| {
+        // A thread that ends has no marks left to take away.
+        let _ended = HELD.try_with(|held| {
             let marks = &mut held.borrow_mut().0;
             if let Some(index) = marks.iter().rposition(|mark| mark.id == id) {
                 marks.remove(index);
             }
-        }));
+        });
     }
 
     /// Runs `during` without the mark `id`, and marks the place again after.

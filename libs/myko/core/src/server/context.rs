@@ -5197,6 +5197,67 @@ impl MykoServerContext {
             .or_else(|| self.waiting_row(item.entity_type(), &item.id()))
     }
 
+    /// Whether rows of the type can be admitted here before memory has them:
+    /// this is a partition, and the type is not a shared one.
+    pub(crate) fn admits_ahead(&self, entity_type: &str) -> bool {
+        self.home.is_some()
+            && std::ptr::eq(self.registry.owner(entity_type), self.registry.as_ref())
+    }
+
+    /// The row with every write of it that is admitted here, also one that
+    /// memory does not have yet. `stored` reads memory.
+    pub(crate) fn admitted_row(
+        &self,
+        entity_type: &str,
+        id: &Arc<str>,
+        stored: impl FnOnce() -> Option<Arc<dyn AnyItem>>,
+    ) -> Option<Arc<dyn AnyItem>> {
+        let Some(home) = &self.home else {
+            return stored();
+        };
+        let placed = self
+            .partitions()
+            .and_then(|partitions| partitions.placed_in(entity_type, &home.key, id));
+        if let Some(placed) = placed {
+            return placed;
+        }
+        // Read before memory: a write that is applied in between is then
+        // counted from here, and not missed.
+        let on_its_way = home.transit.leaves(entity_type, id);
+        on_its_way.map_or_else(stored, Leaves::into_row)
+    }
+
+    /// The rows of a type with every write that is admitted here.
+    pub(crate) fn admitted_rows(
+        &self,
+        entity_type: &str,
+        stored: impl FnOnce() -> Vec<Arc<dyn AnyItem>>,
+    ) -> Vec<Arc<dyn AnyItem>> {
+        let Some(home) = &self.home else {
+            return stored();
+        };
+        let placed = self
+            .partitions()
+            .and_then(|partitions| partitions.all_placed_in(entity_type, &home.key));
+        if let Some(placed) = placed {
+            return placed;
+        }
+        let on_their_way = home.transit.all_leave(entity_type);
+        let stored = stored();
+        if on_their_way.is_empty() {
+            return stored;
+        }
+        let mut rows: std::collections::BTreeMap<Arc<str>, Arc<dyn AnyItem>> =
+            stored.into_iter().map(|row| (row.id(), row)).collect();
+        for (id, leaves) in on_their_way {
+            match leaves.into_row() {
+                Some(row) => drop(rows.insert(id, row)),
+                None => drop(rows.remove(&id)),
+            }
+        }
+        rows.into_values().collect()
+    }
+
     /// What the newest write on its way here leaves of a row.
     fn leaves_in_transit(&self, entity_type: &str, id: &Arc<str>) -> Option<Leaves> {
         self.home.as_ref()?.transit.leaves(entity_type, id)

@@ -205,6 +205,10 @@ pub fn authorize_rows(
     // Where each row sits, stored and as the write leaves it, read between
     // steps. The rules are asked after the read.
     let (upserts, deletes) = proposed.registry.whole(|whole| {
+        let whole = &Admitted {
+            whole,
+            server: proposed.server,
+        };
         let stored = |row: &Arc<dyn AnyItem>| {
             admitted
                 .map_or_else(
@@ -289,11 +293,54 @@ fn check(
     })
 }
 
-/// The stores between steps with the write laid over them, so that a parent
-/// or join created in the same write counts.
+/// The stores between steps with every write that is admitted where the
+/// check runs. A partition applies some writes after their admission, and
+/// their events are written by then. A check holds the access gate alone, so
+/// no write that a check reads is between its admission and its end, and
+/// these rows are the rows in the order of their events.
+struct Admitted<'a> {
+    whole: &'a Whole<'a>,
+    server: Option<&'a super::MykoServerContext>,
+}
+
+impl Admitted<'_> {
+    fn rows(&self, entity_type: &str) -> Vec<Arc<dyn AnyItem>> {
+        let stored = || self.whole.rows(entity_type);
+        match self.server {
+            Some(server) => server.admitted_rows(entity_type, stored),
+            None => stored(),
+        }
+    }
+}
+
+impl sealed::Sealed for Admitted<'_> {}
+
+impl RowLookup for Admitted<'_> {
+    fn row(&self, entity_type: &str, id: &str) -> Option<Arc<dyn AnyItem>> {
+        let stored = || self.whole.row(entity_type, id);
+        match self.server {
+            Some(server) => server.admitted_row(entity_type, &Arc::from(id), stored),
+            None => stored(),
+        }
+    }
+
+    fn referencing(&self, entity_type: &str, fk: FkExtractor, id: &str) -> Vec<Arc<dyn AnyItem>> {
+        match self.server {
+            Some(server) if server.admits_ahead(entity_type) => self
+                .rows(entity_type)
+                .into_iter()
+                .filter(|join| fk(join.as_any()).is_some_and(|key| &*key == id))
+                .collect(),
+            _ => self.whole.referencing(entity_type, fk, id),
+        }
+    }
+}
+
+/// The admitted rows with the write laid over them, so that a parent or join
+/// created in the same write counts.
 struct Proposed<'a> {
     state: &'a ProposedState<'a>,
-    whole: &'a Whole<'a>,
+    whole: &'a Admitted<'a>,
 }
 
 impl Proposed<'_> {
@@ -382,6 +429,10 @@ mod tests {
         };
         let book = upserts.iter().find(|row| row.entity_type() == "WaBook")?;
         let content = registry.whole(|whole| {
+            let whole = &Admitted {
+                whole,
+                server: None,
+            };
             let after = Proposed {
                 state: &state,
                 whole,

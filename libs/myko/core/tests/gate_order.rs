@@ -179,19 +179,19 @@ thread_local! {
 fn tell(hook: &'static std::thread::LocalKey<RefCell<Option<mpsc::Sender<()>>>>) {
     if let Some(told) = hook.with(|hook| hook.borrow_mut().take()) {
         // Not every case listens to every hook.
-        drop(told.send(()));
+        let _unheard = told.send(());
     }
 }
 
 thread_local! {
-    /// Told when this thread checks the write of a note, which then waits to
-    /// be let go.
+    /// Told when this thread checks the write of a note or a cue, which then
+    /// waits to be let go.
     static CHECKS: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
         const { RefCell::new(None) };
 }
 
-/// Stops the write of a note where it has been let into its room and has not
-/// derived anything yet.
+/// Stops a write where it has been let into its room and has neither written
+/// its event nor derived anything yet.
 #[allow(clippy::unnecessary_wraps, reason = "the validator signature")]
 fn pause_in_check(_: &ProposedState<'_>, _: bool) -> Result<(), String> {
     if let Some((checks, goes_on)) = CHECKS.with(|hook| hook.borrow_mut().take()) {
@@ -205,7 +205,7 @@ fn pause_in_check(_: &ProposedState<'_>, _: bool) -> Result<(), String> {
 myko::inventory::submit! {
     MutationValidatorRegistration {
         validate_reversal_deletes: false,
-        entity_types: &[GoNote::ENTITY_NAME_STATIC],
+        entity_types: &[GoNote::ENTITY_NAME_STATIC, GoCue::ENTITY_NAME_STATIC],
         validate: pause_in_check,
     }
 }
@@ -327,7 +327,10 @@ fn root_with(history: Option<Arc<dyn HistoryReplayProvider>>) -> MykoServerConte
             tell(&ROUTES);
             PartitionKey::new(note.room.clone())
         })
-        .partition_by::<GoBook>(|book| PartitionKey::new(book.room.clone()))
+        .partition_by::<GoBook>(|book| {
+            tell(&ROUTES);
+            PartitionKey::new(book.room.clone())
+        })
         .partition_by::<GoMark>(|mark| PartitionKey::new(mark.room.clone()))
         .route::<GoCue>(&[], |_, cue| {
             tell(&ROUTES);
@@ -761,6 +764,58 @@ fn a_shared_removal_takes_the_gate_before_what_it_derives_wants_it() {
     assert!(
         bins.get_value(&Arc::from("b")).is_none(),
         "the bin went too"
+    );
+    root.settle();
+}
+
+/// A routed row is admitted under the gate and applied by its room after the
+/// gate is given back. Its event is written by then, so a check that gets the
+/// gate in between reads the row as it was admitted.
+#[test]
+fn a_check_reads_a_routed_row_as_it_was_admitted() {
+    let _serial = SERIAL.lock();
+    let root = Arc::new(root());
+    quiet(&root);
+    root.set(&GoProject { id: "b".into() }).expect("project");
+    let foreign = GoFolder {
+        id: "foreign".into(),
+        project_id: "b".into(),
+    };
+    root.set(&foreign).expect("folder");
+    root.set(&cue("c")).expect("cue");
+    root.settle();
+
+    let (checks, checked_cue) = mpsc::channel();
+    let (let_go, goes_on) = mpsc::channel();
+    let mover = Arc::clone(&root);
+    let (_, _, moved) = start(move || {
+        CHECKS.with(|hook| *hook.borrow_mut() = Some((checks, goes_on)));
+        mover.set(&GoCue {
+            id: "c".into(),
+            room: "r".into(),
+            folder_id: "foreign".into(),
+        })
+    });
+    checked_cue
+        .recv_timeout(limit())
+        .expect("the move holds the gate");
+    let writer = Arc::clone(&root);
+    let (routed, _, written) = start(move || {
+        let book = GoBook {
+            id: "b".into(),
+            room: "r".into(),
+            cue_id: "c".into(),
+        };
+        checked(&writer, MEventType::SET, Arc::new(book))
+    });
+    routed.recv_timeout(limit()).expect("alice writes");
+    std::thread::sleep(REACHES);
+    let_go.send(()).expect("the move");
+    through(&moved, "the move of the cue").expect("the cue moves");
+    let written = through(&written, "the write under the cue");
+    assert!(
+        written.is_err(),
+        "the cue left the folder of alice before she wrote under it"
     );
     root.settle();
 }
