@@ -3225,3 +3225,11 @@ fn a_history_in_which_a_walk_passes_over_an_entry_breaks_it_off() -> Outcome {
     }
     Ok(())
 }
+
+/// Here a walk goes on where an earlier one was cut, and a removal comes in what
+/// is left. A walk that passes over it says so, and names what it lacks.
+#[test]
+fn a_history_in_which_a_removal_comes_after_a_walk_was_cut_agrees() -> Outcome {
+    run(408_001_548, &mut Tally::default())?;
+    Ok(())
+}
