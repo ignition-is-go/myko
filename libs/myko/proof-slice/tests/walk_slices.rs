@@ -6,8 +6,8 @@
 use std::collections::BTreeSet;
 
 use myko_entry::{
-    Ask, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Keypair, Part, Removal, Removed,
-    Reply, Root, Scope, Sequence, Signer as _, Statement, Subject, Unverified,
+    Ask, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Keypair, NodeId, Part, Removal,
+    Removed, Reply, Root, Scope, Sequence, Signer as _, Statement, Subject, Unverified,
 };
 use myko_journal::Journal as _;
 use myko_node::{End, Serving, Slice, Verdict};
@@ -956,6 +956,7 @@ struct Signing {
     w: World,
     from: Who,
     to: Who,
+    /// The root that is walked.
     home: Root,
     session: Session,
     writes: [Entry; 2],
@@ -1094,6 +1095,38 @@ impl Signing {
         Ok(())
     }
 
+    /// Has the walks go on with the project. The key of the browser signs two
+    /// entries with one number there, and the source is given both. The asker
+    /// learns all that the source knows of sign-ins until now.
+    fn moved_to_the_project(&mut self) -> Outcome<[Entry; 2]> {
+        assert_eq!(
+            self.walk((SPACE, usize::MAX), |_, _| Ok(()))?.0,
+            End::Through
+        );
+        let project = self.w.project;
+        let place = self
+            .w
+            .mesh
+            .next_place(self.from, &self.session.key, project)?;
+        let key = self.w.mesh.session_key(&self.session)?;
+        let mut twins = Vec::new();
+        for title in [b"1", b"2"] {
+            let draft = relaxed("n", "title", title)?;
+            let mut change = self.w.mesh.change(self.from, self.w.owner, draft)?;
+            change.writer = NodeId::of_first_key(&self.session.key);
+            let content = Content::Change(Box::new(change));
+            let twin = self
+                .w
+                .mesh
+                .forge_with_key(&key, self.from, place, &content)?;
+            self.w.mesh.deliver(self.from, &twin)?;
+            twins.push(twin);
+        }
+        self.home = project;
+        self.w.mesh.node_mut(self.to)?.want(project, [Part::All])?;
+        Ok(<[Entry; 2]>::try_from(twins).map_err(|_| "two of them")?)
+    }
+
     fn is_whole(&self, who: Who, entry: &Entry) -> Outcome<bool> {
         let record = self
             .w
@@ -1191,5 +1224,48 @@ fn a_sign_in_that_begins_or_ends_between_two_slices_leaves_nothing_out_unsaid() 
         assert!(seen[1] > 0);
         assert_eq!(wrong, Vec::<String>::new());
     }
+    Ok(())
+}
+
+/// The key of a browser signed two entries with one number under a thing that
+/// its sign-in does not reach. That ends the sign-in under every root, so a walk
+/// of the thing has to bring both. The source gives neither before it knows of
+/// the sign-in, and here it learns of it in the middle of that walk, as the
+/// asker does.
+#[test]
+fn a_fork_under_a_root_that_a_sign_in_does_not_reach_is_not_passed_over() -> Outcome {
+    let mut through = 0_u32;
+    for browsers in 0..4 {
+        for space in [2_500, SPACE] {
+            let mut at = 1;
+            loop {
+                let mut case = signing(Happens::SignsIn, browsers)?;
+                let twins = case.moved_to_the_project()?;
+                let (end, slices) = case.walk((space, 1), |case, slices| {
+                    if slices == at {
+                        case.happens()?;
+                        let taken = case.w.mesh.deliver(case.to, &case.session.statement)?;
+                        assert_eq!(taken, Verdict::Accepted);
+                    }
+                    Ok(())
+                })?;
+                if at > slices {
+                    break;
+                }
+                let gaps = case.w.mesh.node(case.to)?.gaps(&case.home, &Part::All)?;
+                if end == End::Through && gaps.is_empty() {
+                    through += 1;
+                    for twin in &twins {
+                        assert!(
+                            case.is_whole(case.to, twin)?,
+                            "after {at} of {slices} in {space}, beside {browsers}"
+                        );
+                    }
+                }
+                at += 1;
+            }
+        }
+    }
+    assert!(through > 0);
     Ok(())
 }

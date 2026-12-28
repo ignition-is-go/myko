@@ -309,6 +309,9 @@ pub fn by_walks(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Ou
             Some(offer) => mesh.node(walker)?.standing_of(offer)?.is_none(),
             None => false,
         };
+        if taken_up.contains(id) {
+            tally.count("walked: an offer that the owner took up");
+        }
         match said.as_ref().map(Plain::of) {
             Some(said) if said == *plain => tally.count("walked: judged as by one that saw all"),
             Some(Plain::Covered | Plain::ForNow) if *plain == Plain::Final && is_unsure => {

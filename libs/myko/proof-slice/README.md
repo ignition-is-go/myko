@@ -2118,6 +2118,8 @@ Rows S618 to S624 came when the walks that tell nothing of another root, offers 
 | S629 | myko-node-store | A row that a browser wrote is raised with its type, and one that nothing raises stays | `a_row_of_a_browser_comes_along_to_a_later_major` (`node-store/tests/browser_rows.rs`) |
 | S630 | myko-node | An end of a sign-in that names something of another root leaves the sign-in in doubt, whether or not that is held | `a_removal_of_a_sign_in_with_keys_of_another_root_may_end_it` (`tests/other_roots.rs`) |
 | S631 | myko-node | A removal that a receipt names and that is not held is a gap | `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) |
+| S632 | myko-node | A walk of a thing brings a fork of a browser's key there, also when the sign-in comes in the middle of it and does not reach the thing | `a_fork_under_a_root_that_a_sign_in_does_not_reach_is_not_passed_over` (`tests/walk_slices.rs`) |
+| S633 | myko-node | A walk that passed over an entry in one it went on with is broken off | `a_history_in_which_a_walk_passes_over_an_entry_breaks_it_off` (`tests/walk_histories.rs`) |
 
 These 34 rules were broken alone against the code after that, and each made a rule test in `tests/sessions.rs` fail (measured). Eight passed at first, and a test was added for each. The last row was found by a random history and not by a test.
 

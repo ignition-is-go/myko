@@ -300,6 +300,9 @@ struct History {
     stranger: Who,
     /// What the stranger signed. It counts for nothing.
     strays: BTreeSet<EntryId>,
+    /// What a source gave a node since its last walk from there came to an end,
+    /// with the chain of each.
+    given: BTreeMap<(Who, Who), BTreeMap<EntryId, ChainId>>,
     /// The browsers that a person signed in with at the first server, where the
     /// root is the owner's own. Everything that proves it lies under that root.
     browsers: Vec<Session>,
@@ -443,6 +446,7 @@ impl History {
             lender: is_lending.then_some(Root::Principal(lender)),
             stranger,
             strays: BTreeSet::new(),
+            given: BTreeMap::new(),
             browsers: Vec::new(),
             vouched: BTreeSet::new(),
             dice,
@@ -2255,6 +2259,42 @@ impl History {
         Ok(is_named)
     }
 
+    /// Notes what `from` gave `to`.
+    fn note_given(&mut self, from: Who, to: Who, reply: &Reply) -> Outcome {
+        let (Reply::Entries { entries, .. } | Reply::Named { entries, .. }) = reply else {
+            return Ok(());
+        };
+        let given = self.given.entry((from, to)).or_default();
+        for bytes in entries {
+            let entry = Unverified::decode(bytes)?;
+            given.insert(entry.header().id(), entry.header().chain());
+        }
+        Ok(())
+    }
+
+    /// Fails when `to` ended a walk `Through`, passed over something of `given`
+    /// in it or in a walk that this one went on with, and does not say so. An
+    /// answer names the chains that it leaves out.
+    fn has_all_of(&self, from: Who, to: Who, given: &BTreeMap<EntryId, ChainId>) -> Outcome {
+        let project = self.w.project;
+        let node = self.w.mesh.node(to)?;
+        let left = node.list(project, &Part::All)?.left_out;
+        let gaps = node.gaps(&project, &Part::All)?;
+        let is_behind = |chain: &ChainId| {
+            let mut gaps = gaps.iter();
+            gaps.any(|gap| matches!(gap, Gap::Behind(head) if head.chain == *chain))
+        };
+        for (id, chain) in given {
+            if node.journal().entry(id)?.is_none() && !left.contains(chain) && !is_behind(chain) {
+                return Err(format!(
+                    "{to:?} is through with {from:?} and passed over {id} of {chain}: {gaps:?}"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     /// The chain of each entry that `who` holds, and whether it is whole there.
     fn kept_at(&self, who: Who) -> Outcome<BTreeMap<EntryId, (ChainId, bool)>> {
         let records = self.w.mesh.node(who)?.journal().records();
@@ -2335,6 +2375,12 @@ impl History {
             return Ok(false);
         }
         no_fault(&walk, from, to)?;
+        if walk.is_done() {
+            let given = self.given.remove(&(from, to)).unwrap_or_default();
+            if walk.end() == Some(End::Through) {
+                self.has_all_of(from, to, &given)?;
+            }
+        }
         if walk.end() == Some(End::Through) && walk.is_resumed() && most == WHOLE {
             // It says so of the time when an earlier walk began its pass.
             tally.resumed = tally.resumed.saturating_add(1);
@@ -2575,6 +2621,7 @@ impl History {
                 if let Some((ask, reply)) = said {
                     self.check_said(from, to, &ask, &reply, &may)?;
                     self.vouch(from, to, &reply)?;
+                    self.note_given(from, to, &reply)?;
                 }
                 taken.map(|taken| taken.len())
             };
@@ -3163,5 +3210,18 @@ fn every_node_holds_and_answers_what_its_scope_covers() -> Outcome {
         "{} replies that nobody asked for",
         tally.went_on
     );
+    Ok(())
+}
+
+/// In these a walk goes on in the middle, passes over an entry whose earlier one
+/// it was not given, and is broken off. That is rare, and the ones below are of
+/// 4,000. A walk that ends `Through` there passed over something without a word.
+#[test]
+fn a_history_in_which_a_walk_passes_over_an_entry_breaks_it_off() -> Outcome {
+    for number in [401_001_769, 401_002_404, 401_003_019] {
+        let mut tally = Tally::default();
+        run(number, &mut tally)?;
+        assert!(tally.broken_off > 0 || Way::set() != Way::Both, "{number}");
+    }
     Ok(())
 }

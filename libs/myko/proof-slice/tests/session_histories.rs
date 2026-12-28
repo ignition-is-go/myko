@@ -40,10 +40,10 @@ use std::{
 use myko_entry::{
     Access, ActsBy, ActsFor, CONTROL, ChainHead, ChainId, Content, Delivery, Durable, Edit, Entry,
     EntryId, FinishedInSession, FinishedParts, Grant, Group, Holder, IssuerKeys, Keypair, Lending,
-    Link, ListVersion, Login, MigrationId, Millis, NodeId, Opened, Opens, Operation, Origin, Place,
-    Placed, PrincipalId, ProofAccepted, Receipt, Removal, Removed, Right, Roles, Root, Scope, Seen,
-    Sequence, Session, SessionTerms, SignIn, SignInPage, Signer, Signs, SignsInFor, Statement,
-    Subject, Through, TypeName, Undoes, Unverified, WallTime,
+    LendingAccepted, Link, ListVersion, Login, MigrationId, Millis, NodeId, Opened, Opens,
+    Operation, Origin, Place, Placed, PrincipalId, ProofAccepted, Receipt, Removal, Removed, Right,
+    Roles, Root, Scope, Seen, Sequence, Session, SessionTerms, SignIn, SignInPage, Signer, Signs,
+    SignsInFor, Statement, Subject, Through, TypeName, Undoes, Unverified, WallTime,
 };
 use myko_journal::{Journal, JournalError, Record};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
@@ -797,6 +797,26 @@ impl History {
         }))
     }
 
+    /// Now and then a voter of the owner accepts an offer. From then on the
+    /// root of the owner names the lender.
+    fn take_up(&mut self, dice: &mut Dice, lending: EntryId, step: usize) -> Outcome {
+        let Some(crossed) = self.crossed.as_mut() else {
+            return Ok(());
+        };
+        if !crossed.chance(60) {
+            return Ok(());
+        }
+        let by = crossed.below(2);
+        let accepted = Statement::LendingAccepted(LendingAccepted { lending });
+        self.state(
+            dice,
+            (by, 0),
+            &format!("{step}: accepted lending"),
+            accepted,
+        )?;
+        Ok(())
+    }
+
     /// Two good sessions, one of the person and one of the owner.
     fn begin_well(&mut self, dice: &mut Dice) -> Outcome {
         self.careful = true;
@@ -1498,7 +1518,8 @@ impl History {
                 75 | 76 => {
                     let lending = self.a_lending()?;
                     let by = dice.pick(&[DEVICE, DEVICE, 0])?;
-                    self.state(dice, (by, 0), &format!("{step}: lending"), lending)?;
+                    let id = self.state(dice, (by, 0), &format!("{step}: lending"), lending)?;
+                    self.take_up(dice, id, step)?;
                 }
                 77..=84 => self.remove(dice, step)?,
                 85..=94 => self.receipt(dice, step)?,
