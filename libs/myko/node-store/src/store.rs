@@ -1759,6 +1759,10 @@ impl DurableStore for NodeStore {
         let provider: Arc<dyn HistoryReplayProvider> = self.history.clone();
         Some(provider)
     }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
 }
 
 /// Gives one stored row to the load, and says there that a row which is not

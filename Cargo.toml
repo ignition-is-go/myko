@@ -22,6 +22,7 @@ members = [
   "libs/myko/proof-slice",
   "libs/myko/iroh",
   "libs/myko/peer",
+  "libs/myko/network",
 
   "libs/autosocket",
 ]
@@ -148,6 +149,9 @@ myko-journal = { path = "libs/myko/journal" }
 myko-journal-redb = { path = "libs/myko/journal-redb" }
 myko-node = { path = "libs/myko/node" }
 myko-peer = { path = "libs/myko/peer" }
+myko-iroh = { path = "libs/myko/iroh" }
+myko-node-store = { path = "libs/myko/node-store" }
+myko-network = { path = "libs/myko/network" }
 
 # myko sets the iroh version, and an application that hands in an endpoint
 # follows it.

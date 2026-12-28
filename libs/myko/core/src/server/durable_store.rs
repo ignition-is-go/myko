@@ -1,6 +1,6 @@
 //! Storage a server starts from in place of a shared log.
 
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 use uuid::Uuid;
 
@@ -44,6 +44,12 @@ pub trait DurableStore: Send + Sync + 'static {
     /// replay. The server uses it unless it was given another. `None`, the
     /// default, for a store that keeps none.
     fn history(&self) -> Option<Arc<dyn HistoryReplayProvider>> {
+        None
+    }
+
+    /// The store itself, for what joins it to a network. `None`, the default,
+    /// for a store that nothing can join.
+    fn as_any(&self) -> Option<&dyn Any> {
         None
     }
 }

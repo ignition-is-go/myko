@@ -1,0 +1,34 @@
+[package]
+name = "myko-network"
+version = "8.1.0"
+edition = "2024"
+description = "Joins a Myko server to other servers: one builder call and settings, and the servers share rows"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata.flux]
+tasks = ["check", "build", "test", "lint"]
+
+[lints]
+workspace = true
+
+[dependencies]
+iroh = { workspace = true, features = ["tls-ring-ml-kem"] }
+myko.workspace = true
+myko-entry.workspace = true
+myko-iroh.workspace = true
+myko-journal.workspace = true
+myko-journal-redb.workspace = true
+myko-node.workspace = true
+myko-node-store.workspace = true
+myko-peer.workspace = true
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+myko-server.workspace = true
+
+[features]
+# flux runs every crate's tests with `--features ci`.
+ci = []

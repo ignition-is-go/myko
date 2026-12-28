@@ -5704,6 +5704,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "myko-network"
+version = "8.1.0"
+dependencies = [
+ "iroh",
+ "myko",
+ "myko-entry",
+ "myko-iroh",
+ "myko-journal",
+ "myko-journal-redb",
+ "myko-node",
+ "myko-node-store",
+ "myko-peer",
+ "myko-server",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "myko-node"
 version = "8.1.0"
 dependencies = [

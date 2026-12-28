@@ -51,6 +51,8 @@ pub(crate) use history_rights::{EventsByRow, HistoryReader};
 mod log_load;
 pub use durable_store::DurableStore;
 pub use log_load::{LoadSummary, LogLoad, NotLoaded};
+pub mod network;
+pub use network::{Joined, Network, NetworkHealth, PeerHealth, RootHealth};
 pub mod partition;
 pub mod peer_rows;
 pub use peer_rows::{PeerRows, PeerRowsShown, SagaEvent};

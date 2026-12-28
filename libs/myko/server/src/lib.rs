@@ -125,6 +125,7 @@ pub struct MykoServerBuilder {
     partitions: Option<myko::server::PartitionSchema>,
     saga_cursor: Option<String>,
     store: Option<Arc<dyn DurableStore>>,
+    network: Option<Box<dyn myko::server::Network>>,
     allowed_origins: AllowedOrigins,
 }
 
@@ -292,6 +293,20 @@ impl MykoServerBuilder {
         self
     }
 
+    /// Joins the server's store to other servers, so that they share rows.
+    ///
+    /// `network` comes from a crate of its own, `myko-network`, which reads
+    /// the settings and holds the transport. It needs
+    /// [`with_store`](Self::with_store): the store is joined before its rows
+    /// are loaded, and a server without one refuses to start. A network that
+    /// its settings switch off joins nothing, so a program can always make
+    /// this call.
+    #[must_use]
+    pub fn with_network(mut self, network: impl myko::server::Network) -> Self {
+        self.network = Some(Box::new(network));
+        self
+    }
+
     /// Configure peer registry for federation.
     #[must_use]
     pub fn with_peer_registry(mut self, config: peer_registry::PeerRegistryConfig) -> Self {
@@ -427,6 +442,7 @@ impl MykoServerBuilder {
             persister_overrides: self.persister_overrides,
             peer_clients: self.peer_clients,
         });
+        server.network = std::sync::Mutex::new(self.network);
         if let Some(store) = self.store {
             server.history_replay = store.history();
             server.ready.store(false, Ordering::SeqCst);
@@ -533,6 +549,10 @@ pub struct MykoServer {
     saga_progress: Arc<saga_progress::SagaProgress>,
     /// The store the server starts from, when it has one.
     store: Option<StoreStart>,
+    /// What joins the store to other servers, until the store is loaded.
+    network: std::sync::Mutex<Option<Box<dyn myko::server::Network>>>,
+    /// The joined store, from then on.
+    joined: std::sync::OnceLock<Arc<dyn myko::server::Joined>>,
 }
 
 /// Closes the server's store once the server stops serving, however it stops:
@@ -769,6 +789,8 @@ impl MykoServer {
             saga_cursor: None,
             saga_progress: Arc::new(saga_progress::SagaProgress::new()),
             store: None,
+            network: std::sync::Mutex::new(None),
+            joined: std::sync::OnceLock::new(),
         }
     }
 
@@ -1067,6 +1089,17 @@ impl MykoServer {
     /// where it lands. The server stays not ready.
     pub fn load_store(&self) -> Result<(), String> {
         let Some(start) = &self.store else {
+            let has_network = self
+                .network
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+            if has_network {
+                return Err(
+                    "with_network needs with_store: a network joins the store of a server"
+                        .to_owned(),
+                );
+            }
             return Ok(());
         };
         if let Some(refusal) = &start.refusal {
@@ -1087,6 +1120,7 @@ impl MykoServer {
         entity_types.sort_unstable();
         self.persisters.check_types(&entity_types)?;
         self.persisters.check_one_journal()?;
+        self.join_network(&start.store)?;
         let mut loading = self.ctx().load_log();
         start.store.load(&mut loading)?;
         let summary = loading.finish().map_err(|error| error.to_string())?;
@@ -1095,6 +1129,29 @@ impl MykoServer {
         drop(loaded);
         self.ready.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Joins the store to the network that the builder was given, once.
+    fn join_network(&self, store: &Arc<dyn DurableStore>) -> Result<(), String> {
+        let network = self
+            .network
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(network) = network {
+            let joined = network
+                .join(store)
+                .map_err(|why| format!("joining the network failed: {why}"))?;
+            drop(self.joined.set(joined));
+        }
+        Ok(())
+    }
+
+    /// What the server knows of the other nodes and of the roots it copies.
+    /// `None` for a server that was given no network.
+    #[must_use]
+    pub fn network_health(&self) -> Option<myko::server::NetworkHealth> {
+        self.joined.get().map(|joined| joined.health())
     }
 
     /// Load a snapshot the way startup loads one from Postgres.
