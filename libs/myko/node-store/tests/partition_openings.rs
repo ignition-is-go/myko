@@ -1318,6 +1318,66 @@ fn a_removal_that_meets_a_crashed_room_reaches_the_one_that_replaces_it() {
     }
 }
 
+/// The room crashes in the middle of what a removal takes along. The command
+/// ends once the room that is built instead has done it, and not before.
+#[test]
+fn a_removal_that_crashes_a_room_ends_when_the_next_one_has_done_it() {
+    let run = Run::new("crash-midway");
+    let server = &run.server;
+    fill(server);
+    let (enters, release) = stops("Piece", "goes");
+    let (tell, told) = mpsc::channel();
+    let (removed, unstored) = server.operate(|| server.del(&tag("goes")));
+    removed.unwrap();
+    unstored.when_stored(move |stored| tell.send(stored).unwrap());
+    enters.recv_timeout(LIMIT).expect("the piece is removed");
+    // The validator panics when nobody holds this end.
+    drop(release);
+    told.recv_timeout(LIMIT)
+        .expect("the command never ends")
+        .unwrap();
+    let room = server.partition(&PartitionKey::new("r")).unwrap();
+    assert!(room.domain().failure().is_none(), "it ended before that");
+    drop(room);
+    run.ends_with(&STAYS);
+}
+
+/// A room that crashes at each start is given up in the end. A command that is
+/// to take rows along there ends without that. Once the room can start again,
+/// it does it.
+#[test]
+fn a_command_ends_when_its_room_is_given_up() {
+    let run = Run::new("crash-given-up");
+    let server = &run.server;
+    fill(server);
+    let is_broken = Arc::new(AtomicBool::new(true));
+    let breaks = Arc::clone(&is_broken);
+    let services = server.in_each_partition(move |_| {
+        if breaks.load(Ordering::SeqCst) {
+            std::panic::panic_any(Injected);
+        }
+    });
+    let key = PartitionKey::new("r");
+    let is_given_up = || {
+        server
+            .partition_recovery(&key)
+            .is_some_and(|recovery| recovery.exhausted && !recovery.recovering)
+    };
+    assert!(until(is_given_up), "the room is still built again");
+    let (tell, told) = mpsc::channel();
+    let (_, unstored) = server.operate(|| server.del(&tag("goes")));
+    unstored.when_stored(move |stored| tell.send(stored).unwrap());
+    told.recv_timeout(Duration::from_secs(10))
+        .expect("the command never ends")
+        .unwrap();
+    is_broken.store(false, Ordering::SeqCst);
+    assert!(server.retry_partition(&key));
+    rebuilt(server);
+    drop(services);
+    assert_eq!(shown(server, "r"), STAYS);
+    run.ends_with(&STAYS);
+}
+
 /// A room that crashed is closed before it is built again. Nobody runs what it
 /// had left to do, and the commands that did it end all the same.
 #[test]

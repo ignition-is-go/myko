@@ -3863,12 +3863,12 @@ mod tests {
         assert_eq!(fresh.queued.load(Ordering::Acquire), 1);
     }
 
-    /// A partition fails while it closes, and opens again before anybody saw
-    /// that. The jobs that wait in the old one are parts of operations.
-    #[test]
-    fn a_partition_that_failed_as_it_closed_lets_go_when_another_opens() {
-        let root = root();
-        let partitions = root.partitions().expect("it has partitions");
+    /// Runs `queues` on a partition whose worker is busy, closes it, makes it
+    /// fail and opens it again. Returns the one that failed and the new one.
+    fn fails_as_it_closes(
+        partitions: &Arc<Partitions>,
+        queues: impl FnOnce(&Arc<Partition>),
+    ) -> (Arc<Partition>, Arc<Partition>) {
         let key = PartitionKey::new("a");
         let old = partitions.open(&key);
         let (fails, fail) = std::sync::mpsc::channel::<()>();
@@ -3876,23 +3876,95 @@ mod tests {
             assert!(fail.recv().is_err(), "it fails when nobody holds the end");
             std::panic::resume_unwind(Box::new("a crash"));
         });
-        let operation = Arc::new(());
-        let part = (Arc::clone(&old), Arc::clone(&operation));
-        old.sequence(move || drop(part));
+        queues(&old);
         partitions.close(&key);
         drop(fails);
         while old.domain.failure().is_none() {
             std::thread::yield_now();
         }
-        partitions.open(&key);
+        let fresh = partitions.open(&key);
+        (old, fresh)
+    }
+
+    /// Somebody lets go of the job that has the other end.
+    fn is_let_go(operation: &Arc<()>) {
         let started = std::time::Instant::now();
-        while Arc::strong_count(&operation) > 1 {
+        while Arc::strong_count(operation) > 1 {
             assert!(
                 started.elapsed().as_secs() < 10,
                 "nobody lets go of the job"
             );
             std::thread::yield_now();
         }
+    }
+
+    /// A partition fails while it closes, and opens again before anybody saw
+    /// that. The jobs that wait in the old one are parts of operations. The new
+    /// one takes writes at once.
+    #[test]
+    fn a_partition_that_failed_as_it_closed_lets_go_when_another_opens() {
+        let root = root();
+        let partitions = root.partitions().expect("it has partitions");
+        let operation = Arc::new(());
+        let (_old, fresh) = fails_as_it_closes(&partitions, |old| {
+            let part = (Arc::clone(old), Arc::clone(&operation));
+            old.sequence(move || drop(part));
+        });
+        assert!(fresh.failure().is_none());
+        is_let_go(&operation);
+    }
+
+    /// Whoever found a partition before it was over can still queue a job
+    /// there, and nobody looks at that partition again.
+    #[test]
+    fn a_job_that_comes_to_a_partition_that_is_over_is_let_go() {
+        let root = root();
+        let partitions = root.partitions().expect("it has partitions");
+        let (old, _fresh) = fails_as_it_closes(&partitions, |_| ());
+        let operation = Arc::new(());
+        let part = (Arc::clone(&old), Arc::clone(&operation));
+        old.queue(Box::new(move || drop(part)));
+        is_let_go(&operation);
+        let part = (Arc::clone(&old), Arc::clone(&operation));
+        old.sequence(move || drop(part));
+        is_let_go(&operation);
+    }
+
+    /// The operation ends although somebody still holds the partition that was
+    /// to derive for it.
+    #[test]
+    fn an_operation_does_not_wait_for_a_partition_that_is_over() {
+        let root = root();
+        let partitions = root.partitions().expect("it has partitions");
+        let (ends, ended) = std::sync::mpsc::channel();
+        let (_old, _fresh) = fails_as_it_closes(&partitions, |_| {
+            let derives = || {
+                partitions.derive_in_partitions(&[], MEventType::DEL, &BTreeSet::new());
+            };
+            let ((), unstored) = Operation::run(derives);
+            unstored.when_stored(move |_| drop(ends.send(())));
+        });
+        let limit = std::time::Duration::from_secs(10);
+        assert!(ended.recv_timeout(limit).is_ok(), "it never ends");
+    }
+
+    /// One that failed while it closed is dropped with what it had to derive.
+    /// One that opened again is rebuilt, and the new one derives that.
+    #[test]
+    fn a_partition_that_opened_again_is_no_longer_one_that_closes() {
+        let root = root();
+        let partitions = root.partitions().expect("it has partitions");
+        let key = PartitionKey::new("a");
+        let partition = partitions.open(&key);
+        let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+        partition.domain.hand_off(move || drop(waits.recv()));
+        partitions.close(&key);
+        assert!(partitions.closing.lock().contains_key(&key));
+        assert!(Arc::ptr_eq(&partitions.open(&key), &partition));
+        assert!(!partitions.closing.lock().contains_key(&key));
+        drop(goes_on);
+        partition.settle_all();
+        assert!(!partition.domain.is_closed());
     }
 
     /// A queued job runs on the thread of whoever comes next. What it writes
