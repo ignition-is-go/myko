@@ -11,6 +11,7 @@ mod request;
 mod source;
 mod traits;
 mod watchers;
+pub(crate) use source::has_any_entity_source;
 pub use source::{EntityQuerySourceRegistration, has_entity_source, registered_entity_source};
 
 // Re-export all public types

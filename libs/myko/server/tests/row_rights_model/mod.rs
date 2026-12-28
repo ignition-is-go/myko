@@ -29,12 +29,16 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
-    time::SystemTime,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, SystemTime},
 };
 
 use myko::{
-    hyphae::{MapDiff, SubscriptionGuard},
+    hyphae::{MapDiff, SubscriptionGuard, scheduler::Domain},
     prelude::{AnyItem, Eventable, ToValue as _},
     query::FilteredCellMap,
     report::ReportContext,
@@ -504,6 +508,40 @@ impl Tap {
     pub fn taken(&self) -> Vec<Frame> {
         std::mem::take(&mut *self.frames.lock().expect("frames"))
     }
+}
+
+/// Run `f` while a thread is delivering something else and does not come to
+/// an end, so that nothing else is delivered.
+pub fn while_nothing_is_delivered(ctx: &MykoServerContext, f: impl FnOnce()) {
+    let mids = ctx.registry.get_or_create("VrMid");
+    let (reached, at) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let (armed, wait) = (AtomicBool::new(false), Mutex::new(wait));
+    let armed = Arc::new(armed);
+    let on = armed.clone();
+    let _busy = mids.subscribe_diffs(move |_| {
+        if on.swap(false, Ordering::SeqCst) {
+            let _ = reached.send(());
+            // Ends also when `f` panics.
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(60));
+        }
+    });
+    armed.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            Domain::root().batch(|| {
+                ctx.set(&VrMid {
+                    id: "busy".into(),
+                    text: String::new(),
+                })
+                .unwrap();
+            });
+        });
+        at.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Moved in, so that it goes and the thread goes on also after a panic.
+        let _go = go;
+        f();
+    });
 }
 
 /// Held by each test of a file while it runs. The tests of a file share one

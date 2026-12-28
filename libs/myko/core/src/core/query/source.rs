@@ -16,6 +16,14 @@ pub fn has_entity_source(entity_type: &str) -> bool {
         .any(|source| source.entity_type == entity_type)
 }
 
+/// Whether the rows of any type come from a source and not from a store.
+pub(crate) fn has_any_entity_source() -> bool {
+    inventory::iter::<EntityQuerySourceRegistration>
+        .into_iter()
+        .next()
+        .is_some()
+}
+
 #[doc(hidden)]
 #[must_use]
 pub fn registered_entity_source(

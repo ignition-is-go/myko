@@ -637,6 +637,9 @@ mod card {
 }
 use card::{BrCard, GetAllBrCards};
 
+/// What the source gives in place of [`cards`].
+static CARDS: Mutex<Option<CellMap<Arc<str>, Arc<dyn AnyItem>>>> = Mutex::new(None);
+
 fn cards() -> Rows {
     let out = CellMap::<Arc<str>, Arc<dyn AnyItem>>::new();
     for (id, dir) in [("c1", "mine"), ("c2", "theirs")] {
@@ -653,7 +656,11 @@ myko::inventory::submit! {
     myko::query::EntityQuerySourceRegistration {
         entity_type: "BrCard",
         // What a source asks for says nothing about the build that asks it.
-        build: |ctx, _| ctx.report(BrEveryDoc {}).ok().map(|_| cards()),
+        build: |ctx, _| {
+            let given = CARDS.lock().unwrap().clone();
+            let cards = given.map_or_else(cards, CellMap::lock);
+            ctx.report(BrEveryDoc {}).ok().map(|_| cards)
+        },
     }
 }
 
@@ -667,6 +674,33 @@ fn the_rows_of_a_registered_source_are_judged_by_their_own_place() {
     assert_eq!(held(&answer.map), rows(&[("c1", "c1")]));
     ctx.set(&dir("theirs", "t")).unwrap();
     assert_eq!(held(&answer.map), rows(&[("c1", "c1"), ("c2", "c2")]));
+}
+
+/// The rows of a source change without a step of the stores. An open answer
+/// that has not been told of such a change is given to nobody else either.
+#[test]
+fn an_open_answer_that_is_behind_its_source_is_given_to_nobody_else() {
+    let _alone = alone();
+    let (_server, ctx, reader) = world();
+    let card = |dir: &str| -> Arc<dyn AnyItem> {
+        Arc::new(BrCard {
+            id: "c".into(),
+            dir_id: dir.into(),
+            text: dir.into(),
+        })
+    };
+    let given = CellMap::new();
+    drop(given.insert("c".into(), card("mine")));
+    *CARDS.lock().unwrap() = Some(given.clone());
+    let ask = || reader.query_map_untyped(GetAllBrCards {});
+    while_nothing_is_delivered(&ctx, || {
+        let first = ask();
+        assert!(first.contains_key(&"c".into()));
+        drop(given.insert("c".into(), card("theirs")));
+        assert!(first.contains_key(&"c".into()), "the change was delivered");
+        assert!(!ask().contains_key(&"c".into()));
+    });
+    *CARDS.lock().unwrap() = None;
 }
 
 /// A doc that the reader may not read is deleted. Before the delete is

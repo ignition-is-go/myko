@@ -17,7 +17,8 @@ use std::{
 
 use hyphae::{Cell, Mutable as _, Watchable as _, scheduler::Domain};
 
-use super::{StoreRegistry, steps::STORING};
+use super::StoreRegistry;
+use crate::query::has_any_entity_source;
 
 /// The steps that one open answer is known to have, as
 /// [`StoreRegistry::stamp`] counts them.
@@ -26,7 +27,7 @@ pub struct TakenUp(AtomicU64);
 impl TakenUp {
     /// For an answer that was built before anybody asked what it has.
     pub(crate) const fn unknown() -> Self {
-        Self(AtomicU64::new(STORING))
+        Self(AtomicU64::new(u64::MAX))
     }
 }
 
@@ -37,16 +38,12 @@ impl StoreRegistry {
         TakenUp(AtomicU64::new(self.stamp()))
     }
 
-    /// Whether the answer that `taken_up` is about has every step that is
+    /// Whether the answer that `taken_up` is about has every change that is
     /// stored by now. Waits for nothing. It says no when it cannot tell.
     pub(crate) fn is_taken_up(&self, taken_up: &TakenUp) -> bool {
         let now = self.stamp();
-        // A step that is being stored now has the same stamp in all of its
-        // stores and none of them.
-        if now & STORING != 0 {
-            return false;
-        }
-        if taken_up.0.load(Ordering::SeqCst) == now {
+        // The rows of a registered source change without a step.
+        if taken_up.0.load(Ordering::SeqCst) == now && !has_any_entity_source() {
             return true;
         }
         // After the stamp: a step holds its batch open from before it is
@@ -77,16 +74,20 @@ impl StoreRegistry {
 /// delivered. Only then is a change told to its subscribers at once, on the
 /// thread that makes it.
 fn is_idle(domain: &Domain) -> bool {
-    let probe = domain.enter(|| Cell::new(()));
-    let (told, here) = (Arc::new(AtomicBool::new(false)), thread::current().id());
-    let to = told.clone();
-    let _guard = probe.subscribe(move |_| {
-        if thread::current().id() == here {
-            to.store(true, Ordering::SeqCst);
-        }
-    });
-    // The subscription itself tells the first value.
-    told.store(false, Ordering::SeqCst);
-    probe.set(());
-    told.load(Ordering::SeqCst)
+    // All of it in the domain: a subscriber from another one is told by a
+    // thread of that one.
+    domain.enter(|| {
+        let probe = Cell::new(());
+        let (told, here) = (Arc::new(AtomicBool::new(false)), thread::current().id());
+        let to = told.clone();
+        let _guard = probe.subscribe(move |_| {
+            if thread::current().id() == here {
+                to.store(true, Ordering::SeqCst);
+            }
+        });
+        // The subscription itself tells the first value.
+        told.store(false, Ordering::SeqCst);
+        probe.set(());
+        told.load(Ordering::SeqCst)
+    })
 }

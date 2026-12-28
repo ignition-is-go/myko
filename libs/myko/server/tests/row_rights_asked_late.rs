@@ -20,8 +20,7 @@ use std::{
     any::Any,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -378,40 +377,6 @@ fn world() -> (MykoServer, MykoServerContext) {
     }
     Domain::root().flush();
     (server, ctx)
-}
-
-/// Run `f` while a thread is delivering something else and does not come to
-/// an end, so that nothing else is delivered.
-fn while_nothing_is_delivered(ctx: &MykoServerContext, f: impl FnOnce()) {
-    let mids = ctx.registry.get_or_create("VrMid");
-    let (reached, at) = mpsc::channel();
-    let (go, wait) = mpsc::channel::<()>();
-    let (armed, wait) = (AtomicBool::new(false), Mutex::new(wait));
-    let armed = Arc::new(armed);
-    let on = armed.clone();
-    let _busy = mids.subscribe_diffs(move |_| {
-        if on.swap(false, Ordering::SeqCst) {
-            let _ = reached.send(());
-            // Ends also when `f` panics.
-            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(60));
-        }
-    });
-    armed.store(true, Ordering::SeqCst);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            Domain::root().batch(|| {
-                ctx.set(&VrMid {
-                    id: "busy".into(),
-                    text: String::new(),
-                })
-                .unwrap();
-            });
-        });
-        at.recv_timeout(Duration::from_secs(20)).unwrap();
-        // Moved in, so that it goes and the thread goes on also after a panic.
-        let _go = go;
-        f();
-    });
 }
 
 /// The ways in which doc `a` leaves the reach of the reader. Each also brings

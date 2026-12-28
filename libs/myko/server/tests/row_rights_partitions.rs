@@ -15,13 +15,17 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
-    time::SystemTime,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::{Duration, SystemTime},
 };
 
 use myko::{
-    hyphae::MapDiff,
-    prelude::{AnyItem, Querying},
+    hyphae::{MapDiff, MapQuery, SelectExt as _, scheduler::Domain},
+    prelude::{AnyItem, QueryBuildArgs, QueryHandler, QueryTestContext, Querying},
     report::ReportContext,
     request::RequestContext,
     server::{MykoServerContext, PartitionKey, PartitionSchema},
@@ -150,7 +154,7 @@ fn context(ctx: &MykoServerContext, who: &str, projects: &BTreeSet<String>) -> R
         scopes: vec![],
         delegation: vec![],
         claims: serde_json::Value::Null,
-        expires_at: SystemTime::now() + std::time::Duration::from_hours(1),
+        expires_at: SystemTime::now() + Duration::from_hours(1),
     };
     let request = RequestContext::from_client(format!("tx-{who}").into(), who.into(), ctx.host_id)
         .with_auth(Some(AuthSession::new(identity, Arc::new(Fixed(access)))));
@@ -531,11 +535,14 @@ fn asked(partition: &MykoServerContext, reader: &ReportContext) -> Vec<String> {
     })
 }
 
-/// The open answers of a partition are behind while it delivers something
-/// else, though nothing is on its way at the shared rows. Who asks for the
-/// same is not given one of them, from outside and from within the delivery.
-#[test]
-fn an_answer_of_a_partition_that_is_behind_is_given_to_nobody_else() {
+/// A room with the notes `a` and `b` in it, both in folder 0, and a reader who
+/// may read what is in folder 0. Folder 1 is out of reach.
+fn room() -> (
+    MykoServer,
+    MykoServerContext,
+    MykoServerContext,
+    ReportContext,
+) {
     let schema = PartitionSchema::new().lifecycle::<RpRoom>();
     let server = MykoServer::builder().with_partitions(schema).build();
     let ctx = server.ctx();
@@ -546,55 +553,128 @@ fn an_answer_of_a_partition_that_is_behind_is_given_to_nobody_else() {
     }
     ctx.set(&RpRoom { id: "room".into() }).expect("room");
     ctx.settle();
-    let partition = ctx
-        .partition(&PartitionKey::new("room"))
-        .expect("partition");
-    let note = |id: &str, folder: usize| RpNote {
-        id: id.into(),
-        room: "room".into(),
-        folder_id: format!("f{folder}").into(),
-        text: String::new(),
-    };
     for id in ["a", "b"] {
         ctx.set(&note(id, 0)).expect("note");
     }
     ctx.settle();
+    let partition = ctx
+        .partition(&PartitionKey::new("room"))
+        .expect("partition");
     let reader = context(&partition, "r", &BTreeSet::from(["p0".to_owned()]));
+    (server, ctx, partition, reader)
+}
+
+fn note(id: &str, folder: usize) -> RpNote {
+    RpNote {
+        id: id.into(),
+        room: "room".into(),
+        folder_id: format!("f{folder}").into(),
+        text: String::new(),
+    }
+}
+
+const SOON: Duration = Duration::from_secs(20);
+
+/// How often an answer to [`RpBuilt`] was built.
+static BUILT: AtomicUsize = AtomicUsize::new(0);
+
+/// All notes, by a build of its own.
+#[myko::myko_query(RpNote)]
+pub struct RpBuilt {}
+impl QueryHandler for RpBuilt {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        BUILT.fetch_add(1, Ordering::SeqCst);
+        let notes = ctx.query_context.registry().get_or_create("RpNote");
+        Some((*notes).clone().select(|_| true))
+    }
+}
+
+/// With nothing on its way, all who ask a partition the same have one answer,
+/// also after a change of its rows or of the shared ones.
+#[test]
+fn an_open_answer_of_a_partition_is_shared_while_nothing_is_on_its_way() {
+    let (_server, ctx, partition, reader) = room();
+    let ask = || partition.in_domain(|| reader.query_map_untyped(RpBuilt {}));
+    let first = ask();
+    ctx.set(&note("a", 1)).expect("note");
+    ctx.settle();
+    let second = ask();
+    ctx.set(&folder(1, 0)).expect("folder");
+    ctx.settle();
+    let third = ask();
+    assert_eq!(BUILT.load(Ordering::SeqCst), 1);
+    for answer in [first, second, third] {
+        assert_eq!(answer.snapshot().len(), 2);
+    }
+}
+
+/// The open answers of a partition are behind while it delivers something
+/// else, though nothing is on its way at the shared rows. Who asks for the
+/// same is not given one of them, from outside and from within the delivery.
+#[test]
+fn an_answer_of_a_partition_that_is_behind_is_given_to_nobody_else() {
+    let (_server, ctx, partition, reader) = room();
     let held = partition.in_domain(|| reader.query_map_untyped(GetAllRpNotes {}));
     assert_eq!(asked(&partition, &reader), ["a", "b"]);
-
-    // Comes to a note `busy`, asks within the delivery and stays there.
-    let (reached, at) = std::sync::mpsc::channel();
-    let (go, wait) = std::sync::mpsc::channel::<()>();
+    // Comes to a note `busy`, stays there and asks within the delivery.
+    let (reached, at) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
     let wait = Mutex::new(wait);
     let (inside, who) = (partition.clone(), reader.clone());
     let notes = partition.registry.get_or_create("RpNote");
     let _busy = notes.subscribe_diffs(move |diff| {
         if matches!(diff, MapDiff::Insert { key, .. } if &**key == "busy") {
             let _ = reached.send(Vec::new());
-            let limit = std::time::Duration::from_secs(60);
-            let _ = wait.lock().expect("wait").recv_timeout(limit);
+            let _ = wait.lock().expect("wait").recv_timeout(SOON * 3);
             let _ = reached.send(asked(&inside, &who));
         }
     });
-    let limit = std::time::Duration::from_secs(20);
     std::thread::scope(|scope| {
+        // A step of the partition alone, so that the shared rows stay idle.
         scope.spawn(|| {
-            ctx.set(&note("busy", 1)).expect("note");
-            ctx.settle();
+            partition.registry.step(["RpNote"], || {
+                let busy: Arc<dyn AnyItem> = Arc::new(note("busy", 1));
+                drop(notes.insert(busy.id(), busy));
+            });
         });
-        at.recv_timeout(limit).expect("the delivery");
+        at.recv_timeout(SOON).expect("the delivery");
         let go = go;
         ctx.set(&note("a", 1)).expect("note");
-        assert!(
-            held.contains_key(&Arc::from("a")),
-            "the change was delivered"
-        );
+        let behind = held.contains_key(&Arc::from("a"));
+        assert!(behind, "the change was delivered");
         assert_eq!(asked(&partition, &reader), ["b"]);
         go.send(()).expect("go");
-        assert_eq!(at.recv_timeout(limit).expect("the answer"), ["b"]);
+        assert_eq!(at.recv_timeout(SOON).expect("the answer"), ["b"]);
     });
     ctx.settle();
     assert!(!held.contains_key(&Arc::from("a")));
     assert_eq!(asked(&partition, &reader), ["b"]);
+}
+
+/// A shared change is handed to a partition, which has not come to it yet and
+/// delivers nothing. Its open answers are behind all the same.
+#[test]
+fn an_answer_of_a_partition_that_has_a_change_to_take_up_is_behind() {
+    let (_server, ctx, partition, reader) = room();
+    let held = partition.in_domain(|| reader.query_map_untyped(GetAllRpNotes {}));
+    let (reached, at) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let domain = partition.in_domain(Domain::current);
+    domain.hand_off(move || {
+        let _ = reached.send(());
+        let _ = wait.recv_timeout(SOON * 3);
+    });
+    at.recv_timeout(SOON).expect("the partition");
+    ctx.set(&folder(0, 1)).expect("folder");
+    let behind = held.contains_key(&Arc::from("a"));
+    assert!(behind, "the change was delivered");
+    assert!(asked(&partition, &reader).is_empty());
+    go.send(()).expect("go");
+    ctx.settle();
+    assert!(held.snapshot().is_empty());
 }

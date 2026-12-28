@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// The low bits of [`Steps::state`]: the steps that are being stored now.
-pub(super) const STORING: u64 = (1 << 20) - 1;
+const STORING: u64 = (1 << 20) - 1;
 /// One step begun, in the high bits of [`Steps::state`].
 const BEGUN: u64 = 1 << 20;
 /// How often a read tries without the lock before it takes it.
