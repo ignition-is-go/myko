@@ -307,6 +307,97 @@ mod revocation {
         Ok(())
     }
 
+    /// Reads every row while the revision is even, nothing while odd.
+    struct AllOrNothing(AtomicU64);
+    impl Authorizer for AllOrNothing {
+        fn authorize(
+            &self,
+            _: &AuthenticatedIdentity,
+            _: AuthorizationRequest<'_>,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        fn revision(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+        fn row_access(&self, _: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+            if self.revision().is_multiple_of(2) {
+                return None;
+            }
+            RowPolicy(AtomicU64::new(1)).row_access(None)
+        }
+    }
+
+    /// The answer of a caller that reads everything has no gate. So a frame
+    /// can be from while the right was away, when nobody looked meanwhile.
+    #[tokio::test]
+    async fn a_right_to_everything_that_was_away_unseen_binds_again() -> Result<(), AuthError> {
+        let policy = Arc::new(AllOrNothing(AtomicU64::new(0)));
+        let session = MykoAuthProvider::new(Arc::new(Identity), policy.clone())
+            .with_live_permissions()
+            .authenticate(Credentials::default())
+            .await?;
+        let queued = response(OperationKind::Query, "rows");
+        let first = SubscriptionEpoch::default();
+        for looked_before in [true, false] {
+            policy.0.store(0, Ordering::Release);
+            let (cancel, _cancelled) = mpsc::unbounded_channel();
+            let subscriptions = SubscriptionAuthorization::new(cancel);
+            assert!(subscriptions.register(&request(OperationKind::Query, "rows"), &session));
+            if looked_before {
+                assert!(matches!(
+                    subscriptions.delivery(&queued, first, &session),
+                    Delivery::Allow
+                ));
+            }
+            policy.0.store(2, Ordering::Release);
+            assert!(matches!(
+                subscriptions.delivery(&queued, first, &session),
+                Delivery::Drop
+            ));
+            let rechecked = subscriptions.recheck(&session);
+            let [rebind] = rechecked.rebinds.as_slice() else {
+                return Err(AuthError::Unavailable);
+            };
+            assert!(matches!(
+                subscriptions.delivery(&queued, rebind.epoch, &session),
+                Delivery::Allow
+            ));
+        }
+        Ok(())
+    }
+
+    /// Between two revisions in a row there was no other policy.
+    #[tokio::test]
+    async fn one_edit_binds_nothing_again_for_who_reads_everything() -> Result<(), AuthError> {
+        struct Everything(AtomicU64);
+        impl Authorizer for Everything {
+            fn authorize(
+                &self,
+                _: &AuthenticatedIdentity,
+                _: AuthorizationRequest<'_>,
+            ) -> Result<(), AuthError> {
+                Ok(())
+            }
+            fn revision(&self) -> u64 {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+        let policy = Arc::new(Everything(AtomicU64::new(0)));
+        let session = MykoAuthProvider::new(Arc::new(Identity), policy.clone())
+            .with_live_permissions()
+            .authenticate(Credentials::default())
+            .await?;
+        let (cancel, _cancelled) = mpsc::unbounded_channel();
+        let subscriptions = SubscriptionAuthorization::new(cancel);
+        assert!(subscriptions.register(&request(OperationKind::Query, "rows"), &session));
+        for revision in 1..4 {
+            policy.0.store(revision, Ordering::Release);
+            assert!(subscriptions.recheck(&session).rebinds.is_empty());
+        }
+        Ok(())
+    }
+
     /// A policy that moves each time a request is judged, this many times.
     struct Moving(AtomicU64);
     impl Authorizer for Moving {

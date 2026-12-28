@@ -26,6 +26,8 @@ pub type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error +
 pub type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+pub mod history;
+
 pub mod project {
     use myko::prelude::*;
     #[myko_item(securable)]
@@ -334,7 +336,12 @@ pub async fn live_fixture() -> TestResult<(Fixture, Arc<LivePolicy>)> {
 
 /// The fixture behind `provider`, which authenticates with [`Tokens`].
 pub async fn fixture_with(provider: MykoAuthProvider) -> TestResult<Fixture> {
-    let server = Arc::new(MykoServer::builder().build());
+    fixture_on(provider, MykoServer::builder().build()).await
+}
+
+/// The fixture of `server`, which has no rows yet.
+pub async fn fixture_on(provider: MykoAuthProvider, server: MykoServer) -> TestResult<Fixture> {
+    let server = Arc::new(server);
     let ctx = server.ctx();
     for p in ["a", "b"] {
         ctx.set(&RlProject {
@@ -384,6 +391,8 @@ pub async fn fixture_with(provider: MykoAuthProvider) -> TestResult<Fixture> {
     let runtime = server.clone();
     let task = tokio::spawn(async move {
         while let Ok((stream, peer)) = listener.accept().await {
+            // As the server does it.
+            let _ = stream.set_nodelay(true);
             let ctx = Arc::new(runtime.ctx());
             let info = runtime.server_info();
             let provider = provider.clone();
@@ -401,7 +410,12 @@ pub async fn connect(f: &Fixture, token: &str) -> TestResult<Socket> {
     request
         .headers_mut()
         .insert("Authorization", format!("Bearer {token}").parse()?);
-    Ok(tokio_tungstenite::connect_async(request).await?.0)
+    let nodelay = true;
+    Ok(
+        tokio_tungstenite::connect_async_with_config(request, None, nodelay)
+            .await?
+            .0,
+    )
 }
 
 pub async fn send(socket: &mut Socket, message: &MykoMessage) -> TestResult {

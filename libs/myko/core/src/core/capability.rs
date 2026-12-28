@@ -273,6 +273,34 @@ pub trait Searching: ServerScoped {
             .take(limit)
             .collect()
     }
+
+    /// What [`Self::search`] gives now, without the rows that the request may
+    /// not read any more. It finds no new rows.
+    fn search_answer(
+        &self,
+        entity_type: &str,
+        query: &str,
+        limit: usize,
+    ) -> Cell<Arc<Vec<Arc<str>>>, CellImmutable> {
+        let found = self.search(entity_type, query, limit);
+        let read = self.__request().read_access();
+        if read.filtering(entity_type).is_none() {
+            return Cell::new(Arc::new(found)).lock();
+        }
+        let registry = self.__server_ctx().registry.clone();
+        let rows = (registry.clone(), entity_type.to_owned());
+        crate::report::live_answer(&registry, None, [entity_type], move || {
+            let (registry, entity_type) = &rows;
+            let mut read = read.clone();
+            found
+                .iter()
+                .filter(|id| {
+                    crate::query::readable_id(entity_type, id, &mut read, registry).is_some()
+                })
+                .cloned()
+                .collect()
+        })
+    }
 }
 
 /// Compose sub-reports (reports depending on reports).
@@ -604,8 +632,9 @@ pub trait PeerAccess: ServerScoped {
 /// builders can read history without gaining access to command or event
 /// publishing facilities on the full server context.
 ///
-/// The history has rows as they were, and rows that are gone, and nothing
-/// judges them for the caller. So a query build that reads it can pick stored
+/// The history has rows as they were, and rows that are gone. A page is judged
+/// once for the caller, and an answer that holds it does not follow the row
+/// when the row moves. So a query build that reads it can pick stored
 /// rows of a protected type, and it cannot change them or make up its own.
 /// Such a row goes out only while the caller may read the stored row and the
 /// two are equal. A build that has to give other rows reads through
@@ -615,7 +644,15 @@ pub trait HistoryReading: sealed::Sealed {
     #[doc(hidden)]
     fn __history_replay(&self) -> Option<&Arc<dyn crate::server::HistoryReplayProvider>>;
 
-    /// Read one durable-history window for an entity, newest first.
+    #[doc(hidden)]
+    fn __history_reader(
+        &self,
+        key: crate::server::HistoryEntityKey,
+    ) -> Result<(crate::server::HistoryReader, crate::query::ReadAccess), String>;
+
+    /// Read one durable-history window for an entity, newest first. A request
+    /// that may not read the row gets the page of a row that never was, as
+    /// [`EntityHistory`](crate::query::EntityHistory) gives it.
     ///
     /// # Errors
     ///
@@ -626,10 +663,8 @@ pub trait HistoryReading: sealed::Sealed {
         key: &crate::server::HistoryEntityKey,
         window: &crate::wire::QueryWindow,
     ) -> Result<crate::server::HistoryPage, String> {
-        let provider = self
-            .__history_replay()
-            .ok_or_else(|| "No history replay provider configured".to_string())?;
-        crate::server::aside(|| provider.entity_history_page(key, window))
+        let (reader, mut read) = self.__history_reader(key.clone())?;
+        reader.page(window, &mut read)
     }
 
     /// Stream cell for committed history rows observed by the backend.

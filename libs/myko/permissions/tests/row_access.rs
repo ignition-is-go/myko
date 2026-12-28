@@ -17,8 +17,8 @@ use myko::{
     server::MykoServerContext,
 };
 use myko_auth::{
-    Access, AccessPolicy, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Content,
-    EntityAction, EntityScope, OperationKind, PermissionCatalog, Principal, PrincipalKind,
+    Access, AccessPolicy, AuthError, AuthSession, AuthenticatedIdentity, AuthorizationRequest,
+    Content, EntityAction, EntityScope, OperationKind, PermissionCatalog, Principal, PrincipalKind,
     ResourceRef, RoleKey, ScopePolicy, ScopedAuthorizer,
 };
 use myko_permissions::{
@@ -654,5 +654,49 @@ fn anonymous_grant_is_additive_and_revocable_without_exposing_everyone() -> Test
     apply_grants(&f, vec![PermissionGrantChange::Delete(id)])?;
     assert!(!guest()?.allows(read, &under(&["a"])));
     assert!(!access(&f, "alice")?.allows(read, &under(&["a"])));
+    Ok(())
+}
+
+/// The history of rows is given out by one operation for every type, so no
+/// grant on a type covers it. The stock policy refuses it to everybody, and
+/// an application that serves it says so in a policy of its own.
+#[test]
+fn the_stock_policy_gives_nobody_the_history_operation() -> TestResult {
+    use myko::query::{EntityHistory, QueryIdStatic};
+
+    let fixture = fixture(true)?;
+    let scopes: Vec<String> = [EntityAction::Read, EntityAction::Write]
+        .map(|action| {
+            EntityScope {
+                entity_type: RowAccessProject::ENTITY_NAME_STATIC,
+                action,
+            }
+            .to_string()
+        })
+        .to_vec();
+    apply(
+        &fixture,
+        vec![
+            user("alice"),
+            user("bob"),
+            role(EDITOR, &scopes),
+            assign(EDITOR, "bob"),
+        ],
+    )?;
+    apply_grants(
+        &fixture,
+        vec![grant(project("a"), member("alice"), &scopes)],
+    )?;
+    let query = EntityHistory::for_entity::<RowAccessScene>("s");
+    let arguments = serde_json::to_value(&query)?;
+    for subject in ["alice", "bob", "admin"] {
+        let session = AuthSession::new(identity(subject)?, fixture.authorizer.clone());
+        let asked = session.authorize(AuthorizationRequest::Execute {
+            kind: OperationKind::Query,
+            operation: EntityHistory::query_id_static().as_ref(),
+            arguments: &arguments,
+        });
+        assert_eq!(asked, Err(AuthError::Forbidden), "{subject}");
+    }
     Ok(())
 }
