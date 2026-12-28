@@ -1,6 +1,7 @@
 //! Connection-local permissions for active and queued subscription output.
 use myko::{
     query::{ReadAccess, ReadPartition},
+    relationship::AccessTree,
     server::SubscriptionEpoch,
     wire::{MykoMessage, QueryError, ReportError, ViewError},
 };
@@ -24,11 +25,14 @@ struct Subscription {
     bound: Option<ReadPartition>,
     /// The caller's row access as of `revision`.
     current: Option<ReadPartition>,
+    /// The policy revision that `current` was last read at.
+    read_at: u64,
     epoch: SubscriptionEpoch,
     /// How many responses of the binding in force went to the client.
     delivered: u64,
     /// A response of the binding in force was dropped, so the client lacks
-    /// what it said. Nothing more of this binding goes out, and it is built
+    /// what it said, or can be from while the caller read less. Nothing more
+    /// of this binding goes out, and it is built
     /// again also when the rights are back to what they were.
     missed: bool,
 }
@@ -60,6 +64,14 @@ impl Subscription {
                 continue;
             }
             decision?;
+            // The answer of a caller that reads every row has no gate, so its
+            // partition does not tell of a policy in between under which the
+            // caller read less. A frame can be from then.
+            self.missed |= self.current.is_none()
+                && current.is_none()
+                && revision.abs_diff(self.read_at) > 1
+                && AccessTree::registered().protects_anything();
+            self.read_at = revision;
             self.revision = Some(revision);
             self.current = current;
             return Ok(true);
@@ -119,6 +131,7 @@ impl SubscriptionAuthorization {
                 && existing.operation == operation
                 && existing.arguments == *arguments;
         }
+        let read_at = auth.policy_revision();
         let bound = ReadAccess::of(Some(auth)).partition();
         subscriptions.insert(
             tx.into(),
@@ -131,6 +144,7 @@ impl SubscriptionAuthorization {
                 revision: None,
                 bound,
                 current: bound,
+                read_at,
                 epoch: SubscriptionEpoch::default(),
                 delivered: 0,
                 missed: false,

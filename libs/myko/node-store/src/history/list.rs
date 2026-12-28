@@ -79,7 +79,8 @@ impl Live {
         let live = Arc::new(Self {
             engine: Mutex::default(),
             jobs,
-            committed: Cell::new(None),
+            // Each value is an event of its own, for another row.
+            committed: Cell::new(None).no_coalesce(),
         });
         let weak = Arc::downgrade(&live);
         // The thread holds the history, so what the history holds must not keep

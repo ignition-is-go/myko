@@ -14,8 +14,11 @@ use hyphae::{MapExt, Materialize};
 use myko::{
     common::with_id::WithId,
     item::{AnyItem, Eventable},
+    query::{EntityHistory, QueryIdStatic as _},
+    report::{ExportEntityTree, ReportIdStatic as _},
     request::RequestContext,
-    server::MykoServerContext,
+    search::EntitySearch,
+    server::{MykoServerContext, history_storage_types},
     store::StoreRegistry,
 };
 use myko_auth::{
@@ -1002,18 +1005,43 @@ impl Authorizer for AdministrationAuthorizer {
 
 fn is_administration(request: AuthorizationRequest<'_>) -> bool {
     let entities = engine::protected_entities();
-    match request {
-        AuthorizationRequest::ClientEvent { entity_type, .. } => entities.contains(&entity_type),
-        AuthorizationRequest::Execute {
-            kind, operation, ..
-        }
-        | AuthorizationRequest::Discover { kind, operation } => PermissionCatalog::registered()
+    let needs_them = |kind, operation| {
+        PermissionCatalog::registered()
             .requirements(kind, operation)
             .is_some_and(|scopes| {
                 scopes
                     .iter()
                     .any(|scope| entities.contains(&scope.entity_type))
-            }),
+            })
+    };
+    match request {
+        AuthorizationRequest::ClientEvent { entity_type, .. } => entities.contains(&entity_type),
+        AuthorizationRequest::Execute {
+            kind,
+            operation,
+            arguments,
+        } => {
+            needs_them(kind, operation)
+                || type_read_by(kind, operation, arguments).is_some_and(|entity_type| {
+                    history_storage_types(entity_type)
+                        .iter()
+                        .any(|name| entities.contains(&name.as_str()))
+                })
+        }
+        AuthorizationRequest::Discover { kind, operation } => needs_them(kind, operation),
         AuthorizationRequest::CommandResult { .. } => false,
     }
+}
+
+/// The type that a built-in operation reads, when its arguments name it.
+fn type_read_by<'a>(kind: OperationKind, operation: &str, arguments: &'a Value) -> Option<&'a str> {
+    let argument = match kind {
+        OperationKind::Query if operation == EntityHistory::query_id_static().as_ref() => {
+            "itemType"
+        }
+        OperationKind::Report if operation == EntitySearch::report_id_static() => "entityType",
+        OperationKind::Report if operation == ExportEntityTree::report_id_static() => "rootType",
+        _ => return None,
+    };
+    arguments.get(argument)?.as_str()
 }
