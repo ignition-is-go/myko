@@ -499,6 +499,9 @@ struct Gate {
     released: mpsc::Receiver<()>,
 }
 
+/// The type that a gate names for the write of a sample.
+const WRITTEN_SAMPLE: &str = "written Sample";
+
 static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
 
 fn pass(names: impl Fn((&str, &str)) -> bool) {
@@ -533,7 +536,16 @@ fn names_tag(row: &Arc<dyn AnyItem>, tag: &str) -> bool {
 fn pass_gate(state: &ProposedState<'_>, _reversal: bool) -> Result<(), String> {
     pass(|(ty, tag)| {
         let mut written = state.upserts.iter().chain(state.deletes);
-        written.any(|row| row.entity_type() == ty && names_tag(row, tag))
+        written.any(|row| {
+            // The route of a sample has a gate of its own.
+            let is_sample = row.entity_type() == Sample::ENTITY_NAME_STATIC;
+            let of = if is_sample {
+                WRITTEN_SAMPLE
+            } else {
+                row.entity_type()
+            };
+            of == ty && names_tag(row, tag)
+        })
     });
     Ok(())
 }
@@ -541,7 +553,7 @@ fn pass_gate(state: &ProposedState<'_>, _reversal: bool) -> Result<(), String> {
 myko::inventory::submit! {
     MutationValidatorRegistration {
         validate_reversal_deletes: false,
-        entity_types: &["Binder", "Piece", "Sheet", "Tally"],
+        entity_types: &["Binder", "Piece", "Sample", "Sheet", "Tally"],
         validate: pass_gate,
     }
 }
@@ -652,6 +664,36 @@ fn a_start_removes_the_rows_that_wait_and_whose_parent_went() {
     let run = run.restart();
     let (_, rows) = opened_by_a_log(&run.server);
     assert_eq!(rows, STAYS);
+    std::fs::remove_dir_all(run.stop()).unwrap();
+}
+
+/// The sheet waits for another room than its binder, one that is looked at
+/// first. The binder is still there then, and goes only after it.
+#[test]
+fn a_start_removes_a_row_whose_owner_waits_elsewhere_and_goes_after_it() {
+    let run = Run::new("waits-elsewhere");
+    let server = &run.server;
+    for name in ["q", "r"] {
+        server.set(&room(name)).unwrap();
+    }
+    server.set(&tag("goes")).unwrap();
+    let in_q = Sheet {
+        room: "q".into(),
+        ..sheet("sheet")
+    };
+    server.set(&in_q).unwrap();
+    server.set(&binder("binder", "goes", &["sheet"])).unwrap();
+    for name in ["q", "r"] {
+        server.del(&room(name)).unwrap();
+    }
+    closes_for_good();
+    server.del(&tag("goes")).unwrap();
+    let run = run.restart();
+    // A log opens a room as it is on the disk, without a look at its rows.
+    let opens = MEvent::from_item(&room("q"), MEventType::SET, "log");
+    run.server.replay([opens]).unwrap();
+    run.server.settle();
+    assert_eq!(shown(&run.server, "q"), Vec::<String>::new());
     std::fs::remove_dir_all(run.stop()).unwrap();
 }
 
@@ -1187,6 +1229,46 @@ fn rows_that_are_repaired_and_moved_while_their_rebuilt_room_is_checked_stay() {
         let answered: Vec<&str> = answered.iter().map(String::as_str).collect();
         both_end_with(run, &[], &answered);
     }
+}
+
+/// The room finds two samples without a tag. While it removes one, the other
+/// gets a tag and goes to another room. Its old room cannot write it there, and
+/// has no need to.
+#[test]
+fn a_sample_that_is_repaired_and_leaves_while_its_room_is_checked_stays() {
+    let run = two_rooms("stale-sample");
+    let server = &run.server;
+    for (id, tag) in [("one", "never-1"), ("two", "never-2")] {
+        server.set(&home(id, "r")).unwrap();
+        server.set(&sample(id, tag, 1)).unwrap();
+    }
+    server.settle();
+    let (one, two) = (
+        stops(WRITTEN_SAMPLE, "never-1"),
+        stops(WRITTEN_SAMPLE, "never-2"),
+    );
+    crash(server);
+    rebuilt(server);
+    let mut first = None;
+    assert!(until(|| {
+        first = [("two", &one), ("one", &two)]
+            .into_iter()
+            .find(|(_, (enters, _))| enters.try_recv().is_ok());
+        first.is_some()
+    }));
+    let (moved, (_, release)) = first.unwrap();
+    std::thread::scope(|scope| {
+        // Each has its place at once, and its answer once the room goes on.
+        scope.spawn(|| server.set(&sample(moved, "stays", 2)).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        scope.spawn(|| server.set(&home(moved, "q")).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        release.send(()).unwrap();
+    });
+    server.settle();
+    // The room still takes writes.
+    server.set(&page("page")).unwrap();
+    both_end_with(run, &["page"], &[moved]);
 }
 
 /// The binder stays, so its sheet does.

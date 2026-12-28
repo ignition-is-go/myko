@@ -3066,14 +3066,6 @@ impl Partitions {
         let mut closing = Vec::new();
         let is_in_partition = Domain::propagating().is_some_and(|wave| !wave.is_root());
         for mut item in items {
-            // A routed row can have left this partition since it was found. A
-            // wave cannot write it elsewhere, and need not when it stays.
-            if is_in_partition && self.placements.contains_key(item.entity_type()) {
-                let asked = std::slice::from_ref(&item);
-                if !from.lost_their_reason(asked, change, origin).is_empty() {
-                    continue;
-                }
-            }
             match self.schema.routes.get(item.entity_type()) {
                 None => shared.push(item),
                 Some(Route::Keyed(key_of)) => {
@@ -3127,8 +3119,12 @@ impl Partitions {
                 let entity_type = items.first().map_or("mutation", |item| item.entity_type());
                 return Err(backwards(entity_type, Some(&partition.key)));
             }
-            for (entity_type, items) in &resolved {
-                self.refuse_resolved_outside(entity_type, items, change, wave)?;
+            for (entity_type, items) in &mut resolved {
+                let stays = |item: &Item| {
+                    let asked = std::slice::from_ref(item);
+                    !from.lost_their_reason(asked, change, origin).is_empty()
+                };
+                self.refuse_resolved_outside(entity_type, items, change, wave, stays)?;
             }
         }
         let root_wave = propagating.as_ref().is_some_and(Domain::is_root);
@@ -3183,17 +3179,22 @@ impl Partitions {
     /// was, such as a client's rows when the client disconnects, has lost
     /// what its route reads, and re-resolving it would call a delete of this
     /// partition's own row a write to shared data and fail the partition.
+    ///
+    /// The row can have left since this partition found it. It is left out of
+    /// `items` when `stays` says that its removal has lost its reason.
     fn refuse_resolved_outside(
         &self,
         entity_type: &'static str,
-        items: &[Item],
+        items: &mut Vec<Item>,
         change: MEventType,
         wave: &Domain,
+        stays: impl Fn(&Item) -> bool,
     ) -> Result<(), PersistError> {
         let Some(placements) = self.placements.get(entity_type) else {
             return Ok(());
         };
-        for item in items {
+        let mut here = Vec::with_capacity(items.len());
+        for item in std::mem::take(items) {
             let key = match change {
                 MEventType::SET => (placements.resolve)(&self.root, item.as_ref()),
                 MEventType::DEL => {
@@ -3204,6 +3205,7 @@ impl Partitions {
                         .get(&item.id())
                         .and_then(|placed| placed.value().key().cloned())
                     else {
+                        here.push(item);
                         continue;
                     };
                     Some(key)
@@ -3211,9 +3213,14 @@ impl Partitions {
             };
             let partition = key.as_ref().and_then(|key| self.get(key));
             if partition.is_none_or(|partition| partition.domain != *wave) {
+                if stays(&item) {
+                    continue;
+                }
                 return Err(backwards(entity_type, key.as_ref()));
             }
+            here.push(item);
         }
+        *items = here;
         Ok(())
     }
 
@@ -3937,6 +3944,8 @@ mod tests {
         let root = root();
         let partitions = root.partitions().expect("it has partitions");
         let (ends, ended) = std::sync::mpsc::channel();
+        // Else nobody waits for what an operation still does elsewhere.
+        Operation::expect_stores();
         let (_old, _fresh) = fails_as_it_closes(&partitions, |_| {
             let derives = || {
                 partitions.derive_in_partitions(&[], MEventType::DEL, &BTreeSet::new());
