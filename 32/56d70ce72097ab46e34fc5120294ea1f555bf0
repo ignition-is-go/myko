@@ -1,0 +1,32 @@
+¶ditem©dbodyy ## What happens
+
+`execute_command_job` in `libs/myko/server/src/ws_handler.rs` authorizes a command a second time just before it runs. When that check fails, the function returns without sending anything. The caller waits forever and nothing is logged.
+
+```rust
+if let Some(auth) = &job.auth
+    && auth.authorize(AuthorizationRequest::Execute { .. }).is_err()
+{
+    return;
+}
+```
+
+A failure of the first check, at admission, is answered with a `CommandError`. This one is not.
+
+## When
+
+- The caller's right was changed between admission and execution.
+- `AuthSession::authorize` gives up with `AuthError::Unavailable`, because the policy revision moved during each of its three tries. A slow authorizer makes this likely. With one that took long on large arguments, 1 to 7 of 10 commands got no answer while policy changes arrived every 20 to 100 ms (measured on 8.0.0, local servers).
+
+The command is not run in either case, so nothing is stored.
+
+## Evidence
+
+The missing answer was measured on myko-server 8.0.0. The code is the same on `main` at 3a8b76e8a (read).
+
+## Fix
+
+Send a `CommandError` with the reason through `send_command_result`, as the refused placement a few lines above does.
+
+## Done when
+
+A test refuses a command at the second check and the client receives a `CommandError` with its `tx`.gcreatedx2026-12-28T20:00:27.269722ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx 535f0506fa9a4bd4881fab71d1e1e2e8flabelsÅcbughprioritybP1iprojectIdx de9416570df4447d8687b0103b13ae27etitlexEA command refused at its second authorization check is never answeredjchangeTypecSEThitemTypedTaskicreatedAtx2026-12-28T20:00:27.269866Zbtxx$730379ef-a67a-45bc-8794-f30dd625ab4fhsourceIdgmalcolm
