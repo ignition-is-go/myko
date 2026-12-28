@@ -147,7 +147,9 @@ application operations and explicitly public anonymous operations; it is not a
 role-enforcing policy.
 
 This enforces persisted grants on operations whose registered requirements touch
-permission entities, and on raw events for those entities. All other requests
+permission entities, and on raw events for those entities. It also does so for
+`EntityHistory`, `EntitySearch` and `ExportEntityTree` when their arguments name
+a permission entity. All other requests
 are delegated to the supplied application authorizer, including anonymous public
 operations and command results. Anonymous callers cannot access administration
 even if the fallback is permissive. Changes to either policy's revision are
@@ -449,6 +451,17 @@ registry holds every row, so reads through it bypass row filtering. In a query
 build it is the way to read rows. `ctx.query_context.registry()` in
 `build_view` or `build_window` gives the rows that the caller may read.
 
+A search report keeps the ids that it found when it was opened. An id leaves
+the answer while the reader may not read its row. Rows that start to match
+later are not added. A traversal report walks again when an edge changes, and
+when an edge or a node can have come into the reader's reach or left it.
+
+Other built-in answers that name rows follow the same rule. The events of a
+transaction and the rows of an interrupted command are those that the reader
+may read. `Ensure` and `Sync` of an edge type return, count and delete only
+edges that their caller may read. A pair that is taken by an edge out of reach
+is refused, and the refusal does not name the edge.
+
 #### Queries that build their own answer
 
 What `build_view` returns is judged too, when the item type of the query is
@@ -462,6 +475,10 @@ protected. What goes out depends on what the build read.
 This follows later moves, deletes and policy changes, also for a build that
 keeps its rows. What a build reads after it returned counts from then on.
 
+A one-shot read of a query (`exec_query`, `query_snapshot`) gives the rows that
+the build gives, by the same rules. Only a query that builds nothing is
+answered from the stored rows and `test_entity`.
+
 A report can read as the system, and the history has rows as they were and
 rows that are gone. Nothing tells the server for whom such content was
 readable. So a build over a report or the history may pick stored rows of a
@@ -472,6 +489,42 @@ that holds a count. A build that has to give other rows has two ways:
 - Give rows of a type that nothing protects. They go out as they are, with
   whatever the report or the history told. Whoever writes the report and the
   query decides that.
+
+#### History of a row
+
+`EntityHistory` and `ctx.entity_history_page()` give the events of a row of a
+protected type to who may read the row now. They give all of them or none.
+Everybody else gets the answer for a row that never was, with a total of 0,
+and no frame when the hidden history grows.
+
+| the row | who gets its history |
+| --- | --- |
+| is stored | who may read the stored row |
+| is deleted | who could read it as it was last stored, under the parents that the stores have now |
+| moved out of the reader's reach | the reader gets nothing any more |
+| moved into the reader's reach | the reader gets all of it, also the events from before |
+
+- The parents count as they are now. When the parent of a deleted row is gone
+  too, a grant on that parent gives nothing. The history then goes to who
+  reads every row of the type.
+- The history and the stores do not take a write at one moment. Until both have
+  it, the row has to be in reach in both. So a history can be hidden for that
+  moment.
+- A history is hidden when this server cannot tell where the row was last: it
+  does not know the type, or it cannot read the last stored state.
+- A page that a report or a query build reads is judged once. The WebSocket
+  answer to `EntityHistory` follows the row and the policy.
+- `committed_history_event()`, `replay_store()` and the history provider of the
+  server give everything. Code that answers a caller from them has to judge.
+
+`ExportEntityTree` with `as_of` exports rows of the past. Each one is judged
+like a history: by the row as it is stored now, or as it was last stored. Where
+the row sat at that time gives no right. A deleted row costs one look at the
+history.
+
+The stock policy has no scope for `EntityHistory`, since it serves every type.
+`ScopedAuthorizer` refuses it to everybody. An application that offers it does
+so through its own policy.
 
 #### When rights change
 

@@ -59,6 +59,17 @@ impl EdgeGate {
         })))
     }
 
+    /// The types whose rows decide what is visible.
+    pub(crate) fn judged_types(&self) -> impl Iterator<Item = &'static str> {
+        let inner = &self.0;
+        let edge = inner.edge.edge_type;
+        inner
+            .nodes
+            .iter()
+            .copied()
+            .chain(inner.read.filtering(edge).is_some().then_some(edge))
+    }
+
     /// Edge `id` and its ends as the stores have them between the same
     /// steps. `None` when there is no such edge. With `ends` the edge is
     /// taken to join those, else the ends are read from its row.

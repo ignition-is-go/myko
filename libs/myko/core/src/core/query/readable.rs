@@ -457,11 +457,11 @@ impl Marks {
         self.stored.load(Ordering::SeqCst)
     }
 
-    fn told(&self) -> bool {
+    pub(super) fn told(&self) -> bool {
         self.told.load(Ordering::SeqCst)
     }
 
-    fn any(&self) -> bool {
+    pub(super) fn any(&self) -> bool {
         self.stored() || self.told()
     }
 }

@@ -523,4 +523,14 @@ impl crate::core::capability::HistoryReading for QueryBuildContext {
             .as_ref()
             .and_then(|server| server.history_replay())
     }
+
+    fn __history_reader(
+        &self,
+        key: crate::server::HistoryEntityKey,
+    ) -> Result<(crate::server::HistoryReader, crate::query::ReadAccess), String> {
+        self.marks.tell();
+        let read = self.query_context.req.read_access();
+        let (server, registry) = (self.server_ctx.as_deref(), self.registry.clone());
+        crate::server::HistoryReader::new(server, registry, key, &read).map(|reader| (reader, read))
+    }
 }

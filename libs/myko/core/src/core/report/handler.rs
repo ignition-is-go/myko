@@ -134,6 +134,15 @@ impl crate::core::capability::HistoryReading for ReportContext {
     fn __history_replay(&self) -> Option<&Arc<dyn crate::server::HistoryReplayProvider>> {
         self.server_ctx.history_replay()
     }
+
+    fn __history_reader(
+        &self,
+        key: crate::server::HistoryEntityKey,
+    ) -> Result<(crate::server::HistoryReader, crate::query::ReadAccess), String> {
+        let read = self.__request().read_access();
+        let (server, registry) = (Some(&*self.server_ctx), self.store_registry.clone());
+        crate::server::HistoryReader::new(server, registry, key, &read).map(|reader| (reader, read))
+    }
 }
 impl Replaying for ReportContext {}
 

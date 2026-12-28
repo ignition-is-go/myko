@@ -598,7 +598,7 @@ fn graph_traversal_tokens(
                 std::sync::Arc<Self::Output>,
                 #krate::prelude::Definite,
             > {
-                use #krate::prelude::{GraphQuerying, MapExt, RegistryScoped};
+                use #krate::prelude::GraphQuerying;
                 let start = self.start.clone();
                 let direction = self.direction;
                 let max_depth = self.max_depth;
@@ -606,10 +606,7 @@ fn graph_traversal_tokens(
                 let max_edges = self.max_edges;
                 let include_edges = self.include_edges;
                 let scope = self.scope.clone();
-                ctx.__registry().clone()
-                    .get_or_create(<#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC)
-                    .diffs()
-                    .map(move |_| {
+                #krate::graph::live_traversal::<#edge_type>(ctx, move |ctx| {
                         let mut traversal = ctx
                             .traverse::<#edge_type>()
                             .start_from(start.clone())
@@ -628,11 +625,11 @@ fn graph_traversal_tokens(
                                 .and_then(|value| value.execute()),
                             None => traversal.execute(),
                         };
-                        std::sync::Arc::new(result.unwrap_or_else(|_| #krate::graph::TraversalResult {
+                        result.unwrap_or_else(|_| #krate::graph::TraversalResult {
                             truncated: true,
                             ..#krate::graph::TraversalResult::default()
-                        }))
-                    })
+                        })
+                })
             }
         }
 
@@ -659,7 +656,7 @@ fn graph_traversal_tokens(
                 std::sync::Arc<Self::Output>,
                 #krate::prelude::Definite,
             > {
-                use #krate::prelude::{GraphQuerying, MapExt, RegistryScoped};
+                use #krate::prelude::GraphQuerying;
                 let start = self.start.clone();
                 let direction = self.direction;
                 let max_depth = self.max_depth;
@@ -667,10 +664,7 @@ fn graph_traversal_tokens(
                 let max_edges = self.max_edges;
                 let include_edges = self.include_edges;
                 let scope = self.scope.clone();
-                ctx.__registry().clone()
-                    .get_or_create(<#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC)
-                    .diffs()
-                    .map(move |_| {
+                #krate::graph::live_traversal::<#edge_type>(ctx, move |ctx| {
                         let mut traversal = ctx
                             .traverse::<#edge_type>()
                             .start_to(start.clone())
@@ -689,11 +683,11 @@ fn graph_traversal_tokens(
                                 .and_then(|value| value.execute()),
                             None => traversal.execute(),
                         };
-                        std::sync::Arc::new(result.unwrap_or_else(|_| #krate::graph::TraversalResult {
+                        result.unwrap_or_else(|_| #krate::graph::TraversalResult {
                             truncated: true,
                             ..#krate::graph::TraversalResult::default()
-                        }))
-                    })
+                        })
+                })
             }
         }
 
