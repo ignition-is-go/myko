@@ -5280,6 +5280,33 @@ impl MykoServerContext {
         }
     }
 
+    /// Run `build` for the graph `key` while no other thread does. The graphs
+    /// for one key then come to the cache in the order in which their rows
+    /// were judged, and an older one never takes the place of a newer one.
+    ///
+    /// The gate stays while somebody waits at it and goes with the last, so
+    /// none is left for a key.
+    fn one_at_a_time<R>(&self, key: &str, build: impl FnOnce() -> R) -> R {
+        let gate = self
+            .compute_gates
+            .entry(key.to_owned())
+            .or_default()
+            .clone();
+        let lock = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let built = build();
+        drop(lock);
+        if let dashmap::Entry::Occupied(at) = self.compute_gates.entry(key.to_owned()) {
+            // While nobody can come to it.
+            drop(gate);
+            if Arc::strong_count(at.get()) == 1 {
+                at.remove();
+            }
+        }
+        built
+    }
+
     /// Fast-path lookup shared by the query and view untyped-map caches:
     /// return the live shared map if the weak ref still upgrades, otherwise
     /// evict the dead entry and report a miss. A map that is behind the
@@ -5356,34 +5383,19 @@ impl MykoServerContext {
             return cell;
         }
 
-        let gate = self
-            .compute_gates
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
-            .clone();
-        let _lock = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.one_at_a_time(key, || {
+            // Re-check after gate
+            if let Some(cell) = self.try_get_cached(cache, graph) {
+                self.repeat_refusal(key);
+                return cell;
+            }
 
-        // Re-check after gate
-        if let Some(cell) = self.try_get_cached(cache, graph) {
-            self.repeat_refusal(key);
-            return cell;
-        }
-
-        let taken_up = self.registry.taken_up_now();
-        let (computed, refused) = watch_root_reads(|| self.in_domain(compute));
-        self.remember_refusal(key, refused);
-        cache.insert(key.to_string(), MapCacheEntry::new(&computed, taken_up));
-        // The gate's only job was deduping concurrent first-computation; once
-        // the cache entry above is visible, any racing caller's re-check will
-        // hit it directly, gate or no gate. Removing it here — rather than
-        // never, which is a compute_gates memory leak that grows with every
-        // distinct query/param combination ever computed — is safe regardless
-        // of ordering relative to `_lock`'s drop, since a fresh gate + a cache
-        // hit on re-check behaves identically to blocking on the old gate.
-        self.compute_gates.remove(key);
-        computed
+            let taken_up = self.registry.taken_up_now();
+            let (computed, refused) = watch_root_reads(|| self.in_domain(compute));
+            self.remember_refusal(key, refused);
+            cache.insert(key.to_string(), MapCacheEntry::new(&computed, taken_up));
+            computed
+        })
     }
 
     /// Build a reactive view cell map (type-erased for framework internals).
@@ -5609,15 +5621,7 @@ impl MykoServerContext {
 
         // NOTE(ts): Per-key gate prevents duplicate computation when multiple threads
         // request the same report concurrently. First thread computes, others wait.
-        let gate = self
-            .compute_gates
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
-            .clone();
-        let _lock = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
+        self.one_at_a_time(key, || {
         // Re-check after acquiring the gate — another thread may have computed while we waited.
         if let Some(cell) = self.try_get_cached_report::<R>(&graph) {
             self.repeat_refusal(key);
@@ -5664,14 +5668,11 @@ impl MykoServerContext {
             key.to_owned(),
             Arc::new(ReportCacheEntry::new(&built, taken_up)),
         );
-        // See the matching comment in `query_map_untyped` — the gate is only
-        // needed to dedupe concurrent first-computation, not after the cache
-        // entry above is visible.
-        self.compute_gates.remove(key);
 
         crate::server::report_cache_stats::record_miss(&report_id);
 
         built
+        })
     }
 
     /// Try to get a cached report cell. Returns None if missing or dead.

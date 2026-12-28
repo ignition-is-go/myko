@@ -16,7 +16,7 @@ mod row_rights_model;
 use std::{
     any::Any,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -121,6 +121,52 @@ impl QueryHandler for AlTexts {
             };
             (id.clone(), Arc::new(plain) as Arc<dyn AnyItem>)
         }))
+    }
+}
+
+/// The builds of [`AlSlow`] that began, those of now, and the most at a time.
+/// None ends before `go` is as high as its number.
+static SLOW: (Mutex<Slow>, Condvar) = (
+    Mutex::new(Slow {
+        began: 0,
+        now: 0,
+        most: 0,
+        go: 0,
+    }),
+    Condvar::new(),
+);
+struct Slow {
+    began: usize,
+    now: usize,
+    most: usize,
+    go: usize,
+}
+
+/// The docs, by a build that ends when it is told to.
+#[myko::myko_query(VrDoc)]
+pub struct AlSlow {}
+impl QueryHandler for AlSlow {
+    fn test_entity(_: QueryTestContext<Self>) -> bool {
+        true
+    }
+    fn build_view(
+        ctx: QueryBuildArgs<Self>,
+    ) -> Option<impl MapQuery<Key = Arc<str>, Value = Arc<dyn AnyItem>>> {
+        let docs = ctx.query_context.registry().get_or_create("VrDoc");
+        let mut slow = SLOW.0.lock().unwrap();
+        slow.began += 1;
+        slow.now += 1;
+        slow.most = slow.most.max(slow.now);
+        let me = slow.began;
+        SLOW.1.notify_all();
+        let limit = Duration::from_secs(30);
+        let (mut slow, _) = SLOW
+            .1
+            .wait_timeout_while(slow, limit, |slow| slow.go < me)
+            .unwrap();
+        slow.now -= 1;
+        drop(slow);
+        Some((*docs).clone().select(|_| true))
     }
 }
 
@@ -472,4 +518,49 @@ fn an_open_answer_is_shared_while_nothing_is_on_its_way() {
     for answer in [first, second, third] {
         assert_eq!(answer.snapshot().len(), 2);
     }
+}
+
+/// Builds for the same question are made one after the other, also when the
+/// first is behind before it is done. So the last one that is kept for others
+/// is the one with the newest rows.
+#[test]
+fn answers_to_the_same_question_are_built_one_after_the_other() {
+    let _alone = alone();
+    let (_server, ctx) = world();
+    let grants: Grants = [("VrTeam", "mine".to_owned())].into_iter().collect();
+    let ask = || context(&ctx, "r", &grants).query_map(AlSlow {});
+    let limit = Duration::from_secs(20);
+    let began = |n: usize, limit| {
+        let slow = SLOW.0.lock().unwrap();
+        let (slow, _) = SLOW
+            .1
+            .wait_timeout_while(slow, limit, |slow| slow.began < n)
+            .unwrap();
+        slow.began >= n
+    };
+    let go = |n: usize| {
+        SLOW.0.lock().unwrap().go = n;
+        SLOW.1.notify_all();
+    };
+    while_nothing_is_delivered(&ctx, || {
+        std::thread::scope(|scope| {
+            let first = scope.spawn(ask);
+            assert!(began(1, limit));
+            let second = scope.spawn(ask);
+            // Has the second wait for the first. Were it late, the test would
+            // show less and still be right.
+            std::thread::sleep(Duration::from_millis(200));
+            ctx.set(&doc("a", "dc", "new")).unwrap();
+            go(1);
+            assert!(began(2, limit));
+            let _first = first.join().unwrap();
+            let third = scope.spawn(ask);
+            began(3, Duration::from_millis(500));
+            go(3);
+            let (second, third) = (second.join().unwrap(), third.join().unwrap());
+            assert!(!second.contains_key(&"a".into()));
+            assert!(!third.contains_key(&"a".into()));
+        });
+    });
+    assert_eq!(SLOW.0.lock().unwrap().most, 1);
 }
