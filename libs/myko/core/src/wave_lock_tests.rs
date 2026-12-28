@@ -478,3 +478,148 @@ fn a_write_waits_for_a_delivery_that_closes_its_partition() {
         },
     );
 }
+
+/// How the writers of one round of [`a_count_and_a_window_end_on_what_the_store_holds`] write.
+#[derive(Clone, Copy, Debug)]
+enum Writes {
+    /// One call for each edge.
+    Single,
+    /// One call for both edges, or a replacement.
+    Together,
+    /// One call for each edge, in a batch of the caller.
+    InABatch,
+}
+
+/// What a live count and a live window show of the links of the tag, beside
+/// what the store holds.
+fn shown_and_stored(
+    ctx: &MykoServerContext,
+    count: &Cell<usize, crate::hyphae::CellImmutable>,
+    window: &crate::query::WindowedQuerySource,
+) -> ([usize; 3], usize) {
+    use crate::hyphae::Gettable;
+
+    let stored = ctx
+        .edges::<WlLink>()
+        .from(&WlTagId::from("tag"))
+        .expect("the links")
+        .len();
+    let snapshot = window.snapshots().get();
+    (
+        [count.get(), snapshot.total_count, snapshot.entries.len()],
+        stored,
+    )
+}
+
+/// Several threads write links of one tag at once. Each lets the graph
+/// authority go inside its batch, so the batches close in another order than
+/// the count and the window were worked out. Both end on the last of them.
+#[test]
+fn a_count_and_a_window_end_on_what_the_store_holds() {
+    const WRITERS: usize = 8;
+    let rounds = std::env::var("MYKO_EDGE_ROUNDS")
+        .ok()
+        .and_then(|rounds| rounds.parse().ok())
+        .unwrap_or(300_u64);
+    for writes in [Writes::Single, Writes::Together, Writes::InABatch] {
+        let ctx = context();
+        ctx.set(&WlTag { id: "tag".into() }).expect("a tag");
+        ctx.batch_set(&pages(0)).expect("the pages");
+        let tag = WlTagId::from("tag");
+        let count = ctx
+            .edges::<WlLink>()
+            .watch_count_from(&tag)
+            .expect("a count");
+        let endpoint =
+            <ConcreteEndpoint<WlTag> as crate::graph::EndpointSpec>::erase(&tag).expect("an end");
+        let window = ctx
+            .graph_index()
+            .expect("a graph")
+            .watch_window_at(
+                WlLink::ENTITY_NAME_STATIC,
+                crate::graph::EndPosition::A,
+                &endpoint,
+                QueryWindow {
+                    offset: 0,
+                    limit: 1000,
+                },
+            )
+            .expect("a watch")
+            .expect("a window");
+        let _keep = (
+            count.subscribe(|_| {}),
+            window.snapshots().subscribe(|_| {}),
+        );
+        let begin = Barrier::new(WRITERS + 1);
+        let end = Barrier::new(WRITERS + 1);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for at in 0..WRITERS {
+                let (ctx, begin, end, stop) = (&ctx, &begin, &end, &stop);
+                scope.spawn(move || {
+                    let mut there = false;
+                    for round in 0_u64.. {
+                        begin.wait();
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let one = link(&format!("l{at}"), &format!("page{at}"));
+                        let two = link(&format!("m{at}"), &format!("page{}", at + WRITERS));
+                        let each = || {
+                            if there {
+                                ctx.del(&one).expect("a link fewer");
+                                ctx.del(&two).expect("a link fewer");
+                            } else {
+                                ctx.set(&one).expect("a link");
+                                ctx.set(&two).expect("a link");
+                            }
+                        };
+                        match writes {
+                            Writes::Single => each(),
+                            Writes::InABatch => crate::hyphae::batch(each),
+                            Writes::Together if round % 2 == 0 => {
+                                let links = [one.clone(), two.clone()];
+                                if there {
+                                    ctx.batch_del(&links).expect("two links fewer");
+                                } else {
+                                    ctx.batch_set(&links).expect("two links");
+                                }
+                            }
+                            Writes::Together => {
+                                let links: [Arc<dyn AnyItem>; 2] =
+                                    [Arc::new(one.clone()), Arc::new(two.clone())];
+                                let none = Vec::<Arc<dyn AnyItem>>::new();
+                                if there {
+                                    ctx.replace_batch_any(none, links).expect("none for two");
+                                } else {
+                                    ctx.replace_batch_any(links, none).expect("two for none");
+                                }
+                            }
+                        }
+                        there = !there;
+                        end.wait();
+                    }
+                });
+            }
+            let mut wrong = Vec::new();
+            for round in 0..rounds {
+                begin.wait();
+                end.wait();
+                crate::hyphae::scheduler::Domain::root().flush();
+                let (shown, stored) = shown_and_stored(&ctx, &count, &window);
+                if shown != [stored; 3] {
+                    wrong.push((round, shown, stored));
+                }
+            }
+            stop.store(true, Ordering::SeqCst);
+            begin.wait();
+            assert!(
+                wrong.is_empty(),
+                "{writes:?}: in {} of {rounds} rounds the count, the total of the window or its \
+                 rows were not what the store holds, first {:?}",
+                wrong.len(),
+                wrong.first()
+            );
+        });
+    }
+}

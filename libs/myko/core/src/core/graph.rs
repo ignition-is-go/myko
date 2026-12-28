@@ -2036,6 +2036,50 @@ struct GraphState {
     failed: bool,
 }
 
+/// What the writers of edges work out one after the other under the graph
+/// authority, as a cell that ends on the value worked out last.
+///
+/// A writer lets the authority go before its batch closes, so two batches can
+/// close in the other order than their values were worked out. A plain cell
+/// keeps no order between batches and would end on the older value. A map
+/// delivers the writes of a row in the order in which they were stored, so
+/// the value is the one row of a map.
+struct Latest<T: hyphae::CellValue>(hyphae::CellMap<(), T>);
+
+impl<T: hyphae::CellValue> Clone for Latest<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: hyphae::CellValue> Latest<T> {
+    fn new(first: T) -> Self {
+        let rows = hyphae::CellMap::new();
+        rows.insert((), first);
+        Self(rows)
+    }
+
+    /// The value worked out last, also inside the batch that set it.
+    fn newest(&self) -> Option<T> {
+        self.0.get_value(&())
+    }
+
+    /// Called under the graph authority.
+    fn set(&self, next: T) {
+        self.0.insert((), next);
+    }
+
+    /// The cell that shows the value. `first` is what [`Self::new`] got.
+    fn cell(&self, first: T) -> hyphae::Cell<T, hyphae::CellImmutable> {
+        use hyphae::{MapExt, Materialize};
+
+        self.0
+            .get(&())
+            .map(move |row| row.clone().unwrap_or_else(|| first.clone()))
+            .materialize()
+    }
+}
+
 type GraphWatchMap = hyphae::CellMap<Arc<str>, Arc<dyn AnyItem>>;
 type GraphWatchDiff = hyphae::MapDiff<Arc<str>, Arc<dyn AnyItem>>;
 type GraphWatchChange = (Option<Arc<dyn AnyItem>>, Option<Arc<dyn AnyItem>>);
@@ -3606,8 +3650,6 @@ impl GraphIndex {
             + 'static,
         M: Fn(&EdgeEndpoints) -> bool + Send + Sync + 'static,
     {
-        use hyphae::{Gettable, Mutable};
-
         let registration = self
             .registration(edge_type)
             .context("edge type is not registered")?;
@@ -3622,23 +3664,24 @@ impl GraphIndex {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             select(self, &current)
         };
-        let snapshots = hyphae::Cell::new(Arc::new(initial));
+        let initial = Arc::new(initial);
+        let latest = Latest::new(Arc::clone(&initial));
+        let snapshots = latest.cell(initial);
 
-        let snapshots_weak = snapshots.downgrade();
         let graph_weak = Arc::downgrade(self);
         let selection_for_diffs = selection.clone();
         let select_for_diffs = select.clone();
+        let latest_for_diffs = latest.clone();
         // The writer of the edge holds the authority, in its open batch. So
-        // the snapshots are taken and set in one order, here and where the
-        // window moves.
+        // the snapshots are taken in one order, here and where the window
+        // moves, and `Latest` delivers them in that order.
         let callback: Arc<GraphWatchCallback> = Arc::new(move |diff| {
             let Some(graph) = graph_weak.upgrade() else {
                 return;
             };
-            let Some(snapshots) = snapshots_weak.upgrade() else {
+            let Some(current) = latest_for_diffs.newest() else {
                 return;
             };
-            let current = snapshots.get();
             if !Self::watch_diff_affects_window(
                 registration,
                 &matches_endpoints,
@@ -3653,16 +3696,14 @@ impl GraphIndex {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 select_for_diffs(&graph, &selection)
             };
-            snapshots.set(Arc::new(next));
+            latest_for_diffs.set(Arc::new(next));
         });
         let guard = self.watch_router.subscribe_many(routes, &callback);
         snapshots.own(guard);
 
-        let snapshots_weak = snapshots.downgrade();
         let graph_weak = Arc::downgrade(self);
         let move_to = Arc::new(move |next: GraphWindowSelection| {
-            let (Some(graph), Some(snapshots)) = (graph_weak.upgrade(), snapshots_weak.upgrade())
-            else {
+            let Some(graph) = graph_weak.upgrade() else {
                 return;
             };
             let authority = graph.lock_authority();
@@ -3672,7 +3713,7 @@ impl GraphIndex {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if *current != next {
                     *current = next;
-                    snapshots.set(Arc::new(select(&graph, &current)));
+                    latest.set(Arc::new(select(&graph, &current)));
                 }
                 drop(current);
                 // Before the batch closes: a subscriber can write an edge.
@@ -3690,7 +3731,7 @@ impl GraphIndex {
         };
 
         Ok(crate::query::WindowedQuerySource::new_with_cursor(
-            snapshots.lock(),
+            snapshots,
             set_window,
             set_cursor_window,
         ))
@@ -3968,20 +4009,15 @@ impl GraphIndex {
     where
         F: Fn(&EdgeEndpoints) -> bool + Send + Sync + 'static,
     {
-        use hyphae::Mutable;
-
         let registration = self
             .registration(edge_type)
             .context("edge type is not registered")?;
         let _authority = self.lock_authority();
         let initial_count = initial_count(self);
-        let result = hyphae::Cell::new(initial_count);
-        let result_weak = result.downgrade();
+        let latest = Latest::new(initial_count);
+        let result = latest.cell(initial_count);
         let count = Arc::new(Mutex::new(initial_count));
         let callback: Arc<GraphWatchCallback> = Arc::new(move |diff| {
-            let Some(result) = result_weak.upgrade() else {
-                return;
-            };
             let next = {
                 let mut count = count
                     .lock()
@@ -3991,12 +4027,12 @@ impl GraphIndex {
                 (*count != previous).then_some(*count)
             };
             if let Some(next) = next {
-                result.set(next);
+                latest.set(next);
             }
         });
         let guard = self.watch_router.subscribe(route, &callback);
         result.own(guard);
-        Ok(result.lock())
+        Ok(result)
     }
 
     /// Build a live canonical edge map at one endpoint.
