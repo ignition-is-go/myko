@@ -4,6 +4,7 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
+    clippy::panic_in_result_fn,
     clippy::indexing_slicing,
     clippy::missing_panics_doc
 )]
@@ -215,7 +216,7 @@ impl Reader {
 /// The answer of `events` at the first window of [`Reader::open`].
 fn page(names: &[&str]) -> Page {
     Page {
-        total: names.len() as u64,
+        total: u64::try_from(names.len()).unwrap(),
         window: Some((0, 10)),
         names: names.iter().map(|name| (*name).to_owned()).collect(),
     }

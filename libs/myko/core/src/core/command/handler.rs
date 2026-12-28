@@ -403,9 +403,9 @@ impl CommandContext {
                 .get(E::ENTITY_NAME_STATIC)
                 .map_or_else(HashMap::new, |store| {
                     ids.into_iter()
-                        .filter_map(|id| match &gate {
-                            Some(gate) => gate.stored(&id),
-                            None => store.get_value(&id),
+                        .filter_map(|id| {
+                            gate.as_ref()
+                                .map_or_else(|| store.get_value(&id), |gate| gate.stored(&id))
                         })
                         .filter_map(|item| downcast_any_item_arc::<E>(&item, "graph endpoint sync"))
                         .filter(|edge| {

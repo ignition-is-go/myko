@@ -148,7 +148,7 @@ impl QueryHandler for NamelessScenes {
         Some(scenes.map_values(|_, row: &Arc<dyn AnyItem>| {
             row.as_any().downcast_ref::<RlScene>().map_or_else(
                 || row.clone(),
-                |row| Arc::new(scene(&row.id, &row.project_id, "")) as Arc<dyn AnyItem>,
+                |row| -> Arc<dyn AnyItem> { Arc::new(scene(&row.id, &row.project_id, "")) },
             )
         }))
     }

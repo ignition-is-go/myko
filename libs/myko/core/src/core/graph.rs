@@ -1192,7 +1192,7 @@ fn collect_bulk_target_actions(
         // A later one replaces all rows of the store.
         hyphae::MapDiff::Initial { entries } => {
             let mut gone = state.targets.keys().cloned().collect::<HashSet<_>>();
-            for (key, value) in entries.iter() {
+            for (key, value) in entries {
                 if gone.remove(key) {
                     upserts.push((key.clone(), value.clone()));
                 }

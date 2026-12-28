@@ -186,6 +186,8 @@ async fn a_sync_of_edges_counts_and_changes_what_its_caller_sees() -> TestResult
     Ok(())
 }
 
+type EventsAnswer = Cell<Arc<Result<Vec<MEvent>, String>>, CellImmutable>;
+
 /// A history in which every event is one transaction of the user that asks.
 struct OneTransaction(MemoryHistory);
 
@@ -263,13 +265,12 @@ async fn the_events_of_a_transaction_are_judged_by_their_rows() -> TestResult {
             transaction_id: "t".into(),
         })
     };
-    type Answer = Cell<Arc<Result<Vec<MEvent>, String>>, CellImmutable>;
-    let rows = |answer: &Answer| -> Vec<String> {
+    let rows = |answer: &EventsAnswer| -> Vec<String> {
         let events = answer.get();
         let events = events.as_ref().as_ref().unwrap();
         events
             .iter()
-            .map(|event| event.item["id"].as_str().unwrap().to_owned())
+            .map(|event| event.item.get("id").unwrap().as_str().unwrap().to_owned())
             .collect()
     };
     let (alice, bob, admin) = (answer("alice"), answer("bob"), answer("admin"));

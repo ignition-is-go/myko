@@ -790,7 +790,7 @@ fn made_while_asked(ctx: &myko::query::QueryBuildContext, replace: bool) -> Rows
             return;
         };
         let id = Arc::<str>::from("x");
-        let row = || Arc::new(doc("x", "nowhere", "made")) as Arc<dyn AnyItem>;
+        let row = || -> Arc<dyn AnyItem> { Arc::new(doc("x", "nowhere", "made")) };
         let asked = watched.get_value(&id).is_some();
         if replace {
             let entries = asked.then(|| (id, row())).into_iter().collect();

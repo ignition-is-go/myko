@@ -29,6 +29,10 @@ impl Default for MemoryHistory {
     }
 }
 
+fn id_of(item: &serde_json::Value) -> Option<&str> {
+    item.get("id").and_then(serde_json::Value::as_str)
+}
+
 impl MemoryHistory {
     pub fn record<T: Eventable + ToValue>(&self, row: &T, change: MEventType) -> i64 {
         self.record_value(T::ENTITY_NAME_STATIC, row.to_value(), change)
@@ -46,7 +50,7 @@ impl MemoryHistory {
         item: serde_json::Value,
         change: MEventType,
     ) -> i64 {
-        let item_id = item["id"].as_str().unwrap_or_default().to_owned();
+        let item_id = id_of(&item).unwrap_or_default().to_owned();
         let mut event = MEvent::set_from_value(item_type, item, "history");
         event.change_type = change;
         let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
@@ -79,21 +83,22 @@ impl HistoryReplayProvider for MemoryHistory {
     ) -> Result<HistoryPage, String> {
         let kinds = history_storage_types(&key.item_type);
         let events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
-        let of_row: Vec<&HistoryEvent> = events
+        let of_row: Vec<HistoryEvent> = events
             .iter()
             .rev()
             .filter(|event| {
                 kinds.iter().any(|kind| **kind == *event.event.item_type)
-                    && event.event.item["id"].as_str() == Some(&*key.item_id)
+                    && id_of(&event.event.item) == Some(&*key.item_id)
             })
+            .cloned()
             .collect();
+        drop(events);
         Ok(HistoryPage {
             total_count: of_row.len(),
             events: of_row
                 .into_iter()
                 .skip(window.offset)
                 .take(window.limit)
-                .cloned()
                 .collect(),
         })
     }

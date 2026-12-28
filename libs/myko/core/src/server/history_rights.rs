@@ -54,7 +54,7 @@ enum Newest {
 }
 
 /// Events of many rows, each for who may have the history of its row.
-pub(crate) struct EventsByRow {
+pub struct EventsByRow {
     events: Vec<(MEvent, Option<HistoryEntityKey>)>,
     rows: HashMap<HistoryEntityKey, (HistoryReader, Loaded)>,
 }

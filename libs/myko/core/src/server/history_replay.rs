@@ -234,13 +234,14 @@ impl HistoryWindow {
     }
 
     /// Judge the page again and give the answer, if there is a new one.
+    // The state is held until the batch has the answer.
+    #[allow(clippy::significant_drop_tightening)]
     fn show(&self) {
         let mut state = self.lock();
         let Some(out) = state.out.as_ref().and_then(WeakCell::upgrade) else {
             return;
         };
-        // The state is held until the batch has the answer, so that two
-        // looks answer in the order in which they judged.
+        // So two looks answer in the order in which they judged.
         crate::hyphae::batch(move || {
             if let Some(answer) = state.answer(&self.reader) {
                 out.set(Arc::new(answer));
@@ -275,7 +276,10 @@ impl HistoryWindowState {
             entries: page
                 .into_iter()
                 .flat_map(|page| &page.events)
-                .map(|event| (event.id(), Arc::new(event.clone()) as Arc<dyn AnyItem>))
+                .map(|event| {
+                    let row: Arc<dyn AnyItem> = Arc::new(event.clone());
+                    (event.id(), row)
+                })
                 .collect(),
             total_count: page.map_or(0, |page| page.total_count),
             window: Some(held.window.clone()),

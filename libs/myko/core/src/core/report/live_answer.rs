@@ -44,6 +44,8 @@ where
 
     /// Every change that woke an answer was stored before that answer was
     /// begun, so the one that was begun last knows of all of them.
+    // The answer that is out is held until the batch has the new one.
+    #[allow(clippy::significant_drop_tightening)]
     fn refresh(&self) {
         let begun = self.begun.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         let Some(out) = self.lock().out.as_ref().and_then(WeakCell::upgrade) else {
@@ -55,8 +57,7 @@ where
             return;
         }
         shown.begun = begun;
-        // Held until the batch has the answer, so that two of them go out in
-        // the order in which they were begun.
+        // So two of them go out in the order in which they were begun.
         hyphae::batch(move || {
             if out.get() != answer {
                 out.set(answer);
