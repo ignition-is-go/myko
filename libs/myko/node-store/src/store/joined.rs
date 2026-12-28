@@ -17,8 +17,8 @@ use myko::{
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
-    CONTROL, ChainId, Grant, Holder, NodeId, PublicKey, Removal, Removed, Root, Scope,
-    Signer as _, Statement, Subject, TypeName,
+    CONTROL, ChainId, Grant, Holder, NodeId, PublicKey, Removal, Removed, Root, Scope, Signer as _,
+    Statement, Subject, TypeName,
 };
 use myko_journal::{Journal, JournalError};
 use myko_node::HeadReading;
@@ -235,12 +235,15 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let hub = self.net.hub_mut();
         let standing = hub.node().grants(&root).map_err(|e| e.to_string())?;
         let mut held = standing.iter().filter(|(_, grant)| grant.holder == holder);
-        let is_last = held.clone().count() > 0
-            && held.all(|(_, grant)| same_scope(&grant.scope, &scope));
+        let is_last =
+            held.clone().count() > 0 && held.all(|(_, grant)| same_scope(&grant.scope, &scope));
         if !is_last {
             return Ok(None);
         }
-        let ask = self.offers.part(hub, peer, root).map_err(|e| e.to_string())?;
+        let ask = self
+            .offers
+            .part(hub, peer, root)
+            .map_err(|e| e.to_string())?;
         Ok(ask.map(|ask| (*peer, root, ask)))
     }
 

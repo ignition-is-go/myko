@@ -57,6 +57,9 @@ mod commands {
         pub file: Option<String>,
         /// The id of the row that stays here. None is written without it.
         pub secret: Option<String>,
+        /// How long the command rests after the notes, in milliseconds, so
+        /// that a commit of the store falls between its writes.
+        pub pause_ms: Option<u64>,
     }
 
     impl CommandHandler for WriteConnectNotes {
@@ -67,6 +70,9 @@ mod commands {
                     project_id: self.project_id.clone(),
                     text: self.text.clone(),
                 })?;
+            }
+            if let Some(millis) = self.pause_ms {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
             }
             if let Some(id) = &self.file {
                 ctx.emit_set(&ConnectFile {

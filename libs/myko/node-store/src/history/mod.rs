@@ -361,6 +361,7 @@ impl History {
                     // The node writes no chain without a first entry.
                     root: opening.map_or(private, |(_, root)| root),
                     is_own: opening.is_some_and(|(key, _)| key == self.key),
+                    key: opening.map(|(key, _)| key),
                     record,
                 })
             })

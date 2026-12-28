@@ -31,9 +31,9 @@ mod walk;
 pub use asked::{AskCursor, AskDigest, AskHead, AskItem};
 pub use bytes::{Listed, Malformed, Reader, Writer};
 pub use content::{
-    ActsBy, Authority, Began, Change, Commands, Content, Edit, FieldEdit, FieldEdits, Finish,
-    FinishedTransactions, FoundPrincipal, FoundThing, FreshProof, Group, Height, Millis, Opened,
-    Operation, Origin, Receipt, Salt, Sealed, Seen, WallTime,
+    ActsBy, Authority, Began, Change, Commands, Content, Edit, Elsewhere, FieldEdit, FieldEdits,
+    Finish, FinishedTransactions, FoundPrincipal, FoundThing, FreshProof, Group, Height, Millis,
+    Opened, Operation, Origin, Receipt, Salt, Sealed, Seen, WallTime,
 };
 pub use entry::{
     Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified, stored,

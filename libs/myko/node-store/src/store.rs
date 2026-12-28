@@ -30,8 +30,8 @@ use myko::{
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
-    Authority, Began, CONTROL, ChainHead, ChainId, Content, Delivery, Edit, Entry, EntryId,
-    FieldEdit, FieldEdits, Finish, FoundPrincipal, Group, Keypair, Member, Millis, NodeId,
+    Authority, Began, CONTROL, ChainHead, ChainId, Content, Delivery, Edit, Elsewhere, Entry,
+    EntryId, FieldEdit, FieldEdits, Finish, FoundPrincipal, Group, Keypair, Member, Millis, NodeId,
     NodeList, Opened, Payload, PrincipalId, PublicKey, Roles, Root, Seen, Sequence, Signature,
     Signer, Signs, Subject, ThingId, TypeName, Unverified, WallTime,
 };
@@ -2887,6 +2887,14 @@ const GROUP_BYTES: usize = 8 << 20;
 /// hangs.
 const GROUP_TIME: Duration = Duration::from_millis(200);
 
+/// Why the statement about commands stored in parts was not written, or not
+/// all of it. It is another thing than a row that is not stored.
+enum Unstated {
+    /// The node refused it. The rows of the commands are stored all the same.
+    Refused(String),
+    Journal(String),
+}
+
 /// A command that has entries and is not at its end.
 struct Begun {
     group: Group,
@@ -3504,29 +3512,53 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// Writes the entries that say which commands are stored in parts, and
     /// which of those are at their end.
     ///
-    /// A statement names entries by their numbers in its own chain. So a
-    /// command with entries under several roots is named under each of them,
-    /// and all of these statements are in the one commit. The one under the
-    /// private root is the last, and says what is at its end and what was
-    /// seen.
-    fn state(&mut self) -> Result<(), Fault> {
+    /// A statement names entries by their numbers in a chain of this node. So
+    /// a command with entries under several roots of this store's owner is
+    /// named under each of them, and all of these statements are in the one
+    /// commit. The one under the private root is the last, and says what is
+    /// at its end and what was seen.
+    ///
+    /// Under the root of another principal only its designated nodes state
+    /// commands. What a command wrote there is named in the statement under
+    /// the private root, with the root.
+    fn state(&mut self) -> Result<(), Unstated> {
         let private = Root::Principal(self.owner);
         let mut began: Vec<(Root, Vec<Began>)> = Vec::new();
-        for begun in self.begun.values().filter(|begun| !begun.in_parts) {
-            for (root, entries) in &begun.entries {
-                let at = began.iter().position(|(under, _)| under == root);
-                let at = at.unwrap_or_else(|| {
-                    began.push((*root, Vec::new()));
-                    began.len().saturating_sub(1)
-                });
-                if let Some((_, began)) = began.get_mut(at) {
-                    began.push(Began {
-                        command: begun.group,
-                        name: Arc::clone(&begun.name),
-                        transaction: Arc::clone(&begun.transaction),
-                        user: begun.user.clone(),
-                        entries: entries.clone(),
-                    });
+        let mut elsewhere = Vec::new();
+        {
+            let counts = self.counting.counts.read();
+            for begun in self.begun.values().filter(|begun| !begun.in_parts) {
+                let named = |entries: &[(u64, u64)]| Began {
+                    command: begun.group,
+                    name: Arc::clone(&begun.name),
+                    transaction: Arc::clone(&begun.transaction),
+                    user: begun.user.clone(),
+                    entries: entries.to_vec(),
+                };
+                let mut under = |root: Root, entries: &[(u64, u64)]| {
+                    let at = began.iter().position(|(under, _)| *under == root);
+                    match at.and_then(|at| began.get_mut(at)) {
+                        Some((_, began)) => began.push(named(entries)),
+                        None => began.push((root, vec![named(entries)])),
+                    }
+                };
+                let mut is_elsewhere = false;
+                for (root, entries) in &begun.entries {
+                    if counts.writes_under(root) {
+                        under(*root, entries);
+                    } else {
+                        is_elsewhere = true;
+                        elsewhere.push(Elsewhere {
+                            command: begun.group,
+                            root: *root,
+                            entries: entries.clone(),
+                        });
+                    }
+                }
+                // What is named elsewhere is of a command that begins in the
+                // same statement.
+                if is_elsewhere && !begun.entries.iter().any(|(root, _)| *root == private) {
+                    under(private, &[]);
                 }
             }
         }
@@ -3545,13 +3577,15 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let mut stated = Ok(());
         for (root, began) in began {
             let is_private = root == private;
-            let (ends, seen) = if is_private {
-                (self.ends.clone(), self.seen.clone())
+            let (ends, seen, elsewhere) = if is_private {
+                let elsewhere = std::mem::take(&mut elsewhere);
+                (self.ends.clone(), self.seen.clone(), elsewhere)
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             };
             let named: Vec<Group> = began.iter().map(|began| began.command).collect();
-            let (made, written) = self.append(|node| node.state_commands(root, began, ends, seen));
+            let (made, written) = self
+                .append(|node| node.state_commands_elsewhere(root, began, ends, seen, elsewhere));
             if made.is_some() {
                 if is_private {
                     self.ends.clear();
@@ -3565,20 +3599,26 @@ impl<J: Journal + Send + 'static> Worker<J> {
                     }
                 }
             }
-            if let Err(error) = written {
-                stated = Err(match error {
-                    WriteError::Journal(error) => error.into(),
-                    error => Fault::Refused(error.to_string()),
-                });
-                break;
+            match written {
+                Ok(_) => {}
+                Err(WriteError::Journal(error)) => {
+                    stated = Err(Unstated::Journal(error.to_string()));
+                    break;
+                }
+                // One that is refused under one root does not keep the
+                // others from being stated, the private one least of all.
+                Err(error) if stated.is_ok() => {
+                    stated = Err(Unstated::Refused(format!("under {root}: {error}")));
+                }
+                Err(_) => {}
             }
         }
-        if matches!(stated, Err(Fault::Refused(_))) {
+        if matches!(stated, Err(Unstated::Refused(_))) {
             // It would be refused again, and nothing may wait behind it.
             self.ends.clear();
             self.seen.clear();
         }
-        if !matches!(stated, Err(Fault::Journal(_))) {
+        if !matches!(stated, Err(Unstated::Journal(_))) {
             for begun in self.begun.values_mut() {
                 begun.in_parts = true;
                 begun.entries = Vec::new();
@@ -3590,6 +3630,30 @@ impl<J: Journal + Send + 'static> Worker<J> {
             }
         }
         stated
+    }
+
+    /// Goes on after the node refused a statement about commands. The rows
+    /// that the commands wrote are entries of their own and are stored with
+    /// the commit, so no command is answered with it. What is lost is the
+    /// note that a command was stored in parts, which a start after a cut
+    /// would read.
+    fn or_unstated(&self, stated: Result<(), Unstated>) -> Result<(), Fault> {
+        match stated {
+            Ok(()) => Ok(()),
+            Err(Unstated::Journal(error)) => Err(Fault::Journal(error)),
+            Err(Unstated::Refused(why)) => {
+                tracing::error!(
+                    %why,
+                    "the node refused the statement that names the entries of commands stored \
+                     in parts. The rows that these commands wrote are stored. The store goes on"
+                );
+                self.health.record_error_no_dequeue(format!(
+                    "a statement about commands stored in parts was refused, and the rows \
+                     they wrote are stored: {why}"
+                ));
+                Ok(())
+            }
+        }
     }
 
     /// Hands entries of other nodes to the node. They wait with the node's own
@@ -3884,7 +3948,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let finished = self.finish();
         self.or_refused(finished, None)?;
         let stated = self.state();
-        self.or_refused(stated, None)?;
+        self.or_unstated(stated)?;
         self.store()
     }
 

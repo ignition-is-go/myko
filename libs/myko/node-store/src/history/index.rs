@@ -70,7 +70,7 @@ use std::{
 use myko::item::item_origin;
 use myko_entry::{
     CONTROL, ChainId, Change, Commands, Content, Control, Delivery, Edit, FinishedTransactions,
-    Group, Opened, Origin, Root, Subject, TypeName,
+    Group, Opened, Origin, PublicKey, Root, Subject, TypeName,
 };
 use myko_journal::Record;
 use myko_journal_redb::Checked;
@@ -290,6 +290,9 @@ pub struct Taken<'a> {
     pub root: Root,
     /// Whether this node writes its chain.
     pub is_own: bool,
+    /// The key that signs its chain. `None` when the journal does not give
+    /// the chain's first entry.
+    pub key: Option<PublicKey>,
     pub record: &'a Record,
 }
 
@@ -542,6 +545,7 @@ impl<'t> Tables<'t> {
             at: number,
             root,
             is_own,
+            key,
             record,
         } = taken;
         let (number, is_own) = (*number, *is_own);
@@ -576,7 +580,15 @@ impl<'t> Tables<'t> {
             }
             Opened::Content(Content::Commands(commands)) if is_own => {
                 let chain = record.header().chain();
-                self.commands(number, &commands, &|at| positions(&chain, at))
+                self.commands(number, &commands, &|at| positions(&chain, at))?;
+                // What a command wrote under the root of another principal
+                // is in this node's chain there.
+                for part in commands.elsewhere() {
+                    let key = key.ok_or_else(|| fault("a statement of this node has no key"))?;
+                    let chain = ChainId::of(&key, &part.root);
+                    self.command_runs(part.command, &part.entries, &|at| positions(&chain, at))?;
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -604,30 +616,7 @@ impl<'t> Tables<'t> {
                     (first, seen, &*began.name, &*began.transaction, user),
                 )
                 .map_err(fault)?;
-            let mut run: Option<(u64, u64)> = None;
-            for named in began
-                .entries
-                .iter()
-                .flat_map(|(first, last)| *first..=*last)
-            {
-                let next = at(named)?;
-                run = match run {
-                    Some((first, last)) if last.checked_add(1) == Some(next) => Some((first, next)),
-                    held => {
-                        if let Some((first, last)) = held {
-                            self.command_entries
-                                .insert((began.command.0, first), last)
-                                .map_err(fault)?;
-                        }
-                        Some((next, next))
-                    }
-                };
-            }
-            if let Some((first, last)) = run {
-                self.command_entries
-                    .insert((began.command.0, first), last)
-                    .map_err(fault)?;
-            }
+            self.command_runs(began.command, &began.entries, at)?;
         }
         for Group(ended) in commands.ended() {
             self.commands.remove(*ended).map_err(fault)?;
@@ -650,6 +639,38 @@ impl<'t> Tables<'t> {
                     .insert(*seen, (began, true, &*name, &*transaction, &*user))
                     .map_err(fault)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Keeps the entries of a command, which a statement names by their
+    /// numbers in a chain, as runs of positions. `at` gives the position of
+    /// an entry of that chain.
+    fn command_runs(
+        &mut self,
+        command: Group,
+        entries: &[(u64, u64)],
+        at: &dyn Fn(u64) -> Result<u64, Fault>,
+    ) -> Result<(), Fault> {
+        let mut run: Option<(u64, u64)> = None;
+        for named in entries.iter().flat_map(|(first, last)| *first..=*last) {
+            let next = at(named)?;
+            run = match run {
+                Some((first, last)) if last.checked_add(1) == Some(next) => Some((first, next)),
+                held => {
+                    if let Some((first, last)) = held {
+                        self.command_entries
+                            .insert((command.0, first), last)
+                            .map_err(fault)?;
+                    }
+                    Some((next, next))
+                }
+            };
+        }
+        if let Some((first, last)) = run {
+            self.command_entries
+                .insert((command.0, first), last)
+                .map_err(fault)?;
         }
         Ok(())
     }

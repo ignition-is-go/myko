@@ -182,12 +182,17 @@ impl Server {
         serde_json::from_str(&line).unwrap_or_else(|error| panic!("{line}: {error}"))
     }
 
-    /// One ask and its answer, whatever it is.
-    fn try_ask(&mut self, ask: &Value) -> Value {
+    /// One ask whose answer nobody waits for.
+    fn send(&mut self, ask: &Value) {
         writeln!(self.asks, "{ask}").unwrap_or_else(|error| panic!("{ask}: {error}"));
         self.asks
             .flush()
             .unwrap_or_else(|error| panic!("{ask}: {error}"));
+    }
+
+    /// One ask and its answer, whatever it is.
+    fn try_ask(&mut self, ask: &Value) -> Value {
+        self.send(ask);
         self.next()
     }
 
@@ -528,7 +533,9 @@ fn write_notes(project: &str, notes: &[&str], text: &str, file: &str, secret: &s
 /// Whether the server shows every row that the command wrote under a
 /// project.
 fn has_written(server: &mut Server, project: &str, notes: &[&str], text: &str, file: &str) -> bool {
-    notes.iter().all(|id| server.row("ConnectNote", id) == Some(note(id, project, text)))
+    notes
+        .iter()
+        .all(|id| server.row("ConnectNote", id) == Some(note(id, project, text)))
         && server.row("ConnectFile", file) == Some(self::file(file, Some(project), text))
 }
 
@@ -536,7 +543,7 @@ fn has_written(server: &mut Server, project: &str, notes: &[&str], text: &str, f
 fn not_stored(place: &Place) -> Vec<String> {
     let log = std::fs::read_to_string(place.folder.join("log")).unwrap_or_default();
     let lines = log.lines().filter(|line| {
-        line.contains("would not accept its own entry") || line.contains("It is not stored")
+        line.contains("would not accept its own entry") || line.contains("the node refused")
     });
     lines.map(ToOwned::to_owned).collect()
 }
@@ -550,10 +557,17 @@ fn a_command_of_a_holder_writes_under_the_root_of_the_owner_and_its_own() {
     // The owner writes the root row and nothing else, and its own command.
     first.set("ConnectProject", &project("p1", "of the first"));
     first.ask(&give(&run.second, "p1", true, None));
-    first.ask(&write_notes("p1", &["a1", "a2"], "by the owner", "af", "as"));
-    second.until("the second shows what the owner's command wrote", |second| {
-        has_written(second, "p1", &["a1", "a2"], "by the owner", "af")
-    });
+    first.ask(&write_notes(
+        "p1",
+        &["a1", "a2"],
+        "by the owner",
+        "af",
+        "as",
+    ));
+    second.until(
+        "the second shows what the owner's command wrote",
+        |second| has_written(second, "p1", &["a1", "a2"], "by the owner", "af"),
+    );
 
     // The holder writes with a command: several rows under the root of the
     // owner, and one that stays under its own.
@@ -561,7 +575,13 @@ fn a_command_of_a_holder_writes_under_the_root_of_the_owner_and_its_own() {
     second.until("the second may write under the project", |second| {
         second.try_ask(&ask).get("error").is_none()
     });
-    assert!(has_written(&mut second, "p1", &["b1", "b2", "b3"], "by the holder", "bf"));
+    assert!(has_written(
+        &mut second,
+        "p1",
+        &["b1", "b2", "b3"],
+        "by the holder",
+        "bf"
+    ));
     first.until("the first shows what the holder's command wrote", |first| {
         has_written(first, "p1", &["b1", "b2", "b3"], "by the holder", "bf")
     });
@@ -572,12 +592,30 @@ fn a_command_of_a_holder_writes_under_the_root_of_the_owner_and_its_own() {
     // What was answered is there after a kill, at the holder and the owner.
     second.kill();
     let mut second = run.second.start(&[&run.first]);
-    assert!(has_written(&mut second, "p1", &["b1", "b2", "b3"], "by the holder", "bf"));
+    assert!(has_written(
+        &mut second,
+        "p1",
+        &["b1", "b2", "b3"],
+        "by the holder",
+        "bf"
+    ));
     assert_eq!(second.row("ConnectSecret", "bs"), Some(secret));
     first.kill();
     let mut first = run.first.start(&[&run.second]);
-    assert!(has_written(&mut first, "p1", &["b1", "b2", "b3"], "by the holder", "bf"));
-    assert!(has_written(&mut first, "p1", &["a1", "a2"], "by the owner", "af"));
+    assert!(has_written(
+        &mut first,
+        "p1",
+        &["b1", "b2", "b3"],
+        "by the holder",
+        "bf"
+    ));
+    assert!(has_written(
+        &mut first,
+        "p1",
+        &["a1", "a2"],
+        "by the owner",
+        "af"
+    ));
     // And a command after the start is taken as before.
     let ask = write_notes("p1", &["b4"], "after the start", "bf", "bs");
     second.until("the second may write again", |second| {
@@ -587,7 +625,116 @@ fn a_command_of_a_holder_writes_under_the_root_of_the_owner_and_its_own() {
         has_written(first, "p1", &["b4"], "after the start", "bf")
     });
 
+    // A command whose writes fall into two commits of the store is named in
+    // the journal as one that is stored in parts. The holder states that
+    // under its own root, also for what it wrote under the owner's.
+    let mut ask = write_notes("p1", &["c1", "c2"], "in two parts", "cf", "cs");
+    ask["args"]["pauseMs"] = json!(700);
+    assert_eq!(second.try_ask(&ask).get("error"), None);
+    assert!(has_written(
+        &mut second,
+        "p1",
+        &["c1", "c2"],
+        "in two parts",
+        "cf"
+    ));
+    first.until("the first shows the command in two parts", |first| {
+        has_written(first, "p1", &["c1", "c2"], "in two parts", "cf")
+    });
+    let secret = json!({ "id": "cs", "text": "in two parts" });
+    assert_eq!(second.row("ConnectSecret", "cs"), Some(secret.clone()));
+    // The owner does the same, where it states it under the project too.
+    let mut ask = write_notes("p1", &["d1"], "of the owner in parts", "df", "ds");
+    ask["args"]["pauseMs"] = json!(700);
+    assert_eq!(first.try_ask(&ask).get("error"), None);
+    second.until(
+        "the second shows the owner's command in two parts",
+        |second| has_written(second, "p1", &["d1"], "of the owner in parts", "df"),
+    );
+    // Both start again with all of it.
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    assert!(has_written(
+        &mut second,
+        "p1",
+        &["c1", "c2"],
+        "in two parts",
+        "cf"
+    ));
+    assert_eq!(second.row("ConnectSecret", "cs"), Some(secret));
+    first.kill();
+    let mut first = run.first.start(&[&run.second]);
+    assert!(has_written(
+        &mut first,
+        "p1",
+        &["c1", "c2"],
+        "in two parts",
+        "cf"
+    ));
+    assert!(has_written(
+        &mut first,
+        "p1",
+        &["d1"],
+        "of the owner in parts",
+        "df"
+    ));
+
     // No store said that it kept something back.
+    assert_eq!(not_stored(&run.first), Vec::<String>::new());
+    assert_eq!(not_stored(&run.second), Vec::<String>::new());
+
+    first.kill();
+    second.kill();
+    run.end();
+}
+
+#[test]
+fn a_command_of_a_holder_that_a_kill_cuts_is_named_with_its_rows() {
+    let run = Run::new("cut");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+    first.set("ConnectProject", &project("p1", "of the first"));
+    first.ask(&give(&run.second, "p1", true, None));
+    let probe = write_notes("p1", &["e0"], "the grant is here", "ef", "es");
+    second.until("the second may write under the project", |second| {
+        second.try_ask(&probe).get("error").is_none()
+    });
+
+    // The command writes two notes under the root of the owner and rests.
+    // The store commits them, and the holder is killed before the rest.
+    let mut ask = write_notes("p1", &["e1", "e2"], "cut", "ef", "es");
+    ask["args"]["pauseMs"] = json!(600_000);
+    second.send(&ask);
+    first.until("the first shows the part that was stored", |first| {
+        ["e1", "e2"]
+            .iter()
+            .all(|id| first.row("ConnectNote", id) == Some(note(id, "p1", "cut")))
+    });
+    second.kill();
+
+    // The holder names the command with the rows that it wrote under the
+    // owner's root, which it could state only under its own.
+    let mut second = run.second.start(&[&run.first]);
+    let interrupted = second.ask(&json!({ "do": "interrupted" }));
+    let expected = json!([{
+        "command": "WriteConnectNotes",
+        "rows": ["ConnectNote e1", "ConnectNote e2"],
+    }]);
+    assert_eq!(interrupted.get("interrupted"), Some(&expected));
+    // The rows stay, here and at the owner, and what came after the rest was
+    // never written.
+    assert_eq!(
+        second.row("ConnectNote", "e1"),
+        Some(note("e1", "p1", "cut"))
+    );
+    assert_eq!(
+        second.row("ConnectFile", "ef"),
+        Some(file("ef", Some("p1"), "the grant is here"))
+    );
+    assert_eq!(
+        first.row("ConnectNote", "e2"),
+        Some(note("e2", "p1", "cut"))
+    );
     assert_eq!(not_stored(&run.first), Vec::<String>::new());
     assert_eq!(not_stored(&run.second), Vec::<String>::new());
 

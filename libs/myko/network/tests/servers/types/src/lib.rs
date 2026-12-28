@@ -19,9 +19,9 @@ use std::{
 
 use myko::{
     command::{CommandContext, CommandHandler as _, CommandHandlerRegistration},
-    request::RequestContext,
     entities::access::{GiveRootAccess, RemoveRootAccess},
     prelude::ToValue as _,
+    request::RequestContext,
     server::MykoServerContext,
 };
 use myko_node_store::NodeStore;
@@ -112,7 +112,11 @@ fn command(ctx: &MykoServerContext, ask: &Value) -> Result<Value, Failure> {
     let count = COUNT.fetch_add(1, Ordering::SeqCst);
     let tx: Arc<str> = format!("tx-{since}-{count}").into();
     let request = RequestContext::from_client(Arc::clone(&tx), "the test".into(), ctx.host_id);
-    let context = CommandContext::new(name.as_str().into(), Arc::new(request), Arc::new(ctx.clone()));
+    let context = CommandContext::new(
+        name.as_str().into(),
+        Arc::new(request),
+        Arc::new(ctx.clone()),
+    );
     let executor = (registration.factory)();
     let (result, unstored) = ctx.operate(|| executor.execute_from_value(args, context));
     let (told, answered) = flume::bounded(1);
@@ -157,6 +161,18 @@ fn answer(server: &MykoServer, store: &NodeStore, ask: &Value) -> Result<Value, 
         "remove" => access(&ctx, ask, false),
         "health" => Ok(json!({ "health": server.network_health() })),
         "status" => Ok(json!({ "status": format!("{:?}", store.status()) })),
+        "interrupted" => {
+            let commands = myko_server::DurableStore::persister(store).interrupted();
+            let named = |command: &myko::server::InterruptedCommand| {
+                let rows = command.rows.iter();
+                let mut rows: Vec<_> = rows
+                    .map(|row| format!("{} {}", row.entity_type, row.id))
+                    .collect();
+                rows.sort();
+                json!({ "command": command.command, "rows": rows })
+            };
+            Ok(json!({ "interrupted": commands.iter().map(named).collect::<Vec<_>>() }))
+        }
         other => Err(format!("unknown ask `{other}`").into()),
     }
 }
@@ -178,9 +194,8 @@ fn follow(server: &MykoServer, store: &NodeStore) {
             break;
         };
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(ask) => {
-                answer(server, store, &ask).unwrap_or_else(|why| json!({ "error": why.to_string() }))
-            }
+            Ok(ask) => answer(server, store, &ask)
+                .unwrap_or_else(|why| json!({ "error": why.to_string() })),
             Err(error) => json!({ "error": error.to_string() }),
         };
         say(&reply);

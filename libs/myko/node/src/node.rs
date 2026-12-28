@@ -10,7 +10,7 @@ use std::{
 
 use myko_entry::{
     ActsBy, Authority, Began, CONTROL, ChainHead, ChainId, Change, Commands, Content, Control,
-    Delivery, Durable, Edit, EntityRef, Entry, EntryId, FieldEdit, FieldEdits, Finish,
+    Delivery, Durable, Edit, Elsewhere, EntityRef, Entry, EntryId, FieldEdit, FieldEdits, Finish,
     FinishedTransactions, FoundPrincipal, FoundThing, Group, Link, ListVersion, Majors, Mark,
     MigrationId, NodeId, NodeList, Opens, Origin, Part, Payload, Place, Placed, PrincipalId,
     PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
@@ -819,9 +819,29 @@ impl<J: Journal, S: Signer> Node<J, S> {
         ended: Vec<Group>,
         seen: Vec<Group>,
     ) -> Result<Entry, WriteError> {
-        let commands = Commands::new(self.identity.node, began, ended, seen).ok_or(
-            WriteError::Unbuildable("a statement names each command once"),
-        )?;
+        self.state_commands_elsewhere(root, began, ended, seen, Vec::new())
+    }
+
+    /// As [`Node::state_commands`], and names what the commands that began
+    /// wrote under roots where this node states nothing of its commands.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::state_commands`], and when what is named elsewhere is of a
+    /// command that does not begin here.
+    pub fn state_commands_elsewhere(
+        &mut self,
+        root: Root,
+        began: Vec<Began>,
+        ended: Vec<Group>,
+        seen: Vec<Group>,
+        elsewhere: Vec<Elsewhere>,
+    ) -> Result<Entry, WriteError> {
+        let commands = Commands::new(self.identity.node, began, ended, seen)
+            .and_then(|commands| commands.with_elsewhere(elsewhere))
+            .ok_or(WriteError::Unbuildable(
+                "a statement names each command once",
+            ))?;
         self.append(&Target::Under(root), &Content::Commands(commands))
     }
 

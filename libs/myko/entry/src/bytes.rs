@@ -275,6 +275,13 @@ impl<'a> Reader<'a> {
         Ok(Listed { count, from, read })
     }
 
+    /// Whether every byte was read. A value that grew a part at its end has
+    /// it when this is false.
+    #[must_use]
+    pub const fn is_at_end(&self) -> bool {
+        self.rest.is_empty()
+    }
+
     /// # Errors
     ///
     /// Refuses bytes in any other form.

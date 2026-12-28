@@ -698,12 +698,27 @@ impl FinishedTransactions {
 /// A later statement names it once more when it is at its end. A command that
 /// was named and has no end when the node starts again was interrupted. A
 /// command that is stored in one commit is never named.
+///
+/// A node states this only under a root whose owner designated it. What a
+/// command wrote under another root is named in the statement under the
+/// node's own root, as [`Elsewhere`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Commands {
     pub writer: NodeId,
     began: Vec<Began>,
     ended: Vec<Group>,
     seen: Vec<Group>,
+    elsewhere: Vec<Elsewhere>,
+}
+
+/// The entries of a command that began, in the writer's chain under another
+/// root than the one the statement is under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Elsewhere {
+    pub command: Group,
+    pub root: Root,
+    /// As [`Began::entries`], and in the writer's chain under `root`.
+    pub entries: Vec<(u64, u64)>,
 }
 
 /// A command whose end is not stored yet.
@@ -737,8 +752,25 @@ impl Commands {
             began,
             ended,
             seen,
+            elsewhere: Vec::new(),
         };
         commands.checked().ok()
+    }
+
+    /// The same statement, which also names what its commands wrote under
+    /// other roots. `None` when one of these names a command that did not
+    /// begin here, names no entry, or a command and a root are named twice.
+    #[must_use]
+    pub fn with_elsewhere(mut self, mut elsewhere: Vec<Elsewhere>) -> Option<Self> {
+        elsewhere.sort_by_key(|part| (part.command, part.root));
+        self.elsewhere = elsewhere;
+        self.checked().ok()
+    }
+
+    /// What the commands that began wrote under other roots.
+    #[must_use]
+    pub fn elsewhere(&self) -> &[Elsewhere] {
+        &self.elsewhere
     }
 
     #[must_use]
@@ -764,16 +796,26 @@ impl Commands {
         if self.began.is_empty() && self.ended.is_empty() && self.seen.is_empty() {
             return Err(Malformed::Invalid("a statement names at least one command"));
         }
-        let ordered = |began: &Began| {
-            began.entries.iter().all(|(first, last)| first <= last)
-                && began
-                    .entries
+        let ordered = |entries: &[(u64, u64)]| {
+            entries.iter().all(|(first, last)| first <= last)
+                && entries
                     .windows(2)
                     .all(|pair| matches!(pair, [left, right] if left.1 < right.0))
         };
-        if !self.began.iter().all(ordered) {
+        let in_order = self.began.iter().all(|began| ordered(&began.entries))
+            && self.elsewhere.iter().all(|part| ordered(&part.entries));
+        if !in_order {
             return Err(Malformed::Invalid(
                 "the entries of a command are ranges in order",
+            ));
+        }
+        strictly_ascending(&self.elsewhere, |part| (part.command, part.root), ORDERED)?;
+        let began = |part: &Elsewhere| {
+            !part.entries.is_empty() && self.began.iter().any(|began| began.command == part.command)
+        };
+        if !self.elsewhere.iter().all(began) {
+            return Err(Malformed::Invalid(
+                "what a command wrote elsewhere is of a command that began here",
             ));
         }
         Ok(self)
@@ -798,10 +840,20 @@ impl Commands {
             });
         });
         writer.list(&self.ended, group).list(&self.seen, group);
+        // A statement that names nothing elsewhere has the form it had before
+        // this part was added.
+        if !self.elsewhere.is_empty() {
+            writer.list(&self.elsewhere, |writer, part| {
+                writer.bytes(&part.command.0).text(&part.root.to_string());
+                writer.list(&part.entries, |writer, (first, last)| {
+                    writer.u64(*first).u64(*last);
+                });
+            });
+        }
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
-        Self {
+        let mut commands = Self {
             writer: NodeId::parse(reader.text("the writer")?)?,
             began: reader.list("the commands that began", |reader| {
                 Ok(Began {
@@ -825,8 +877,25 @@ impl Commands {
             })?,
             ended: reader.list("the commands that ended", read_group)?,
             seen: reader.list("the commands that were seen", read_group)?,
+            elsewhere: Vec::new(),
+        };
+        if !reader.is_at_end() {
+            commands.elsewhere = reader.list("what they wrote elsewhere", |reader| {
+                Ok(Elsewhere {
+                    command: read_group(reader)?,
+                    root: Root::parse(reader.text("a root")?)?,
+                    entries: reader.list("its entries", |reader| {
+                        Ok((reader.u64("a first entry")?, reader.u64("a last entry")?))
+                    })?,
+                })
+            })?;
+            if commands.elsewhere.is_empty() {
+                return Err(Malformed::Invalid(
+                    "a statement that names nothing elsewhere ends before that",
+                ));
+            }
         }
-        .checked()
+        commands.checked()
     }
 }
 
@@ -1093,5 +1162,83 @@ impl Receipt {
             removals,
             time: WallTime(reader.u64("the time")?),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn)]
+mod tests {
+    use super::*;
+    use crate::{
+        id::ThingId,
+        key::{Keypair, Signer as _},
+    };
+
+    fn began(command: u8, entries: Vec<(u64, u64)>) -> Began {
+        Began {
+            command: Group([command; 16]),
+            name: "Upload".into(),
+            transaction: "t".into(),
+            user: None,
+            entries,
+        }
+    }
+
+    fn read(bytes: &[u8]) -> Result<Commands, Malformed> {
+        let mut reader = Reader::new(bytes, COMMANDS)?;
+        let commands = Commands::read(&mut reader)?;
+        reader.finish()?;
+        Ok(commands)
+    }
+
+    fn written(commands: &Commands) -> Vec<u8> {
+        Content::Commands(commands.clone()).encode()
+    }
+
+    #[test]
+    fn a_statement_names_what_a_command_wrote_under_another_root() -> Result<(), Malformed> {
+        let node = NodeId::of_first_key(&Keypair::from_seed(&[1; 32]).public());
+        let root = Root::Thing(ThingId::parse(&format!(
+            "thing-blake3:{}",
+            "ab".repeat(32)
+        ))?);
+        let plain = Commands::new(
+            node,
+            vec![began(1, vec![(2, 3)]), began(2, vec![])],
+            vec![],
+            vec![],
+        );
+        let plain = plain.ok_or(Malformed::Invalid("a plain statement"))?;
+        let part = |command: u8, entries: Vec<(u64, u64)>| Elsewhere {
+            command: Group([command; 16]),
+            root,
+            entries,
+        };
+        let named = plain
+            .clone()
+            .with_elsewhere(vec![part(2, vec![(1, 4), (6, 6)])]);
+        let named = named.ok_or(Malformed::Invalid("a statement with entries elsewhere"))?;
+
+        // It reads back as it was, and one that names nothing elsewhere has
+        // the form that it had before.
+        assert_eq!(read(&written(&named))?, named);
+        assert_eq!(read(&written(&plain))?, plain);
+        assert!(written(&named).starts_with(&written(&plain)));
+        assert_eq!(
+            plain.clone().with_elsewhere(Vec::new()),
+            Some(plain.clone())
+        );
+
+        // What is named elsewhere is of a command that begins here, names
+        // an entry, and is named once for a root.
+        assert_eq!(
+            plain.clone().with_elsewhere(vec![part(3, vec![(1, 1)])]),
+            None
+        );
+        assert_eq!(plain.clone().with_elsewhere(vec![part(2, vec![])]), None);
+        let twice = vec![part(2, vec![(1, 1)]), part(2, vec![(2, 2)])];
+        assert_eq!(plain.clone().with_elsewhere(twice), None);
+        assert_eq!(plain.with_elsewhere(vec![part(2, vec![(4, 1)])]), None);
+        Ok(())
     }
 }
