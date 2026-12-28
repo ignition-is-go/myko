@@ -4375,6 +4375,21 @@ impl MykoServerContext {
             Ok(())
         })?;
 
+        // A cascade reads the relation indexes. They follow all of the
+        // replacement before any of it cascades, so a row that it moved away
+        // from a deleted one does not go with that one.
+        for (type_deletes, type_upserts) in by_type.values() {
+            for (items, change) in [
+                (type_deletes, MEventType::DEL),
+                (type_upserts, MEventType::SET),
+            ] {
+                if self.registry.shares_with_peers() {
+                    self.index_as_stored(items);
+                } else {
+                    self.relationship_manager.track(items, change, self);
+                }
+            }
+        }
         for (type_deletes, type_upserts) in by_type.values() {
             self.apply_effects(type_deletes, MEventType::DEL, origin, true)?;
             self.apply_effects(type_upserts, MEventType::SET, origin, true)?;

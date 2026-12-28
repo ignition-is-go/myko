@@ -475,3 +475,122 @@ pub fn an_edge_comes_back_only_beside_its_end() -> anyhow::Result<()> {
     anyhow::ensure!(rooms.row::<UndoPin>("red", "pin").is_none());
     Ok(())
 }
+
+/// Runs `hook` when the notes of the server of `rooms` are next checked. An
+/// undo holds what it read at that moment.
+fn when_checked(rooms: &Rooms, hook: impl FnOnce() + Send + 'static) {
+    let checked = Moment::default();
+    checked.set(hook);
+    if let Ok(mut all) = CHECKED.lock() {
+        all.insert(rooms.server.host_id, checked);
+    }
+}
+
+/// A row of another room can belong to a row that an undo removes. So the
+/// undo holds the other rooms from its look to its write. A row that is there
+/// already is written to belong to the going one only after the undo.
+pub fn a_write_in_another_room_waits_for_an_undo_that_removes_a_row() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let label = |under: &str| UndoLabel {
+        id: "label".into(),
+        room_id: "blue".into(),
+        item_id: under.into(),
+    };
+    rooms.edit("alice", "write", Some("red"), &note("n", "red", "first"))?;
+    rooms.edit("bob", "k", Some("blue"), &item("k", "blue", "his"))?;
+    rooms.edit("bob", "label", Some("blue"), &label("k"))?;
+    let hers = rooms.command("alice", "hers", Some("red"))?;
+    hers.emit_set(&note("n", "red", "hers"))
+        .map_err(command_error)?;
+    hers.emit_set(&item("i", "red", "hers"))
+        .map_err(command_error)?;
+    drop(hers);
+    rooms.settled()?;
+    let his = rooms.command("bob", "his", Some("blue"))?;
+    let began = Arc::new(Mutex::new(None));
+    let (begins, waited) = (began.clone(), Arc::new(AtomicBool::new(false)));
+    let waits = waited.clone();
+    when_checked(&rooms, move || {
+        let write = move || his.emit_set(&label("i")).map_err(command_error);
+        let write = std::thread::spawn(write);
+        let since = std::time::Instant::now();
+        while !write.is_finished() && since.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        waits.store(!write.is_finished(), Ordering::SeqCst);
+        if let Ok(mut begins) = begins.lock() {
+            *begins = Some(write);
+        }
+    });
+    let undone = rooms.lost("alice", "hers");
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    let write = began.lock().ok().and_then(|mut began| began.take());
+    let write = write.ok_or_else(|| anyhow::anyhow!("the write never began"))?;
+    write
+        .join()
+        .map_err(|_| anyhow::anyhow!("the write panicked"))??;
+    rooms.settled()?;
+    anyhow::ensure!(waited.load(Ordering::SeqCst), "the other room did not wait");
+    anyhow::ensure!(rooms.row::<UndoItem>("red", "i").is_none());
+    let under = rooms
+        .row::<UndoLabel>("blue", "label")
+        .map(|row| row.item_id);
+    anyhow::ensure!(under == Some("i".into()), "{under:?}");
+    Ok(())
+}
+
+/// A range is judged by the rows as it leaves them. It moves a label back to
+/// the item that it was under and removes the item that it is under now. The
+/// label does not go with that item.
+pub fn a_row_that_a_range_moves_back_does_not_go_with_where_it_was() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    let label = |under: &str| UndoLabel {
+        id: "label".into(),
+        room_id: "red".into(),
+        item_id: under.into(),
+    };
+    rooms.edit("alice", "old", Some("red"), &item("old", "red", "hers"))?;
+    rooms.edit("alice", "label", Some("red"), &label("old"))?;
+    rooms.edit("alice", "new", Some("red"), &item("new", "red", "hers"))?;
+    rooms.edit("alice", "move", Some("red"), &label("new"))?;
+    let undone = rooms.undone_range("alice", &["move", "new"]);
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    rooms.settled()?;
+    anyhow::ensure!(rooms.row::<UndoItem>("red", "new").is_none());
+    let under = rooms
+        .row::<UndoLabel>("red", "label")
+        .map(|row| row.item_id);
+    anyhow::ensure!(under == Some("old".into()), "{under:?}");
+    Ok(())
+}
+
+/// A range sets a row back to what the server made, and removes the room
+/// that the row was made for. The row goes with the room. The journal says
+/// that it went, and not that it was set again.
+pub fn a_row_that_a_range_sets_back_and_takes_along_is_removed() -> anyhow::Result<()> {
+    let rooms = Rooms::new()?;
+    rooms.server.set(&kind("light"))?;
+    rooms.settled()?;
+    rooms.edit("alice", "open", None, &room("green"))?;
+    let made = rooms.setting_of("light", "green")?;
+    let tuned = UndoSetting {
+        value: Some(3),
+        ..made.clone()
+    };
+    rooms.edit("alice", "tune", Some("green"), &tuned)?;
+    let undone = rooms.undone_range("alice", &["tune", "open"]);
+    anyhow::ensure!(undone == Ok(vec![]), "{undone:?}");
+    rooms.settled()?;
+    anyhow::ensure!(rooms.server.partition(&key("green")).is_none());
+    let row = HistoryEntityKey::new(UndoSetting::ENTITY_NAME_STATIC, made.id.0);
+    let window = myko::wire::QueryWindow {
+        offset: 0,
+        limit: 50,
+    };
+    let page = rooms.store.history().entity_history_page(&row, &window);
+    let page = page.map_err(anyhow::Error::msg)?;
+    let last = page.events.iter().max_by_key(|event| event.id);
+    let last = last.map(|event| event.event.change_type);
+    anyhow::ensure!(matches!(last, Some(MEventType::DEL)), "{last:?}");
+    Ok(())
+}

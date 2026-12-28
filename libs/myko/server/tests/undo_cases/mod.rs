@@ -1617,6 +1617,9 @@ macro_rules! for_each_undo_case {
             the_list_of_an_owner_without_a_row_that_went_is_stored
             what_stays_in_another_room_keeps_what_it_belongs_to
             an_edge_comes_back_only_beside_its_end
+            a_write_in_another_room_waits_for_an_undo_that_removes_a_row
+            a_row_that_a_range_moves_back_does_not_go_with_where_it_was
+            a_row_that_a_range_sets_back_and_takes_along_is_removed
             a_row_that_refers_into_another_room_comes_back
         }
     };
