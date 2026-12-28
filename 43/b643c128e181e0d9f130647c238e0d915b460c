@@ -1,0 +1,38 @@
+¶ditem©dbodyy	## What happens
+
+A command that decides on `exec_report(Get<Type>ById)` can read a row that is behind the store, and then writes what it read back. Changes that were already answered Ok are lost. Each step below returned before the next one began.
+
+| Steps | Result |
+| --- | --- |
+| Generated setter of field 1, then generated setter of field 2 | Both answer Ok. Field 1 is back at its old value |
+| Create a row, then the generated delete of that row | The delete fails with "not found". The row stays |
+| Generated delete, then a generated setter | The setter answers Ok. The deleted row is back |
+
+## When
+
+Both must hold:
+1. Something watches the by-id report of that row. Any watcher counts, since the report is shared by callers with the same read access.
+2. Another thread is inside a delivery (an open `hyphae::batch` or a drain on the root tick).
+
+Without a watcher all three cases are right.
+
+## Evidence
+
+Measured on `main` at 3a8b76e8a, one run, and on feat/federation at 616c7bccb. One writing thread, an ordinary item type, and a second thread that holds a delivery open. No load and no timing is needed. How often it happens in a running service is not determined.
+
+## Cause
+
+A write is stored at once. Its delivery is queued while another thread drains, and the call returns before it ran (see lv-9f39). A watched report answers from its live cell, which follows deliveries. `exec_query` for all rows and by ids gave the stored rows in the same test, with and without a watcher.
+
+- `libs/myko/macros/src/setter.rs:183`: every generated setter reads with `ctx.exec_report(report)` and emits `..entity.as_ref().clone()`.
+- `libs/myko/macros/src/item.rs:572`: the generated delete of one row.
+- The generated delete of many rows uses `exec_query` and is not affected (read from code).
+
+## Suggested fix (not built)
+
+Generated setters and the single delete read with `exec_query_first` on the by-ids query, or another read of the store. Hand-written commands that decide by `exec_report` have the same fault. So consider making `exec_report` inside a command never older than the store.
+
+## Done when
+
+- The three cases are tests with a watched row and a held delivery, and pass.
+- Hand-written commands are covered, by the rule of `exec_report` or by documentation that names the read to use.gcreatedx2026-12-28T20:00:27.196719ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx 4312830ec2ea41ceba5d6455a3796f4aflabelsÅcbughprioritybP0iprojectIdx de9416570df4447d8687b0103b13ae27etitlexnGenerated setters and deletes act on a stale row: a second edit undoes the first, and a deleted row comes backjchangeTypecSEThitemTypedTaskicreatedAtx2026-12-28T20:00:27.197990Zbtxx$fd78adda-9c4f-4170-b5a4-83b7f2cae9f1hsourceIdgmalcolm
