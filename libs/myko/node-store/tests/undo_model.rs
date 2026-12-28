@@ -706,7 +706,9 @@ fn history(seed: u64, totals: &mut Totals, plain: bool) {
                 }
             }
             for k in &hand {
-                if post.contains_key(k) {
+                // One that it deleted can be there again as the server's.
+                let is_set = |row: &Arc<dyn AnyItem>| row.entity_type() == k.0 && *row.id() == *k.1;
+                if post.contains_key(k) && set.iter().any(is_set) {
                     lives
                         .entry(k.clone())
                         .or_default()
