@@ -49,7 +49,7 @@ use std::{
 };
 
 use myko::{
-    item::{SharedAt, TypeKind, goes_with, goes_with_others, type_kind},
+    item::{SharedAt, TypeKind, goes_with, goes_with_others, item_origin, type_kind},
     wire::{MEvent, MEventType},
 };
 use myko_entry::{Root, ThingId};
@@ -326,6 +326,24 @@ impl Looks<'_> {
         Places::is_closed(self.counts, under, ty)
     }
 
+    /// Refuses a row of a package that the owner of the root has given no
+    /// level there. The store's own thread would refuse it too, after the
+    /// server had the row.
+    fn or_unopened(&self, under: Under, ty: &str, id: &str) -> Result<(), String> {
+        let (Under::Thing(thing), Some(origin)) = (under, item_origin(ty)) else {
+            return Ok(());
+        };
+        if !self.counts.is_unopened(&Root::Thing(thing), origin.package) {
+            return Ok(());
+        }
+        Err(format!(
+            "{ty} {id} would be under a root that another principal owns, and its owner has not \
+             opened the root for the package {}. Only the owner does that, by a build that has \
+             the package",
+            origin.package
+        ))
+    }
+
     fn note(&mut self, row: RowKey, under: Under, event: &MEvent, parent: Option<Arc<str>>) {
         let waits = Waits {
             under,
@@ -352,6 +370,9 @@ impl Looks<'_> {
                 "{ty} {id} is under a root that another principal owns, and this store does not \
                  write under it. A grant to write {ty} there would let it"
             ));
+        }
+        if let Some(held) = held {
+            self.or_unopened(held, ty, id)?;
         }
         if event.change_type == MEventType::DEL {
             // A row that is not there has no root, and its removal says so
@@ -407,6 +428,7 @@ impl Looks<'_> {
                  there would let it"
             ));
         }
+        self.or_unopened(above, ty, id)?;
         if held.is_some_and(|held| held != above) {
             return Err(format!(
                 "{ty} {id} would move to {parent} {parent_id}, which is under another root. A \

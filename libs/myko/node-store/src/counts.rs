@@ -223,6 +223,10 @@ pub struct Counts {
     root_at: HashMap<Root, u32>,
     things: HashMap<ThingId, Thing>,
     granted: HashMap<ThingId, Granted>,
+    /// The packages of this build that have no level under a thing that
+    /// another principal owns and this store may write under. Only the
+    /// owner gives a package its level there.
+    unopened: HashMap<ThingId, HashSet<Arc<str>>>,
     /// Each type that an entry names, by its package and its name.
     types: HashMap<(Arc<str>, Arc<str>), u32>,
     named: Vec<Option<Known>>,
@@ -273,6 +277,7 @@ impl Counts {
             root_at: HashMap::from([(private, PRIVATE)]),
             things: HashMap::new(),
             granted: HashMap::new(),
+            unopened: HashMap::new(),
             types: HashMap::new(),
             named: Vec::new(),
             rows: HashMap::new(),
@@ -331,10 +336,19 @@ impl Counts {
 
     /// Notes what the statements under a thing of another principal let this
     /// store write there now. A grant on one subject is not counted.
-    pub fn grant(&mut self, thing: ThingId, scopes: &[Scope]) {
+    ///
+    /// `unopened` are the packages of this build that have no level under the
+    /// thing.
+    pub fn grant(&mut self, thing: ThingId, scopes: &[Scope], unopened: HashSet<Arc<str>>) {
         if scopes.is_empty() {
             self.granted.remove(&thing);
+            self.unopened.remove(&thing);
             return;
+        }
+        if unopened.is_empty() {
+            self.unopened.remove(&thing);
+        } else {
+            self.unopened.insert(thing, unopened);
         }
         let granted = if scopes.contains(&Scope::Root) {
             Granted::All
@@ -357,6 +371,16 @@ impl Counts {
             None => false,
         };
         self.writes_under(root) || matches!(root, Root::Thing(thing) if is_granted(thing))
+    }
+
+    /// Whether another principal owns the root and has given the package no
+    /// level there, so that this store cannot write a row of it there.
+    pub fn is_unopened(&self, root: &Root, package: &str) -> bool {
+        let Root::Thing(thing) = root else {
+            return false;
+        };
+        let unopened = self.unopened.get(thing);
+        unopened.is_some_and(|unopened| unopened.contains(package))
     }
 
     /// Whether the entry at `position` is a change of a row here.

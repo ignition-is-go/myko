@@ -372,6 +372,15 @@ fn a_write_grant_sends_the_holders_changes_back() {
     });
     let shown = same_row(&mut first, &mut second, "ConnectNote", "n1");
     assert_eq!(shown, note("n1", "p1", "changed at the second"));
+    // A type of a package that only the holder links: the owner did not
+    // open the project for it, and only the owner does that.
+    let light = json!({ "id": "h1", "projectId": "p1", "name": "of the second alone" });
+    let why = refusal(&mut second, "HouseLight", &light);
+    assert!(
+        why.contains("has not opened the root for the package"),
+        "{why}"
+    );
+    assert_eq!(second.row("HouseLight", "h1"), None);
     // A row that the holder makes, the root row itself, and a removal.
     second.set("ConnectNote", &note("n2", "p1", "made at the second"));
     second.set("ConnectProject", &project("p1", "renamed at the second"));

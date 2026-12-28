@@ -2995,7 +2995,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 counts.write().thing(*thing, ty, is_ours);
                 if !is_ours {
                     let scopes = write_scopes(hub.node(), root)?;
-                    counts.write().grant(*thing, &scopes);
+                    let unopened = unopened(hub.node(), root, packages.keys().copied());
+                    counts.write().grant(*thing, &scopes, unopened);
                 }
             }
         }
@@ -3032,6 +3033,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             counts: counts.clone(),
             touched: BTreeSet::new(),
             stated: false,
+            packages: packages.keys().copied().collect(),
         };
         counting.count(hub.node_mut())?;
         let history = opening.open(&opener.journal).map_err(StartError::History)?;
@@ -4259,9 +4261,11 @@ struct Counting {
     /// The rows that entries of other nodes changed since they were last
     /// taken, each with its root.
     touched: BTreeSet<(Root, TypeName, Arc<str>)>,
-    /// Whether a statement came since this was last asked. What a node may
-    /// read can be other after one.
+    /// Whether a statement or a decision about levels came since this was
+    /// last asked. What a node may read or write can be other after one.
     stated: bool,
+    /// The packages of this build.
+    packages: Vec<&'static str>,
 }
 
 impl Counting {
@@ -4293,7 +4297,8 @@ impl Counting {
             let root = Root::Thing(*thing);
             if node.owner_of(&root)? != Some(self.owner) {
                 let scopes = write_scopes(node, &root)?;
-                self.counts.write().grant(*thing, &scopes);
+                let unopened = unopened(node, &root, self.packages.iter().copied());
+                self.counts.write().grant(*thing, &scopes, unopened);
             }
         }
         Ok(())
@@ -4322,6 +4327,8 @@ impl Counting {
                 let mut counts = self.counts.write();
                 let said = counts.of_record(&record, (position, root, is_own));
                 if let Some(said) = said {
+                    // The owner of a root gave a package its level there.
+                    self.stated |= !is_own && &*said.ty.package == CONTROL;
                     if !is_own && let Some(row) = &said.id {
                         let row = (root, said.ty.plain(), Arc::clone(row));
                         self.touched.insert(row);
@@ -4376,6 +4383,21 @@ fn is_statement(record: &Record) -> bool {
         return false;
     };
     matches!(entry.open(), Ok(Opened::Content(Content::Statement(_))))
+}
+
+/// The packages among `packages` that have no level under the root.
+fn unopened<J: Journal, S: myko_entry::Signer>(
+    node: &Node<J, S>,
+    root: &Root,
+    packages: impl Iterator<Item = &'static str>,
+) -> HashSet<Arc<str>> {
+    let lacks = |package: &&str| {
+        matches!(
+            node.level(root, package),
+            myko_node::LevelReading::Unrecorded
+        )
+    };
+    packages.filter(lacks).map(Arc::from).collect()
 }
 
 fn unplaced(id: &EntryId) -> JournalError {
