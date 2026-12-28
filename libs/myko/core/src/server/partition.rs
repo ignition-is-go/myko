@@ -151,7 +151,7 @@ use crate::{
     core::item::{AnyItem, Eventable},
     graph::EdgeApplyMode,
     request::RequestContext,
-    store::StoreRegistry,
+    store::{StoreRegistry, transactions::AccessGate},
     wire::MEventType,
 };
 
@@ -845,6 +845,7 @@ impl Sequencer {
                 return;
             }
             if sequence.runner.is_some() {
+                AccessGate::assert_not_held("wait for the turn of a partition's queue");
                 self.turn.wait(&mut sequence);
                 continue;
             }
@@ -1031,7 +1032,16 @@ impl Partition {
         // write made from this partition's own wave is already in order. It
         // waits before it is admitted: a close waits for what is admitted, and
         // what this waits for can be a close.
-        self.catch_up();
+        //
+        // A write that holds the access gate waited before it took the gate,
+        // see `Partitions::catch_up`. What was sent here since then was sent
+        // beside this write, which goes ahead of it, as a write does that is
+        // made between this wait and the next line. A holder that began
+        // earlier goes ahead of what it sent here itself: the thread of this
+        // partition can want the gate to apply that.
+        if !AccessGate::held() {
+            self.catch_up();
+        }
         // Held until the write is applied: a close waits for it. A write made
         // on this partition's own domain derives from one it admitted, and
         // the close runs behind it.
@@ -1068,6 +1078,7 @@ impl Partition {
     /// Wait until every write admitted here before the call is applied.
     pub(crate) fn settle_all(&self) {
         StoreRegistry::assert_none_held("wait for a partition");
+        AccessGate::assert_not_held("wait for a partition");
         let sent = self.sent.load(Ordering::Acquire);
         self.domain.flush();
         self.applied.fetch_max(sent, Ordering::AcqRel);
@@ -1084,6 +1095,14 @@ impl Partition {
     /// Run queued jobs through `ticket`: now, or, from root's wave, behind it.
     fn settle(self: &Arc<Self>, ticket: u64) {
         StoreRegistry::assert_none_held("wait for a partition");
+        if AccessGate::held() {
+            // The job is queued, so it has its place. Running the queue can
+            // wait for this partition or for whoever runs it now, and either
+            // can want the gate.
+            let partition = Arc::clone(self);
+            AccessGate::after(move || partition.settle(ticket));
+            return;
+        }
         match Domain::propagating() {
             Some(wave) if wave != self.domain => {
                 let partition = Arc::clone(self);
@@ -2093,6 +2112,36 @@ impl Partitions {
         }
     }
 
+    /// Waits as [`Self::submit`] would for the partitions that `items` are
+    /// written to. A write that takes the access gate calls it first: under the
+    /// gate nothing waits for a partition.
+    pub(crate) fn catch_up(&self, items: &[Item]) {
+        // Each of these is applied behind what its partition was sent, or is
+        // already in order, and waits for nothing.
+        if AccessGate::held()
+            || SharedWrite::active()
+            || pending::capturing()
+            || Domain::propagating().is_some()
+        {
+            return;
+        }
+        let mut written = Vec::new();
+        for item in items {
+            match self.schema.routes.get(item.entity_type()) {
+                // The rest of the write follows its shared part.
+                None => return,
+                Some(Route::Keyed(key_of)) => {
+                    let partition = key_of(item.as_ref()).and_then(|key| self.get(&key));
+                    written.extend(partition);
+                }
+                Some(Route::Resolved { .. }) => {}
+            }
+        }
+        for partition in written {
+            partition.catch_up();
+        }
+    }
+
     /// Route one write.
     pub(crate) fn submit(
         &self,
@@ -2771,6 +2820,36 @@ mod tests {
             partition.queue(Box::new(|| ()));
         }));
         partition.settle_all();
+    }
+
+    /// The thread of a partition can want the gate, and so can whoever runs
+    /// the partition's queue. A holder waits for neither: what it queued runs
+    /// when it has given the gate back.
+    #[test]
+    fn a_thread_that_holds_the_access_gate_waits_for_no_partition() {
+        use std::sync::atomic::AtomicBool;
+
+        let root = root();
+        let partitions = root.partitions().expect("it has partitions");
+        let partition = partitions.open(PartitionKey::new("a"));
+        let gate = root.registry.access_gate();
+        let ran = Arc::new(AtomicBool::new(false));
+        gate.hold(true, false, || {
+            #[cfg(debug_assertions)]
+            {
+                let waits = || partition.settle_all();
+                assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(waits)).is_err());
+            }
+            let job = {
+                let ran = Arc::clone(&ran);
+                move || ran.store(true, Ordering::Release)
+            };
+            let ticket = partition.sequence(job);
+            // Nested, as a write is that a holder makes.
+            gate.hold(false, true, || partition.settle(ticket));
+            assert!(!ran.load(Ordering::Acquire));
+        });
+        assert!(ran.load(Ordering::Acquire));
     }
 
     /// A queued job runs on the thread of whoever comes next. What it writes

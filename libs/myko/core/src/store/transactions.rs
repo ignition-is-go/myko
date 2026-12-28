@@ -1,6 +1,6 @@
 //! Local coordination for conflict-checked history operations.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, PoisonError, RwLock, Weak,
@@ -12,6 +12,10 @@ use crate::server::{HistoryEntityKey, OperationProvenance};
 
 thread_local! {
     static HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// How many access gates this thread holds.
+    static GATES_HELD: Cell<usize> = const { Cell::new(0) };
+    /// What this thread does once it holds no access gate.
+    static PUT_OFF: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Default)]
@@ -93,10 +97,50 @@ impl Drop for Held {
     }
 }
 
+/// Counts an access gate among those this thread holds.
+struct GateHeld;
+impl GateHeld {
+    fn enter() -> Self {
+        GATES_HELD.set(GATES_HELD.get().saturating_add(1));
+        Self
+    }
+}
+impl Drop for GateHeld {
+    fn drop(&mut self) {
+        GATES_HELD.set(GATES_HELD.get().saturating_sub(1));
+    }
+}
+
+/// Runs what a thread put off while it held an access gate, once its first
+/// hold has ended. A hold that ends by a panic runs none of it.
+struct PutOff;
+impl Drop for PutOff {
+    fn drop(&mut self) {
+        let put_off = PUT_OFF.take();
+        if !std::thread::panicking() {
+            put_off.into_iter().for_each(|work| work());
+        }
+    }
+}
+
 /// Orders row write checks against every write that can change what they
 /// read, across root and every partition. A partition's own gate excludes
 /// only its own writes, and a check in one domain reads ancestry another
 /// domain writes.
+///
+/// # Who holds it waits for nobody
+///
+/// A thread that holds the gate waits for no other thread to get on: not for
+/// the thread of a partition, not for whoever delivers root's writes, not for
+/// the turn of a partition's queue. Each of them can make a write that wants
+/// the gate, and a holder that wants it alone keeps every new holder out, so
+/// one wait under the gate closes a ring. The holder takes only the locks
+/// that come after the gate in the one order of
+/// [`StoreRegistry::hold_rows`](super::StoreRegistry::hold_rows).
+///
+/// So a wait comes before the gate is taken or after it is given back:
+/// [`Self::after`] keeps it until then. [`Self::assert_not_held`] stands
+/// where the server waits.
 #[derive(Default)]
 pub struct AccessGate {
     gate: RwLock<()>,
@@ -109,23 +153,9 @@ impl AccessGate {
     ///
     /// The gate is let go before what `action` wrote is delivered: a write
     /// that the delivery makes on another thread wants the gate, and the
-    /// delivery waits for it.
+    /// delivery waits for it. What `action` gave to [`Self::after`] runs when
+    /// both are done.
     pub(crate) fn hold<T>(&self, exclusive: bool, shared: bool, action: impl FnOnce() -> T) -> T {
-        if !exclusive && !shared {
-            return action();
-        }
-        hyphae::batch(|| self.hold_through(exclusive, shared, action))
-    }
-
-    /// [`Self::hold`] for an `action` that must not run in a batch, since it
-    /// waits for a partition. What it writes can be delivered with the gate
-    /// held.
-    pub(crate) fn hold_through<T>(
-        &self,
-        exclusive: bool,
-        shared: bool,
-        action: impl FnOnce() -> T,
-    ) -> T {
         if !exclusive && !shared {
             return action();
         }
@@ -133,22 +163,52 @@ impl AccessGate {
         if HELD.with(|held| held.borrow().contains(&key)) {
             return action();
         }
-        let _write;
-        let _read;
-        if exclusive {
-            _write = self
-                .gate
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Declared before the batch, so it runs what was put off once the
+        // batch has closed.
+        let _put_off = (!Self::held()).then_some(PutOff);
+        hyphae::batch(|| {
+            let _write;
+            let _read;
+            if exclusive {
+                _write = self
+                    .gate
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            } else {
+                _read = self
+                    .gate
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            HELD.with(|held| held.borrow_mut().push(key));
+            let _held = (Held(key), GateHeld::enter());
+            action()
+        })
+    }
+
+    /// Whether the calling thread holds an access gate.
+    pub(crate) fn held() -> bool {
+        GATES_HELD.get() > 0
+    }
+
+    /// Runs `work`, which waits for another thread, once the calling thread
+    /// holds no access gate and has closed the batch of its hold. That is at
+    /// once when it holds none.
+    pub(crate) fn after(work: impl FnOnce() + 'static) {
+        if Self::held() {
+            PUT_OFF.with(|put_off| put_off.borrow_mut().push(Box::new(work)));
         } else {
-            _read = self
-                .gate
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            work();
         }
-        HELD.with(|held| held.borrow_mut().push(key));
-        let _held = Held(key);
-        action()
+    }
+
+    /// Stops a debug build that is about to do `what`, which waits for
+    /// another thread, while this thread holds an access gate.
+    pub(crate) fn assert_not_held(what: &str) {
+        debug_assert!(
+            !Self::held(),
+            "a thread that holds the access gate must not {what}"
+        );
     }
 }
 

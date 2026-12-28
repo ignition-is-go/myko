@@ -3114,15 +3114,14 @@ impl MykoServerContext {
                 self.submit_local(items, change, origin, mode)
             });
         };
-        let routed = items
-            .iter()
-            .any(|item| partitions.is_partitioned(item.entity_type()));
-        let submit = || partitions.submit(self, items, change, origin, mode);
-        if routed {
-            gate.hold_through(exclusive, shared, submit)
-        } else {
-            gate.hold(exclusive, shared, submit)
+        if exclusive || shared {
+            // Whoever holds the gate waits for no partition, so the wait of a
+            // write for the partition it goes to comes first.
+            partitions.catch_up(&items);
         }
+        gate.hold(exclusive, shared, || {
+            partitions.submit(self, items, change, origin, mode)
+        })
     }
 
     /// Whether a change of `items` can write other rows, by a relation or as
