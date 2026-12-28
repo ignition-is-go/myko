@@ -66,9 +66,12 @@ impl Walks {
             }) {
                 ids.extend(open.walks.keys());
             }
-            ids.iter()
+            let told = ids
+                .iter()
                 .filter_map(|id| open.walks.get(id)?.upgrade())
-                .collect()
+                .collect();
+            drop(open);
+            told
         };
         each_apart(told, |walk| walk.look_at_all());
     }
@@ -185,7 +188,7 @@ struct Walk<F> {
     walks: Arc<Walks>,
     me: u64,
     judged: Judged,
-    walk: F,
+    find: F,
     state: Mutex<State>,
 }
 
@@ -210,7 +213,7 @@ impl<F: Fn(&mut Walking<'_>) -> TraversalResult> Walk<F> {
             held: &mut state.held,
             left: HashSet::default(),
         };
-        let found = (self.walk)(&mut walking);
+        let found = (self.find)(&mut walking);
         let Walking { left, rows, .. } = walking;
         for ((_, watchers, me), (held, rows)) in
             self.judged.iter().zip(state.held.iter_mut().zip(rows))
@@ -323,7 +326,7 @@ pub fn open_walk(
             walks: walks.clone(),
             me,
             judged,
-            walk,
+            find: walk,
             state: Mutex::default(),
         }
     });

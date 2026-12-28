@@ -1,7 +1,7 @@
 //! `committed_history_event` of the node store tells of every change that is
 //! on disk, once and in the order of the history.
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 
@@ -92,7 +92,7 @@ fn commit_notices_come_once_and_in_order() {
         scope.spawn(move || {
             myko::hyphae::batch(|| {
                 opened.send(()).unwrap();
-                drop(ended.recv_timeout(LIMIT));
+                let _ = ended.recv_timeout(LIMIT);
             });
         });
         is_open.recv().unwrap();

@@ -4634,7 +4634,10 @@ where
     let registry = ctx.__registry().clone();
     let read = ctx.__request().read_access();
     let gate = crate::query::EdgeGate::new(E::ENTITY_NAME_STATIC, &read, &registry);
-    let types: Vec<_> = gate.iter().flat_map(|gate| gate.judged_types()).collect();
+    let types: Vec<_> = gate
+        .iter()
+        .flat_map(crate::query::EdgeGate::judged_types)
+        .collect();
     crate::query::open_walk(&registry, E::ENTITY_NAME_STATIC, &types, move |walking| {
         begin(&ctx)
             .and_then(|traversal| traversal.execute_internal(None, false, Some(walking)))
@@ -4763,9 +4766,11 @@ fn run_bounded_traversal(
         }
         if let Some(gate) = gate {
             let walking = walking.as_deref();
-            scratch.retain(|(edge_id, neighbor)| match walking {
-                Some(walking) => walking.allows(gate, edge_id, [&node, neighbor]),
-                None => gate.allows_ends(edge_id, &node, neighbor),
+            scratch.retain(|(edge_id, neighbor)| {
+                walking.map_or_else(
+                    || gate.allows_ends(edge_id, &node, neighbor),
+                    |walking| walking.allows(gate, edge_id, [&node, neighbor]),
+                )
             });
         }
         while let Some((edge_id, neighbor)) = scratch.pop() {

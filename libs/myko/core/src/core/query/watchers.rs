@@ -124,26 +124,26 @@ impl Answers {
 /// The answers that hold one row.
 #[derive(Default)]
 struct Holders {
-    of_moves: Answers,
-    of_places: Answers,
-    of_changes: Answers,
+    moves: Answers,
+    places: Answers,
+    changes: Answers,
 }
 
 impl Holders {
     const fn told(&mut self, what: Told) -> &mut Answers {
         match what {
-            Told::Moves => &mut self.of_moves,
-            Told::Places => &mut self.of_places,
-            Told::Changes => &mut self.of_changes,
+            Told::Moves => &mut self.moves,
+            Told::Places => &mut self.places,
+            Told::Changes => &mut self.changes,
         }
     }
 
     /// The answers that hear of `change`.
     fn for_each_told(&self, change: Change, mut each: impl FnMut(AnswerId)) {
         for (told, answers) in [
-            (Told::Moves, &self.of_moves),
-            (Told::Places, &self.of_places),
-            (Told::Changes, &self.of_changes),
+            (Told::Moves, &self.moves),
+            (Told::Places, &self.places),
+            (Told::Changes, &self.changes),
         ] {
             if told.hears(change) {
                 answers.for_each(&mut each);
@@ -152,7 +152,7 @@ impl Holders {
     }
 
     const fn is_empty(&self) -> bool {
-        self.of_moves.is_none() && self.of_places.is_none() && self.of_changes.is_none()
+        self.moves.is_none() && self.places.is_none() && self.changes.is_none()
     }
 }
 

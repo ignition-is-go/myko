@@ -102,7 +102,7 @@ fn on_teams(teams: &[usize]) -> Grants {
     teams.iter().map(|n| ("VrTeam", format!("t{n}"))).collect()
 }
 
-fn options(max_nodes: usize) -> TraversalReportOptions {
+const fn options(max_nodes: usize) -> TraversalReportOptions {
     TraversalReportOptions {
         direction: Direction::Both,
         max_depth: 3,
@@ -167,13 +167,14 @@ fn rows_read(kind: &str, answers: usize, write: impl Fn(&MykoServerContext)) -> 
     read.load(Ordering::SeqCst)
 }
 
+type Write = fn(&MykoServerContext);
+
 /// A new row, a row that nobody found, an edge between rows where nobody
 /// walked, and a new text for a row that is found and stays where it is. The
 /// number of open answers makes no difference to any of them.
 #[test]
 fn a_change_that_no_answer_rests_on_costs_none_of_them_anything() {
     let _alone = alone();
-    type Write = fn(&MykoServerContext);
     let writes: [(&str, Write); 4] = [
         ("a new row", |ctx| ctx.set(&doc(9000, 0, false)).unwrap()),
         ("a row that moves", |ctx| {

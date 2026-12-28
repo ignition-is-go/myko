@@ -811,9 +811,10 @@ pub(super) fn gate(
     out
 }
 
-/// `row` as the stores have it now, if the caller may read it there. For a
-/// one-shot read, which finds a row at one moment and judges it at another.
-/// `read` is resolved again when the policy moved meanwhile. For more than
+/// `row` as the stores have it now, if the caller may read it there.
+///
+/// For a one-shot read, which finds a row at one moment and judges it at
+/// another. `read` is resolved again when the policy moved meanwhile. For more than
 /// one row see [`readable_rows_now`].
 #[must_use]
 pub fn readable_now(

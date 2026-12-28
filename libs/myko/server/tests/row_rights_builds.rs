@@ -9,6 +9,7 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
     clippy::significant_drop_tightening
 )]
 
@@ -1190,11 +1191,12 @@ impl myko_auth::Authorizer for Falling {
     }
 }
 
+/// The policy that [`BrPolicyMoves`] moves, the stores it writes, how often it
+/// was built, and at which build the reader is limited.
+type Falls = (Arc<Falling>, MykoServerContext, u32, u32);
+
 thread_local! {
-    /// The policy that [`BrPolicyMoves`] moves, the stores it writes, how
-    /// often it was built, and at which build the reader is limited.
-    static FALLS: RefCell<Option<(Arc<Falling>, MykoServerContext, u32, u32)>> =
-        const { RefCell::new(None) };
+    static FALLS: RefCell<Option<Falls>> = const { RefCell::new(None) };
 }
 
 /// Every doc as the build finds it. It takes its store, then the policy moves.

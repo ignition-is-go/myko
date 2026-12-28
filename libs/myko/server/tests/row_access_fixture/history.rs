@@ -91,7 +91,7 @@ impl HistoryReplayProvider for MemoryHistory {
                     && id_of(&event.event.item) == Some(&*key.item_id)
             })
             .collect();
-        Ok(HistoryPage {
+        let page = HistoryPage {
             total_count: of_row.len(),
             events: of_row
                 .into_iter()
@@ -99,7 +99,9 @@ impl HistoryReplayProvider for MemoryHistory {
                 .take(window.limit)
                 .cloned()
                 .collect(),
-        })
+        };
+        drop(events);
+        Ok(page)
     }
 
     /// The rows as the last event of each has them. `until` is a row id.
