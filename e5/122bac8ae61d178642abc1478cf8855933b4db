@@ -1,0 +1,32 @@
+¶ditem©dbodyyù## What happens
+
+The server stops delivering for good. A thread holds a lock of ours while it closes a `hyphae::batch`. A wave of about 256 cells or more runs on the hyphae worker pool. The workers then need the same lock, and the thread waits for the workers.
+
+## When
+
+Measured at the default threshold on feat/federation at 616c7bccb:
+- one write batch of about 255 rows that one graph related answer lists while it opens
+- a write of one row that 300 open answers list, while one more answer opens
+
+## Evidence for main
+
+`main` at 3a8b76e8a: five of five applicable tests hung with the hyphae wave threshold set to 2 (related watch, window watch, edge writes, compute gate, partitions). `main` was not run at the default threshold. A sixth test failed for a mistake in its fixture and says nothing.
+
+Stacks at the default threshold with 300 rows, on feat/federation: four `hyphae-worker` threads wait in `RawMutex::lock_slow` under `install_related_target_subscription`. The building thread is in `run_parallel`, `drain`, `end_batch`, `graph_related_entity_watch_by`.
+
+## Since when (read from git)
+
+| Place | Commit | First version |
+| --- | --- | --- |
+| Related watch | e54e96b14 | 6.2.0 |
+| Compute gate | a647e8e94 | 4.7.1 |
+| Partitions | 4f6df4184 | 7.0.0 |
+
+## Fix
+
+The rule: hold no lock of ours while a hyphae batch drains. A fix of eight places is on feat/federation work (`fed-watch-deadlock`, continued on `fed-undo-gate`). It is not ready to copy: its first form made live edge counts end on a wrong value.
+
+## Done when
+
+- The five tests pass at threshold 2 and at the default threshold.
+- A live edge count and a graph window still end on the right value with many writers.gcreatedx2026-12-28T20:00:27.225926ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx 2bf73d7cb4ae433eb41d7220ba2bfeebflabelsÅcbughprioritybP0iprojectIdx de9416570df4447d8687b0103b13ae27etitlex]Server stops delivering when a lock is held over a hyphae batch and the wave runs on the pooljchangeTypecSEThitemTypedTaskicreatedAtx2026-12-28T20:00:27.226118Zbtxx$3d7c1b33-cc78-4528-a26d-2a1768616b30hsourceIdgmalcolm
