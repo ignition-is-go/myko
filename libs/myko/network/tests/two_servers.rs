@@ -106,6 +106,16 @@ impl Place {
         }
     }
 
+    /// The same program and data at another port, where no peer looks for it.
+    fn elsewhere(&self) -> Self {
+        Self {
+            program: self.program.clone(),
+            folder: self.folder.clone(),
+            port: free_port(),
+            key: self.key.clone(),
+        }
+    }
+
     /// How another node names this one in its settings.
     fn named(&self) -> String {
         format!("{}@127.0.0.1:{}", self.key, self.port)
@@ -871,6 +881,240 @@ fn a_removed_grant_stops_the_copying_and_hides_the_rows() {
     first.kill();
     second.kill();
     run.end();
+}
+
+/// What the health of a server says of the roots that it did not found
+/// and may read no more.
+fn withdrawn(server: &mut Server) -> Vec<Value> {
+    let health = server.health();
+    let roots = health.get("roots").and_then(Value::as_array).cloned();
+    let roots = roots.unwrap_or_default().into_iter();
+    roots
+        .filter(|root| root.get("withdrawn") == Some(&json!(true)))
+        .collect()
+}
+
+#[test]
+fn a_holder_that_was_away_learns_that_its_grant_is_gone() {
+    let run = Run::new("away");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+    let of_p1 = [
+        ("ConnectProject", "p1"),
+        ("ConnectNote", "n1"),
+        ("ConnectNote", "n2"),
+        ("ConnectNote", "n3"),
+        ("ConnectFile", "f1"),
+    ];
+
+    first.set("ConnectProject", &project("p1", "of the first"));
+    first.set("ConnectNote", &note("n1", "p1", "written at the first"));
+    first.set(
+        "ConnectFile",
+        &file("f1", Some("p1"), "a file of the project"),
+    );
+    first.ask(&give(&run.second, "p1", true, None));
+    second.until("the second may write", |second| {
+        let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("n2", "p1", "made at the second") });
+        second.row("ConnectFile", "f1").is_some() && second.try_ask(&ask).get("error").is_none()
+    });
+    first.until("the first shows what the second made", |first| {
+        first.row("ConnectNote", "n2").is_some()
+    });
+    assert_eq!(withdrawn(&mut second), Vec::<Value>::new());
+
+    // The access goes while the holder does not run.
+    second.kill();
+    first.ask(&take(&run.second, "p1", None));
+    first.set("ConnectNote", &note("n4", "p1", "made after the removal"));
+
+    // The holder runs where the owner does not find it. It knows of no
+    // removal, so it shows the rows and writes below the project.
+    let away = run.second.elsewhere();
+    let mut second = away.start(&[]);
+    assert!(second.row("ConnectNote", "n1").is_some());
+    second.set("ConnectNote", &note("n3", "p1", "made while away"));
+    second.set("ConnectNote", &note("n2", "p1", "changed while away"));
+    second.kill();
+
+    // It comes back and learns of the removal. It shows none of the rows,
+    // the ones that it wrote while away included.
+    let mut second = run.second.start(&[&run.first]);
+    second.until("the second shows nothing of the project", |second| {
+        of_p1.iter().all(|(ty, id)| second.row(ty, id).is_none())
+    });
+    let why = refusal(&mut second, "ConnectNote", &note("n5", "p1", "too late"));
+    assert!(
+        why.contains("another principal owns") || why.contains("no such row"),
+        "{why}"
+    );
+    // Its health names the root and what nobody took.
+    let mut health = Vec::new();
+    second.until("the health of the second names the removal", |second| {
+        health = withdrawn(second);
+        !health.is_empty()
+    });
+    let not_taken: Vec<_> = health.iter().map(|root| root.get("notTaken")).collect();
+    assert_eq!(
+        not_taken,
+        [Some(&json!(["ConnectNote n2", "ConnectNote n3"]))],
+        "{health:?}"
+    );
+
+    // Nothing comes later, and nobody takes what it wrote while away. A
+    // later root, which the second may read, shows that there was the time.
+    first.set(
+        "ConnectNote",
+        &note("n1", "p1", "changed after the removal"),
+    );
+    first.set("ConnectProject", &project("p2", "a later one"));
+    first.set("ConnectNote", &note("m1", "p2", "of the later one"));
+    first.ask(&give(&run.second, "p2", true, None));
+    second.until("the second writes below the later project", |second| {
+        let ask = json!({ "do": "set", "type": "ConnectNote", "row": note("m2", "p2", "made at the second") });
+        second.row("ConnectNote", "m1").is_some() && second.try_ask(&ask).get("error").is_none()
+    });
+    first.until("the first shows what the second made later", |first| {
+        first.row("ConnectNote", "m2").is_some()
+    });
+    assert_eq!(
+        second.rows("ConnectNote"),
+        vec![
+            note("m1", "p2", "of the later one"),
+            note("m2", "p2", "made at the second"),
+        ]
+    );
+    assert_eq!(first.row("ConnectNote", "n3"), None);
+    assert_eq!(
+        first.row("ConnectNote", "n2"),
+        Some(note("n2", "p1", "made at the second"))
+    );
+
+    // The removal is known after another start as well.
+    second.kill();
+    let mut second = run.second.start(&[&run.first]);
+    second.until("the second shows the later project again", |second| {
+        second.row("ConnectNote", "m2").is_some()
+    });
+    assert!(of_p1.iter().all(|(ty, id)| second.row(ty, id).is_none()));
+    second.until("the health names the removal after a start", |second| {
+        withdrawn(second).len() == 1
+    });
+    assert_eq!(not_stored(&run.first), Vec::<String>::new());
+}
+
+#[test]
+fn a_grant_for_one_type_goes_while_the_one_for_another_stays() {
+    let run = Run::new("one-type");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+
+    first.set("ConnectProject", &project("p1", "of the first"));
+    first.set("ConnectNote", &note("n1", "p1", "written at the first"));
+    first.set(
+        "ConnectFile",
+        &file("f1", Some("p1"), "a file of the project"),
+    );
+    first.ask(&give(&run.second, "p1", false, Some("ConnectProject")));
+    first.ask(&give(&run.second, "p1", true, Some("ConnectNote")));
+    first.ask(&give(&run.second, "p1", true, Some("ConnectFile")));
+    second.until("the second writes a note and a file", |second| {
+        let note = json!({ "do": "set", "type": "ConnectNote", "row": note("n2", "p1", "made at the second") });
+        let file = json!({ "do": "set", "type": "ConnectFile", "row": file("f2", Some("p1"), "made at the second") });
+        second.row("ConnectNote", "n1").is_some()
+            && second.row("ConnectFile", "f1").is_some()
+            && second.try_ask(&note).get("error").is_none()
+            && second.try_ask(&file).get("error").is_none()
+    });
+    first.until("the first shows both", |first| {
+        first.row("ConnectNote", "n2").is_some() && first.row("ConnectFile", "f2").is_some()
+    });
+
+    // The grant for the notes goes. The holder shows no note and writes
+    // none. The files are as before.
+    first.ask(&take(&run.second, "p1", Some("ConnectNote")));
+    second.until("the second shows no note", |second| {
+        second.rows("ConnectNote").is_empty()
+    });
+    let why = refusal(&mut second, "ConnectNote", &note("n3", "p1", "too late"));
+    assert!(
+        why.contains("another principal owns") || why.contains("no such row"),
+        "{why}"
+    );
+    assert_eq!(second.rows("ConnectFile").len(), 2);
+    assert_eq!(withdrawn(&mut second), Vec::<Value>::new());
+
+    // A file still goes both ways, and no change of a note reaches the holder.
+    first.set(
+        "ConnectNote",
+        &note("n1", "p1", "changed after the removal"),
+    );
+    first.set(
+        "ConnectFile",
+        &file("f1", Some("p1"), "changed after the removal"),
+    );
+    second.until("the second shows the changed file", |second| {
+        second.row("ConnectFile", "f1") == Some(file("f1", Some("p1"), "changed after the removal"))
+    });
+    second.set(
+        "ConnectFile",
+        &file("f3", Some("p1"), "made after the removal"),
+    );
+    first.until("the first shows the later file of the second", |first| {
+        first.row("ConnectFile", "f3").is_some()
+    });
+    assert_eq!(second.rows("ConnectNote"), Vec::<Value>::new());
+    assert_eq!(first.rows("ConnectNote").len(), 2);
+    assert_eq!(first.row("ConnectNote", "n3"), None);
+    assert_eq!(not_stored(&run.first), Vec::<String>::new());
+    assert_eq!(not_stored(&run.second), Vec::<String>::new());
+}
+
+#[test]
+fn a_read_grant_over_a_write_grant_takes_the_writing_away() {
+    let run = Run::new("read-over-write");
+    let mut first = run.first.start(&[&run.second]);
+    let mut second = run.second.start(&[&run.first]);
+    let may_write = |second: &mut Server, id: &str| {
+        let ask = json!({ "do": "set", "type": "ConnectNote", "row": note(id, "p1", "made at the second") });
+        second.try_ask(&ask).get("error").is_none()
+    };
+
+    first.set("ConnectProject", &project("p1", "of the first"));
+    first.set("ConnectNote", &note("n1", "p1", "written at the first"));
+    first.ask(&give(&run.second, "p1", true, None));
+    second.until("the second may write", |second| {
+        second.row("ConnectNote", "n1").is_some() && may_write(second, "n2")
+    });
+    first.until("the first shows what the second made", |first| {
+        first.row("ConnectNote", "n2").is_some()
+    });
+
+    // A holder has one grant for a scope, and the later one counts. The
+    // holder reads on and writes no more.
+    // The command is answered when the holder has stopped, so its next
+    // write is refused at once.
+    first.ask(&give(&run.second, "p1", false, None));
+    let why = refusal(&mut second, "ConnectNote", &note("n3", "p1", "too late"));
+    assert!(why.contains("another principal owns"), "{why}");
+    first.set("ConnectNote", &note("n1", "p1", "changed after the change"));
+    second.until("the second still reads", |second| {
+        second.row("ConnectNote", "n1") == Some(note("n1", "p1", "changed after the change"))
+    });
+    assert_eq!(second.row("ConnectNote", "n3"), None);
+    assert_eq!(first.row("ConnectNote", "n3"), None);
+    assert_eq!(second.rows("ConnectNote").len(), 2);
+
+    // A write grant over the read grant gives the writing back.
+    first.ask(&give(&run.second, "p1", true, None));
+    second.until("the second may write again", |second| {
+        may_write(second, "n4")
+    });
+    first.until("the first shows what the second made then", |first| {
+        first.row("ConnectNote", "n4").is_some()
+    });
+    assert_eq!(not_stored(&run.first), Vec::<String>::new());
+    assert_eq!(not_stored(&run.second), Vec::<String>::new());
 }
 
 #[test]

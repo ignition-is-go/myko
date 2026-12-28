@@ -1,4 +1,4 @@
-//! What nodes let each other read, said over the hub.
+//! What nodes let each other read and write, said over the hub.
 //!
 //! A node copies a root that it did not found only when it asks for it, and
 //! it can only ask for one that it knows of. So each node tells each peer of
@@ -7,8 +7,25 @@
 //! hears it asks for exactly those parts and shows them, and stops when a
 //! later word leaves a root out.
 //!
+//! The word also says what the peer may write under each root. A node
+//! writes under a root of somebody else only what both the statements that
+//! it holds and the last word of a peer let it write. That is how the owner
+//! of a root stops a holder before it takes a right to write away: it asks
+//! the holder to take a word without that right, the holder answers with the
+//! last entry that it wrote under the root, and the owner writes the removal
+//! once it has that entry. So nothing that the holder was answered for is cut
+//! by the removal. A holder that does not answer in time is cut as it is.
+//!
+//! A node also tells a peer of the roots that the peer might read once and
+//! may read nothing of now. The hub tells such a peer nothing of a root, so
+//! this is how a node that was away learns that its access is gone. With each
+//! such root goes the number of the last entry of the peer's own chain there
+//! that the teller took, so that the peer knows what it wrote in vain. A peer
+//! is told of no root that no statement ever let it read.
+//!
 //! What is said is a hint and no right. A node that asks for more than the
-//! statements let it read is given nothing by the node it asks.
+//! statements let it read is given nothing by the node it asks, and what a
+//! node writes without a grant is accepted by nobody.
 
 use std::{
     cell::RefCell,
@@ -16,36 +33,91 @@ use std::{
     rc::Rc,
 };
 
-use myko_entry::{Malformed, Part, PublicKey, Reader, Root, Scope, Signer, TypeName, Writer};
+use myko_entry::{
+    ChainId, EntryId, Malformed, NodeId, Part, PublicKey, Reader, Root, Scope, Sequence, Signer,
+    Subject, TypeName, Writer,
+};
 use myko_journal::{Journal, JournalError};
-use myko_node::Node;
+use myko_node::{HeadReading, Node, Verdict};
 use myko_peer::{About, Hub, Limit};
 
 /// The kind of the message, as the hub names kinds.
 pub const KIND: &str = "myko/roots/1";
 
+/// The kind of the answer to an ask of that kind.
+const HEADS: &str = "myko/roots-heads/1";
+
 /// What one node lets another read: the parts of each root.
 pub type Offer = BTreeMap<Root, BTreeSet<Part>>;
 
-/// The bytes of an offer. A part that names one subject is left out, since
-/// nobody is given a root for one row yet.
-pub fn encode(offer: &Offer) -> Vec<u8> {
+/// What one node says to another of what that one may read and write.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Word {
+    pub offer: Offer,
+    /// What the peer may write under the roots of the offer. A root that is
+    /// not here is one that it may write nothing under.
+    pub writes: BTreeMap<Root, Vec<Scope>>,
+    /// The roots that the peer might read once and may read nothing of now.
+    /// With each goes the number of the last entry of the peer's own chain
+    /// under the root that the teller took, and 0 when it took none.
+    pub gone: BTreeMap<Root, u64>,
+    /// The roots that the answer is to name the last entry for that the peer
+    /// wrote there.
+    pub heads: BTreeSet<Root>,
+}
+
+fn write_scope(writer: &mut Writer, scope: &Scope) {
+    match scope {
+        Scope::Type(ty) => {
+            writer.tag(2).text(&ty.package).text(&ty.name);
+        }
+        _ => {
+            writer.tag(1);
+        }
+    }
+}
+
+fn read_scope(reader: &mut Reader<'_>) -> Result<Option<Scope>, Malformed> {
+    Ok(match reader.tag("the part")? {
+        0 => None,
+        1 => Some(Scope::Root),
+        2 => {
+            let package = reader.text("the package")?;
+            let name = reader.text("the type")?;
+            Some(Scope::Type(TypeName::new(package, name, 0)))
+        }
+        tag => return Err(Malformed::UnknownTag { what: "part", tag }),
+    })
+}
+
+/// The bytes of a word. A part or a scope that names one subject is left out,
+/// since nobody is given a root for one row yet.
+pub fn encode(word: &Word) -> Vec<u8> {
     let mut writer = Writer::new(KIND);
-    let roots: Vec<_> = offer.iter().collect();
+    let roots: Vec<_> = word.offer.iter().collect();
     writer.list(&roots, |writer, (root, parts)| {
         writer.text(&root.to_string());
         let parts: Vec<_> = parts.iter().filter(|part| is_sent(part)).collect();
         writer.list(&parts, |writer, part| match part {
-            Part::Of(Scope::Type(ty)) => {
-                writer.tag(2).text(&ty.package).text(&ty.name);
-            }
-            Part::Of(Scope::Root) => {
-                writer.tag(1);
-            }
+            Part::Of(scope) => write_scope(writer, scope),
             _ => {
                 writer.tag(0);
             }
         });
+    });
+    let writes: Vec<_> = word.writes.iter().collect();
+    writer.list(&writes, |writer, (root, scopes)| {
+        writer.text(&root.to_string());
+        let scopes: Vec<_> = scopes.iter().filter(|scope| is_told(scope)).collect();
+        writer.list(&scopes, |writer, scope| write_scope(writer, scope));
+    });
+    let gone: Vec<_> = word.gone.iter().collect();
+    writer.list(&gone, |writer, (root, taken)| {
+        writer.text(&root.to_string()).u64(**taken);
+    });
+    let heads: Vec<_> = word.heads.iter().collect();
+    writer.list(&heads, |writer, root| {
+        writer.text(&root.to_string());
     });
     writer.finish()
 }
@@ -54,31 +126,67 @@ const fn is_sent(part: &Part) -> bool {
     matches!(part, Part::All | Part::Of(Scope::Root | Scope::Type(_)))
 }
 
+const fn is_told(scope: &Scope) -> bool {
+    matches!(scope, Scope::Root | Scope::Type(_))
+}
+
 /// Reads what [`encode`] wrote.
 ///
 /// # Errors
 ///
 /// Refuses bytes in any other form.
-pub fn decode(bytes: &[u8]) -> Result<Offer, Malformed> {
+pub fn decode(bytes: &[u8]) -> Result<Word, Malformed> {
     let mut reader = Reader::new(bytes, KIND)?;
-    let roots = reader.list("the roots", |reader| {
-        let root = Root::parse(reader.text("the root")?)?;
+    let root = |reader: &mut Reader<'_>| Root::parse(reader.text("the root")?);
+    let offer = reader.list("the roots", |reader| {
+        let root = root(reader)?;
         let parts = reader.list("the parts", |reader| {
-            Ok(match reader.tag("the part")? {
-                0 => Part::All,
-                1 => Part::Of(Scope::Root),
-                2 => {
-                    let package = reader.text("the package")?;
-                    let name = reader.text("the type")?;
-                    Part::Of(Scope::Type(TypeName::new(package, name, 0)))
-                }
-                tag => return Err(Malformed::UnknownTag { what: "part", tag }),
-            })
+            Ok(read_scope(reader)?.map_or(Part::All, Part::Of))
         })?;
         Ok((root, parts.into_iter().collect()))
     })?;
+    let writes = reader.list("what may be written", |reader| {
+        let root = root(reader)?;
+        let scopes = reader.list("the scopes", read_scope)?;
+        Ok((root, scopes.into_iter().flatten().collect()))
+    })?;
+    let gone = reader.list("the roots that are gone", |reader| {
+        Ok((root(reader)?, reader.u64("the last entry taken")?))
+    })?;
+    let heads = reader.list("the roots to answer for", root)?;
     reader.finish()?;
-    Ok(roots.into_iter().collect())
+    Ok(Word {
+        offer: offer.into_iter().collect(),
+        writes: writes.into_iter().collect(),
+        gone: gone.into_iter().collect(),
+        heads: heads.into_iter().collect(),
+    })
+}
+
+/// The bytes of an answer: the number of the last entry that the node wrote
+/// under each root that the word asked for, and 0 for none.
+fn encode_heads(heads: &BTreeMap<Root, u64>) -> Vec<u8> {
+    let mut writer = Writer::new(HEADS);
+    let heads: Vec<_> = heads.iter().collect();
+    writer.list(&heads, |writer, (root, number)| {
+        writer.text(&root.to_string()).u64(**number);
+    });
+    writer.finish()
+}
+
+/// Reads the answer to a word.
+///
+/// # Errors
+///
+/// Refuses bytes in any other form.
+pub fn decode_heads(bytes: &[u8]) -> Result<BTreeMap<Root, u64>, Malformed> {
+    let mut reader = Reader::new(bytes, HEADS)?;
+    let heads = reader.list("the roots", |reader| {
+        let root = Root::parse(reader.text("the root")?)?;
+        Ok((root, reader.u64("the last entry")?))
+    })?;
+    reader.finish()?;
+    Ok(heads.into_iter().collect())
 }
 
 /// Whether one of `parts` holds the rows of `ty`.
@@ -90,10 +198,19 @@ pub fn covers<'a>(parts: impl IntoIterator<Item = &'a Part>, ty: &TypeName) -> b
     })
 }
 
+/// Whether `told` lets a node write all that `scope` covers.
+pub fn lets(told: &[Scope], scope: &Scope) -> bool {
+    told.iter().any(|told| match (told, scope) {
+        (Scope::Root, _) => true,
+        (Scope::Type(one), Scope::Type(two)) => one.is_same_type(two),
+        _ => false,
+    })
+}
+
 /// What peers said, as the handler in the hub hears it.
 #[derive(Default)]
 struct Heard {
-    by: BTreeMap<PublicKey, Offer>,
+    by: BTreeMap<PublicKey, Word>,
     /// The peers that said something since it was last followed.
     fresh: BTreeSet<PublicKey>,
 }
@@ -106,12 +223,26 @@ pub struct Followed {
     pub changed: BTreeSet<Root>,
     /// Roots that are no longer copied. Nothing of them is to be shown.
     pub dropped: BTreeSet<Root>,
+    /// Whether peers say something else than before of what this node may
+    /// write, or of the roots that are gone.
+    pub is_told: bool,
 }
 
 impl Followed {
+    /// Whether nothing is to be shown otherwise than before.
     pub fn is_empty(&self) -> bool {
         self.changed.is_empty() && self.dropped.is_empty()
     }
+}
+
+/// What a peer is told less than the statements say, until the statement
+/// that takes it away is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parted {
+    /// The root is not offered.
+    Reading,
+    /// These grants are not counted among those that let the peer write.
+    Writing(BTreeSet<EntryId>),
 }
 
 /// Both directions of the word between this node and its peers.
@@ -119,15 +250,19 @@ impl Followed {
 pub struct Offers {
     heard: Rc<RefCell<Heard>>,
     /// What each peer was told last, while it is connected.
-    told: BTreeMap<PublicKey, Offer>,
+    told: BTreeMap<PublicKey, Word>,
+    /// The roots that their owners let this node read no more, as peers said,
+    /// each with the last entry of this node's chain there that was taken.
+    gone: BTreeMap<Root, u64>,
+    /// What peers let this node write, as it was when their word was last
+    /// followed.
+    writes: BTreeMap<Root, Vec<Scope>>,
     /// What each peer is asked about.
     about: BTreeMap<PublicKey, BTreeSet<Root>>,
     /// Whether what peers may read can have changed since they were told.
     is_due: bool,
-    /// The roots that a peer is told of no more, though it may still read
-    /// them: the statement that ends that is written once the peer has
-    /// heard.
-    parting: BTreeMap<PublicKey, BTreeSet<Root>>,
+    /// What a peer is told less than it may still do, see [`Parted`].
+    parting: BTreeMap<PublicKey, BTreeMap<Root, Parted>>,
 }
 
 impl Offers {
@@ -138,19 +273,64 @@ impl Offers {
         hub.on(
             KIND,
             Limit::NONE,
-            Box::new(move |_, peer, body| {
+            Box::new(move |node, peer, body| {
                 // What does not read is no word. The peer is not cut for it.
-                if let Ok(offer) = decode(body) {
-                    let mut heard = heard.borrow_mut();
-                    heard.by.insert(*peer, offer);
-                    heard.fresh.insert(*peer);
+                let Ok(word) = decode(body) else {
+                    return Ok(Vec::new());
+                };
+                // The word counts from here on, so nothing that this node
+                // writes later under these roots is beyond what it answers.
+                let key = node.key();
+                let mut heads = BTreeMap::new();
+                for root in &word.heads {
+                    heads.insert(*root, last_of(node, &ChainId::of(&key, root))?);
                 }
-                Ok(Vec::new())
+                let mut heard = heard.borrow_mut();
+                heard.by.insert(*peer, word);
+                heard.fresh.insert(*peer);
+                Ok(encode_heads(&heads))
             }),
         );
         // A new hub has no connection, so every peer is told again.
         self.told.clear();
         self.is_due = true;
+    }
+
+    /// The roots that their owners let this node read no more, as peers of
+    /// the settings said since this process began. With each is the number of
+    /// the last entry of this node's chain there that the owner's node took.
+    #[must_use]
+    pub const fn gone(&self) -> &BTreeMap<Root, u64> {
+        &self.gone
+    }
+
+    /// What the peers of the settings let this node write under each root
+    /// that one of them offers, as it was when their word was last followed.
+    #[must_use]
+    pub const fn writes(&self) -> &BTreeMap<Root, Vec<Scope>> {
+        &self.writes
+    }
+
+    /// Whether the last word of the peers lets this node write `subject` of
+    /// `ty` under `root`. It does while no peer of the settings offers the
+    /// root: the statements alone say it then.
+    pub fn lets_write<J: Journal, S: Signer>(
+        &self,
+        hub: &Hub<J, S>,
+        root: &Root,
+        ty: &TypeName,
+        subject: &Subject,
+    ) -> bool {
+        let heard = self.heard.borrow();
+        let words = heard.by.iter().filter(|(peer, _)| hub.is_named(peer));
+        let mut offering = words
+            .filter(|(_, word)| word.offer.contains_key(root))
+            .peekable();
+        offering.peek().is_none()
+            || offering.any(|(_, word)| {
+                let told = word.writes.get(root).into_iter().flatten();
+                told.into_iter().any(|scope| scope.covers(ty, subject))
+            })
     }
 
     /// Notes that what a peer may read can be other now: a statement was
@@ -164,32 +344,55 @@ impl Offers {
         self.told.remove(peer);
     }
 
-    /// What a peer is told that it may read now.
-    fn offer_for<J: Journal, S: Signer>(
+    /// What a peer is told that it may read and write now, and what no more.
+    fn word_for<J: Journal, S: Signer>(
         &self,
         hub: &Hub<J, S>,
         peer: &PublicKey,
-    ) -> Result<Offer, JournalError> {
+    ) -> Result<Word, JournalError> {
         let parting = self.parting.get(peer);
-        let mut offer = Offer::new();
-        for root in hub.node().roots()?.into_iter().filter(is_thing) {
-            if parting.is_some_and(|parting| parting.contains(&root)) {
+        let holder = NodeId::of_first_key(peer);
+        let node = hub.node();
+        let mut word = Word::default();
+        for root in node.roots()?.into_iter().filter(is_thing) {
+            let parted = parting.and_then(|parting| parting.get(&root));
+            if parted.is_some() {
+                word.heads.insert(root);
+            }
+            if parted == Some(&Parted::Reading) {
                 continue;
             }
-            let parts: BTreeSet<_> = hub.node().readable(&root, peer)?.into_iter().collect();
+            let parts: BTreeSet<_> = node.readable(&root, peer)?.into_iter().collect();
             if parts.iter().any(is_sent) {
-                offer.insert(root, parts);
+                word.offer.insert(root, parts);
+                let grants = node.write_grants_of(&root, &holder)?.into_iter();
+                let mut scopes: Vec<_> = grants
+                    .filter(
+                        |(id, _)| !matches!(parted, Some(Parted::Writing(ids)) if ids.contains(id)),
+                    )
+                    .map(|(_, scope)| scope)
+                    .filter(is_told)
+                    .collect();
+                scopes.dedup();
+                if !scopes.is_empty() {
+                    word.writes.insert(root, scopes);
+                }
+            } else if parts.is_empty() && node.is_withdrawn(&root, peer)? {
+                word.gone.insert(root, taken(node, &root, peer)?);
             }
         }
-        Ok(offer)
+        Ok(word)
     }
 
-    /// Asks a peer to take the word that it may read `root` no more, before
-    /// the statement that ends it is written. A hub cuts a peer that may read
-    /// nothing and tells it nothing, so this is the last that the peer hears
-    /// of the root. Gives the number of the ask, whose answer says that the
-    /// peer heard, and `None` when the peer is not connected or takes no ask
-    /// now.
+    /// Asks a peer to take a word that leaves out what `parted` names of
+    /// `root`, before the statement that takes it away is written. Gives the
+    /// number of the ask, whose answer names the last entry that the peer
+    /// wrote under the root, and `None` when the peer is not connected or
+    /// takes no ask now.
+    ///
+    /// A hub cuts a peer that may read nothing, so for the last grant this is
+    /// what tells the peer at once. One that is not reached hears it when it
+    /// connects again.
     ///
     /// # Errors
     ///
@@ -199,15 +402,16 @@ impl Offers {
         hub: &mut Hub<J, S>,
         peer: &PublicKey,
         root: Root,
+        parted: Parted,
     ) -> Result<Option<u64>, JournalError> {
         if !hub.is_named(peer) {
             return Ok(None);
         }
-        self.parting.entry(*peer).or_default().insert(root);
-        let offer = self.offer_for(hub, peer)?;
-        let ask = hub.ask(peer, KIND, encode(&offer));
+        self.parting.entry(*peer).or_default().insert(root, parted);
+        let word = self.word_for(hub, peer)?;
+        let ask = hub.ask(peer, KIND, encode(&word));
         if ask.is_some() {
-            self.told.insert(*peer, offer);
+            self.told.insert(*peer, word);
         } else {
             self.parted(peer, &root);
         }
@@ -215,7 +419,7 @@ impl Offers {
     }
 
     /// Notes that the statement was written, or will not be. From now on
-    /// what the node holds says whether the peer may read the root.
+    /// what the node holds says what the peer may do under the root.
     pub fn parted(&mut self, peer: &PublicKey, root: &Root) {
         if let Some(parting) = self.parting.get_mut(peer) {
             parting.remove(root);
@@ -226,8 +430,8 @@ impl Offers {
         self.is_due = true;
     }
 
-    /// Tells each connected peer of the settings what it may read, when that
-    /// is other than what it was told.
+    /// Tells each connected peer of the settings what it may read and write,
+    /// when that is other than what it was told.
     ///
     /// # Errors
     ///
@@ -241,12 +445,12 @@ impl Offers {
             return Ok(());
         }
         for peer in peers {
-            let offer = self.offer_for(hub, &peer)?;
-            if self.told.get(&peer) == Some(&offer) {
+            let word = self.word_for(hub, &peer)?;
+            if self.told.get(&peer) == Some(&word) {
                 continue;
             }
-            if hub.tell(&peer, KIND, encode(&offer)) {
-                self.told.insert(peer, offer);
+            if hub.tell(&peer, KIND, encode(&word)) {
+                self.told.insert(peer, word);
             } else {
                 // The peer takes no word now. The next round tries again.
                 self.is_due = true;
@@ -280,16 +484,37 @@ impl Offers {
             .filter(|(peer, _)| hub.is_named(peer))
             .collect();
         let mut offered: Offer = Offer::new();
-        for offer in said.values() {
-            for (root, parts) in *offer {
+        let mut writes: BTreeMap<Root, Vec<Scope>> = BTreeMap::new();
+        for word in said.values() {
+            for (root, parts) in &word.offer {
                 if is_thing(root) && !founded(hub.node(), root)? {
                     offered
                         .entry(*root)
                         .or_default()
                         .extend(parts.iter().cloned());
+                    let told = word.writes.get(root).into_iter().flatten().cloned();
+                    writes.entry(*root).or_default().extend(told);
                 }
             }
         }
+        // A root that one peer offers is not gone, whatever another says, and
+        // only a node of the owner is heard on it.
+        let mut gone = BTreeMap::new();
+        for (peer, word) in &said {
+            for (root, taken) in &word.gone {
+                if is_thing(root)
+                    && !offered.contains_key(root)
+                    && !founded(hub.node(), root)?
+                    && hub.node().readable(root, peer)?.contains(&Part::All)
+                {
+                    let most = gone.entry(*root).or_insert(*taken);
+                    *most = (*most).max(*taken);
+                }
+            }
+        }
+        followed.is_told = self.gone != gone || self.writes != writes;
+        self.gone = gone;
+        self.writes = writes;
         for peer in fresh.iter().filter(|peer| said.contains_key(peer)) {
             // What a peer offered before and leaves out now. After a start
             // that is every root whose owner the peer speaks for.
@@ -317,8 +542,8 @@ impl Offers {
                 followed.changed.insert(*root);
             }
         }
-        for (peer, offer) in said {
-            let roots: BTreeSet<Root> = offer.keys().copied().filter(is_thing).collect();
+        for (peer, word) in said {
+            let roots: BTreeSet<Root> = word.offer.keys().copied().filter(is_thing).collect();
             if self.about.get(peer) != Some(&roots) {
                 hub.name(*peer, About::Roots(roots.clone()));
                 self.about.insert(*peer, roots);
@@ -326,6 +551,39 @@ impl Offers {
         }
         Ok(followed)
     }
+}
+
+/// The number of the last entry of a chain that this node holds, and 0 when
+/// it holds none.
+pub fn last_of<J: Journal, S: Signer>(
+    node: &Node<J, S>,
+    chain: &ChainId,
+) -> Result<u64, JournalError> {
+    Ok(match node.head(chain)? {
+        HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => head.number.get(),
+        HeadReading::Unknown | HeadReading::Forked(_) => 0,
+    })
+}
+
+/// The number of the last entry of the peer's chain under the root that this
+/// node accepted. 0 when it accepted none.
+fn taken<J: Journal, S: Signer>(
+    node: &Node<J, S>,
+    root: &Root,
+    peer: &PublicKey,
+) -> Result<u64, JournalError> {
+    let chain = ChainId::of(peer, root);
+    let mut next = node.journal().top(&chain)?;
+    while let Some(number) = next {
+        for record in node.journal().at(&chain, number)? {
+            let standing = node.standing_of(&record.header().id())?;
+            if standing.is_some_and(|standing| standing.verdict == Verdict::Accepted) {
+                return Ok(number.get());
+            }
+        }
+        next = number.get().checked_sub(1).and_then(Sequence::new);
+    }
+    Ok(0)
 }
 
 const fn is_thing(root: &Root) -> bool {
@@ -341,11 +599,11 @@ fn founded<J: Journal, S: Signer>(node: &Node<J, S>, root: &Root) -> Result<bool
 #[cfg(test)]
 #[allow(clippy::panic_in_result_fn)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use myko_entry::{Malformed, NodeId, Part, PublicKey, Root, Scope, TypeName};
 
-    use super::{Offer, covers, decode, encode};
+    use super::{Offer, Word, covers, decode, decode_heads, encode, encode_heads};
 
     #[test]
     fn an_offer_reads_as_it_was_written() -> Result<(), Malformed> {
@@ -357,9 +615,23 @@ mod tests {
             root,
             BTreeSet::from([Part::Of(Scope::Root), Part::Of(Scope::Type(ty.clone()))]),
         );
-        assert_eq!(decode(&encode(&offer))?, offer);
-        assert!(covers(offer.values().flatten(), &ty));
+        let mut word = Word {
+            offer,
+            ..Word::default()
+        };
+        assert_eq!(decode(&encode(&word))?, word);
+        assert!(covers(word.offer.values().flatten(), &ty));
         assert!(decode(b"no offer").is_err());
+
+        // What may be written, what is gone and what is asked go with it.
+        let other = NodeId::of_first_key(&PublicKey::Ed25519([8; 32])).to_string();
+        let other = Root::parse(&other.replacen("node", "thing", 1))?;
+        word.writes.insert(root, vec![Scope::Root, Scope::Type(ty)]);
+        word.gone.insert(other, 7);
+        word.heads.insert(other);
+        assert_eq!(decode(&encode(&word))?, word);
+        let heads = BTreeMap::from([(root, 3), (other, 0)]);
+        assert_eq!(decode_heads(&encode_heads(&heads))?, heads);
         Ok(())
     }
 

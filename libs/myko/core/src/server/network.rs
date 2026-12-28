@@ -118,4 +118,11 @@ pub struct RootHealth {
     pub reason: Option<String>,
     /// Rows that are held and not loaded, each with the reason.
     pub held: Vec<String>,
+    /// Whether the owner's node said that this node may read the root no
+    /// more. Nothing of the root is shown then, and nothing more is copied.
+    pub withdrawn: bool,
+    /// The rows that this node wrote under the root and that the owner's node
+    /// did not take before the access ended, as `Type id`, each once. Nobody
+    /// else has these changes.
+    pub not_taken: Vec<String>,
 }

@@ -123,7 +123,10 @@ impl Join for Joiner {
         }
         let entered = handle.enter();
         let mut slot = Some(hub);
-        let options = self.settings.options.clone();
+        let mut options = self.settings.options.clone();
+        // A peer of the settings is told what it may read, also when that is
+        // nothing any more.
+        options.peer.lets_withdrawn_in = true;
         let made = Peering::stepped(endpoint.clone(), options, start.wake, |options, run| {
             let mut hub = slot
                 .take()

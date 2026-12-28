@@ -370,17 +370,32 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// Returns the journal's error once it has failed.
     pub fn write_scopes(&self, root: &Root) -> Result<Vec<Scope>, JournalError> {
+        let own = NodeId::of_first_key(&self.key());
+        let grants = self.write_grants_of(root, &own)?;
+        Ok(grants.into_iter().map(|(_, scope)| scope).collect())
+    }
+
+    /// The statements under `root` that let the node `holder` write for the
+    /// root's owner now, each with what it covers: the scope of a write grant,
+    /// and [`Scope::Root`] for an acts-for statement.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn write_grants_of(
+        &self,
+        root: &Root,
+        holder: &NodeId,
+    ) -> Result<Vec<(EntryId, Scope)>, JournalError> {
         self.running()?;
-        let own = self
-            .engine
-            .speaking(root, &NodeId::of_first_key(&self.key()));
-        Ok(own
+        let speaking = self.engine.speaking(root, holder);
+        Ok(speaking
             .into_iter()
             .filter_map(|id| match self.engine.statement(&id)? {
                 Statement::Grant(grant) if grant.access.allows(Access::Write) => {
-                    Some(grant.scope.clone())
+                    Some((id, grant.scope.clone()))
                 }
-                Statement::ActsFor(_) => Some(Scope::Root),
+                Statement::ActsFor(_) => Some((id, Scope::Root)),
                 _ => None,
             })
             .collect())

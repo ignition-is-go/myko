@@ -668,6 +668,48 @@ fn a_peer_that_was_shut_out_is_sent_nothing_from_that_moment() -> Outcome {
     assert_shut_out(&mut net, project, &guest)
 }
 
+#[test]
+fn a_named_peer_that_lost_every_right_is_let_in_where_the_options_say_so() -> Outcome {
+    let (mut net, project) = alone(Options {
+        lets_withdrawn_in: true,
+        ..options()
+    })?;
+    let guest = net.add("guest", options())?;
+    let key = net.key(guest)?;
+    let given = state(&mut net, 0, project, grant(&key, one("a"), None))?;
+    net.local(guest, |node| node.want(project, [Part::Of(one("a"))]))??;
+    net.name(guest, 0, About::Everything)?;
+    net.name(0, guest, About::Everything)?;
+    net.dial(guest, 0)?;
+    net.settle()?;
+    let shown = myko_node::Shown::Value(b"secret".to_vec());
+    assert_eq!(values(&net, guest, project, "a")?, shown);
+
+    // The removal ends the connection, as it does without the option.
+    let statement = removal(given)?;
+    net.hub(0)?.local(|node| node.state(project, statement))??;
+    net.release(0)?;
+    assert_eq!(
+        net.closings.last().map(|last| last.2),
+        Some(Closing::Withdrawn)
+    );
+    assert!(net.wires.is_empty());
+
+    // It is let in again, from either side, and is given nothing of the root.
+    assert!(!net.hub(0)?.is_withdrawn(&key)?);
+    assert!(net.node(0)?.is_withdrawn(&project, &key)?);
+    net.write(0, project, "a", b"late")?;
+    for (from, to) in [(guest, 0), (0, guest)] {
+        let link = net.dial(from, to)?;
+        net.settle()?;
+        assert_eq!(net.wires.len(), 1, "{from}");
+        assert_eq!(values(&net, guest, project, "a")?, shown);
+        net.cut(link)?;
+        net.settle()?;
+    }
+    Ok(())
+}
+
 /// Neither dialed nor let in, though it is named, and not after a restart.
 fn assert_shut_out(net: &mut Net, project: Root, guest: &PublicKey) -> Outcome {
     for again in [false, true] {

@@ -17,17 +17,18 @@ use myko::{
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
-    CONTROL, ChainId, Grant, Holder, NodeId, PublicKey, Removal, Removed, Root, Scope, Signer as _,
-    Statement, Subject, TypeName,
+    Access, CONTROL, ChainId, Content, Delivery, EntryId, Grant, Holder, NodeId, Opened, PublicKey,
+    Removal, Removed, Root, Scope, Sequence, Signer as _, Statement, Subject, TypeName,
 };
 use myko_journal::{Journal, JournalError};
 use myko_node::HeadReading;
-use myko_peer::Event;
+use myko_peer::{Event, Outcome};
 
-use super::{Gate, Looked, NodeKey, StoreHub, Worker};
+use super::{Gate, Looked, NodeKey, StoreHub, StoreNode, Worker};
 use crate::{
     grouped::Shared,
     net::{AccessChange, Asked, Asks, Driver, JoinFor, Net, Start, To},
+    offers::{Parted, decode_heads, last_of},
 };
 
 type Reply = flume::Sender<Result<(), String>>;
@@ -60,8 +61,8 @@ pub(super) fn join<J: Journal + Send + 'static>(
     }
 }
 
-/// A removal of access that waits until the peer has heard that it may read
-/// the root no more.
+/// A change of access that takes something away from a peer, and waits until
+/// the peer has heard of it and this node has what the peer wrote until then.
 pub(super) struct Parting {
     change: AccessChange,
     reply: Reply,
@@ -69,7 +70,23 @@ pub(super) struct Parting {
     root: Root,
     ask: u64,
     since: Instant,
-    is_heard: bool,
+    /// The last entry that the peer wrote under the root, once it answered.
+    wrote: Option<u64>,
+    /// Whether the peer is gone, or answered nothing that reads.
+    is_gone: bool,
+}
+
+/// What a change of access does to the statements under a root.
+struct Planned {
+    root: Root,
+    holder: Holder,
+    scope: Scope,
+    /// The grants of the holder for the scope that the change takes away.
+    removes: Vec<(EntryId, Access)>,
+    /// Whether the holder has a grant for another scope under the root.
+    has_others: bool,
+    /// Whether the grant that the change gives stands already.
+    stands: bool,
 }
 
 fn failed(error: impl std::fmt::Display) -> JournalError {
@@ -116,10 +133,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
             return Err(error.clone());
         }
         let followed = self.offers.follow(self.net.hub_mut())?;
-        if !followed.is_empty() {
+        self.health_due |= followed.is_told || !followed.dropped.is_empty();
+        if followed.is_told || !followed.is_empty() {
             self.soon = true;
             self.reshown.extend(followed.changed);
             self.reshown.extend(followed.dropped);
+            self.counting.told.clone_from(self.offers.writes());
             self.counting.regrant(self.net.node())?;
         }
         self.change_access();
@@ -141,7 +160,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         if !self.net.is_joined() {
             return Ok(());
         }
-        let mut is_changed = stated;
+        let mut is_changed = stated || std::mem::take(&mut self.health_due);
         for event in events {
             match event {
                 Event::Opened { peer, .. } => {
@@ -160,7 +179,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
                     self.heard_parting(&peer, None);
                     is_changed = true;
                 }
-                Event::Answered { peer, ask, .. } => self.heard_parting(&peer, Some(ask)),
+                Event::Answered { peer, ask, outcome } => {
+                    self.heard_parting(&peer, Some((ask, outcome.as_ref())));
+                }
                 Event::Changed(_) => is_changed = true,
                 _ => {}
             }
@@ -184,7 +205,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
                         root,
                         ask,
                         since: Instant::now(),
-                        is_heard: false,
+                        wrote: None,
+                        is_gone: false,
                     });
                     continue;
                 }
@@ -200,14 +222,30 @@ impl<J: Journal + Send + 'static> Worker<J> {
             }
         }
         let limit = crate::net::part_wait();
+        let node = self.net.node();
         let is_over = |parting: &Parting| {
-            parting.is_heard || limit.is_some_and(|limit| parting.since.elapsed() >= limit)
+            let chain = ChainId::of(&parting.peer, &parting.root);
+            // A journal that fails says so in the round, and nothing is
+            // stated then.
+            let has = |wrote: u64| last_of(node, &chain).is_ok_and(|has| has >= wrote);
+            parting.is_gone
+                || parting.wrote.is_some_and(has)
+                || limit.is_some_and(|limit| parting.since.elapsed() >= limit)
         };
-        let (over, waiting) = std::mem::take(&mut self.parting)
+        let (over, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parting)
             .into_iter()
             .partition(is_over);
+        self.soon |= !waiting.is_empty();
         self.parting = waiting;
         for parting in over {
+            if parting.wrote.is_none() {
+                tracing::warn!(
+                    peer = %parting.peer,
+                    root = %parting.root,
+                    "a peer did not answer that it heard of a change of its access. The change \
+                     is stated now, and what the peer wrote and this node does not have is cut"
+                );
+            }
             self.offers.parted(&parting.peer, &parting.root);
             match self.change_one(&parting.change) {
                 Ok(()) => self.access_asked.push(parting.reply),
@@ -216,54 +254,8 @@ impl<J: Journal + Send + 'static> Worker<J> {
         }
     }
 
-    /// Tells a node that it may read a root no more, when `change` takes its
-    /// last grant under the root and it is connected. The removal is stated
-    /// once it has heard: afterwards the hub tells it nothing.
-    fn part(&mut self, change: &AccessChange) -> Result<Option<(PublicKey, Root, u64)>, String> {
-        let (None, To::Node(peer)) = (change.access, &change.to) else {
-            return Ok(None);
-        };
-        if !self.net.is_joined() || !self.net.hub().connected().any(|key| key == *peer) {
-            return Ok(None);
-        }
-        let root = self.counting.counts.read().home(&change.root);
-        let Some(root @ Root::Thing(_)) = root else {
-            return Ok(None);
-        };
-        let holder = Holder::Node(NodeId::of_first_key(peer));
-        let scope = scope_of(change)?;
-        let hub = self.net.hub_mut();
-        let standing = hub.node().grants(&root).map_err(|e| e.to_string())?;
-        let mut held = standing.iter().filter(|(_, grant)| grant.holder == holder);
-        let is_last =
-            held.clone().count() > 0 && held.all(|(_, grant)| same_scope(&grant.scope, &scope));
-        if !is_last {
-            return Ok(None);
-        }
-        let ask = self
-            .offers
-            .part(hub, peer, root)
-            .map_err(|e| e.to_string())?;
-        Ok(ask.map(|ask| (*peer, root, ask)))
-    }
-
-    /// Notes that a peer heard that it may read a root no more, or is gone.
-    fn heard_parting(&mut self, peer: &PublicKey, ask: Option<u64>) {
-        for parting in &mut self.parting {
-            if parting.peer == *peer && ask.is_none_or(|ask| ask == parting.ask) {
-                parting.is_heard = true;
-                self.soon = true;
-            }
-        }
-    }
-
-    pub(super) fn answer_access(&mut self, answer: &Result<(), String>) {
-        for reply in self.access_asked.drain(..) {
-            drop(reply.send(answer.clone()));
-        }
-    }
-
-    fn change_one(&mut self, change: &AccessChange) -> Result<(), String> {
+    /// What `change` does to the statements that stand.
+    fn plan(&self, change: &AccessChange) -> Result<Planned, String> {
         let (ty, id) = &change.root;
         if type_kind(ty) != TypeKind::Shared(SharedAt::Root) {
             return Err(format!("{ty} is no root type"));
@@ -274,69 +266,133 @@ impl<J: Journal + Send + 'static> Worker<J> {
         };
         let holder = match change.to {
             To::Node(key) => Holder::Node(NodeId::of_first_key(&key)),
+            To::Principal(_) if change.access.is_some() => {
+                return Err(
+                    "access for a principal is not built yet, so nothing was given. Give it to \
+                     each node of the principal by the key of the node"
+                        .to_owned(),
+                );
+            }
             To::Principal(principal) => Holder::Principal(principal),
         };
         let scope = scope_of(change)?;
-        let hub = self.net.hub_mut();
-        let standing = hub
-            .node()
-            .grants(&root)
-            .map_err(|error| error.to_string())?;
-        let same = |grant: &Grant| grant.holder == holder && same_scope(&grant.scope, &scope);
-        let Some(access) = change.access else {
-            for (id, _) in standing.iter().filter(|(_, grant)| same(grant)) {
-                // What the holder wrote until now stays as it is.
-                let mut last = Vec::new();
-                for chain in hub
-                    .node()
-                    .journal()
-                    .below()
-                    .chains()
-                    .map_err(|e| e.to_string())?
-                {
-                    let under = hub.node().root_of(&chain).map_err(|e| e.to_string())?;
-                    let own = ChainId::of(&hub.node().key(), &root);
-                    if under != Some(root) || chain == own {
-                        continue;
-                    }
-                    let head = hub.node().head(&chain).map_err(|e| e.to_string())?;
-                    if let HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } =
-                        head
-                    {
-                        last.push(head);
-                    }
-                }
-                let removal = Removal::new(Removed::Statement(*id), last)
-                    .ok_or_else(|| "two heads name one chain".to_owned())?;
-                hub.own(|node| node.state(root, Statement::Removal(removal)))
-                    .map_err(|error| format!("the removal was not written: {error:?}"))?;
-            }
-            return Ok(());
-        };
-        // What a holder writes comes back by a walk, and a node walks the
-        // roots that it was told to copy. Of its own root it copies all.
-        let walked = hub.node().wants(&root).map_err(|error| error.to_string())?;
-        let is_walked = walked.count() > 0;
-        if access == myko_entry::Access::Write && !is_walked {
-            hub.own(|node| node.want(root, [myko_entry::Part::All]))
-                .map_err(|error| format!("the root is not walked: {error}"))?;
-        }
-        if standing
-            .iter()
-            .any(|(_, grant)| same(grant) && grant.access == access)
-        {
-            return Ok(());
-        }
-        let grant = Grant {
+        let standing = self.net.node().grants(&root);
+        let standing = standing.map_err(|error| error.to_string())?;
+        let held = || standing.iter().filter(|(_, grant)| grant.holder == holder);
+        let same = |grant: &Grant| same_scope(&grant.scope, &scope);
+        // A holder has one grant for a scope, and the later one counts.
+        let removes = held()
+            .filter(|(_, grant)| same(grant) && Some(grant.access) != change.access)
+            .map(|(id, grant)| (*id, grant.access))
+            .collect();
+        Ok(Planned {
+            root,
+            has_others: held().any(|(_, grant)| !same(grant)),
+            stands: held().any(|(_, grant)| same(grant) && Some(grant.access) == change.access),
             holder,
-            access,
             scope,
-            not_before: None,
-            not_after: None,
+            removes,
+        })
+    }
+
+    /// Asks a node to take the word of what `change` leaves it, when the
+    /// change takes its last grant under the root or a right to write, and
+    /// it is connected. The change is stated once the node has answered and
+    /// this node holds what it wrote until then.
+    fn part(&mut self, change: &AccessChange) -> Result<Option<(PublicKey, Root, u64)>, String> {
+        let To::Node(peer) = &change.to else {
+            return Ok(None);
         };
-        hub.own(|node| node.state(root, Statement::Grant(grant)))
-            .map(drop)
-            .map_err(|error| format!("the grant was not written: {error:?}"))
+        if !self.net.is_joined() || !self.net.hub().connected().any(|key| key == *peer) {
+            return Ok(None);
+        }
+        let planned = self.plan(change)?;
+        let writes = planned.removes.iter();
+        let writes: BTreeSet<_> = writes
+            .filter(|(_, access)| access.allows(Access::Write))
+            .map(|(id, _)| *id)
+            .collect();
+        let parted =
+            if change.access.is_none() && !planned.has_others && !planned.removes.is_empty() {
+                Parted::Reading
+            } else if !writes.is_empty() {
+                Parted::Writing(writes)
+            } else {
+                return Ok(None);
+            };
+        let root = planned.root;
+        let hub = self.net.hub_mut();
+        let ask = self.offers.part(hub, peer, root, parted);
+        Ok(ask
+            .map_err(|e| e.to_string())?
+            .map(|ask| (*peer, root, ask)))
+    }
+
+    /// Notes what a peer answered to the word of a change of its access, or
+    /// that it is gone.
+    fn heard_parting(&mut self, peer: &PublicKey, answer: Option<(u64, Option<&Outcome>)>) {
+        for parting in &mut self.parting {
+            if parting.peer != *peer {
+                continue;
+            }
+            match answer {
+                None => parting.is_gone = true,
+                Some((ask, _)) if ask != parting.ask => continue,
+                Some((_, Some(Outcome::Body(body)))) => match decode_heads(body) {
+                    Ok(heads) => {
+                        parting.wrote = Some(heads.get(&parting.root).copied().unwrap_or(0))
+                    }
+                    Err(_) => parting.is_gone = true,
+                },
+                Some(_) => parting.is_gone = true,
+            }
+            self.soon = true;
+        }
+    }
+
+    pub(super) fn answer_access(&mut self, answer: &Result<(), String>) {
+        for reply in self.access_asked.drain(..) {
+            drop(reply.send(answer.clone()));
+        }
+    }
+
+    fn change_one(&mut self, change: &AccessChange) -> Result<(), String> {
+        let Planned {
+            root,
+            holder,
+            scope,
+            removes,
+            stands,
+            ..
+        } = self.plan(change)?;
+        let hub = self.net.hub_mut();
+        if let Some(access) = change.access {
+            // What a holder writes comes back by a walk, and a node walks the
+            // roots that it was told to copy. Of its own root it copies all.
+            let walked = hub.node().wants(&root).map_err(|error| error.to_string())?;
+            let is_walked = walked.count() > 0;
+            if access == Access::Write && !is_walked {
+                hub.own(|node| node.want(root, [myko_entry::Part::All]))
+                    .map_err(|error| format!("the root is not walked: {error}"))?;
+            }
+            if !stands {
+                let grant = Grant {
+                    holder,
+                    access,
+                    scope,
+                    not_before: None,
+                    not_after: None,
+                };
+                hub.own(|node| node.state(root, Statement::Grant(grant)))
+                    .map_err(|error| format!("the grant was not written: {error:?}"))?;
+            }
+        }
+        // The new grant is stated first, so that the holder is at no time
+        // without one.
+        for (id, _) in removes {
+            remove(hub, root, id)?;
+        }
+        Ok(())
     }
 
     /// Hands the rows that peers changed to whoever shows them, each as the
@@ -446,17 +502,83 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 continue;
             }
             let own = node.owner_of(&root)? == Some(self.owner);
+            let gone = self.offers.gone().get(&root).filter(|_| !own);
+            let not_taken = match gone {
+                Some(taken) => not_taken(node, &root, *taken)?,
+                None => Vec::new(),
+            };
             health.roots.push(RootHealth {
                 root: root.to_string(),
                 root_type: node.thing_type(&root)?.map(|ty| ty.name.to_string()),
                 own,
                 complete: own,
+                reason: gone.map(|_| "its owner lets this node read it no more".to_owned()),
+                withdrawn: gone.is_some(),
+                not_taken,
                 ..RootHealth::default()
             });
         }
         self.gate.net.set_health(health);
         Ok(())
     }
+}
+
+/// States that the statement `id` under the root is withdrawn. What its
+/// holder wrote until now stays as it is.
+fn remove<J: Journal + Send + 'static>(
+    hub: &mut StoreHub<J>,
+    root: Root,
+    id: EntryId,
+) -> Result<(), String> {
+    let own = ChainId::of(&hub.node().key(), &root);
+    let mut last = Vec::new();
+    let chains = hub.node().journal().below().chains();
+    for chain in chains.map_err(|error| error.to_string())? {
+        let under = hub.node().root_of(&chain).map_err(|e| e.to_string())?;
+        if under != Some(root) || chain == own {
+            continue;
+        }
+        let head = hub.node().head(&chain).map_err(|e| e.to_string())?;
+        if let HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } = head {
+            last.push(head);
+        }
+    }
+    let removal = Removal::new(Removed::Statement(id), last)
+        .ok_or_else(|| "two heads name one chain".to_owned())?;
+    hub.own(|node| node.state(root, Statement::Removal(removal)))
+        .map(drop)
+        .map_err(|error| format!("the removal was not written: {error:?}"))
+}
+
+/// The rows that this node changed under the root after entry `taken` of its
+/// chain there, as `Type id`, each once.
+fn not_taken<J: Journal>(
+    node: &StoreNode<J>,
+    root: &Root,
+    taken: u64,
+) -> Result<Vec<String>, JournalError> {
+    let chain = ChainId::of(&node.key(), root);
+    let mut rows = BTreeSet::new();
+    let mut next = taken.checked_add(1).and_then(Sequence::new);
+    while let Some(number) = next {
+        let records = node.journal().at(&chain, number)?;
+        if records.is_empty() {
+            break;
+        }
+        for record in records {
+            let Delivery::Full(entry) = record.delivery() else {
+                continue;
+            };
+            if let Ok(Opened::Content(Content::Change(change))) = entry.open()
+                && &*change.ty.package != CONTROL
+                && let Subject::Entity(id) = &change.subject
+            {
+                rows.insert(format!("{} {id}", change.ty.name));
+            }
+        }
+        next = number.get().checked_add(1).and_then(Sequence::new);
+    }
+    Ok(rows.into_iter().collect())
 }
 
 /// What a change of access is for: the whole root, or one type.

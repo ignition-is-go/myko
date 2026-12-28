@@ -72,6 +72,12 @@ impl Default for Shares {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub admit: Admit,
+    /// Whether a named peer is let in when the statements let it read nothing
+    /// any more. It is given nothing of any root, and it is not asked about a
+    /// root that it may read no more. A program that tells its peers what
+    /// they may read sets this, so that it can tell a peer that this is
+    /// nothing now.
+    pub lets_withdrawn_in: bool,
     /// The longest first frame, from a peer that has proved nothing.
     pub hello_bytes: usize,
     /// How long a peer has to prove its key.
@@ -196,6 +202,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             admit: Admit::Anyone,
+            lets_withdrawn_in: false,
             hello_bytes: 1024,
             hello_ms: 10_000,
             frame_bytes: 8 * 1024 * 1024,

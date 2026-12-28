@@ -482,7 +482,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     ///
     /// A name does not outweigh the statements this node holds. A peer that
     /// they no longer let read a root is not asked about it, and one that
-    /// they let read nothing any more is not let in.
+    /// they let read nothing any more is not let in, unless
+    /// [`Options::lets_withdrawn_in`] is set.
     pub fn name(&mut self, peer: PublicKey, about: About) {
         self.named.insert(peer, about);
         if let Some(link) = self.open.get(&peer).copied() {
@@ -520,6 +521,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     fn is_shut_out(&self, peer: &PublicKey) -> Result<bool, JournalError> {
+        if self.options.lets_withdrawn_in && self.named.contains_key(peer) {
+            return Ok(false);
+        }
         if !self.is_out(peer)? {
             return Ok(false);
         }

@@ -2828,6 +2828,8 @@ struct Worker<J: Journal> {
     access_asked: Vec<flume::Sender<Result<(), String>>>,
     /// Removals of access that wait until the peer has heard of them.
     parting: Vec<joined::Parting>,
+    /// Whether what the health says of the roots can be other now.
+    health_due: bool,
     /// Whether the undo lists have to be read again once what waits is on the
     /// disk, because of what other nodes wrote.
     changes_lists: bool,
@@ -3034,6 +3036,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             touched: BTreeSet::new(),
             stated: false,
             packages: packages.keys().copied().collect(),
+            told: BTreeMap::new(),
         };
         counting.count(hub.node_mut())?;
         let history = opening.open(&opener.journal).map_err(StartError::History)?;
@@ -3094,6 +3097,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 access: Vec::new(),
                 access_asked: Vec::new(),
                 parting: Vec::new(),
+                health_due: false,
                 changes_lists: false,
                 places: Arc::clone(&places),
                 founded: HashMap::new(),
@@ -3312,7 +3316,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
             let node = self.net.node();
             let is_copied = node.copies(&root)?;
             let grant = node.writes_with(&root, &ty, &draft.subject)?;
-            let grant = grant.filter(|_| is_copied);
+            // The owner's node can have told this one to write no more, ahead
+            // of the statement that says so.
+            let is_told = self
+                .offers
+                .lets_write(self.net.hub(), &root, &ty, &draft.subject);
+            let grant = grant.filter(|_| is_copied && is_told);
             Some(grant.ok_or_else(|| {
                 format!(
                     "{ty} {id} is under a root that another principal owns, and no grant lets \
@@ -4265,6 +4274,9 @@ struct Counting {
     stated: bool,
     /// The packages of this build.
     packages: Vec<&'static str>,
+    /// What the peers of the settings let this store write under the roots
+    /// that they offer. It writes no more than that there.
+    told: BTreeMap<Root, Vec<myko_entry::Scope>>,
 }
 
 impl Counting {
@@ -4295,7 +4307,10 @@ impl Counting {
         for thing in self.things.keys() {
             let root = Root::Thing(*thing);
             if node.owner_of(&root)? != Some(self.owner) {
-                let scopes = write_scopes(node, &root)?;
+                let mut scopes = write_scopes(node, &root)?;
+                if let Some(told) = self.told.get(&root) {
+                    scopes.retain(|scope| crate::offers::lets(told, scope));
+                }
                 let unopened = unopened(node, &root, self.packages.iter().copied());
                 self.counts.write().grant(*thing, &scopes, unopened);
             }
