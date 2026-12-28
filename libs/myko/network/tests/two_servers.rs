@@ -229,7 +229,11 @@ impl Server {
         let since = Instant::now();
         while !check(self) {
             let is_late = limit().is_some_and(|limit| since.elapsed() > limit);
-            assert!(!is_late, "not in time: {what}, see {}", self.log.display());
+            if is_late {
+                let status = self.ask(&json!({ "do": "status" }));
+                let log = self.log.display();
+                panic!("not in time: {what}, see {log}. The store says {status}");
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }

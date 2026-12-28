@@ -104,6 +104,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             self.soon = true;
             self.reshown.extend(followed.changed);
             self.reshown.extend(followed.dropped);
+            self.counting.regrant(self.net.node())?;
         }
         self.change_access();
         self.take_in()
@@ -226,6 +227,14 @@ impl<J: Journal + Send + 'static> Worker<J> {
             }
             return Ok(());
         };
+        // What a holder writes comes back by a walk, and a node walks the
+        // roots that it was told to copy. Of its own root it copies all.
+        let walked = hub.node().wants(&root).map_err(|error| error.to_string())?;
+        let is_walked = walked.count() > 0;
+        if access == myko_entry::Access::Write && !is_walked {
+            hub.own(|node| node.want(root, [myko_entry::Part::All]))
+                .map_err(|error| format!("the root is not walked: {error}"))?;
+        }
         if standing
             .iter()
             .any(|(_, grant)| same(grant) && grant.access == access)
@@ -294,7 +303,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                     held: &self.packages_held,
                     kept: &self.kept,
                     is_ours: node.owner_of(&root)? == Some(self.owner),
-                    wanted: node.wants(&root)?.cloned().collect(),
+                    wanted: super::wanted_of(node, &root)?,
                 };
                 seen = Some((root, of));
             }

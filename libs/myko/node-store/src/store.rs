@@ -2984,7 +2984,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 things.insert(*thing, ty.is_some());
                 counts.write().thing(*thing, ty, is_ours);
                 if !is_ours {
-                    let scopes = hub.node().write_scopes(root)?;
+                    let scopes = write_scopes(hub.node(), root)?;
                     counts.write().grant(*thing, &scopes);
                 }
             }
@@ -3291,7 +3291,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let resting = if self.counting.counts.read().writes_under(&root) {
             None
         } else {
-            let grant = self.net.node().writes_with(&root, &ty, &draft.subject)?;
+            let node = self.net.node();
+            let is_copied = node.copies(&root)?;
+            let grant = node.writes_with(&root, &ty, &draft.subject)?;
+            let grant = grant.filter(|_| is_copied);
             Some(grant.ok_or_else(|| {
                 format!(
                     "{ty} {id} is under a root that another principal owns, and no grant lets \
@@ -3585,11 +3588,22 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// entries for the next commit, and have their place in the order there.
     fn receive(&mut self, entries: &[Vec<u8>]) -> Result<Vec<Verdict>, JournalError> {
         let mut verdicts = Vec::with_capacity(entries.len());
+        let mut roots = BTreeSet::new();
         for bytes in entries {
             verdicts.push(match self.forged(bytes)? {
                 Some(verdict) => verdict,
                 None => self.net.node_mut().receive(bytes)?,
             });
+            if let Ok(unverified) = Unverified::decode(bytes) {
+                roots.extend(self.net.node().root_of(&unverified.header().chain())?);
+            }
+        }
+        // Whoever hands the store an entry has it copy the root that the entry
+        // is under. A store that peers hand entries copies what they offer.
+        for root in roots {
+            if matches!(root, Root::Thing(_)) && !self.net.node().copies(&root)? {
+                self.net.hub_mut().own(|node| node.want(root, []))?;
+            }
         }
         self.take_in()?;
         Ok(verdicts)
@@ -4199,12 +4213,14 @@ impl Counting {
     }
 
     /// Notes what the statements let this store write now under each thing
-    /// that another principal owns.
+    /// that another principal owns. It writes under none that it does not
+    /// copy: the owner tells nobody of the removal of their last grant, so
+    /// the grant that this node holds can be one that stands no more.
     fn regrant<J: Journal>(&self, node: &StoreNode<J>) -> Result<(), JournalError> {
         for thing in self.things.keys() {
             let root = Root::Thing(*thing);
             if node.owner_of(&root)? != Some(self.owner) {
-                let scopes = node.write_scopes(&root)?;
+                let scopes = write_scopes(node, &root)?;
                 self.counts.write().grant(*thing, &scopes);
             }
         }
@@ -4256,6 +4272,30 @@ impl Counting {
         }
         Ok(changed)
     }
+}
+
+/// What this node writes under a root of another principal: what its grants
+/// cover, as long as it copies the root.
+fn write_scopes<J: Journal, S: myko_entry::Signer>(
+    node: &Node<J, S>,
+    root: &Root,
+) -> Result<Vec<myko_entry::Scope>, JournalError> {
+    if !node.copies(root)? {
+        return Ok(Vec::new());
+    }
+    node.write_scopes(root)
+}
+
+/// The parts of a root that this node copies, and `None` for a root that it
+/// does not copy, or copies no more.
+fn wanted_of<J: Journal, S: myko_entry::Signer>(
+    node: &Node<J, S>,
+    root: &Root,
+) -> Result<Option<BTreeSet<myko_entry::Part>>, JournalError> {
+    if !node.copies(root)? {
+        return Ok(None);
+    }
+    Ok(Some(node.wants(root)?.cloned().collect()))
 }
 
 /// Whether the record holds a statement of a node, as a grant or a removal.
@@ -4346,7 +4386,7 @@ fn rows_under<J: Journal>(
         held,
         kept,
         is_ours: held.decides(&root),
-        wanted: node.wants(&root)?.cloned().collect(),
+        wanted: wanted_of(node, &root)?,
     };
     for (plain, subject) in node.subjects(root)? {
         let Subject::Entity(id) = subject else {
@@ -4367,8 +4407,9 @@ struct Looked<'a> {
     kept: &'a Kept,
     /// Whether this node decides the levels of the root.
     is_ours: bool,
-    /// The parts of the root that this node asked for.
-    wanted: Vec<myko_entry::Part>,
+    /// The parts of the root that this node asked for. `None` when it does
+    /// not copy the root, or no more.
+    wanted: Option<BTreeSet<myko_entry::Part>>,
 }
 
 impl Looked<'_> {
@@ -4376,7 +4417,11 @@ impl Looked<'_> {
     /// root of somebody else that is so while this node may read them, which
     /// it asked for when it was told so.
     fn shows(&self, ty: &TypeName) -> bool {
-        self.is_ours || crate::offers::covers(&self.wanted, ty)
+        self.is_ours
+            || self.wanted.as_ref().is_some_and(|wanted| {
+                // With no part the node keeps what it is handed, all of it.
+                wanted.is_empty() || crate::offers::covers(wanted, ty)
+            })
     }
 
     /// One row as the node shows it now.

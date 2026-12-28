@@ -132,7 +132,7 @@ fn access(ctx: &MykoServerContext, ask: &Value, give: bool) -> Result<Value, Fai
     Ok(json!({}))
 }
 
-fn answer(server: &MykoServer, ask: &Value) -> Result<Value, Failure> {
+fn answer(server: &MykoServer, store: &NodeStore, ask: &Value) -> Result<Value, Failure> {
     let ctx = server.ctx();
     match text(ask, "do")? {
         "set" => {
@@ -164,6 +164,7 @@ fn answer(server: &MykoServer, ask: &Value) -> Result<Value, Failure> {
         "give" => access(&ctx, ask, true),
         "remove" => access(&ctx, ask, false),
         "health" => Ok(json!({ "health": server.network_health() })),
+        "status" => Ok(json!({ "status": format!("{:?}", store.status()) })),
         other => Err(format!("unknown ask `{other}`").into()),
     }
 }
@@ -175,7 +176,7 @@ fn say(line: &Value) {
 }
 
 /// Answers the asks of the test until its end of the pipe closes.
-fn follow(server: &MykoServer) {
+fn follow(server: &MykoServer, store: &NodeStore) {
     while !server.is_ready() {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -186,7 +187,7 @@ fn follow(server: &MykoServer) {
         };
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(ask) => {
-                answer(server, &ask).unwrap_or_else(|why| json!({ "error": why.to_string() }))
+                answer(server, store, &ask).unwrap_or_else(|why| json!({ "error": why.to_string() }))
             }
             Err(error) => json!({ "error": error.to_string() }),
         };
@@ -199,7 +200,7 @@ fn serve(folder: PathBuf) -> Result<(), Failure> {
     let server = Arc::new(
         MykoServer::builder()
             .with_bind_addr(([127, 0, 0, 1], 0).into())
-            .with_store(store)
+            .with_store(Arc::clone(&store) as Arc<dyn myko_server::DurableStore>)
             .with_network(myko_network::Network::from_env()?)
             .build(),
     );
@@ -212,7 +213,7 @@ fn serve(folder: PathBuf) -> Result<(), Failure> {
     std::thread::Builder::new()
         .name("asks".to_owned())
         .spawn(move || {
-            follow(&follower);
+            follow(&follower, &store);
             // The test is gone, and so is this program.
             gone.send(()).ok();
         })?;
