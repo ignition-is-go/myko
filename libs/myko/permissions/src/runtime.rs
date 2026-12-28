@@ -30,7 +30,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, OnceLock, RwLock, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -139,6 +139,18 @@ pub struct PermissionEdit {
     pub changes: Vec<engine::Change>,
     pub reason: String,
 }
+
+/// Runs `edit`, and lets go of `gate` before what it wrote is delivered. What
+/// is delivered can edit the policy too, here or on a thread that this one
+/// waits for.
+pub(crate) fn exclusively<T>(gate: MutexGuard<'_, ()>, edit: impl FnOnce() -> T) -> T {
+    hyphae::batch(move || {
+        let edited = edit();
+        drop(gate);
+        edited
+    })
+}
+
 impl Permissions {
     /// Use normal Myko entity persistence and reactive query reads.
     /// Attach after replay and before accepting authenticated requests.
@@ -161,7 +173,11 @@ impl Permissions {
     }
 
     fn import(&self, source: &dyn PermissionStorage) -> PermissionResult<bool> {
-        let _gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
+        let gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
+        exclusively(gate, || self.import_gated(source))
+    }
+
+    fn import_gated(&self, source: &dyn PermissionStorage) -> PermissionResult<bool> {
         if self.0.storage.load_shared()?.is_some() {
             return Ok(false);
         }
@@ -349,7 +365,11 @@ impl Permissions {
         if !is_discovered(identity) {
             return Ok(());
         }
-        let _gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
+        let gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
+        exclusively(gate, || self.record_identity(identity))
+    }
+
+    fn record_identity(&self, identity: &AuthenticatedIdentity) -> PermissionResult<()> {
         // Each conflict means another writer committed, so retrying always makes progress.
         loop {
             let Some(snapshot) = self.0.storage.load_shared()? else {
@@ -405,7 +425,7 @@ impl Permissions {
     /// # Errors
     /// Returns an error for invalid storage or a different policy already attached to this registry.
     pub fn attach(&self, context: Arc<MykoServerContext>) -> PermissionResult<()> {
-        let _gate = self.0.gate.try_lock().map_err(|_| PermissionError::Busy)?;
+        let gate = self.0.gate.try_lock().map_err(|_| PermissionError::Busy)?;
         let mut attached = self
             .0
             .context
@@ -444,7 +464,7 @@ impl Permissions {
                 .clone()
                 .ok_or(PermissionError::Detached)?,
         )?;
-        let initial = self.refresh_locked();
+        let initial = exclusively(gate, || self.refresh_locked());
         if self.0.storage.reactive_revision().is_some() {
             return initial;
         }
@@ -476,10 +496,10 @@ impl Permissions {
     /// # Errors
     /// Returns an error when storage or the persisted document is invalid. Authorization then denies access.
     pub fn refresh(&self) -> PermissionResult<()> {
-        let Ok(_gate) = self.0.gate.try_lock() else {
+        let Ok(gate) = self.0.gate.try_lock() else {
             return Ok(());
         };
-        self.refresh_locked()
+        exclusively(gate, || self.refresh_locked())
     }
     fn refresh_locked(&self) -> PermissionResult<()> {
         if self.0.storage.reactive_revision().is_some() {
@@ -699,7 +719,19 @@ impl Permissions {
         arguments: &Value,
         edit: PermissionEdit,
     ) -> PermissionResult<PermissionChangeResult> {
-        let _gate = self.0.gate.try_lock().map_err(|_| PermissionError::Busy)?;
+        let gate = self.0.gate.try_lock().map_err(|_| PermissionError::Busy)?;
+        exclusively(gate, || {
+            self.apply_gated(request, operation, arguments, edit)
+        })
+    }
+
+    fn apply_gated(
+        &self,
+        request: &RequestContext,
+        operation: &str,
+        arguments: &Value,
+        edit: PermissionEdit,
+    ) -> PermissionResult<PermissionChangeResult> {
         self.refresh_locked()?;
         let current = self.effective()?;
         let revision = current.authority.revision;

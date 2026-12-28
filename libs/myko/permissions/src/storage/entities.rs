@@ -305,7 +305,14 @@ impl PermissionStorage for EntityPermissionStorage {
         expected: Option<u64>,
         next: &PermissionSnapshot,
     ) -> PermissionResult<()> {
-        let _commit = self.commit.lock().map_err(storage_error)?;
+        let commit = self.commit.lock().map_err(storage_error)?;
+        crate::runtime::exclusively(commit, || self.swap(expected, next))
+    }
+}
+
+impl EntityPermissionStorage {
+    /// [`PermissionStorage::compare_and_swap`], one at a time.
+    fn swap(&self, expected: Option<u64>, next: &PermissionSnapshot) -> PermissionResult<()> {
         let queries = self
             .queries
             .lock()

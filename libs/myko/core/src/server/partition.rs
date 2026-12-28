@@ -867,8 +867,9 @@ impl Sequencer {
     }
 }
 
-/// Work that was queued while the stripes of its rows were held. It runs once
-/// they are released: what it delivers may write the same rows again.
+/// Work that was queued while the stripes of its rows, or the topology, were
+/// held. It runs once they are released: what it delivers may write the same
+/// rows again, or open a partition.
 #[derive(Default)]
 struct Queued {
     /// Jobs that wait for root, by the ticket of [`Partition::queue`].
@@ -878,6 +879,13 @@ struct Queued {
 }
 
 impl Queued {
+    fn sent(partition: &Arc<Partition>, ticket: u64) -> Self {
+        Self {
+            sent: vec![(Arc::clone(partition), ticket)],
+            turns: Vec::new(),
+        }
+    }
+
     fn run(self) {
         for (partition, ticket) in self.sent {
             partition.dispatch(ticket);
@@ -1018,6 +1026,12 @@ impl Partition {
         origin: Origin,
         mode: EdgeApplyMode,
     ) -> Result<(), PersistError> {
+        // A write that followed a shared write may still be on its way here.
+        // This one was made later, so it waits for that one to be applied. A
+        // write made from this partition's own wave is already in order. It
+        // waits before it is admitted: a close waits for what is admitted, and
+        // what this waits for can be a close.
+        self.catch_up();
         // Held until the write is applied: a close waits for it. A write made
         // on this partition's own domain derives from one it admitted, and
         // the close runs behind it.
@@ -1030,10 +1044,6 @@ impl Partition {
         if let Some(failed) = self.failed(entity_type) {
             return Err(failed);
         }
-        // A write that followed a shared write may still be on its way here.
-        // This one was made later, so it waits for that one to be applied. A
-        // write made from this partition's own wave is already in order.
-        self.catch_up();
         let result = self
             .domain
             .enter(|| self.ctx.submit_local(items, change, origin, mode));
@@ -1045,8 +1055,12 @@ impl Partition {
     /// unless this thread runs this partition's wave and is already behind
     /// them.
     fn catch_up(&self) {
-        let sent = self.sent.load(Ordering::Acquire);
-        if self.applied.load(Ordering::Acquire) < sent && Domain::current() != self.domain {
+        if self.behind() {
+            // Whoever queued a job may not have got to its dispatch yet.
+            let queued = self.queued.load(Ordering::Acquire);
+            if self.sent.load(Ordering::Acquire) < queued {
+                self.dispatch(queued);
+            }
             self.settle_all();
         }
     }
@@ -1107,8 +1121,8 @@ impl Partition {
     /// Whether a write made now on this thread would wait for writes sent
     /// here before it.
     fn behind(&self) -> bool {
-        let sent = self.sent.load(Ordering::Acquire);
-        self.applied.load(Ordering::Acquire) < sent && Domain::current() != self.domain
+        let queued = self.queued.load(Ordering::Acquire);
+        self.applied.load(Ordering::Acquire) < queued && Domain::current() != self.domain
     }
 
     /// Apply a write after the shared write the calling thread just made, on
@@ -1125,6 +1139,20 @@ impl Partition {
         mode: EdgeApplyMode,
         provenance: Option<OperationProvenance>,
     ) -> Result<(), PersistError> {
+        let ticket = self.queue_following(items, change, origin, mode, provenance)?;
+        self.dispatch(ticket);
+        Ok(())
+    }
+
+    /// [`Self::write_following`] up to the ticket for [`Self::dispatch`].
+    fn queue_following(
+        self: &Arc<Self>,
+        items: &[Item],
+        change: MEventType,
+        origin: Origin,
+        mode: EdgeApplyMode,
+        provenance: Option<OperationProvenance>,
+    ) -> Result<u64, PersistError> {
         let admitting = self.admitting.read_recursive();
         let entity_type = items.first().map_or("mutation", |item| item.entity_type());
         if !*admitting {
@@ -1156,8 +1184,7 @@ impl Partition {
             },
         )?;
         drop(admitting);
-        self.dispatch(ticket);
-        Ok(())
+        Ok(ticket)
     }
 
     /// A row's latest admitted value here: a write still in transit, or
@@ -1280,9 +1307,10 @@ impl Partition {
     /// partition admits no more by now, so the close is queued behind the
     /// last of them, and runs on the partition's worker. A close made from
     /// root's wave cannot wait for them, and one made anywhere else need not.
-    fn close_behind_writes(self: Arc<Self>) {
+    #[must_use]
+    fn close_behind_writes(self: Arc<Self>) -> Queued {
         let partition = Arc::clone(&self);
-        self.follow(Box::new(move || {
+        let ticket = self.queue(Box::new(move || {
             // Its services stop on its own worker, while its domain still
             // runs what their drops write.
             let services = std::mem::take(&mut *partition.services.lock());
@@ -1297,6 +1325,7 @@ impl Partition {
                 crate::core::off_wave::off_wave(move || drop(partition));
             });
         }));
+        Queued::sent(&self, ticket)
     }
 
     fn store(&self, entity_type: &str) -> Arc<crate::store::EntityStore> {
@@ -1899,40 +1928,40 @@ impl Partitions {
     }
 
     pub(crate) fn open(self: &Arc<Self>, key: PartitionKey) -> Arc<Partition> {
-        self.rearrange(|| self.open_held(key))
+        self.rearrange(|queued| self.open_held(key, queued))
     }
 
-    /// Runs `work` while nobody else opens, closes or re-routes, and lets the
-    /// next one in before root delivers what `work` sent through it. What root
-    /// delivers can open a partition too, here or on a thread that this one
-    /// waits for.
-    fn rearrange<T>(&self, work: impl FnOnce() -> T) -> T {
+    /// Runs `work` while nobody else opens, closes or re-routes. What `work`
+    /// queued runs once the next one is let in, in the order in which it was
+    /// queued. What root delivers then can open a partition too, here or on a
+    /// thread that this one waits for.
+    fn rearrange<T>(&self, work: impl FnOnce(&mut Vec<Queued>) -> T) -> T {
+        let mut queued = Vec::new();
         let topology = self.topology.lock();
-        hyphae::batch(move || {
-            let done = work();
-            drop(topology);
-            done
-        })
+        let done = work(&mut queued);
+        drop(topology);
+        queued.into_iter().for_each(Queued::run);
+        done
     }
 
     /// Opens or closes the partition of a lifecycle row, as root has the row
     /// now. Two writes of the row can come here in the other order than they
     /// had in memory, and whoever comes last sees what both left.
     fn follow_lifecycle(self: &Arc<Self>, row: &Item) {
-        self.rearrange(|| {
+        self.rearrange(|queued| {
             let (registry, id) = (&self.root.registry, row.id());
             let is_there = registry.one_row(row.entity_type(), &id).is_some();
             let key = PartitionKey(id);
             if is_there {
-                drop(self.open_held(key));
+                drop(self.open_held(key, queued));
             } else {
-                self.close_held(&key);
+                self.close_held(&key, queued);
             }
         });
     }
 
     /// [`Self::open`] for a caller that holds the topology.
-    fn open_held(self: &Arc<Self>, key: PartitionKey) -> Arc<Partition> {
+    fn open_held(self: &Arc<Self>, key: PartitionKey, queued: &mut Vec<Queued>) -> Arc<Partition> {
         if let Some(partition) = self.get(&key) {
             return partition;
         }
@@ -1952,7 +1981,9 @@ impl Partitions {
             let (rows, change) = (vec![row], MEventType::SET);
             let (origin, mode) = (Origin::Replay, EdgeApplyMode::Authoritative);
             let landed = if follows_shared {
-                partition.write_following(&rows, change, origin, mode, None)
+                partition
+                    .queue_following(&rows, change, origin, mode, None)
+                    .map(|ticket| queued.push(Queued::sent(&partition, ticket)))
             } else {
                 partition.write(rows, change, origin, mode)
             };
@@ -1962,10 +1993,10 @@ impl Partitions {
         }
         self.open.insert(key, Arc::clone(&partition));
         for (id, starter) in self.services.lock().iter() {
-            self.start_service(&partition, *id, Arc::clone(starter));
+            queued.push(self.start_service(&partition, *id, Arc::clone(starter)));
         }
         for entity_type in self.placements.keys() {
-            self.reroute(entity_type, None);
+            queued.push(self.reroute_rows(entity_type, None, None));
         }
         for watch in self.watches.lock().values() {
             let covers = match &watch.opened {
@@ -1984,10 +2015,10 @@ impl Partitions {
     /// later, until the returned handle drops.
     pub(crate) fn run_in_each(self: &Arc<Self>, starter: &Starter) -> PartitionServices {
         let id = self.next_service.fetch_add(1, Ordering::Relaxed);
-        self.rearrange(|| {
+        self.rearrange(|queued| {
             self.services.lock().insert(id, Arc::clone(starter));
             for partition in self.all() {
-                self.start_service(&partition, id, Arc::clone(starter));
+                queued.push(self.start_service(&partition, id, Arc::clone(starter)));
             }
         });
         PartitionServices(Services::Each {
@@ -1999,10 +2030,11 @@ impl Partitions {
     /// Start service `id` on `partition`'s worker, in its domain, behind
     /// every delivery root has produced so far. A service stopped before it
     /// starts there is dropped as soon as it is built.
-    fn start_service(&self, partition: &Arc<Partition>, id: u64, starter: Starter) {
+    #[must_use]
+    fn start_service(&self, partition: &Arc<Partition>, id: u64, starter: Starter) -> Queued {
         let target = Arc::downgrade(partition);
         let partitions = self.this.clone();
-        partition.follow(Box::new(move || {
+        let ticket = partition.queue(Box::new(move || {
             let Some(partition) = target.upgrade() else {
                 return;
             };
@@ -2019,6 +2051,7 @@ impl Partitions {
                 drop(service);
             }
         }));
+        Queued::sent(partition, ticket)
     }
 
     fn stop_service(&self, id: u64) {
@@ -2034,20 +2067,20 @@ impl Partitions {
     }
 
     pub(crate) fn close(&self, key: &PartitionKey) {
-        self.rearrange(|| self.close_held(key));
+        self.rearrange(|queued| self.close_held(key, queued));
     }
 
     /// [`Self::close`] for a caller that holds the topology.
-    fn close_held(&self, key: &PartitionKey) {
+    fn close_held(&self, key: &PartitionKey, queued: &mut Vec<Queued>) {
         let Some((_, partition)) = self.open.remove(key) else {
             return;
         };
         *partition.admitting.write() = false;
         for entity_type in self.placements.keys() {
-            self.reroute(entity_type, Some(&partition));
+            queued.push(self.reroute_rows(entity_type, Some(&partition), None));
         }
         self.unplace_subscriptions(key);
-        partition.close_behind_writes();
+        queued.push(partition.close_behind_writes());
     }
 
     fn no_partition(entity_type: &str, key: Option<&PartitionKey>) -> PersistError {
@@ -2432,13 +2465,6 @@ impl Partitions {
         via.settle(ticket);
     }
 
-    /// Re-resolve every placed row of `entity_type` and move the rows whose
-    /// partition changed. `closing` is a partition that was just removed from
-    /// the open set and still holds its rows.
-    fn reroute(&self, entity_type: &'static str, closing: Option<&Arc<Partition>>) {
-        self.reroute_rows(entity_type, closing, None);
-    }
-
     /// The rows of `entity_type` whose resolution read one of `keys`, or
     /// `None` when its route names no dependencies.
     fn dependents_of(
@@ -2457,16 +2483,21 @@ impl Partitions {
         Some(rows.into_iter().collect())
     }
 
-    /// [`reroute`](Self::reroute) only the rows `only` names, or every row
-    /// when it is `None`.
+    /// Re-resolve every placed row of `entity_type` and move the rows whose
+    /// partition changed. `closing` is a partition that was just removed from
+    /// the open set and still holds its rows.
+    ///
+    /// Only the rows `only` names, or every row when it is `None`. The caller
+    /// runs what this queued once it has let go of the topology.
+    #[must_use]
     fn reroute_rows(
         &self,
         entity_type: &'static str,
         closing: Option<&Arc<Partition>>,
         only: Option<Vec<Arc<str>>>,
-    ) {
+    ) -> Queued {
         let Some(placements) = self.placements.get(entity_type) else {
-            return;
+            return Queued::default();
         };
         let holder = |key: &PartitionKey| {
             closing
@@ -2545,7 +2576,7 @@ impl Partitions {
                 }
             }
         }
-        queued.run();
+        queued
     }
 
     /// Apply a persisted event log, oldest first, as startup does: every
@@ -2612,8 +2643,9 @@ impl Partitions {
             let opened = opened.contains(&partition.key);
             let items = items.to_vec();
             let target = Arc::clone(&partition);
-            partition.follow(Box::new(move || target.derive(&items, change, opened)));
+            let ticket = partition.queue(Box::new(move || target.derive(&items, change, opened)));
             drop(admitting);
+            partition.dispatch(ticket);
         }
     }
 
@@ -2670,7 +2702,7 @@ impl Partitions {
             if affected.as_ref().is_some_and(Vec::is_empty) {
                 continue;
             }
-            self.rearrange(|| self.reroute_rows(routed, None, affected));
+            self.rearrange(|queued| queued.push(self.reroute_rows(routed, None, affected)));
         }
         if self
             .schema

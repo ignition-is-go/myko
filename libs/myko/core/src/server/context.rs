@@ -1510,7 +1510,7 @@ impl MykoServerContext {
     }
 
     /// Internal SET: typed reduce (direct `Arc` store insert) followed by the
-    /// shared `apply_effects` tail, gated by `origin`.
+    /// shared `apply_effects_here` tail, gated by `origin`.
     pub(crate) fn set_with_origin<T>(
         &self,
         writer: &WriteAuthority,
@@ -3778,7 +3778,7 @@ impl MykoServerContext {
 
     /// Single-item store reduce — **no allocation**. Records the stat and applies
     /// the store insert/remove for one item. Paired with
-    /// `apply_effects(slice::from_ref(&item), …)` by the single-item entry points
+    /// `apply_effects_here(slice::from_ref(&item), …)` by the single-item entry points
     /// so a single mutation never allocates a Vec or groups by type.
     fn reduce_one(&self, item: &Arc<dyn AnyItem>, change: MEventType) {
         let entity_type = item.entity_type();
@@ -3814,11 +3814,11 @@ impl MykoServerContext {
     /// The batch emission path (first-class). Groups `items` by entity type,
     /// applies one grouped store reduce per type (a single store diff each) for
     /// **all** groups before any cascade runs, then runs the shared
-    /// `apply_effects` tail per (same-type) group.
+    /// `apply_effects_here` tail per (same-type) group.
     ///
     /// Every batch entry point and the wire-ingest path funnel through here. The
     /// single-item entry points deliberately do **not** — they call
-    /// `reduce_one` + `apply_effects` directly to avoid the grouping/Vec cost.
+    /// `reduce_one` + `apply_effects_here` directly to avoid the grouping/Vec cost.
     #[allow(clippy::too_many_lines)]
     fn emit_grouped(
         &self,
@@ -3932,12 +3932,12 @@ impl MykoServerContext {
         //
         // Wrapped in `hyphae::batch` so N distinct types' stores settle in one
         // glitch-free drain instead of firing eagerly per type — but scoped to
-        // *only* this loop, not the `apply_effects` tail below. `by_type`
+        // *only* this loop, not the `apply_effects_here` tail below. `by_type`
         // guarantees each type's `diffs_cell` is set at most once in this loop,
         // which is the invariant `batch`'s last-write-wins coalescing needs
         // (`diffs_cell` carries diff *events*, not latest-value state, and
         // isn't `no_coalesce`-stamped — two sets to the same one in one window
-        // silently drops the first). `apply_effects` runs after this batch has
+        // silently drops the first). `apply_effects_here` runs after this batch has
         // already drained, specifically because cascades recurse back into
         // `emit_grouped` (e.g. `handle_belongs_to_cascade_batch` ->
         // `publish_del_cascade_batch` -> `batch_del_dyn_with_origin` ->

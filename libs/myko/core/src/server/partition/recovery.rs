@@ -11,7 +11,7 @@ use std::{
 
 use super::{
     Arc, BTreeMap, EdgeApplyMode, Item, MEventType, Mutex, Opened, Ordering, Origin, Partition,
-    Partitions, Placement, Route,
+    Partitions, Placement, Queued, Route,
 };
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -189,7 +189,7 @@ impl Partitions {
             return;
         }
 
-        let Some(_topology) = self.topology.try_lock() else {
+        let Some(topology) = self.topology.try_lock() else {
             return;
         };
         if !self
@@ -269,9 +269,12 @@ impl Partitions {
         old.recovery.state.lock().healthy_since = Instant::now();
         drop(admitting);
         drop(stripes);
-        for (id, starter) in self.services.lock().iter() {
-            self.start_service(&fresh, *id, Arc::clone(starter));
-        }
+        let services: Vec<Queued> = self
+            .services
+            .lock()
+            .iter()
+            .map(|(id, starter)| self.start_service(&fresh, *id, Arc::clone(starter)))
+            .collect();
         for watch in self.watches.lock().values() {
             let covers = match &watch.opened {
                 Opened::At(key) => key.as_ref() == Some(&old.key),
@@ -282,6 +285,8 @@ impl Partitions {
                 (watch.moved)();
             }
         }
+        drop(topology);
+        services.into_iter().for_each(Queued::run);
         tracing::info!(partition = %old.key, attempt, "partition rebuilt after crash");
         let old = Arc::clone(old);
         crate::core::off_wave::off_wave(move || {

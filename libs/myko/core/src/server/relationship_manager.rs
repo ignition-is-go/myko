@@ -1290,7 +1290,7 @@ impl RelationshipManager {
     /// points at a parent that no longer exists).
     ///
     /// Runtime orphaning is handled by the transitive DEL cascade
-    /// (`Origin::Cascade` + DEL descends — see `MykoServerContext::apply_effects`),
+    /// (`Origin::Cascade` + DEL descends — see `MykoServerContext::apply_effects_here`),
     /// so deleting a parent removes its whole subtree without a restart. This
     /// sweep remains only for the "child written with an FK to a never-existent
     /// parent" case. We deliberately do **not** delete such orphans eagerly on
