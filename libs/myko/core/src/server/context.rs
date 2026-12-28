@@ -3398,13 +3398,11 @@ impl MykoServerContext {
 
     /// [`admit`](Self::admit) for the removal of `rows` that no store shows,
     /// since their partition is not open. Those for which `is_so` says no once
-    /// the rows are held stay, and those that have lost their reason. `opener`
-    /// is removed and counts as gone, although it can be back. It is a cascade,
-    /// so it is validated and stored as one.
+    /// the rows are held stay, and those that have lost their reason. It is a
+    /// cascade, so it is validated and stored as one.
     pub(crate) fn admit_removal(
         &self,
         rows: &[Going],
-        opener: Option<&Arc<dyn AnyItem>>,
         is_so: impl Fn(&Arc<dyn AnyItem>) -> bool,
         queue: impl FnOnce(Vec<Arc<dyn AnyItem>>, Origin),
     ) -> Result<(), PersistError> {
@@ -3422,7 +3420,7 @@ impl MykoServerContext {
         let mut handed = self.make_first(rows.iter().map(|row| (row, MEventType::DEL)));
         let held = self.hold_rows(rows.iter());
         asked.retain(|(row, _)| is_so(row));
-        let mut reasons = self.relationship_manager.reasons(self).without(opener);
+        let mut reasons = self.relationship_manager.reasons(self);
         let goes = reasons.going_together(&asked);
         let rows: Vec<_> = asked
             .into_iter()

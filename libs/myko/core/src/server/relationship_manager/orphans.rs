@@ -104,12 +104,6 @@ pub struct Reasons<'a> {
 }
 
 impl Reasons<'_> {
-    /// Count `row` as gone.
-    pub(crate) fn without(mut self, row: Option<&Item>) -> Self {
-        self.going.extend(row.map(row_name));
-        self
-    }
-
     /// Whether `row`, as it is now, goes for a removal of this `origin`.
     pub(crate) fn is_going(&mut self, row: &Item, origin: Origin) -> bool {
         let entity_type = row.entity_type();
