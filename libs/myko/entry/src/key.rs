@@ -119,6 +119,14 @@ impl Keypair {
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         Self(SigningKey::from_bytes(seed))
     }
+
+    /// The secret bytes that this was made from. Whoever holds them signs as
+    /// this key, so they go only to a transport that is to be reached under
+    /// the same key.
+    #[must_use]
+    pub fn seed(&self) -> [u8; 32] {
+        self.0.to_bytes()
+    }
 }
 
 impl Signer for Keypair {

@@ -225,6 +225,25 @@ pub struct Stepped<T> {
     pub is_over: bool,
 }
 
+/// A round that heard its peers and has sent nothing yet, see
+/// [`Stepper::hear`].
+#[must_use]
+pub struct Heard {
+    started: Instant,
+    load: Load,
+    read: Taken,
+    is_over: bool,
+}
+
+impl fmt::Debug for Heard {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Heard")
+            .field("is_over", &self.is_over)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A node, its journal and its connections, for a thread that does more than that.
 ///
 /// It does nothing by itself. One thread has it, sleeps no longer than
@@ -315,6 +334,37 @@ impl<J: Journal, S: Signer> Stepper<J, S> {
     pub fn step<T>(&mut self, work: impl FnOnce(&mut Hub<J, S>) -> T) -> Stepped<T> {
         self.owner.step(work)
     }
+
+    /// The first part of [`Stepper::step`], for a journal that keeps what the
+    /// hub flushes in memory until the caller stores it. `work` runs, the
+    /// peers are heard, and the hub flushes. Nothing is sent. The caller then
+    /// makes the journal durable and calls [`Stepper::send`]. A round that the
+    /// caller could not store is dropped, and then nothing of it leaves.
+    pub fn hear<T>(&mut self, work: impl FnOnce(&mut Hub<J, S>) -> T) -> (T, Heard) {
+        self.owner.hear_all(work)
+    }
+
+    /// The second part: sends what rests on what the journal holds now.
+    /// Returns whether the node was told to stop, as [`Stepped::is_over`].
+    pub fn send(&mut self, heard: Heard) -> bool {
+        self.owner.send_all(heard)
+    }
+
+    /// The node and its connections, for the thread that steps them. What is
+    /// written through this is sent with the next round.
+    pub const fn hub_mut(&mut self) -> &mut Hub<J, S> {
+        &mut self.owner.hub
+    }
+
+    /// Puts another hub in the place of the one that is here, and returns
+    /// that one. Every connection is closed, and whoever dials does so again.
+    /// It is for a node whose journal failed and was opened again. The new hub
+    /// knows no peer by name yet.
+    pub fn replace(&mut self, hub: Hub<J, S>) -> Hub<J, S> {
+        let old = std::mem::replace(&mut self.owner.hub, hub);
+        self.owner.forget_all();
+        old
+    }
 }
 
 /// Opens the node on a new thread and has it run there.
@@ -380,6 +430,15 @@ impl<J: Journal, S: Signer> Owner<J, S> {
     /// for a turn waits for no more than the rest of one round and for its share
     /// of the next ones.
     fn step<T>(&mut self, own: impl FnOnce(&mut Hub<J, S>) -> T) -> Stepped<T> {
+        let (given, heard) = self.hear_all(own);
+        Stepped {
+            given,
+            is_over: self.send_all(heard),
+        }
+    }
+
+    /// The first part of a round, up to the flush of the hub.
+    fn hear_all<T>(&mut self, own: impl FnOnce(&mut Hub<J, S>) -> T) -> (T, Heard) {
         self.rest.has_done = false;
         let started = Instant::now();
         let mut load = Load::default();
@@ -432,6 +491,24 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             self.turns
                 .took(*class, u64::try_from(cost).unwrap_or(u64::MAX));
         }
+        let heard = Heard {
+            started,
+            load,
+            read,
+            is_over: batch.stopping,
+        };
+        (given, heard)
+    }
+
+    /// The rest of a round: what rests on what is stored leaves. Returns
+    /// whether the node was told to stop.
+    fn send_all(&mut self, heard: Heard) -> bool {
+        let Heard {
+            started,
+            mut load,
+            read,
+            is_over,
+        } = heard;
         let released = Instant::now();
         self.release();
         load.release = released.elapsed();
@@ -442,13 +519,25 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                 next.send(()).ok();
             }
         }
-        if batch.stopping {
+        if is_over {
             self.say_turned_away();
         }
-        Stepped {
-            given,
-            is_over: batch.stopping,
+        is_over
+    }
+
+    /// Lets go of every connection, for a hub that is put in the place of one
+    /// whose journal failed. Whoever dials does so again.
+    fn forget_all(&mut self) {
+        for (_, line) in std::mem::take(&mut self.lines) {
+            line.connection
+                .close(VarInt::from_u32(1), b"the node opens again");
         }
+        self.lanes.clear();
+        self.guests.clear();
+        self.comers = Comers::default();
+        self.waiting = Waiting::new();
+        self.turns = Turns::new(&self.hub.options().shares);
+        self.shared.inbox.open.send_replace(BTreeSet::new());
     }
 
     /// Does the program's own work for as long as the options say, and all of

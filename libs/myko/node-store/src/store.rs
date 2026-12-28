@@ -23,9 +23,9 @@ use myko::{
     },
     server::{
         CheckedPersistError, DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider,
-        InterruptedCommand, InterruptedDelete, LogLoad, NotLoaded, NotStored, Operation,
-        OperationId, PersistError, PersistHealth, Persister, RevisionGuard, StoresOperations,
-        WhenStored,
+        InterruptedCommand, InterruptedDelete, LogLoad, NetworkHealth, NotLoaded, NotStored,
+        Operation, OperationId, PersistError, PersistHealth, Persister, RevisionGuard,
+        StoresOperations, WhenStored,
     },
     wire::{MEvent, MEventType},
 };
@@ -40,8 +40,11 @@ use myko_journal_redb::RedbJournal;
 use myko_node::{
     Build, Clock, Draft, Entropy, Env, HeadReading, Identity, Node, Verdict, WriteError,
 };
+use myko_peer::{Held as HubJournal, Hub};
 use serde_json::Value;
 use uuid::Uuid;
+
+mod joined;
 
 use crate::{
     counts::{self, Turned},
@@ -52,6 +55,8 @@ use crate::{
     levels::{self, HeldPackages, Readers},
     limits::Limits,
     moves,
+    net::{self, Net},
+    offers::Offers,
     places::{Placement, Places, Under},
     queue::{Backlog, Batch, By, Cut, Hole, Item, Queue, Request, RowName, Write},
     rows::{Collided, Row},
@@ -386,6 +391,7 @@ pub struct Status {
 pub struct NodeStore {
     persister: Arc<NodePersister>,
     node: NodeId,
+    key: PublicKey,
     owner: PrincipalId,
     chain: ChainId,
     host_id: Uuid,
@@ -527,6 +533,8 @@ struct Gate {
     /// Whether a wait can end before the thread that watches wakes by itself.
     short: bool,
     lost: Lost,
+    /// What the store's thread says of the network, and the rows of peers.
+    net: net::Shared,
 }
 
 /// Who waits for an operation to be on the disk.
@@ -601,6 +609,8 @@ struct GateState {
     stored: Stored,
     /// Set when a close gave up. The node's thread then stops trying.
     abandoned: bool,
+    /// What other threads ask of the node's thread about the network.
+    net: net::Asks,
     /// Why the store cannot reach the disk, until it does.
     failure: Option<String>,
     /// Why nothing more is taken in. Requests are queued under this lock, so
@@ -705,11 +715,19 @@ impl Gate {
                     committing: Duration::ZERO,
                 },
                 abandoned: false,
+                net: net::Asks::default(),
                 failure: None,
                 closed: None,
             }),
             moved: Condvar::new(),
+            net: net::Shared::default(),
         }
+    }
+
+    /// Ends the sleep of the node's thread, since a peer sent something.
+    fn net_woke(&self) {
+        self.lock().net.woken = true;
+        self.work.notify_one();
     }
 
     fn lock(&self) -> MutexGuard<'_, GateState> {
@@ -795,7 +813,7 @@ impl Gate {
             let wakes = if fails {
                 state.urgent
             } else {
-                !state.queue.is_empty()
+                !state.queue.is_empty() || state.net.is_pending()
             };
             if wakes || state.stop.is_some() || until.is_some_and(|until| until <= now) {
                 return state;
@@ -1402,6 +1420,7 @@ impl NodeStore {
         Ok(Self {
             persister,
             node,
+            key: report.key,
             owner: report.owner,
             chain: report.chain,
             host_id,
@@ -1411,6 +1430,99 @@ impl NodeStore {
             life: Mutex::new(Life::Running(thread)),
             folder,
         })
+    }
+
+    /// The key of the node whose data folder is `path`, as other nodes name
+    /// it. The folder and the key are made when they are not there, so the
+    /// key can be handed out before the first start.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the folder is in use, cannot be made, or holds a
+    /// journal and no key.
+    pub fn key_of(path: impl Into<PathBuf>) -> Result<PublicKey, String> {
+        let folder = DataFolder::open(path).map_err(|error| error.to_string())?;
+        folder.key().map_err(|error| error.to_string())
+    }
+
+    /// The key that this node signs with, as other nodes name it.
+    #[must_use]
+    pub const fn key(&self) -> PublicKey {
+        self.key
+    }
+
+    /// Hands the node of this store to a network, which connects it with
+    /// other nodes. `J` is the journal that the store was opened on. The
+    /// store goes on as before when the network does not start.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the network did not start, or that the store is closed.
+    pub fn join<J: Journal + Send + 'static, N: net::Join>(
+        &self,
+        network: N,
+    ) -> Result<(), String> {
+        let network: Box<dyn net::JoinFor<Shared<J>, NodeKey>> = Box::new(net::Typed(network));
+        let (reply, answer) = flume::bounded(1);
+        let gate = &self.persister.gate;
+        let mut state = gate.lock();
+        if state.ended || state.net.join.is_some() {
+            return Err("the store takes no network now".to_owned());
+        }
+        state.net.join = Some((Box::new(network), reply));
+        drop(state);
+        gate.work.notify_one();
+        answer
+            .recv()
+            .map_err(|_| "the store closed before it joined".to_owned())?
+    }
+
+    /// What the node knows of its peers and of the roots it copies.
+    #[must_use]
+    pub fn network_health(&self) -> NetworkHealth {
+        self.persister.gate.net.health()
+    }
+
+    /// The next rows that other nodes changed, each as the node shows it now,
+    /// for [`myko::server::PeerRows::show`]. It waits for them for `wait`.
+    #[must_use]
+    pub fn next_peer_rows(&self, wait: Duration) -> Option<Vec<MEvent>> {
+        self.persister.gate.net.next_rows(wait)
+    }
+
+    /// Whether a write of the row is with this store and not yet an entry of
+    /// the node. A row of a peer is not shown over it.
+    #[must_use]
+    pub fn newer_here(&self, entity_type: &str, id: &str) -> bool {
+        locked(&self.persister.places).waits(&(entity_type.into(), id.into()))
+    }
+
+    /// Asks for rows of peers once more, which were passed over while a local
+    /// write of them waited.
+    pub fn show_again(&self, rows: impl IntoIterator<Item = (Arc<str>, Arc<str>)>) {
+        let gate = &self.persister.gate;
+        gate.lock().net.again.extend(rows);
+        gate.work.notify_one();
+    }
+
+    /// Gives or takes access to a root, and waits until that is stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns why nothing was changed.
+    pub fn change_access(&self, change: net::AccessChange) -> Result<(), String> {
+        let (reply, answer) = flume::bounded(1);
+        let gate = &self.persister.gate;
+        let mut state = gate.lock();
+        if state.ended {
+            return Err(CLOSED.to_owned());
+        }
+        state.net.access.push((change, reply));
+        drop(state);
+        gate.work.notify_one();
+        answer
+            .recv()
+            .map_err(|_| "the store closed before it was stored".to_owned())?
     }
 
     /// The node's id, as the journal's first entry establishes it.
@@ -2610,7 +2722,8 @@ impl Signer for NodeKey {
     }
 }
 
-type StoreNode<J> = Node<Shared<J>, NodeKey>;
+type StoreNode<J> = Node<HubJournal<Shared<J>>, NodeKey>;
+type StoreHub<J> = Hub<Shared<J>, NodeKey>;
 
 /// What the store opens its node with. A node whose journal failed answers
 /// nothing more, so the store opens another on the same journal.
@@ -2625,8 +2738,11 @@ struct Opener<J> {
 }
 
 impl<J: Journal> Opener<J> {
-    fn open(&self) -> Result<StoreNode<J>, JournalError> {
-        Node::open(
+    fn open(&self) -> Result<StoreHub<J>, JournalError> {
+        let mut run = [0; 16];
+        getrandom::fill(&mut run)
+            .map_err(|error| JournalError(format!("no random bytes: {error}")))?;
+        Hub::open(
             Identity::first(self.key.clone()),
             self.journal.clone(),
             self.build.clone(),
@@ -2639,12 +2755,14 @@ impl<J: Journal> Opener<J> {
                     drawn: Rc::clone(&self.drawn),
                 }),
             },
+            myko_peer::Options::default(),
+            run,
         )
     }
 }
 
-struct Worker<J> {
-    node: StoreNode<J>,
+struct Worker<J: Journal> {
+    net: Net<Shared<J>, NodeKey>,
     opener: Opener<J>,
     owner: PrincipalId,
     names: HashMap<Arc<str>, TypeName>,
@@ -2660,6 +2778,8 @@ struct Worker<J> {
     gap: Duration,
     /// What has its place and no entry.
     backlog: Backlog,
+    /// When the store opened, which the hub counts its time from.
+    began: Instant,
     /// When it last had all that was queued.
     taken_over: Instant,
     /// How many items of it the flush that is under way takes.
@@ -2686,6 +2806,21 @@ struct Worker<J> {
     /// The major this build writes each package at.
     packages: BTreeMap<&'static str, u32>,
     counting: Counting,
+    /// What peers let this node read, and what it lets them read.
+    offers: Offers,
+    /// Whether the next commit comes at once, also when nothing is queued.
+    round_due: bool,
+    /// Whether the peers are to have another round soon, since the last one
+    /// left something to say.
+    soon: bool,
+    /// Rows of peers that the server passed over and asks for again.
+    again: Vec<counts::RowKey>,
+    /// Roots of which everything shown is read again.
+    reshown: BTreeSet<Root>,
+    /// Changes of access that wait for the next commit, and who asked.
+    access: Vec<(net::AccessChange, flume::Sender<Result<(), String>>)>,
+    /// Who is answered once the commit under way is stored.
+    access_asked: Vec<flume::Sender<Result<(), String>>>,
     /// Whether the undo lists have to be read again once what waits is on the
     /// disk, because of what other nodes wrote.
     changes_lists: bool,
@@ -2824,40 +2959,40 @@ impl<J: Journal + Send + 'static> Worker<J> {
             reads_newest(&opener.journal, &chain)?;
         }
         forms::is_known(&opener.journal)?;
-        let mut node = opener.open()?;
-        let (owner, marked) = owner(&mut node, born, until)?;
-        let chain = ChainId::of(&node.key(), &Root::Principal(owner));
-        let (id, key) = (node.id(), node.key());
+        let mut hub = opener.open()?;
+        let (owner, marked) = owner(hub.node_mut(), born, until)?;
+        let chain = ChainId::of(&hub.node().key(), &Root::Principal(owner));
+        let (id, key) = (hub.node().id(), hub.node().key());
         let root = Root::Principal(owner);
-        let roots = roots_of(&node, root)?;
+        let roots = roots_of(hub.node(), root)?;
         let counts = counts::Shared::new(root);
         // The roots that this node decides the levels of and writes under.
         let mut own = Vec::new();
         let mut things = HashMap::new();
         for root in &roots {
-            let is_ours = node.owner_of(root)? == Some(owner);
+            let is_ours = hub.node().owner_of(root)? == Some(owner);
             if is_ours {
                 own.push(*root);
             }
             if let Root::Thing(thing) = root {
-                let ty = node.thing_type(root)?;
+                let ty = hub.node().thing_type(root)?;
                 things.insert(*thing, ty.is_some());
                 counts.write().thing(*thing, ty, is_ours);
             }
         }
         // Before anything reads a row.
-        node.journal().take_fresh();
-        let turned = count_all(&node, &counts)?;
-        node.leave_out(turned)?;
-        node.journal().spill_at(Some(GROUP));
-        let mut forms = Forms::load(node.journal(), &chain)?;
-        let kept = forms.judge(&mut node, &own)?;
+        opener.journal.take_fresh();
+        let turned = count_all(hub.node(), &counts)?;
+        hub.node_mut().leave_out(turned)?;
+        opener.journal.spill_at(Some(GROUP));
+        let mut forms = Forms::load(&opener.journal, &chain)?;
+        let kept = forms.judge(hub.node_mut(), &own)?;
         let every = options.raise_logged_every;
-        let held = levels::settle(&mut node, &own, packages, (&mut forms, &kept), every)?;
+        let held = levels::settle(hub.node_mut(), &own, packages, (&mut forms, &kept), every)?;
         let held = Arc::new(held);
-        node.journal().spill_at(None);
-        let uncounted = node.journal().take_fresh().into();
-        let newest = heads_of(&node, &own)?;
+        opener.journal.spill_at(None);
+        let uncounted = opener.journal.take_fresh().into();
+        let newest = heads_of(hub.node(), &own)?;
         let places = Arc::new(Mutex::new(Places::default()));
         let source: Arc<str> = host_id_of(&id).to_string().into();
         let opening = Opening {
@@ -2876,10 +3011,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
             uncounted,
             owner,
             counts: counts.clone(),
+            touched: BTreeSet::new(),
+            stated: false,
         };
-        counting.count(&mut node)?;
-        let history = opening.open(node.journal()).map_err(StartError::History)?;
-        let rows = rows(&node, &counting.roots, packages, &held, &kept)?;
+        counting.count(hub.node_mut())?;
+        let history = opening.open(&opener.journal).map_err(StartError::History)?;
+        let rows = rows(hub.node(), &counting.roots, packages, &held, &kept)?;
         let left_out = left_out(&held, &kept, &rows);
         // In the health for as long as the store is open: the log line of a
         // start scrolls away, and the rows stay out of sight.
@@ -2897,9 +3034,14 @@ impl<J: Journal + Send + 'static> Worker<J> {
             committing: Duration::ZERO,
         };
         gate.committed(0, 0, stored);
+        // What the start wrote is noted for peers, and there are none yet.
+        drop(hub.release(0));
+        // Entries of other nodes that the journal held are shown by the load.
+        counting.touched.clear();
         Ok((
             Self {
-                node,
+                net: Net::Alone(Box::new(hub)),
+                began: Instant::now(),
                 opener,
                 owner,
                 names: HashMap::new(),
@@ -2923,6 +3065,13 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 packages_held: Arc::clone(&held),
                 packages: packages.clone(),
                 counting,
+                offers: Offers::default(),
+                round_due: false,
+                soon: false,
+                again: Vec::new(),
+                reshown: BTreeSet::new(),
+                access: Vec::new(),
+                access_asked: Vec::new(),
                 changes_lists: false,
                 places: Arc::clone(&places),
                 founded: HashMap::new(),
@@ -2980,20 +3129,20 @@ impl<J: Journal + Send + 'static> Worker<J> {
             },
         };
         if matches!(
-            self.node.level(&root, &ty.package),
+            self.net.node().level(&root, &ty.package),
             myko_node::LevelReading::Unrecorded
         ) {
             // A root that was founded before a journal failed lacks them too.
-            let waiting = self.node.journal().waiting();
+            let waiting = self.opener.journal.waiting();
             let opened = levels::open_root(
-                &mut self.node,
+                self.net.node_mut(),
                 root,
                 &self.packages,
                 self.packages_held.of(&root),
             );
             self.count(waiting);
             if let Err(error) = opened {
-                return Err(self.node.failure().map_or_else(
+                return Err(self.net.node().failure().map_or_else(
                     || Fault::Refused(format!("the levels of a new root: {error}")),
                     |failure| Fault::Journal(failure.to_string()),
                 ));
@@ -3010,13 +3159,13 @@ impl<J: Journal + Send + 'static> Worker<J> {
         })?;
         let of_root = self.name(&Arc::from(name))?;
         let owner = self.owner;
-        let waiting = self.node.journal().waiting();
-        let written = self.node.found_thing(owner, of_root);
+        let waiting = self.opener.journal.waiting();
+        let written = self.net.node_mut().found_thing(owner, of_root);
         let made = self.count(waiting);
         let thing = match (&written, made) {
             (Ok((thing, _)), _) => Some(*thing),
             // The journal failed after it took the entry, which is the newest.
-            (Err(_), Some(head)) => match self.node.journal().entry(&head.entry) {
+            (Err(_), Some(head)) => match self.opener.journal.entry(&head.entry) {
                 Ok(Some(record)) => match record.header().founds() {
                     Some(Root::Thing(thing)) => Some(thing),
                     _ => None,
@@ -3027,7 +3176,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         };
         if let Some(thing) = thing {
             self.founded.insert(new, thing);
-            self.counting.notice(&self.node, Root::Thing(thing))?;
+            self.counting.notice(self.net.node(), Root::Thing(thing))?;
             locked(&self.places).founded(new, thing);
         }
         match (written, thing) {
@@ -3041,11 +3190,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// Counts the entries that the node wrote since `waiting` of them waited,
     /// and gives the newest when there is one.
     fn count(&mut self, waiting: usize) -> Option<ChainHead> {
-        let more = self.node.journal().waiting().saturating_sub(waiting);
+        let more = self.opener.journal.waiting().saturating_sub(waiting);
         if more == 0 {
             return None;
         }
-        self.head = self.node.journal().newest();
+        self.head = self.opener.journal.newest();
         self.entries = self
             .entries
             .saturating_add(u64::try_from(more).unwrap_or(u64::MAX));
@@ -3088,7 +3237,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             let finished = self.finish();
             self.or_refused(finished, by)?;
         }
-        let held = Row::of(self.node.fields(root, &ty, &subject)?, ty.major);
+        let held = Row::of(self.net.node().fields(root, &ty, &subject)?, ty.major);
         let edit = match event.change_type {
             MEventType::SET => {
                 let row = event
@@ -3185,12 +3334,12 @@ impl<J: Journal + Send + 'static> Worker<J> {
         &mut self,
         write: impl FnOnce(&mut StoreNode<J>) -> Result<Entry, WriteError>,
     ) -> (Option<ChainHead>, Result<Entry, WriteError>) {
-        let waiting = self.node.journal().waiting();
-        let written = write(&mut self.node);
-        if self.node.journal().waiting() == waiting {
+        let waiting = self.opener.journal.waiting();
+        let written = write(self.net.node_mut());
+        if self.opener.journal.waiting() == waiting {
             return (None, written);
         }
-        self.head = self.node.journal().newest();
+        self.head = self.opener.journal.newest();
         self.entries = self.entries.saturating_add(1);
         (self.head, written)
     }
@@ -3408,7 +3557,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         for bytes in entries {
             verdicts.push(match self.forged(bytes)? {
                 Some(verdict) => verdict,
-                None => self.node.receive(bytes)?,
+                None => self.net.node_mut().receive(bytes)?,
             });
         }
         self.take_in()?;
@@ -3417,7 +3566,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
 
     /// See [`Counting::count`].
     fn take_in(&mut self) -> Result<(), JournalError> {
-        let changed = self.counting.count(&mut self.node)?;
+        let changed = self.counting.count(self.net.node_mut())?;
         self.changes_lists |= changed;
         Ok(())
     }
@@ -3430,27 +3579,32 @@ impl<J: Journal + Send + 'static> Worker<J> {
             return Ok(None);
         };
         let header = unverified.header();
-        let key = self.node.key();
+        let key = self.net.node().key();
         let root = match header.opening() {
             Some((by, root)) => (by == key).then_some(root),
             None => self
-                .node
+                .net
+                .node()
                 .root_of(&header.chain())?
                 .filter(|root| ChainId::of(&key, root) == header.chain()),
         };
         let Some(root) = root else {
             return Ok(None);
         };
-        let held = self.node.journal().entry(&header.id())?;
+        let held = self.opener.journal.entry(&header.id())?;
         Ok(held.is_none().then_some(Verdict::NotCopied(root)))
     }
 
     /// Opens another node on the journal when this one can go no further.
     fn reopen(&mut self) -> Result<(), JournalError> {
-        if self.node.failure().is_some() {
-            self.node = self.opener.open()?;
+        if self.net.node().failure().is_some() || self.net.hub().stopped().is_some() {
+            let hub = self.opener.open()?;
+            self.net.replace(hub);
+            if self.net.is_joined() {
+                self.offers.listen(self.net.hub_mut());
+            }
             let left_out = self.counting.counts.read().left_out();
-            self.node.leave_out(left_out)?;
+            self.net.node_mut().leave_out(left_out)?;
         }
         // What the node made of its entries as it opened, and what was not
         // counted before it failed.
@@ -3462,7 +3616,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// disk, and not that an earlier call failed.
     fn check(&mut self) -> Result<(), Fault> {
         if let Some(head) = self.stored.head
-            && self.node.journal().entry(&head.entry).is_err()
+            && self.opener.journal.entry(&head.entry).is_err()
         {
             self.open_again()?;
         }
@@ -3471,13 +3625,13 @@ impl<J: Journal + Send + 'static> Worker<J> {
 
     fn open_again(&mut self) -> Result<(), JournalError> {
         let last = self.stored.head.map(|head| head.entry);
-        self.node.journal().reopen(last.as_ref())?;
+        self.opener.journal.reopen(last.as_ref())?;
         self.reopen()
     }
 
     /// Whether what waits is enough for a commit of its own.
     fn is_full(&self) -> bool {
-        self.node.journal().waiting() >= GROUP
+        self.opener.journal.waiting() >= GROUP
             || self.finishing.len() >= GROUP
             || self.bytes >= GROUP_BYTES
             || usize::try_from(self.taken).is_ok_and(|taken| taken >= GROUP)
@@ -3532,7 +3686,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             }
             Request::Rows(reply) => {
                 let rows = rows(
-                    &self.node,
+                    self.net.node(),
                     &self.counting.roots,
                     &self.packages,
                     &self.packages_held,
@@ -3693,9 +3847,21 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 Vec::new()
             }
         };
-        let flushed = self.node.journal().flush_records(notes);
+        // What peers sent goes into the same commit.
+        let heard = self.hear();
+        if heard.is_err() {
+            self.answer_access(&Err("the store could not write it".to_owned()));
+        }
+        heard?;
+        let flushed = self.opener.journal.flush_records(notes);
         self.committing = self.committing.saturating_add(started.elapsed());
+        if flushed.is_err() {
+            self.answer_access(&Err("the store could not reach its disk".to_owned()));
+        }
         let records = flushed?;
+        // Everything that waited is on the disk, so what rests on it may leave.
+        self.answer_access(&Ok(()));
+        self.send()?;
         if !records.is_empty() {
             self.commits = self.commits.saturating_add(1);
             // Before any flush is answered, so whoever flushed reads its own
@@ -3739,6 +3905,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         }
         self.gate.committed(self.taken, self.reached, self.stored);
         self.taken = 0;
+        self.show_peer_rows()?;
         if std::mem::take(&mut self.relists) {
             self.history.list_interrupted_again();
             self.limits.say();
@@ -3756,7 +3923,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             let replaced: Vec<_> = settled
                 .fields
                 .iter()
-                .map(|collided| named(self.node.journal(), collided))
+                .map(|collided| named(&self.opener.journal, collided))
                 .collect();
             tracing::warn!(
                 r#type = %settled.ty,
@@ -3772,12 +3939,53 @@ impl<J: Journal + Send + 'static> Worker<J> {
     }
 
     fn run(mut self, done: &flume::Sender<LetGo>) {
-        if let Some(reply) = self.serve() {
-            let answer = self.settle_all();
-            drop(reply.send(answer));
-        } else {
-            // A close that came while the store broke down waits for this.
-            drop(self.gate.lock().stop.take());
+        loop {
+            match self.serve() {
+                Served::Closed(reply) => {
+                    let answer = self.settle_all();
+                    drop(reply.send(answer));
+                    break;
+                }
+                Served::Lost => {
+                    // A close that came while the store broke down waits for
+                    // this.
+                    drop(self.gate.lock().stop.take());
+                    break;
+                }
+                Served::Join(network, reply) => {
+                    // NOTE(ts): the hub moves into what drives it, so `self` is
+                    // without it until the line that puts one back. Nothing in
+                    // between calls a method of the worker.
+                    let start = joined::start(&self.opener.key, &self.gate);
+                    let (net, answer) = match self.net {
+                        Net::Joined(driver) => (
+                            Some(Net::Joined(driver)),
+                            Err("the store is joined already".to_owned()),
+                        ),
+                        Net::Alone(hub) => match joined::join(network, *hub, start) {
+                            Ok(driver) => (Some(Net::Joined(driver)), Ok(())),
+                            Err((Some(hub), why)) => (Some(Net::Alone(hub)), Err(why)),
+                            Err((None, why)) => match self.opener.open() {
+                                Ok(hub) => (Some(Net::Alone(Box::new(hub))), Err(why)),
+                                Err(error) => (None, Err(format!("{why}, and then {error}"))),
+                            },
+                        },
+                    };
+                    let Some(net) = net else {
+                        let why = answer.clone().err().unwrap_or_default();
+                        drop(reply.send(answer));
+                        tracing::error!(%why, "the node store has no node any more");
+                        self.gate.close(&why);
+                        self.gate.failed(why.clone());
+                        self.history.stop(&why);
+                        self.history.close(|what| drop(done.send(what)));
+                        return;
+                    };
+                    self.net = net;
+                    self.after_join(&answer);
+                    drop(reply.send(answer));
+                }
+            }
         }
         if let Some(why) = self.gate.lost() {
             let writes = self.gate.lock().pending;
@@ -3789,8 +3997,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
         self.history.close(|what| drop(done.send(what)));
     }
 
-    /// Stores what comes in, until the store closes or can go no further.
-    fn serve(&mut self) -> Option<flume::Sender<Answer>> {
+    /// Stores what comes in, until the store closes, can go no further or is
+    /// to join a network.
+    fn serve(&mut self) -> Served {
         while self.gate.lost().is_none() {
             let fails = self.retry_at.is_some();
             let mut until = self.retry_at;
@@ -3811,15 +4020,24 @@ impl<J: Journal + Send + 'static> Worker<J> {
                         };
                     }
                 }
-                if self.target > 0 {
+                if self.target > 0 || self.round_due {
+                    self.round_due = false;
                     // A failure is recorded, and is tried again.
                     drop(self.settle());
                     continue;
                 }
+                // The peers are heard again when the network says so.
+                if let Some(rest) = self.rest() {
+                    let next = Instant::now().checked_add(rest);
+                    until = match (until, next) {
+                        (Some(until), Some(next)) => Some(until.min(next)),
+                        (until, next) => until.or(next),
+                    };
+                }
             }
             let mut state = self.gate.sleep(until, fails);
             if let Some(reply) = state.stop.take() {
-                return Some(reply);
+                return Served::Closed(reply);
             }
             state.urgent = false;
             if fails {
@@ -3828,11 +4046,17 @@ impl<J: Journal + Send + 'static> Worker<J> {
             } else {
                 self.taken_over = Instant::now();
                 let queued = state.queue.take();
+                let asks = std::mem::take(&mut state.net);
                 drop(state);
                 self.take_over(queued);
+                // A store that is joined hears its peers each time it wakes.
+                self.round_due = self.net.is_joined() || asks.is_pending();
+                if let Some((network, reply)) = self.asked(asks) {
+                    return Served::Join(network, reply);
+                }
             }
         }
-        None
+        Served::Lost
     }
 
     fn take_over(&mut self, queued: (BTreeMap<u64, Item>, Option<Hole>)) {
@@ -3865,6 +4089,16 @@ impl<J: Journal + Send + 'static> Worker<J> {
     }
 }
 
+/// Why the node's thread no longer waits for what comes in.
+enum Served {
+    /// The store closes, and this is answered when all is stored.
+    Closed(flume::Sender<Answer>),
+    /// The store can go no further.
+    Lost,
+    /// The store is to join a network. The thread goes on after that.
+    Join(net::Asked, flume::Sender<Result<(), String>>),
+}
+
 fn is_in_parts(begun: &HashMap<OperationId, Begun>, id: OperationId) -> bool {
     begun.get(&id).is_some_and(|begun| begun.in_parts)
 }
@@ -3886,7 +4120,7 @@ fn same_id(id: &str) -> Result<Edit, String> {
 /// journal holds a chain under, whoever wrote it.
 fn roots_of<J: Journal>(node: &StoreNode<J>, private: Root) -> Result<Vec<Root>, StartError> {
     let mut things = BTreeSet::new();
-    for chain in node.journal().chains()? {
+    for chain in node.journal().below().chains()? {
         if let Some(root @ Root::Thing(_)) = node.root_of(&chain)? {
             things.insert(root);
         }
@@ -3905,6 +4139,12 @@ struct Counting {
     uncounted: VecDeque<Record>,
     owner: PrincipalId,
     counts: counts::Shared,
+    /// The rows that entries of other nodes changed since they were last
+    /// taken, each with its root.
+    touched: BTreeSet<(Root, TypeName, Arc<str>)>,
+    /// Whether a statement came since this was last asked. What a node may
+    /// read can be other after one.
+    stated: bool,
 }
 
 impl Counting {
@@ -3934,7 +4174,7 @@ impl Counting {
     /// Returns whether an entry of another node is a change of a row here, or an
     /// entry from before began or ceased to be one.
     fn count<J: Journal>(&mut self, node: &mut StoreNode<J>) -> Result<bool, JournalError> {
-        self.uncounted.extend(node.journal().take_fresh());
+        self.uncounted.extend(node.journal().below().take_fresh());
         let key = node.key();
         let mut turned = Turned::new();
         let mut taken = HashSet::new();
@@ -3944,13 +4184,19 @@ impl Counting {
             let (number, record) = (record.number(), record.clone());
             if let Some(root) = node.root_of(&chain)? {
                 self.notice(node, root)?;
-                let position = node.journal().position_of(&chain, number, &id)?;
+                let position = node.journal().below().position_of(&chain, number, &id)?;
                 let position = position.ok_or_else(|| unplaced(&id))?.get();
                 let is_own = ChainId::of(&key, &root) == chain;
                 let mut counts = self.counts.write();
                 if let Some(said) = counts.of_record(&record, (position, root, is_own)) {
+                    if !is_own && let Some(row) = &said.id {
+                        let row = (root, said.ty.plain(), Arc::clone(row));
+                        self.touched.insert(row);
+                    }
                     counts.take(said, &mut turned);
                     changed |= !is_own && counts.counts(position);
+                } else {
+                    self.stated |= is_statement(&record);
                 }
             }
             taken.insert(id);
@@ -3960,6 +4206,14 @@ impl Counting {
         node.leave_out(turned)?;
         Ok(changed)
     }
+}
+
+/// Whether the record holds a statement of a node, as a grant or a removal.
+fn is_statement(record: &Record) -> bool {
+    let Delivery::Full(entry) = record.delivery() else {
+        return false;
+    };
+    matches!(entry.open(), Ok(Opened::Content(Content::Statement(_))))
 }
 
 fn unplaced(id: &EntryId) -> JournalError {
@@ -3985,13 +4239,17 @@ fn count_all<J: Journal>(
         }
         let position = node
             .journal()
+            .below()
             .position_of(&chain, number, &change.entry())?;
         let position = position.ok_or_else(|| unplaced(&change.entry()))?.get();
         all.push(counts.of_held(&change, position, is_own));
     }
-    for record in node.journal().set_aside()? {
+    for record in node.journal().below().set_aside()? {
         let (chain, id) = (record.header().chain(), record.header().id());
-        let position = node.journal().position_of(&chain, record.number(), &id)?;
+        let position = node
+            .journal()
+            .below()
+            .position_of(&chain, record.number(), &id)?;
         let position = position.ok_or_else(|| unplaced(&id))?.get();
         let root = node.root_of(&chain)?.unwrap_or_else(|| counts.private());
         all.extend(counts.of_record(&record, (position, root, false)));
@@ -4033,17 +4291,56 @@ fn rows_under<J: Journal>(
     (held, kept): (&HeldPackages, &Kept),
     rows: &mut Vec<Found>,
 ) -> Result<(), StartError> {
-    let is_ours = held.decides(&root);
+    let seen = Looked {
+        packages,
+        held,
+        kept,
+        is_ours: held.decides(&root),
+        wanted: node.wants(&root)?.cloned().collect(),
+    };
     for (plain, subject) in node.subjects(root)? {
         let Subject::Entity(id) = subject else {
             continue;
         };
-        if &*plain.package == CONTROL {
+        if &*plain.package == CONTROL || !seen.shows(plain) {
             continue;
         }
+        rows.push(seen.row(node, root, plain, id)?);
+    }
+    Ok(())
+}
+
+/// What decides how the rows under one root are shown.
+struct Looked<'a> {
+    packages: &'a BTreeMap<&'static str, u32>,
+    held: &'a HeldPackages,
+    kept: &'a Kept,
+    /// Whether this node decides the levels of the root.
+    is_ours: bool,
+    /// The parts of the root that this node asked for.
+    wanted: Vec<myko_entry::Part>,
+}
+
+impl Looked<'_> {
+    /// Whether the rows of a type under the root are shown at all. Under a
+    /// root of somebody else that is so while this node may read them, which
+    /// it asked for when it was told so.
+    fn shows(&self, ty: &TypeName) -> bool {
+        self.is_ours || crate::offers::covers(&self.wanted, ty)
+    }
+
+    /// One row as the node shows it now.
+    fn row<J: Journal>(
+        &self,
+        node: &StoreNode<J>,
+        root: Root,
+        plain: &TypeName,
+        id: &Arc<str>,
+    ) -> Result<Found, StartError> {
+        let (held, kept) = (self.held, self.kept);
         let Some(ty) = levels::at_level(node, &root, plain)? else {
             // No decision names the package, so the node shows nothing of it.
-            rows.push(Found {
+            return Ok(Found {
                 ty: plain.clone(),
                 id: Arc::clone(id),
                 now: None,
@@ -4051,16 +4348,17 @@ fn rows_under<J: Journal>(
                 collided: Vec::new(),
                 is_private: matches!(root, Root::Principal(_)),
             });
-            continue;
         };
-        let shown = Row::of(node.fields(root, &ty, subject)?, ty.major);
+        let subject = Subject::Entity(Arc::clone(id));
+        let shown = Row::of(node.fields(root, &ty, &subject)?, ty.major);
         let is_here = item_origin(&ty.name).is_some_and(|here| here.package == &*ty.package);
         let now = moves::now(&ty.package, &ty.name);
         let is_held = kept.has(&ty, id)
             || held.under(&root, &ty.package).is_some()
             || now.is_some_and(|(package, _)| held.under(&root, package).is_some())
             // Only the owner of a root raises a level there.
-            || (!is_ours && packages.get(&*ty.package).is_some_and(|major| *major != ty.major));
+            || (!self.is_ours
+                && self.packages.get(&*ty.package).is_some_and(|major| *major != ty.major));
         let row = shown.value().map(|row| {
             if is_held {
                 Err(NotLoaded::Held)
@@ -4071,19 +4369,18 @@ fn rows_under<J: Journal>(
             }
         });
         let collided = shown.collided();
-        rows.push(Found {
+        Ok(Found {
             row,
             collided: collided
                 .iter()
-                .map(|collided| named(node.journal(), collided))
+                .map(|collided| named(&node.journal().below(), collided))
                 .collect(),
             ty,
             id: Arc::clone(id),
             now: now.map(|(_, name)| name),
             is_private: matches!(root, Root::Principal(_)),
-        });
+        })
     }
-    Ok(())
 }
 
 /// What the server does not get of the store, in one text. It is also logged.
@@ -4209,7 +4506,7 @@ fn owner<J: Journal>(
                     undo_window: Millis(0),
                 })
                 .map_err(|error| StartError::Founding(error.to_string()))?;
-            node.journal().flush()?;
+            node.journal().below().flush()?;
             Ok((owner, false))
         }
     }
@@ -4245,11 +4542,11 @@ fn heads_of<J: Journal>(
 ) -> Result<Option<ChainHead>, StartError> {
     // Read once for all of them, because each reads every chain.
     let mut forks = HashMap::new();
-    for (chain, number) in node.journal().forks()? {
+    for (chain, number) in node.journal().below().forks()? {
         forks.entry(chain).or_insert(number);
     }
     let mut aside: HashMap<ChainId, Vec<Record>> = HashMap::new();
-    for record in node.journal().set_aside()? {
+    for record in node.journal().below().set_aside()? {
         aside
             .entry(record.header().chain())
             .or_default()
@@ -4283,7 +4580,7 @@ fn head_of<J: Journal>(
     let broken = |number: Sequence, what: &str| {
         StartError::Chain(format!("entry {} of {chain} {what}", number.get()))
     };
-    let journal = node.journal();
+    let journal = &node.journal().below();
     if let Some(number) = fork {
         return Err(broken(*number, "is forked"));
     }

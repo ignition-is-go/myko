@@ -17,8 +17,9 @@ mod parts;
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    ActsBy, AskCursor, AskDigest, AskHead, AskItem, ChainHead, ChainId, Counts, EntryId, Holder,
-    NodeId, Part, PublicKey, Reply, Root, Sequence, Signer, Statement,
+    Access, ActsBy, AskCursor, AskDigest, AskHead, AskItem, ChainHead, ChainId, Counts, EntryId,
+    Grant, Holder, NodeId, Part, PublicKey, Reply, Root, Sequence, Signer, Statement, Subject,
+    TypeName,
 };
 use myko_journal::{Journal, JournalError};
 
@@ -340,6 +341,50 @@ impl<J: Journal, S: Signer> Node<J, S> {
         parts.sort();
         parts.dedup();
         parts
+    }
+
+    /// Every grant under `root` that stands at this node now, each with the
+    /// entry that states it. A removal names that entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn grants(&self, root: &Root) -> Result<Vec<(EntryId, Grant)>, JournalError> {
+        self.running()?;
+        let ids = self.engine.speaking_under(root).into_iter();
+        Ok(ids
+            .filter_map(|id| match self.engine.statement(&id)? {
+                Statement::Grant(grant) => Some((id, grant.clone())),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// The statement that lets this node write `subject` of type `ty` under
+    /// `root` for the root's owner now, for [`Node::write_under`]. `None`
+    /// when none does, as for a root that this node's own principal owns.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn writes_with(
+        &self,
+        root: &Root,
+        ty: &TypeName,
+        subject: &Subject,
+    ) -> Result<Option<EntryId>, JournalError> {
+        self.running()?;
+        let key = self.key();
+        let own = self.engine.speaking(root, &NodeId::of_first_key(&key));
+        let through = self.engine.granted_through(root, &key);
+        let mut ids = own.into_iter().chain(through.into_iter().map(|(id, _)| id));
+        Ok(ids.find(|id| match self.engine.statement(id) {
+            Some(Statement::Grant(grant)) => {
+                grant.access.allows(Access::Write) && grant.scope.covers(ty, subject)
+            }
+            Some(Statement::ActsFor(_)) => true,
+            _ => false,
+        }))
     }
 
     /// Answers what the node that signs with `asker` asks, in about `space`

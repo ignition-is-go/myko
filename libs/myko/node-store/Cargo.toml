@@ -22,6 +22,7 @@ myko-entry.workspace = true
 myko-journal.workspace = true
 myko-journal-redb.workspace = true
 myko-node.workspace = true
+myko-peer.workspace = true
 redb = "4.6"
 serde_json.workspace = true
 thiserror = "2"

@@ -1828,6 +1828,21 @@ impl Engine {
         self.facts.kept.get(id)?.statement()
     }
 
+    /// Every statement under `root` that lets a node or a principal act or
+    /// read there now.
+    pub(crate) fn speaking_under(&self, root: &Root) -> Vec<EntryId> {
+        let of_nodes = self.facts.speaking.iter();
+        let of_nodes = of_nodes.filter(|((under, _), _)| under == root);
+        let of_principals = self.facts.grants.iter();
+        let of_principals = of_principals.filter(|((under, _), _)| under == root);
+        let ids: BTreeSet<EntryId> = of_nodes
+            .flat_map(|(_, ids)| ids)
+            .chain(of_principals.flat_map(|(_, ids)| ids))
+            .copied()
+            .collect();
+        ids.into_iter().filter(|id| self.speaks_now(id)).collect()
+    }
+
     /// The statements under `root` that let `node` act or read there now.
     pub(crate) fn speaking(&self, root: &Root, node: &NodeId) -> Vec<EntryId> {
         Facts::listed(self.facts.speaking.get(&(*root, *node)))

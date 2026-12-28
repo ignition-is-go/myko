@@ -23,6 +23,14 @@ pub const PEERS_ENV: &str = "MYKO_NETWORK_PEERS";
 /// default: the node then talks only to the addresses it was given.
 pub const RELAY_ENV: &str = "MYKO_NETWORK_RELAY";
 
+/// How long a connection may be silent before it counts as lost, in
+/// milliseconds. 0 is no limit, and then a peer that is gone is noticed only
+/// when the transport gives up.
+pub const IDLE_ENV: &str = "MYKO_NETWORK_IDLE_MS";
+/// How long the start waits for the port when another process still has it,
+/// in milliseconds. 0 is no limit.
+pub const BIND_WAIT_ENV: &str = "MYKO_NETWORK_BIND_WAIT_MS";
+
 /// A peer and where to reach it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerAt {
@@ -57,6 +65,10 @@ pub struct Settings {
     pub bind: SocketAddr,
     pub peers: Vec<PeerAt>,
     pub relay: Option<String>,
+    /// See [`IDLE_ENV`].
+    pub idle_ms: u64,
+    /// See [`BIND_WAIT_ENV`].
+    pub bind_wait_ms: u64,
     /// The limits and times of the connections. Each has a default, and 0 is
     /// no limit.
     pub options: myko_iroh::Options,
@@ -69,6 +81,8 @@ impl Default for Settings {
             bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             peers: Vec::new(),
             relay: None,
+            idle_ms: 10_000,
+            bind_wait_ms: 5000,
             options: myko_iroh::Options::default(),
         }
     }
@@ -76,7 +90,8 @@ impl Default for Settings {
 
 impl Settings {
     /// Reads the settings from the environment, see [`ON_ENV`], [`PORT_ENV`],
-    /// [`BIND_ENV`], [`PEERS_ENV`] and [`RELAY_ENV`].
+    /// [`BIND_ENV`], [`PEERS_ENV`], [`RELAY_ENV`], [`IDLE_ENV`] and
+    /// [`BIND_WAIT_ENV`].
     ///
     /// # Errors
     ///
@@ -117,6 +132,16 @@ impl Settings {
             settings.peers = each.map(PeerAt::parse).collect::<Result<_, _>>()?;
         }
         settings.relay = value(RELAY_ENV).map(|relay| relay.trim().to_owned());
+        for (name, time) in [
+            (IDLE_ENV, &mut settings.idle_ms),
+            (BIND_WAIT_ENV, &mut settings.bind_wait_ms),
+        ] {
+            if let Some(millis) = value(name) {
+                *time = millis.trim().parse().map_err(|_| {
+                    Error::Setting(format!("{name} is `{millis}`, which is no number"))
+                })?;
+            }
+        }
         Ok(settings)
     }
 }

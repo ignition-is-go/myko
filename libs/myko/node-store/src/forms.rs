@@ -45,6 +45,7 @@ use myko::stored::{self, Again, Between, Form, Linked};
 use myko_entry::{ChainId, Root, Sequence, Signer, Subject, TypeName};
 use myko_journal::{Journal, Note, NoteEdit, Position};
 use myko_node::{LevelReading, Node, OWNER_NOTE, PlainType, Sources};
+use myko_peer::Held as HubJournal;
 use serde_json::{Map, Value};
 
 use crate::{
@@ -258,7 +259,7 @@ fn plain(ty: &TypeName) -> PlainType {
 
 /// The types of `packages` that have a row under `root`.
 fn types_under<J: Journal, S: Signer>(
-    node: &Node<Shared<J>, S>,
+    node: &Node<HubJournal<Shared<J>>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
 ) -> Result<BTreeSet<PlainType>, StartError> {
@@ -417,7 +418,7 @@ impl Forms {
     /// Returns an error if the node is stopped.
     pub fn judge<J: Journal, S: Signer>(
         &self,
-        node: &mut Node<Shared<J>, S>,
+        node: &mut Node<HubJournal<Shared<J>>, S>,
         roots: &[Root],
     ) -> Result<Kept, StartError> {
         let mut kept = Kept {
@@ -442,7 +443,7 @@ impl Forms {
 
     fn judged<J: Journal, S: Signer>(
         &self,
-        node: &Node<Shared<J>, S>,
+        node: &Node<HubJournal<Shared<J>>, S>,
         root: Root,
         has_others: bool,
         kept: &mut Kept,
@@ -571,7 +572,7 @@ impl Forms {
     /// Returns an error if the journal fails.
     pub fn begin<J: Journal, S: Signer>(
         &mut self,
-        node: &mut Node<Shared<J>, S>,
+        node: &mut Node<HubJournal<Shared<J>>, S>,
         root: Root,
         (packages, held): (&BTreeMap<&'static str, u32>, &Held),
         next: u64,
@@ -681,7 +682,7 @@ impl Forms {
             .cloned()
             .collect();
         if !edits.is_empty() {
-            node.journal().note(edits)?;
+            node.journal().below().note(edits)?;
         }
         self.opened = Some(opened);
         Ok(())
@@ -699,9 +700,11 @@ const SEE_NOTES: &str = "SeeFormNotes says that this was seen";
 const IDS_LOGGED: usize = 5;
 
 /// Whether the journal holds a chain that another node writes.
-fn others<J: Journal, S: Signer>(node: &Node<Shared<J>, S>) -> Result<bool, StartError> {
+fn others<J: Journal, S: Signer>(
+    node: &Node<HubJournal<Shared<J>>, S>,
+) -> Result<bool, StartError> {
     let key = node.key();
-    for chain in node.journal().chains()? {
+    for chain in node.journal().below().chains()? {
         let root = node.root_of(&chain)?;
         if root.is_none_or(|root| ChainId::of(&key, &root) != chain) {
             return Ok(true);
@@ -712,11 +715,11 @@ fn others<J: Journal, S: Signer>(node: &Node<Shared<J>, S>) -> Result<bool, Star
 
 /// The position of entry `number` of the chain `own`, which the node writes.
 fn position<J: Journal, S: Signer>(
-    node: &Node<Shared<J>, S>,
+    node: &Node<HubJournal<Shared<J>>, S>,
     own: &ChainId,
     number: Sequence,
 ) -> Result<u64, StartError> {
-    let position = node.journal().position_at(own, number)?;
+    let position = node.journal().below().position_at(own, number)?;
     position.map(Position::get).ok_or_else(|| {
         StartError::Level(format!(
             "the journal has no position for entry {} of the node's chain {own}",
@@ -728,12 +731,12 @@ fn position<J: Journal, S: Signer>(
 /// The number of the first entry in the node's chain under `root` that is at
 /// position `from` or after it. It is the next number when there is none.
 fn first_from<J: Journal, S: Signer>(
-    node: &Node<Shared<J>, S>,
+    node: &Node<HubJournal<Shared<J>>, S>,
     root: &Root,
     from: u64,
 ) -> Result<Sequence, StartError> {
     let own = ChainId::of(&node.key(), root);
-    let top = node.journal().top(&own)?.map_or(0, Sequence::get);
+    let top = node.journal().below().top(&own)?.map_or(0, Sequence::get);
     // The node wrote its chain in the order of its numbers, so the positions
     // rise with them.
     let (mut low, mut high) = (1, top.saturating_add(1));
@@ -752,7 +755,7 @@ fn first_from<J: Journal, S: Signer>(
 /// Whose changes the values of a row are from. One that a start wrote under the
 /// new name of its type has them from what was removed under `ty`.
 fn sources<J: Journal, S: Signer>(
-    node: &Node<Shared<J>, S>,
+    node: &Node<HubJournal<Shared<J>>, S>,
     root: Root,
     ty: &TypeName,
     subject: &Subject,

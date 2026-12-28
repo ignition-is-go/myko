@@ -33,7 +33,7 @@ use events::Readers;
 pub use events::{Events, Lost};
 use inbox::Inbox;
 pub use options::Options;
-pub use thread::{Stepped, Stepper};
+pub use thread::{Heard, Stepped, Stepper};
 
 /// What this protocol is called when two endpoints agree on one.
 pub const ALPN: &[u8] = b"myko/peer/1";
@@ -285,6 +285,31 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
         }
         drop(dialers);
         Ok(())
+    }
+
+    /// Keeps a connection with a peer whom the thread that steps the node
+    /// names itself, with [`Hub::name`] and [`Hub::expect`]. Unlike
+    /// [`Peering::dial`] it tells the hub nothing, so it waits for no round.
+    /// Called again for the same peer, it replaces the address.
+    ///
+    /// # Panics
+    ///
+    /// Panics when it is called outside of a tokio runtime.
+    pub fn keep_dialing(&self, peer: PublicKey, to: impl Into<EndpointAddr>) {
+        let to = to.into();
+        let mut dialers = self
+            .shared
+            .dialers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(dialer) = dialers.get(&peer) {
+            dialer.to.send_replace(to);
+        } else {
+            let (sender, address) = watch::channel(to);
+            let shared = Arc::clone(&self.shared);
+            let task = tokio::spawn(dial::keep(shared, peer, address));
+            dialers.insert(peer, Dialer { to: sender, task });
+        }
     }
 
     /// Lets a peer in that this node does not dial, and says what to ask it.

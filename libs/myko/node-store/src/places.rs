@@ -147,6 +147,11 @@ impl Places {
         }
     }
 
+    /// Whether a write of the row is in the queue.
+    pub fn waits(&self, row: &RowKey) -> bool {
+        self.waiting.contains_key(row)
+    }
+
     /// Notes the rows that a stored row goes with and that are not here.
     pub fn awaits(&mut self, counts: &Counts, row: RowKey, value: &Value) {
         let Some(under) = counts.home(&row).map(Under::from) else {

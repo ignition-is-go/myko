@@ -36,6 +36,7 @@ use myko_entry::{Motion, Root, Signer, TypeName};
 use myko_journal::Journal;
 pub use myko_node::Upgrade;
 use myko_node::{Build, LevelReading, LevelRefused, Lift, Node, Outcome, WriteError};
+use myko_peer::Held as HubJournal;
 
 use crate::{
     folder::StartError,
@@ -221,7 +222,7 @@ type Raised = (&'static str, u32, u32, usize);
 ///
 /// Returns an error if the journal fails or a decision is not accepted.
 pub fn settle<J: Journal, S: Signer>(
-    node: &mut Node<Shared<J>, S>,
+    node: &mut Node<HubJournal<Shared<J>>, S>,
     roots: &[Root],
     packages: &BTreeMap<&'static str, u32>,
     (forms, kept): (&mut Forms, &Kept),
@@ -248,7 +249,7 @@ pub fn settle<J: Journal, S: Signer>(
         }
     }
     progress.then("storing the rows and the levels");
-    node.journal().flush()?;
+    node.journal().below().flush()?;
     progress.pause();
     // Said only now that it is on the disk.
     let mut told: BTreeMap<(&str, u32, u32), (usize, usize)> = BTreeMap::new();
@@ -285,7 +286,7 @@ pub fn settle<J: Journal, S: Signer>(
 ///
 /// Returns an error if the journal fails or the decision is not accepted.
 fn settle_one<J: Journal, S: Signer>(
-    node: &mut Node<Shared<J>, S>,
+    node: &mut Node<HubJournal<Shared<J>>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
     (forms, kept): (&mut Forms, &Kept),
@@ -296,7 +297,7 @@ fn settle_one<J: Journal, S: Signer>(
     // Found out before anything is written, so that a package whose rows
     // cannot all come along keeps the level it has.
     moves::find(node, root, packages, &mut held, kept)?;
-    let next = node.journal().next_position()?.get();
+    let next = node.journal().below().next_position()?.get();
     forms.begin(node, root, (packages, &held), next, kept)?;
 
     let mut raises = BTreeMap::new();
@@ -382,7 +383,7 @@ fn settle_one<J: Journal, S: Signer>(
 ///
 /// Returns an error if the journal fails or the decision is not accepted.
 pub fn open_root<J: Journal, S: Signer>(
-    node: &mut Node<Shared<J>, S>,
+    node: &mut Node<HubJournal<Shared<J>>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
     held: &Held,
@@ -409,7 +410,7 @@ pub fn open_root<J: Journal, S: Signer>(
 /// without that. So a package this build does not state, as one that is held,
 /// cannot be raised from here, whoever asks.
 fn raise<J: Journal, S: Signer>(
-    node: &mut Node<Shared<J>, S>,
+    node: &mut Node<HubJournal<Shared<J>>, S>,
     root: Root,
     raises: &BTreeMap<Arc<str>, u32>,
 ) -> Result<(), StartError> {
@@ -436,7 +437,7 @@ fn raise<J: Journal, S: Signer>(
 
 /// Why each package that this build cannot write is held.
 fn in_the_way<J: Journal, S: Signer>(
-    node: &Node<Shared<J>, S>,
+    node: &Node<HubJournal<Shared<J>>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
 ) -> Result<Held, StartError> {
@@ -492,7 +493,7 @@ pub fn failed(error: &WriteError) -> StartError {
 }
 
 /// Why a node that answers [`LevelReading::Stopped`] is stopped.
-pub fn stopped<J: Journal, S: Signer>(node: &Node<Shared<J>, S>) -> StartError {
+pub fn stopped<J: Journal, S: Signer>(node: &Node<HubJournal<Shared<J>>, S>) -> StartError {
     let why = node.failure().map(ToString::to_string).unwrap_or_default();
     StartError::Level(format!("the node is stopped: {why}"))
 }
@@ -503,7 +504,7 @@ pub fn stopped<J: Journal, S: Signer>(node: &Node<Shared<J>, S>) -> StartError {
 ///
 /// Returns an error if the node is stopped, which says nothing of the level.
 pub fn at_level<J: Journal, S: Signer>(
-    node: &Node<Shared<J>, S>,
+    node: &Node<HubJournal<Shared<J>>, S>,
     root: &Root,
     ty: &TypeName,
 ) -> Result<Option<TypeName>, StartError> {

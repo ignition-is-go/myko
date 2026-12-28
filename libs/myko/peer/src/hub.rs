@@ -409,6 +409,34 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         &self.node
     }
 
+    /// The node, for the thread that owns the hub. What is written through
+    /// this is noted at the next [`Hub::own`] or [`Hub::release`], so peers
+    /// hear of it then. A removal is not sent ahead of the walks, and a change
+    /// of what the node wants begins no walk. Use [`Hub::own`] for those.
+    pub const fn node_mut(&mut self) -> &mut Node<Held<J>, S> {
+        &mut self.node
+    }
+
+    /// Runs work of the thread that owns the hub on the node, and notes what
+    /// it stored, so that peers hear of it at the next release. Unlike
+    /// [`Hub::local`] it runs whatever became of the journal, and the caller
+    /// reads the failure from the node. It is for an owner whose journal makes
+    /// what it takes durable later, in one commit that the owner orders before
+    /// the release.
+    pub fn own<T>(&mut self, work: impl FnOnce(&mut Node<Held<J>, S>) -> T) -> T {
+        self.work(work)
+    }
+
+    /// Takes the options and the random bytes of a driver that this hub is
+    /// handed to after it was opened. Call it before [`Hub::on`] and before
+    /// any peer connects.
+    pub fn renew(&mut self, options: Options, run: [u8; 16]) {
+        let options = options.without_zeros();
+        self.meters = Meters::new(&options.limits);
+        self.options = options;
+        self.run = run;
+    }
+
     /// The options it was opened with, as [`Options::without_zeros`] gives
     /// them.
     #[must_use]

@@ -241,6 +241,27 @@ impl DataFolder {
         self.path.join(KEY_FILE)
     }
 
+    /// The key of the node of this folder. It is made when the folder holds
+    /// neither a key nor a journal, so that it can be handed out before the
+    /// first start.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a folder with a journal and no key, and a key file that does
+    /// not read.
+    pub fn key(&self) -> Result<PublicKey, StartError> {
+        if let Some(file) = self.read_key()? {
+            return Ok(file.key.public());
+        }
+        if self.journal_file().exists() {
+            return Err(StartError::KeyMissing {
+                folder: self.path.clone(),
+                key_file: self.key_file(),
+            });
+        }
+        Ok(self.make_key()?.public())
+    }
+
     /// The node's key and where its chain stands, from the key file and
     /// `journal`, by the table at the top of this module.
     ///

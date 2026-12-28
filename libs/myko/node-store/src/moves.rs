@@ -21,6 +21,7 @@ use myko::stored::{self, Linked, Source, sources};
 use myko_entry::{Authority, Edit, Root, Signer, Subject, TypeName};
 use myko_journal::Journal;
 use myko_node::{Draft, LevelReading, Node};
+use myko_peer::Held as HubJournal;
 use serde_json::{Map, Value};
 
 use crate::{
@@ -72,7 +73,7 @@ pub fn left_behind(packages: &BTreeMap<&'static str, u32>) -> BTreeMap<&'static 
 ///
 /// Returns an error if the node is stopped.
 pub fn find<J: Journal, S: Signer>(
-    node: &Node<Shared<J>, S>,
+    node: &Node<HubJournal<Shared<J>>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
     held: &mut Held,
@@ -199,7 +200,7 @@ fn brought(
 ///
 /// Returns an error if the node is stopped.
 pub fn to_leave<J: Journal, S: Signer>(
-    node: &Node<Shared<J>, S>,
+    node: &Node<HubJournal<Shared<J>>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
     held: &Held,
@@ -228,7 +229,7 @@ pub fn to_leave<J: Journal, S: Signer>(
 /// Returns an error if an entry could not be written. What was written stands,
 /// and the next open goes on from there.
 pub fn write<J: Journal, S: Signer>(
-    node: &mut Node<Shared<J>, S>,
+    node: &mut Node<HubJournal<Shared<J>>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
     found: Vec<Moved>,
@@ -301,7 +302,7 @@ pub fn write<J: Journal, S: Signer>(
 }
 
 fn put<J: Journal, S: Signer>(
-    node: &mut Node<Shared<J>, S>,
+    node: &mut Node<HubJournal<Shared<J>>, S>,
     root: Root,
     ty: TypeName,
     subject: Subject,

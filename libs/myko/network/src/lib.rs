@@ -28,18 +28,29 @@
 
 #![forbid(unsafe_code)]
 
+mod join;
 mod settings;
 
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use iroh::Endpoint;
-use myko::server::{DurableStore, Joined, NetworkHealth};
-use myko_entry::PublicKey;
+use myko::{
+    graph::EntityRef,
+    server::{DurableStore, Joined, NetworkHealth, RootAccess, RootAccessKind},
+    wire::MEvent,
+};
+use myko_entry::{Access, PrincipalId, PublicKey};
 pub use myko_iroh::Options;
-pub use settings::{BIND_ENV, ON_ENV, PEERS_ENV, PORT_ENV, PeerAt, RELAY_ENV, Settings};
+use myko_journal_redb::RedbJournal;
+use myko_node_store::NodeStore;
+use myko_node_store::net::{AccessChange, To};
+pub use settings::{
+    BIND_ENV, BIND_WAIT_ENV, IDLE_ENV, ON_ENV, PEERS_ENV, PORT_ENV, PeerAt, RELAY_ENV, Settings,
+};
 use tokio::runtime::Handle;
 
 /// Why a network was not made, or did not join a store.
@@ -159,9 +170,9 @@ impl Builder {
         self
     }
 
-    /// The runtime that the connections run on. Without this it is the one
-    /// that the server is built in, and a runtime of the network's own when
-    /// there is none.
+    /// The runtime that the connections run on. Without this the network has
+    /// one of its own, with two threads. The join blocks on it from the thread
+    /// of the store, so one that is given must have a thread free to run.
     #[must_use]
     pub fn runtime(mut self, runtime: Handle) -> Self {
         self.0.runtime = Some(runtime);
@@ -180,9 +191,26 @@ impl myko::server::Network for Network {
             tracing::info!("the network is off: {ON_ENV} is not set");
             return Ok(Arc::new(Off));
         }
-        let _ = (store, self.endpoint, self.runtime);
-        Err(Error::Store("the join is not built yet".to_owned()).to_string())
+        let node_store = node_store(store)
+            .ok_or_else(|| Error::Store("it is no node store".to_owned()).to_string())?;
+        let tasks = match self.runtime {
+            Some(handle) => join::Tasks::Given(handle),
+            None => join::Tasks::Own(join::own_runtime()?),
+        };
+        let joiner = join::Joiner {
+            settings: self.settings,
+            endpoint: self.endpoint,
+            tasks,
+        };
+        node_store
+            .join::<RedbJournal, _>(joiner)
+            .map_err(|why| Error::Store(why).to_string())?;
+        Ok(Arc::new(On(Arc::clone(store))))
     }
+}
+
+fn node_store(store: &Arc<dyn DurableStore>) -> Option<&NodeStore> {
+    store.as_any()?.downcast_ref()
 }
 
 /// A network that is switched off.
@@ -192,4 +220,64 @@ impl Joined for Off {
     fn health(&self) -> NetworkHealth {
         NetworkHealth::default()
     }
+}
+
+/// A store that is joined.
+struct On(Arc<dyn DurableStore>);
+
+impl Joined for On {
+    fn health(&self) -> NetworkHealth {
+        node_store(&self.0).map_or_else(NetworkHealth::default, NodeStore::network_health)
+    }
+
+    fn next_rows(&self, wait: Duration) -> Option<Vec<MEvent>> {
+        node_store(&self.0)?.next_peer_rows(wait)
+    }
+
+    fn newer_here(&self, entity_type: &str, id: &str) -> bool {
+        node_store(&self.0).is_some_and(|store| store.newer_here(entity_type, id))
+    }
+
+    fn show_again(&self, rows: &[EntityRef]) {
+        if let Some(store) = node_store(&self.0) {
+            let rows = rows.iter();
+            store.show_again(rows.map(|row| (Arc::clone(&row.entity_type), Arc::clone(&row.id))));
+        }
+    }
+
+    fn change_access(&self, change: &RootAccess) -> Result<(), String> {
+        let store = node_store(&self.0).ok_or("the store is no node store")?;
+        let to = match PublicKey::parse(&change.to) {
+            Ok(key) => To::Node(key),
+            Err(_) => To::Principal(PrincipalId::parse(&change.to).map_err(|_| {
+                format!(
+                    "`{}` is neither the key of a node nor the id of a principal",
+                    change.to
+                )
+            })?),
+        };
+        store.change_access(AccessChange {
+            root: (
+                change.root_type.as_str().into(),
+                change.root_id.as_str().into(),
+            ),
+            to,
+            access: change.access.map(|access| match access {
+                RootAccessKind::Read => Access::Read,
+                RootAccessKind::Write => Access::Write,
+            }),
+            only: change.item_type.as_deref().map(Into::into),
+        })
+    }
+}
+
+/// The key of the node whose data folder is `path`, as other nodes name it in
+/// [`PEERS_ENV`]. The folder is made when it is not there, so the key can be
+/// handed out before the first start.
+///
+/// # Errors
+///
+/// Returns an error if the folder cannot be read or made.
+pub fn key_of(path: impl Into<std::path::PathBuf>) -> Result<PublicKey, Error> {
+    NodeStore::key_of(path).map_err(Error::Store)
 }

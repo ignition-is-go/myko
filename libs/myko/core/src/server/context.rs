@@ -491,6 +491,9 @@ pub struct MykoServerContext {
     ingest_buffers: Arc<DashMap<Arc<str>, Arc<BufferedIngestType>, ahash::RandomState>>,
     /// Optional history replay provider for point-in-time snapshots.
     history_replay: Option<Arc<dyn crate::server::HistoryReplayProvider>>,
+    /// The network that the server's store is joined to, once it is. The
+    /// server holds it, so this does not keep it open.
+    network: Arc<std::sync::OnceLock<std::sync::Weak<dyn crate::server::Joined>>>,
     /// Present only when graph metadata was registered by the application.
     graph_index: Option<Arc<GraphIndex>>,
     causal_limits: Arc<RwLock<CausalLimits>>,
@@ -600,6 +603,7 @@ impl MykoServerContext {
             refused_builds: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             ingest_buffers: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             history_replay,
+            network: Arc::default(),
             graph_index,
             causal_limits: Arc::new(RwLock::new(CausalLimits::default())),
             operation_identity: causal_counters.clone(),
@@ -1359,6 +1363,19 @@ impl MykoServerContext {
     #[must_use]
     pub fn history_replay(&self) -> Option<&Arc<dyn crate::server::HistoryReplayProvider>> {
         self.history_replay.as_ref()
+    }
+
+    /// Notes the network that the server's store joined. Only the first one
+    /// counts.
+    pub fn set_network(&self, network: &Arc<dyn crate::server::Joined>) {
+        drop(self.network.set(Arc::downgrade(network)));
+    }
+
+    /// The network that the server's store is joined to. `None` for a server
+    /// that was given none, and once the server is gone.
+    #[must_use]
+    pub fn network(&self) -> Option<Arc<dyn crate::server::Joined>> {
+        self.network.get()?.upgrade()
     }
 
     /// Register or replace a live peer client for a server id.

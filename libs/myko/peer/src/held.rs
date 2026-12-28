@@ -187,6 +187,16 @@ impl<J: Journal> Held<J> {
         std::mem::take(&mut self.0.borrow_mut().stored)
     }
 
+    /// A handle on the journal below, for one that is shared by its clones.
+    /// What waits for a flush here is not in it yet.
+    #[must_use]
+    pub fn below(&self) -> J
+    where
+        J: Clone,
+    {
+        self.0.borrow().journal.clone()
+    }
+
     /// The journal itself, when this is the last handle on it.
     pub(crate) fn into_inner(self) -> Option<J> {
         Rc::into_inner(self.0).map(|core| core.into_inner().journal)

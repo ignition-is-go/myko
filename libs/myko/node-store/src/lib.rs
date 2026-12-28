@@ -220,6 +220,8 @@ mod history;
 mod levels;
 mod limits;
 mod moves;
+pub mod net;
+mod offers;
 mod places;
 mod progress;
 mod queue;

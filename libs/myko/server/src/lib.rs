@@ -58,6 +58,9 @@ pub use server_ownership::ServerOwnershipManager;
 use uuid::Uuid;
 
 const CACHE_SWEEP_INTERVAL: Duration = Duration::from_mins(1);
+/// How long the thread that shows the rows of other nodes waits for some
+/// before it looks whether the server is still there.
+const PEER_ROWS_WAIT: Duration = Duration::from_millis(200);
 
 struct SagaChannel {
     tx: flume::Sender<MEvent>,
@@ -1127,6 +1130,7 @@ impl MykoServer {
         tracing::info!("loaded from the store: {summary}");
         *loaded = true;
         drop(loaded);
+        self.show_peer_rows()?;
         self.ready.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -1142,9 +1146,46 @@ impl MykoServer {
             let joined = network
                 .join(store)
                 .map_err(|why| format!("joining the network failed: {why}"))?;
+            self.ctx().set_network(&joined);
             drop(self.joined.set(joined));
         }
         Ok(())
+    }
+
+    /// Shows the rows that other nodes change, from now on and for as long as
+    /// the server lives. It begins once the rows of the store are loaded.
+    fn show_peer_rows(&self) -> Result<(), String> {
+        let Some(joined) = self.joined.get() else {
+            return Ok(());
+        };
+        if !joined.health().on {
+            return Ok(());
+        }
+        let joined = Arc::downgrade(joined);
+        let ctx = self.ctx();
+        std::thread::Builder::new()
+            .name("myko-peer-rows".to_owned())
+            .spawn(move || {
+                let rows = ctx.peer_rows();
+                // The server holds the network. When it is gone, this ends.
+                while let Some(joined) = joined.upgrade() {
+                    let Some(batch) = joined.next_rows(PEER_ROWS_WAIT) else {
+                        continue;
+                    };
+                    match rows.show(&batch, |ty, id| joined.newer_here(ty, id)) {
+                        Ok(shown) => {
+                            if !shown.passed_over.is_empty() {
+                                joined.show_again(&shown.passed_over);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, "rows of another node were not shown");
+                        }
+                    }
+                }
+            })
+            .map(drop)
+            .map_err(|error| format!("no thread for the rows of other nodes: {error}"))
     }
 
     /// What the server knows of the other nodes and of the roots it copies.

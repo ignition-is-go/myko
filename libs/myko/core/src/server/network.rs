@@ -5,11 +5,12 @@
 //! no transport. A program builds it and hands it to the server's builder,
 //! which joins the server's store to it before the rows are loaded.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
 use super::DurableStore;
+use crate::{graph::EntityRef, wire::MEvent};
 
 /// What joins the store of a server to other nodes.
 pub trait Network: Send + 'static {
@@ -24,6 +25,58 @@ pub trait Network: Send + 'static {
 /// A store that is joined. To drop it leaves the network.
 pub trait Joined: Send + Sync + 'static {
     fn health(&self) -> NetworkHealth;
+
+    /// The next rows that other nodes changed, each as it is to be shown now:
+    /// a SET with all of its fields, or a DEL with its id. It waits for them
+    /// for as long as `wait`.
+    fn next_rows(&self, wait: Duration) -> Option<Vec<MEvent>> {
+        let _ = wait;
+        None
+    }
+
+    /// Whether a local write of the row waits for the store, see
+    /// [`crate::server::PeerRows::show`].
+    fn newer_here(&self, entity_type: &str, id: &str) -> bool {
+        let _ = (entity_type, id);
+        false
+    }
+
+    /// Asks for rows once more that were passed over because a local write of
+    /// them waited.
+    fn show_again(&self, rows: &[EntityRef]) {
+        let _ = rows;
+    }
+
+    /// Gives or takes access to a root.
+    ///
+    /// # Errors
+    ///
+    /// Returns why nothing was changed.
+    fn change_access(&self, change: &RootAccess) -> Result<(), String> {
+        let _ = change;
+        Err("this server is not joined to a network".to_owned())
+    }
+}
+
+/// A change of who may read or write under one root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootAccess {
+    /// The type of the row that is the root.
+    pub root_type: String,
+    pub root_id: String,
+    /// The key of a node, or the id of a principal, as health shows them.
+    pub to: String,
+    /// What is given. `None` takes away what was given before.
+    pub access: Option<RootAccessKind>,
+    /// The one type it is for. `None` is the whole root.
+    pub item_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootAccessKind {
+    Read,
+    /// To read, and to write rows that go back to the owner.
+    Write,
 }
 
 /// What a server knows of the other nodes and of the roots it copies.
