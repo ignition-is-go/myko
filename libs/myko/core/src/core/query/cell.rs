@@ -112,7 +112,8 @@ impl WindowedQuerySource {
     #[must_use]
     pub fn from_map(map: &FilteredCellMap, initial_window: QueryWindow) -> Self {
         let selection = WindowSelection::Offset(Some(initial_window));
-        let shown = Arc::new(selection.page_of(Vec::new()));
+        // From the start, since a delivery can come after who opens it looks.
+        let shown = Arc::new(selection.page_of(map.snapshot()));
         let snapshots = Cell::new(shown.clone());
         let pager = Arc::new(Pager {
             page: Mutex::new(Page {
@@ -138,7 +139,9 @@ impl WindowedQuerySource {
         }));
         let follower = pager.clone();
         snapshots.own(map.subscribe_diffs(move |diff| {
-            follower.turn(|page| affects_page(diff, &page.shown.entries));
+            // The rows of the start are on the page already.
+            let again = matches!(diff, MapDiff::Initial { .. });
+            follower.turn(!again, |page| affects_page(diff, &page.shown.entries));
         }));
 
         let for_cursor = pager.clone();
@@ -183,17 +186,18 @@ struct Page {
 
 impl Pager {
     fn select(&self, next: WindowSelection) {
-        self.turn(|page| {
+        self.turn(true, |page| {
             let other = page.selection != next;
             page.selection = next;
             other
         });
     }
 
-    /// Makes the page again if `needed` says so. The page is let go before
-    /// anything is delivered: the delivery can want it on another thread, and
-    /// wait for that.
-    fn turn(&self, needed: impl FnOnce(&mut Page) -> bool) {
+    /// Makes the page again if `needed` says so, and tells it. An equal one is
+    /// told only if `equal_too`. The page is let go before anything is
+    /// delivered: the delivery can want it on another thread, and wait for
+    /// that.
+    fn turn(&self, equal_too: bool, needed: impl FnOnce(&mut Page) -> bool) {
         self.domain.batch(|| {
             let mut page = self.page.lock();
             if !needed(&mut page) {
@@ -202,7 +206,11 @@ impl Pager {
             let Some(rows) = self.rows.upgrade() else {
                 return;
             };
-            page.shown = Arc::new(page.selection.page_of(rows.snapshot()));
+            let next = page.selection.page_of(rows.snapshot());
+            if !equal_too && next == *page.shown {
+                return;
+            }
+            page.shown = Arc::new(next);
             page.turn = page.turn.wrapping_add(1);
             drop(self.made.insert((), (page.turn, page.shown.clone())));
         });

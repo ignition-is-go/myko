@@ -11,7 +11,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -176,6 +176,29 @@ fn a_row_of_a_page_reaches_a_subscriber_that_writes_rows() {
             assert_eq!(source.snapshots().get().total_count, 4);
         },
     );
+}
+
+/// Who opens a page while something else is delivered finds its rows in it, and
+/// is not told the same page again.
+#[test]
+fn a_page_has_its_rows_from_the_start() {
+    let told = Arc::new(AtomicUsize::new(0));
+    let (source, _guard) = hyphae::batch(|| {
+        let (_rows, source, _) = paged();
+        let shown = source.snapshots().get();
+        assert_eq!(
+            (ids(&shown.entries), shown.total_count),
+            (vec!["a".into()], 2)
+        );
+        let told = told.clone();
+        let guard = source.snapshots().subscribe(move |_| {
+            told.fetch_add(1, Ordering::SeqCst);
+        });
+        (source, guard)
+    });
+    Domain::root().flush();
+    assert_eq!(ids(&source.snapshots().get().entries), ["a"]);
+    assert_eq!(told.load(Ordering::SeqCst), 1);
 }
 
 /// The page that is on its way decides which rows matter, not the one that was
